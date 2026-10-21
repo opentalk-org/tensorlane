@@ -307,7 +307,7 @@ class Project:
                 for name in sorted(graphs[o]) if o in graphs else [o]:
                     if name in ops and name not in served:
                         served.append(name)
-            out.append({**w, "ops": served})
+            out.append({**w, "ops": served, "fused": any(o in graphs for o in w["ops"])})
         return out
 
     # ── runs ────────────────────────────────────────────────────────────────
@@ -343,6 +343,8 @@ class Project:
                     raise ValueError(f"p.worker({w['name']!r}) names unknown op {o!r}")
         for w in spec["workers"]:
             _check_env(w, b.ops)
+            if self._cluster is not None:
+                continue  # node runtimes record the processes they start
             self._runtime.register_worker(
                 w["name"],
                 str(os.getpid()),
@@ -487,7 +489,7 @@ def _check_env(worker: dict[str, Any], ops: Mapping[str, Op]) -> None:
     env = worker["env"]
     if env is None or env.startswith("docker://"):
         return
-    lock = pathlib.Path(env) / "uv.lock"
+    lock = _bundle.project_root() / env / "uv.lock"
     if not lock.is_file():
         raise ValueError(f"p.worker({worker['name']!r}): env {env!r} has no uv.lock")
     with lock.open("rb") as f:

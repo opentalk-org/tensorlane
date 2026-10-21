@@ -260,6 +260,9 @@ pub struct WorkerSpec {
     pub memory: String,
     pub count: u32,
     pub hosts: Vec<String>,
+    /// Listed through an `@fg.graph`: every step of a row runs in the same process.
+    #[serde(default)]
+    pub fused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

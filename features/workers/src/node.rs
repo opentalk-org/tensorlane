@@ -716,6 +716,7 @@ impl NodeHost {
                         memory: "4GB".into(),
                         count: 1,
                         hosts: vec!["*".into()],
+                        fused: false,
                     });
                 let p = Arc::new(Proc {
                     id: format!("{project}/{worker}/hand-{process}"),
@@ -874,11 +875,16 @@ impl NodeHost {
 
     /// Run a peer's `Batch` / `Read` on a local process; the reply keeps the peer's seq.
     async fn relay(&self, from: &str, frame: Frame) -> Result<Frame> {
-        let (job, op, mode, peer_seq, read) = match &frame.message {
+        let (job, op, mode, peer_seq, read, process) = match &frame.message {
             Message::Batch {
-                seq, job, op, mode, ..
-            } => (Some(job.clone()), Some(op.clone()), Some(*mode), *seq, None),
-            Message::Read { seq, call, .. } => (None, None, None, *seq, Some(*call)),
+                seq,
+                job,
+                op,
+                mode,
+                process,
+                ..
+            } => (Some(job.clone()), Some(op.clone()), Some(*mode), *seq, None, *process),
+            Message::Read { seq, call, .. } => (None, None, None, *seq, Some(*call), None),
             other => {
                 return Err(Error::Protocol(format!("peer sent {}", other.name())));
             }
@@ -914,7 +920,18 @@ impl NodeHost {
                 .cloned()
                 .ok_or_else(|| Error::NotFound("relayed job".into()))?;
             let op = op.unwrap_or_default();
-            let proc = crate::pool::acquire_local(self, &job, &op).await?;
+            let proc = match process {
+                Some(k) => {
+                    let worker = job
+                        .specs
+                        .iter()
+                        .find(|w| w.fused && w.ops.contains(&op))
+                        .map(|w| w.name.clone())
+                        .ok_or_else(|| Error::Planning(format!("no fused worker serves {op}")))?;
+                    crate::pool::acquire_local_index(self, &job, &op, &worker, k).await?
+                }
+                None => crate::pool::acquire_local(self, &job, &op).await?,
+            };
             let mut f = frame;
             if let Message::Batch { seq, .. } = &mut f.message {
                 *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);

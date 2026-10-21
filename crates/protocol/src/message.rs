@@ -12,6 +12,8 @@ pub enum BatchMode {
     Expand,
     /// Start a source call (no rows); its yields are pulled with `Read`.
     Source,
+    /// `Batch(cost=fn)`: the cost of each row (column `cost`).
+    Costs,
 }
 
 /// One failed row (or call) after all its attempts, as reported in `Result` / `Yield`.
@@ -77,6 +79,10 @@ pub enum Message {
         op: String,
         node: String,
         mode: BatchMode,
+        /// For a fused worker: the index of the process on the receiving node that must
+        /// run it (every step of a row runs in one process).
+        #[serde(default)]
+        process: Option<u32>,
     },
     /// Body: outputs (`Rows`: column `value`; `Expand`: yielded records), per-row errors in
     /// `errors`.

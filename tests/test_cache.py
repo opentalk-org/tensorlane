@@ -72,6 +72,28 @@ def test_unreached_code_keeps_the_key(module):
     assert a._op_key == b._op_key
 
 
+def test_callable_constants_are_hashed_by_type_and_state(module):
+    from fieldgraph.cache.keys import value_hash
+
+    m = module(
+        """
+        from typing import Iterator
+
+        class Scale:
+            def __init__(self, k):
+                self.k = k
+            def __call__(self, x):
+                return self.k * x
+
+        def words(text: str) -> Iterator[str]:
+            yield text
+        """
+    )
+    fg.op(m.words)  # `Iterator` is a callable constant the op reaches
+    assert value_hash(m.Scale(2)) == value_hash(m.Scale(2))
+    assert value_hash(m.Scale(2)) != value_hash(m.Scale(3))
+
+
 def test_dynamic_access_warns(module):
     m = module("""
 import importlib

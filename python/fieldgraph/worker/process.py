@@ -14,6 +14,7 @@ import traceback
 from typing import Any
 
 import cloudpickle
+import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph.worker.inprocess import InProcessWorker
@@ -129,6 +130,11 @@ def main() -> None:
         try:
             if kind == "Assign":
                 code.load(m)
+                # A class op loads once per process, when the process first serves it.
+                code.use(m["job"])
+                for site in services._nodes.values():
+                    if site.op.name == m["op"] and site.op._is_class:
+                        worker._callable(site)
             elif kind == "Batch":
                 job, node, op, mode = m["job"], m["node"], m["op"], m["mode"]
                 code.use(job)
@@ -138,19 +144,41 @@ def main() -> None:
                         values, errors, logs, _ = worker.call_rows(job, node, op, body)
                         logs_out(job, op, logs)
                         link.send(
-                            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}),
+                            json.dumps(
+                                {
+                                    "type": "Result",
+                                    "seq": seq,
+                                    "errors": _errors(errors),
+                                    "worker": worker.name,
+                                }
+                            ),
                             values,
                         )
                     elif mode == "expand":
                         rows, errors, logs = worker.call_expand(job, node, op, body)
                         logs_out(job, op, logs)
                         link.send(
-                            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}),
+                            json.dumps(
+                                {
+                                    "type": "Result",
+                                    "seq": seq,
+                                    "errors": _errors(errors),
+                                    "worker": worker.name,
+                                }
+                            ),
                             rows,
+                        )
+                    elif mode == "costs":
+                        costs = worker.call_costs(job, node, op, body)
+                        link.send(
+                            json.dumps({"type": "Result", "seq": seq, "errors": [], "worker": worker.name}),
+                            pa.RecordBatch.from_pydict({"cost": pa.array(costs, pa.float64())}),
                         )
                     else:
                         calls[seq] = (job, op, worker.start_source(job, node, op))
-                        link.send(json.dumps({"type": "Result", "seq": seq, "errors": [], "worker": worker.name}))
+                        link.send(
+                            json.dumps({"type": "Result", "seq": seq, "errors": [], "worker": worker.name})
+                        )
                 finally:
                     link.running(None)
             elif kind == "Read":
@@ -169,7 +197,9 @@ def main() -> None:
                     link.running(None)
                 if chunk is None:
                     del calls[call]
-                    link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}), run.result())
+                    link.send(
+                        json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}), run.result()
+                    )
                 else:
                     rows, errors, logs = chunk
                     logs_out(job, op, logs)

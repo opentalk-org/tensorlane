@@ -130,11 +130,12 @@ class InProcessWorker:
         op = node.op
         if not op._is_class:
             return op._fn
+        key = f"{op.name}:{op._op_key}"
         with self.lock:
-            inst = self.instances.get(op.name)
+            inst = self.instances.get(key)
             if inst is None:
                 inst = op._fn(**self._resolve(op._init))
-                self.instances[op.name] = inst
+                self.instances[key] = inst
         return inst
 
     def _resolve(self, values: dict[str, Any]) -> dict[str, Any]:

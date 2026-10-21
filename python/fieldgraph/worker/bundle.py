@@ -17,8 +17,18 @@ import cloudpickle
 import fieldgraph
 
 SKIP_DIRS = {
-    ".git", ".venv", "venv", "target", "__pycache__", "node_modules", ".claude",
-    ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", "build",
+    ".git",
+    ".venv",
+    "venv",
+    "target",
+    "__pycache__",
+    "node_modules",
+    ".claude",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".mypy_cache",
+    "dist",
+    "build",
 }
 KEEP_NAMES = {"pyproject.toml", "uv.lock"}
 KEEP_SUFFIXES = {".py", ".pyi"}

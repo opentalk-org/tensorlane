@@ -265,6 +265,7 @@ mod tests {
                 op: "f".into(),
                 node: "n1".into(),
                 mode: BatchMode::Rows,
+                process: Some(1),
             },
             Message::Result {
                 seq: 1,

@@ -14,6 +14,7 @@ fg-sql.workspace = true
 fg-jobs.workspace = true
 fg-execution.workspace = true
 fg-transport.workspace = true
+arrow.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 blake3.workspace = true

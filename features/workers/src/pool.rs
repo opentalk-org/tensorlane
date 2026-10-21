@@ -62,6 +62,38 @@ fn try_local(node: &NodeHost, job: &JobState, op: &str) -> Option<Arc<Proc>> {
     })
 }
 
+/// Claim local process `index` of `worker`, if it is idle now.
+fn try_local_index(node: &NodeHost, job: &JobState, op: &str, worker: &str, index: u32) -> Option<Arc<Proc>> {
+    let id = format!("{}/{worker}/{index}", job.project);
+    let p = node.procs.lock().unwrap().get(&id).cloned()?;
+    (serves(job, &p, op)
+        && p
+            .busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok())
+    .then_some(p)
+}
+
+/// Wait for local process `index` of `worker` (a fused batch relayed from a peer).
+pub(crate) async fn acquire_local_index(
+    node: &NodeHost,
+    job: &JobState,
+    op: &str,
+    worker: &str,
+    index: u32,
+) -> Result<Arc<Proc>> {
+    loop {
+        if job.cancelled.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        let woken = node.notify.notified();
+        if let Some(p) = try_local_index(node, job, op, worker, index) {
+            return Ok(p);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+    }
+}
+
 /// Wait for an idle local process serving `op` (relayed batches run here).
 pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> Result<Arc<Proc>> {
     loop {
@@ -78,8 +110,27 @@ pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> 
 
 enum Exec {
     Local(Arc<Proc>),
-    Remote { placement: Placement, slot: usize },
+    /// `process`: the index of the process on that node a fused batch must run on.
+    Remote {
+        placement: Placement,
+        slot: usize,
+        process: Option<u32>,
+    },
 }
+
+/// Which process may take a batch.
+#[derive(Clone, Debug)]
+enum Target {
+    /// Any serving this op: same machine first, then the least-loaded peer.
+    Any,
+    /// Process `slot` (counted over the worker's placements) of a fused worker, so every
+    /// step of a row runs in one process.
+    Slot { worker: String, slot: u32 },
+}
+
+/// One part of a batch split over a fused worker's processes: the original row indices
+/// and the reply.
+type Part = (Vec<u32>, Result<(Frame, Vec<LogLine>, String)>);
 
 pub(crate) struct JobPool(Arc<Inner>);
 
@@ -118,10 +169,46 @@ impl Inner {
         Some(Exec::Remote {
             placement: p,
             slot: i,
+            process: None,
         })
     }
 
-    async fn acquire(&self, op: &str) -> Result<Exec> {
+    /// The fused worker serving `op` and its process count, when there is more than one.
+    fn fused_slots(&self, op: &str) -> Option<(String, u32)> {
+        let spec = self
+            .job
+            .specs
+            .iter()
+            .find(|w| w.fused && w.ops.iter().any(|o| o == op))?;
+        let n: u32 = self
+            .job
+            .placement
+            .iter()
+            .filter(|p| p.worker == spec.name)
+            .map(|p| p.count)
+            .sum();
+        (n > 1).then(|| (spec.name.clone(), n))
+    }
+
+    /// Placement index, placement and process index on its node of a worker's `slot`.
+    fn slot_of(&self, worker: &str, slot: u32) -> Option<(usize, Placement, u32)> {
+        let mut s = slot;
+        for (i, p) in self
+            .job
+            .placement
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.worker == worker)
+        {
+            if s < p.count {
+                return Some((i, p.clone(), s));
+            }
+            s -= p.count;
+        }
+        None
+    }
+
+    async fn acquire(&self, op: &str, target: &Target) -> Result<Exec> {
         if self.job.workers_of(op).is_empty() {
             return Err(Error::Planning(format!("no worker serves op {op:?}")));
         }
@@ -130,11 +217,31 @@ impl Inner {
                 return Err(Error::Cancelled);
             }
             let woken = self.node.notify.notified();
-            if let Some(p) = try_local(&self.node, &self.job, op) {
-                return Ok(Exec::Local(p));
-            }
-            if let Some(r) = self.try_remote(op) {
-                return Ok(r);
+            match target {
+                Target::Any => {
+                    if let Some(p) = try_local(&self.node, &self.job, op) {
+                        return Ok(Exec::Local(p));
+                    }
+                    if let Some(r) = self.try_remote(op) {
+                        return Ok(r);
+                    }
+                }
+                Target::Slot { worker, slot } => {
+                    let (i, p, k) = self.slot_of(worker, *slot).ok_or_else(|| {
+                        Error::Planning(format!("worker {worker} has no process {slot}"))
+                    })?;
+                    if p.node != self.node.id {
+                        *self.remote_inflight.lock().unwrap().entry(i).or_default() += 1;
+                        return Ok(Exec::Remote {
+                            placement: p,
+                            slot: i,
+                            process: Some(k),
+                        });
+                    }
+                    if let Some(p) = try_local_index(&self.node, &self.job, op, worker, k) {
+                        return Ok(Exec::Local(p));
+                    }
+                }
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
         }
@@ -162,13 +269,18 @@ impl Inner {
                 let logs = std::mem::take(&mut *p.logs.lock().unwrap());
                 Ok((f, logs))
             }
-            Exec::Remote { placement, .. } => {
+            Exec::Remote {
+                placement, process, ..
+            } => {
                 let peer = self
                     .node
                     .peer(&placement.node, placement.addr.as_deref().unwrap_or_default())
                     .await?;
                 let mut msg = msg;
                 set_seq(&mut msg, peer.seq());
+                if let Message::Batch { process: p, .. } = &mut msg {
+                    *p = *process;
+                }
                 let f = peer.request(Frame { message: msg, body }).await?;
                 Ok((f, vec![]))
             }
@@ -186,11 +298,16 @@ impl Inner {
     }
 
     /// Send a batch, again on another (or the restarted) process if its worker dies.
-    async fn batch(&self, req: RowsRequest, mode: BatchMode) -> Result<(Frame, Vec<LogLine>, String)> {
+    async fn batch(
+        &self,
+        req: &RowsRequest,
+        mode: BatchMode,
+        target: &Target,
+    ) -> Result<(Frame, Vec<LogLine>, String)> {
         let attempts = self.attempts(&req.op);
         let mut last = None;
         for attempt in 1..=attempts {
-            let exec = self.acquire(&req.op).await?;
+            let exec = self.acquire(&req.op, target).await?;
             let worker = match &exec {
                 Exec::Local(p) => p.id.clone(),
                 Exec::Remote { placement, .. } => format!("{}@{}", placement.worker, placement.node),
@@ -201,6 +318,7 @@ impl Inner {
                 op: req.op.clone(),
                 node: req.node.clone(),
                 mode,
+                process: None,
             };
             let r = self.run(&exec, msg, Some(req.input.clone())).await;
             let oom = match &exec {
@@ -223,6 +341,58 @@ impl Inner {
         } else {
             e
         })
+    }
+
+    /// Send a batch: whole, or for a fused worker with several processes, split so each
+    /// row goes to the process its root `_id` hashes to (the part before the first `:`,
+    /// which children without a `key` inherit), so every step of a row runs there.
+    async fn dispatch(&self, req: RowsRequest, mode: BatchMode) -> Result<Vec<Part>> {
+        let n = req.input.num_rows() as u32;
+        let Some((worker, slots)) = self.fused_slots(&req.op) else {
+            let r = self.batch(&req, mode, &Target::Any).await;
+            if matches!(r, Err(Error::Cancelled)) {
+                return Err(Error::Cancelled);
+            }
+            return Ok(vec![((0..n).collect(), r)]);
+        };
+        let ids = req
+            .input
+            .column_by_name("_id")
+            .and_then(|c| c.as_any().downcast_ref::<arrow_array::StringArray>())
+            .ok_or_else(|| Error::Protocol("batch without _id".into()))?;
+        let mut groups: Vec<Vec<u32>> = vec![vec![]; slots as usize];
+        for i in 0..n {
+            let id = ids.value(i as usize);
+            let root = id.split(':').next().unwrap_or(id);
+            let h = u64::from_le_bytes(blake3::hash(root.as_bytes()).as_bytes()[..8].try_into().unwrap());
+            groups[(h % slots as u64) as usize].push(i);
+        }
+        let parts = groups
+            .into_iter()
+            .enumerate()
+            .filter(|(_, g)| !g.is_empty())
+            .map(|(slot, g)| {
+                let worker = worker.clone();
+                let req = &req;
+                async move {
+                    let idx = arrow_array::UInt32Array::from(g.clone());
+                    let sub = RowsRequest {
+                        input: arrow::compute::take_record_batch(&req.input, &idx)
+                            .map_err(|e| Error::Protocol(e.to_string()))?,
+                        ..req.clone()
+                    };
+                    let target = Target::Slot {
+                        worker,
+                        slot: slot as u32,
+                    };
+                    let r = self.batch(&sub, mode, &target).await;
+                    if matches!(r, Err(Error::Cancelled)) {
+                        return Err(Error::Cancelled);
+                    }
+                    Ok((g, r))
+                }
+            });
+        futures::future::try_join_all(parts).await
     }
 
     /// Every row failed because its worker kept failing: per-row errors, not a job error.
@@ -285,57 +455,41 @@ impl WorkerPool for JobPool {
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>> {
         let this = self.0.clone();
         Box::pin(async move {
-            let this = &this;
-            let n = req.input.num_rows();
             let attempts = this.attempts(&req.op);
-            match this.batch(req, BatchMode::Rows).await {
-                Ok((f, logs, _)) => {
-                    let (errors, worker) = reply_errors(&f)?;
-                    let values = f
-                        .body
-                        .ok_or_else(|| Error::Protocol("Result without values".into()))?;
-                    Ok(RowsResponse {
-                        values,
-                        errors,
-                        logs,
-                        worker,
-                    })
-                }
-                Err(Error::Cancelled) => Err(Error::Cancelled),
-                Err(e) => Ok(RowsResponse {
-                    values: RecordBatch::new_empty(Arc::new(arrow_schema::Schema::new(vec![
-                        arrow_schema::Field::new("value", arrow_schema::DataType::Null, true),
-                    ])))
-                    .with_null_rows(n),
-                    errors: Inner::all_failed(n, &e, attempts),
-                    logs: vec![],
-                    worker: String::new(),
-                }),
-            }
+            let n = req.input.num_rows();
+            let parts = this.dispatch(req, BatchMode::Rows).await?;
+            merge_rows(n, parts, attempts)
         })
     }
 
     fn call_expand(&self, req: RowsRequest) -> BoxFuture<'_, Result<YieldChunk>> {
         let this = self.0.clone();
         Box::pin(async move {
-            let this = &this;
-            let n = req.input.num_rows();
             let attempts = this.attempts(&req.op);
-            match this.batch(req, BatchMode::Expand).await {
-                Ok((f, logs, _)) => {
-                    let (errors, _) = reply_errors(&f)?;
-                    let rows = f
-                        .body
-                        .ok_or_else(|| Error::Protocol("Result without yields".into()))?;
-                    Ok(YieldChunk { rows, errors, logs })
+            let parts = this.dispatch(req, BatchMode::Expand).await?;
+            merge_yields(parts, attempts)
+        })
+    }
+
+    fn call_costs(&self, req: RowsRequest) -> BoxFuture<'_, Result<Vec<f64>>> {
+        let this = self.0.clone();
+        Box::pin(async move {
+            let n = req.input.num_rows();
+            let mut costs = vec![0.0; n];
+            for (idx, r) in this.dispatch(req, BatchMode::Costs).await? {
+                let (f, _, _) = r?;
+                reply_errors(&f)?;
+                let col = f
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.column_by_name("cost"))
+                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::Float64Array>().cloned())
+                    .ok_or_else(|| Error::Protocol("costs reply without a cost column".into()))?;
+                for (k, i) in idx.iter().enumerate() {
+                    costs[*i as usize] = col.value(k);
                 }
-                Err(Error::Cancelled) => Err(Error::Cancelled),
-                Err(e) => Ok(YieldChunk {
-                    rows: empty_yields(),
-                    errors: Inner::all_failed(n, &e, attempts),
-                    logs: vec![],
-                }),
             }
+            Ok(costs)
         })
     }
 
@@ -348,13 +502,14 @@ impl WorkerPool for JobPool {
         let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
         let this = self.0.clone();
         Box::pin(async move {
-            let exec = this.acquire(&op).await?;
+            let exec = this.acquire(&op, &Target::Any).await?;
             let msg = Message::Batch {
                 seq: 0,
                 job: job_id,
                 op: op.clone(),
                 node,
                 mode: BatchMode::Source,
+                process: None,
             };
             let started = this.run(&exec, msg, None).await;
             let (f, _) = match started {
@@ -386,6 +541,151 @@ impl WorkerPool for JobPool {
     }
 }
 
+/// The values of a split batch, back in the order of its rows.
+fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse> {
+    let mut field = None;
+    let mut arrays = Vec::new();
+    let mut errors = Vec::new();
+    let mut logs = Vec::new();
+    let mut worker = String::new();
+    for (idx, r) in &parts {
+        match r {
+            Ok((f, l, _)) => {
+                let (errs, w) = reply_errors(f)?;
+                let body = f
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| Error::Protocol("Result without values".into()))?;
+                field.get_or_insert_with(|| body.schema().field(0).clone());
+                errors.extend(errs.into_iter().map(|mut e| {
+                    e.row = idx[e.row as usize];
+                    e
+                }));
+                logs.extend(l.iter().cloned());
+                worker = w;
+                arrays.push(Some(body.column(0).clone()));
+            }
+            Err(e) => {
+                errors.extend(Inner::all_failed(idx.len(), e, attempts).into_iter().map(|mut x| {
+                    x.row = idx[x.row as usize];
+                    x
+                }));
+                arrays.push(None);
+            }
+        }
+    }
+    let field = field.unwrap_or_else(|| arrow_schema::Field::new("value", arrow_schema::DataType::Null, true));
+    let arrays: Vec<arrow_array::ArrayRef> = parts
+        .iter()
+        .zip(arrays)
+        .map(|((idx, _), a)| a.unwrap_or_else(|| arrow_array::new_null_array(field.data_type(), idx.len())))
+        .collect();
+    let mut order = vec![(0usize, 0usize); n];
+    for (p, (idx, _)) in parts.iter().enumerate() {
+        for (k, i) in idx.iter().enumerate() {
+            order[*i as usize] = (p, k);
+        }
+    }
+    let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
+    let values = arrow::compute::interleave(&refs, &order).map_err(|e| Error::Protocol(e.to_string()))?;
+    let values = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![values])
+        .map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(RowsResponse {
+        values,
+        errors,
+        logs,
+        worker,
+    })
+}
+
+/// The yields of a split batch as one chunk: row indices mapped back, records of every
+/// part under the union of their columns.
+fn merge_yields(parts: Vec<Part>, attempts: u32) -> Result<YieldChunk> {
+    let mut batches = Vec::new();
+    let mut errors = Vec::new();
+    let mut logs = Vec::new();
+    for (idx, r) in parts {
+        match r {
+            Ok((f, l, _)) => {
+                let (errs, _) = reply_errors(&f)?;
+                errors.extend(errs.into_iter().map(|mut e| {
+                    e.row = idx[e.row as usize];
+                    e
+                }));
+                logs.extend(l);
+                let rows = f
+                    .body
+                    .ok_or_else(|| Error::Protocol("Result without yields".into()))?;
+                batches.push(remap_rows(rows, &idx)?);
+            }
+            Err(e) => errors.extend(Inner::all_failed(idx.len(), &e, attempts).into_iter().map(|mut x| {
+                x.row = idx[x.row as usize];
+                x
+            })),
+        }
+    }
+    let rows = match batches.len() {
+        0 => empty_yields(),
+        1 => batches.pop().unwrap(),
+        _ => concat_unified(&batches)?,
+    };
+    Ok(YieldChunk { rows, errors, logs })
+}
+
+/// Rewrite `__fg_row` from part-local row indices to the batch's.
+fn remap_rows(rows: RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
+    let Some(pos) = rows.schema().index_of(fg_execution::ROW).ok() else {
+        return Ok(rows);
+    };
+    let local = rows
+        .column(pos)
+        .as_any()
+        .downcast_ref::<arrow_array::UInt32Array>()
+        .ok_or_else(|| Error::Protocol("__fg_row is not UInt32".into()))?;
+    let mapped: arrow_array::UInt32Array = local.iter().map(|r| r.map(|r| idx[r as usize])).collect();
+    let mut cols = rows.columns().to_vec();
+    cols[pos] = Arc::new(mapped);
+    RecordBatch::try_new(rows.schema(), cols).map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// Concatenate batches whose columns may differ: missing columns are nulls.
+fn concat_unified(batches: &[RecordBatch]) -> Result<RecordBatch> {
+    let mut fields: Vec<arrow_schema::Field> = Vec::new();
+    for b in batches {
+        for f in b.schema().fields() {
+            match fields.iter().find(|x| x.name() == f.name()) {
+                Some(x) if x.data_type() != f.data_type() => {
+                    return Err(Error::Protocol(format!(
+                        "yields of column {} have types {} and {}",
+                        f.name(),
+                        x.data_type(),
+                        f.data_type()
+                    )));
+                }
+                Some(_) => {}
+                None => fields.push(f.as_ref().clone().with_nullable(true)),
+            }
+        }
+    }
+    let schema = Arc::new(arrow_schema::Schema::new(fields));
+    let aligned: Vec<RecordBatch> = batches
+        .iter()
+        .map(|b| {
+            let cols = schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    b.column_by_name(f.name())
+                        .cloned()
+                        .unwrap_or_else(|| arrow_array::new_null_array(f.data_type(), b.num_rows()))
+                })
+                .collect();
+            RecordBatch::try_new(schema.clone(), cols).map_err(|e| Error::Protocol(e.to_string()))
+        })
+        .collect::<Result<_>>()?;
+    arrow::compute::concat_batches(&schema, &aligned).map_err(|e| Error::Protocol(e.to_string()))
+}
+
 /// An empty yield chunk (the system columns only).
 fn empty_yields() -> RecordBatch {
     use arrow_schema::{DataType, Field, Schema};
@@ -396,20 +696,6 @@ fn empty_yields() -> RecordBatch {
         Field::new("type", DataType::Utf8, true),
     ]);
     RecordBatch::new_empty(Arc::new(schema))
-}
-
-trait NullRows {
-    fn with_null_rows(self, n: usize) -> RecordBatch;
-}
-
-impl NullRows for RecordBatch {
-    fn with_null_rows(self, n: usize) -> RecordBatch {
-        RecordBatch::try_new(
-            self.schema(),
-            vec![arrow_array::new_null_array(&arrow_schema::DataType::Null, n)],
-        )
-        .expect("one null column")
-    }
 }
 
 struct Source {

@@ -134,6 +134,7 @@ pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
         memory: "4GB".into(),
         count: 1,
         hosts: vec!["*".into()],
+        fused: false,
     });
     specs
 }

@@ -12,9 +12,9 @@ import time
 import uuid
 
 import pytest
-from conftest import rows
 
 import fieldgraph as fg
+from conftest import rows
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 FG = REPO / "target" / "debug" / "fg"
@@ -46,8 +46,10 @@ class Proc:
 
     def line(self, prefix, timeout=60.0):
         return wait_for(
-            lambda: next((ln for ln in self.lines if ln.startswith(prefix)), None)
-            or (self.p.poll() is not None and pytest.fail("exited:\n" + "\n".join(self.lines))),
+            lambda: (
+                next((ln for ln in self.lines if ln.startswith(prefix)), None)
+                or (self.p.poll() is not None and pytest.fail("exited:\n" + "\n".join(self.lines)))
+            ),
             timeout,
             f"{prefix!r} from {self.p.args[1]}",
         )
@@ -133,8 +135,17 @@ def postgres(tmp_path):
     subprocess.run(["initdb", "-D", str(data), "--auth=trust", "-U", "fg"], check=True, capture_output=True)
     port = free_port()
     subprocess.run(
-        ["pg_ctl", "-D", str(data), "-w", "-l", str(tmp_path / "pg.log"), "-o",
-         f"-k {tmp_path} -p {port} -h 127.0.0.1", "start"],
+        [
+            "pg_ctl",
+            "-D",
+            str(data),
+            "-w",
+            "-l",
+            str(tmp_path / "pg.log"),
+            "-o",
+            f"-k {tmp_path} -p {port} -h 127.0.0.1",
+            "start",
+        ],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -206,8 +217,10 @@ def test_cluster_runs_like_test_mode(catalog, request, monkeypatch, module, coun
     cluster.node("h1")
     m = counted_ops(module, counter.path)
     expected = {}
-    for mode, p in (("tm", fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(tmp_path / "s"))),
-                    ("lc", cluster.project(monkeypatch))):
+    for mode, p in (
+        ("tm", fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(tmp_path / "s"))),
+        ("lc", cluster.project(monkeypatch)),
+    ):
         t, words = build(p, m)
         start = len(counter())
         job = p.run(t.d, t.s, words)
@@ -403,3 +416,159 @@ def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counte
     assert hand.p.pid in pids or len(pids) == 2
     names = rows(p, "SELECT process FROM fg.workers WHERE name = 'w' AND alive")
     assert str(hand.p.pid) in {r["process"] for r in names}
+
+
+def test_class_loads_once_per_process(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    m = counted_ops(module, counter.path)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(1000)])
+    scale = fg.op(m.Scale, init={"factor": 3})
+    t["s"] = scale(t.x)
+    p.worker("two", ops=[scale], count=2)
+    assert p.run(t.s).wait(120).status == "succeeded"
+    inits = [e for e in counter() if e["op"] == "init"]
+    assert len(inits) == 2 and len({e["pid"] for e in inits}) == 2
+    assert rows(p, "SELECT count(*) AS n FROM nums WHERE s = 3 * x")[0]["n"] == 1000
+
+
+def test_fused_graph_runs_every_step_of_a_row_in_one_process(cluster, monkeypatch, module, counter):
+    cluster.node("a", ["a"])
+    cluster.node("b", ["b"])
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        def tag(word: str) -> str:
+            note("tag", word)
+            return word.upper()
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    double, split, tag = fg.op(m.double), fg.op(m.split, key=None), fg.op(m.tag)
+
+    @fg.graph
+    def stage(t):
+        words = p.table("words", split(t.text))
+        words["tag"] = tag(words.word)
+        return double(t.x), words
+
+    t = p.table("nums", [{"id": str(i), "x": i, "text": f"a{i} b{i}"} for i in range(3000)])
+    d, words = stage(t)
+    t["d"] = d
+    p.worker("fused", ops=[stage], count=4)
+    assert p.run(t.d, words).wait(180).status == "succeeded"
+    pid_of = {}
+    for e in counter():
+        root = {"double": lambda x: str(x), "split": lambda x: x.split()[0][1:], "tag": lambda x: x[1:]}[
+            e["op"]
+        ](e["x"])
+        pid_of.setdefault(root, set()).add(e["pid"])
+    assert len(pid_of) == 3000
+    assert all(len(pids) == 1 for pids in pid_of.values()), "one process per row"
+    assert len({pid for pids in pid_of.values() for pid in pids}) == 4
+    hosts = {r["host"] for r in rows(p, "SELECT host FROM fg.workers WHERE name = 'fused' AND alive")}
+    assert hosts == {"a", "b"}
+    assert rows(p, "SELECT count(*) AS n FROM words WHERE tag = upper(word)")[0]["n"] == 6000
+
+
+def test_batch_costs_are_computed_by_the_worker(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        def lengths(text: list) -> list:
+            note("batch", len(text))
+            return [len(s) for s in text]
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("txt", [{"id": str(i), "text": "x" * (i % 7 + 1)} for i in range(50)])
+    t["n"] = fg.op(m.lengths, batch=fg.Batch(max_items=50, max_cost=20, cost=lambda text: len(text)))(t.text)
+    assert p.run(t.n).wait(120).status == "succeeded"
+    assert rows(p, "SELECT count(*) AS n FROM txt WHERE n = length(text)")[0]["n"] == 50
+    assert max(e["x"] for e in counter() if e["op"] == "batch") < 50, "max_cost split the rows"
+
+
+def uv_project(d: pathlib.Path, deps: list[str]) -> pathlib.Path:
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "pyproject.toml").write_text(
+        f'[project]\nname = "env-{d.name}"\nversion = "0"\nrequires-python = ">=3.11"\ndependencies = {json.dumps(deps)}\n'
+    )
+    subprocess.run(["uv", "lock", "--project", str(d)], check=True, capture_output=True)
+    return d
+
+
+def test_env_dir_builds_a_uv_env_once_per_machine(cluster, monkeypatch, module, counter, tmp_path):
+    cluster.node("h1")
+    proj = tmp_path / "proj"
+    uv_project(proj / "envs" / "six", ["six==1.17.0"])
+    uv_project(proj / "envs" / "six2", ["six==1.17.0", "packaging==24.1"])
+    (proj / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    monkeypatch.chdir(proj)
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        def six_version(x: int) -> str:
+            import six, sys
+            note("six", [six.__version__, six.__file__, sys.executable])
+            return six.__version__
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(3)])
+    a, b = fg.op(m.six_version, name="six_a"), fg.op(m.six_version, name="six_b")
+    t["a"], t["b"] = a(t.x), b(t.x)
+    p.worker("sixer", ops=[a], env="envs/six", count=2)
+    p.worker("sixer2", ops=[b], env="envs/six2")
+    assert p.run(t.a, t.b).wait(300).status == "succeeded"
+    assert {r["a"] for r in rows(p, "SELECT a FROM nums")} == {"1.17.0"}
+    root = (
+        tmp_path / "cluster" / "machine-cache"
+        if (tmp_path / "cluster").exists()
+        else tmp_path / "machine-cache"
+    )
+    envs = sorted((root / "envs").iterdir())
+    built = [e for e in envs if e.is_dir()]
+    assert len(built) == 2, "one env per lockfile, shared by the processes of a worker"
+    files = {pathlib.Path(e["x"][1]).resolve() for e in counter() if e["op"] == "six"}
+    assert all(any(f.is_relative_to(b) for b in built) for f in files)
+    # Both envs hard-link six from the machine's uv cache: one inode.
+    inodes = {(b / "lib").glob("python*/site-packages/six.py").__next__().stat().st_ino for b in built}
+    assert len(inodes) == 1
+    assert (root / "uv").is_dir()
+    # The project's own module is not installed into the env.
+    assert not list(built[0].glob("lib/python*/site-packages/proj*"))
+
+
+def test_process_workers_get_cgroup_limits(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        def cpu_max(x: int) -> str:
+            path = open("/proc/self/cgroup").read().strip().split("::")[1]
+            return open(f"/sys/fs/cgroup{path}/cpu.max").read().strip()
+
+        def hog(x: int) -> int:
+            note("hog", x)
+            block = bytearray(512 << 20)
+            for i in range(0, len(block), 4096):
+                block[i] = 1
+            return len(block)
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 0, "text": "w"}])
+    cpu, hog = fg.op(m.cpu_max), fg.op(m.hog, retries=0)
+    t["cpu"], t["hog"] = cpu(t.x), hog(t.x)
+    p.worker("two_cpus", ops=[cpu], cpu=2)
+    p.worker("small", ops=[hog], memory="64MB")
+    job = p.run(t.cpu, t.hog)
+    assert job.wait(120).status == "succeeded"
+    assert rows(p, "SELECT cpu FROM nums")[0]["cpu"].startswith("200000 ")
+    errors = rows(p, "SELECT op, error_type FROM fg.errors WHERE job = ?", [job.id])
+    assert {"op": "hog", "error_type": "OutOfMemory"} in errors
