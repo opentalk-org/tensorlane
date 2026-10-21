@@ -145,10 +145,10 @@ async fn direct_pair_passes_frames_as_values() {
 async fn a_dropped_connection_fails_waiting_requests() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d.sock");
-    Listener::unix(path.clone()).unwrap().serve(hello("server", "h"), |conn, h| async move {
+    Listener::unix(path.clone()).unwrap().serve(hello("server", "h"), |mut conn, _h| async move {
         // Read the request, then drop the connection without replying.
-        let (_peer, mut incoming) = Peer::start(conn, h);
-        let _ = incoming.recv().await;
+        let _ = conn.rx.recv().await;
+        drop(conn);
     });
     let (conn, h) = dial(&Address::Unix(path), hello("client", "h"), None).await.unwrap();
     let (peer, _i) = Peer::start(conn, h);
