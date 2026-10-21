@@ -21,6 +21,8 @@ pub enum Write {
     Upsert(RecordBatch),
     /// Rows known to be new (cache entries, system records).
     Append(RecordBatch),
+    /// Rows replacing rows with the same `_id` only where `__fg_hash` differs (views).
+    Sync(RecordBatch),
     /// Computed cells of existing rows: `_id` plus column(s).
     Cells(RecordBatch),
     /// Rows to delete (a Lance predicate).
@@ -30,13 +32,17 @@ pub enum Write {
 impl Write {
     fn bytes(&self) -> usize {
         match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Cells(b) => b.get_array_memory_size(),
+            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
+                b.get_array_memory_size()
+            }
             Write::Delete(p) => p.len(),
         }
     }
     fn rows(&self) -> u64 {
         match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Cells(b) => b.num_rows() as u64,
+            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
+                b.num_rows() as u64
+            }
             Write::Delete(_) => 0,
         }
     }
@@ -156,6 +162,9 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
             (Some(Write::Append(a)), Write::Append(b)) if a.schema() == b.schema() => {
                 *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
             }
+            (Some(Write::Sync(a)), Write::Sync(b)) if a.schema() == b.schema() => {
+                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+            }
             (Some(Write::Cells(a)), Write::Cells(b)) if a.schema() == b.schema() => {
                 *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
             }
@@ -166,6 +175,7 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
         let v = match g {
             Write::Upsert(b) => ctx.tables.upsert_rows(table, vec![b]).await?,
             Write::Append(b) => ctx.tables.append_rows(table, vec![b]).await?,
+            Write::Sync(b) => ctx.tables.sync_rows(table, vec![b]).await?,
             Write::Cells(b) => {
                 ctx.tables
                     .write_cells(table, vec![fg_tables::CellWrite { batch: b }])

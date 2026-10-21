@@ -11,4 +11,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS calls_by_key ON calls (project, call_key)",
     "CREATE TABLE IF NOT EXISTS workers (project TEXT NOT NULL, name TEXT NOT NULL, process TEXT NOT NULL, host TEXT NOT NULL, env TEXT, cpu DOUBLE PRECISION NOT NULL, gpu DOUBLE PRECISION NOT NULL, memory TEXT NOT NULL, ops TEXT NOT NULL, transport TEXT NOT NULL, started BIGINT NOT NULL, alive BIGINT NOT NULL, PRIMARY KEY (project, name, process))",
     "CREATE TABLE IF NOT EXISTS secrets (project TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (project, name))",
+    "CREATE TABLE IF NOT EXISTS views (project TEXT NOT NULL, name TEXT NOT NULL, sql TEXT NOT NULL, params TEXT NOT NULL, stored BIGINT NOT NULL, PRIMARY KEY (project, name))",
+    "CREATE TABLE IF NOT EXISTS collected (project TEXT NOT NULL, job TEXT NOT NULL, time BIGINT NOT NULL, PRIMARY KEY (project, job))",
 ];

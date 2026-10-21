@@ -106,94 +106,28 @@ def test_now_needs_store_false(p):
     p.view("fresh", "SELECT _id, now() AS t FROM t", store=False)
 
 
-def test_system_tables_are_queryable(p):
-    for name in ("jobs", "calls", "ops", "errors", "logs", "workers", "recipes"):
-        p.sql(f"SELECT * FROM fg.{name}").to_arrow()
-    cols = set(p.sql("SELECT * FROM fg.jobs").to_arrow().column_names)
-    assert cols == {
-        "id",
-        "name",
-        "status",
-        "submitted",
-        "started",
-        "finished",
-        "git_commit",
-        "git_dirty_hash",
-        "client_host",
-        "targets",
-        "pinned",
-        "inputs",
-    }
-    calls = set(p.sql("SELECT * FROM fg.calls").to_arrow().column_names)
-    assert calls == {
-        "id",
-        "job",
-        "op",
-        "op_key",
-        "call_key",
-        "partition",
-        "worker",
-        "attempt",
-        "started",
-        "finished",
-        "status",
-        "rows_in",
-        "rows_out",
-        "rows_cached",
-        "cursor",
-        "gpu_seconds",
-    }
-    assert set(p.sql("SELECT * FROM fg.errors").to_arrow().column_names) == {
-        "job",
-        "op",
-        "call",
-        "_id",
-        "attempt",
-        "error_type",
-        "message",
-        "traceback",
-        "time",
-    }
-    assert set(p.sql("SELECT * FROM fg.logs").to_arrow().column_names) == {
-        "job",
-        "op",
-        "worker",
-        "process",
-        "time",
-        "stream",
-        "line",
-    }
-    assert set(p.sql("SELECT * FROM fg.ops").to_arrow().column_names) == {
-        "name",
-        "op_key",
-        "code_hash",
-        "packages",
-        "reaches",
-        "init",
-        "args",
-        "defined_in_job",
-        "doc",
-    }
-    assert set(p.sql("SELECT * FROM fg.workers").to_arrow().column_names) == {
-        "name",
-        "process",
-        "host",
-        "env",
-        "cpu",
-        "gpu",
-        "memory",
-        "ops",
-        "transport",
-        "started",
-        "alive",
-    }
-    assert set(p.sql("SELECT * FROM fg.recipes").to_arrow().column_names) == {
-        "table_name",
-        "column",
-        "op_key",
-        "job",
-        "defined",
-    }
+SYSTEM_COLUMNS = {
+    "jobs": "id name status submitted started finished git_commit git_dirty_hash client_host targets pinned inputs",
+    "calls": "id job op op_key call_key partition worker attempt started finished status rows_in rows_out "
+    "rows_cached cursor gpu_seconds",
+    "ops": "name op_key code_hash packages reaches init args defined_in_job doc",
+    "errors": "job op call _id attempt error_type message traceback time",
+    "logs": "job op worker process time stream line",
+    "workers": "name process host env cpu gpu memory ops transport started alive",
+    "recipes": "table_name column op_key job defined",
+}
+
+
+def test_system_tables_have_the_frozen_columns_plus_id_and_pos(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    for name, cols in SYSTEM_COLUMNS.items():
+        got = set(p.sql(f"SELECT * FROM fg.{name} LIMIT 0").to_arrow().column_names)
+        assert got == set(cols.split()) | {"_id", "_pos"}, name
+        assert p.sql(f"SELECT _id, _pos FROM fg.{name}").to_arrow().num_rows >= 0
+    jobs = rows(p, "SELECT _id, id, _pos FROM fg.jobs")
+    assert jobs[0]["_id"] == jobs[0]["id"] and jobs[0]["_pos"] == [0]
 
 
 def test_result_streams_batches(p):

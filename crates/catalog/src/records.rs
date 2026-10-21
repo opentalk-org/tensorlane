@@ -78,3 +78,13 @@ pub struct WorkerRow {
     pub started: i64,
     pub alive: bool,
 }
+
+/// A view's definition, so `p.sql` can read views that store no rows (`store=False`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ViewRow {
+    pub name: String,
+    pub sql: String,
+    /// JSON object of bound parameters.
+    pub params: String,
+    pub stored: bool,
+}

@@ -1,9 +1,15 @@
 //! SQL over everything (design §3.7): DataFusion over project tables, system tables and
 //! past versions (`t FOR VERSION AS OF '<job or call>'`), for `p.sql`, `fg sql` and views.
 
+mod classify;
 mod current;
 mod engine;
+mod external;
 mod rewrite;
 
-pub use engine::{DELETED, Params, Snapshot, SqlEngine};
+pub use classify::{Arm, ViewShape, classify};
+pub use engine::{
+    DELETED, POS_CARRY, Params, ReadPosition, Snapshot, SqlEngine, bind, cursor_position,
+};
+pub use external::{ExternalKind, ExternalTable, parse_external};
 pub use rewrite::{VersionRef, bind_params, referenced_tables, rewrite_versions};

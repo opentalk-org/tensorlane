@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fg_catalog::{CallRow, Catalog, JobRow, OpRow, now_micros};
+use fg_catalog::{CallRow, Catalog, JobRow, OpRow, ViewRow, now_micros};
 use fg_core::{Error, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
@@ -35,6 +35,27 @@ pub struct Coordinator {
     tables: Arc<Tables>,
     running: Mutex<HashMap<String, Arc<Running>>>,
     finished_progress: Mutex<HashMap<String, BTreeMap<String, Progress>>>,
+}
+
+/// External tables a view's SQL reads, with the snapshot it names (if any).
+fn external_reads(sql: &str) -> Result<Vec<(String, Option<u64>)>> {
+    let (rewritten, versioned) = fg_sql::rewrite_versions(sql)?;
+    let mut out: Vec<(String, Option<u64>)> = versioned
+        .into_iter()
+        .filter(|(t, _)| fg_sql::parse_external(t).is_some())
+        .map(|(t, v)| match v {
+            fg_sql::VersionRef::Snapshot(n) => (t, Some(n)),
+            fg_sql::VersionRef::Id(_) => (t, None),
+        })
+        .collect();
+    let mut toks = rewritten.split('"');
+    toks.next();
+    for (i, quoted) in toks.enumerate() {
+        if i % 2 == 0 && !quoted.contains("@@") && fg_sql::parse_external(quoted).is_some() {
+            out.push((quoted.to_string(), None));
+        }
+    }
+    Ok(out)
 }
 
 fn target_name(t: &Target) -> String {
@@ -158,6 +179,19 @@ impl Coordinator {
                 },
             };
             self.catalog.ensure_table(&t.name, kind).await?;
+            if let Some(NodeKind::View {
+                sql, params, store, ..
+            }) = index.producer(&t.name).map(|n| &n.kind)
+            {
+                self.catalog
+                    .define_view(&ViewRow {
+                        name: t.name.clone(),
+                        sql: sql.clone(),
+                        params: serde_json::to_string(params).unwrap_or_default(),
+                        stored: *store,
+                    })
+                    .await?;
+            }
         }
         for op in &req.graph.ops {
             let args: Vec<String> = req
@@ -201,6 +235,22 @@ impl Coordinator {
         let mut inputs = Vec::new();
         for id in &listed {
             let node = index.node(id)?;
+            if let NodeKind::View { sql, store, .. } = &node.kind {
+                for (table, snapshot) in external_reads(sql)? {
+                    match snapshot {
+                        Some(v) => inputs
+                            .push(serde_json::json!({"node": id, "table": table, "version": v})),
+                        None if *store => {
+                            return Err(Error::Planning(format!(
+                                "view {}: {table} is read without a snapshot, which is not \
+                                 reproducible; add FOR VERSION AS OF <snapshot> or make the view store=False",
+                                index.table_of(id).unwrap_or(id)
+                            )));
+                        }
+                        None => {}
+                    }
+                }
+            }
             for input in index.inputs(node) {
                 let producer_listed = index
                     .producer(&input.table)

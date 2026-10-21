@@ -1,10 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::MemorySchemaProvider;
+use datafusion::common::Column;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::MemTable;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::logical_expr::{Expr, LogicalPlan, Projection};
 use datafusion::logical_expr::{col, lit};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
@@ -19,6 +25,9 @@ use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
 
+use futures::future::BoxFuture;
+
+use crate::external::{self, parse_external};
 use crate::rewrite::{VersionRef, bind_params, rewrite_versions, versioned_name};
 
 #[derive(Clone, Debug, Default)]
@@ -29,14 +38,24 @@ pub enum Params {
     Named(serde_json::Map<String, serde_json::Value>),
 }
 
-/// Which version of each table a query sees. Tables not listed are read at their latest
-/// committed version.
+/// Which version of each table a query sees, and the overrides a view stage uses. Tables not
+/// listed are read at their latest committed version.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub versions: HashMap<String, u64>,
     /// Recipe version per `table.column`; `None` = the current recipes in the catalog.
     pub recipes: Option<HashMap<String, String>>,
+    /// Relations read from these batches instead of storage (a live input's rows).
+    pub memory: HashMap<String, Vec<RecordBatch>>,
+    /// Relations restricted to these `_id`s (maintaining a view from a version diff).
+    pub only: HashMap<String, Vec<String>>,
+    /// The relation whose `_pos` the result carries as `__fg_pos` (positions of row-local
+    /// views are inherited, design §3.3).
+    pub driving: Option<String>,
 }
+
+/// The column carrying the driving relation's `_pos` through a row-local query.
+pub const POS_CARRY: &str = "__fg_pos";
 
 /// DataFusion over one project's tables. Read-only: a query never starts computation.
 pub struct SqlEngine {
@@ -48,9 +67,22 @@ fn derr(e: datafusion::error::DataFusionError) -> Error {
     Error::sql(e)
 }
 
+/// Bind parameters into the SQL text.
+pub fn bind(sql: &str, params: &Params) -> Result<String> {
+    match params {
+        Params::None => Ok(sql.to_string()),
+        Params::Positional(p) => bind_params(sql, p, &Default::default()),
+        Params::Named(n) => bind_params(sql, &[], n),
+    }
+}
+
 impl SqlEngine {
     pub fn new(tables: Arc<Tables>, catalog: Catalog) -> SqlEngine {
         SqlEngine { tables, catalog }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
     }
 
     /// Run a query, streamed back.
@@ -70,87 +102,183 @@ impl SqlEngine {
         params: &Params,
         snapshot: &Snapshot,
     ) -> Result<DataFrame> {
-        let bound = match params {
-            Params::None => sql.to_string(),
-            Params::Positional(p) => bind_params(sql, p, &Default::default())?,
-            Params::Named(n) => bind_params(sql, &[], n)?,
-        };
-        let (rewritten, versioned) = rewrite_versions(&bound)?;
-        let ctx =
-            SessionContext::new_with_config(SessionConfig::new().with_information_schema(false));
-        ctx.catalog("datafusion")
-            .expect("default catalog")
-            .register_schema("fg", Arc::new(MemorySchemaProvider::new()))
-            .map_err(derr)?;
-        let state = ctx.state();
-        let mut stmt = state
-            .sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic)
-            .map_err(derr)?;
+        let bound = bind(sql, params)?;
+        let runtime = Arc::new(RuntimeEnv::default());
+        self.frame(&bound, snapshot, runtime, 0).await
+    }
 
-        let relations = relations(&stmt);
-        let recipes = match &snapshot.recipes {
-            Some(r) => r.clone(),
-            None => self
-                .catalog
-                .current_recipes()
-                .await?
-                .into_iter()
-                .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
-                .collect(),
-        };
-        let mut fg_tables = HashSet::new();
-        for name in &relations {
-            if let Some(sys) = name.strip_prefix("fg.") {
-                self.register_system(&ctx, sys).await?;
-                continue;
+    fn frame<'a>(
+        &'a self,
+        sql: &'a str,
+        snapshot: &'a Snapshot,
+        runtime: Arc<RuntimeEnv>,
+        depth: usize,
+    ) -> BoxFuture<'a, Result<DataFrame>> {
+        Box::pin(async move {
+            if depth > 32 {
+                return Err(Error::Sql("views nest more than 32 deep (a cycle?)".into()));
             }
-            if let Some((table, version)) = versioned
-                .iter()
-                .find(|(t, v)| &versioned_name(t, v) == name)
-            {
-                let ds = self.resolve_version(table, version).await?;
-                register_dataset(&ctx, name, &ds, None)?;
-                fg_tables.insert(name.clone());
-                continue;
+            let (rewritten, versioned) = rewrite_versions(sql)?;
+            let ctx = SessionContext::new_with_config_rt(
+                SessionConfig::new()
+                    .with_information_schema(false)
+                    .with_target_partitions(1),
+                runtime.clone(),
+            );
+            ctx.catalog("datafusion")
+                .expect("default catalog")
+                .register_schema("fg", Arc::new(MemorySchemaProvider::new()))
+                .map_err(derr)?;
+            let state = ctx.state();
+            let mut stmt = state
+                .sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic)
+                .map_err(derr)?;
+            if !matches!(&stmt, DfStatement::Statement(s) if matches!(**s, Statement::Query(_))) {
+                return Err(Error::Sql(
+                    "only SELECT queries are allowed: SQL over Fieldgraph is read-only".into(),
+                ));
             }
-            let ds = match snapshot.versions.get(name) {
-                Some(v) => Some(self.tables.at(name, *v).await?),
-                None => self.tables.latest(name).await?,
+
+            let relations = relations(&stmt);
+            let recipes = match &snapshot.recipes {
+                Some(r) => r.clone(),
+                None => self
+                    .catalog
+                    .current_recipes()
+                    .await?
+                    .into_iter()
+                    .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+                    .collect(),
             };
-            match ds {
-                Some(ds) => register_dataset(&ctx, name, &ds, Some((name, &recipes)))?,
-                None if self.catalog.table(name).await?.is_some() => {
-                    let empty =
-                        MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])
-                            .map_err(derr)?;
-                    ctx.register_table(name.as_str(), Arc::new(empty))
-                        .map_err(derr)?;
+            let mut fg_tables = HashSet::new();
+            for name in &relations {
+                let carry = snapshot.driving.as_deref() == Some(name.as_str());
+                if let Some(batches) = snapshot.memory.get(name) {
+                    register_memory(&ctx, name, batches, carry)?;
+                    fg_tables.insert(name.clone());
+                    continue;
                 }
-                None => continue,
+                if let Some(sys) = name.strip_prefix("fg.") {
+                    self.register_system(&ctx, sys).await?;
+                    continue;
+                }
+                if let Some((table, version)) = versioned
+                    .iter()
+                    .find(|(t, v)| &versioned_name(t, v) == name)
+                {
+                    if let Some(ext) = parse_external(table) {
+                        let VersionRef::Snapshot(n) = version else {
+                            return Err(Error::Sql(format!(
+                                "{table}: external tables take a numeric snapshot id"
+                            )));
+                        };
+                        external::register(&ctx, name, &ext, Some(*n)).await?;
+                        continue;
+                    }
+                    let (ds, rows) = self.resolve_version(table, version).await?;
+                    let only = snapshot.only.get(table).map(Vec::as_slice);
+                    register_dataset(&ctx, name, &ds, None, carry, only, rows)?;
+                    fg_tables.insert(name.clone());
+                    continue;
+                }
+                if let Some(ext) = parse_external(name) {
+                    external::register(&ctx, name, &ext, None).await?;
+                    continue;
+                }
+                let only = snapshot.only.get(name).map(Vec::as_slice);
+                let ds = match snapshot.versions.get(name) {
+                    Some(v) => Some(self.tables.at(name, *v).await?),
+                    None => self.tables.latest(name).await?,
+                };
+                if let Some(view) = self.catalog.view(name).await?
+                    && (!view.stored || ds.is_none())
+                {
+                    // A view that stores no rows is computed when read.
+                    let params: serde_json::Map<String, serde_json::Value> =
+                        serde_json::from_str(&view.params).unwrap_or_default();
+                    let inner = bind(&view.sql, &Params::Named(params))?;
+                    let nested = Snapshot {
+                        driving: None,
+                        ..snapshot.clone()
+                    };
+                    let df = self
+                        .frame(&inner, &nested, runtime.clone(), depth + 1)
+                        .await?;
+                    ctx.register_table(name.as_str(), df.into_view())
+                        .map_err(derr)?;
+                    fg_tables.insert(name.clone());
+                    continue;
+                }
+                match ds {
+                    Some(ds) => register_dataset(
+                        &ctx,
+                        name,
+                        &ds,
+                        Some((name, &recipes)),
+                        carry,
+                        only,
+                        None,
+                    )?,
+                    None if self.catalog.table(name).await?.is_some() => {
+                        let empty =
+                            MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])
+                                .map_err(derr)?;
+                        ctx.register_table(name.as_str(), Arc::new(empty))
+                            .map_err(derr)?;
+                    }
+                    None => continue,
+                }
+                fg_tables.insert(name.clone());
             }
-            fg_tables.insert(name.clone());
-        }
-        if let DfStatement::Statement(s) = &mut stmt {
-            hide_system_columns(s, &fg_tables);
-        }
-        let plan = state.statement_to_plan(stmt).await.map_err(derr)?;
-        ctx.execute_logical_plan(plan).await.map_err(derr)
+            if let DfStatement::Statement(s) = &mut stmt {
+                hide_system_columns(s, &fg_tables);
+            }
+            let mut plan = state.statement_to_plan(stmt).await.map_err(derr)?;
+            if snapshot.driving.is_some() {
+                plan = carry_positions(plan)?;
+            }
+            ctx.execute_logical_plan(plan).await.map_err(derr)
+        })
+    }
+
+    /// Every row of a dataset, internal columns included, in `_pos` order. The sort spills
+    /// to disk past `memory` bytes, so no table is ever held whole.
+    pub async fn ordered(&self, ds: &Dataset, memory: usize) -> Result<SendableRecordBatchStream> {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(memory)))
+            .build_arc()
+            .map_err(derr)?;
+        let ctx = SessionContext::new_with_config_rt(
+            SessionConfig::new().with_target_partitions(1),
+            runtime,
+        );
+        let df = ctx
+            .read_table(Arc::new(LanceTableProvider::new(
+                Arc::new(ds.clone()),
+                false,
+                false,
+            )))
+            .map_err(derr)?
+            .sort(vec![col("_pos").sort(true, false)])
+            .map_err(derr)?;
+        df.execute_stream().await.map_err(derr)
     }
 
     async fn register_system(&self, ctx: &SessionContext, name: &str) -> Result<()> {
         let full = format!("fg.{name}");
+        let raw = format!("__fg_raw_{name}");
         if CATALOG_TABLES.contains(&name) {
             let batch = catalog_table(&self.catalog, name).await?;
             let mem = MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
-            ctx.register_table(full.as_str(), Arc::new(mem))
+            ctx.register_table(raw.as_str(), Arc::new(mem))
                 .map_err(derr)?;
-            return Ok(());
+            return with_row_columns(ctx, name, &raw, &full).await;
         }
         match name {
             "calls" | "logs" => match self.tables.latest(&full).await? {
                 Some(ds) => {
                     ctx.register_table(
-                        full.as_str(),
+                        raw.as_str(),
                         Arc::new(LanceTableProvider::new(Arc::new(ds), false, false)),
                     )
                     .map_err(derr)?;
@@ -158,7 +286,7 @@ impl SqlEngine {
                 None => {
                     let empty = empty_system_table(name)?;
                     let mem = MemTable::try_new(empty.schema(), vec![vec![]]).map_err(derr)?;
-                    ctx.register_table(full.as_str(), Arc::new(mem))
+                    ctx.register_table(raw.as_str(), Arc::new(mem))
                         .map_err(derr)?;
                 }
             },
@@ -204,7 +332,7 @@ impl SqlEngine {
                             .to_vec(),
                         )
                         .map_err(derr)?;
-                    ctx.register_table(full.as_str(), joined.into_view())
+                    ctx.register_table(raw.as_str(), joined.into_view())
                         .map_err(derr)?;
                 }
                 _ => {
@@ -218,17 +346,22 @@ impl SqlEngine {
                     fields.insert(7, Field::new("traceback", DataType::Utf8, true));
                     let mem = MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]])
                         .map_err(derr)?;
-                    ctx.register_table(full.as_str(), Arc::new(mem))
+                    ctx.register_table(raw.as_str(), Arc::new(mem))
                         .map_err(derr)?;
                 }
             },
             other => return Err(Error::NotFound(format!("system table fg.{other}"))),
         }
-        Ok(())
+        with_row_columns(ctx, name, &raw, &full).await
     }
 
-    /// `FOR VERSION AS OF '<job or call>'`.
-    async fn resolve_version(&self, table: &str, version: &VersionRef) -> Result<Dataset> {
+    /// `FOR VERSION AS OF '<job or call>'`: the dataset, and for a call the number of rows
+    /// (in table order) it read.
+    async fn resolve_version(
+        &self,
+        table: &str,
+        version: &VersionRef,
+    ) -> Result<(Dataset, Option<u64>)> {
         match version {
             VersionRef::Id(id) if id.starts_with("job-") => {
                 let job = self
@@ -243,19 +376,47 @@ impl SqlEngine {
                     )));
                 }
                 if self.tables.tag_version(table, id).await?.is_some() {
-                    return self.tables.at_tag(table, id).await;
+                    return Ok((self.tables.at_tag(table, id).await?, None));
+                }
+                if self.catalog.is_collected(id).await? {
+                    return Err(Error::VersionGone(format!(
+                        "{table} as of job {id} was removed by garbage collection (pin a job to keep its versions)"
+                    )));
                 }
                 Err(Error::NotFound(format!(
                     "job {id} neither read nor wrote {table}"
                 )))
             }
             VersionRef::Id(id) if id.starts_with("call-") => {
-                let call = self.catalog.call(id).await?;
-                if call.as_ref().is_some_and(|c| c.status == "running") {
+                let Some(call) = self.catalog.call(id).await? else {
+                    if self.tables.tag_version(table, id).await?.is_some() {
+                        return Ok((self.tables.at_tag(table, id).await?, None));
+                    }
+                    return Err(Error::NotFound(format!("call {id}")));
+                };
+                if call.status == "running" {
                     return Err(Error::Sql(format!("call {id} is still running")));
                 }
+                if let Some(read) = call
+                    .cursor
+                    .as_deref()
+                    .and_then(|c| cursor_position(c, table))
+                {
+                    let ds = self
+                        .tables
+                        .at(table, read.version)
+                        .await
+                        .map_err(|e| gone_or(e, &call.job, table))?;
+                    return Ok((ds, read.rows));
+                }
                 if self.tables.tag_version(table, id).await?.is_some() {
-                    return self.tables.at_tag(table, id).await;
+                    return Ok((self.tables.at_tag(table, id).await?, None));
+                }
+                if self.catalog.is_collected(&call.job).await? {
+                    return Err(Error::VersionGone(format!(
+                        "{table} as of call {id} (job {}) was removed by garbage collection",
+                        call.job
+                    )));
                 }
                 Err(Error::NotFound(format!("call {id} did not read {table}")))
             }
@@ -269,6 +430,134 @@ impl SqlEngine {
     }
 }
 
+fn gone_or(e: Error, job: &str, table: &str) -> Error {
+    match e {
+        Error::VersionGone(_) => Error::VersionGone(format!(
+            "{table} as read by job {job} was removed by garbage collection"
+        )),
+        other => other,
+    }
+}
+
+/// Where a call stopped reading one table: its version and, within the first pass, how many
+/// rows in table order (`None`: the whole version).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ReadPosition {
+    pub version: u64,
+    pub rows: Option<u64>,
+}
+
+/// A call's final read position on `table`, from its cursor: a JSON list (or object) of
+/// `{param, table, version, pass, offset}` entries, the `_cursor` struct of design §8.
+pub fn cursor_position(cursor: &str, table: &str) -> Option<ReadPosition> {
+    let v: serde_json::Value = serde_json::from_str(cursor).ok()?;
+    let entries: Vec<serde_json::Value> = match v {
+        serde_json::Value::Array(a) => a,
+        serde_json::Value::Object(o) => match o.get("streams") {
+            Some(serde_json::Value::Array(a)) => a.clone(),
+            _ => vec![serde_json::Value::Object(o)],
+        },
+        _ => return None,
+    };
+    let e = entries
+        .iter()
+        .filter(|e| e.get("table").and_then(|t| t.as_str()) == Some(table))
+        .max_by_key(|e| {
+            (
+                e.get("pass").and_then(|p| p.as_u64()).unwrap_or(0),
+                e.get("offset").and_then(|p| p.as_u64()).unwrap_or(0),
+            )
+        })?;
+    let version = e.get("version")?.as_u64()?;
+    let pass = e.get("pass").and_then(|p| p.as_u64()).unwrap_or(0);
+    let rows = (pass == 0)
+        .then(|| e.get("offset").and_then(|o| o.as_u64()))
+        .flatten();
+    Some(ReadPosition { version, rows })
+}
+
+/// System tables get `_id` and `_pos` like every table (design §1 rule 1).
+async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &str) -> Result<()> {
+    let id = match name {
+        "jobs" | "calls" => "id",
+        "ops" => "name || ':' || op_key",
+        "workers" => "name || ':' || process",
+        "recipes" => {
+            "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
+        }
+        "errors" => "_id",
+        _ => "CAST(row_number() OVER () AS VARCHAR)",
+    };
+    let id = if name == "errors" {
+        String::new()
+    } else {
+        format!(", {id} AS _id")
+    };
+    let df = ctx
+        .sql(&format!(
+            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1, 'UInt64')) AS _pos FROM \"{raw}\""
+        ))
+        .await
+        .map_err(derr)?;
+    ctx.register_table(full, df.into_view()).map_err(derr)?;
+    Ok(())
+}
+
+/// Carry `__fg_pos` up through every projection, so each output row holds the position of
+/// the driving row it came from.
+fn carry_positions(plan: LogicalPlan) -> Result<LogicalPlan> {
+    plan.transform_up(|node| match node {
+        LogicalPlan::Projection(p) => {
+            let has = p.schema.fields().iter().any(|f| f.name() == POS_CARRY);
+            let source = p
+                .input
+                .schema()
+                .iter()
+                .find(|(_, f)| f.name() == POS_CARRY)
+                .map(|(q, f)| Column::new(q.cloned(), f.name()));
+            match (has, source) {
+                (false, Some(c)) => {
+                    let mut exprs = p.expr.clone();
+                    exprs.push(Expr::Column(c).alias(POS_CARRY));
+                    Ok(Transformed::yes(LogicalPlan::Projection(
+                        Projection::try_new(exprs, p.input.clone())?,
+                    )))
+                }
+                _ => Ok(Transformed::no(LogicalPlan::Projection(p))),
+            }
+        }
+        other => Ok(Transformed::yes(other.recompute_schema()?)),
+    })
+    .map(|t| t.data)
+    .map_err(derr)
+}
+
+fn register_memory(
+    ctx: &SessionContext,
+    name: &str,
+    batches: &[RecordBatch],
+    carry: bool,
+) -> Result<()> {
+    let schema = match batches.first() {
+        Some(b) => b.schema(),
+        None => Arc::new(Schema::new(system_fields())),
+    };
+    let mem = MemTable::try_new(schema.clone(), vec![batches.to_vec()]).map_err(derr)?;
+    let df = ctx.read_table(Arc::new(mem)).map_err(derr)?;
+    let mut exprs: Vec<Expr> = schema
+        .fields()
+        .iter()
+        .filter(|f| !is_internal(f.name()))
+        .map(|f| col(format!("\"{}\"", f.name())))
+        .collect();
+    if carry && schema.field_with_name("_pos").is_ok() {
+        exprs.push(col("_pos").alias(POS_CARRY));
+    }
+    let view = df.select(exprs).map_err(derr)?.into_view();
+    ctx.register_table(name, view).map_err(derr)?;
+    Ok(())
+}
+
 /// Recipe version of a column whose recipe was removed (`del t["c"]`).
 pub const DELETED: &str = "deleted-";
 
@@ -279,14 +568,29 @@ fn register_dataset(
     name: &str,
     ds: &Dataset,
     recipes: Option<(&str, &HashMap<String, String>)>,
+    carry: bool,
+    only: Option<&[String]>,
+    rows: Option<u64>,
 ) -> Result<()> {
-    let df = ctx
+    let mut df = ctx
         .read_table(Arc::new(LanceTableProvider::new(
             Arc::new(ds.clone()),
             false,
             false,
         )))
         .map_err(derr)?;
+    if let Some(ids) = only {
+        df = df
+            .filter(col("_id").in_list(ids.iter().map(|i| lit(i.as_str())).collect(), false))
+            .map_err(derr)?;
+    }
+    if let Some(n) = rows {
+        df = df
+            .sort(vec![col("_pos").sort(true, false)])
+            .map_err(derr)?
+            .limit(0, Some(n as usize))
+            .map_err(derr)?;
+    }
     let schema = df.schema().clone();
     let names: HashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let mut exprs = Vec::new();
@@ -325,6 +629,9 @@ fn register_dataset(
                 exprs.push(lit(datafusion::common::ScalarValue::Null).alias(c));
             }
         }
+    }
+    if carry {
+        exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
     ctx.register_table(name, view).map_err(derr)?;
@@ -464,7 +771,7 @@ fn add_exclude(ex: &mut Option<ExcludeSelectItem>, hidden: &[Ident]) {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+    use arrow::array::{ArrayRef, Int64Array};
     use fg_tables::{SystemColumns, with_system_columns};
     use futures::TryStreamExt;
 

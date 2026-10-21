@@ -193,8 +193,15 @@ impl NodeRuntime {
                 }
                 NodeKind::View { .. } => {
                     let stage = view::ViewStage::new(&ctx, &index, node)?;
+                    let mut edges = Vec::new();
+                    for t in view::streams(&index, &plan, node)? {
+                        let rx = consumer_in
+                            .remove(&format!("{id}<{t}"))
+                            .ok_or_else(|| Error::Planning(format!("{id} has no input {t}")))?;
+                        edges.push((t, rx));
+                    }
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, out).await });
+                    set.spawn(async move { stage.run(ctx2, edges, out).await });
                 }
                 NodeKind::Graph { .. } => {}
             }
@@ -280,6 +287,15 @@ impl Wiring {
                     .ok_or_else(|| Error::Planning(format!("column node {id} has no table")))?;
                 w.tables.insert(t.clone());
                 w.columns.entry(t).or_default().push(id.clone());
+            }
+            if let NodeKind::View { .. } = &node.kind {
+                for t in view::streams(index, plan, node)? {
+                    w.tables.insert(t.clone());
+                    let c = w.consumers.entry(t).or_default();
+                    if !c.contains(id) {
+                        c.push(id.clone());
+                    }
+                }
             }
             for input in index.inputs(node) {
                 if !index.has_table(&input.table) {

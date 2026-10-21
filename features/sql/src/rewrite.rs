@@ -113,7 +113,7 @@ pub fn versioned_name(table: &str, version: &VersionRef) -> String {
 /// Rewrite `<table> FOR VERSION AS OF <ref>` into a quoted relation name; returns the
 /// rewritten SQL and every (table, version) it names.
 pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)> {
-    let toks = tokens(sql)?;
+    let toks = quote_external(tokens(sql)?);
     let mut out: Vec<String> = Vec::with_capacity(toks.len());
     let mut found = Vec::new();
     let mut i = 0;
@@ -169,8 +169,49 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
     Ok((out.concat(), found))
 }
 
-/// Relation names a query reads (after rewrites), best effort from tokens following
-/// FROM/JOIN. Used to find a view's inputs.
+/// External table names (`iceberg.db.events`, `delta."<path>"`) after FROM/JOIN become one
+/// quoted identifier, the name the engine registers them under.
+fn quote_external(toks: Vec<Token>) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::with_capacity(toks.len());
+    let mut i = 0;
+    while i < toks.len() {
+        let after_from = out
+            .iter()
+            .rev()
+            .find(|t| !matches!(t, Token::Whitespace(_)))
+            .is_some_and(|t| is_kw(Some(t), Keyword::FROM) || is_kw(Some(t), Keyword::JOIN));
+        let external = matches!(&toks[i], Token::Word(w) if w.quote_style.is_none()
+            && crate::external::parse_external(&format!("{}.x", w.value)).is_some())
+            && matches!(toks.get(i + 1), Some(Token::Period));
+        if after_from && external {
+            let mut name = String::new();
+            let mut j = i;
+            loop {
+                match toks.get(j) {
+                    Some(Token::Word(w)) if name.is_empty() || name.ends_with('.') => {
+                        name.push_str(&w.value)
+                    }
+                    Some(Token::Period) if !name.ends_with('.') => name.push('.'),
+                    _ => break,
+                }
+                j += 1;
+            }
+            out.push(Token::Word(Word {
+                value: name,
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            }));
+            i = j;
+            continue;
+        }
+        out.push(toks[i].clone());
+        i += 1;
+    }
+    out
+}
+
+/// Project tables a query reads, best effort from tokens following FROM/JOIN, without
+/// version suffixes or external tables. Used to find a view's inputs.
 pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
     let (sql, _) = rewrite_versions(sql)?;
     let toks = tokens(&sql)?;
@@ -194,8 +235,13 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
                 }
                 j += 1;
             }
-            if !name.is_empty() && !name.ends_with('.') && !names.contains(&name) {
-                names.push(name);
+            let base = name.split("@@").next().unwrap_or_default().to_string();
+            if !base.is_empty()
+                && !base.ends_with('.')
+                && crate::external::parse_external(&base).is_none()
+                && !names.contains(&base)
+            {
+                names.push(base);
             }
             i = j;
             continue;
@@ -239,11 +285,25 @@ mod tests {
         let (sql, _) =
             rewrite_versions("select * from iceberg.db.events for version as of 8812").unwrap();
         assert_eq!(sql, "select * from \"iceberg.db.events@@8812\"");
+        let (sql, found) = rewrite_versions(
+            "SELECT a FROM delta.\"/d/t\" JOIN parquet.\"/p\" FOR VERSION AS OF 3 ON 1=1",
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT a FROM \"delta./d/t\" JOIN \"parquet./p@@3\" ON 1=1"
+        );
+        assert_eq!(
+            found,
+            vec![("parquet./p".to_string(), VersionRef::Snapshot(3))]
+        );
     }
 
     #[test]
     fn finds_inputs() {
         let t = referenced_tables("SELECT c._id FROM cut_parts c JOIN recordings r ON c._parent = r._id UNION ALL SELECT _id FROM fg.jobs").unwrap();
         assert_eq!(t, vec!["cut_parts", "recordings", "fg.jobs"]);
+        let t = referenced_tables("SELECT _id FROM t WHERE _id NOT IN (SELECT _id FROM t FOR VERSION AS OF 'job-1') UNION ALL SELECT id AS _id FROM iceberg.db.e FOR VERSION AS OF 2").unwrap();
+        assert_eq!(t, vec!["t"]);
     }
 }

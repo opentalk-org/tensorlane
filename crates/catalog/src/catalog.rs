@@ -4,7 +4,7 @@ use fg_core::{Error, Result};
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, Row};
 
-use crate::records::{CallRow, JobRow, OpRow, RecipeRow, TableRow, WorkerRow};
+use crate::records::{CallRow, JobRow, OpRow, RecipeRow, TableRow, ViewRow, WorkerRow};
 use crate::schema::MIGRATIONS;
 
 pub fn now_micros() -> i64 {
@@ -330,6 +330,81 @@ impl Catalog {
             return Err(Error::NotFound(format!("job {id}")));
         }
         Ok(())
+    }
+
+    /// Record that GC removed the versions of an unpinned job: reading them is `VersionGone`.
+    pub async fn mark_collected(&self, job: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO collected (project, job, time) VALUES ($1, $2, $3) ON CONFLICT (project, job) DO NOTHING",
+        )
+        .bind(&self.project)
+        .bind(job)
+        .bind(now_micros())
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn is_collected(&self, job: &str) -> Result<bool> {
+        let row = sqlx::query("SELECT job FROM collected WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(job)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(row.is_some())
+    }
+
+    // ── views ──────────────────────────────────────────────────────────────────
+
+    pub async fn define_view(&self, v: &ViewRow) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO views (project, name, sql, params, stored) VALUES ($1, $2, $3, $4, $5) \
+             ON CONFLICT (project, name) DO UPDATE SET sql = excluded.sql, params = excluded.params, stored = excluded.stored",
+        )
+        .bind(&self.project)
+        .bind(&v.name)
+        .bind(&v.sql)
+        .bind(&v.params)
+        .bind(i64::from(v.stored))
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn view(&self, name: &str) -> Result<Option<ViewRow>> {
+        let row = sqlx::query(
+            "SELECT name, sql, params, stored FROM views WHERE project = $1 AND name = $2",
+        )
+        .bind(&self.project)
+        .bind(name)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.map(|r| {
+            Ok(ViewRow {
+                name: r.try_get(0).map_err(err)?,
+                sql: r.try_get(1).map_err(err)?,
+                params: r.try_get(2).map_err(err)?,
+                stored: r.try_get::<i64, _>(3).map_err(err)? != 0,
+            })
+        })
+        .transpose()
+    }
+
+    /// The newest succeeded call of an op or view.
+    pub async fn last_succeeded_call(&self, op: &str) -> Result<Option<CallRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{CALL_SELECT} WHERE project = $1 AND op = $2 AND status = 'succeeded' ORDER BY started DESC LIMIT 1"
+        )))
+        .bind(&self.project)
+        .bind(op)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.as_ref().map(call_row).transpose()
     }
 
     pub async fn job(&self, id: &str) -> Result<Option<JobRow>> {

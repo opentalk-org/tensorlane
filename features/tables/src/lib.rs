@@ -3,6 +3,7 @@
 //! tables, and the reading contract.
 
 mod columns;
+mod diff;
 mod editable;
 mod schema;
 mod tables;
@@ -11,5 +12,6 @@ pub use columns::{
     HASH_COLUMN, KEY_COLUMN, SystemColumns, cursor_type, internal_key_column,
     internal_recipe_column, is_internal, pos_array, pos_type, system_fields, with_system_columns,
 };
+pub use diff::{RowHasher, VersionDiff, diff_versions};
 pub use schema::align_to_schema;
 pub use tables::{CellWrite, Tables};

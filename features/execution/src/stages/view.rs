@@ -1,130 +1,441 @@
-//! A SQL node (`p.view`). This stage runs the query once its inputs are complete and
-//! committed, then makes the view's table hold exactly the result; its key is hash(SQL,
-//! params, input versions), so an unchanged view over unchanged inputs is a hit.
-//! Row-local views streaming per batch are not implemented yet.
+//! A SQL node (`p.view`, design §3.7).
+//!
+//! - Row-local SQL over live inputs streams: each input batch runs through the query in
+//!   memory, joined with fixed inputs (lookups) and, for `_parent` joins between two live
+//!   inputs, with the parent's committed rows.
+//! - Set-based SQL, and views whose inputs are all fixed, run once their inputs are complete.
+//! - A stored view records, per run, its definition and the input versions it read. A later
+//!   run over changed inputs diffs those versions and re-joins only the changed `_id`s when
+//!   the query is monotone (no negation, no outer join, no union); otherwise it recomputes.
+//!
+//! Positions (§3.3): a row-local view inherits its driving input's `_pos`; `UNION ALL` and
+//! unordered set-based views number rows in commit order; `ORDER BY` numbers them in order.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, RecordBatch};
+use arrow::compute::concat_batches;
 use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
-use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, Progress};
-use fg_sql::{Params, Snapshot};
-use fg_tables::{HASH_COLUMN, SystemColumns, with_system_columns};
+use fg_protocol::{CallRecord, CallStatus, JobPlan, NodeKind, NodeSpec, Progress};
+use fg_sql::{Arm, POS_CARRY, Params, Snapshot, ViewShape, bind, classify, rewrite_versions};
+use fg_system::ErrorEvent;
+use fg_tables::{HASH_COLUMN, SystemColumns, diff_versions, pos_array, with_system_columns};
 use futures::{StreamExt, TryStreamExt};
 
-use crate::edge::{Msg, Sender};
+use super::fg_catalog_now;
+use crate::commit::Write;
+use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{is_user_column, set_column, str_array, strings};
+use crate::util::{is_user_column, positions, quote, set_column, str_array, strings};
+
+/// Memory a replay sort may use before it spills to disk.
+const SORT_MEMORY: usize = 256 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Positions {
+    Inherit,
+    Sequence,
+    Ordered,
+}
+
+/// What a stored view's run recorded, for the next run to diff against.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Record {
+    def: String,
+    inputs: BTreeMap<String, u64>,
+}
 
 pub struct ViewStage {
     name: String,
+    /// The query with parameters bound: the SQL text stays fixed, values enter the key.
     sql: String,
-    params: serde_json::Map<String, serde_json::Value>,
+    def: Key,
     store: bool,
     inputs: Vec<String>,
+    shape: ViewShape,
+    positions: Positions,
+    reads_system: bool,
+}
+
+/// Inputs of a view that are live in this job (listed producers, listed editable tables).
+fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTreeSet<String> {
+    inputs
+        .iter()
+        .filter(|t| {
+            plan.live_tables.contains(*t)
+                || index
+                    .producer(t)
+                    .is_some_and(|p| plan.listed.contains(&p.id))
+        })
+        .cloned()
+        .collect()
+}
+
+fn bound_sql(node: &NodeSpec) -> Result<(String, bool, Vec<String>)> {
+    let NodeKind::View {
+        sql,
+        params,
+        store,
+        inputs,
+    } = &node.kind
+    else {
+        return Err(Error::Planning(format!("{} is not a view", node.id)));
+    };
+    let params = if params.is_empty() {
+        Params::None
+    } else {
+        Params::Named(params.clone().into_iter().collect())
+    };
+    Ok((bind(sql, &params)?, *store, inputs.clone()))
+}
+
+/// The live inputs a view reads row by row in this job: each gets an edge.
+pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
+    let (sql, _, inputs) = bound_sql(node)?;
+    let (rewritten, _) = rewrite_versions(&sql)?;
+    let shape = classify(&rewritten, &live_inputs(index, plan, &inputs))?;
+    let mut out: Vec<String> = Vec::new();
+    if let ViewShape::RowLocal { arms, .. } = &shape {
+        for s in arms.iter().filter_map(|a| a.stream.clone()) {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+    }
+    Ok(out)
 }
 
 impl ViewStage {
-    pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<ViewStage> {
-        let NodeKind::View {
-            sql,
-            params,
-            store,
-            inputs,
-        } = &node.kind
-        else {
-            return Err(Error::Planning(format!("{} is not a view", node.id)));
-        };
+    pub fn new(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<ViewStage> {
+        let (sql, store, inputs) = bound_sql(node)?;
         let name = index
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("view {} has no name", node.id)))?;
+        let (rewritten, _) = rewrite_versions(&sql)?;
+        let shape = classify(&rewritten, &live_inputs(index, &ctx.plan, &inputs))?;
+        let positions = match &shape {
+            ViewShape::RowLocal { union: false, .. } => Positions::Inherit,
+            ViewShape::RowLocal { union: true, .. } => Positions::Sequence,
+            ViewShape::SetBased { reason } if reason == "ORDER BY" => Positions::Ordered,
+            ViewShape::SetBased { .. } => Positions::Sequence,
+        };
+        let mut def = Hasher::new("fg-view-def");
+        def.field(sql.as_bytes());
         Ok(ViewStage {
             name: name.to_string(),
-            sql: sql.clone(),
-            params: params.clone().into_iter().collect(),
-            store: *store,
-            inputs: inputs.clone(),
+            def: def.finish(),
+            sql,
+            store,
+            reads_system: inputs.iter().any(|t| t.starts_with("fg.")),
+            inputs: inputs
+                .into_iter()
+                .filter(|t| !t.starts_with("fg."))
+                .collect(),
+            shape,
+            positions,
         })
     }
 
-    pub async fn run(self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
-        let mut snap = Snapshot::default();
-        let mut key = Hasher::new("fg-view");
-        key.field(self.sql.as_bytes()).field(
-            serde_json::Value::Object(self.params.clone())
-                .to_string()
-                .as_bytes(),
-        );
+    pub async fn run(
+        self,
+        ctx: Arc<Ctx>,
+        edges: Vec<(String, Receiver)>,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let r = if edges.is_empty() {
+            self.run_whole(&ctx, out).await
+        } else {
+            self.run_streaming(&ctx, edges, out).await
+        };
+        if let Err(Error::Sql(msg)) = &r {
+            ctx.system.error(ErrorEvent {
+                job: ctx.job_id.clone(),
+                op: self.name.clone(),
+                call: None,
+                row_id: None,
+                attempt: 1,
+                error_type: "SqlError".into(),
+                message: msg.clone(),
+                traceback: String::new(),
+                time: fg_catalog_now(),
+            });
+            ctx.system.flush().await?;
+        }
+        r
+    }
+
+    fn arms(&self) -> Vec<Arm> {
+        match &self.shape {
+            ViewShape::RowLocal { arms, .. } => arms.clone(),
+            ViewShape::SetBased { .. } => vec![],
+        }
+    }
+
+    /// Versions of the inputs as they are now: fixed ones from the plan, live ones latest.
+    async fn input_versions(&self, ctx: &Ctx) -> Result<BTreeMap<String, u64>> {
+        let mut v = BTreeMap::new();
         for t in &self.inputs {
-            ctx.wait_done(t).await?;
-            let v = match ctx.plan.fixed.get(t) {
-                Some(v) => {
-                    snap.versions.insert(t.clone(), *v);
-                    *v
-                }
+            let version = match ctx.plan.fixed.get(t) {
+                Some(f) => *f,
                 None => ctx.tables.latest_version(t).await?.unwrap_or(0),
             };
+            v.insert(t.clone(), version);
+        }
+        Ok(v)
+    }
+
+    fn snapshot(&self, ctx: &Ctx, versions: &BTreeMap<String, u64>) -> Snapshot {
+        Snapshot {
+            versions: versions
+                .iter()
+                .filter(|(_, v)| **v > 0)
+                .map(|(t, v)| (t.clone(), *v))
+                .collect(),
+            recipes: Some(
+                ctx.plan
+                    .recipes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn key(&self, versions: &BTreeMap<String, u64>) -> Key {
+        let mut key = Hasher::new("fg-view");
+        key.field(&self.def.0);
+        for (t, v) in versions {
             key.field(t.as_bytes()).field(&v.to_le_bytes());
         }
-        let key: Key = key.finish();
-        if self.store
-            && !ctx.refresh(&self.name)
-            && let Some(prev) = ctx.control.find_call(key).await?
-            && prev.status == CallStatus::Succeeded
-            && let Some(ds) = ctx.tables.latest(&self.name).await?
-        {
-            if let Some(o) = &out {
-                let mut s = ctx
-                    .tables
-                    .scan_stream(&ds, None, None, ctx.config.batch_rows)
-                    .await?;
-                while let Some(b) = s.next().await {
-                    o.send(Msg {
-                        batch: b.map_err(Error::storage)?,
-                        fresh: false,
-                    })
-                    .await?;
-                }
-            }
-            return Ok(());
+        if self.reads_system {
+            // System tables have no versions: such a view never hits.
+            key.field(new_call_id().as_bytes());
         }
-        let params = if self.params.is_empty() {
-            Params::None
-        } else {
-            Params::Named(self.params.clone())
+        key.finish()
+    }
+
+    async fn previous(&self, ctx: &Ctx) -> Result<Option<Record>> {
+        if !self.store {
+            return Ok(None);
+        }
+        let Some(call) = ctx.sql.catalog().last_succeeded_call(&self.name).await? else {
+            return Ok(None);
         };
-        let result: Vec<RecordBatch> = ctx
-            .sql
-            .query(&self.sql, &params, &snap)
+        Ok(call
+            .cursor
+            .and_then(|c| serde_json::from_str::<Record>(&c).ok())
+            .filter(|r| r.def == self.def.to_hex()))
+    }
+
+    async fn query(&self, ctx: &Ctx, sql: &str, snap: &Snapshot) -> Result<Vec<RecordBatch>> {
+        ctx.sql
+            .query(sql, &Params::None, snap)
             .await?
             .try_collect()
             .await
-            .map_err(Error::sql)?;
-        let mut seen = HashSet::new();
+            .map_err(Error::sql)
+    }
+
+    /// Query results → view rows: `_id` checked, system columns, positions and row hash.
+    async fn finish_rows(
+        &self,
+        ctx: &Ctx,
+        out: Vec<RecordBatch>,
+        next: &mut u64,
+    ) -> Result<Vec<RecordBatch>> {
         let mut rows = Vec::new();
-        let mut pos = 0u64;
-        for b in result {
+        for b in out {
             if b.num_rows() == 0 {
                 continue;
             }
-            let ids: Vec<String> = match b.column_by_name("_id") {
-                Some(_) => strings(&b, "_id")
-                    .into_iter()
-                    .map(|s| {
-                        s.ok_or_else(|| Error::Sql(format!("view {}: _id is NULL", self.name)))
-                    })
-                    .collect::<Result<_>>()?,
-                None => {
+            if b.column_by_name("_id").is_none() {
+                return Err(Error::Sql(format!(
+                    "view {} must select a unique _id",
+                    self.name
+                )));
+            }
+            let ids: Vec<String> = strings(&b, "_id")
+                .into_iter()
+                .map(|s| s.ok_or_else(|| Error::Sql(format!("view {}: _id is NULL", self.name))))
+                .collect::<Result<_>>()?;
+            let mut seen = HashSet::with_capacity(ids.len());
+            for id in &ids {
+                if !seen.insert(id.as_str()) {
                     return Err(Error::Sql(format!(
-                        "view {} must select a unique _id",
+                        "view {}: duplicate _id {id:?}",
                         self.name
                     )));
                 }
+            }
+            let carried = b.column_by_name(POS_CARRY).map(|_| {
+                positions(
+                    &RecordBatch::try_from_iter([(
+                        "_pos",
+                        b.column_by_name(POS_CARRY).unwrap().clone(),
+                    )])
+                    .expect("one column"),
+                )
+            });
+            let pos: Vec<Vec<u64>> = match (self.positions, carried) {
+                (Positions::Inherit, Some(p)) => p,
+                (Positions::Ordered, _) => {
+                    let p = (0..ids.len() as u64).map(|i| vec![*next + i]).collect();
+                    *next += ids.len() as u64;
+                    p
+                }
+                _ => {
+                    let start = ctx
+                        .sql
+                        .catalog()
+                        .reserve_positions(&self.name, ids.len() as i64)
+                        .await? as u64;
+                    (0..ids.len() as u64).map(|i| vec![start + i]).collect()
+                }
             };
-            for id in &ids {
+            let keep: Vec<usize> = (0..b.num_columns())
+                .filter(|i| is_user_column(b.schema().field(*i).name()))
+                .collect();
+            let user = b.project(&keep).map_err(Error::storage)?;
+            let mut hashed = user.columns().to_vec();
+            if self.positions == Positions::Ordered {
+                hashed.push(pos_array(pos.clone()));
+            }
+            let hashes = hash_row_values(&hashed, user.num_rows());
+            let r = with_system_columns(
+                SystemColumns {
+                    ids,
+                    positions: pos,
+                    job: Some(ctx.job_id.clone()),
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )?;
+            rows.push(set_column(
+                &r,
+                HASH_COLUMN,
+                str_array(hashes.iter().map(|h| Some(h.to_hex())).collect()),
+                Default::default(),
+            )?);
+        }
+        Ok(rows)
+    }
+
+    async fn record(&self, ctx: &Ctx, versions: BTreeMap<String, u64>, rows: u64) -> Result<()> {
+        if !self.store {
+            return Ok(());
+        }
+        let cursor = serde_json::to_string(&Record {
+            def: self.def.to_hex(),
+            inputs: versions.clone(),
+        })
+        .map_err(Error::storage)?;
+        ctx.control
+            .record_call(CallRecord {
+                id: new_call_id(),
+                job_id: ctx.job_id.clone(),
+                op: self.name.clone(),
+                call_key: self.key(&versions),
+                table: Some(self.name.clone()),
+                status: CallStatus::Succeeded,
+                rows_out: rows,
+                result_blob: None,
+                cursor: Some(cursor),
+            })
+            .await
+    }
+
+    /// Send the committed rows downstream in `_pos` order; batches holding a changed row are
+    /// fresh (`None`: every row changed).
+    async fn emit_committed(
+        &self,
+        ctx: &Ctx,
+        out: &Option<Sender>,
+        changed: Option<&HashSet<String>>,
+    ) -> Result<u64> {
+        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+            return Ok(0);
+        };
+        let mut n = 0u64;
+        let mut s = ctx.sql.ordered(&ds, SORT_MEMORY).await?;
+        while let Some(b) = s.next().await {
+            let b = b.map_err(Error::sql)?;
+            n += b.num_rows() as u64;
+            if let Some(o) = out {
+                let fresh = match changed {
+                    None => true,
+                    Some(c) => strings(&b, "_id")
+                        .iter()
+                        .any(|id| id.as_ref().is_some_and(|id| c.contains(id))),
+                };
+                o.send(Msg { batch: b, fresh }).await?;
+            }
+        }
+        Ok(n)
+    }
+
+    fn progress(&self, ctx: &Ctx, rows_in: u64, done: u64, cached: u64) {
+        ctx.control.progress(
+            &ctx.job_id,
+            &self.name,
+            Progress {
+                rows_in,
+                done,
+                cached,
+                failed: 0,
+            },
+        );
+    }
+
+    async fn run_whole(&self, ctx: &Arc<Ctx>, out: Option<Sender>) -> Result<()> {
+        for t in &self.inputs {
+            ctx.wait_done(t).await?;
+        }
+        let versions = self.input_versions(ctx).await?;
+        let key = self.key(&versions);
+        let refresh = ctx.refresh(&self.name);
+        if self.store
+            && !refresh
+            && let Some(prev) = ctx.control.find_call(key).await?
+            && prev.status == CallStatus::Succeeded
+            && ctx.tables.latest(&self.name).await?.is_some()
+        {
+            let n = self
+                .emit_committed(ctx, &out, Some(&HashSet::new()))
+                .await?;
+            self.progress(ctx, n, 0, n);
+            return Ok(());
+        }
+        let snap = self.snapshot(ctx, &versions);
+        let previous = if refresh {
+            None
+        } else {
+            self.previous(ctx).await?
+        };
+        if let Some(prev) = previous
+            && let Some(changed) = self.maintain(ctx, &prev, &versions).await?
+        {
+            let n = self.emit_committed(ctx, &out, Some(&changed)).await?;
+            self.progress(
+                ctx,
+                changed.len() as u64,
+                changed.len() as u64,
+                n.saturating_sub(changed.len() as u64),
+            );
+            return self.record(ctx, versions, n).await;
+        }
+
+        // Full computation.
+        let mut next = 0u64;
+        let result = self.query(ctx, &self.sql, &snap).await?;
+        let rows = self.finish_rows(ctx, result, &mut next).await?;
+        let mut seen = HashSet::new();
+        for r in &rows {
+            for id in strings(r, "_id").into_iter().flatten() {
                 if !seen.insert(id.clone()) {
                     return Err(Error::Sql(format!(
                         "view {}: duplicate _id {id:?}",
@@ -132,77 +443,356 @@ impl ViewStage {
                     )));
                 }
             }
-            let keep: Vec<usize> = (0..b.num_columns())
-                .filter(|i| is_user_column(b.schema().field(*i).name()))
-                .collect();
-            let user = b.project(&keep).map_err(Error::storage)?;
-            let positions = (0..ids.len() as u64).map(|i| vec![pos + i]).collect();
-            pos += ids.len() as u64;
-            let mut r = with_system_columns(
-                SystemColumns {
-                    ids,
-                    positions,
-                    job: Some(ctx.job_id.clone()),
-                    parents: None,
-                    call: None,
-                },
-                &user,
-            )?;
-            let hashes = hash_row_values(user.columns(), user.num_rows());
-            r = set_column(
-                &r,
-                HASH_COLUMN,
-                str_array(hashes.iter().map(|h| Some(h.to_hex())).collect()),
-                Default::default(),
-            )?;
-            rows.push(r);
         }
-        if self.store {
-            ctx.sink(&self.name).flush().await?;
-            ctx.tables.replace_rows(&self.name, rows.clone()).await?;
-            if let Some(v) = ctx.tables.latest_version(&self.name).await? {
-                ctx.control
-                    .committed(fg_protocol::CommitRecord {
-                        job_id: ctx.job_id.clone(),
-                        table: self.name.clone(),
-                        lance_version: v,
-                        rows: pos,
+        let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
+        if !self.store {
+            if let Some(o) = &out {
+                for r in rows {
+                    o.send(Msg {
+                        batch: r,
+                        fresh: true,
                     })
                     .await?;
+                }
             }
+            self.progress(ctx, total, total, 0);
+            return Ok(());
+        }
+        let before = ctx.tables.latest(&self.name).await?;
+        ctx.sink(&self.name).flush().await?;
+        if let Some(v) = ctx.tables.replace_rows(&self.name, rows).await? {
             ctx.control
-                .record_call(CallRecord {
-                    id: new_call_id(),
+                .committed(fg_protocol::CommitRecord {
                     job_id: ctx.job_id.clone(),
-                    op: self.name.clone(),
-                    call_key: key,
-                    table: Some(self.name.clone()),
-                    status: CallStatus::Succeeded,
-                    rows_out: pos,
-                    result_blob: None,
-                    cursor: None,
+                    table: self.name.clone(),
+                    lance_version: v,
+                    rows: total,
                 })
                 .await?;
         }
-        ctx.control.progress(
-            &ctx.job_id,
-            &self.name,
-            Progress {
-                rows_in: pos,
-                done: pos,
-                cached: 0,
-                failed: 0,
-            },
-        );
-        if let Some(o) = &out {
-            for r in rows {
-                o.send(Msg {
-                    batch: r,
-                    fresh: true,
-                })
-                .await?;
+        let changed = match (before, ctx.tables.latest(&self.name).await?) {
+            (Some(old), Some(new)) => {
+                let d = diff_versions(&old, &new, hash_row_values).await?;
+                Some(d.ids().cloned().collect::<HashSet<String>>())
+            }
+            _ => None,
+        };
+        let n_changed = changed.as_ref().map(|c| c.len() as u64).unwrap_or(total);
+        self.emit_committed(ctx, &out, changed.as_ref()).await?;
+        self.progress(ctx, total, n_changed, total.saturating_sub(n_changed));
+        self.record(ctx, versions, total).await
+    }
+
+    /// Bring a stored view up to date from the diffs of its inputs since the last run.
+    /// Returns the `_id`s of view rows that changed, or `None` when the query cannot be
+    /// maintained this way (then it is recomputed).
+    async fn maintain(
+        &self,
+        ctx: &Arc<Ctx>,
+        prev: &Record,
+        versions: &BTreeMap<String, u64>,
+    ) -> Result<Option<HashSet<String>>> {
+        let ViewShape::RowLocal {
+            arms,
+            union: false,
+            monotone: true,
+        } = &self.shape
+        else {
+            return Ok(None);
+        };
+        if self.reads_system
+            || ctx.tables.latest(&self.name).await?.is_none()
+            || self.inputs.iter().any(|t| !prev.inputs.contains_key(t))
+        {
+            return Ok(None);
+        }
+        let driving = arms.first().and_then(|a| a.driving.clone());
+        let new_snap = Snapshot {
+            driving: driving.clone(),
+            ..self.snapshot(ctx, versions)
+        };
+        let old_snap = self.snapshot(ctx, &prev.inputs);
+        let mut upserts: Vec<RecordBatch> = Vec::new();
+        let mut produced: HashSet<String> = HashSet::new();
+        let mut before: HashSet<String> = HashSet::new();
+        let mut next = 0u64;
+        for t in &self.inputs {
+            let (old_v, new_v) = (prev.inputs[t], versions[t]);
+            if old_v == new_v {
+                continue;
+            }
+            if old_v == 0 || new_v == 0 {
+                return Ok(None);
+            }
+            let (Ok(old), Ok(new)) = (ctx.tables.at(t, old_v).await, ctx.tables.at(t, new_v).await)
+            else {
+                return Ok(None);
+            };
+            let diff = diff_versions(&old, &new, hash_row_values).await?;
+            if diff.is_empty() {
+                continue;
+            }
+            let ids: Vec<String> = diff.ids().cloned().collect();
+            let mut snap = new_snap.clone();
+            snap.only.insert(t.clone(), ids.clone());
+            let out = self.query(ctx, &self.sql, &snap).await?;
+            for r in self.finish_rows(ctx, out, &mut next).await? {
+                produced.extend(strings(&r, "_id").into_iter().flatten());
+                upserts.push(r);
+            }
+            let mut snap = old_snap.clone();
+            snap.only.insert(t.clone(), ids);
+            for b in self.query(ctx, &self.sql, &snap).await? {
+                before.extend(strings(&b, "_id").into_iter().flatten());
             }
         }
-        Ok(())
+        let gone: Vec<String> = before.difference(&produced).cloned().collect();
+        let sink = ctx.sink(&self.name);
+        for r in upserts {
+            sink.write(Write::Sync(r)).await?;
+        }
+        for chunk in gone.chunks(1000) {
+            let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
+            sink.write(Write::Delete(format!("_id IN ({})", list.join(", "))))
+                .await?;
+        }
+        sink.flush().await?;
+        produced.extend(gone);
+        Ok(Some(produced))
+    }
+
+    async fn run_streaming(
+        &self,
+        ctx: &Arc<Ctx>,
+        edges: Vec<(String, Receiver)>,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let arms = self.arms();
+        let fixed = ctx
+            .plan
+            .fixed
+            .iter()
+            .map(|(t, v)| (t.clone(), *v))
+            .collect();
+        let base = self.snapshot(ctx, &fixed);
+        let changed_def = !self.store
+            || ctx.refresh(&self.name)
+            || self.previous(ctx).await?.is_none()
+            || ctx.tables.latest(&self.name).await?.is_none();
+        let sink = self.store.then(|| ctx.sink(&self.name));
+        let mut next = 0u64;
+        let (mut rows_in, mut written, mut total) = (0u64, 0u64, 0u64);
+
+        // Arms over fixed inputs only run once.
+        for arm in arms.iter().filter(|a| a.stream.is_none()) {
+            let snap = Snapshot {
+                driving: arm.driving.clone(),
+                ..base.clone()
+            };
+            let out_rows = self.query(ctx, &arm.sql, &snap).await?;
+            for r in self.finish_rows(ctx, out_rows, &mut next).await? {
+                total += r.num_rows() as u64;
+                if let Some(s) = &sink
+                    && changed_def
+                {
+                    written += r.num_rows() as u64;
+                    s.write(Write::Sync(r.clone())).await?;
+                }
+                if let Some(o) = &out {
+                    o.send(Msg {
+                        batch: r,
+                        fresh: changed_def,
+                    })
+                    .await?;
+                }
+            }
+        }
+
+        let streams = edges.into_iter().map(|(name, rx)| {
+            futures::stream::unfold((name, rx), |(name, mut rx)| async move {
+                match rx.recv().await {
+                    Ok(Some(m)) => Some((Ok((name.clone(), m)), (name, rx))),
+                    Ok(None) => None,
+                    Err(e) => Some((Err(e), (name, rx))),
+                }
+            })
+            .boxed()
+        });
+        let mut merged = futures::stream::select_all(streams);
+        while let Some(item) = merged.next().await {
+            let (input, msg) = item?;
+            ctx.check_cancelled()?;
+            rows_in += msg.batch.num_rows() as u64;
+            for arm in arms
+                .iter()
+                .filter(|a| a.stream.as_deref() == Some(input.as_str()))
+            {
+                for p in &arm.parents {
+                    if ctx.has_sink(p) {
+                        ctx.sink(p).flush().await?;
+                    }
+                }
+                let mut snap = Snapshot {
+                    driving: Some(input.clone()),
+                    ..base.clone()
+                };
+                for p in &arm.parents {
+                    snap.versions.remove(p);
+                }
+                snap.memory.insert(input.clone(), vec![msg.batch.clone()]);
+                let out_rows = self.query(ctx, &arm.sql, &snap).await?;
+                let fresh = msg.fresh || changed_def;
+                for r in self.finish_rows(ctx, out_rows, &mut next).await? {
+                    total += r.num_rows() as u64;
+                    let r = match &sink {
+                        Some(s) if fresh => {
+                            written += r.num_rows() as u64;
+                            s.write(Write::Sync(r.clone())).await?;
+                            r
+                        }
+                        Some(_) => self.committed_rows(ctx, &r).await?,
+                        None => r,
+                    };
+                    if let Some(o) = &out
+                        && r.num_rows() > 0
+                    {
+                        o.send(Msg { batch: r, fresh }).await?;
+                    }
+                }
+            }
+        }
+        if let Some(s) = &sink {
+            s.flush().await?;
+            self.reconcile(ctx).await?;
+        }
+        self.progress(ctx, rows_in, written, total.saturating_sub(written));
+        let versions = self.input_versions(ctx).await?;
+        self.record(ctx, versions, total).await
+    }
+
+    /// The committed rows (with the view's own computed columns and their keys) for the rows
+    /// a replayed batch produced, so downstream columns probe their stored cells.
+    async fn committed_rows(&self, ctx: &Ctx, rows: &RecordBatch) -> Result<RecordBatch> {
+        let Some(ds) = ctx.tables.latest(&self.name).await? else {
+            return Ok(rows.clone());
+        };
+        let has_columns = ds
+            .schema()
+            .fields
+            .iter()
+            .any(|f| f.name.starts_with("__fg_key_"));
+        if !has_columns {
+            return Ok(rows.clone());
+        }
+        let ids: Vec<String> = strings(rows, "_id")
+            .into_iter()
+            .flatten()
+            .map(|i| quote(&i))
+            .collect();
+        let found = ctx
+            .tables
+            .scan(
+                &ds,
+                None,
+                Some(&format!("_id IN ({})", ids.join(", "))),
+                ctx.config.batch_rows,
+            )
+            .await?;
+        if found.is_empty() {
+            return Ok(rows.clone());
+        }
+        let all = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
+        let at: HashMap<String, u32> = strings(&all, "_id")
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, id)| id.map(|id| (id, i as u32)))
+            .collect();
+        let order: Vec<u32> = strings(rows, "_id")
+            .into_iter()
+            .filter_map(|id| id.and_then(|id| at.get(&id).copied()))
+            .collect();
+        crate::util::take_rows(&all, &order)
+    }
+
+    /// After a streaming run: drop view rows whose source rows are gone, and reject duplicate
+    /// `_id`s, by comparing the view with its query over the inputs as they are now.
+    async fn reconcile(&self, ctx: &Arc<Ctx>) -> Result<()> {
+        let snap = self.snapshot(ctx, &self.input_versions(ctx).await?);
+        let counts = self
+            .query(
+                ctx,
+                &format!(
+                    "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM ({}) AS __fg_q",
+                    self.sql
+                ),
+                &snap,
+            )
+            .await?;
+        let b = counts
+            .first()
+            .ok_or_else(|| Error::Sql("count query returned nothing".into()))?;
+        let n = b
+            .column(0)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0);
+        let d = b
+            .column(1)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .value(0);
+        if n != d {
+            return Err(Error::Sql(format!(
+                "view {}: duplicate _id ({} rows, {} distinct _ids)",
+                self.name, n, d
+            )));
+        }
+        let have = match ctx.tables.latest(&self.name).await? {
+            Some(ds) => ds.count_rows(None).await.map_err(Error::storage)? as i64,
+            None => 0,
+        };
+        if have <= d {
+            return Ok(());
+        }
+        let stale = self
+            .query(
+                ctx,
+                &format!(
+                    "SELECT _id FROM {} WHERE _id NOT IN (SELECT _id FROM ({}) AS __fg_q)",
+                    quote_ident(&self.name),
+                    self.sql
+                ),
+                &snap,
+            )
+            .await?;
+        let ids: Vec<String> = stale
+            .iter()
+            .flat_map(|b| strings(b, "_id"))
+            .flatten()
+            .collect();
+        let sink = ctx.sink(&self.name);
+        for chunk in ids.chunks(1000) {
+            let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
+            sink.write(Write::Delete(format!("_id IN ({})", list.join(", "))))
+                .await?;
+        }
+        sink.flush().await
+    }
+}
+
+fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_round_trip() {
+        let r = Record {
+            def: "d".into(),
+            inputs: [("t".to_string(), 3)].into_iter().collect(),
+        };
+        let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.inputs["t"], 3);
     }
 }

@@ -29,6 +29,13 @@ arrow-array = "58"
 arrow-ipc = "58"
 datafusion = "54"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
+# The object_store DataFusion's file providers take (external Parquet/Delta/Iceberg tables).
+datafusion-object-store = { package = "object_store", version = "0.13", features = ["aws", "gcp"] }
+parquet = "58"
+bytes = "1"
+flate2 = "1"
+snap = "1"
+zstd = "0.13"
 tokio = { version = "1", features = ["full"] }
 blake3 = { version = "1", features = ["mmap"] }
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "any", "sqlite", "sqlite-bundled", "postgres"] }

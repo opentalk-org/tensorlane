@@ -293,6 +293,43 @@ impl Tables {
         Ok(Some(ds.version().version))
     }
 
+    /// Insert new rows and replace rows whose `__fg_hash` differs; identical rows are left
+    /// alone (they keep their `_job` and `_pos`). Returns the new version, if any.
+    pub async fn sync_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
+        let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
+        if batches.is_empty() {
+            return Ok(None);
+        }
+        if self.latest(table).await?.is_none() {
+            return self.append_rows(table, batches).await;
+        }
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        let mut ds = self.latest(table).await?.unwrap();
+        for b in &batches {
+            add_missing_columns(&mut ds, &b.schema()).await?;
+        }
+        let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
+        let aligned = batches
+            .iter()
+            .map(|b| align_to_schema(&drop_null_columns(b), &schema))
+            .collect::<Result<Vec<_>>>()?;
+        let before = ds.version().version;
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
+        builder
+            .when_matched(WhenMatched::UpdateIf(format!(
+                "source.{0} IS DISTINCT FROM target.{0}",
+                crate::HASH_COLUMN
+            )))
+            .when_not_matched(WhenNotMatched::InsertAll);
+        let job = builder.try_build().map_err(lerr)?;
+        let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
+        let (ds, stats) = job.execute_reader(reader).await.map_err(lerr)?;
+        let changed = stats.num_inserted_rows + stats.num_updated_rows + stats.num_deleted_rows > 0;
+        Ok((changed && ds.version().version != before).then(|| ds.version().version))
+    }
+
     /// Delete rows matching a Lance SQL predicate. Returns the new version if any row went.
     pub async fn delete(&self, table: &str, predicate: &str) -> Result<Option<u64>> {
         let lock = self.lock(table);
