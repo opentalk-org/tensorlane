@@ -1,0 +1,99 @@
+"""Code bundles (design §6): the project's own source, packed into a content-addressed
+tar archive that workers fetch by hash, plus the pickled call sites of a job. Both are
+built deterministically, so the same code gives the same hashes."""
+
+from __future__ import annotations
+
+import io
+import os
+import pathlib
+import socket
+import sys
+import tarfile
+from typing import Any
+
+import cloudpickle
+
+import fieldgraph
+
+SKIP_DIRS = {
+    ".git", ".venv", "venv", "target", "__pycache__", "node_modules", ".claude",
+    ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", "build",
+}
+KEEP_NAMES = {"pyproject.toml", "uv.lock"}
+KEEP_SUFFIXES = {".py", ".pyi"}
+
+
+def project_root() -> pathlib.Path:
+    """The client project: the nearest directory with a `pyproject.toml` above the script
+    (or the working directory), else the working directory itself."""
+    script = pathlib.Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    start = script.parent if script and script.suffix == ".py" else pathlib.Path.cwd()
+    for d in [start, *start.parents]:
+        if (d / "pyproject.toml").exists():
+            return d
+    return pathlib.Path.cwd()
+
+
+def pack(root: pathlib.Path) -> bytes:
+    """A reproducible tar of the project's Python source and lockfiles."""
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info"))
+        for f in sorted(filenames):
+            p = pathlib.Path(dirpath) / f
+            if f in KEEP_NAMES or p.suffix in KEEP_SUFFIXES:
+                files.append(p)
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for p in files:
+            data = p.read_bytes()
+            info = tarfile.TarInfo(p.relative_to(root).as_posix())
+            info.size, info.mtime, info.mode = len(data), 0, 0o644
+            tar.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def _import_paths(root: pathlib.Path) -> list[str]:
+    """The client's own `sys.path` entries: everything but the interpreter's libraries and
+    the directory holding fieldgraph itself. Workers on the client's host import from
+    them; elsewhere only those inside the project exist (in the bundle)."""
+    own = pathlib.Path(fieldgraph.__file__).resolve().parent.parent
+    system = {pathlib.Path(p).resolve() for p in (sys.prefix, sys.base_prefix, sys.exec_prefix)}
+    out = []
+    for e in sys.path:
+        p = pathlib.Path(e or ".").resolve()
+        if p == own or not p.is_dir() or any(p == s or s in p.parents for s in system):
+            continue
+        if str(p) not in out:
+            out.append(str(p))
+    if str(root) not in out:
+        out.append(str(root))
+    return out
+
+
+def code_ref(client: Any, nodes: dict[str, Any]) -> dict[str, Any]:
+    """Upload the bundle and the job's call sites; returns the run request's `code`."""
+    from fieldgraph.graph.refs import CallNode
+
+    root = project_root().resolve()
+    sites = {nid: n for nid, n in nodes.items() if isinstance(n, CallNode)}
+    return {
+        "bundle": client.put_blob_bytes(pack(root)),
+        "entry": client.put_blob_bytes(cloudpickle.dumps(_shippable(sites))),
+        "root": str(root),
+        "paths": _import_paths(root),
+        "host": os.environ.get("FG_HOST_ID") or socket.gethostname(),
+    }
+
+
+class _Site:
+    """A call site as a worker needs it: the op and its constant arguments."""
+
+    def __init__(self, op: Any, consts: dict[str, Any]):
+        self.op = op
+        self.consts = consts
+
+
+def _shippable(sites: dict[str, Any]) -> dict[str, _Site]:
+    return {nid: _Site(n.op, n.consts) for nid, n in sites.items()}

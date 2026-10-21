@@ -1,0 +1,1013 @@
+//! `fg node`: one node runtime per machine. It joins the coordinator, starts the worker
+//! processes placed on this machine (in its deployment mode) and restarts crashed ones,
+//! runs the jobs leased to it with `fg-execution`, and relays batches for peers whose
+//! jobs use workers placed here.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use fg_catalog::{Catalog, WorkerRow, now_micros};
+use fg_core::{Config, Error, Result};
+use fg_execution::{LogLine, NodeRuntime};
+use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, worker_specs};
+use fg_protocol::{
+    CallRecord, CodeRef, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
+    Resources, WorkerSpec,
+};
+use fg_sql::SqlEngine;
+use fg_store::Store;
+use fg_tables::Tables;
+use fg_transport::tls::{Identity, client_config, server_config};
+use fg_transport::{Address, Conn, Listener, Peer, dial};
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+
+use crate::launch::{Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_pod};
+use crate::pool::JobPool;
+use crate::{bundle, env};
+
+pub struct NodeOptions {
+    pub coordinator: Address,
+    pub mode: Mode,
+    /// This machine's host id: workers on the same host id use local transports.
+    pub host: String,
+    pub labels: Vec<String>,
+    /// Bind address of the data port peers dial (TCP with mutual TLS).
+    pub listen: String,
+    /// Sockets, unpacked bundles, spill files.
+    pub run_dir: PathBuf,
+    pub cache_root: PathBuf,
+    /// The Python with `fieldgraph` installed; workers without an env run it.
+    pub python: PathBuf,
+    pub ca_pem: String,
+    pub token: Option<String>,
+    pub resources: Resources,
+    pub config: Config,
+}
+
+/// One worker process slot: `index` of worker `worker` of `project` on this machine.
+pub(crate) struct Proc {
+    pub id: String,
+    pub project: String,
+    pub worker: String,
+    pub spec: Mutex<WorkerSpec>,
+    pub token: String,
+    pub pid: AtomicU32,
+    pub peer: Mutex<Option<Arc<Peer>>>,
+    pub busy: AtomicBool,
+    pub logs: Arc<Mutex<Vec<LogLine>>>,
+    /// Jobs this process received `Assign` for.
+    pub assigned: Mutex<HashSet<String>>,
+    /// Still wanted: a crash restarts it.
+    pub wanted: AtomicBool,
+    pub hand_started: bool,
+    /// The job whose batch runs now (a `Cancel` of it stops the process).
+    pub running: Mutex<Option<String>>,
+    /// The process's cgroup (`/sys/fs/cgroup` relative), read when it connects.
+    pub cgroup: Mutex<Option<String>>,
+}
+
+impl Proc {
+    pub fn connected(&self) -> Option<Arc<Peer>> {
+        self.peer
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|p| !p.is_closed())
+    }
+}
+
+/// A job this node takes part in.
+pub(crate) struct JobState {
+    pub project: String,
+    pub plan: JobPlan,
+    pub generation: AtomicU64,
+    pub placement: Vec<Placement>,
+    pub specs: Vec<WorkerSpec>,
+    pub cancelled: AtomicBool,
+}
+
+impl JobState {
+    /// Worker definitions that serve an op.
+    pub fn workers_of(&self, op: &str) -> Vec<String> {
+        self.specs
+            .iter()
+            .filter(|w| w.ops.iter().any(|o| o == op))
+            .map(|w| w.name.clone())
+            .collect()
+    }
+}
+
+struct ProjectNode {
+    tables: Arc<Tables>,
+    sql: Arc<SqlEngine>,
+    store: Store,
+}
+
+pub struct NodeHost {
+    pub(crate) opts: NodeOptions,
+    pub(crate) id: String,
+    identity: Identity,
+    pub(crate) coord: Arc<Peer>,
+    socket: PathBuf,
+    projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
+    pub(crate) procs: Mutex<BTreeMap<String, Arc<Proc>>>,
+    pub(crate) jobs: Mutex<HashMap<String, Arc<JobState>>>,
+    pub(crate) peers: tokio::sync::Mutex<HashMap<String, Arc<Peer>>>,
+    /// Woken when a worker process connects or becomes free.
+    pub(crate) notify: Notify,
+    overlay: Vec<PathBuf>,
+    /// Calls relayed for peers: (peer, call) → the local process running it.
+    relayed: Mutex<HashMap<(String, u64), (Arc<Proc>, u64)>>,
+}
+
+fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
+    Message::Hello {
+        process: std::process::id().to_string(),
+        role: role.into(),
+        project: String::new(),
+        worker: None,
+        ops: vec![],
+        language: "rust".into(),
+        resources: opts.resources.clone(),
+        transports: vec![],
+        host: opts.host.clone(),
+        labels: opts.labels.clone(),
+        listen,
+        token: opts.token.clone(),
+    }
+}
+
+/// Paths a worker in a uv env appends to `sys.path` to find the `fieldgraph` package and
+/// its runtime dependencies from the node's own Python (the env's packages come first).
+fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
+    let out = std::process::Command::new(python)
+        .args([
+            "-c",
+            "import os, fieldgraph, pyarrow\nprint(os.path.dirname(os.path.dirname(fieldgraph.__file__)))\nprint(os.path.dirname(os.path.dirname(pyarrow.__file__)))",
+        ])
+        .output()
+        .map_err(|e| Error::Worker(format!("running {}: {e}", python.display())))?;
+    if !out.status.success() {
+        return Err(Error::Worker(format!(
+            "{} cannot import fieldgraph (set FG_PYTHON to the Python that has it): {}",
+            python.display(),
+            String::from_utf8_lossy(&out.stderr)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(PathBuf::from)
+        .collect())
+}
+
+impl NodeHost {
+    /// Join the coordinator and serve until it goes away.
+    pub async fn run(opts: NodeOptions) -> Result<()> {
+        let overlay = overlay_paths(&opts.python)?;
+        let tls = client_config(&opts.ca_pem, None)?;
+        let (conn, coord_hello) = dial(&opts.coordinator, hello(&opts, "node", None), Some(tls)).await?;
+        let (coord, mut incoming) = Peer::start(conn, coord_hello);
+        let joined = coord
+            .call(
+                "join",
+                json!({"host": opts.host, "labels": opts.labels, "resources": opts.resources}),
+            )
+            .await?;
+        let id = joined["node"].as_str().unwrap_or_default().to_string();
+        let identity = identity_from(&joined)?;
+        std::fs::create_dir_all(&opts.run_dir)?;
+        let socket = opts.run_dir.join("node.sock");
+        let node = Arc::new(NodeHost {
+            id,
+            identity,
+            coord,
+            socket: socket.clone(),
+            projects: Default::default(),
+            procs: Mutex::default(),
+            jobs: Mutex::default(),
+            peers: Default::default(),
+            notify: Notify::new(),
+            overlay,
+            relayed: Mutex::default(),
+            opts,
+        });
+
+        // Workers dial the Unix socket; peers dial the data port.
+        let me = node.clone();
+        Listener::unix(socket)?.serve(hello(&node.opts, "node", None), move |c, h| {
+            let me = me.clone();
+            async move { me.worker_connection(c, h).await }
+        });
+        let data = Listener::tcp(
+            &node.opts.listen,
+            server_config(&node.identity, Some(&node.opts.ca_pem))?,
+        )
+        .await?;
+        let addr = data.address("127.0.0.1")?.to_string();
+        let me = node.clone();
+        data.serve(hello(&node.opts, "node", Some(addr.clone())), move |c, h| {
+            let me = me.clone();
+            async move { me.peer_connection(c, h).await }
+        });
+        node.coord
+            .call("ready", json!({"node": node.id, "listen": addr}))
+            .await?;
+        println!(
+            "fg node {} on {} ({}): workers connect to unix://{}, peers to {addr}",
+            node.id,
+            node.opts.host,
+            node.opts.mode.as_str(),
+            node.socket.display()
+        );
+
+        while let Some(frame) = incoming.recv().await {
+            match frame.message {
+                Message::Lease {
+                    project,
+                    store,
+                    catalog,
+                    home,
+                    placement,
+                    plan,
+                    generation,
+                } => {
+                    let me = node.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = me
+                            .clone()
+                            .lease(project, store, catalog, home, placement, *plan, generation)
+                            .await
+                        {
+                            tracing::error!("lease failed: {e}");
+                        }
+                    });
+                }
+                Message::Cancel { job } => node.cancel(&job).await,
+                _ => {}
+            }
+        }
+        node.stop_all();
+        Err(Error::Protocol("the coordinator went away".into()))
+    }
+
+    async fn project(&self, name: &str, store: &str, catalog: &str) -> Result<Arc<ProjectNode>> {
+        let mut projects = self.projects.lock().await;
+        if let Some(p) = projects.get(name) {
+            return Ok(p.clone());
+        }
+        let cache = self.opts.run_dir.join("cache").join(name);
+        let store = Store::open(store, &cache).await?;
+        let cat = Catalog::open(catalog, name, store.uri()).await?;
+        let tables = Arc::new(Tables::new(store.clone()));
+        let sql = Arc::new(SqlEngine::new(tables.clone(), cat));
+        let p = Arc::new(ProjectNode { tables, sql, store });
+        projects.insert(name.to_string(), p.clone());
+        Ok(p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn lease(
+        self: Arc<Self>,
+        project: String,
+        store: String,
+        catalog: String,
+        home: String,
+        placement: Vec<Placement>,
+        plan: JobPlan,
+        generation: u64,
+    ) -> Result<()> {
+        let job_id = plan.job_id.clone();
+        if let Some(j) = self.jobs.lock().unwrap().get(&job_id) {
+            j.generation.store(generation, Ordering::SeqCst);
+            return Ok(());
+        }
+        let pn = self.project(&project, &store, &catalog).await?;
+        let specs = worker_specs(&plan);
+        let job = Arc::new(JobState {
+            project: project.clone(),
+            plan: plan.clone(),
+            generation: AtomicU64::new(generation),
+            placement: placement.clone(),
+            specs: specs.clone(),
+            cancelled: AtomicBool::new(false),
+        });
+        self.jobs.lock().unwrap().insert(job_id.clone(), job.clone());
+
+        // Start this machine's share of the job's workers.
+        for p in placement.iter().filter(|p| p.node == self.id) {
+            let spec = specs
+                .iter()
+                .find(|s| s.name == p.worker)
+                .cloned()
+                .ok_or_else(|| Error::Planning(format!("placement names unknown worker {}", p.worker)))?;
+            self.ensure_workers(&project, &spec, p.count, &pn, plan.code.as_ref())
+                .await?;
+        }
+        self.assign_all(&job).await;
+
+        if home != self.id {
+            return Ok(());
+        }
+        let control: Arc<dyn ControlPlane> = Arc::new(RemoteControl {
+            node: self.clone(),
+            project: project.clone(),
+            job: job.clone(),
+        });
+        let runtime = NodeRuntime {
+            tables: pn.tables.clone(),
+            sql: pn.sql.clone(),
+            workers: Arc::new(JobPool::new(self.clone(), job.clone())),
+            config: self.opts.config.clone(),
+        };
+        let r = runtime.run(plan, control).await;
+        let (status, error) = match &r {
+            Ok(()) => ("succeeded", None),
+            Err(Error::Cancelled) => ("cancelled", None),
+            Err(e) => ("failed", Some(e.to_string())),
+        };
+        self.jobs.lock().unwrap().remove(&job_id);
+        self.coord
+            .call(
+                "finished",
+                json!({
+                    "project": project,
+                    "job": job_id,
+                    "generation": job.generation.load(Ordering::SeqCst),
+                    "status": status,
+                    "error": error,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel(&self, job_id: &str) {
+        let job = self.jobs.lock().unwrap().get(job_id).cloned();
+        if let Some(j) = job {
+            j.cancelled.store(true, Ordering::SeqCst);
+        }
+        let procs: Vec<Arc<Proc>> = self.procs.lock().unwrap().values().cloned().collect();
+        for p in procs {
+            if p.running.lock().unwrap().as_deref() == Some(job_id)
+                && let Some(peer) = p.connected()
+            {
+                let _ = peer
+                    .send_message(Message::Cancel {
+                        job: job_id.to_string(),
+                    })
+                    .await;
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    // ── worker processes ────────────────────────────────────────────────────
+
+    fn code_dir(&self, code: &CodeRef) -> PathBuf {
+        if code.host == self.opts.host && Path::new(&code.root).is_dir() {
+            PathBuf::from(&code.root)
+        } else {
+            self.opts.run_dir.join("bundles").join(&code.bundle)
+        }
+    }
+
+    /// The env a worker definition runs in on this machine.
+    async fn resolve_env(
+        &self,
+        project: &str,
+        spec: &WorkerSpec,
+        pn: &ProjectNode,
+        code: Option<&CodeRef>,
+    ) -> Result<env::Env> {
+        let own = env::Env {
+            python: self.opts.python.clone(),
+            dir: None,
+        };
+        let Some(code) = code else {
+            return Ok(own);
+        };
+        let dir = self.code_dir(code);
+        if !dir.is_dir() || dir.starts_with(self.opts.run_dir.join("bundles")) {
+            let archive = pn.store.blobs().path(&code.bundle).await?;
+            let d = dir.clone();
+            tokio::task::spawn_blocking(move || bundle::unpack(&archive, &d))
+                .await
+                .map_err(Error::worker)??;
+        }
+        let project_dir = match &spec.env {
+            Some(e) if docker_image(e)?.is_some() => {
+                if self.opts.mode == Mode::Process {
+                    return Err(Error::Worker(format!(
+                        "worker {:?}: running env {e:?} in process mode needs the image unpacked, which this node runtime does not do yet",
+                        spec.name
+                    )));
+                }
+                return Ok(own);
+            }
+            Some(e) => dir.join(e),
+            None if dir.join("uv.lock").exists() => dir.clone(),
+            None => return Ok(own),
+        };
+        let (root, project, python) = (
+            self.opts.cache_root.clone(),
+            project.to_string(),
+            self.opts.python.clone(),
+        );
+        tokio::task::spawn_blocking(move || env::build(&root, &project, &project_dir, &python))
+            .await
+            .map_err(Error::worker)?
+    }
+
+    async fn ensure_workers(
+        self: &Arc<Self>,
+        project: &str,
+        spec: &WorkerSpec,
+        count: u32,
+        pn: &ProjectNode,
+        code: Option<&CodeRef>,
+    ) -> Result<()> {
+        let env = self.resolve_env(project, spec, pn, code).await?;
+        for index in 0..count {
+            let id = format!("{project}/{}/{index}", spec.name);
+            let existing = self.procs.lock().unwrap().get(&id).cloned();
+            if let Some(p) = existing {
+                let same = {
+                    let s = p.spec.lock().unwrap();
+                    s.env == spec.env && s.cpu == spec.cpu && s.gpu == spec.gpu && s.memory == spec.memory
+                };
+                if same {
+                    *p.spec.lock().unwrap() = spec.clone();
+                    continue;
+                }
+                p.wanted.store(false, Ordering::SeqCst);
+                kill(p.pid.load(Ordering::SeqCst));
+            }
+            let proc = Arc::new(Proc {
+                id: id.clone(),
+                project: project.to_string(),
+                worker: spec.name.clone(),
+                spec: Mutex::new(spec.clone()),
+                token: fg_core::new_job_id().replace("job-", "w-"),
+                pid: AtomicU32::new(0),
+                peer: Mutex::new(None),
+                busy: AtomicBool::new(false),
+                logs: Arc::default(),
+                assigned: Mutex::default(),
+                wanted: AtomicBool::new(true),
+                hand_started: false,
+                running: Mutex::new(None),
+                cgroup: Mutex::new(None),
+            });
+            self.procs.lock().unwrap().insert(id, proc.clone());
+            let launch = self.launch_spec(&proc, spec, index, count, &env)?;
+            self.clone().supervise(proc, launch);
+        }
+        Ok(())
+    }
+
+    fn launch_spec(
+        &self,
+        proc: &Proc,
+        spec: &WorkerSpec,
+        index: u32,
+        count: u32,
+        env: &env::Env,
+    ) -> Result<Launch> {
+        let overlay: Vec<String> = self
+            .overlay
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let boot = format!(
+            "import sys; sys.path.extend({}); from fieldgraph.worker.process import main; main()",
+            serde_json::to_string(&overlay).unwrap_or_default()
+        );
+        let mut vars = BTreeMap::new();
+        vars.insert("FG_NODE_SOCKET".into(), self.socket.display().to_string());
+        vars.insert("FG_PROJECT".into(), proc.project.clone());
+        vars.insert("FG_WORKER_NAME".into(), proc.worker.clone());
+        vars.insert("FG_WORKER_TOKEN".into(), proc.token.clone());
+        vars.insert("FG_WORKER_INDEX".into(), index.to_string());
+        vars.insert("FG_WORKER_COUNT".into(), count.to_string());
+        vars.insert("FG_HOST_ID".into(), self.opts.host.clone());
+        vars.insert("FG_WORKER_ENV".into(), spec.env.clone().unwrap_or_default());
+        vars.insert("PYTHONUNBUFFERED".into(), "1".into());
+        for k in ["FG_TRANSPORTS", "FG_SHM_DIR", "PATH", "HOME", "XDG_CACHE_HOME"] {
+            if let Ok(v) = std::env::var(k) {
+                vars.insert(k.into(), v);
+            }
+        }
+        Ok(Launch {
+            id: proc.id.replace('/', "-"),
+            argv: vec![env.python.display().to_string(), "-c".into(), boot],
+            env: vars,
+            cpu: spec.cpu,
+            gpu: spec.gpu,
+            memory_bytes: parse_memory(&spec.memory)?,
+            uv_cache: self.opts.cache_root.join("uv"),
+            envs: self.opts.cache_root.join("envs"),
+            socket_dir: self.opts.run_dir.clone(),
+            image: spec.env.as_deref().map(docker_image).transpose()?.flatten(),
+        })
+    }
+
+    /// Start a worker process and restart it whenever it exits while still wanted.
+    fn supervise(self: Arc<Self>, proc: Arc<Proc>, launch: Launch) {
+        tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(100);
+            while proc.wanted.load(Ordering::SeqCst) {
+                let started = tokio::time::Instant::now();
+                match self.start_process(&launch).await {
+                    Ok(Some(mut child)) => {
+                        proc.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
+                        let status = child.wait().await;
+                        tracing::warn!(worker = %proc.id, ?status, "worker process exited");
+                    }
+                    Ok(None) => return,
+                    Err(e) => tracing::error!(worker = %proc.id, "cannot start worker: {e}"),
+                }
+                if started.elapsed() > Duration::from_secs(10) {
+                    backoff = Duration::from_millis(100);
+                }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+                if self.opts.mode == Mode::Process {
+                    crate::launch::reset_unit(&launch);
+                }
+            }
+        });
+    }
+
+    /// Launch one process in this machine's mode. Container modes return `None`: the
+    /// container runtime owns the process, and its worker dials back like any other.
+    async fn start_process(&self, l: &Launch) -> Result<Option<tokio::process::Child>> {
+        match self.opts.mode {
+            Mode::Process => {
+                let mut argv = cgroup_wrapper(l).unwrap_or_default();
+                argv.extend(l.argv.iter().cloned());
+                let mut cmd = tokio::process::Command::new(&argv[0]);
+                cmd.args(&argv[1..])
+                    .env_clear()
+                    .envs(&l.env)
+                    .current_dir(&self.opts.run_dir)
+                    .kill_on_drop(true);
+                Ok(Some(cmd.spawn().map_err(|e| {
+                    Error::Worker(format!("starting {}: {e}", argv[0]))
+                })?))
+            }
+            Mode::Docker => {
+                crate::docker::run(&docker_create(l)).await?;
+                Ok(None)
+            }
+            Mode::K3s => {
+                let node = std::env::var("FG_NODE_NAME").unwrap_or_else(|_| self.opts.host.clone());
+                crate::kube::create_pod(&k3s_pod(l, &node, "fieldgraph")).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    fn stop_all(&self) {
+        for p in self.procs.lock().unwrap().values() {
+            p.wanted.store(false, Ordering::SeqCst);
+            kill(p.pid.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Send `Assign` for every op of `job` a connected local process serves.
+    async fn assign_all(&self, job: &Arc<JobState>) {
+        let procs: Vec<Arc<Proc>> = self
+            .procs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.project == job.project)
+            .cloned()
+            .collect();
+        for p in procs {
+            if let Err(e) = self.assign(&p, job).await {
+                tracing::warn!(worker = %p.id, "assign failed: {e}");
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn assign(&self, p: &Arc<Proc>, job: &JobState) -> Result<()> {
+        let Some(peer) = p.connected() else {
+            return Ok(());
+        };
+        let Some(spec) = job.specs.iter().find(|s| s.name == p.worker) else {
+            return Ok(());
+        };
+        if p.assigned.lock().unwrap().contains(&job.plan.job_id) {
+            return Ok(());
+        }
+        let workdir = job.plan.code.as_ref().map(|c| {
+            json!({
+                "root": c.root,
+                "paths": c.paths,
+                "local": c.host == self.opts.host && Path::new(&c.root).is_dir(),
+            })
+            .to_string()
+        });
+        for op in &spec.ops {
+            let Some(o) = job.plan.graph.op(op) else {
+                continue;
+            };
+            peer.send_message(Message::Assign {
+                job: job.plan.job_id.clone(),
+                op: op.clone(),
+                op_key: o.op_key.to_hex(),
+                bundle: job.plan.code.as_ref().map(|c| c.bundle.clone()),
+                entry: job
+                    .plan
+                    .code
+                    .as_ref()
+                    .map(|c| c.entry.clone())
+                    .unwrap_or_default(),
+                init: o.init.clone(),
+                batch: o.options.batch.clone(),
+                workdir: workdir.clone(),
+            })
+            .await?;
+        }
+        p.assigned.lock().unwrap().insert(job.plan.job_id.clone());
+        Ok(())
+    }
+
+    async fn report_worker(&self, p: &Proc, transport: &str, alive: bool) {
+        let spec = p.spec.lock().unwrap().clone();
+        let row = WorkerRow {
+            name: p.worker.clone(),
+            process: p.pid.load(Ordering::SeqCst).to_string(),
+            host: self.opts.host.clone(),
+            env: spec.env.clone(),
+            cpu: spec.cpu,
+            gpu: spec.gpu,
+            memory: spec.memory.clone(),
+            ops: serde_json::to_string(&spec.ops).unwrap_or_default(),
+            transport: transport.into(),
+            started: now_micros(),
+            alive,
+        };
+        if let Err(e) = self
+            .coord
+            .call("worker", json!({"project": p.project, "row": row}))
+            .await
+        {
+            tracing::warn!("reporting worker {}: {e}", p.id);
+        }
+    }
+
+    async fn worker_connection(self: Arc<Self>, conn: Conn, h: Message) {
+        let Message::Hello {
+            process,
+            project,
+            worker,
+            token,
+            ..
+        } = &h
+        else {
+            return;
+        };
+        let (process, project, worker, token) = (
+            process.clone(),
+            project.clone(),
+            worker.clone().unwrap_or_else(|| DEFAULT_WORKER.into()),
+            token.clone(),
+        );
+        let found = self
+            .procs
+            .lock()
+            .unwrap()
+            .values()
+            .find(|p| Some(&p.token) == token.as_ref())
+            .cloned();
+        let proc = match found {
+            Some(p) => p,
+            None => {
+                // A worker started by hand (`fg worker`): it adds a process to its worker.
+                let spec = self
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|j| j.project == project)
+                    .find_map(|j| j.specs.iter().find(|s| s.name == worker).cloned())
+                    .unwrap_or(WorkerSpec {
+                        name: worker.clone(),
+                        ops: vec![],
+                        env: None,
+                        cpu: 1.0,
+                        gpu: 0.0,
+                        memory: "4GB".into(),
+                        count: 1,
+                        hosts: vec!["*".into()],
+                    });
+                let p = Arc::new(Proc {
+                    id: format!("{project}/{worker}/hand-{process}"),
+                    project: project.clone(),
+                    worker: worker.clone(),
+                    spec: Mutex::new(spec),
+                    token: String::new(),
+                    pid: AtomicU32::new(process.parse().unwrap_or(0)),
+                    peer: Mutex::new(None),
+                    busy: AtomicBool::new(false),
+                    logs: Arc::default(),
+                    assigned: Mutex::default(),
+                    wanted: AtomicBool::new(false),
+                    hand_started: true,
+                    running: Mutex::new(None),
+                    cgroup: Mutex::new(None),
+                });
+                self.procs.lock().unwrap().insert(p.id.clone(), p.clone());
+                p
+            }
+        };
+        if let Ok(pid) = process.parse::<u32>() {
+            proc.pid.store(pid, Ordering::SeqCst);
+            *proc.cgroup.lock().unwrap() = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+                .ok()
+                .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string));
+        }
+        let logs = proc.logs.clone();
+        let (peer, mut incoming) = Peer::start_with_tap(
+            conn,
+            h,
+            Arc::new(move |f: &Frame| {
+                if let Message::Log { stream, line, .. } = &f.message {
+                    logs.lock().unwrap().push(LogLine {
+                        stream: stream.clone(),
+                        line: line.clone(),
+                    });
+                }
+            }),
+        );
+        let transport = peer.kind.as_str();
+        proc.assigned.lock().unwrap().clear();
+        *proc.peer.lock().unwrap() = Some(peer.clone());
+        self.report_worker(&proc, transport, true).await;
+        let jobs: Vec<Arc<JobState>> = self.jobs.lock().unwrap().values().cloned().collect();
+        for j in jobs.iter().filter(|j| j.project == proc.project) {
+            if let Err(e) = self.assign(&proc, j).await {
+                tracing::warn!("assign: {e}");
+            }
+        }
+        self.notify.notify_waiters();
+
+        while let Some(frame) = incoming.recv().await {
+            if let Message::Request { seq, method, args } = &frame.message {
+                let r = self.worker_request(&proc, method, args).await;
+                let _ = peer.reply(*seq, r).await;
+            } else if let Message::Fetch { seq, hash, .. } = &frame.message {
+                let r = self.fetch_for_worker(&proc, hash).await;
+                let reply = match r {
+                    Ok(path) => Frame::new(Message::Blob {
+                        seq: *seq,
+                        hash: hash.clone(),
+                        offset: 0,
+                        path: Some(path),
+                    }),
+                    Err(e) => Frame::new(Message::Error {
+                        seq: *seq,
+                        kind: e.kind().into(),
+                        message: e.text(),
+                    }),
+                };
+                let _ = peer.send(reply).await;
+            }
+        }
+        *proc.peer.lock().unwrap() = None;
+        proc.busy.store(false, Ordering::SeqCst);
+        self.report_worker(&proc, transport, false).await;
+        if proc.hand_started {
+            self.procs.lock().unwrap().remove(&proc.id);
+        }
+        self.notify.notify_waiters();
+    }
+
+    async fn project_of(&self, project: &str) -> Result<Arc<ProjectNode>> {
+        self.projects
+            .lock()
+            .await
+            .get(project)
+            .cloned()
+            .ok_or_else(|| Error::NotFound(format!("project {project} on this node")))
+    }
+
+    async fn fetch_for_worker(&self, proc: &Proc, hash: &str) -> Result<String> {
+        let pn = self.project_of(&proc.project).await?;
+        Ok(pn.store.blobs().path(hash).await?.display().to_string())
+    }
+
+    async fn worker_request(&self, proc: &Proc, method: &str, args: &Value) -> Result<Value> {
+        let pn = self.project_of(&proc.project).await?;
+        match method {
+            "put_blob" => {
+                let path = args["path"]
+                    .as_str()
+                    .ok_or_else(|| Error::Protocol("put_blob needs a path".into()))?;
+                Ok(json!(pn.store.blobs().put_file(Path::new(path)).await?))
+            }
+            "secret" => {
+                self.coord
+                    .call("secret", json!({"project": proc.project, "name": args["name"]}))
+                    .await
+            }
+            other => Err(Error::Protocol(format!("unknown worker call {other:?}"))),
+        }
+    }
+
+    // ── peers ───────────────────────────────────────────────────────────────
+
+    /// A connection to the node runtime `node` at `addr` (mutual TLS), kept open.
+    pub(crate) async fn peer(&self, node: &str, addr: &str) -> Result<Arc<Peer>> {
+        let mut peers = self.peers.lock().await;
+        if let Some(p) = peers.get(node).filter(|p| !p.is_closed()) {
+            return Ok(p.clone());
+        }
+        let tls = client_config(&self.opts.ca_pem, Some(&self.identity))?;
+        let (conn, h) = dial(&Address::parse(addr)?, hello(&self.opts, "node", None), Some(tls)).await?;
+        let (peer, _incoming) = Peer::start(conn, h);
+        peers.insert(node.to_string(), peer.clone());
+        Ok(peer)
+    }
+
+    /// Batches from a peer node for workers placed here.
+    async fn peer_connection(self: Arc<Self>, conn: Conn, h: Message) {
+        let from = match &h {
+            Message::Hello { host, process, .. } => format!("{host}:{process}"),
+            _ => return,
+        };
+        let (peer, mut incoming) = Peer::start(conn, h);
+        while let Some(frame) = incoming.recv().await {
+            let me = self.clone();
+            let peer = peer.clone();
+            let from = from.clone();
+            tokio::spawn(async move {
+                let seq = frame.message.request_seq().unwrap_or(0);
+                let reply = match me.relay(&from, frame).await {
+                    Ok(f) => f,
+                    Err(e) => Frame::new(Message::Error {
+                        seq,
+                        kind: e.kind().into(),
+                        message: e.text(),
+                    }),
+                };
+                let _ = peer.send(reply).await;
+            });
+        }
+    }
+
+    /// Run a peer's `Batch` / `Read` on a local process; the reply keeps the peer's seq.
+    async fn relay(&self, from: &str, frame: Frame) -> Result<Frame> {
+        let (job, op, mode, peer_seq, read) = match &frame.message {
+            Message::Batch {
+                seq, job, op, mode, ..
+            } => (Some(job.clone()), Some(op.clone()), Some(*mode), *seq, None),
+            Message::Read { seq, call, .. } => (None, None, None, *seq, Some(*call)),
+            other => {
+                return Err(Error::Protocol(format!("peer sent {}", other.name())));
+            }
+        };
+        let mut reply = if let Some(call) = read {
+            let (proc, local_call) = self
+                .relayed
+                .lock()
+                .unwrap()
+                .get(&(from.to_string(), call))
+                .cloned()
+                .ok_or_else(|| Error::NotFound(format!("relayed call {call}")))?;
+            let mut f = frame;
+            let closing = matches!(f.message, Message::Read { max_rows: 0, .. });
+            if let Message::Read { call, seq, .. } = &mut f.message {
+                *call = local_call;
+                *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
+            }
+            let r = crate::pool::exec_on(&proc, f).await;
+            let ends = matches!(&r, Ok(f) if matches!(f.message, Message::Return { .. }));
+            if closing || ends || r.is_err() {
+                self.relayed.lock().unwrap().remove(&(from.to_string(), call));
+                proc.busy.store(false, Ordering::SeqCst);
+                self.notify.notify_waiters();
+            }
+            r?
+        } else {
+            let job = self
+                .jobs
+                .lock()
+                .unwrap()
+                .get(job.as_deref().unwrap_or_default())
+                .cloned()
+                .ok_or_else(|| Error::NotFound("relayed job".into()))?;
+            let op = op.unwrap_or_default();
+            let proc = crate::pool::acquire_local(self, &job, &op).await?;
+            let mut f = frame;
+            if let Message::Batch { seq, .. } = &mut f.message {
+                *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
+            }
+            let local_seq = f.message.request_seq().unwrap_or(0);
+            let r = crate::pool::exec_on(&proc, f).await;
+            if mode == Some(fg_protocol::BatchMode::Source) && r.is_ok() {
+                self.relayed
+                    .lock()
+                    .unwrap()
+                    .insert((from.to_string(), peer_seq), (proc.clone(), local_seq));
+            } else {
+                proc.busy.store(false, Ordering::SeqCst);
+                self.notify.notify_waiters();
+            }
+            r?
+        };
+        set_reply_seq(&mut reply.message, peer_seq);
+        Ok(reply)
+    }
+}
+
+pub(crate) fn set_reply_seq(m: &mut Message, to: u64) {
+    match m {
+        Message::Result { seq, .. }
+        | Message::Yield { seq, .. }
+        | Message::Return { seq, .. }
+        | Message::Blob { seq, .. }
+        | Message::Ack { seq }
+        | Message::Reply { seq, .. }
+        | Message::Rows { seq, .. }
+        | Message::Error { seq, .. }
+        | Message::SqlRows { seq, .. } => *seq = to,
+        _ => {}
+    }
+}
+
+fn kill(pid: u32) {
+    if pid > 0 {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+}
+
+/// The coordinator as the node runtime sees it: every call is an FGP request.
+struct RemoteControl {
+    node: Arc<NodeHost>,
+    project: String,
+    job: Arc<JobState>,
+}
+
+impl ControlPlane for RemoteControl {
+    fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            let v = self
+                .node
+                .coord
+                .call(
+                    "committed",
+                    json!({
+                        "project": self.project,
+                        "generation": self.job.generation.load(Ordering::SeqCst),
+                        "record": record,
+                    }),
+                )
+                .await?;
+            Ok(v.as_u64().unwrap_or(0))
+        })
+    }
+
+    fn find_call(&self, call_key: fg_core::Key) -> BoxFuture<'_, Result<Option<CallRecord>>> {
+        Box::pin(async move {
+            let v = self
+                .node
+                .coord
+                .call("find_call", json!({"project": self.project, "key": call_key}))
+                .await?;
+            serde_json::from_value(v).map_err(Error::protocol)
+        })
+    }
+
+    fn record_call(&self, record: CallRecord) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            self.node
+                .coord
+                .call("record_call", json!({"project": self.project, "record": record}))
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn progress(&self, job_id: &str, op: &str, delta: Progress) {
+        let coord = self.node.coord.clone();
+        let args = json!({"project": self.project, "job": job_id, "op": op, "delta": delta});
+        tokio::spawn(async move {
+            let _ = coord.call("progress", args).await;
+        });
+    }
+
+    fn is_cancelled(&self, _job_id: &str) -> bool {
+        self.job.cancelled.load(Ordering::SeqCst)
+    }
+}

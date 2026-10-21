@@ -22,6 +22,7 @@ from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
 from fieldgraph.graph.spec import Builder
 from fieldgraph.tables import codec
+from fieldgraph.worker import bundle as _bundle
 from fieldgraph.worker.inprocess import InProcessWorker
 
 
@@ -30,10 +31,14 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
     if not isinstance(name, str) or not name or "/" in name:
         raise ValueError("a project name is a non-empty string without '/'")
     if cluster is not None:
-        raise NotImplementedError(
-            "fg.project(cluster=...) needs the cluster client, which is not implemented yet"
-        )
-    p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
+        if store is not None:
+            raise NotImplementedError(
+                "fg.project(store=..., cluster=...): a cluster project uses the cluster's store "
+                "(a client-owned bucket is registered with `fg store set`, not implemented yet)"
+            )
+        p = Project(name, None, cluster=cluster)
+    else:
+        p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
     _ops._projects.append(p)
     return p
 
@@ -147,7 +152,7 @@ class Job:
 class Project:
     name: str
 
-    def __init__(self, name: str, store: str):
+    def __init__(self, name: str, store: str | None, *, cluster: str | None = None):
         self.name = name
         cache = (
             pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
@@ -155,16 +160,22 @@ class Project:
             / name
         )
         cache.mkdir(parents=True, exist_ok=True)
-        self._worker = InProcessWorker(self)
-        self._runtime = _native.Runtime(name, store, str(cache), self._worker)
+        self._cluster = cluster
+        if cluster is not None:
+            token, ca = _credentials()
+            self._runtime = _native.Client(name, cluster, ca, token, str(cache))
+        else:
+            self._worker = InProcessWorker(self)
+            self._runtime = _native.Runtime(name, store, str(cache), self._worker)
         self._tables: dict[str, Table] = {}
         self._anonymous: list[Table] = []
         self._declared: set[str] = set()
         self._nodes: dict[str, CallNode] = {}
         self._workers: dict[str, dict[str, Any]] = {}
-        self._runtime.register_worker(
-            "default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB", [], "direct"
-        )
+        if cluster is None:
+            self._runtime.register_worker(
+                "default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB", [], "direct"
+            )
 
     def __repr__(self) -> str:
         return f"Project({self.name})"
@@ -355,6 +366,8 @@ class Project:
             "git_dirty_hash": dirty,
             "client_host": socket.gethostname(),
         }
+        if self._cluster is not None:
+            request["code"] = _bundle.code_ref(self._runtime, b.node_objs)
         return Job(self, self._runtime.submit(json.dumps(request)))
 
     def job(self, id: str) -> Job:
@@ -408,6 +421,27 @@ class Project:
                 arr, field = arr.field(f), field.type.field(f)
             return codec.decode(arr, field, self._runtime.blob_path)
         raise TypeError("p.get takes a Value, a Column or a blob hash")
+
+
+def _credentials() -> tuple[str | None, str]:
+    """The token and cluster CA (PEM): `FG_TOKEN` / `FG_CA` (a PEM file), else
+    `~/.fieldgraph/credentials` (JSON with `token` and `ca`), else `~/.fieldgraph/ca.pem`."""
+    home = pathlib.Path.home() / ".fieldgraph"
+    creds: dict[str, Any] = {}
+    f = home / "credentials"
+    if f.exists():
+        creds = json.loads(f.read_text())
+    token = os.environ.get("FG_TOKEN") or creds.get("token")
+    ca_path = os.environ.get("FG_CA")
+    if ca_path:
+        ca = pathlib.Path(ca_path).read_text()
+    elif creds.get("ca"):
+        ca = creds["ca"]
+    elif (home / "ca.pem").exists():
+        ca = (home / "ca.pem").read_text()
+    else:
+        raise FileNotFoundError("no cluster CA: set FG_CA to the cluster's ca.pem (printed by `fg server`)")
+    return token, ca
 
 
 def _graph_names() -> set[str]:

@@ -2,7 +2,11 @@
 //! runs the coordinator and a node runtime in-process; Arrow batches cross the boundary
 //! through the Arrow C stream interface without copying.
 
+#![recursion_limit = "256"]
+
 mod arrow_ffi;
+mod client;
+mod link;
 mod runtime;
 mod workers;
 
@@ -46,6 +50,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<workers::Feed>()?;
+    m.add_class::<client::Client>()?;
+    m.add_class::<link::WorkerLink>()?;
     m.add("RecipeConflict", m.py().get_type::<RecipeConflict>())?;
     m.add("VersionGone", m.py().get_type::<VersionGone>())?;
     m.add("PermissionDenied", m.py().get_type::<PermissionDenied>())?;

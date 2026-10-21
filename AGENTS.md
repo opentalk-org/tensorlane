@@ -12,10 +12,13 @@ dynamic batching in the node runtime, async ops, classes with `init` Values, `@f
 (fusion is recorded; in test mode every step already runs in one process), `store=False`
 per-row ops, sealed secrets, `fg sql` and `fg gc`, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
-(ranks are threads in test mode, so real `torch.distributed` needs process workers),
-live editable tables, `follow=True` within one process, and feedback loops. A continuous job
-does not yet survive a process restart. Process workers and transports, scale-out and auth
-are not implemented; the API raises `NotImplementedError` for them. The layout below is
+(ranks are threads in test mode), live editable tables, `follow=True` within one process,
+and feedback loops. A local cluster (`fg server`, `fg node`, `fg worker`;
+`fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
+over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
+restarts and re-leases (`docs/features/workers.md`). A continuous job does not yet survive a
+process restart. Scale-out, auth and host policies are not implemented; the API raises
+`NotImplementedError` for them. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 
@@ -32,14 +35,14 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
 - `features/graph/` - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict` (§2, §3.1, §3.6)
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
-- `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4)
+- `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
 - `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7)
 - `features/streaming/` - Streaming calls: passes, continue, rewind, `resume=`, DDP groups, feedback loops (§3.5, §3.10, §5)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
 - `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes` (§2)
-- `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts (§3.8, §7)
-- `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS, QUIC (§6)
+- `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7)
+- `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6); QUIC is not implemented
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
@@ -47,7 +50,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `worker/` (the worker loop calling user functions, generators and classes)
+  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `worker/` (the worker loop calling user functions, generators and classes; the worker process `python -m fieldgraph.worker`; code bundles)
   - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
