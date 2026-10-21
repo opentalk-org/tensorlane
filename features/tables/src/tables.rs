@@ -1,22 +1,28 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchIterator, UInt32Array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, RecordBatchIterator, UInt32Array, UInt64Array,
+};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use fg_core::{Error, Result};
 use fg_store::Store;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::dataset::refs::Ref;
 use lance::dataset::scanner::MaterializationStyle;
-use lance::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
+use lance::dataset::{
+    MergeInsertBuilder, ProjectionRequest, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
+};
+use lance::deps::datafusion::common::ScalarValue;
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 
+use crate::columns::ROWADDR_COLUMN;
 use crate::schema::{align_to_schema, cast_unified, unify, unify_schemas};
 
 /// Name of the scalar index over `_id`.
@@ -26,8 +32,8 @@ const ID_INDEX_MIN_ROWS: usize = 50_000;
 /// Rows per fragment. A computed column's commit rewrites that column in each fragment it
 /// touches, so fragments are kept small enough for that to cost about the cells written.
 const FRAGMENT_ROWS: usize = 65_536;
-/// Ids per `_id` probe.
-const PROBE_CHUNK: usize = 1 << 20;
+/// Lance's row address column (`lance_core::ROW_ADDR`).
+const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
 const DELETE_CHUNK: usize = 8192;
 
@@ -332,8 +338,9 @@ impl Tables {
         Ok(())
     }
 
-    /// Write computed cells of existing rows (a partial-schema update by `_id`; rows that do
-    /// not exist are ignored). Returns the new Lance version.
+    /// Write computed cells of existing rows (a partial-schema update by `_id`, or by the
+    /// row's address when the batch carries [`ROWADDR_COLUMN`]; rows that do not exist are
+    /// ignored). Returns the new Lance version.
     pub async fn write_cells(&self, table: &str, writes: Vec<CellWrite>) -> Result<Option<u64>> {
         let writes: Vec<_> = writes
             .into_iter()
@@ -350,7 +357,8 @@ impl Tables {
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
         let mut version = None;
         for w in writes {
-            let batch = drop_null_columns(&w.batch);
+            let (batch, addrs) = split_addresses(last_per_id(&w.batch)?)?;
+            let batch = drop_null_columns(&batch);
             if batch.num_columns() <= 1 {
                 continue;
             }
@@ -367,8 +375,8 @@ impl Tables {
                 })
                 .collect::<Result<_>>()?;
             let schema = Arc::new(Schema::new(fields));
-            let aligned = align_to_schema(&last_per_id(&batch)?, &schema)?;
-            if let Some(v) = Box::pin(patch_columns(&ds, aligned)).await? {
+            let aligned = align_to_schema(&batch, &schema)?;
+            if let Some(v) = Box::pin(patch_columns(&ds, aligned, addrs)).await? {
                 version = Some(v);
                 ds = self
                     .latest(table)
@@ -536,6 +544,37 @@ impl Tables {
     }
 
     /// A streaming scan, for readers that must not hold a whole table.
+    /// Scan every column in position order, each row with its address in
+    /// [`ROWADDR_COLUMN`]: cells computed for these rows are then written without looking
+    /// their rows up (see [`Tables::write_cells`]).
+    pub async fn scan_addressed(
+        &self,
+        ds: &Dataset,
+        batch_rows: usize,
+    ) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
+        let mut sc = ds.scan();
+        sc.with_row_address();
+        sc.batch_size(batch_rows);
+        let stream = sc.try_into_stream().await.map_err(lerr)?;
+        Ok(stream.map(|b| {
+            let b = b.map_err(lerr)?;
+            let schema = b.schema();
+            let fields: Vec<Field> = schema
+                .fields()
+                .iter()
+                .map(|f| match f.name().as_str() {
+                    ROW_ADDR => Field::new(ROWADDR_COLUMN, DataType::UInt64, true),
+                    _ => f.as_ref().clone(),
+                })
+                .collect();
+            RecordBatch::try_new(
+                Arc::new(Schema::new(fields).with_metadata(schema.metadata().clone())),
+                b.columns().to_vec(),
+            )
+            .map_err(Error::storage)
+        }))
+    }
+
     pub async fn scan_stream(
         &self,
         ds: &Dataset,
@@ -564,45 +603,36 @@ impl Tables {
 
 /// Write `cells` (`_id` plus columns) into the fragments holding their rows: new data files
 /// for these columns in each fragment touched (design §8), so rows never move and a table
-/// read with its computed columns stays a sequential scan. The rows are found through the
-/// `_id` index, so a commit costs its cells and the fragments they touch, not the table.
-/// Cells of rows the table lacks are dropped. Returns the new version, if any.
-async fn patch_columns(ds: &Dataset, cells: RecordBatch) -> Result<Option<u64>> {
+/// read with its computed columns stays a sequential scan. Rows come from the addresses
+/// they were read at (`addrs`), else through the `_id` index, so a commit costs its cells
+/// and the fragments they touch, not the table. Cells of rows the table lacks are dropped.
+/// Returns the new version, if any.
+async fn patch_columns(
+    ds: &Dataset,
+    cells: RecordBatch,
+    addrs: Option<UInt64Array>,
+) -> Result<Option<u64>> {
     use lance::dataset::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
-    use lance::deps::datafusion::prelude::{col, lit};
-    // Lance's row address column (`lance_core::ROW_ADDR`).
-    const ROW_ADDR: &str = "_rowaddr";
 
     let ids = cells.column_by_name("_id").unwrap().as_string::<i32>();
-    let mut at: HashMap<String, u64> = HashMap::with_capacity(ids.len());
     let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
-    for chunk in all.chunks(PROBE_CHUNK) {
-        let mut sc = ds.scan();
-        sc.project(&["_id"]).map_err(lerr)?;
-        sc.with_row_address();
-        sc.filter_expr(col("_id").in_list(chunk.iter().map(|s| lit(*s)).collect(), false));
-        let found: Vec<RecordBatch> = sc
-            .try_into_stream()
-            .await
-            .map_err(lerr)?
-            .try_collect()
-            .await
-            .map_err(lerr)?;
-        for b in found {
-            let fid = b.column_by_name("_id").unwrap().as_string::<i32>();
-            let addr = b
-                .column_by_name(ROW_ADDR)
-                .unwrap()
-                .as_primitive::<arrow::datatypes::UInt64Type>();
-            for i in 0..b.num_rows() {
-                at.insert(fid.value(i).to_string(), addr.value(i));
+    let mut at = live_addresses(ds, addrs.as_ref(), all.len()).await?;
+    let unknown: Vec<&str> = (0..all.len())
+        .filter(|i| at[*i].is_none())
+        .map(|i| all[i])
+        .collect();
+    if !unknown.is_empty() {
+        let found = id_addresses(ds, &unknown).await?;
+        for (i, id) in all.iter().enumerate() {
+            if at[i].is_none() {
+                at[i] = found.get(*id).copied();
             }
         }
     }
     // Rows per fragment, each with its address.
     let mut by_fragment: std::collections::BTreeMap<u64, Vec<(u32, u64)>> = Default::default();
-    for (i, id) in all.iter().enumerate() {
-        if let Some(a) = at.get(*id) {
+    for (i, a) in at.iter().enumerate() {
+        if let Some(a) = a {
             by_fragment.entry(a >> 32).or_default().push((i as u32, *a));
         }
     }
@@ -724,34 +754,171 @@ fn dedupe_rows(table: &str, b: &RecordBatch) -> Result<RecordBatch> {
     take_rows(b, &keep)
 }
 
+/// Take the row addresses of a cells batch out of it.
+fn split_addresses(b: RecordBatch) -> Result<(RecordBatch, Option<UInt64Array>)> {
+    let Ok(i) = b.schema().index_of(ROWADDR_COLUMN) else {
+        return Ok((b, None));
+    };
+    let addrs = b
+        .column(i)
+        .as_primitive::<arrow::datatypes::UInt64Type>()
+        .clone();
+    let keep: Vec<usize> = (0..b.num_columns()).filter(|c| *c != i).collect();
+    Ok((b.project(&keep).map_err(Error::storage)?, Some(addrs)))
+}
+
+/// The addresses in `addrs` that still hold the row they were read from. Rows never move
+/// within a fragment, so an address read at any earlier version is that row's while its
+/// fragment exists and the row is not deleted (a replaced row is a deletion plus a new row).
+async fn live_addresses(
+    ds: &Dataset,
+    addrs: Option<&UInt64Array>,
+    n: usize,
+) -> Result<Vec<Option<u64>>> {
+    let mut out = vec![None; n];
+    let Some(addrs) = addrs else {
+        return Ok(out);
+    };
+    let mut fragments = HashMap::new();
+    for i in 0..n {
+        if addrs.is_null(i) {
+            continue;
+        }
+        let a = addrs.value(i);
+        let fid = a >> 32;
+        if !fragments.contains_key(&fid) {
+            let state = match ds.get_fragment(fid as usize) {
+                Some(f) => Some(f.get_deletion_vector().await.map_err(lerr)?),
+                None => None,
+            };
+            fragments.insert(fid, state);
+        }
+        out[i] = match &fragments[&fid] {
+            Some(Some(dv)) if dv.contains(a as u32) => None,
+            Some(_) => Some(a),
+            None => None,
+        };
+    }
+    Ok(out)
+}
+
 /// Rows of `ds` whose `_id` is in `batch`: `_id` → (`_pos`, `_job`).
 async fn existing_rows(
     ds: &Dataset,
     batch: &RecordBatch,
 ) -> Result<HashMap<String, (Option<Vec<u64>>, Option<String>)>> {
-    use lance::deps::datafusion::prelude::{col, lit};
     let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
-    let mut out = HashMap::new();
     let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
-    for chunk in all.chunks(PROBE_CHUNK) {
-        let mut sc = ds.scan();
-        let cols: Vec<&str> = ["_id", "_pos", "_job"]
-            .into_iter()
-            .filter(|c| ds.schema().field(c).is_some())
-            .collect();
-        sc.project(&cols).map_err(lerr)?;
-        sc.filter_expr(col("_id").in_list(chunk.iter().map(|s| lit(*s)).collect(), false));
-        let found: Vec<RecordBatch> = sc
-            .try_into_stream()
-            .await
-            .map_err(lerr)?
-            .try_collect()
+    let at = id_addresses(ds, &all).await?;
+    let mut out = HashMap::with_capacity(at.len());
+    if at.is_empty() {
+        return Ok(out);
+    }
+    let addrs: Vec<u64> = at.values().copied().collect();
+    let cols: Vec<&str> = ["_id", "_pos", "_job"]
+        .into_iter()
+        .filter(|c| ds.schema().field(c).is_some())
+        .collect();
+    let b = ds
+        .take_rows(&addrs, ProjectionRequest::from_columns(cols, ds.schema()))
+        .await
+        .map_err(lerr)?;
+    let fid = b.column_by_name("_id").unwrap().as_string::<i32>();
+    for i in 0..b.num_rows() {
+        out.insert(fid.value(i).to_string(), (pos_of(&b, i), job_of(&b, i)));
+    }
+    Ok(out)
+}
+
+/// Row addresses of the rows of `ds` whose `_id` is in `ids`. Fragments the `_id` index
+/// covers are searched through the index itself: an `IN` filter of a whole commit's ids
+/// costs more in expression planning than the lookup. Fragments appended since the index
+/// was last folded, or all of a table too small to be indexed, are scanned.
+async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>> {
+    use lance::index::scalar::open_scalar_index;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::{SargableQuery, SearchResult};
+
+    let want: HashSet<&str> = ids.iter().copied().collect();
+    let mut out: HashMap<String, u64> = HashMap::new();
+    if want.is_empty() {
+        return Ok(out);
+    }
+    let indices = ds.load_indices().await.map_err(lerr)?;
+    let index = indices.iter().find(|i| i.name == ID_INDEX);
+    let covered = index
+        .and_then(|i| i.fragment_bitmap.clone())
+        .unwrap_or_default();
+    let fragments = ds.get_fragments();
+    let unindexed: Vec<_> = fragments
+        .iter()
+        .filter(|f| !covered.contains(f.id() as u32))
+        .map(|f| f.metadata().clone())
+        .collect();
+    if let Some(meta) = index {
+        let idx = open_scalar_index(ds, "_id", meta, &NoOpMetricsCollector)
             .await
             .map_err(lerr)?;
-        for b in found {
-            let fid = b.column(0).as_string::<i32>();
+        let query = SargableQuery::IsIn(
+            want.iter()
+                .map(|s| ScalarValue::Utf8(Some(s.to_string())))
+                .collect(),
+        );
+        let found = match idx
+            .search(&query, &NoOpMetricsCollector)
+            .await
+            .map_err(lerr)?
+        {
+            SearchResult::Exact(s) | SearchResult::AtMost(s) | SearchResult::AtLeast(s) => s,
+        };
+        // The index may still list rows deleted since it was built.
+        let mut deleted = HashMap::new();
+        for f in &fragments {
+            if covered.contains(f.id() as u32) {
+                deleted.insert(f.id() as u64, f.get_deletion_vector().await.map_err(lerr)?);
+            }
+        }
+        let addrs: Vec<u64> = found
+            .true_rows()
+            .into_addr_iter()
+            .filter(|a| match deleted.get(&(a >> 32)) {
+                Some(Some(dv)) => !dv.contains(*a as u32),
+                Some(None) => true,
+                None => false,
+            })
+            .collect();
+        if !addrs.is_empty() {
+            let b = ds
+                .take_rows(
+                    &addrs,
+                    ProjectionRequest::from_columns(["_id"], ds.schema()),
+                )
+                .await
+                .map_err(lerr)?;
+            let got = b.column_by_name("_id").unwrap().as_string::<i32>();
+            for (i, a) in addrs.iter().enumerate() {
+                if want.contains(got.value(i)) {
+                    out.insert(got.value(i).to_string(), *a);
+                }
+            }
+        }
+    }
+    if !unindexed.is_empty() {
+        let mut sc = ds.scan();
+        sc.with_fragments(unindexed);
+        sc.project(&["_id"]).map_err(lerr)?;
+        sc.with_row_address();
+        let mut stream = sc.try_into_stream().await.map_err(lerr)?;
+        while let Some(b) = stream.try_next().await.map_err(lerr)? {
+            let fid = b.column_by_name("_id").unwrap().as_string::<i32>();
+            let addr = b
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_primitive::<arrow::datatypes::UInt64Type>();
             for i in 0..b.num_rows() {
-                out.insert(fid.value(i).to_string(), (pos_of(&b, i), job_of(&b, i)));
+                if want.contains(fid.value(i)) {
+                    out.insert(fid.value(i).to_string(), addr.value(i));
+                }
             }
         }
     }
@@ -1514,6 +1681,56 @@ mod upsert_tests {
             "job-a",
         );
         assert_eq!(existing_rows(&ds, &probe).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn index_lookups_skip_deleted_rows_and_read_the_unindexed_tail() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let n = ID_INDEX_MIN_ROWS as u64 + 10;
+        let pos: Vec<u64> = (0..n).collect();
+        t.upsert_rows("t", vec![rows(&ids(0..n), &pos, "job-a")])
+            .await
+            .unwrap();
+        // The second commit indexes `_id`; the last one is a tail the index does not cover.
+        t.upsert_rows("t", vec![rows(&ids(n..n + 1), &[n], "job-a")])
+            .await
+            .unwrap();
+        t.delete_ids("t", &["r7".to_string()]).await.unwrap();
+        t.upsert_rows(
+            "t",
+            vec![rows(&ids(n + 1..n + 3), &[n + 1, n + 2], "job-a")],
+        )
+        .await
+        .unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let idx = ds.load_indices().await.unwrap();
+        let covered = idx.iter().find(|i| i.name == ID_INDEX).unwrap();
+        assert!(
+            ds.get_fragments().iter().any(|f| !covered
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .contains(f.id() as u32)),
+            "the last commit is not folded into the index yet"
+        );
+        let want = ["r3", "r7", format!("r{}", n + 1).leak(), "missing"];
+        let found = id_addresses(&ds, &want).await.unwrap();
+        let mut got: Vec<&str> = found.keys().map(String::as_str).collect();
+        got.sort_unstable();
+        let tail = format!("r{}", n + 1);
+        let mut expected = vec!["r3", tail.as_str()];
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+        // A deleted id written again is a new row, not a duplicate.
+        t.upsert_rows("t", vec![rows(&["r7".into()], &[7], "job-b")])
+            .await
+            .unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap() as u64, n + 3);
     }
 }
 

@@ -11,7 +11,7 @@ mod tables;
 
 pub use changes::Changes;
 pub use columns::{
-    HASH_COLUMN, KEY_COLUMN, SystemColumns, cursor_type, internal_key_column,
+    HASH_COLUMN, KEY_COLUMN, ROWADDR_COLUMN, SystemColumns, cursor_type, internal_key_column,
     internal_recipe_column, is_internal, key_array, key_at, key_type, pos_array, pos_type,
     system_fields, with_system_columns,
 };

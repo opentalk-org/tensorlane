@@ -14,7 +14,9 @@ use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
 use fg_system::CallEvent;
-use fg_tables::{internal_key_column, internal_recipe_column, is_internal, key_array, key_at};
+use fg_tables::{
+    ROWADDR_COLUMN, internal_key_column, internal_recipe_column, is_internal, key_array, key_at,
+};
 use futures::StreamExt;
 
 use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
@@ -200,14 +202,14 @@ impl TableStage {
                     };
                     let stream = ctx
                         .tables
-                        .scan_stream(&ds, None, None, ctx.config.batch_rows)
+                        .scan_addressed(&ds, ctx.config.batch_rows)
                         .await?;
                     let mut seen = 0u64;
                     let mut results = stream
                         .map(|b| {
                             let (this, ctx) = (this.clone(), ctx.clone());
                             async move {
-                                let mut b = b.map_err(Error::storage)?;
+                                let mut b = b?;
                                 if let Some(l) = limit {
                                     b = b.slice(0, b.num_rows().min(l as usize));
                                 }
@@ -613,11 +615,20 @@ impl TableStage {
                 .collect();
             if !write.is_empty() {
                 let wk = key_array(write.iter().map(|i| Some(keys[*i as usize])));
-                let cells = RecordBatch::try_from_iter([(
+                let mut cells = RecordBatch::try_from_iter([(
                     "_id",
                     str_array(write.iter().map(|i| ids[*i as usize].clone()).collect()),
                 )])
                 .map_err(Error::storage)?;
+                if let Some(a) = batch.column_by_name(ROWADDR_COLUMN) {
+                    let a = arrow::compute::take(
+                        a.as_ref(),
+                        &arrow::array::UInt32Array::from(write.clone()),
+                        None,
+                    )
+                    .map_err(Error::storage)?;
+                    cells = set_column(&cells, ROWADDR_COLUMN, a, Default::default())?;
+                }
                 let vals = arrow::compute::take(
                     column.as_ref(),
                     &arrow::array::UInt32Array::from(write.clone()),

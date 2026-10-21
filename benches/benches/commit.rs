@@ -7,11 +7,14 @@
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, AsArray, BinaryArray, RecordBatch, StringArray, UInt64Array};
+use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
 use fg_benches::{RUNS, header, report_rate, time};
 use fg_tables::{
-    CellWrite, SystemColumns, Tables, internal_key_column, key_array, with_system_columns,
+    CellWrite, ROWADDR_COLUMN, SystemColumns, Tables, internal_key_column, key_array,
+    with_system_columns,
 };
+use futures::StreamExt;
 
 /// Payload bytes per row; with `_id`, `_pos` and `_job` a row is about 100 bytes.
 const PAYLOAD: usize = 64;
@@ -82,6 +85,7 @@ fn main() {
     let mut append = (Vec::new(), Vec::new());
     let mut upsert = (Vec::new(), Vec::new());
     let mut cell = Vec::new();
+    let mut cell_addressed = Vec::new();
     let mut small_cells = Vec::new();
     for _ in 0..RUNS {
         let tmp = fg_testing::TempStore::new();
@@ -122,6 +126,40 @@ fn main() {
             })
         });
         cell.push(n as f64 / s / 1e6);
+        // Cells of rows a table stage read from the table: they carry their row addresses
+        // (`Tables::scan_addressed`), so no row is looked up.
+        let addrs: Vec<u64> = rt.block_on(async {
+            let ds = tables.latest("u").await.unwrap().unwrap();
+            let mut out = Vec::new();
+            let mut stream = tables.scan_addressed(&ds, 65_536).await.unwrap();
+            while let Some(b) = stream.next().await {
+                let b = b.unwrap();
+                let a = b
+                    .column_by_name(ROWADDR_COLUMN)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                out.extend(a.values().iter().copied());
+            }
+            out
+        });
+        let (_, s) = time(|| {
+            rt.block_on(async {
+                for start in (0..n).step_by(COMMIT_ROWS as usize) {
+                    let end = (start + COMMIT_ROWS).min(n);
+                    let mut w = cells(start, end);
+                    let a: ArrayRef = Arc::new(UInt64Array::from(
+                        addrs[start as usize..end as usize].to_vec(),
+                    ));
+                    let mut fields = w.batch.schema().fields().to_vec();
+                    fields.push(Arc::new(Field::new(ROWADDR_COLUMN, DataType::UInt64, true)));
+                    let mut cols = w.batch.columns().to_vec();
+                    cols.push(a);
+                    w.batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).unwrap();
+                    tables.write_cells("u", vec![w]).await.unwrap();
+                }
+            })
+        });
+        cell_addressed.push(n as f64 / s / 1e6);
         // Cells in small commits over the whole table: the commit rate of a short commit
         // interval, where each commit must cost about its own cells, not the table.
         let small = 16_384u64;
@@ -158,6 +196,12 @@ fn main() {
         &format!("cells of a column, {n} rows"),
         "M rows/s",
         cell,
+    );
+    report_rate(
+        "commit",
+        &format!("cells of a column by row address, {n} rows"),
+        "M rows/s",
+        cell_addressed,
     );
     report_rate(
         "commit",

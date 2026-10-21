@@ -19,6 +19,9 @@ pub fn internal_recipe_column(column: &str) -> String {
 
 /// Per-row content hash used to diff two versions.
 pub const HASH_COLUMN: &str = "__fg_hash";
+/// Row address (Lance `_rowaddr`) of a row read from storage, carried with it through a
+/// table stage so its cells are written without a lookup.
+pub const ROWADDR_COLUMN: &str = "__fg_rowaddr";
 /// Cell key of the producing call (1→N children: the parent's cell key).
 pub const KEY_COLUMN: &str = "__fg_key";
 
