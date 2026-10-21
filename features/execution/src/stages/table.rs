@@ -17,7 +17,7 @@ use fg_system::CallEvent;
 use fg_tables::{internal_key_column, internal_recipe_column, is_internal};
 use futures::StreamExt;
 
-use super::{call_args, fg_catalog_now, key_hex, report_errors};
+use super::{ResolvedValue, call_args, fg_catalog_now, key_hex, report_errors, resolve_value_args};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::runtime::Ctx;
@@ -35,6 +35,8 @@ pub(crate) struct ColumnPlan {
     /// joins `key_base` before the first row is keyed.
     /// Nodes whose return values are `init` arguments of the op.
     init_values: Vec<String>,
+    /// `Value` arguments, resolved when the stage starts.
+    values: Vec<ResolvedValue>,
 }
 
 pub struct TableStage {
@@ -83,6 +85,7 @@ impl TableStage {
                 key_base: *key_base,
                 args: args.clone(),
                 init_values,
+                values: Vec::new(),
             });
         }
         // Dependency order: a column reading another computed column of this table runs after it.
@@ -128,6 +131,11 @@ impl TableStage {
                     .raw(blob.as_bytes())
                     .finish();
             }
+            let (values, key) = resolve_value_args(ctx, &c.args, c.key_base)
+                .await
+                .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", c.op.name)))?;
+            c.values = values;
+            c.key_base = key;
         }
         Ok(())
     }
@@ -358,7 +366,7 @@ impl TableStage {
         failed: &mut [bool],
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed)?;
+        let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed, &c.values)?;
         let streams = super::stream::row_feed(ctx, &c.args).await?;
         let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);

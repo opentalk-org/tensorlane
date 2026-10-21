@@ -24,12 +24,15 @@ use crate::util::{extract, row_struct};
 use crate::worker::{LogLine, RowError};
 
 /// The per-row arguments of a call over `batch`: the arrays its cell keys hash (parameter
-/// order) and the worker input batch (one column per parameter).
+/// order) and the worker input batch (one column per parameter). `values` holds the
+/// resolved `Value` arguments (one row each), repeated for every row; their identity is in
+/// the caller's key base, so they are not hashed per row.
 pub(crate) fn call_args(
     node: &str,
     args: &[ArgSpec],
     batch: &RecordBatch,
     computed: &[String],
+    values: &[ResolvedValue],
 ) -> Result<(Vec<ArrayRef>, RecordBatch)> {
     let mut arrays = Vec::new();
     let mut fields = vec![Field::new("_id", arrow::datatypes::DataType::Utf8, true)];
@@ -45,9 +48,17 @@ pub(crate) fn call_args(
             ArgValue::Rows { .. } => (row_struct(batch, computed)?, Default::default()),
             ArgValue::Const { .. } | ArgValue::Secret { .. } | ArgValue::Stream { .. } => continue,
             ArgValue::Value { .. } => {
-                return Err(Error::Planning(format!(
-                    "node {node}: Value arguments of per-row ops are not implemented yet"
-                )));
+                let v = values.iter().find(|v| v.param == a.param).ok_or_else(|| {
+                    Error::Planning(format!("node {node}: Value {:?} was not resolved", a.param))
+                })?;
+                let zeros = arrow::array::UInt32Array::from(vec![0u32; batch.num_rows()]);
+                let arr = arrow::compute::take(&v.array, &zeros, None).map_err(Error::storage)?;
+                fields.push(
+                    Field::new(&a.param, arr.data_type().clone(), true)
+                        .with_metadata(v.metadata.clone()),
+                );
+                cols.push(arr);
+                continue;
             }
         };
         arrays.push(arr.clone());
@@ -57,6 +68,44 @@ pub(crate) fn call_args(
     let input =
         RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)?;
     Ok((arrays, input))
+}
+
+/// A `Value` argument of a per-row op or source, read once per job.
+#[derive(Clone)]
+pub(crate) struct ResolvedValue {
+    pub(crate) param: String,
+    pub(crate) array: ArrayRef,
+    pub(crate) metadata: std::collections::HashMap<String, String>,
+}
+
+/// Wait for the `Value` arguments of a call (their calls may run in this job), and return
+/// them with `key_base` extended by each value's content: a new value recomputes.
+pub(crate) async fn resolve_value_args(
+    ctx: &Ctx,
+    args: &[ArgSpec],
+    key_base: Key,
+) -> Result<(Vec<ResolvedValue>, Key)> {
+    let mut values = Vec::new();
+    let mut key = key_base;
+    for a in args {
+        let ArgValue::Value { node } = &a.value else {
+            continue;
+        };
+        let blob = ctx.value_blob(node).await?;
+        let batch = stream::decode_value(&ctx.tables.store().blobs().read(&blob).await?)?;
+        let field = batch.schema().field(0).clone();
+        key = fg_core::Hasher::new("fg-value")
+            .raw(&key.0)
+            .field(a.param.as_bytes())
+            .raw(blob.as_bytes())
+            .finish();
+        values.push(ResolvedValue {
+            param: a.param.clone(),
+            array: batch.column(0).clone(),
+            metadata: field.metadata().clone(),
+        });
+    }
+    Ok((values, key))
 }
 
 pub(crate) fn key_hex(keys: &[Key]) -> Vec<Option<String>> {

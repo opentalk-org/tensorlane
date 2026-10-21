@@ -189,6 +189,67 @@ def test_value_call_from_a_result(p):
     assert p.get(fresh) == Metric(3, 0.5)
 
 
+def test_value_arguments_of_per_row_ops_and_sources(p, tmp_path):
+    log = tmp_path / "scale.txt"
+
+    def scale(x: int, factor: Metric) -> int:
+        with open(log, "a") as f:
+            f.write("row\n")
+        return x * factor.step
+
+    def offsets(x: int, by: int) -> Iterator[dict]:
+        yield {"y": x + by}
+
+    def counter(upto: int) -> Iterator[dict]:
+        for i in range(upto):
+            yield {"id": f"c{i}", "i": i}
+
+    def fit(xs: Iterable[dict]) -> Generator[Metric, None, Metric]:
+        n = sum(r["x"] for r in xs)
+        yield Metric(n, 0.0)
+        return Metric(n, 1.0)
+
+    run = fg.op(fit)(numbered(p, "train", 3))  # x = 0, 1, 2: returns Metric(3, ...)
+    t = numbered(p, "t", 3)
+    t["scaled"] = fg.op(scale)(t.x, factor=run.result)
+    shifted = p.table("shifted", fg.op(offsets)(t.x, by=run.result.step))
+    src = p.table("counted", fg.op(counter)(upto=run.result.step))
+    job = p.run(run, t.scaled, shifted, src).wait()  # live: waits for the trainer's return
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT scaled FROM t ORDER BY _pos") == [{"scaled": 0}, {"scaled": 3}, {"scaled": 6}]
+    assert rows(p, "SELECT y FROM shifted ORDER BY _pos") == [{"y": 3}, {"y": 4}, {"y": 5}]
+    assert rows(p, "SELECT i FROM counted ORDER BY _pos") == [{"i": 0}, {"i": 1}, {"i": 2}]
+    assert log.read_text().count("row") == 3
+
+    # unlisted trainer: its committed value is read; nothing recomputes
+    job = p.run(t.scaled, shifted, src).wait()
+    assert job.status == "succeeded", job._error
+    assert log.read_text().count("row") == 3
+
+    # a new value recomputes every cell that read it
+    p.table("train").append([{"id": "r003", "x": 3}])
+    job = p.run(run, t.scaled).wait()
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT scaled FROM t ORDER BY _pos") == [{"scaled": 6 * i} for i in range(3)]
+    assert log.read_text().count("row") == 6
+
+
+def test_value_argument_of_a_batched_op_is_one_value(p):
+    def fit(xs: Iterable[dict]) -> int:
+        return len(list(xs))
+
+    def add(x: list[int], n: int) -> list[int]:
+        assert isinstance(n, int)
+        return [v + n for v in x]
+
+    n = fg.op(fit)(numbered(p, "train", 3))
+    t = numbered(p, "t", 3)
+    t["plus"] = fg.op(add, batch=fg.Batch(max_items=8))(t.x, n=n)
+    job = p.run(n, t.plus).wait()
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT plus FROM t ORDER BY _pos") == [{"plus": 3}, {"plus": 4}, {"plus": 5}]
+
+
 @dataclasses.dataclass
 class Seen:
     keys: list

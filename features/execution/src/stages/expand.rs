@@ -16,7 +16,7 @@ use fg_tables::KEY_COLUMN;
 use futures::TryStreamExt;
 
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
-use super::{call_args, report_errors, report_logs};
+use super::{ResolvedValue, call_args, report_errors, report_logs, resolve_value_args};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
@@ -34,6 +34,8 @@ pub struct ExpandStage {
     table: String,
     /// Computed columns of the parent table (not part of its rows as records).
     computed: Vec<String>,
+    /// `Value` arguments, resolved when the stage starts.
+    values: Vec<ResolvedValue>,
 }
 
 impl ExpandStage {
@@ -62,10 +64,21 @@ impl ExpandStage {
                 .table(parent)
                 .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default(),
+            values: Vec::new(),
         })
     }
 
-    pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
+    pub async fn run(
+        mut self,
+        ctx: Arc<Ctx>,
+        mut input: Receiver,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let (values, key) = resolve_value_args(&ctx, &self.args, self.key_base)
+            .await
+            .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", self.op.name)))?;
+        self.values = values;
+        self.key_base = key;
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.deleted {
@@ -186,7 +199,7 @@ impl ExpandStage {
     async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
         let batch = msg.batch;
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&self.node, &self.args, &batch, &self.computed)?;
+        let (arrays, input) = call_args(&self.node, &self.args, &batch, &self.computed, &self.values)?;
         let streams = super::stream::row_feed(ctx, &self.args).await?;
         let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
         let keys = cell_keys(&self.key_base, &arrays, &stream_ids, n);

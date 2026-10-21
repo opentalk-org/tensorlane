@@ -21,6 +21,7 @@ use crate::util::{quote, u32s};
 pub struct SourceStage {
     node: String,
     op: OpSpec,
+    args: Vec<fg_protocol::ArgSpec>,
     key_base: Key,
     call_key: Key,
     table: String,
@@ -33,7 +34,10 @@ pub(crate) fn result_call_key(key_base: &Key) -> Key {
 
 impl SourceStage {
     pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<SourceStage> {
-        let NodeKind::Call { op, key_base, .. } = &node.kind else {
+        let NodeKind::Call {
+            op, key_base, args, ..
+        } = &node.kind
+        else {
             return Err(Error::Planning(format!("{} is not a call", node.id)));
         };
         let table = index
@@ -43,14 +47,27 @@ impl SourceStage {
         Ok(SourceStage {
             node: node.id.clone(),
             op: index.op(op)?.clone(),
+            args: args.clone(),
             key_base: *key_base,
             call_key,
             table: table.to_string(),
         })
     }
 
-    pub async fn run(self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
-        let r = self.run_calls(&ctx, out).await;
+    pub async fn run(mut self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
+        // `Value` arguments: the worker reads them itself; their content picks the call.
+        let r = match super::resolve_value_args(&ctx, &self.args, self.key_base).await {
+            Ok((values, key)) => {
+                if !values.is_empty() {
+                    self.call_key = result_call_key(&key);
+                }
+                self.run_calls(&ctx, out).await
+            }
+            Err(e) => Err(Error::Planning(format!(
+                "op {}: Value argument: {e}",
+                self.op.name
+            ))),
+        };
         ctx.call_finished(&self.node, r.is_ok());
         r
     }

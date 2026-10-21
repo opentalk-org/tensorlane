@@ -158,11 +158,15 @@ class InProcessWorker:
             )
         return value
 
-    def _setup(self, node: CallNode, n: int) -> tuple[dict[str, Any], Callable[..., Any]] | list[Any]:
-        """The call's arguments (secrets and init Values resolved) and its callable, or, if
+    def _setup(
+        self, node: CallNode, n: int, cols: dict[str, list[Any]] | None = None
+    ) -> tuple[dict[str, Any], Callable[..., Any]] | list[Any]:
+        """The call's arguments (secrets and init Values resolved, `Value` arguments taken out
+        of `cols`, where the node runtime repeated them per row) and its callable, or, if
         that fails, the failure of all `n` rows."""
         try:
-            return self._resolve(node.consts), self._callable(node)
+            values = _take_values(node, cols) if cols is not None else {}
+            return {**self._resolve(node.consts), **values}, self._callable(node)
         except Exception as e:  # noqa: BLE001 - user __init__ may raise anything
             f = _failure(e)
             return [(i, 1, f.error_type, f.message, f.tb, f.oom) for i in range(n)]
@@ -224,7 +228,7 @@ class InProcessWorker:
         errors: list[tuple[int, int, str, str, str, bool]] = []
         streams = self._row_streams(node, feed)
         with _Logged() as logs:
-            setup = self._setup(node, n)
+            setup = self._setup(node, n, cols)
             if isinstance(setup, list):
                 errors = setup
             elif node.op._batch is not None:
@@ -367,7 +371,7 @@ class InProcessWorker:
         errors: list[tuple[int, int, str, str, str, bool]] = []
         streams = self._row_streams(node, feed)
         with _Logged() as logs:
-            setup = self._setup(node, n)
+            setup = self._setup(node, n, cols)
             if isinstance(setup, list):
                 return self._yield_batch(records), setup, logs
             consts, fn = setup
@@ -455,7 +459,11 @@ class _SourceRun:
 
     def _start(self) -> None:
         fn = self.worker._callable(self.node)
-        self.gen = self._wrap(fn(**self.worker._resolve(self.node.consts)))
+        kwargs = self.worker._resolve(self.node.consts)
+        for name, ref in self.node.args:
+            if isinstance(ref, Value):
+                kwargs[name] = self.worker.project.get(ref)
+        self.gen = self._wrap(fn(**kwargs))
 
     def _wrap(self, gen: Any) -> Iterator[Any]:
         self.returned = yield from self.worker._yields(self.node, gen)
@@ -498,6 +506,18 @@ class _SourceRun:
         if self.gen is not None:
             self.gen.close()
         self.done = True
+
+
+def _take_values(node: CallNode, cols: dict[str, list[Any]]) -> dict[str, Any]:
+    """`Value` arguments of a per-row call: one value each, with the client's field access."""
+    out = {}
+    for name, ref in node.args:
+        if isinstance(ref, Value) and name in cols:
+            v = cols.pop(name)[0]
+            for f in ref._fields:
+                v = v[f] if isinstance(v, dict) else getattr(v, f)
+            out[name] = _as_annotated(node, name, v)
+    return out
 
 
 def _row_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], i: int) -> dict[str, Any]:

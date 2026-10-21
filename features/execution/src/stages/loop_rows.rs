@@ -151,7 +151,7 @@ impl LoopRowsStage {
         let NodeKind::Call { args, .. } = &self.node.kind else {
             unreachable!()
         };
-        let (_, input) = call_args(&self.node.id, args, &row, &self.computed)?;
+        let (_, input) = call_args(&self.node.id, args, &row, &self.computed, &[])?;
         let call_id = new_call_id();
         let record = |status| CallRecord {
             id: call_id.clone(),

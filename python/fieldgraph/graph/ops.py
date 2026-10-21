@@ -252,7 +252,7 @@ class Op:
         row_tables: list[Table] = []
         arg_specs: list[tuple[str, Any]] = []
         consts: dict[str, Any] = {}
-        has_stream = has_value = False
+        has_stream = False
         for p in self._params:
             if p.kind == p.VAR_POSITIONAL:
                 raise TypeError(f"op {self.name!r}: *args parameters are not supported")
@@ -278,7 +278,6 @@ class Op:
                     row_tables.append(v)
                 arg_specs.append((p.name, v))
             elif isinstance(v, Value):
-                has_value = True
                 arg_specs.append((p.name, v))
             elif isinstance(v, list | tuple | dict) and _contains_ref(v):
                 template, columns = _template(self.name, p.name, v)
@@ -307,11 +306,6 @@ class Op:
         else:
             shape = (
                 ("row_stream" if row_table else "reduce") if has_stream else ("row" if row_table else "value")
-            )
-        if has_value and shape in ("row", "expand", "row_stream", "expand_stream", "source"):
-            raise NotImplementedError(
-                f"op {self.name!r}: Value arguments of per-row ops and sources are not implemented yet; "
-                "pass the Value to a streaming op, or to init= of a class op"
             )
         hashes = {}
         for k, v in consts.items():
