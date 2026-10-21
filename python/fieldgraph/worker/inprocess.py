@@ -560,13 +560,21 @@ def _one_batch(reader: pa.RecordBatchReader) -> pa.RecordBatch:
     return reader.read_all().combine_chunks().to_batches()[0]
 
 
+def _own(obj: Any, name: str, default: Any) -> Any:
+    """An attribute the object has itself (refs answer any other name with a new ref)."""
+    try:
+        return object.__getattribute__(obj, name)
+    except AttributeError:
+        return default
+
+
 def _stream_params(node: CallNode) -> set[str]:
     from fieldgraph.graph.refs import Column, Table
 
     return {
         name
         for name, v in node.args
-        if (isinstance(v, Table | Column) or getattr(v, "_fg_rows", False)) and name in node.op._streams
+        if (isinstance(v, Table | Column) or _own(v, "_fg_rows", False)) and name in node.op._streams
     }
 
 
@@ -674,10 +682,10 @@ class _Stream:
     def __init__(self, worker: InProcessWorker, node: CallNode, param: str, feed: Any, positions: _Positions):
         self.worker, self.node, self.param, self.feed, self.positions = worker, node, param, feed, positions
         ref = next((v for name, v in node.args if name == param), None)
-        self.column = getattr(ref, "_fg_column", type(ref).__name__ == "Column")
+        self.column = _own(ref, "_fg_column", type(ref).__name__ == "Column")
         # A generator's own output table: its rows are the yielded values.
         producer = getattr(ref, "_node", None)
-        self.yields = getattr(
+        self.yields = _own(
             ref, "_fg_yields", getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column
         )
 

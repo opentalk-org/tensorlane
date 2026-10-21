@@ -612,14 +612,21 @@ impl Server {
                 .await?;
                 Value::Null
             }
-            "sync_literal" => json!(
-                host.sync_literal(arg_str(&args, "table")?, need_body()?, arg_str(&args, "hash")?)
-                    .await?
-            ),
-            "append" => json!(host.append(arg_str(&args, "table")?, need_body()?).await?),
-            "update" => json!(host.update(arg_str(&args, "table")?, need_body()?).await?),
-            "delete" => {
-                json!(host.delete(arg_str(&args, "table")?, arg_str(&args, "row_id")?).await?)
+            "sync_literal" | "append" | "update" | "delete" => {
+                let table = arg_str(&args, "table")?;
+                let v = match method {
+                    "sync_literal" => {
+                        host.sync_literal(table, need_body()?, arg_str(&args, "hash")?)
+                            .await?
+                    }
+                    "append" => host.append(table, need_body()?).await?,
+                    "update" => host.update(table, need_body()?).await?,
+                    _ => host.delete(table, arg_str(&args, "row_id")?).await?,
+                };
+                if let Some(v) = v {
+                    self.edited(project, &host, table, v).await;
+                }
+                json!(v)
             }
             "submit" => {
                 let req: RunRequest = parse(arg(&args, "request")?)?;
@@ -699,6 +706,28 @@ impl Server {
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),
         };
         Ok(Some((v, None)))
+    }
+
+    /// Tell every node runtime about an edit, so jobs reading the table live see it.
+    async fn edited(&self, project: &str, host: &ProjectHost, table: &str, version: u64) {
+        let Some(c) = host.tables.changes_since(table, version.saturating_sub(1)) else {
+            return;
+        };
+        let msg = Message::Request {
+            seq: 0,
+            method: "edit".into(),
+            args: json!({
+                "project": project,
+                "table": table,
+                "version": c.version,
+                "written": c.written,
+                "deleted": c.deleted,
+            }),
+        };
+        let nodes: Vec<Arc<NodeEntry>> = self.nodes.lock().unwrap().values().cloned().collect();
+        for n in nodes {
+            let _ = n.peer.send_message(msg.clone()).await;
+        }
     }
 
     async fn submit(&self, project: &str, host: &Arc<ProjectHost>, req: RunRequest) -> Result<String> {

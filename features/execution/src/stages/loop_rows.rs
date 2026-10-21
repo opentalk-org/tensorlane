@@ -103,6 +103,7 @@ pub(crate) async fn loop_cells(
                     feed,
                     rank: 0,
                     ranks: 1,
+                    partition: 0,
                 })
                 .await?;
             let mut logs = Vec::new();

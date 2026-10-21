@@ -252,6 +252,20 @@ impl NodeHost {
                     });
                 }
                 Message::Cancel { job } => node.cancel(&job).await,
+                Message::Request { method, args, .. } if method == "edit" => {
+                    let project = args["project"].as_str().unwrap_or_default();
+                    if let Some(pn) = node.projects.lock().await.get(project) {
+                        let ids = |k: &str| -> Vec<String> {
+                            serde_json::from_value(args[k].clone()).unwrap_or_default()
+                        };
+                        pn.tables.record_edit(
+                            args["table"].as_str().unwrap_or_default(),
+                            args["version"].as_u64().unwrap_or(0),
+                            ids("written"),
+                            ids("deleted"),
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -291,6 +305,13 @@ impl NodeHost {
             return Ok(());
         }
         let pn = self.project(&project, &store, &catalog).await?;
+        // Edits of live tables reach this node from the coordinator from now on; the
+        // journal starts at the version the table has now.
+        for t in &plan.live_tables {
+            if let Some(v) = pn.tables.latest_version(t).await? {
+                pn.tables.record_edit(t, v, vec![], vec![]);
+            }
+        }
         let specs = worker_specs(&plan);
         let job = Arc::new(JobState {
             project: project.clone(),
@@ -865,6 +886,17 @@ impl NodeHost {
                     .as_str()
                     .ok_or_else(|| Error::Protocol("put_blob needs a path".into()))?;
                 Ok(json!(pn.store.blobs().put_file(Path::new(path)).await?))
+            }
+            "value" => {
+                let base = args["key_base"].clone();
+                let call = self
+                    .coord
+                    .call("latest_call", json!({"project": proc.project, "base": base}))
+                    .await?;
+                match call["result_blob"].as_str() {
+                    Some(h) => Ok(json!(pn.store.blobs().path(h).await?.display().to_string())),
+                    None => Ok(Value::Null),
+                }
             }
             "secret" => {
                 self.coord

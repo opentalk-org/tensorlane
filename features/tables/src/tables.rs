@@ -64,6 +64,11 @@ impl Tables {
         self.changes.subscribe(table)
     }
 
+    /// Record an edit another process made (a node runtime learns the coordinator's edits).
+    pub fn record_edit(&self, table: &str, version: u64, written: Vec<String>, deleted: Vec<String>) {
+        self.changes.record(table, version, written, deleted);
+    }
+
     /// Edits of an editable table after `version`; `None` once they are too far back.
     pub fn changes_since(&self, table: &str, version: u64) -> Option<crate::changes::Changes> {
         self.changes.since(table, version)

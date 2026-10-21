@@ -102,9 +102,31 @@ class _Site:
     argument whether it is rows (a Table or Column) and the field access applied to it."""
 
     def __init__(self, op: Any, consts: dict[str, Any], args: list[tuple[str, Any]]):
+        from fieldgraph.graph.refs import Value
+
         self.op = op
         self.consts = consts
-        self.args = [(name, _Ref(v)) for name, v in args]
+        self.args = [(name, v if isinstance(v, Value) else _Ref(v)) for name, v in args]
+
+
+class _ValueNode:
+    """What a worker needs of the call behind a `Value`: its key base (to find the result)."""
+
+    def __init__(self, key_base: str, id: str):
+        self.key_base, self.id = key_base, id
+
+
+class _Pickler(cloudpickle.Pickler):
+    """Ships `Value` refs (in arguments and `init`) as their call's key base, so a worker
+    reads the committed value without the client's project."""
+
+    def reducer_override(self, obj: Any) -> Any:
+        from fieldgraph.graph.refs import Value
+
+        if type(obj) is Value:
+            node = obj._node
+            return (Value, (_ValueNode(node.key_base, node.id), obj._fields))
+        return super().reducer_override(obj)
 
 
 class _Ref:
@@ -147,7 +169,9 @@ def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
     for m in by_value:
         cloudpickle.register_pickle_by_value(m)
     try:
-        return cloudpickle.dumps({nid: _Site(n.op, n.consts, n.args) for nid, n in sites.items()})
+        buf = io.BytesIO()
+        _Pickler(buf).dump({nid: _Site(n.op, n.consts, n.args) for nid, n in sites.items()})
+        return buf.getvalue()
     finally:
         for m in by_value:
             cloudpickle.unregister_pickle_by_value(m)

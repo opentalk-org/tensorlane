@@ -19,6 +19,7 @@ import cloudpickle
 import pyarrow as pa
 
 from fieldgraph import _native
+from fieldgraph.tables import codec
 from fieldgraph.worker.inprocess import InProcessWorker, _rank_env
 
 
@@ -44,6 +45,18 @@ class _NodeServices:
 
     def put_blob(self, path: str) -> str:
         return json.loads(self.link.request("put_blob", json.dumps({"path": str(path)})))
+
+    def get(self, ref: Any) -> Any:
+        """The committed value of a `Value` argument (what `p.get` gives the client)."""
+        path = json.loads(self.link.request("value", json.dumps({"key_base": ref._node.key_base})))
+        if path is None:
+            raise LookupError(f"{ref!r} has not been computed (run the call that produces it first)")
+        with open(path, "rb") as f:
+            batch = pa.ipc.open_stream(f.read()).read_all().to_batches()[0]
+        value = codec.decode(batch.column(0), batch.schema.field(0), self.blob_path)[0]
+        for name in ref._fields:
+            value = value[name] if isinstance(value, dict) else getattr(value, name)
+        return value
 
 
 def _cache_dir() -> pathlib.Path:
@@ -108,9 +121,8 @@ class _LinkFeed:
         return self.link.read(self.call, param, pass_, offset)
 
 
-def _part(body: Any, name: str) -> Any:
+def _part(batch: Any, name: str) -> Any:
     """One part of a `Stream` batch body (a struct column) as a reader, or None."""
-    batch = body.read_all().combine_chunks()
     if name not in batch.schema.names:
         return None
     one = pa.RecordBatch.from_struct_array(batch.column(name).combine_chunks())
@@ -265,6 +277,7 @@ def main() -> None:
                         # torch.distributed reads the real environment.
                         os.environ.update(_rank_env(st["rank"], st["ranks"], st["call_id"]))
                     feed = _LinkFeed(link, seq)
+                    body = body.read_all().combine_chunks()
                     run = worker.start_stream(
                         job, node, op, st["call_id"], _part(body, "row"), _part(body, "values"),
                         _part(body, "resume"), [tuple(s) for s in st["starts"]], feed,
