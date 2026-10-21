@@ -635,7 +635,9 @@ def test_external_tables_in_an_object_store(p, tmp_path, monkeypatch):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     server = subprocess.Popen(
-        [sys.executable, "-m", "moto.server", "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        [sys.executable, "-m", "moto.server", "-p", str(port)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     try:
         endpoint = f"http://127.0.0.1:{port}"
@@ -660,10 +662,15 @@ def test_external_tables_in_an_object_store(p, tmp_path, monkeypatch):
         pq.write_table(pa.Table.from_pylist([{"k": "a", "v": 1}, {"k": "b", "v": 2}]), buf)
         s3.put_object(Bucket="warehouse", Key="events/part-0.parquet", Body=buf.getvalue())
         snap = _current_parquet_snapshot(p, "s3://warehouse/events/")
-        v = p.view("s3_events", f'SELECT k AS _id, v FROM parquet."s3://warehouse/events/" FOR VERSION AS OF {snap}')
+        v = p.view(
+            "s3_events", f'SELECT k AS _id, v FROM parquet."s3://warehouse/events/" FOR VERSION AS OF {snap}'
+        )
         j = p.run(v).wait()
         assert j.status == "succeeded", j._error
-        assert rows(p, "SELECT _id, v FROM s3_events ORDER BY _id") == [{"_id": "a", "v": 1}, {"_id": "b", "v": 2}]
+        assert rows(p, "SELECT _id, v FROM s3_events ORDER BY _id") == [
+            {"_id": "a", "v": 1},
+            {"_id": "b", "v": 2},
+        ]
     finally:
         server.terminate()
         server.wait()
