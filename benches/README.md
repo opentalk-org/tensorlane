@@ -21,6 +21,7 @@ cargo bench -p fg-benches --bench commit    # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench scan      # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench batching  # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench catalog   # FG_BENCH_POSTGRES=postgres://… adds Postgres
+cargo bench -p fg-benches --bench transport # FG_BENCH_MB=1024 per run
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
@@ -51,6 +52,18 @@ code unoptimized), so their figures are upper bounds for a release build.
 | all-hit rerun, test mode | 1M rows, 5 batched ops | 2.1 s | 10 s (C-PERF-009, asks local cluster): met in test mode |
 | first run of the same pipeline | 1M rows, 5 ops (5M cells) | 409 s | none; see limits |
 
+Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
+process, the receiver decoding every body; same machine as above):
+
+| Bench | Input | Median | Target (checklist) |
+| --- | --- | --- | --- |
+| shared-memory arena | 8 MB batches | 16.0 GB/s | 5 GB/s (C-PERF-003): met |
+| shared-memory arena | 64 MB batches | 1.85 GB/s | 5 GB/s: **missed** |
+| Unix socket | 8 MB / 64 MB batches | 0.91 / 0.34 GB/s | shared memory ≥ 5x: met (17x / 5.4x) |
+| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 200k msg/s: met |
+| shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 ≤ 30 µs: met |
+| wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | ≤ 1.2x the column (8 B/row): **missed**; the `_id` the node sends with every row is 14.5 B/row, and column + `_id` is 22.5 B/row, so nothing else travels |
+
 The design's per-row figure: 55 CPU-hours per 1B rows is 55 × 3600 s / 10⁹ = 198 µs of
 CPU per row (design §7 "Scale check").
 
@@ -65,6 +78,11 @@ CPU per row (design §7 "Scale check").
   table per commit, and at 5M rows it failed its 900 MB memory pool.
 - **First run of a 1M-row pipeline** costs 82 µs per cell in test mode, against 24 µs per
   cell at 100k rows. The growth is not explained yet.
-- **Shared-memory transport** throughput (C-PERF-003), the coordinator's CPU at 10
-  commits/s, the reorder buffer (C-PERF-011) and network bytes per batch (C-PERF-013) have
-  no bench yet. The transport bench belongs with the process-workers branch.
+- **Shared-memory transport, large batches.** A batch body is one copy into the arena, but
+  Arrow's IPC writer first copies every buffer into a growing `Vec`, so a 64 MB batch
+  costs two copies and fresh pages for that `Vec`; 8 MB batches stay in cache and reach
+  16 GB/s. Writing buffers straight into the arena needs an IPC encoder of our own.
+- **Wire bytes.** Only the op's columns travel, but every row also carries its `_id`
+  (here 14.5 B/row, a string), which dominates for narrow numeric columns.
+- The coordinator's CPU at 10 commits/s and the reorder buffer (C-PERF-011) have no bench
+  yet.

@@ -4,6 +4,8 @@
 //! `Hello`; messages and semantics are identical on all of them. QUIC and GPU-to-GPU
 //! transports are not implemented.
 
+#[allow(unsafe_code)]
+mod arena;
 mod conn;
 mod net;
 mod peer;

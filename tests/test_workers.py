@@ -466,3 +466,44 @@ def test_process_workers_get_cgroup_limits(cluster, monkeypatch, module, counter
     assert rows(p, "SELECT cpu FROM nums")[0]["cpu"].startswith("200000 ")
     errors = rows(p, "SELECT op, error_type FROM fg.errors WHERE job = ?", [job.id])
     assert {"op": "hog", "error_type": "OutOfMemory"} in errors
+
+
+def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    m = module(
+        """
+        import os
+        from typing import Iterable, Iterator
+
+        def keyed(rows: Iterable[dict]) -> Iterator[dict]:
+            for r in rows:
+                yield {"id": r["id"], "k": r["k"], "pid": os.getpid()}
+
+        def ranked(rows: Iterable[dict]) -> Iterator[dict]:
+            n = sum(1 for _ in rows)
+            yield {"rank": int(os.environ["RANK"]), "world": int(os.environ["WORLD_SIZE"]),
+                   "port": os.environ["MASTER_PORT"], "pid": os.getpid(), "n": n}
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("t", [{"id": str(i), "k": f"k{i % 30}"} for i in range(90)])
+    keyed, ranked = fg.op(m.keyed, by="k"), fg.op(m.ranked)
+    out = p.table("out", keyed(t))
+    ddp = p.table("ddp", ranked(t))
+    p.worker("by3", ops=[keyed], count=3)
+    p.worker("ddp2", ops=[ranked], count=2)
+    assert p.run(out, ddp).wait(120).status == "succeeded"
+    got = rows(p, "SELECT k, pid FROM out")
+    assert len(got) == 90
+    pid_of_key = {}
+    for r in got:
+        pid_of_key.setdefault(r["k"], set()).add(r["pid"])
+    assert all(len(v) == 1 for v in pid_of_key.values()), "each key in one process"
+    assert len({next(iter(v)) for v in pid_of_key.values()}) == 3
+    alive = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'by3' AND alive")}
+    assert {next(iter(v)) for v in pid_of_key.values()} <= alive
+    # Rank 0's yields are the call's; the group had 2 processes with one rendezvous port.
+    lead = rows(p, "SELECT rank, world, port, pid, n FROM ddp")
+    assert [r["rank"] for r in lead] == [0] and lead[0]["world"] == 2
+    ddp_pids = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2' AND alive")}
+    assert lead[0]["pid"] in ddp_pids and len(ddp_pids) == 2

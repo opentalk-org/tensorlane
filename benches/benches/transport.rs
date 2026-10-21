@@ -4,7 +4,8 @@
 //! - Bulk: batches of 8 and 64 MB sent as requests over the shared-memory arena and over
 //!   the plain Unix socket; the receiver decodes each body (arrays point into the arena)
 //!   and answers with an empty reply. Reported as payload GB/s.
-//! - Small: 1-row batches as sequential request/reply round trips: messages/s and latency.
+//! - Small: 1-row batches as sequential request/reply round trips (messages/s and
+//!   latency), and with 64 requests in flight.
 //! - Wire bytes: the `Batch` frame of a 1-column op over a 10-column table (the node sends
 //!   `_id` plus the op's columns), per row, against that column's Arrow size.
 //!
@@ -151,6 +152,24 @@ fn main() {
                 "transport  {kind}: 1-row round trips                         {rate:>12.0} msg/s"
             );
             report_latency("transport", &format!("{kind}: 1-row round trip"), "µs", lat);
+            // Many requests in flight, as a node runtime keeps its workers busy.
+            let mut rates = Vec::new();
+            for _ in 0..RUNS {
+                let t = Instant::now();
+                let calls = (0..64).map(|_| {
+                    let (peer, one) = (peer.clone(), one.clone());
+                    tokio::spawn(async move {
+                        for _ in 0..1000 {
+                            peer.call_frame("x", serde_json::Value::Null, Some(one.clone()))
+                                .await
+                                .unwrap();
+                        }
+                    })
+                });
+                futures::future::join_all(calls).await;
+                rates.push(64_000.0 / t.elapsed().as_secs_f64());
+            }
+            report_rate("transport", &format!("{kind}: 1-row batches, 64 in flight"), "msg/s", rates);
         }
     });
     wire_bytes();

@@ -4,14 +4,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use arrow_buffer::Buffer;
 use fg_core::{Error, Result};
 use fg_protocol::{
-    BodyKind, Frame, FrameSplitter, Message, decode_raw, encode_raw, ipc_bytes, ipc_decode,
+    BodyKind, Frame, FrameSplitter, Message, RawFrame, decode_raw, encode_raw, ipc_bytes,
+    ipc_decode,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 
+use crate::arena::{Arena, Mapped};
 use crate::shm;
 
 /// How a connection moves bytes, fastest first.
@@ -73,12 +74,17 @@ pub struct Tx {
     inner: TxInner,
 }
 
+/// This side's arena, created on the first large body; shared by both halves (the
+/// receiving half applies the peer's `Release`s).
+type ArenaSlot = Arc<std::sync::Mutex<Option<Arc<Arena>>>>;
+
 #[derive(Clone)]
 enum TxInner {
     Direct(mpsc::Sender<Frame>),
     Stream {
         w: Arc<Mutex<Writer>>,
         shm: Option<Arc<PathBuf>>,
+        arena: ArenaSlot,
     },
 }
 
@@ -94,6 +100,10 @@ enum RxInner {
         split: FrameSplitter,
         buf: Vec<u8>,
         shm: Option<Arc<PathBuf>>,
+        arena: ArenaSlot,
+        mapped: Mapped,
+        /// Regions of the peer's arena this side is done with, to send back as `Release`.
+        release: Option<mpsc::UnboundedSender<u64>>,
     },
 }
 
@@ -104,20 +114,35 @@ impl Tx {
                 .send(frame)
                 .await
                 .map_err(|_| Error::Protocol("peer closed".into())),
-            TxInner::Stream { w, shm } => {
+            TxInner::Stream { w, shm, arena } => {
                 let bytes = match (&frame.body, shm) {
                     (None, _) => encode_raw(&frame.message, BodyKind::None, &[])?,
-                    (Some(b), Some(dir)) => {
-                        let ipc = ipc_bytes(b)?;
-                        if ipc.len() >= shm::SHM_MIN_BYTES {
-                            let name = shm::write_segment(dir, &ipc)?;
-                            let handle = format!("{name}\n{}", ipc.len());
-                            encode_raw(&frame.message, BodyKind::Shm, handle.as_bytes())?
-                        } else {
-                            encode_raw(&frame.message, BodyKind::Inline, &ipc)?
+                    (Some(b), Some(dir)) if b.get_array_memory_size() >= shm::SHM_MIN_BYTES => {
+                        let a = {
+                            let mut slot = arena.lock().unwrap();
+                            match &*slot {
+                                Some(a) => Some(a.clone()),
+                                None => Arena::create(dir).ok().map(|a| {
+                                    let a = Arc::new(a);
+                                    *slot = Some(a.clone());
+                                    a
+                                }),
+                            }
+                        };
+                        match a.map(|a| a.write(b).map(|r| (a, r))).transpose()? {
+                            Some((a, Some((off, n)))) => {
+                                let handle = format!("{}\n{off}\n{n}", a.name);
+                                encode_raw(&frame.message, BodyKind::Arena, handle.as_bytes())?
+                            }
+                            _ => {
+                                let ipc = ipc_bytes(b)?;
+                                let name = shm::write_segment(dir, &ipc)?;
+                                let handle = format!("{name}\n{}", ipc.len());
+                                encode_raw(&frame.message, BodyKind::Shm, handle.as_bytes())?
+                            }
                         }
                     }
-                    (Some(b), None) => encode_raw(&frame.message, BodyKind::Inline, &ipc_bytes(b)?)?,
+                    (Some(b), _) => encode_raw(&frame.message, BodyKind::Inline, &ipc_bytes(b)?)?,
                 };
                 let mut w = w.lock().await;
                 w.write_all(&bytes).await?;
@@ -144,9 +169,24 @@ impl Rx {
     pub async fn recv(&mut self) -> Result<Option<Frame>> {
         match &mut self.inner {
             RxInner::Direct(rx) => Ok(rx.recv().await),
-            RxInner::Stream { r, split, buf, shm } => loop {
+            RxInner::Stream {
+                r,
+                split,
+                buf,
+                shm,
+                arena,
+                mapped,
+                release,
+            } => loop {
                 if let Some(bytes) = split.next_frame() {
-                    return decode(bytes, shm.as_deref()).map(Some);
+                    let raw = decode_raw(bytes)?;
+                    if let Message::Release { offset } = raw.message {
+                        if let Some(a) = arena.lock().unwrap().as_ref() {
+                            a.release(offset as usize);
+                        }
+                        continue;
+                    }
+                    return decode(raw, shm.as_deref(), mapped, release.as_ref()).map(Some);
                 }
                 let n = r.read(buf).await?;
                 if n == 0 {
@@ -158,8 +198,12 @@ impl Rx {
     }
 }
 
-fn decode(bytes: Buffer, shm_dir: Option<&PathBuf>) -> Result<Frame> {
-    let raw = decode_raw(bytes)?;
+fn decode(
+    raw: RawFrame,
+    shm_dir: Option<&PathBuf>,
+    mapped: &mut Mapped,
+    release: Option<&mpsc::UnboundedSender<u64>>,
+) -> Result<Frame> {
     let body = match raw.kind {
         BodyKind::None => None,
         BodyKind::Inline => Some(ipc_decode(raw.payload)?),
@@ -173,6 +217,20 @@ fn decode(bytes: Buffer, shm_dir: Option<&PathBuf>) -> Result<Frame> {
                 .ok_or_else(|| Error::Protocol("bad segment handle".into()))?;
             let len: usize = len.parse().map_err(Error::protocol)?;
             Some(ipc_decode(shm::read_segment(dir, name, len)?)?)
+        }
+        BodyKind::Arena => {
+            let (dir, release) = shm_dir.zip(release).ok_or_else(|| {
+                Error::Protocol("arena body on a connection without shared memory".into())
+            })?;
+            let handle = std::str::from_utf8(raw.payload.as_slice()).map_err(Error::protocol)?;
+            let mut parts = handle.split('\n');
+            let (Some(name), Some(off), Some(len)) = (parts.next(), parts.next(), parts.next())
+            else {
+                return Err(Error::Protocol("bad arena handle".into()));
+            };
+            let off: usize = off.parse().map_err(Error::protocol)?;
+            let len: usize = len.parse().map_err(Error::protocol)?;
+            Some(ipc_decode(mapped.view(dir, name, off, len, release)?)?)
         }
     };
     Ok(Frame {
@@ -195,12 +253,13 @@ impl Conn {
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         let (r, w) = tokio::io::split(stream);
-        let shm = (kind == TransportKind::Shm).then(|| Arc::new(shm::shm_dir()));
-        Conn {
+        let arena: ArenaSlot = Arc::default();
+        let mut c = Conn {
             tx: Tx {
                 inner: TxInner::Stream {
                     w: Arc::new(Mutex::new(Box::new(w))),
-                    shm: shm.clone(),
+                    shm: None,
+                    arena: arena.clone(),
                 },
             },
             rx: Rx {
@@ -208,11 +267,16 @@ impl Conn {
                     r: Box::new(r),
                     split: FrameSplitter::default(),
                     buf: vec![0; 256 << 10],
-                    shm,
+                    shm: None,
+                    arena,
+                    mapped: Mapped::default(),
+                    release: None,
                 },
             },
             kind,
-        }
+        };
+        c.settle(kind);
+        c
     }
 
     /// Switch a stream connection to the transport settled at `Hello` (shared memory is
@@ -223,7 +287,23 @@ impl Conn {
         if let TxInner::Stream { shm: s, .. } = &mut self.tx.inner {
             *s = shm.clone();
         }
-        if let RxInner::Stream { shm: s, .. } = &mut self.rx.inner {
+        let tx = self.tx.clone();
+        if let RxInner::Stream {
+            shm: s, release, ..
+        } = &mut self.rx.inner
+        {
+            if shm.is_some() && release.is_none() {
+                // Regions this side is done with go back to the peer's arena.
+                let (rel_tx, mut rel_rx) = mpsc::unbounded_channel::<u64>();
+                tokio::spawn(async move {
+                    while let Some(offset) = rel_rx.recv().await {
+                        if tx.send_message(Message::Release { offset }).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                *release = Some(rel_tx);
+            }
             *s = shm;
         }
     }

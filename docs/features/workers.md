@@ -124,6 +124,26 @@ At `p.run` the coordinator places every worker definition before it records the 
   mapping.
 - QUIC and GPU-to-GPU transports are not implemented.
 
+## Generator calls and stream parameters
+
+- A generator call (a source, an N→M or N→1 call, a value call) runs in one worker process
+  until it ends. The process runs each such call in a thread of its own, so a call blocked
+  reading a stream that another call of the same process yields never stops that call.
+  Per-row batches run one at a time in their own thread.
+- The node runtime pulls yields with `Read`; each `Yield` carries the read positions when
+  it was yielded. The worker asks for rows of stream parameters with `Read` (a parameter, a
+  pass and an offset); the node answers `Rows` from the job's stream feed.
+- Calls that read streams, and per-row calls with a stream parameter, run on processes of
+  the job's home node, where the feeds are.
+- DDP rank `r` of a call runs on process `r` of the op's worker and gets `RANK`,
+  `LOCAL_RANK`, `WORLD_SIZE`, `LOCAL_WORLD_SIZE`, `MASTER_ADDR` and `MASTER_PORT` in its
+  environment. `by=` partition `p` runs on process `p`. A worker with fewer processes than
+  ranks or partitions is a planning error.
+- `Value` arguments (also inside `init`) travel as the key of the call that produced them;
+  the worker reads the committed value through the node runtime.
+- Edits of editable tables go from the coordinator to every node runtime, so a job that
+  lists the table reads them live.
+
 ## Failures
 
 - A dropped connection fails every request waiting on it.
@@ -138,9 +158,22 @@ At `p.run` the coordinator places every worker definition before it records the 
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
   and its node runtime starts it again.
 
+## Tests
+
+`tests/` runs every test that takes the `p` fixture twice: in test mode and on a local
+cluster (one `fg server` and one `fg node` for the session; `FG_TEST_MODES=tm` or `lc`
+picks one). Tests marked `in_process` observe the client process itself (counters in its
+memory, its environment, a `threading.Event` the op blocks on); they run in test mode only,
+and `tests/test_workers.py` checks the same behaviors on a cluster through files the
+workers write.
+
 ## Not implemented
 
 - Host policies (`fg node --policy`), tokens and project isolation on shared clusters.
 - Fetching blobs from peers before they are durable in the store.
 - Unpacking `docker://` images in `process` mode.
-- Re-leasing jobs after a coordinator restart.
+- Re-leasing jobs after a coordinator restart; continuous jobs survive a node runtime's
+  restart (re-lease), not the coordinator's.
+- Generator calls and stream feeds on another machine than the job's home node.
+- Workers in other languages: the protocol is language-neutral (JSON headers, Arrow IPC
+  bodies), but no non-Python worker exists, and op keys come only from Python code.

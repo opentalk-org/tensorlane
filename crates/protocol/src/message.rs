@@ -211,6 +211,11 @@ pub enum Message {
         seq: u64,
         value: serde_json::Value,
     },
+    /// The receiver no longer reads the arena region at `offset` (shared-memory transport;
+    /// consumed by the transport, never delivered).
+    Release {
+        offset: u64,
+    },
     /// The request `seq` failed. `kind` maps back to the same error kind.
     Error {
         seq: u64,
@@ -272,6 +277,7 @@ impl Message {
             Message::SqlRows { .. } => "SqlRows",
             Message::Request { .. } => "Request",
             Message::Reply { .. } => "Reply",
+            Message::Release { .. } => "Release",
             Message::Error { .. } => "Error",
         }
     }
