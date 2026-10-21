@@ -191,7 +191,7 @@ def test_gc_drops_removed_columns_and_their_cache(p, module):
     docs["score"] = fg.op(m.score)(docs.text)
     p.run(docs.score).wait()
     del docs["score"]
-    with pytest.raises(Exception):
+    with pytest.raises(Exception, match="score"):
         rows(p, "SELECT score FROM docs")
     docs["score"] = fg.op(m.score)(docs.text)
     j = p.run(docs.score).wait()

@@ -5,10 +5,12 @@ worker that calls user functions. The design is in `docs/design.md`, the frozen 
 API in `docs/api/fieldgraph.pyi`.
 
 Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in one process)
-runs editable tables, per-row (1→1) and 1→N ops, sources, views that wait for complete
-inputs, the per-cell cache, versions and time travel, system tables and `fg sql`. Streaming
-calls, feedback loops, continuous jobs, process workers and transports, scale-out, auth and
-GC are not implemented; the API raises `NotImplementedError` for them. The layout below is
+runs editable tables, per-row (1→1) and 1→N ops, sources, views (row-local ones stream,
+set-based ones wait; stored views are kept up to date from version diffs), external
+Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, system tables,
+`fg sql` and `fg gc`. Streaming calls, feedback loops, continuous jobs, process workers and
+transports, scale-out and auth are not implemented; the API raises `NotImplementedError` for
+them. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

@@ -33,8 +33,9 @@ edges (`edge.rs`):
   deleted.
 - **Source** (`stages/source.rs`): a generator with no table input. Its call key is
   `hash(key_base)`; a finished call with that key is a hit and its rows are replayed.
-- **View** (`stages/view.rs`): waits until its inputs are committed, runs the SQL, and makes
-  the view's table hold exactly the result. Row-local views do not stream yet.
+- **View** (`stages/view.rs`): a row-local view over live inputs gets an edge from each
+  input it reads row by row and runs per batch; a set-based view, or one over fixed inputs
+  only, waits until its inputs are committed and runs once. Details in [sql.md](sql.md).
 - **Of** (`stages/of.rs`): filters yields by `type`.
 
 ## Edges and bounds

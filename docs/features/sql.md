@@ -1,0 +1,91 @@
+# SQL internals
+
+How `features/sql` and the view stage (`features/execution/src/stages/view.rs`) implement
+SQL over Fieldgraph tables ([design.md](../design.md) section 3.7). The API is `p.view`,
+`p.sql` and `fg sql`; this page covers what they do underneath and the settings outside the
+API.
+
+## A query
+
+`SqlEngine::dataframe` (`engine.rs`) turns one SQL string into a DataFusion plan:
+
+1. Parameters are bound as literals (`rewrite.rs`). Quotes inside strings are escaped when
+   the text is re-emitted, so a value never ends its literal.
+2. `t FOR VERSION AS OF <ref>` and external names become one quoted relation, `"t@@<ref>"`.
+3. Only a `SELECT` is accepted: SQL over Fieldgraph is read-only.
+4. Each relation is registered:
+
+   | Relation | Read from |
+   | --- | --- |
+   | `fg.<name>` | The catalog (`jobs`, `ops`, `recipes`, `workers`) or Lance (`calls`, `errors`, `logs`), with `_id` and `_pos` added |
+   | `t@@job-…` | The version the job read, or for its outputs the version when it finished; a version GC removed is `VersionGone` |
+   | `t@@call-…` | The version and the number of rows (in `_pos` order) in the call's cursor |
+   | `iceberg.…`, `delta.…`, `parquet.…` | The data files of the named snapshot (below) |
+   | A view with `store=False` | Its own SQL, computed when read |
+   | Any other table | Its Lance dataset, at the job's fixed version or the latest |
+
+5. `*` expands to `_id` plus user columns; internal `__fg_*` columns are never visible, and
+   cells computed under a recipe other than the current one read as NULL.
+
+## Views
+
+`classify.rs` decides a view's kind from its text and which inputs are live in the job (a
+listed producer or a listed editable table):
+
+| Kind | Constructs | Runs |
+| --- | --- | --- |
+| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, `<live>._parent = <live>._id` | per input batch, in memory |
+| Set-based | `GROUP BY`, `DISTINCT`, aggregates, windows, `ORDER BY`, `LIMIT`, joins of two live inputs on anything else, subqueries over live inputs | once, after every input is complete |
+
+- **Streaming.** Each `UNION ALL` arm reads at most one live input. A batch of that input
+  runs through the arm with the batch as an in-memory table, fixed inputs at their job-start
+  versions, and the parent side of a `_parent` join read as committed (its sink is flushed
+  first, and children are always committed after their parents).
+- **Positions.** A row-local view inherits the `_pos` of the row it came from (`__fg_pos` is
+  carried through the plan). `UNION ALL` and unordered set-based views number rows in
+  commit order from the table's position counter. `ORDER BY` numbers rows in order.
+- **Writes.** A row is rewritten only when its `__fg_hash` (the hash of its user values)
+  changes; unchanged rows keep their `_job` and `_pos`.
+- **Maintenance.** Each run of a stored view records its definition and the input versions
+  it read (`fg.calls` cursor). The next run over changed inputs diffs each changed input
+  between the two versions. Only fragments that differ are read (`fg_tables::diff_versions`),
+  then the view re-runs with that input restricted to the changed `_id`s, at the new versions
+  and at the old ones. The difference is the change to the view. This needs a monotone query
+  (no negation, no outer join, no `UNION ALL`); other queries recompute in full.
+- **Deletes.** After a streaming run, a view whose row count exceeds its query's distinct
+  `_id` count drops the rows whose source is gone. A query with duplicate `_id`s fails the
+  job, with the error recorded in `fg.errors`.
+- **Storage.** Stored views are materialized as Lance datasets under `store/tables/`. They
+  are not stored as position references (design section 8). The reason: a view's rows carry
+  computed columns, and their keys must sit in the same fragments as the rows.
+
+## External tables
+
+A view or `p.sql` names an external table by kind:
+
+| Name | Snapshot (`FOR VERSION AS OF <n>`) |
+| --- | --- |
+| `iceberg.<namespace>.<table>` or `iceberg."<table location>"` | The Iceberg snapshot id |
+| `delta."<table location>"` | The Delta table version |
+| `parquet."<file or directory>"` | The first 8 bytes (little endian) of the BLAKE3 hash of the file listing: path, size, last modified |
+
+- Iceberg names resolve through the pyiceberg SQL catalog in `FG_ICEBERG_CATALOG`
+  (`sqlite:///<path>`). Otherwise they resolve under the warehouse `FG_ICEBERG_WAREHOUSE`,
+  at `<wh>/<namespace>.db/<table>` or `<wh>/<namespace>/<table>`.
+- Locations may be local paths or `s3://`, `gs://` URLs. Credentials come from the usual
+  `AWS_*` / `GOOGLE_*` variables.
+- Reading a Parquet dataset at an id that no longer matches fails, and the message names the
+  current id.
+- These are rejected rather than read wrong: Iceberg tables with delete files, Delta
+  deletion vectors, partitioned Delta tables, and Delta column mapping.
+- The snapshot id is the input's version. It enters the view's key and `fg.jobs.inputs`.
+  A stored view that reads an external table without a snapshot is rejected at `p.run`.
+
+## `fg sql`
+
+`fg sql "<query>"` reads the project named by `FG_PROJECT`. Its store is `FG_STORE` (default
+`~/.fieldgraph/<project>`). `FG_SQL_FORMAT` picks the output:
+
+- `table` (the default)
+- `csv` (with a header)
+- `json` (one object per line)
