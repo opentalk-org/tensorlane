@@ -166,3 +166,38 @@ def test_reading_contract(p):
     assert {"_id", "_pos", "_job", "_parent", "_call", "_cursor"} <= set(tbl.column_names)
     t.append([{"id": "b", "x": 5}])
     assert lance.dataset(str(store / "tables" / "t.lance"), version=j.id).count_rows() == 1
+
+
+def describe(n: int) -> dict:
+    return {"n": n} if n < 2 else {"n": n, "half": n / 2}
+
+
+def test_value_types_unify_across_commits(p):
+    t = p.table("nums", [{"id": "a", "n": 0}, {"id": "b", "n": 1}])
+    t["d"] = fg.op(describe)(t.n)
+    assert p.run(t.d).wait().status == "succeeded"
+    t.append([{"id": "c", "n": 2}, {"id": "d", "n": 3}])
+    j = p.run(t.d).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT _id, d FROM nums ORDER BY _pos")
+    assert [r["d"] for r in got] == [
+        {"n": 0, "half": None},
+        {"n": 1, "half": None},
+        {"n": 2, "half": 1.0},
+        {"n": 3, "half": 1.5},
+    ]
+
+
+def growing(steps: int):
+    for s in range(steps):
+        yield {"step": s} if s % 2 == 0 else {"step": s, "lr": 0.1 * s}
+
+
+def test_yielded_dicts_with_varying_keys(p):
+    run = fg.op(growing)(steps=4)
+    t = p.table("steps", run.of(dict))
+    j = p.run(run, t).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT step, lr FROM steps ORDER BY _pos")
+    assert [r["step"] for r in got] == [0, 1, 2, 3]
+    assert [r["lr"] is None for r in got] == [True, False, True, False]

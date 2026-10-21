@@ -18,7 +18,7 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 
-use crate::schema::align_to_schema;
+use crate::schema::{align_to_schema, cast_unified, unify, unify_schemas};
 
 /// Name of the scalar index over `_id`.
 pub const ID_INDEX: &str = "__fg_id_idx";
@@ -178,10 +178,13 @@ impl Tables {
         }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
-        let first = drop_null_columns(&batches[0]);
         match self.latest(table).await? {
             None => {
-                let schema = first.schema();
+                let schemas: Vec<SchemaRef> = batches
+                    .iter()
+                    .map(|b| drop_null_columns(b).schema())
+                    .collect();
+                let schema = unify_schemas(&schemas)?;
                 let aligned = batches
                     .iter()
                     .map(|b| align_to_schema(&drop_null_columns(b), &schema))
@@ -198,7 +201,7 @@ impl Tables {
             }
             Some(mut ds) => {
                 for b in &batches {
-                    add_missing_columns(&mut ds, &b.schema()).await?;
+                    Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
                 }
                 let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
                 let aligned = batches
@@ -207,13 +210,13 @@ impl Tables {
                     .collect::<Result<Vec<_>>>()?;
                 let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
                 let version = if merge {
-                    self.merge_rows(table, ds, batch).await?
+                    Box::pin(self.merge_rows(table, ds, batch)).await?
                 } else {
                     let reader = RecordBatchIterator::new([Ok(batch)], schema);
                     ds.append(reader, None).await.map_err(lerr)?;
                     ds.version().version
                 };
-                self.maintain_id_index(table).await?;
+                Box::pin(self.maintain_id_index(table)).await?;
                 Ok(Some(version))
             }
         }
@@ -312,7 +315,7 @@ impl Tables {
             if batch.num_columns() <= 1 {
                 continue;
             }
-            add_missing_columns(&mut ds, &batch.schema()).await?;
+            Box::pin(add_missing_columns(&mut ds, &batch.schema())).await?;
             let full = Schema::from(ds.schema());
             let fields: Vec<Field> = batch
                 .schema()
@@ -361,7 +364,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            add_missing_columns(&mut ds, &b.schema()).await?;
+            Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -399,7 +402,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            add_missing_columns(&mut ds, &b.schema()).await?;
+            Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -620,7 +623,27 @@ fn drop_null_columns(b: &RecordBatch) -> RecordBatch {
     }
 }
 
+/// Make the dataset able to store `schema`: columns it lacks are added (all NULL), and a
+/// column whose stored type is narrower than the unified type (design's unification rule,
+/// `schema::unify`) is rewritten at that type. A type that does not unify is an error.
 async fn add_missing_columns(ds: &mut Dataset, schema: &SchemaRef) -> Result<()> {
+    let existing = Schema::from(ds.schema());
+    for f in schema.fields() {
+        let Ok(stored) = existing.field_with_name(f.name()) else {
+            continue;
+        };
+        let t = unify(stored.data_type(), f.data_type()).ok_or_else(|| {
+            Error::Storage(format!(
+                "column {} has type {} but the table stores {}",
+                f.name(),
+                f.data_type(),
+                stored.data_type()
+            ))
+        })?;
+        if &t != stored.data_type() {
+            Box::pin(widen_column(ds, stored, t)).await?;
+        }
+    }
     let existing = Schema::from(ds.schema());
     let new: Vec<Field> = schema
         .fields()
@@ -646,11 +669,57 @@ async fn add_missing_columns(ds: &mut Dataset, schema: &SchemaRef) -> Result<()>
     // Adding columns keeps types but not field metadata; the metadata tells readers how to
     // rebuild values (dataclass, blob, pickle), so it is set explicitly.
     for (name, meta) in with_meta {
-        ds.update_field_metadata()
-            .replace(name.as_str(), meta.into_iter().collect::<Vec<_>>())
-            .map_err(lerr)?
-            .await
-            .map_err(lerr)?;
+        set_metadata(ds, &name, meta).await?;
+    }
+    Ok(())
+}
+
+async fn set_metadata(
+    ds: &mut Dataset,
+    name: &str,
+    meta: std::collections::HashMap<String, String>,
+) -> Result<()> {
+    ds.update_field_metadata()
+        .replace(name, meta.into_iter().collect::<Vec<_>>())
+        .map_err(lerr)?
+        .await
+        .map_err(lerr)?;
+    Ok(())
+}
+
+/// Rewrite one column at a wider type: the values cast into a new column (data files in
+/// the same fragments), the old column dropped, the new one renamed to its name.
+async fn widen_column(ds: &mut Dataset, stored: &Field, to: DataType) -> Result<()> {
+    const TMP: &str = "__fg_widen";
+    let name = stored.name().clone();
+    let out = Arc::new(Schema::new(vec![Field::new(TMP, to.clone(), true)]));
+    let mapper = {
+        let (name, out, to) = (name.clone(), out.clone(), to.clone());
+        move |b: &RecordBatch| -> lance::Result<RecordBatch> {
+            let col = b.column_by_name(&name).expect("read column");
+            let cast =
+                cast_unified(col, &to).map_err(|e| lance::Error::invalid_input(e.to_string()))?;
+            RecordBatch::try_new(out.clone(), vec![cast])
+                .map_err(|e| lance::Error::invalid_input(e.to_string()))
+        }
+    };
+    ds.add_columns(
+        NewColumnTransform::BatchUDF(lance::dataset::BatchUDF {
+            mapper: Box::new(mapper),
+            output_schema: out,
+            result_checkpoint: None,
+        }),
+        Some(vec![name.clone()]),
+        None,
+    )
+    .await
+    .map_err(lerr)?;
+    ds.drop_columns(&[name.as_str()]).await.map_err(lerr)?;
+    ds.alter_columns(&[lance::dataset::ColumnAlteration::new(TMP.into()).rename(name.clone())])
+        .await
+        .map_err(lerr)?;
+    if !stored.metadata().is_empty() {
+        set_metadata(ds, &name, stored.metadata().clone()).await?;
     }
     Ok(())
 }
@@ -1074,5 +1143,125 @@ mod upsert_tests {
             "job-a",
         );
         assert_eq!(existing_rows(&ds, &probe).await.unwrap().len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod evolution_tests {
+    use arrow::array::{ArrayRef, AsArray, Float64Array, Int64Array, StructArray};
+    use arrow::compute::concat_batches;
+    use arrow::datatypes::{Fields, Float64Type, Int64Type};
+
+    use super::*;
+    use crate::columns::{SystemColumns, with_system_columns};
+
+    fn rows(start: u64, value: ArrayRef, extra: ArrayRef) -> RecordBatch {
+        let n = value.len() as u64;
+        let user = RecordBatch::try_from_iter([("value", value), ("score", extra)]).unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: (start..start + n).map(|i| format!("r{i}")).collect(),
+                positions: (start..start + n).map(|i| vec![i]).collect(),
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    fn record(fields: &[(&str, ArrayRef)]) -> ArrayRef {
+        Arc::new(
+            StructArray::try_new(
+                Fields::from(
+                    fields
+                        .iter()
+                        .map(|(n, a)| Field::new(*n, a.data_type().clone(), true))
+                        .collect::<Vec<_>>(),
+                ),
+                fields.iter().map(|(_, a)| a.clone()).collect(),
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn yields_whose_fields_grow_and_widen_across_commits() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        let floats = |v: Vec<f64>| Arc::new(Float64Array::from(v)) as ArrayRef;
+        // Commit 1: dicts {step}; score as int.
+        t.upsert_rows(
+            "y",
+            vec![rows(
+                0,
+                record(&[("step", ints(vec![0, 1]))]),
+                ints(vec![1, 2]),
+            )],
+        )
+        .await
+        .unwrap();
+        // Commit 2: dicts {step, lr} and a float score; commit 3: back to {step} only.
+        t.upsert_rows(
+            "y",
+            vec![rows(
+                2,
+                record(&[("step", ints(vec![2])), ("lr", floats(vec![0.5]))]),
+                floats(vec![2.5]),
+            )],
+        )
+        .await
+        .unwrap();
+        t.append_rows(
+            "y",
+            vec![rows(3, record(&[("step", ints(vec![3]))]), ints(vec![4]))],
+        )
+        .await
+        .unwrap();
+        let ds = t.latest("y").await.unwrap().unwrap();
+        let out = t
+            .scan(&ds, Some(&["value".into(), "score".into()]), None, 100)
+            .await
+            .unwrap();
+        let b = concat_batches(&out[0].schema(), &out).unwrap();
+        assert_eq!(b.num_rows(), 4);
+        let v = b.column(0).as_struct();
+        let lr = v
+            .column_by_name("lr")
+            .unwrap()
+            .as_primitive::<Float64Type>();
+        let step = v
+            .column_by_name("step")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        assert_eq!(
+            (0..4).map(|i| step.value(i)).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            (0..4).map(|i| lr.is_valid(i)).collect::<Vec<_>>(),
+            [false, false, true, false]
+        );
+        let score = b.column(1).as_primitive::<Float64Type>();
+        assert_eq!(score.values().to_vec(), [1.0, 2.0, 2.5, 4.0]);
+        // A type that does not unify fails, naming the column.
+        let err = t
+            .append_rows(
+                "y",
+                vec![rows(
+                    9,
+                    record(&[("step", ints(vec![9]))]),
+                    Arc::new(arrow::array::StringArray::from(vec!["x"])) as ArrayRef,
+                )],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("column score"), "{err}");
     }
 }
