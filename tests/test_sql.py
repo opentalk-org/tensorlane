@@ -38,7 +38,8 @@ def test_version_of_a_running_job_is_an_error(p):
         return x
 
     t = p.table("t", [{"id": "a", "x": 1}])
-    t["y"] = fg.op(held)(t.x)
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        t["y"] = fg.op(held)(t.x)
     j = p.run(t.y)
     with pytest.raises(Exception, match="still running"):
         rows(p, f"SELECT * FROM t FOR VERSION AS OF '{j.id}'")

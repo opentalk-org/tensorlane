@@ -43,6 +43,16 @@ pub struct OpSpec {
     pub is_generator: bool,
     pub params: Vec<ParamSpec>,
     pub options: OpOptions,
+    /// `init` arguments that are Values: resolved before the process loads (§3.1).
+    #[serde(default)]
+    pub init_values: Vec<InitValue>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InitValue {
+    pub param: String,
+    /// The call node whose return value it is.
+    pub node: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -147,6 +157,8 @@ pub enum NodeKind {
         name: String,
         key: Key,
         inner: Vec<String>,
+        #[serde(default)]
+        doc: Option<String>,
     },
 }
 

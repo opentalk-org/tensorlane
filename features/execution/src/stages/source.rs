@@ -25,6 +25,11 @@ pub struct SourceStage {
     table: String,
 }
 
+/// The call key of a source call: the record holding its `.result`.
+pub(crate) fn result_call_key(key_base: &Key) -> Key {
+    Hasher::new("fg-call").raw(&key_base.0).finish()
+}
+
 impl SourceStage {
     pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<SourceStage> {
         let NodeKind::Call { op, key_base, .. } = &node.kind else {
@@ -33,7 +38,7 @@ impl SourceStage {
         let table = index
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
-        let call_key = Hasher::new("fg-call").raw(&key_base.0).finish();
+        let call_key = result_call_key(key_base);
         Ok(SourceStage {
             node: node.id.clone(),
             op: index.op(op)?.clone(),

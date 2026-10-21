@@ -211,7 +211,17 @@ class _Walker:
         self.constant(obj, label)
 
     def constant(self, v: Any, label: str) -> None:
-        self.pieces.append(f"const {label}={value_hash(v, self)}")
+        try:
+            h = value_hash(v, self)
+        except TypeError:
+            # Runtime objects the code uses (locks, events, connections) have no value to hash.
+            warnings.warn(
+                f"op {self.name}: {label} is a {type(v).__qualname__}, which cannot be hashed by "
+                "value; the op key covers its type only",
+                stacklevel=4,
+            )
+            h = f"type:{type(v).__module__}.{type(v).__qualname__}"
+        self.pieces.append(f"const {label}={h}")
 
     def code(self, obj: Any) -> None:
         qual = f"{obj.__module__}.{obj.__qualname__}"
@@ -366,8 +376,8 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
         return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
     try:
         return blake3_hex(cloudpickle.dumps(v))
-    except Exception:
-        return blake3_hex(repr(v).encode())
+    except Exception as e:
+        raise TypeError(f"a {type(v).__name__} value cannot be hashed by value ({e})") from None
 
 
 _path_cache: dict[tuple[str, int, int], str] = {}

@@ -8,7 +8,7 @@ import functools
 import inspect
 import json
 import typing
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from fieldgraph.cache.keys import blake3_hex, reached, value_hash
@@ -154,9 +154,17 @@ class Op:
                 raise ValueError(f"op {self.name!r}: resume= names {resume!r}, which has no type annotation")
             if not self._is_generator:
                 raise ValueError(f"op {self.name!r}: resume= is for generators")
+        if key != "id" and not self._is_generator:
+            raise ValueError(
+                f"op {self.name!r}: key= names the id field of yielded records; this op does not yield"
+            )
         if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
         self._init = dict(init or {})
+        self._init_values = {k: v for k, v in self._init.items() if isinstance(v, Value)}
+        for k, v in self._init_values.items():
+            if not isinstance(v._node, CallNode):
+                raise TypeError(f"op {self.name!r}: init {k!r} must be the result of a call")
         self._batch = batch
         self._by = by
         self._key = key
@@ -207,6 +215,7 @@ class Op:
             "is_async": self._is_async,
             "is_generator": self._is_generator,
             "params": [{"name": p.name, "stream": p.name in self._streams} for p in self._params],
+            "init_values": [{"param": k, "node": v._node.id} for k, v in self._init_values.items()],
             "options": {
                 "batch": self._batch._spec() if self._batch else None,
                 "by": self._by,
@@ -249,9 +258,13 @@ class Op:
             elif isinstance(v, Value):
                 has_value = True
                 arg_specs.append((p.name, v))
+            elif isinstance(v, list | tuple | dict) and _contains_ref(v):
+                template, columns = _template(self.name, p.name, v)
+                for i, c in enumerate(columns):
+                    row_tables.append(c._table)
+                    arg_specs.append((f"{p.name}#{i}", c))
+                consts[p.name] = template
             else:
-                if isinstance(v, list | tuple | dict) and _contains_ref(v):
-                    raise NotImplementedError("Columns inside lists or dicts are not supported yet")
                 consts[p.name] = v
         tables = {id(t): t for t in row_tables}
         if len(tables) > 1:
@@ -273,12 +286,18 @@ class Op:
                 f"op {self.name!r}: {shape} calls{' with Value arguments' if has_value else ''} "
                 "are not implemented yet (streaming calls, N→1 and Value inputs come next)"
             )
+        hashes = {}
+        for k, v in consts.items():
+            try:
+                hashes[k] = value_hash(v)
+            except TypeError as e:
+                raise TypeError(f"op {self.name!r}: argument {k!r}: {e}") from None
         key_base = blake3_hex(
             (
                 "call|"
                 + self._op_key
                 + "|"
-                + "|".join(f"{k}={value_hash(v)}" for k, v in sorted(consts.items()))
+                + "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
                 + "|"
                 + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
             ).encode()
@@ -297,6 +316,49 @@ def _arg_kind(v: Any) -> str:
     if isinstance(v, Table):
         return "rows"
     return "value"
+
+
+class Slot:
+    """Where the i-th Column of a list/dict argument goes; the worker fills it per row."""
+
+    def __init__(self, index: int):
+        self.index = index
+
+    def __fg_identity__(self) -> str:
+        return f"slot:{self.index}"
+
+    def __repr__(self) -> str:
+        return f"<column {self.index}>"
+
+
+def _template(op: str, param: str, v: Any) -> tuple[Any, list[Column]]:
+    """A list/dict argument with its Columns replaced by Slots, and those Columns in order."""
+    columns: list[Column] = []
+
+    def walk(x: Any) -> Any:
+        if isinstance(x, Column):
+            columns.append(x)
+            return Slot(len(columns) - 1)
+        if isinstance(x, Table | Value):
+            raise TypeError(f"op {op!r}: argument {param!r}: only Columns can be nested in lists and dicts")
+        if isinstance(x, dict):
+            return {k: walk(y) for k, y in x.items()}
+        if isinstance(x, list | tuple):
+            return type(x)(walk(y) for y in x)
+        return x
+
+    return walk(v), columns
+
+
+def fill(template: Any, values: dict[int, Any]) -> Any:
+    """The argument of one row: the template with each Slot replaced by its value."""
+    if isinstance(template, Slot):
+        return values[template.index]
+    if isinstance(template, dict):
+        return {k: fill(y, values) for k, y in template.items()}
+    if isinstance(template, list | tuple):
+        return type(template)(fill(y, values) for y in template)
+    return template
 
 
 def _contains_ref(v: Any) -> bool:
@@ -355,11 +417,35 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(fn)
     def call(*args: Any, **kwargs: Any) -> Any:
+        passed = list({id(t): t for t in _tables_in((args, kwargs))}.values())
+        before = {id(t): set(t._columns) for t in passed}
         with capture() as nodes:
             out = fn(*args, **kwargs)
+        for t in passed:
+            added = sorted(set(t._columns) - before[id(t)])
+            if added:
+                for c in added:
+                    t._columns.pop(c)
+                raise ValueError(
+                    f"@fg.graph {fn.__qualname__} added columns {added} to table {t.name!r}, which was "
+                    "passed in: a graph never adds columns to its inputs; return the Column and let "
+                    "the caller name it, or create and name a table inside the graph"
+                )
         inner_keys = [getattr(n, "key_base", None) or getattr(n, "sql", None) or n.kind for n in nodes]
         key = blake3_hex(("graph|" + fn.__qualname__ + "|" + "|".join(str(k) for k in inner_keys)).encode())
-        GraphNode(fn.__qualname__, list(nodes), key)
+        GraphNode(fn.__qualname__, list(nodes), key, inspect.getdoc(fn))
         return out
 
+    call.__fg_graph__ = fn.__qualname__  # type: ignore[attr-defined]
     return call
+
+
+def _tables_in(v: Any) -> Iterator[Table]:
+    if isinstance(v, Table):
+        yield v
+    elif isinstance(v, dict):
+        for x in v.values():
+            yield from _tables_in(x)
+    elif isinstance(v, list | tuple):
+        for x in v:
+            yield from _tables_in(x)

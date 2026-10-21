@@ -64,11 +64,12 @@ class OfNode(Node):
 
 
 class GraphNode(Node):
-    def __init__(self, name: str, inner: list[Node], key: str):
+    def __init__(self, name: str, inner: list[Node], key: str, doc: str | None = None):
         super().__init__("graph")
         self.name = name
         self.inner = inner
         self.key = key
+        self.doc = doc
         for n in inner:
             _graph_index.setdefault(n.id, []).append(self)
 
@@ -134,6 +135,9 @@ class Value:
         if field.startswith("__"):
             raise AttributeError(field)
         return Value(self._node, (*self._fields, field), self._table)
+
+    def __fg_identity__(self) -> str:
+        return f"value:{getattr(self._node, 'key_base', self._node.id)}:{'.'.join(self._fields)}"
 
     def __repr__(self) -> str:
         return f"Value({self._node.id}{''.join('.' + f for f in self._fields)})"

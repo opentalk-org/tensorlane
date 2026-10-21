@@ -11,6 +11,7 @@ fg-store.workspace = true
 fg-tables.workspace = true
 fg-graph.workspace = true
 fg-cache.workspace = true
+fg-batching.workspace = true
 fg-sql.workspace = true
 fg-system.workspace = true
 arrow.workspace = true

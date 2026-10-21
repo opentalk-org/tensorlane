@@ -68,6 +68,16 @@ pub trait SourceCall: Send {
 pub trait WorkerPool: Send + Sync {
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>>;
     fn call_expand(&self, req: RowsRequest) -> BoxFuture<'_, Result<YieldChunk>>;
+    /// `Batch(cost=fn)`: the cost of each row, the function called by the worker over the
+    /// whole request.
+    fn call_costs(&self, req: RowsRequest) -> BoxFuture<'_, Result<Vec<f64>>> {
+        Box::pin(async move {
+            Err(fg_core::Error::Worker(format!(
+                "op {}: this worker cannot evaluate Batch(cost=<function>)",
+                req.op
+            )))
+        })
+    }
     fn start_source(
         &self,
         job_id: &str,

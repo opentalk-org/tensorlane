@@ -193,6 +193,42 @@ impl Coordinator {
                     .await?;
             }
         }
+        // A graph is one named node in lineage; its version is the hash of its inner keys.
+        for node in &req.graph.nodes {
+            let NodeKind::Graph {
+                name,
+                key,
+                inner,
+                doc,
+            } = &node.kind
+            else {
+                continue;
+            };
+            if !inner.iter().any(|i| listed.contains(i)) {
+                continue;
+            }
+            let reaches: Vec<String> = inner
+                .iter()
+                .filter_map(|i| match index.node(i).map(|n| &n.kind) {
+                    Ok(NodeKind::Call { op, .. }) => Some(op.clone()),
+                    Ok(NodeKind::View { .. }) => index.table_of(i).map(str::to_string),
+                    _ => None,
+                })
+                .collect();
+            self.catalog
+                .record_op(&OpRow {
+                    name: name.clone(),
+                    op_key: key.to_hex(),
+                    code_hash: key.to_hex(),
+                    packages: "{}".into(),
+                    reaches: serde_json::to_string(&reaches).unwrap_or_default(),
+                    init: String::new(),
+                    args: "[]".into(),
+                    defined_in_job: Some(job_id.clone()),
+                    doc: doc.clone(),
+                })
+                .await?;
+        }
         for op in &req.graph.ops {
             let args: Vec<String> = req
                 .graph

@@ -1,6 +1,7 @@
 """Op shapes, classes, batching, async, secrets and @fg.graph (design 3.1, 3.2, 3.6)."""
 
 import asyncio
+import pathlib
 from collections.abc import Iterable, Iterator
 
 import pytest
@@ -186,3 +187,379 @@ def test_workers_name_known_ops(p):
     p.worker("bad", ops=["no_such_op"])
     with pytest.raises(ValueError, match="unknown op"):
         p.run(t.n)
+
+
+# ── dynamic batching in the node runtime (design §7) ───────────────────────────
+
+
+def by_cost(x: list[int]) -> list[int]:
+    BATCHES.append(sorted(x))
+    return x
+
+
+def test_batch_cost_function_is_called_with_the_row(p):
+    BATCHES.clear()
+    t = p.table("t", [{"id": str(i), "x": c} for i, c in enumerate([5, 1, 9, 2, 3])])
+    t["y"] = fg.op(by_cost, batch=fg.Batch(max_items=10, max_cost=6, cost=lambda x: x))(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert sorted(BATCHES) == [[1, 2, 3], [5], [9]]
+
+
+def tagged(x: list[str]) -> list[str]:
+    BATCHES.append(sorted(x))
+    return x
+
+
+def test_rows_of_several_tables_share_one_queue(p):
+    BATCHES.clear()
+    op = fg.op(tagged, batch=fg.Batch(max_items=32, max_wait_ms=2000))
+    tables = [p.table(n, [{"id": str(i), "x": f"{n}{i}"} for i in range(3)]) for n in ("a", "b", "c")]
+    for t in tables:
+        t["y"] = op(t.x)
+    j = p.run(*(t.y for t in tables)).wait()
+    assert j.status == "succeeded", j._error
+    assert len(BATCHES) == 1, BATCHES
+    assert {v[0] for v in BATCHES[0]} == {"a", "b", "c"}
+
+
+class OutOfMemoryError(RuntimeError):
+    pass
+
+
+def fits_five(x: list[int]) -> list[int]:
+    BATCHES.append(len(x))
+    if len(x) > 5:
+        raise OutOfMemoryError("CUDA out of memory")
+    return [v * 2 for v in x]
+
+
+def test_out_of_memory_splits_the_batch_in_half(p):
+    BATCHES.clear()
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(32)])
+    t["y"] = fg.op(fits_five, batch=fg.Batch(max_items=32), retries=0)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [i * 2 for i in range(32)]
+    assert BATCHES[:3] == [32, 16, 8], "halves are retried, without spending retries"
+    assert sorted(BATCHES).count(4) == 8
+    assert rows(p, "SELECT count(*) AS n FROM fg.errors")[0]["n"] == 0
+
+
+def alone_too_big(x: list[int]) -> list[int]:
+    if 99 in x:
+        raise MemoryError("out of memory")
+    return x
+
+
+def test_a_row_that_does_not_fit_alone_is_an_error(p):
+    t = p.table("t", [{"id": str(i), "x": v} for i, v in enumerate([1, 2, 99, 4])])
+    t["y"] = fg.op(alone_too_big, batch=fg.Batch(max_items=4), retries=1)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == [
+        {"_id": "0", "y": 1},
+        {"_id": "1", "y": 2},
+        {"_id": "2", "y": None},
+        {"_id": "3", "y": 4},
+    ]
+    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors")
+    assert errs == [{"_id": "2", "attempt": 2, "error_type": "MemoryError"}]
+
+
+CALLS = []
+
+
+def counted(x: list[int]) -> list[int]:
+    CALLS.append(len(x))
+    return x
+
+
+def test_batched_rows_never_go_one_by_one(p):
+    CALLS.clear()
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(counted, batch=fg.Batch(max_items=50))(t.x)
+    p.run(t.y).wait()
+    assert sum(CALLS) == 1000
+    assert len(CALLS) <= 1000 // 50 + 4, CALLS
+
+
+# ── async, classes with init Values ─────────────────────────────────────────────
+
+ACTIVE = {"now": 0, "max": 0}
+
+
+async def tracked(x: int) -> int:
+    ACTIVE["now"] += 1
+    ACTIVE["max"] = max(ACTIVE["max"], ACTIVE["now"])
+    await asyncio.sleep(0.02)
+    ACTIVE["now"] -= 1
+    return x
+
+
+def test_async_concurrency_is_the_limit(p):
+    ACTIVE.update(now=0, max=0)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(40)])
+    t["y"] = fg.op(tracked, concurrency=4)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    assert ACTIVE["max"] == 4
+
+
+async def async_split(text: str) -> Iterator[dict]:
+    for w in text.split():
+        await asyncio.sleep(0)
+        yield {"w": w}
+
+
+def test_async_generators_are_1_to_n(p):
+    t = p.table("t", [{"id": "a", "text": "x y z"}])
+    words_t = p.table("words", fg.op(async_split, key=None)(t.text))
+    assert p.run(words_t).wait().status == "succeeded"
+    assert [r["w"] for r in rows(p, "SELECT w FROM words ORDER BY _pos")] == ["x", "y", "z"]
+
+
+def fit(factor: int) -> Iterator[dict]:
+    yield {"step": 1}
+    return {"factor": factor}
+
+
+class Model:
+    def __init__(self, model: dict):
+        INITS.append(model)
+        self.factor = model["factor"]
+
+    def __call__(self, x: int) -> int:
+        return x * self.factor
+
+
+def test_init_values_are_resolved_before_the_class_loads(p):
+    INITS.clear()
+    trained = p.table("trained", fg.op(fit)(factor=3))
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    model = fg.op(Model, init={"model": trained.result}, name="model_3")
+    t["y"] = model(t.x)
+    j = p.run(trained, t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert INITS == [{"factor": 3}], "the Value, not a ref, reaches __init__"
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [0, 3, 6]
+
+    # Unlisted: the committed value is used and the trainer does not run.
+    j2 = p.run(t.y).wait()
+    assert progress(j2)["model_3"]["cached"] == 3
+
+    # A retrained model (another arg) has another op key, and its cells recompute.
+    retrained = p.table("trained", fg.op(fit)(factor=4))
+    model4 = fg.op(Model, init={"model": retrained.result}, name="model_4")
+    assert model4._op_key != model._op_key
+    t["y"] = model4(t.x)
+    j3 = p.run(retrained, t.y).wait()
+    assert j3.status == "succeeded", j3._error
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [0, 4, 8]
+
+
+# ── arguments ───────────────────────────────────────────────────────────────────
+
+
+def pack(pair: list, extra: dict) -> str:
+    return f"{pair[0]}-{pair[1]}-{extra['c']}-{extra['k']}"
+
+
+def test_columns_inside_lists_and_dicts_are_per_row(p):
+    t = p.table("t", [{"id": "a", "x": 1, "y": 2, "z": 3}, {"id": "b", "x": 4, "y": 5, "z": 6}])
+    t["s"] = fg.op(pack)([t.x, t.y], {"c": t.z, "k": "const"})
+    j = p.run(t.s).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["s"] for r in rows(p, "SELECT s FROM t ORDER BY _pos")] == ["1-2-3-const", "4-5-6-const"]
+    assert progress(p.run(t.s).wait())["pack"]["cached"] == 2
+
+
+def with_lock(x: int, lock: object) -> int:
+    return x
+
+
+def test_an_unhashable_argument_fails_at_the_call(p):
+    import threading
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    with pytest.raises(TypeError, match="lock"):
+        fg.op(with_lock)(t.x, lock=threading.Lock())
+
+
+def test_key_is_for_ops_that_yield():
+    with pytest.raises(ValueError, match="key="):
+        fg.op(words, key="name")
+
+
+# ── store=False ─────────────────────────────────────────────────────────────────
+
+NORMS = []
+
+
+def norm(x: int) -> int:
+    NORMS.append(x)
+    return x * 10
+
+
+def test_store_false_runs_inside_its_readers(p):
+    NORMS.clear()
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    n = fg.op(norm, store=False)(t.x)
+    t["a"] = fg.op(lambda v: v + 1, name="plus_one")(n)
+    t["b"] = fg.op(lambda v: v + 2, name="plus_two")(n)
+    j = p.run(t.a, t.b).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT a, b FROM t ORDER BY _pos") == [
+        {"a": 10 * i + 1, "b": 10 * i + 2} for i in range(4)
+    ]
+    assert sorted(NORMS) == [0, 1, 2, 3], "computed once for both readers"
+    store = pathlib.Path(p._runtime.store_uri.removeprefix("file://"))
+    assert not (store / "cache" / "norm.lance").exists(), "no cache entry"
+    j2 = p.run(t.a, t.b).wait()
+    assert progress(j2)["plus_one"]["cached"] == 4
+    assert len(NORMS) == 8, "not stored, so it runs again inside its readers"
+
+
+# ── secrets ─────────────────────────────────────────────────────────────────────
+
+
+def test_an_unset_secret_fails_naming_it(p, monkeypatch):
+    monkeypatch.delenv("FG_NOT_SET", raising=False)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(uses_secret)(t.x, token=fg.secret("FG_NOT_SET"))
+    p.run(t.y).wait()
+    errs = rows(p, "SELECT error_type, message FROM fg.errors")
+    assert errs and errs[0]["error_type"] == "SecretNotSet"
+    assert "FG_NOT_SET" in errs[0]["message"]
+
+
+def test_stored_secrets_are_sealed_everywhere(p, monkeypatch, tmp_path):
+    monkeypatch.setenv("FG_SECRET_KEY_FILE", str(tmp_path / "keys" / "secret.key"))
+    monkeypatch.delenv("FG_STORED", raising=False)
+    p._runtime.set_secret("FG_STORED", "s3cr3t-stored-value")
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(uses_secret)(t.x, token=fg.secret("FG_STORED"))
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT y FROM t") == [{"y": f"1:{len('s3cr3t-stored-value')}"}]
+    store = pathlib.Path(p._runtime.store_uri.removeprefix("file://"))
+    for f in store.rglob("*"):
+        if f.is_file():
+            assert b"s3cr3t" not in f.read_bytes(), f
+
+
+def test_secret_placeholders_show_only_their_name(monkeypatch):
+    monkeypatch.delenv("NEVER_SET", raising=False)
+    s = fg.secret("NEVER_SET")
+    assert "NEVER_SET" in repr(s) and "NEVER_SET" in str(s)
+
+
+# ── @fg.graph ───────────────────────────────────────────────────────────────────
+
+
+def test_a_graph_never_adds_columns_to_its_inputs(p):
+    count = fg.op(words)
+
+    @fg.graph
+    def tag(docs):
+        docs["n"] = count(docs.text)
+        return docs
+
+    docs = p.table("docs", [{"id": "a", "text": "x y"}])
+    with pytest.raises(ValueError, match="never adds columns"):
+        tag(docs)
+    assert "n" not in docs._columns
+
+
+def test_a_graph_returns_dicts_and_tuples_and_is_one_node_in_fg_ops(p):
+    count = fg.op(words)
+    splitter = fg.op(split, key=None)
+
+    @fg.graph
+    def stage(docs):
+        """Splits documents and counts words."""
+        parts = p.table("parts", splitter(docs.text))
+        parts["n"] = count(parts.text)
+        return {"parts": parts}, parts.n
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}])
+    out, n = stage(docs)
+    assert isinstance(out["parts"], fg.Table) and isinstance(n, fg.Column)
+    j = p.run(n).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT n FROM parts ORDER BY _pos") == [{"n": 2}, {"n": 1}], "every inner node ran"
+    ops = rows(p, "SELECT name, op_key, doc FROM fg.ops WHERE name LIKE '%stage'")
+    assert len(ops) == 1 and ops[0]["doc"] == "Splits documents and counts words."
+
+
+def run_prepare(p):
+    count = fg.op(words)
+    splitter = fg.op(split, key=None)
+
+    @fg.graph
+    def prepare(docs):
+        parts = p.table("parts", splitter(docs.text))
+        parts["n"] = count(parts.text)
+        return parts
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}, {"id": "b", "text": "Four."}])
+    parts = prepare(docs)
+    return prepare, parts
+
+
+def _dataset(p, table):
+    import lance
+
+    store = pathlib.Path(p._runtime.store_uri.removeprefix("file://"))
+    return lance.dataset(str(store / "tables" / f"{table}.lance"))
+
+
+def test_fusion_is_placement_only(tmp_path):
+    results = []
+    for fused in (False, True):
+        p = fg.project("fusion", store=str(tmp_path / f"store{fused}"))
+        prepare, parts = run_prepare(p)
+        if fused:
+            p.worker("fused", ops=[prepare])
+        j = p.run(parts).wait()
+        assert j.status == "succeeded", j._error
+        results.append(
+            (
+                rows(p, "SELECT * FROM parts ORDER BY _pos"),
+                rows(p, "SELECT name, op_key FROM fg.ops ORDER BY name"),
+                sorted(_dataset(p, "parts").to_table(columns=["_id", "__fg_key_n"]).to_pylist(), key=str),
+            )
+        )
+        if fused:
+            served = rows(p, "SELECT ops FROM fg.workers WHERE name = 'fused'")
+            assert served and "words" in served[0]["ops"] and "split" in served[0]["ops"]
+    assert results[0] == results[1]
+
+
+def test_a_fused_op_needs_its_packages_in_the_env(p, tmp_path):
+    env = tmp_path / "env"
+    env.mkdir()
+    (env / "uv.lock").write_text('version = 1\n\n[[package]]\nname = "six"\nversion = "1.0"\n')
+    import pyarrow
+
+    def arrow_len(x: int) -> int:
+        return len(pyarrow.array([x]))
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    op = fg.op(arrow_len)
+    t["y"] = op(t.x)
+    p.worker("w", ops=[op], env=str(env))
+    with pytest.raises(ValueError, match="pyarrow"):
+        p.run(t.y)
+
+
+def prints_secret(x: int, token: str) -> int:
+    print(f"token={token}")
+    return x
+
+
+def test_printed_secrets_reach_the_logs_as_printed(p, monkeypatch):
+    monkeypatch.setenv("FG_PRINTED", "printed-value")
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(prints_secret)(t.x, token=fg.secret("FG_PRINTED"))
+    p.run(t.y).wait()
+    assert rows(p, "SELECT line FROM fg.logs") == [{"line": "token=printed-value"}]

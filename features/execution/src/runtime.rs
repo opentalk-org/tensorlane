@@ -16,7 +16,8 @@ use tokio::task::JoinSet;
 use crate::commit::CommitSink;
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
 use crate::stages::{expand, of, source, table, view};
-use crate::worker::WorkerPool;
+use crate::worker::{RowsResponse, WorkerPool};
+use fg_batching::Batcher;
 
 /// Everything a stage of one job shares.
 pub struct Ctx {
@@ -29,6 +30,7 @@ pub struct Ctx {
     pub workers: Arc<dyn WorkerPool>,
     pub config: Config,
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
+    batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
 }
 
@@ -40,6 +42,20 @@ impl Ctx {
             .unwrap()
             .entry(table.to_string())
             .or_insert_with(|| Arc::new(CommitSink::spawn(table.to_string(), self.clone())))
+            .clone()
+    }
+
+    /// The dynamic batching queue named `key`, created on first use.
+    pub(crate) fn batcher(
+        &self,
+        key: &str,
+        make: impl FnOnce() -> Batcher<RowsResponse>,
+    ) -> Batcher<RowsResponse> {
+        self.batchers
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert_with(make)
             .clone()
     }
 
@@ -99,6 +115,7 @@ impl NodeRuntime {
             workers: self.workers.clone(),
             config: self.config.clone(),
             sinks: Mutex::default(),
+            batchers: Mutex::default(),
             done: Mutex::default(),
         });
 
@@ -221,6 +238,8 @@ impl NodeRuntime {
                 set.abort_all();
             }
         }
+        // Batching queues hold the context through their dispatch: dropping them ends them.
+        ctx.batchers.lock().unwrap().clear();
         let sinks: Vec<(String, Arc<CommitSink>)> = ctx.sinks.lock().unwrap().drain().collect();
         for (name, sink) in sinks {
             let r = match Arc::try_unwrap(sink) {

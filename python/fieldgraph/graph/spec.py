@@ -97,6 +97,10 @@ class Builder:
             if prev is not None and prev is not node.op and prev._op_key != node.op._op_key:
                 raise ValueError(f"two different ops are named {node.op.name!r}; give one a distinct name=")
             self.ops[node.op.name] = node.op
+            for v in node.op._init_values.values():
+                if v._table is not None:
+                    self.add_table(v._table)
+                self.add_node(v._node)
             args = []
             for param, v in node.args:
                 if isinstance(v, Column):
@@ -169,6 +173,7 @@ class Builder:
                 "name": node.name,
                 "key": node.key,
                 "inner": [n.id for n in node.inner],
+                "doc": node.doc,
             }
         for g in graphs_containing(node):
             self.add_node(g)

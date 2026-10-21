@@ -8,7 +8,9 @@ Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in 
 runs editable tables, per-row (1→1) and 1→N ops, sources, views (row-local ones stream,
 set-based ones wait; stored views are kept up to date from version diffs), external
 Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, system tables,
-`fg sql` and `fg gc`. Streaming calls, feedback loops, continuous jobs, process workers and
+dynamic batching in the node runtime, async ops, classes with `init` Values, `@fg.graph`
+(fusion is recorded; in test mode every step already runs in one process), `store=False`
+per-row ops, sealed secrets, `fg sql` and `fg gc`. Streaming calls, feedback loops, continuous jobs, process workers and
 transports, scale-out and auth are not implemented; the API raises `NotImplementedError` for
 them. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
@@ -37,7 +39,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS, QUIC (§6)
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
-- `features/secrets/` - `fg.secret`, resolved on the worker, never stored or hashed
+- `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `token`, `store`, `secret`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)

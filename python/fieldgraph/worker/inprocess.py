@@ -20,6 +20,8 @@ from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 
+from fieldgraph.graph.ops import fill
+from fieldgraph.graph.refs import Value
 from fieldgraph.tables import codec
 
 if TYPE_CHECKING:
@@ -90,6 +92,10 @@ class _Logged:
         _capture.lines = None
 
 
+class SecretNotSet(LookupError):
+    pass
+
+
 class _Failure(Exception):
     def __init__(self, error_type: str, message: str, tb: str, oom: bool):
         self.error_type, self.message, self.tb, self.oom = error_type, message, tb, oom
@@ -133,7 +139,12 @@ class InProcessWorker:
         out = {}
         for k, v in values.items():
             secret = getattr(v, "__fg_secret__", None)
-            out[k] = self._secret(secret) if secret is not None else v
+            if secret is not None:
+                out[k] = self._secret(secret)
+            elif isinstance(v, Value):
+                out[k] = self.project.get(v)
+            else:
+                out[k] = v
         return out
 
     def _secret(self, name: str) -> str:
@@ -141,8 +152,19 @@ class InProcessWorker:
             return os.environ[name]
         value = self.project._runtime.secret(name)
         if value is None:
-            raise KeyError(f"secret {name!r} is not set (env var or `fg secret set {name}`)")
+            raise SecretNotSet(
+                f"secret {name!r} is unresolved: set env var {name} on the worker or run `fg secret set {name}`"
+            )
         return value
+
+    def _setup(self, node: CallNode, n: int) -> tuple[dict[str, Any], Callable[..., Any]] | list[Any]:
+        """The call's arguments (secrets and init Values resolved) and its callable, or, if
+        that fails, the failure of all `n` rows."""
+        try:
+            return self._resolve(node.consts), self._callable(node)
+        except Exception as e:  # noqa: BLE001 - user __init__ may raise anything
+            f = _failure(e)
+            return [(i, 1, f.error_type, f.message, f.tb, f.oom) for i in range(n)]
 
     def _blob_path(self, h: str) -> str:
         return self.project._runtime.blob_path(h)
@@ -150,8 +172,9 @@ class InProcessWorker:
     def _put_blob(self, p: Any) -> str:
         return self.project._runtime.put_blob(str(p))
 
-    def _attempts(self, node: CallNode, fn: Callable[[], Any]) -> Any:
-        """Run `fn` up to retries+1 times; raise the last failure."""
+    def _attempts(self, node: CallNode, fn: Callable[[], Any], split_on_oom: bool = False) -> Any:
+        """Run `fn` up to retries+1 times; raise the last failure. With `split_on_oom`, an
+        out-of-memory failure is raised at once: the node runtime splits the batch instead."""
         last: _Failure | None = None
         for attempt in range(1, node.op._retries + 2):
             try:
@@ -159,6 +182,8 @@ class InProcessWorker:
             except _Failure as f:
                 last = f
                 last.attempt = attempt  # type: ignore[attr-defined]
+                if f.oom and split_on_oom:
+                    break
         assert last is not None
         raise last
 
@@ -194,34 +219,37 @@ class InProcessWorker:
         n = rows.num_rows if rows is not None else 0
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
-        consts = self._resolve(node.consts)
         values: list[Any] = [None] * n
         errors: list[tuple[int, int, str, str, str, bool]] = []
         with _Logged() as logs:
-            fn = self._callable(node)
-            if node.op._batch is not None:
-                for chunk in _chunks(node, cols, n):
-                    kwargs = {**consts, **{k: [cols[k][i] for i in chunk] for k in cols}}
-                    try:
-                        _, out = self._attempts(node, lambda kw=kwargs: self._call(fn, kw))
-                        out = list(out)
-                        if len(out) != len(chunk):
-                            raise _Failure(
-                                "ValueError",
-                                f"batched op returned {len(out)} values for {len(chunk)} rows",
-                                "",
-                                False,
-                            )
-                        for i, v in zip(chunk, out, strict=True):
-                            values[i] = v
-                    except _Failure as f:
-                        for i in chunk:
-                            errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
+            setup = self._setup(node, n)
+            if isinstance(setup, list):
+                errors = setup
+            elif node.op._batch is not None:
+                consts, fn = setup
+                # The node runtime packed this request as one batch (features/batching).
+                kwargs = _batch_kwargs(consts, cols, n)
+                try:
+                    _, out = self._attempts(node, lambda: self._call(fn, kwargs), split_on_oom=n > 1)
+                    out = list(out)
+                    if len(out) != n:
+                        raise _Failure(
+                            "ValueError",
+                            f"op {node.op.name!r}: batched op returned {len(out)} values for {n} rows",
+                            "",
+                            False,
+                        )
+                    values = out
+                except _Failure as f:
+                    for i in range(n):
+                        errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
             elif node.op._is_async and node.op._concurrency > 1:
+                consts, fn = setup
                 values, errors = self._async_rows(node, fn, cols, consts, n)
             else:
+                consts, fn = setup
                 for i in range(n):
-                    kwargs = {**consts, **{k: cols[k][i] for k in cols}}
+                    kwargs = _row_kwargs(consts, cols, i)
                     try:
                         _, values[i] = self._attempts(node, lambda kw=kwargs: self._call(fn, kw))
                     except _Failure as f:
@@ -232,6 +260,23 @@ class InProcessWorker:
         )
         out = pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
         return out, errors, logs, self.name
+
+    def call_costs(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader) -> list[float]:
+        """`Batch(cost=fn)`: fn(**row) for every row of the request."""
+        node = self._node(node_id)
+        batches = reader.read_all().combine_chunks().to_batches()
+        if not batches:
+            return []
+        cols = codec.decode_batch(batches[0], self._blob_path)
+        cols.pop("_id", None)
+        cost = node.op._batch._cost
+        consts = self._resolve(node.consts)
+        row_params = {k.partition("#")[0] for k in cols}
+        out = []
+        for i in range(batches[0].num_rows):
+            kwargs = _row_kwargs(consts, cols, i)
+            out.append(float(cost(**{k: v for k, v in kwargs.items() if k in row_params})))
+        return out
 
     def _async_rows(
         self,
@@ -246,7 +291,7 @@ class InProcessWorker:
         sem_size = node.op._concurrency
 
         async def one(i: int, sem: asyncio.Semaphore) -> None:
-            kwargs = {**consts, **{k: cols[k][i] for k in cols}}
+            kwargs = _row_kwargs(consts, cols, i)
             async with sem:
                 for attempt in range(1, node.op._retries + 2):
                     try:
@@ -316,13 +361,15 @@ class InProcessWorker:
         n = rows.num_rows if rows is not None else 0
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
-        consts = self._resolve(node.consts)
         records: list[dict[str, Any]] = []
         errors: list[tuple[int, int, str, str, str, bool]] = []
         with _Logged() as logs:
-            fn = self._callable(node)
+            setup = self._setup(node, n)
+            if isinstance(setup, list):
+                return self._yield_batch(records), setup, logs
+            consts, fn = setup
             for i in range(n):
-                kwargs = {**consts, **{k: cols[k][i] for k in cols}}
+                kwargs = _row_kwargs(consts, cols, i)
                 try:
                     _, items = self._attempts(node, lambda kw=kwargs: list(self._yields(node, fn(**kw))))
                     records.extend(self._records(node, items, i))
@@ -395,29 +442,25 @@ class _SourceRun:
         self.done = True
 
 
-def _chunks(node: CallNode, cols: dict[str, list[Any]], n: int) -> list[list[int]]:
-    """Rows of a batched op grouped into batches: sorted by cost, packed by max_items and
-    max_cost (a row too big on its own runs alone)."""
-    b = node.op._batch
-    assert b is not None
-    order = list(range(n))
-    costs: list[float] | None = None
-    if b._cost is not None:
-        if isinstance(b._cost, str):
-            costs = [float(cols.get(b._cost, [0] * n)[i] or 0) for i in range(n)]
+def _row_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], i: int) -> dict[str, Any]:
+    """Arguments of row i. Columns named `param#k` fill the slots of a list/dict argument."""
+    out = dict(consts)
+    slots: dict[str, dict[int, Any]] = {}
+    for k, col in cols.items():
+        base, sep, idx = k.partition("#")
+        if sep:
+            slots.setdefault(base, {})[int(idx)] = col[i]
         else:
-            costs = [float(b._cost(**{k: cols[k][i] for k in cols})) for i in range(n)]
-        order.sort(key=lambda i: costs[i])
-    out: list[list[int]] = []
-    cur: list[int] = []
-    total = 0.0
-    for i in order:
-        c = costs[i] if costs else 0.0
-        if cur and (len(cur) >= b._max_items or (b._max_cost is not None and total + c > b._max_cost)):
-            out.append(cur)
-            cur, total = [], 0.0
-        cur.append(i)
-        total += c
-    if cur:
-        out.append(cur)
+            out[k] = col[i]
+    for base, values in slots.items():
+        out[base] = fill(consts[base], values)
+    return out
+
+
+def _batch_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], n: int) -> dict[str, Any]:
+    """Arguments of a batched call: a list per row parameter, plain arguments as they are."""
+    rows = [_row_kwargs(consts, cols, i) for i in range(n)] if any("#" in k for k in cols) else None
+    out = dict(consts)
+    for k in {k.partition("#")[0] for k in cols}:
+        out[k] = [r[k] for r in rows] if rows is not None else cols[k]
     return out

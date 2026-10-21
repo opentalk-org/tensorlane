@@ -219,7 +219,8 @@ def test_recipe_conflict_between_running_jobs(p):
         return x
 
     t = p.table("t", [{"id": "a", "x": 1}])
-    t["y"] = fg.op(wait_gate)(t.x)
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        t["y"] = fg.op(wait_gate)(t.x)
     j = p.run(t.y)
     t["y"] = fg.op(double)(t.x)
     with pytest.raises(fg.RecipeConflict):
@@ -238,7 +239,8 @@ def test_cancel(p):
         return x
 
     src = p.table("src", fg.op(numbers, name="nums")(n=3000))
-    src["y"] = fg.op(blocked)(src.v)
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        src["y"] = fg.op(blocked)(src.v)
     j = p.run(src, src.y)
     j.cancel()
     gate.set()

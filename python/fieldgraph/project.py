@@ -8,6 +8,7 @@ import os
 import pathlib
 import socket
 import time
+import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -267,8 +268,8 @@ class Project:
                 names.append(o.name)
             elif isinstance(o, str):
                 names.append(o)
-            elif callable(o):
-                names.append(getattr(o, "__qualname__", repr(o)))
+            elif callable(o) and hasattr(o, "__fg_graph__"):
+                names.append(o.__fg_graph__)
             else:
                 raise TypeError("p.worker(ops=) takes Ops, graphs or op names")
         self._workers[name] = {
@@ -283,8 +284,18 @@ class Project:
         }
 
     def _worker_specs(self, ops: set[str]) -> list[dict[str, Any]]:
-        """Worker definitions, each listing only the ops of this run."""
-        return [{**w, "ops": [o for o in w["ops"] if o in ops]} for w in self._workers.values()]
+        """Worker definitions, each listing only the ops of this run. A graph listed in
+        `ops=` is fused: the worker serves every op inside it."""
+        graphs = _graph_ops()
+        out = []
+        for w in self._workers.values():
+            served: list[str] = []
+            for o in w["ops"]:
+                for name in sorted(graphs[o]) if o in graphs else [o]:
+                    if name in ops and name not in served:
+                        served.append(name)
+            out.append({**w, "ops": served})
+        return out
 
     # ── runs ────────────────────────────────────────────────────────────────
 
@@ -319,6 +330,19 @@ class Project:
             for o in w["ops"]:
                 if o not in _ops._registry and o not in _graph_names():
                     raise ValueError(f"p.worker({w['name']!r}) names unknown op {o!r}")
+        for w in spec["workers"]:
+            _check_env(w, b.ops)
+            self._runtime.register_worker(
+                w["name"],
+                str(os.getpid()),
+                socket.gethostname(),
+                w["env"],
+                w["cpu"],
+                w["gpu"],
+                w["memory"],
+                w["ops"],
+                "direct",
+            )
         commit, dirty = git_state()
         request = {
             "graph": spec,
@@ -387,9 +411,18 @@ class Project:
 
 
 def _graph_names() -> set[str]:
+    return set(_graph_ops())
+
+
+def _graph_ops() -> dict[str, set[str]]:
+    """Graph name → the names of the ops inside its calls."""
     from fieldgraph.graph.refs import _graph_index
 
-    return {g.name for gs in _graph_index.values() for g in gs}
+    out: dict[str, set[str]] = {}
+    for gs in _graph_index.values():
+        for g in gs:
+            out.setdefault(g.name, set()).update(n.op.name for n in g.inner if isinstance(n, CallNode))
+    return out
 
 
 def _uses_now(sql: str) -> bool:
@@ -413,3 +446,34 @@ def _encode_rows(rows: list[dict[str, Any]], put_blob: Any) -> pa.RecordBatch:
         ids.append(str(r["id"]))
     first = {"_id": pa.array(ids, pa.string())}
     return codec.encode_records(rows, put_blob, first)
+
+
+def _check_env(worker: dict[str, Any], ops: Mapping[str, Op]) -> None:
+    """Every op a worker serves must find the packages its key names in the worker's env."""
+    env = worker["env"]
+    if env is None or env.startswith("docker://"):
+        return
+    lock = pathlib.Path(env) / "uv.lock"
+    if not lock.is_file():
+        raise ValueError(f"p.worker({worker['name']!r}): env {env!r} has no uv.lock")
+    with lock.open("rb") as f:
+        locked = {_norm(p["name"]): p.get("version") for p in tomllib.load(f).get("package", [])}
+    for name in worker["ops"]:
+        for pkg, version in ops[name]._packages.items():
+            have = locked.get(_norm(pkg), _MISSING)
+            if have is _MISSING:
+                raise ValueError(
+                    f"op {name!r} imports {pkg}, which env {env!r} of worker {worker['name']!r} does not have"
+                )
+            if version and have and version != have:
+                raise ValueError(
+                    f"op {name!r} was keyed with {pkg} {version}, but env {env!r} of worker "
+                    f"{worker['name']!r} locks {pkg} {have}"
+                )
+
+
+_MISSING = object()
+
+
+def _norm(package: str) -> str:
+    return package.lower().replace("_", "-")

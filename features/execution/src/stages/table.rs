@@ -10,28 +10,30 @@ use std::time::Instant;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
 use arrow::compute::{concat_batches, interleave};
 use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys};
-use fg_core::{Error, Key, Result, new_call_id};
+use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
-use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
+use fg_protocol::{ArgSpec, ArgValue, CallStatus, NodeKind, OpSpec, Progress};
 use fg_system::CallEvent;
 use fg_tables::{internal_key_column, internal_recipe_column, is_internal};
 use futures::StreamExt;
 
-use super::{call_args, fg_catalog_now, key_hex, report_errors, report_logs};
+use super::{call_args, fg_catalog_now, key_hex, report_errors};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::runtime::Ctx;
 use crate::util::{cast_to, common_type, set_column, str_array, strings, take_rows};
-use crate::worker::RowsRequest;
 
-struct ColumnPlan {
-    node: String,
+pub(crate) struct ColumnPlan {
+    pub(crate) node: String,
     /// Column name in stage batches: the recipe name, or `~<node>` when unnamed.
-    name: String,
-    stored: bool,
-    op: OpSpec,
-    key_base: Key,
-    args: Vec<ArgSpec>,
+    pub(crate) name: String,
+    pub(crate) stored: bool,
+    pub(crate) op: OpSpec,
+    pub(crate) key_base: Key,
+    pub(crate) args: Vec<ArgSpec>,
+    /// `init` Values: (producer's table, the call key holding the value). Their content
+    /// joins `key_base` before the first row is keyed.
+    init_values: Vec<(Option<String>, Key)>,
 }
 
 pub struct TableStage {
@@ -57,15 +59,30 @@ impl TableStage {
                 continue;
             };
             let cs = spec.and_then(|s| s.columns.iter().find(|c| &c.node == id));
+            let op_spec = index.op(op)?;
+            let mut init_values = Vec::new();
+            for iv in &op_spec.init_values {
+                let NodeKind::Call { key_base, .. } = &index.node(&iv.node)?.kind else {
+                    return Err(Error::Planning(format!(
+                        "op {}: init {:?} is not the result of a call",
+                        op_spec.name, iv.param
+                    )));
+                };
+                init_values.push((
+                    index.table_of(&iv.node).map(str::to_string),
+                    super::source::result_call_key(key_base),
+                ));
+            }
             cols.push(ColumnPlan {
                 node: id.clone(),
                 name: cs
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| format!("~{id}")),
-                stored: cs.is_some_and(|c| c.stored),
+                stored: cs.is_some_and(|c| c.stored) && index.op(op)?.options.store,
                 op: index.op(op)?.clone(),
                 key_base: *key_base,
                 args: args.clone(),
+                init_values,
             });
         }
         // Dependency order: a column reading another computed column of this table runs after it.
@@ -94,12 +111,40 @@ impl TableStage {
         })
     }
 
+    /// Wait for the `init` Values of this table's ops (their calls may run in this job) and
+    /// mix each value's content into its column's keys: a retrained model recomputes.
+    async fn resolve_init_values(&mut self, ctx: &Ctx) -> Result<()> {
+        for c in &mut self.columns {
+            for (table, call_key) in &c.init_values {
+                if let Some(t) = table {
+                    ctx.wait_done(t).await?;
+                }
+                let call = ctx.control.find_call(*call_key).await?;
+                let Some(blob) = call
+                    .filter(|r| r.status == CallStatus::Succeeded)
+                    .and_then(|r| r.result_blob)
+                else {
+                    return Err(Error::Planning(format!(
+                        "op {}: an init Value has no committed result; list the call that produces it",
+                        c.op.name
+                    )));
+                };
+                c.key_base = Hasher::new("fg-init")
+                    .raw(&c.key_base.0)
+                    .raw(blob.as_bytes())
+                    .finish();
+            }
+        }
+        Ok(())
+    }
+
     pub async fn run(
-        self,
+        mut self,
         ctx: Arc<Ctx>,
         input: Option<Receiver>,
         outs: Vec<Sender>,
     ) -> Result<()> {
+        self.resolve_init_values(&ctx).await?;
         let this = Arc::new(self);
         let inflight = ctx.config.inflight_batches.max(1);
         match input {
@@ -293,7 +338,7 @@ impl TableStage {
             .map(|i| keys[i])
             .collect();
         let mut cached_batch: Option<RecordBatch> = None;
-        if !refresh && !want.is_empty() {
+        if !refresh && c.op.options.store && !want.is_empty() {
             let found = cache.lookup(&want).await?;
             if !found.is_empty() {
                 let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
@@ -328,19 +373,10 @@ impl TableStage {
             let req_input = take_rows(&input, &misses)?;
             let started = Instant::now();
             let call_id = new_call_id();
-            let resp = ctx
-                .workers
-                .call_rows(RowsRequest {
-                    job_id: ctx.job_id.clone(),
-                    node: c.node.clone(),
-                    op: c.op.name.clone(),
-                    input: req_input,
-                })
-                .await?;
+            let resp = super::misses::call(ctx, c, &batch, &misses, req_input).await?;
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| ids[*i as usize].clone()).collect();
             report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);
-            report_logs(ctx, &c.op.name, &resp.worker, &resp.logs);
             let mut bad = vec![false; misses.len()];
             for e in &resp.errors {
                 bad[e.row as usize] = true;
@@ -387,7 +423,7 @@ impl TableStage {
             let ok: Vec<u32> = (0..misses.len() as u32)
                 .filter(|j| !bad[*j as usize])
                 .collect();
-            if !ok.is_empty() {
+            if c.op.options.store && !ok.is_empty() {
                 let ok_keys: Vec<Key> = ok
                     .iter()
                     .map(|j| keys[misses[*j as usize] as usize])
@@ -405,7 +441,7 @@ impl TableStage {
                     .await?;
             }
             computed_values = Some((values, meta));
-            if started.elapsed() > ctx.config.commit_interval {
+            if c.op.options.store && started.elapsed() > ctx.config.commit_interval {
                 ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
             }
         }
