@@ -13,6 +13,7 @@ fg-core.workspace = true
 fg-protocol.workspace = true
 fg-store.workspace = true
 fg-catalog.workspace = true
+fg-secrets.workspace = true
 fg-tables.workspace = true
 fg-jobs.workspace = true
 fg-execution.workspace = true

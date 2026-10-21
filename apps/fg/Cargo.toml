@@ -12,6 +12,7 @@ path = "src/main.rs"
 fg-core.workspace = true
 fg-store.workspace = true
 fg-catalog.workspace = true
+fg-secrets.workspace = true
 fg-tables.workspace = true
 fg-sql.workspace = true
 fg-cache.workspace = true

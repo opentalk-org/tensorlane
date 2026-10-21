@@ -105,6 +105,18 @@ impl WorkerPool for PyWorkerPool {
         })
     }
 
+    fn call_costs(&self, req: RowsRequest) -> BoxFuture<'_, Result<Vec<f64>>> {
+        let w = self.worker.clone();
+        Box::pin(async move {
+            blocking(move |py| {
+                let input = batch_to_reader(py, req.input)?;
+                w.call_method1(py, "call_costs", (req.job_id, req.node, req.op, input))?
+                    .extract(py)
+            })
+            .await
+        })
+    }
+
     fn start_source(
         &self,
         job_id: &str,

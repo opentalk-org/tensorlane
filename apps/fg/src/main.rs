@@ -179,8 +179,8 @@ async fn main() -> Result<()> {
             let (_, catalog) = local_project().await?;
             let mut value = String::new();
             std::io::stdin().read_line(&mut value)?;
-            catalog
-                .set_secret(&name, value.trim_end_matches(['\n', '\r']))
+            fg_secrets::SecretStore::open(catalog)?
+                .set(&name, value.trim_end_matches(['\n', '\r']))
                 .await?;
         }
         Command::Server { .. } => bail!("fg server is not implemented yet"),

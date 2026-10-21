@@ -407,16 +407,16 @@ impl Runtime {
     /// A secret stored with `fg secret set` (None if unset).
     fn secret(&self, py: Python<'_>, name: String) -> PyResult<Option<String>> {
         let c = self.catalog.clone();
-        block(py, &self.rt, async move { c.secret(&name).await })
+        block(py, &self.rt, async move {
+            fg_secrets::SecretStore::open(c)?.get(&name).await
+        })
     }
 
     fn set_secret(&self, py: Python<'_>, name: String, value: String) -> PyResult<()> {
         let c = self.catalog.clone();
-        block(
-            py,
-            &self.rt,
-            async move { c.set_secret(&name, &value).await },
-        )
+        block(py, &self.rt, async move {
+            fg_secrets::SecretStore::open(c)?.set(&name, &value).await
+        })
     }
 
     /// Remove a column's recipe (`del t["c"]`): its cells read as NULL from now on.
