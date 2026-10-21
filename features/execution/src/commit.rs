@@ -174,6 +174,22 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
         return Ok(0);
     }
     let rows: u64 = writes.iter().map(Write::rows).sum();
+    // What the commit changed, for input identities (a job writing a listed column's cells
+    // does not change what readers of the table's other columns read).
+    let mut columns: Option<Vec<String>> = Some(Vec::new());
+    for w in &writes {
+        match (w, columns.as_mut()) {
+            (Write::Cells(b), Some(cs)) => {
+                for f in b.schema().fields() {
+                    let n = f.name();
+                    if !n.starts_with('_') && !cs.contains(n) {
+                        cs.push(n.clone());
+                    }
+                }
+            }
+            _ => columns = None,
+        }
+    }
     let mut version = None;
     let mut groups: Vec<Write> = Vec::new();
     for w in writes {
@@ -219,6 +235,7 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
                 table: table.to_string(),
                 lance_version: v,
                 rows,
+                columns,
             })
             .await?;
     }

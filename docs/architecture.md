@@ -438,7 +438,7 @@ rows = p.view("my_rows", """
 rows["pitch"] = prosody(rows.audio)              # own preprocessing on top        # [6]
 run = my_train(rows, initial=mylib.Checkpoint("tiny"), steps=20_000)              # [7]
 p.table("my_ckpts", run.of(mylib.Checkpoint))                                     # [8]
-p.run(rows.pitch, run)                                                            # [9]
+p.run(rows, rows.pitch, run)                                                      # [9]
 ```
 
 ```
@@ -489,11 +489,11 @@ new_rows = p.view("asr_train_new", """
     SELECT * FROM asr_train
     WHERE _id NOT IN (SELECT _id FROM asr_train FOR VERSION AS OF :call)""",
     params={"call": last})                                                        # [3]
-tuned = train_asr(new_rows, data["validation"],
-                  initial_checkpoint=fresh(run.result, state=None),
+start = fresh(run.result, state=None)
+tuned = train_asr(new_rows, data["validation"], initial_checkpoint=start,
                   learning_rate=1e-5, steps=5_000, seed=0)                        # [4]
 p.table("asr_ckpts_tuned", tuned.of(Checkpoint))                                  # [5]
-p.run(data["train"], tuned)                                                       # [6]
+p.run(data["train"], new_rows, start, tuned)                                      # [6]
 ```
 
 ```

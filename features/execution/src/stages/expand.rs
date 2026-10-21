@@ -202,7 +202,12 @@ impl ExpandStage {
         let (arrays, input) =
             call_args(&self.node, &self.args, &batch, &self.computed, &self.values)?;
         let streams = super::stream::row_feed(ctx, &self.args).await?;
-        let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        // The streams' identity as planned (a listed producer by its node, an unlisted table
+        // by its version): a stored view rewritten with the same rows changes no cell key.
+        let stream_ids = match (&streams, ctx.plan.calls.get(&self.node)) {
+            (Some(_), Some(plan)) => plan.streams.clone(),
+            _ => streams.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
+        };
         let keys = cell_keys(&self.key_base, &arrays, &stream_ids, n);
         let pids = strings(&batch, "_id");
         let pos = positions(&batch);

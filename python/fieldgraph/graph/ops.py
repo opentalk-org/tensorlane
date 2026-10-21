@@ -326,6 +326,15 @@ class Op:
                 + "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
                 + "|"
                 + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
+                + "|"
+                # A call reading whole tables is a call site of those tables (by name, not
+                # version: it continues over a grown input). Per-row ops stay table-free, so a
+                # cell computed through a view of a slice is a hit for the full table.
+                + (
+                    "|".join(f"{name}@{_site(v)}" for name, v in arg_specs if isinstance(v, Column | Table))
+                    if shape in ("stream", "reduce")
+                    else ""
+                )
             ).encode()
         )
         node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
@@ -339,12 +348,22 @@ class Op:
         return Table(project, node=node)
 
 
+def _site(v: Column | Table) -> str:
+    """Which table an argument reads: its name, or for an unnamed op output its call site."""
+    t = v._table if isinstance(v, Column) else v
+    where = t.name or getattr(t._node, "key_base", None) or ""
+    return f"{where}.{v._name}" if isinstance(v, Column) else where
+
+
 def _arg_kind(v: Any) -> str:
     if isinstance(v, Column):
         return "col:" + ".".join(v._fields)
     if isinstance(v, Table):
         return "rows"
-    return "value"
+    # A Value names its producing call site, so two calls taking different Values never
+    # share a key base (`.result` and committed Values are found by it).
+    base = getattr(v._node, "key_base", "")
+    return f"value:{base}:{'.'.join(v._fields)}"
 
 
 class Slot:

@@ -152,15 +152,18 @@ impl Catalog {
     }
 
     /// Record a durable commit; returns its number in the commit sequence.
+    /// `columns`: `Some` when the commit wrote only these computed columns' cells.
     pub async fn record_commit(
         &self,
         table: &str,
         lance_version: u64,
         job: Option<&str>,
         rows: u64,
+        columns: Option<&[String]>,
     ) -> Result<i64> {
         let seq = self.next("commit").await?;
-        sqlx::query("INSERT INTO table_versions (project, tbl, seq, lance_version, job, rows, time) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        let columns = columns.map(|c| serde_json::to_string(c).unwrap_or_default());
+        sqlx::query("INSERT INTO table_versions (project, tbl, seq, lance_version, job, rows, time, columns) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
             .bind(&self.project)
             .bind(table)
             .bind(seq)
@@ -168,10 +171,41 @@ impl Catalog {
             .bind(job)
             .bind(rows as i64)
             .bind(now_micros())
+            .bind(columns)
             .execute(&self.pool)
             .await
             .map_err(err)?;
         Ok(seq)
+    }
+
+    /// The newest version at or before `lance_version` whose commit changed rows or a column
+    /// outside `except`: what a reader that gets `except` from elsewhere actually reads.
+    pub async fn content_version(
+        &self,
+        table: &str,
+        lance_version: u64,
+        except: &[String],
+    ) -> Result<u64> {
+        let rows = sqlx::query(
+            "SELECT lance_version, columns FROM table_versions WHERE project = $1 AND tbl = $2 AND lance_version <= $3 ORDER BY lance_version DESC",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(lance_version as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        for r in rows {
+            let v: i64 = r.try_get(0).map_err(err)?;
+            let columns: Option<String> = r.try_get(1).map_err(err)?;
+            let only_except = columns
+                .and_then(|c| serde_json::from_str::<Vec<String>>(&c).ok())
+                .is_some_and(|cs| cs.iter().all(|c| except.contains(c)));
+            if !only_except {
+                return Ok(v as u64);
+            }
+        }
+        Ok(lance_version)
     }
 
     // ── recipes ────────────────────────────────────────────────────────────────
@@ -638,6 +672,27 @@ fn call_row(r: &AnyRow) -> Result<CallRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn content_version_skips_commits_of_excepted_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("c.db").display());
+        let cat = Catalog::open(&url, "p", "/s").await.unwrap();
+        let frames = ["frames".to_string()];
+        cat.record_commit("t", 1, None, 4, None).await.unwrap();
+        cat.record_commit("t", 2, Some("job-1"), 4, Some(&frames))
+            .await
+            .unwrap();
+        cat.record_commit("t", 3, Some("job-2"), 4, Some(&["label".to_string()]))
+            .await
+            .unwrap();
+        cat.record_commit("t", 4, Some("job-3"), 4, Some(&frames))
+            .await
+            .unwrap();
+        assert_eq!(cat.content_version("t", 4, &frames).await.unwrap(), 3);
+        assert_eq!(cat.content_version("t", 2, &frames).await.unwrap(), 1);
+        assert_eq!(cat.content_version("t", 4, &[]).await.unwrap(), 4);
+    }
 
     #[tokio::test]
     async fn sequence_and_jobs() {

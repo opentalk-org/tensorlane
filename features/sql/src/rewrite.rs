@@ -267,10 +267,21 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
             let mut name = String::new();
             loop {
                 match toks.get(j) {
+                    // Table names may be keywords (`raw`, `data`); only words that start
+                    // something else after FROM/JOIN are not names.
                     Some(Token::Word(w))
-                        if w.keyword == Keyword::NoKeyword
-                            || w.quote_style.is_some()
-                            || name.ends_with('.') =>
+                        if w.quote_style.is_some()
+                            || name.ends_with('.')
+                            || (name.is_empty()
+                                && !matches!(
+                                    w.keyword,
+                                    Keyword::LATERAL
+                                        | Keyword::UNNEST
+                                        | Keyword::SELECT
+                                        | Keyword::VALUES
+                                        | Keyword::WITH
+                                        | Keyword::ONLY
+                                )) =>
                     {
                         name.push_str(&w.value)
                     }
@@ -279,13 +290,16 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
                 }
                 j += 1;
             }
-            let base = name.split("@@").next().unwrap_or_default().to_string();
-            if !base.is_empty()
-                && !base.ends_with('.')
-                && crate::external::parse_external(&base).is_none()
-                && !names.contains(&base)
+            // A table read only `FOR VERSION AS OF` is not an input: that version is fixed by
+            // the SQL text, whatever the table's current version is.
+            let pinned = name.contains("@@");
+            if !pinned
+                && !name.is_empty()
+                && !name.ends_with('.')
+                && crate::external::parse_external(&name).is_none()
+                && !names.contains(&name)
             {
-                names.push(base);
+                names.push(name);
             }
             i = j;
             continue;
@@ -370,6 +384,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(found, vec!["tts_train".to_string()]);
+    }
+
+    #[test]
+    fn a_table_read_only_at_a_pinned_version_is_not_an_input() {
+        let found =
+            referenced_tables("SELECT * FROM parts FOR VERSION AS OF 'job-1' WHERE mos > 4")
+                .unwrap();
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn finds_inputs_named_like_keywords() {
+        let found =
+            referenced_tables("SELECT r._id FROM raw r JOIN data ON data._id = r._id").unwrap();
+        assert_eq!(found, vec!["raw".to_string(), "data".to_string()]);
     }
 
     #[test]

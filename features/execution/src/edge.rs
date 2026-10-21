@@ -82,6 +82,8 @@ pub struct Sender {
 
 pub struct Receiver {
     inner: Arc<Inner>,
+    /// A message `recv_batch` took but could not join; it is the next one delivered.
+    held: Option<Msg>,
 }
 
 pub fn edge(kind: EdgeKind, capacity: usize) -> (Sender, Receiver) {
@@ -100,7 +102,7 @@ pub fn edge(kind: EdgeKind, capacity: usize) -> (Sender, Receiver) {
         Sender {
             inner: inner.clone(),
         },
-        Receiver { inner },
+        Receiver { inner, held: None },
     )
 }
 
@@ -203,6 +205,9 @@ impl Sender {
 impl Receiver {
     /// The next message, or `None` once every sender is gone and the edge is drained.
     pub async fn recv(&mut self) -> Result<Option<Msg>> {
+        if let Some(m) = self.held.take() {
+            return Ok(Some(m));
+        }
         loop {
             let notified = self.inner.readable.notified();
             {
@@ -231,6 +236,29 @@ impl Receiver {
 }
 
 impl Receiver {
+    /// The next message already queued (in memory or spilled), without waiting.
+    fn try_next(&mut self) -> Result<Option<Msg>> {
+        if let Some(m) = self.held.take() {
+            return Ok(Some(m));
+        }
+        let mut st = self.inner.state.lock().unwrap();
+        if let Some(m) = st.mem.pop_front() {
+            drop(st);
+            self.inner.writable.notify_one();
+            return Ok(Some(m));
+        }
+        if let Some(sp) = st.spill.as_mut()
+            && sp.count > 0
+        {
+            let m = read_spilled(sp)?;
+            if sp.count == 0 {
+                st.spill = None;
+            }
+            return Ok(Some(m));
+        }
+        Ok(None)
+    }
+
     /// The next message, with the row messages queued right behind it appended (same
     /// schema and freshness, up to `max_rows` rows): a stage fed one row at a time (live
     /// producers, loop players) still processes batches. Order is kept.
@@ -243,25 +271,22 @@ impl Receiver {
         }
         let mut parts = vec![first.batch];
         let mut rows = parts[0].num_rows();
-        {
-            let mut st = self.inner.state.lock().unwrap();
-            while let Some(next) = st.mem.front() {
-                if next.deleted
-                    || next.fresh != first.fresh
-                    || next.batch.schema() != parts[0].schema()
-                    || rows + next.batch.num_rows() > max_rows
-                {
-                    break;
-                }
-                let m = st.mem.pop_front().expect("front exists");
-                rows += m.batch.num_rows();
-                parts.push(m.batch);
+        while rows < max_rows {
+            let Some(next) = self.try_next()? else { break };
+            if next.deleted
+                || next.fresh != first.fresh
+                || next.batch.schema() != parts[0].schema()
+                || rows + next.batch.num_rows() > max_rows
+            {
+                self.held = Some(next);
+                break;
             }
+            rows += next.batch.num_rows();
+            parts.push(next.batch);
         }
         if parts.len() == 1 {
             return Ok(Some(Msg::rows(parts.pop().unwrap(), first.fresh)));
         }
-        self.inner.writable.notify_one();
         let batch = arrow::compute::concat_batches(&parts[0].schema(), &parts)
             .map_err(fg_core::Error::storage)?;
         Ok(Some(Msg::rows(batch, first.fresh)))
@@ -315,6 +340,17 @@ mod tests {
             1
         );
         assert!(rx.recv_batch(100).await.unwrap().is_none());
+
+        // Messages that spilled to disk join too.
+        let (tx, mut rx) = edge(EdgeKind::Stored, 2);
+        for i in 0..10 {
+            tx.send(msg(i)).await.unwrap();
+        }
+        drop(tx);
+        assert_eq!(
+            rx.recv_batch(100).await.unwrap().unwrap().batch.num_rows(),
+            10
+        );
     }
 
     #[tokio::test]

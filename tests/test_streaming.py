@@ -250,6 +250,26 @@ def test_value_argument_of_a_batched_op_is_one_value(p):
     assert rows(p, "SELECT plus FROM t ORDER BY _pos") == [{"plus": 3}, {"plus": 4}, {"plus": 5}]
 
 
+def test_calls_taking_different_values_are_different_call_sites(p):
+    def fit(xs: Iterable[dict]) -> int:
+        return sum(r["x"] for r in xs)
+
+    def plus(v: int, k: int) -> int:
+        return v + k
+
+    a = fg.op(fit, name="fit_a")(numbered(p, "a", 2))  # 0 + 1
+    b = fg.op(fit, name="fit_b")(numbered(p, "b", 4))  # 0 + 1 + 2 + 3
+    add = fg.op(plus)
+    from_a, from_b = add(a, k=10), add(b, k=10)
+    assert p.run(a, b, from_a).wait().status == "succeeded"
+    assert p.get(from_a) == 11
+    # from_b was never computed: its committed value does not exist, it is not from_a's
+    with pytest.raises(LookupError):
+        p.get(from_b)
+    assert p.run(from_b).wait().status == "succeeded"
+    assert p.get(from_b) == 16
+
+
 @dataclasses.dataclass
 class Seen:
     keys: list
@@ -697,3 +717,26 @@ def test_continuous_jobs_reject_each_kind_of_wait(p, kind):
         target = p.view("counts", "SELECT 'all' AS _id, count(*) AS n FROM t")
     with pytest.raises(Exception, match="waits for complete input"):
         p.run(t, *extra, target, follow=True)
+
+
+def test_rank_environments_leave_the_process_environment_working(p, monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    def ranked(xs: Iterable[dict]) -> int:
+        return int(os.environ["RANK"]) + int(os.environ["WORLD_SIZE"])
+
+    t = numbered(p, "t", 4)
+    run = fg.op(ranked)(t)
+    p.worker("ddp", ops=[run._node.op], count=2)
+    assert p.run(run).wait().status == "succeeded"
+    assert p.get(run) == 2  # rank 0 of 2
+    monkeypatch.setenv("FG_TEST_AFTER_RANKS", "seen")
+    out = subprocess.run(
+        [sys.executable, "-c", "import os; print(os.environ.get('FG_TEST_AFTER_RANKS'))"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert out.stdout.strip() == "seen", "a variable set after ranks ran reaches the real environment"

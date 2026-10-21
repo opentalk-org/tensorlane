@@ -154,7 +154,7 @@ impl Runtime {
         block(py, &self.rt, async move {
             let v = t.sync_literal(&c, &table, &batch, &content_hash).await?;
             if let Some(v) = v {
-                c.record_commit(&table, v, None, batch.num_rows() as u64)
+                c.record_commit(&table, v, None, batch.num_rows() as u64, None)
                     .await?;
             }
             Ok(v)
@@ -172,7 +172,7 @@ impl Runtime {
         block(py, &self.rt, async move {
             let v = t.append(&c, &table, &batch).await?;
             if let Some(v) = v {
-                c.record_commit(&table, v, None, batch.num_rows() as u64)
+                c.record_commit(&table, v, None, batch.num_rows() as u64, None)
                     .await?;
             }
             Ok(v)
@@ -190,7 +190,7 @@ impl Runtime {
         block(py, &self.rt, async move {
             let v = t.update_row(&table, &batch).await?;
             if let Some(v) = v {
-                c.record_commit(&table, v, None, 1).await?;
+                c.record_commit(&table, v, None, 1, None).await?;
             }
             Ok(v)
         })
@@ -201,7 +201,7 @@ impl Runtime {
         block(py, &self.rt, async move {
             let v = t.delete_row(&table, &row_id).await?;
             if let Some(v) = v {
-                c.record_commit(&table, v, None, 0).await?;
+                c.record_commit(&table, v, None, 0, None).await?;
             }
             Ok(v)
         })

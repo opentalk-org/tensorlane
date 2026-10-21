@@ -9,6 +9,9 @@ pub struct CommitRecord {
     pub table: String,
     pub lance_version: u64,
     pub rows: u64,
+    /// `Some`: the commit wrote only these computed columns' cells; `None`: it wrote rows.
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

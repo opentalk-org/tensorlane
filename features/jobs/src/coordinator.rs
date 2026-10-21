@@ -325,9 +325,33 @@ impl Coordinator {
                 );
             }
         }
-        let mut versions = fixed.clone();
+        // A fixed table's identity is the version of what its readers take from it: the
+        // cells of its columns listed in this job come from those nodes instead.
+        let mut versions = BTreeMap::new();
+        for (t, v) in &fixed {
+            let listed_columns: Vec<String> = index
+                .table(t)
+                .map(|spec| {
+                    spec.columns
+                        .iter()
+                        .filter(|c| listed.contains(&c.node))
+                        .map(|c| c.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let v = if listed_columns.is_empty() {
+                *v
+            } else {
+                self.catalog.content_version(t, *v, &listed_columns).await?
+            };
+            versions.insert(t.clone(), v);
+        }
         for t in &live_tables {
             let version = self.tables.latest_version(t).await?.unwrap_or(0);
+            if version > 0 {
+                // `FOR VERSION AS OF '<job>'`: the version the job started reading.
+                self.tables.tag(t, &job_id, version).await?;
+            }
             versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
@@ -432,6 +456,7 @@ impl ControlPlane for Coordinator {
                     record.lance_version,
                     Some(&record.job_id),
                     record.rows,
+                    record.columns.as_deref(),
                 )
                 .await?;
             Ok(seq as u64)

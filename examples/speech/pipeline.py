@@ -307,10 +307,11 @@ def finetune_new(base_call):
         SELECT * FROM tts_train
         WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)""",
         params={"base_call": base_call})
-    return tts_new, train_tts(examples=tts_new, validation=tts["validation"],
-                              initial_checkpoint=fresh_optimizer(tts_model.result, state=None),
-                              learning_rate=C["tts_learning_rate"] / 10,
-                              steps=C["tts_steps"] // 10, seed=C["seed"])
+    start = fresh_optimizer(tts_model.result, state=None)   # listed with the finetune: a new Value
+    return tts_new, start, train_tts(examples=tts_new, validation=tts["validation"],
+                                     initial_checkpoint=start,
+                                     learning_rate=C["tts_learning_rate"] / 10,
+                                     steps=C["tts_steps"] // 10, seed=C["seed"])
 
 
 def base_call():

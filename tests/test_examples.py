@@ -7,8 +7,7 @@ import runpy
 import subprocess
 import sys
 import textwrap
-
-import pytest
+import time
 
 import fieldgraph as fg
 
@@ -48,15 +47,16 @@ def test_minimal_runs_and_a_rerun_is_all_hits(tmp_path):
     assert all(n == 0 for n in done.values()), done
 
 
-def toy_helpers(np, Checkpoint, defined):
-    """`defined` receives rl.py's own classes (Episode) once it has run."""
+def toy_helpers(np, Checkpoint, defined, root):
+    """`defined` receives rl.py's own classes (Episode) once it has run; frames go to `root`."""
     from library.types import Model
 
     def make_env(env, seed):
-        return {"env": env, "seed": seed}
+        return {"env": env, "seed": seed, "dir": str(root)}
 
     def run_episode(game, policy, id, player, policy_step):
-        frames = pathlib.Path(game["dir"] if "dir" in game else ".") / f"{id}.npy"
+        time.sleep(0.05)  # an environment step takes time; in test mode players share one GIL
+        frames = pathlib.Path(game["dir"]) / f"{id}.npy"
         np.save(frames, np.full(4, game["seed"], dtype=np.float32))
         return defined["Episode"](id, player, policy_step, frames, [0, 1], [[0.5, 0.5]] * 2, [1.0, 0.0])
 
@@ -84,7 +84,6 @@ def toy_helpers(np, Checkpoint, defined):
     return {k: v for k, v in locals().items() if callable(v) and k[0].islower() and k not in ("np",)}
 
 
-@pytest.mark.xfail(reason="under diagnosis: the RL loop in test mode runs for minutes", run=False)
 def test_rl_example_runs_its_feedback_loop(tmp_path, monkeypatch):
     import numpy as np
 
@@ -94,7 +93,7 @@ def test_rl_example_runs_its_feedback_loop(tmp_path, monkeypatch):
     from library.types import Checkpoint
 
     defined = {}
-    helpers = toy_helpers(np, Checkpoint, defined)
+    helpers = toy_helpers(np, Checkpoint, defined, tmp_path)
     source = (ROOT / "examples" / "speech" / "rl.py").read_text()
     module = runpy._run_module_code(  # noqa: SLF001 - runs rl.py's own code with the helpers it leaves out
         compile(source, str(ROOT / "examples" / "speech" / "rl.py"), "exec"),
@@ -104,15 +103,6 @@ def test_rl_example_runs_its_feedback_loop(tmp_path, monkeypatch):
     defined["Episode"] = module["Episode"]
     p, run = module["p"], module["run"]
     job = p.run(run).wait(60)
-    if job.status != "succeeded":
-        for r in job.progress().to_pylist():
-            print("PROG", r)
-        print(
-            "N",
-            p.sql("SELECT count(*) AS n FROM metrics").to_pylist(),
-            p.sql("SELECT count(*) AS n FROM episodes").to_pylist(),
-        )
-        job.cancel()
     assert job.status == "succeeded", job._error
     assert p.get(run.result).step == 1_000_000
     steps = p.sql("SELECT policy_step, count(*) AS episodes FROM episodes GROUP BY 1 ORDER BY 1").to_pylist()

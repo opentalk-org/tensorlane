@@ -322,6 +322,10 @@ pub struct CallPlan {
     pub ranks: u32,
     /// `count` of a `by=` op: one call per process, each owning `hash(key) mod count`.
     pub partitions: u32,
+    /// Identity of each stream parameter's input, in parameter order: part of the cell
+    /// keys of a per-row op with a stream parameter.
+    #[serde(default)]
+    pub streams: Vec<Key>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

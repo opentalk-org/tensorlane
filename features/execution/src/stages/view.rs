@@ -473,6 +473,7 @@ impl ViewStage {
                     table: self.name.clone(),
                     lance_version: v,
                     rows: total,
+                    columns: None,
                 })
                 .await?;
         }

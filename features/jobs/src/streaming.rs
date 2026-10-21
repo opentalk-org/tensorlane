@@ -112,7 +112,12 @@ impl Identities<'_, '_> {
                 .collect();
             for (name, node) in cols {
                 let id = self.node(&node);
-                h.field(name.as_bytes()).raw(&id.0);
+                // An unnamed column is named by its node id, which depends on definition
+                // order in the client; its node's identity names it instead.
+                if !name.starts_with('~') {
+                    h.field(name.as_bytes());
+                }
+                h.raw(&id.0);
             }
         }
         h.finish()
@@ -413,6 +418,19 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
         } else {
             1
         };
+        let NodeKind::Call { args, .. } = &node.kind else {
+            unreachable!()
+        };
+        let streams: Vec<Key> = args
+            .iter()
+            .filter_map(|a| match &a.value {
+                ArgValue::Stream { table, column, .. } => {
+                    let columns = column.as_ref().map(|c| vec![c.clone()]);
+                    Some(ids.table(table, columns.as_deref()))
+                }
+                _ => None,
+            })
+            .collect();
         calls.insert(
             id.clone(),
             CallPlan {
@@ -420,6 +438,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
                 base: *key_base,
                 ranks: ranks(index, node),
                 partitions,
+                streams,
             },
         );
     }

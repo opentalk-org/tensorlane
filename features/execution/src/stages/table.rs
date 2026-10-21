@@ -338,12 +338,29 @@ impl TableStage {
             return Ok(Some(msg));
         }
         let mut batch = msg.batch;
-        let mut failed = vec![false; batch.num_rows()];
+        let n = batch.num_rows();
+        let mut failed = vec![false; n];
+        // A failed cell skips the columns computed from it, not the row's other columns.
+        let mut failed_by: HashMap<&str, Vec<bool>> = HashMap::new();
         let mut fresh = msg.fresh;
         for c in &self.columns {
-            let (b, computed) = self.compute(ctx, c, batch, &mut failed).await?;
+            let mut skip = vec![false; n];
+            for a in &c.args {
+                if let ArgValue::Column { column, .. } = &a.value
+                    && let Some(f) = failed_by.get(column.as_str())
+                {
+                    for (s, f) in skip.iter_mut().zip(f) {
+                        *s |= *f;
+                    }
+                }
+            }
+            let (b, computed) = self.compute(ctx, c, batch, &mut skip).await?;
             batch = b;
             fresh |= computed;
+            for (a, s) in failed.iter_mut().zip(&skip) {
+                *a |= *s;
+            }
+            failed_by.insert(c.name.as_str(), skip);
         }
         let keep: Vec<u32> = (0..batch.num_rows() as u32)
             .filter(|i| !failed[*i as usize])
@@ -375,7 +392,12 @@ impl TableStage {
             Some(_) => None,
             None => super::stream::row_feed(ctx, &c.args).await?,
         };
-        let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        // The streams' identity as planned (a listed producer by its node, an unlisted table
+        // by its version): a stored view rewritten with the same rows changes no cell key.
+        let stream_ids = match (&streams, ctx.plan.calls.get(&c.node)) {
+            (Some(_), Some(plan)) => plan.streams.clone(),
+            _ => streams.as_ref().map(|s| s.1.clone()).unwrap_or_default(),
+        };
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
         let refresh = looped || ctx.refresh(&c.op.name);

@@ -8,6 +8,7 @@ thread is left to finish) and counts as a failure.
 from __future__ import annotations
 
 import asyncio
+import collections.abc
 import concurrent.futures
 import contextlib
 import io
@@ -702,27 +703,41 @@ class _Stream:
         return f"<stream {self.param}>"
 
 
-class _RankEnviron(dict):
+class _RankEnviron(collections.abc.MutableMapping):
     """`os.environ` with per-thread overrides: in-process DDP ranks are threads, and each
-    sees its own RANK / WORLD_SIZE / MASTER_* variables."""
+    sees its own RANK / WORLD_SIZE / MASTER_* variables. Writes go to the real environment
+    (`putenv`), so code outside the ranks, and native code, see them."""
 
     local = threading.local()
 
+    def __init__(self, real: Any):
+        self.real = real
+
+    def _over(self) -> dict[str, str] | None:
+        return getattr(self.local, "env", None)
+
     def __getitem__(self, k: str) -> str:
-        over = getattr(self.local, "env", None)
+        over = self._over()
         if over is not None and k in over:
             return over[k]
-        return super().__getitem__(k)
+        return self.real[k]
 
-    def get(self, k: str, default: Any = None) -> Any:
-        try:
-            return self[k]
-        except KeyError:
-            return default
+    def __setitem__(self, k: str, v: str) -> None:
+        self.real[k] = v
 
-    def __contains__(self, k: object) -> bool:
-        over = getattr(self.local, "env", None)
-        return (over is not None and k in over) or super().__contains__(k)
+    def __delitem__(self, k: str) -> None:
+        del self.real[k]
+
+    def __iter__(self) -> Iterator[str]:
+        over = self._over() or {}
+        yield from over
+        yield from (k for k in self.real if k not in over)
+
+    def __len__(self) -> int:
+        return len(set(self.real) | set(self._over() or {}))
+
+    def copy(self) -> dict[str, str]:
+        return dict(self)
 
 
 class _StreamRun:
@@ -762,7 +777,7 @@ class _StreamRun:
         if self.env is None:
             return contextlib.nullcontext()
         if not isinstance(os.environ, _RankEnviron):
-            os.environ = _RankEnviron(os.environ)  # type: ignore[assignment]  # noqa: B003 - keeps its contents
+            os.environ = _RankEnviron(os.environ)  # type: ignore[assignment]  # noqa: B003 - wraps the real one
         return _with_env(self.env)
 
     def next_chunk(self):
