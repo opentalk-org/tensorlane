@@ -158,7 +158,7 @@ impl TableStage {
                     let this = this.clone();
                     let ctx = ctx.clone();
                     async move {
-                        while let Some(msg) = rx.recv().await? {
+                        while let Some(msg) = rx.recv_batch(ctx.config.batch_rows).await? {
                             ctx.check_cancelled()?;
                             let (this, ctx) = (this.clone(), ctx.clone());
                             if tx

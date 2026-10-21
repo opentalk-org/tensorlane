@@ -230,6 +230,44 @@ impl Receiver {
     }
 }
 
+impl Receiver {
+    /// The next message, with the row messages queued right behind it appended (same
+    /// schema and freshness, up to `max_rows` rows): a stage fed one row at a time (live
+    /// producers, loop players) still processes batches. Order is kept.
+    pub async fn recv_batch(&mut self, max_rows: usize) -> Result<Option<Msg>> {
+        let Some(first) = self.recv().await? else {
+            return Ok(None);
+        };
+        if first.deleted {
+            return Ok(Some(first));
+        }
+        let mut parts = vec![first.batch];
+        let mut rows = parts[0].num_rows();
+        {
+            let mut st = self.inner.state.lock().unwrap();
+            while let Some(next) = st.mem.front() {
+                if next.deleted
+                    || next.fresh != first.fresh
+                    || next.batch.schema() != parts[0].schema()
+                    || rows + next.batch.num_rows() > max_rows
+                {
+                    break;
+                }
+                let m = st.mem.pop_front().expect("front exists");
+                rows += m.batch.num_rows();
+                parts.push(m.batch);
+            }
+        }
+        if parts.len() == 1 {
+            return Ok(Some(Msg::rows(parts.pop().unwrap(), first.fresh)));
+        }
+        self.inner.writable.notify_one();
+        let batch = arrow::compute::concat_batches(&parts[0].schema(), &parts)
+            .map_err(fg_core::Error::storage)?;
+        Ok(Some(Msg::rows(batch, first.fresh)))
+    }
+}
+
 /// Deliver one message to every reader of an output.
 pub async fn broadcast(outs: &[Sender], msg: Msg) -> Result<()> {
     for o in outs {
@@ -252,6 +290,31 @@ mod tests {
                 .unwrap(),
             true,
         )
+    }
+
+    #[tokio::test]
+    async fn recv_batch_joins_queued_rows_in_order_and_stops_at_deletes() {
+        let (tx, mut rx) = edge(EdgeKind::Stored, 16);
+        for i in 0..3 {
+            tx.send(msg(i)).await.unwrap();
+        }
+        tx.send(Msg::deleted(vec!["a".into()])).await.unwrap();
+        tx.send(msg(3)).await.unwrap();
+        drop(tx);
+        let first = rx.recv_batch(100).await.unwrap().unwrap();
+        let xs = first
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(xs.values().to_vec(), vec![0, 1, 2]);
+        assert!(rx.recv_batch(100).await.unwrap().unwrap().deleted);
+        assert_eq!(
+            rx.recv_batch(100).await.unwrap().unwrap().batch.num_rows(),
+            1
+        );
+        assert!(rx.recv_batch(100).await.unwrap().is_none());
     }
 
     #[tokio::test]
