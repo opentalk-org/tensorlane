@@ -1,0 +1,300 @@
+//! One project as the coordinator holds it: store, catalog, tables, the job coordinator and
+//! the SQL engine, with the operations clients call. The in-process runtime (test mode)
+//! and `fg server` both serve clients through this type, so the two modes share every
+//! code path except how the plan reaches a node runtime.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use arrow_array::RecordBatch;
+use datafusion::execution::SendableRecordBatchStream;
+use fg_catalog::{Catalog, WorkerRow};
+use fg_core::{Error, Key, Result};
+use fg_protocol::{ControlPlane, JobPlan, RunRequest};
+use fg_sql::{Params, Snapshot, SqlEngine};
+use fg_store::Store;
+use fg_tables::Tables;
+use tokio::sync::watch;
+
+use crate::{Coordinator, JobOutcome};
+
+pub struct ProjectHost {
+    pub name: String,
+    pub store: Store,
+    pub catalog: Catalog,
+    pub tables: Arc<Tables>,
+    pub coordinator: Arc<Coordinator>,
+    pub sql: Arc<SqlEngine>,
+    /// Where the catalog is (node runtimes open it to read system tables and recipes).
+    pub catalog_url: String,
+    /// Final status of jobs started by this host, for `wait`.
+    ends: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+}
+
+/// The catalog URL of a project: `catalog` if given (e.g. Postgres), else SQLite next to a
+/// local store, else SQLite in the local cache directory.
+fn catalog_url(project: &str, store: &Store, cache_dir: &Path, catalog: Option<&str>) -> String {
+    if let Some(c) = catalog {
+        return c.to_string();
+    }
+    match store.local_dir() {
+        Some(d) => format!("sqlite://{}", d.join("_catalog.sqlite").display()),
+        None => format!(
+            "sqlite://{}",
+            cache_dir.join(format!("{project}.sqlite")).display()
+        ),
+    }
+}
+
+impl ProjectHost {
+    pub async fn open(
+        project: &str,
+        store_uri: &str,
+        cache_dir: &Path,
+        catalog: Option<&str>,
+    ) -> Result<ProjectHost> {
+        let store = Store::open(store_uri, cache_dir).await?;
+        let url = catalog_url(project, &store, cache_dir, catalog);
+        let catalog = Catalog::open(&url, project, store.uri()).await?;
+        let catalog_url = url;
+        let tables = Arc::new(Tables::new(store.clone()));
+        let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone()));
+        let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
+        Ok(ProjectHost {
+            name: project.to_string(),
+            store,
+            catalog,
+            tables,
+            coordinator,
+            sql,
+            catalog_url,
+            ends: Mutex::default(),
+        })
+    }
+
+    pub fn control(&self) -> Arc<dyn ControlPlane> {
+        self.coordinator.clone()
+    }
+
+    /// Declare an editable table (`p.table(name)`).
+    pub async fn declare(&self, table: &str) -> Result<()> {
+        if self.catalog.table(table).await?.is_none() {
+            self.catalog.ensure_table(table, "editable").await?;
+        }
+        Ok(())
+    }
+
+    /// Make an editable table hold exactly these literal rows.
+    pub async fn sync_literal(
+        &self,
+        table: &str,
+        rows: &RecordBatch,
+        content_hash: &str,
+    ) -> Result<Option<u64>> {
+        let v = self
+            .tables
+            .sync_literal(&self.catalog, table, rows, content_hash)
+            .await?;
+        if let Some(v) = v {
+            self.catalog
+                .record_commit(table, v, None, rows.num_rows() as u64, None)
+                .await?;
+        }
+        Ok(v)
+    }
+
+    pub async fn append(&self, table: &str, rows: &RecordBatch) -> Result<Option<u64>> {
+        let v = self.tables.append(&self.catalog, table, rows).await?;
+        if let Some(v) = v {
+            self.catalog
+                .record_commit(table, v, None, rows.num_rows() as u64, None)
+                .await?;
+        }
+        Ok(v)
+    }
+
+    pub async fn update(&self, table: &str, values: &RecordBatch) -> Result<Option<u64>> {
+        let v = self.tables.update_row(table, values).await?;
+        if let Some(v) = v {
+            self.catalog.record_commit(table, v, None, 1, None).await?;
+        }
+        Ok(v)
+    }
+
+    pub async fn delete(&self, table: &str, row_id: &str) -> Result<Option<u64>> {
+        let v = self.tables.delete_row(table, row_id).await?;
+        if let Some(v) = v {
+            self.catalog.record_commit(table, v, None, 0, None).await?;
+        }
+        Ok(v)
+    }
+
+    /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
+    /// reports its end with `finish`.
+    pub async fn plan(&self, req: RunRequest) -> Result<JobPlan> {
+        let plan = self.coordinator.submit(req).await?;
+        self.ends
+            .lock()
+            .unwrap()
+            .insert(plan.job_id.clone(), watch::channel(None).0);
+        Ok(plan)
+    }
+
+    /// Record the end of a job and wake its waiters.
+    pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
+        let status = match &outcome {
+            JobOutcome::Succeeded => "succeeded",
+            JobOutcome::Failed(_) => "failed",
+            JobOutcome::Cancelled => "cancelled",
+        };
+        let r = self.coordinator.finish(job_id, outcome).await;
+        if let Some(tx) = self.ends.lock().unwrap().get(job_id) {
+            let _ = tx.send(Some(status.to_string()));
+        }
+        r
+    }
+
+    /// `(status, error)` of a job.
+    pub async fn status(&self, job_id: &str) -> Result<(String, Option<String>)> {
+        let j = self
+            .catalog
+            .job(job_id)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
+        Ok((j.status, j.error))
+    }
+
+    /// Wait for a job to end (or `timeout` seconds); returns its status.
+    pub async fn wait(&self, job_id: &str, timeout: Option<f64>) -> Result<String> {
+        let deadline = timeout.map(|t| tokio::time::Instant::now() + Duration::from_secs_f64(t));
+        let rx = self
+            .ends
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .map(|tx| tx.subscribe());
+        if let Some(mut rx) = rx {
+            let fut = rx.wait_for(|s| s.is_some());
+            match deadline {
+                Some(d) => {
+                    let _ = tokio::time::timeout_at(d, fut).await;
+                }
+                None => {
+                    let _ = fut.await;
+                }
+            }
+        } else {
+            // A job started by another process: follow its record.
+            loop {
+                let (status, _) = self.status(job_id).await?;
+                if !matches!(status.as_str(), "queued" | "running")
+                    || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok(self.status(job_id).await?.0)
+    }
+
+    pub fn cancel(&self, job_id: &str) {
+        self.coordinator.cancel(job_id);
+    }
+
+    pub async fn pin(&self, job_id: &str) -> Result<()> {
+        self.coordinator.pin(job_id).await
+    }
+
+    /// Per-op counters as JSON.
+    pub fn progress(&self, job_id: &str) -> String {
+        serde_json::to_string(&self.coordinator.progress_of(job_id)).unwrap_or_default()
+    }
+
+    /// A read-only query, streamed. `params`: JSON list, object or null.
+    pub async fn sql(
+        &self,
+        query: &str,
+        params: Option<&str>,
+    ) -> Result<SendableRecordBatchStream> {
+        let params = match params.map(serde_json::from_str::<serde_json::Value>) {
+            None => Params::None,
+            Some(Ok(serde_json::Value::Array(a))) => Params::Positional(a),
+            Some(Ok(serde_json::Value::Object(o))) => Params::Named(o),
+            Some(Ok(serde_json::Value::Null)) => Params::None,
+            Some(_) => return Err(Error::Sql("params must be a list or a dict".into())),
+        };
+        self.sql.query(query, &params, &Snapshot::default()).await
+    }
+
+    /// Store a file as a blob; returns its hash.
+    pub async fn put_blob(&self, path: &Path) -> Result<String> {
+        self.store.blobs().put_file(path).await
+    }
+
+    pub async fn put_blob_bytes(&self, bytes: Vec<u8>) -> Result<String> {
+        self.store.blobs().put_bytes(bytes).await
+    }
+
+    /// A local path holding a blob.
+    pub async fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        self.store.blobs().path(hash).await
+    }
+
+    pub async fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        self.store.blobs().read(hash).await
+    }
+
+    /// The Arrow IPC bytes of the return value of the call with this key base (`.result`).
+    pub async fn call_result(&self, key_base: &str) -> Result<Option<Vec<u8>>> {
+        let base =
+            Key::from_hex(key_base).ok_or_else(|| Error::Definition("bad key".into()))?;
+        let Some(call) = self.coordinator.latest_call(base).await? else {
+            return Ok(None);
+        };
+        match call.result_blob {
+            Some(h) => Ok(Some(self.store.blobs().read(&h).await?)),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn table_version(&self, table: &str) -> Result<Option<u64>> {
+        self.tables.latest_version(table).await
+    }
+
+    /// Record a worker process in `fg.workers`.
+    pub async fn register_worker(&self, w: &WorkerRow) -> Result<()> {
+        self.catalog.upsert_worker(w).await
+    }
+
+    pub async fn secret(&self, name: &str) -> Result<Option<String>> {
+        fg_secrets::SecretStore::open(self.catalog.clone())?
+            .get(name)
+            .await
+    }
+
+    pub async fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        fg_secrets::SecretStore::open(self.catalog.clone())?
+            .set(name, value)
+            .await
+    }
+
+    /// Remove a column's recipe (`del t["c"]`): its cells read as NULL from now on.
+    pub async fn delete_recipe(&self, table: &str, column: &str) -> Result<()> {
+        self.catalog
+            .define_recipe(
+                table,
+                column,
+                "",
+                &format!("{}{}", fg_sql::DELETED, fg_catalog::now_micros()),
+                None,
+            )
+            .await
+    }
+
+    pub fn table_uri(&self, table: &str) -> String {
+        self.tables.uri(table)
+    }
+}

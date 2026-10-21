@@ -155,6 +155,21 @@ impl BlobStore {
         Ok(())
     }
 
+    /// Whether the store holds a blob (so a sender can skip uploading it).
+    pub async fn exists(&self, hash: &str) -> Result<bool> {
+        if blake3::Hash::from_hex(hash).is_err() {
+            return Ok(false);
+        }
+        if let Some(dir) = &self.local {
+            return Ok(dir.join(hash).exists());
+        }
+        Ok(self
+            .objects
+            .head(&self.prefix.clone().join(hash))
+            .await
+            .is_ok())
+    }
+
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
     }

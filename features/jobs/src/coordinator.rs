@@ -390,6 +390,7 @@ impl Coordinator {
             follow: req.follow,
             calls: streaming.calls,
             loops: streaming.loops,
+            code: req.code,
         })
     }
 

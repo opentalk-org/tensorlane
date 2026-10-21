@@ -4,5 +4,12 @@
 
 mod coordinator;
 mod streaming;
+mod host;
+mod server;
 
 pub use coordinator::{Coordinator, JobOutcome};
+pub use host::ProjectHost;
+pub use server::{
+    DEFAULT_WORKER, Server, ServerOptions, batch_bytes, bytes_batch, host_matches, identity_from,
+    parse_memory, worker_specs,
+};
