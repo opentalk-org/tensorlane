@@ -619,3 +619,51 @@ def test_dataclasses_are_structs_and_paths_are_hashes(p, tmp_path):
     v = p.view("texts", "SELECT _id, processed.transcript AS transcript FROM t WHERE processed.words > 1")
     p.run(v).wait()
     assert rows(p, "SELECT transcript FROM texts") == [{"transcript": "text 2"}]
+
+
+def test_external_tables_in_an_object_store(p, tmp_path, monkeypatch):
+    import io
+    import socket
+    import subprocess
+    import sys
+
+    import boto3
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen(
+        [sys.executable, "-m", "moto.server", "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        endpoint = f"http://127.0.0.1:{port}"
+        for k, v in {
+            "AWS_ACCESS_KEY_ID": "test",
+            "AWS_SECRET_ACCESS_KEY": "test",
+            "AWS_REGION": "us-east-1",
+            "AWS_ENDPOINT": endpoint,
+            "AWS_ALLOW_HTTP": "true",
+        }.items():
+            monkeypatch.setenv(k, v)
+        s3 = boto3.client("s3", endpoint_url=endpoint, region_name="us-east-1")
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                s3.create_bucket(Bucket="warehouse")
+                break
+            except Exception:
+                if time.monotonic() > deadline:
+                    raise
+        buf = io.BytesIO()
+        pq.write_table(pa.Table.from_pylist([{"k": "a", "v": 1}, {"k": "b", "v": 2}]), buf)
+        s3.put_object(Bucket="warehouse", Key="events/part-0.parquet", Body=buf.getvalue())
+        snap = _current_parquet_snapshot(p, "s3://warehouse/events/")
+        v = p.view("s3_events", f'SELECT k AS _id, v FROM parquet."s3://warehouse/events/" FOR VERSION AS OF {snap}')
+        j = p.run(v).wait()
+        assert j.status == "succeeded", j._error
+        assert rows(p, "SELECT _id, v FROM s3_events ORDER BY _id") == [{"_id": "a", "v": 1}, {"_id": "b", "v": 2}]
+    finally:
+        server.terminate()
+        server.wait()
