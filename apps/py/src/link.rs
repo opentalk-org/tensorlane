@@ -112,7 +112,12 @@ impl WorkerLink {
 
     /// Send a message (header JSON) with an optional Arrow body.
     #[pyo3(signature = (header, body=None))]
-    fn send(&self, py: Python<'_>, header: String, body: Option<&Bound<'_, PyAny>>) -> PyResult<()> {
+    fn send(
+        &self,
+        py: Python<'_>,
+        header: String,
+        body: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<()> {
         let message: Message =
             serde_json::from_str(&header).map_err(|e| to_py(Error::protocol(e)))?;
         let body = body.map(|b| batch_from_py(py, b)).transpose()?;
@@ -144,7 +149,10 @@ impl WorkerLink {
                 };
                 match peer.request(Frame::new(msg)).await?.message {
                     Message::Blob { path: Some(p), .. } => Ok(p),
-                    other => Err(Error::Protocol(format!("Fetch of {hash}: got {}", other.name()))),
+                    other => Err(Error::Protocol(format!(
+                        "Fetch of {hash}: got {}",
+                        other.name()
+                    ))),
                 }
             })
         })
@@ -181,7 +189,10 @@ impl WorkerLink {
         match f.message {
             Message::Rows { end: true, .. } => Ok(None),
             Message::Rows { .. } => f.body.map(|b| batch_to_reader(py, b)).transpose(),
-            other => Err(to_py(Error::Protocol(format!("Read: got {}", other.name())))),
+            other => Err(to_py(Error::Protocol(format!(
+                "Read: got {}",
+                other.name()
+            )))),
         }
     }
 

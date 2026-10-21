@@ -263,8 +263,7 @@ impl ProjectHost {
 
     /// The Arrow IPC bytes of the return value of the call with this key base (`.result`).
     pub async fn call_result(&self, key_base: &str) -> Result<Option<Vec<u8>>> {
-        let base =
-            Key::from_hex(key_base).ok_or_else(|| Error::Definition("bad key".into()))?;
+        let base = Key::from_hex(key_base).ok_or_else(|| Error::Definition("bad key".into()))?;
         let Some(call) = self.coordinator.latest_call(base).await? else {
             return Ok(None);
         };

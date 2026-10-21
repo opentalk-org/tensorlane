@@ -211,7 +211,9 @@ impl Server {
 
     async fn project(&self, name: &str) -> Result<Arc<ProjectHost>> {
         if name.is_empty() || name.contains('/') {
-            return Err(Error::PermissionDenied(format!("bad project name {name:?}")));
+            return Err(Error::PermissionDenied(format!(
+                "bad project name {name:?}"
+            )));
         }
         let mut projects = self.projects.lock().await;
         if let Some(p) = projects.get(name) {
@@ -291,7 +293,9 @@ impl Server {
             j.host,
             self.next_node.fetch_add(1, Ordering::Relaxed)
         );
-        let identity = self.authority.issue(&id, &local_names(&[j.host.clone()]))?;
+        let identity = self
+            .authority
+            .issue(&id, &local_names(std::slice::from_ref(&j.host)))?;
         let addr = args["listen"].as_str().map(str::to_string);
         tracing::info!(node = %id, host = %j.host, labels = ?j.labels, "node joined");
         self.nodes.lock().unwrap().insert(
@@ -381,7 +385,12 @@ impl Server {
     }
 
     /// Where each worker of a plan runs (planning errors name the worker).
-    fn place(&self, plan: &JobPlan, home: &NodeEntry, nodes: &[Arc<NodeEntry>]) -> Result<Vec<Placement>> {
+    fn place(
+        &self,
+        plan: &JobPlan,
+        home: &NodeEntry,
+        nodes: &[Arc<NodeEntry>],
+    ) -> Result<Vec<Placement>> {
         let mut out = Vec::new();
         for spec in worker_specs(plan) {
             if spec.name == DEFAULT_WORKER {
@@ -457,7 +466,9 @@ impl Server {
         let home = nodes
             .iter()
             .min_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()))
-            .ok_or_else(|| Error::Planning("no node runtime is connected (start `fg node`)".into()))?;
+            .ok_or_else(|| {
+                Error::Planning("no node runtime is connected (start `fg node`)".into())
+            })?;
         let placement = self.place(plan, home, &nodes)?;
         Ok((home.clone(), placement))
     }
@@ -539,8 +550,10 @@ impl Server {
             "latest_call" => {
                 let host = self.project(project()?).await?;
                 let base = parse(arg(args, "base")?)?;
-                Ok(serde_json::to_value(host.coordinator.latest_call(base).await?)
-                    .map_err(Error::protocol)?)
+                Ok(
+                    serde_json::to_value(host.coordinator.latest_call(base).await?)
+                        .map_err(Error::protocol)?,
+                )
             }
             "record_call" => {
                 let host = self.project(project()?).await?;
@@ -596,8 +609,7 @@ impl Server {
         let host = self.project(project).await?;
         let args = frame.message_args();
         let body = frame.body.as_ref();
-        let need_body =
-            || body.ok_or_else(|| Error::Protocol(format!("{method} needs a body")));
+        let need_body = || body.ok_or_else(|| Error::Protocol(format!("{method} needs a body")));
         let v: Value = match method {
             "declare" => {
                 host.declare(arg_str(&args, "table")?).await?;
@@ -645,7 +657,9 @@ impl Server {
                 for n in nodes {
                     let _ = n
                         .peer
-                        .send_message(Message::Cancel { job: job.to_string() })
+                        .send_message(Message::Cancel {
+                            job: job.to_string(),
+                        })
                         .await;
                 }
                 Value::Null
@@ -670,7 +684,8 @@ impl Server {
                     peer.send(Frame::with_body(Message::SqlRows { seq, end: false }, b))
                         .await?;
                 }
-                peer.send_message(Message::SqlRows { seq, end: true }).await?;
+                peer.send_message(Message::SqlRows { seq, end: true })
+                    .await?;
                 return Ok(None);
             }
             "has_blob" => json!(host.store.blobs().exists(arg_str(&args, "hash")?).await?),
@@ -680,10 +695,12 @@ impl Server {
                 return Ok(Some((Value::Null, Some(bytes_batch(&bytes)))));
             }
             "call_result" => {
-                return Ok(Some(match host.call_result(arg_str(&args, "key_base")?).await? {
-                    Some(b) => (json!(true), Some(bytes_batch(&b))),
-                    None => (Value::Null, None),
-                }));
+                return Ok(Some(
+                    match host.call_result(arg_str(&args, "key_base")?).await? {
+                        Some(b) => (json!(true), Some(bytes_batch(&b))),
+                        None => (Value::Null, None),
+                    },
+                ));
             }
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),
             "register_worker" => {
@@ -730,7 +747,12 @@ impl Server {
         }
     }
 
-    async fn submit(&self, project: &str, host: &Arc<ProjectHost>, req: RunRequest) -> Result<String> {
+    async fn submit(
+        &self,
+        project: &str,
+        host: &Arc<ProjectHost>,
+        req: RunRequest,
+    ) -> Result<String> {
         if req.code.is_none() {
             return Err(Error::Definition(
                 "a cluster run needs the job's code bundle".into(),

@@ -91,9 +91,9 @@ pub async fn dial(
     let hello = with_transports(hello, offered);
     let mut conn = match addr {
         Address::Unix(path) => {
-            let s = UnixStream::connect(path).await.map_err(|e| {
-                Error::Protocol(format!("connecting to {}: {e}", addr))
-            })?;
+            let s = UnixStream::connect(path)
+                .await
+                .map_err(|e| Error::Protocol(format!("connecting to {}: {e}", addr)))?;
             Conn::over_stream(s, TransportKind::Unix)
         }
         Address::Tcp { host, port } => {

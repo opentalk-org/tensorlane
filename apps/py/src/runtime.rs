@@ -94,7 +94,9 @@ impl Runtime {
         params: String,
     ) -> PyResult<()> {
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.define_view(&name, &sql, &params).await })
+        block(py, &self.rt, async move {
+            h.define_view(&name, &sql, &params).await
+        })
     }
 
     /// Make an editable table hold exactly these literal rows.
@@ -278,13 +280,19 @@ impl Runtime {
 
     fn set_secret(&self, py: Python<'_>, name: String, value: String) -> PyResult<()> {
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.set_secret(&name, &value).await })
+        block(
+            py,
+            &self.rt,
+            async move { h.set_secret(&name, &value).await },
+        )
     }
 
     /// Remove a column's recipe (`del t["c"]`): its cells read as NULL from now on.
     fn delete_recipe(&self, py: Python<'_>, table: String, column: String) -> PyResult<()> {
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.delete_recipe(&table, &column).await })
+        block(py, &self.rt, async move {
+            h.delete_recipe(&table, &column).await
+        })
     }
 
     fn table_uri(&self, table: String) -> String {

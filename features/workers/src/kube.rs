@@ -13,8 +13,9 @@ fn api() -> Result<String> {
     if let Ok(u) = std::env::var("FG_KUBE_API") {
         return Ok(u);
     }
-    let host = std::env::var("KUBERNETES_SERVICE_HOST")
-        .map_err(|_| Error::Worker("k3s mode needs KUBERNETES_SERVICE_HOST or FG_KUBE_API".into()))?;
+    let host = std::env::var("KUBERNETES_SERVICE_HOST").map_err(|_| {
+        Error::Worker("k3s mode needs KUBERNETES_SERVICE_HOST or FG_KUBE_API".into())
+    })?;
     let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
     Ok(format!("https://{host}:{port}"))
 }
@@ -85,9 +86,15 @@ mod tests {
             socket_dir: "/run/fg".into(),
             image: None,
         };
-        create_pod_at(&base, &k3s_pod(&launch, "box-1", "fieldgraph")).await.unwrap();
+        create_pod_at(&base, &k3s_pod(&launch, "box-1", "fieldgraph"))
+            .await
+            .unwrap();
         let seen = seen.lock().unwrap();
-        assert!(seen[0].0.starts_with("POST /api/v1/namespaces/fieldgraph/pods"));
+        assert!(
+            seen[0]
+                .0
+                .starts_with("POST /api/v1/namespaces/fieldgraph/pods")
+        );
         assert_eq!(seen[0].1["spec"]["nodeName"], "box-1");
         assert_eq!(seen[0].1["spec"]["hostIPC"], true);
     }

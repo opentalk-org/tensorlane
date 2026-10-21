@@ -236,7 +236,13 @@ fn cgroups_delegated() -> bool {
         std::env::var_os("FG_NO_CGROUP").is_none()
             && which("systemd-run").is_some()
             && std::process::Command::new("systemd-run")
-                .args(["--user", "--scope", "--quiet", "--property=MemoryMax=1G", "true"])
+                .args([
+                    "--user",
+                    "--scope",
+                    "--quiet",
+                    "--property=MemoryMax=1G",
+                    "true",
+                ])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
@@ -253,7 +259,11 @@ pub fn cgroup_unit(l: &Launch) -> String {
 /// next process can take the same name.
 pub(crate) fn reset_unit(l: &Launch) {
     let _ = std::process::Command::new("systemctl")
-        .args(["--user", "reset-failed", &format!("{}.scope", cgroup_unit(l))])
+        .args([
+            "--user",
+            "reset-failed",
+            &format!("{}.scope", cgroup_unit(l)),
+        ])
         .stderr(std::process::Stdio::null())
         .status();
 }
@@ -272,7 +282,11 @@ mod tests {
     fn launch(gpu: f64) -> Launch {
         Launch {
             id: "speech-asr-0".into(),
-            argv: vec!["/envs/abc/bin/python".into(), "-m".into(), "fieldgraph.worker".into()],
+            argv: vec![
+                "/envs/abc/bin/python".into(),
+                "-m".into(),
+                "fieldgraph.worker".into(),
+            ],
             env: [("FG_WORKER_NAME".to_string(), "asr".to_string())].into(),
             cpu: 2.0,
             gpu,
@@ -315,11 +329,17 @@ mod tests {
             .map(|v| v["hostPath"]["path"].as_str().unwrap())
             .collect();
         assert_eq!(paths, ["/var/cache/fg/uv", "/var/cache/fg/envs", "/run/fg"]);
-        assert_eq!(p["spec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"], 1);
+        assert_eq!(
+            p["spec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"],
+            1
+        );
         let ds = k3s_daemonset("fg:1", "fg://coord:7333", "/var/cache/fg", "fg");
         assert_eq!(ds["kind"], "DaemonSet");
         assert_eq!(ds["spec"]["template"]["spec"]["hostIPC"], true);
-        assert_eq!(k3s_coordinator("fg:1", "s3://b", "fg")["kind"], "Deployment");
+        assert_eq!(
+            k3s_coordinator("fg:1", "s3://b", "fg")["kind"],
+            "Deployment"
+        );
     }
 
     #[test]
@@ -337,6 +357,9 @@ mod tests {
     fn same_command_in_every_mode() {
         let l = launch(0.0);
         assert_eq!(docker_create(&l)["Cmd"], json!(l.argv));
-        assert_eq!(k3s_pod(&l, "n", "fg")["spec"]["containers"][0]["command"], json!(l.argv));
+        assert_eq!(
+            k3s_pod(&l, "n", "fg")["spec"]["containers"][0]["command"],
+            json!(l.argv)
+        );
     }
 }

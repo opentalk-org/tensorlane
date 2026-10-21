@@ -47,7 +47,12 @@ fn echo(listener: Listener, host: &str) {
     });
 }
 
-async fn round_trip(addr: &Address, host: &str, tls: Option<Arc<rustls::ClientConfig>>, n: i64) -> String {
+async fn round_trip(
+    addr: &Address,
+    host: &str,
+    tls: Option<Arc<rustls::ClientConfig>>,
+    n: i64,
+) -> String {
     let (conn, server_hello) = dial(addr, hello("client", host), tls).await.unwrap();
     let kind = conn.kind;
     let (peer, _incoming) = Peer::start(conn, server_hello);
@@ -56,7 +61,9 @@ async fn round_trip(addr: &Address, host: &str, tls: Option<Arc<rustls::ClientCo
         .await
         .unwrap();
     assert_eq!(reply.body.unwrap(), batch(n));
-    let Message::Reply { value, .. } = reply.message else { panic!() };
+    let Message::Reply { value, .. } = reply.message else {
+        panic!()
+    };
     assert_eq!(value.as_str().unwrap(), kind.as_str(), "both ends agree");
     kind.as_str().to_string()
 }
@@ -79,26 +86,39 @@ async fn tcp_uses_tls_and_refuses_plaintext() {
     let dir = tempfile::tempdir().unwrap();
     let ca = Authority::load_or_create(dir.path()).unwrap();
     let id = ca.issue("server", &local_names(&[])).unwrap();
-    let l = Listener::tcp("127.0.0.1:0", server_config(&id, None).unwrap()).await.unwrap();
+    let l = Listener::tcp("127.0.0.1:0", server_config(&id, None).unwrap())
+        .await
+        .unwrap();
     let addr = l.address("127.0.0.1").unwrap();
     echo(l, "h1");
     let tls = client_config(&ca.cert_pem, None).unwrap();
     assert_eq!(round_trip(&addr, "h1", Some(tls), 100_000).await, "tcp");
 
     // Plaintext FGP on the TLS port gets no Hello back.
-    let Address::Tcp { port, .. } = addr else { panic!() };
-    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let Address::Tcp { port, .. } = addr else {
+        panic!()
+    };
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let bytes = fg_protocol::encode_frame(&Frame::new(hello("client", "h1"))).unwrap();
     let _ = s.write_all(&bytes).await;
     let mut buf = [0u8; 64];
     let n = s.read(&mut buf).await.unwrap_or(0);
-    assert!(n == 0 || buf[0] == 0x15, "TLS alert or close, never a Hello");
+    assert!(
+        n == 0 || buf[0] == 0x15,
+        "TLS alert or close, never a Hello"
+    );
 
     // A dialer that does not trust the cluster authority fails.
     let other = Authority::load_or_create(&dir.path().join("other")).unwrap();
     let wrong = client_config(&other.cert_pem, None).unwrap();
-    assert!(dial(&addr, hello("client", "h1"), Some(wrong)).await.is_err());
+    assert!(
+        dial(&addr, hello("client", "h1"), Some(wrong))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -106,9 +126,12 @@ async fn mutual_tls_requires_a_cluster_certificate() {
     let dir = tempfile::tempdir().unwrap();
     let ca = Authority::load_or_create(dir.path()).unwrap();
     let server = ca.issue("node:a", &local_names(&[])).unwrap();
-    let l = Listener::tcp("127.0.0.1:0", server_config(&server, Some(&ca.cert_pem)).unwrap())
-        .await
-        .unwrap();
+    let l = Listener::tcp(
+        "127.0.0.1:0",
+        server_config(&server, Some(&ca.cert_pem)).unwrap(),
+    )
+    .await
+    .unwrap();
     let addr = l.address("127.0.0.1").unwrap();
     echo(l, "a");
     let client = ca.issue("node:b", &local_names(&[])).unwrap();
@@ -133,11 +156,16 @@ async fn direct_pair_passes_frames_as_values() {
     tokio::spawn(async move {
         while let Some(f) = ib.recv().await {
             if let Message::Request { seq, .. } = f.message {
-                pb.reply_frame(seq, Ok((serde_json::json!(1), f.body))).await.unwrap();
+                pb.reply_frame(seq, Ok((serde_json::json!(1), f.body)))
+                    .await
+                    .unwrap();
             }
         }
     });
-    let r = pa.call_frame("x", serde_json::Value::Null, Some(batch(5))).await.unwrap();
+    let r = pa
+        .call_frame("x", serde_json::Value::Null, Some(batch(5)))
+        .await
+        .unwrap();
     assert_eq!(r.body.unwrap(), batch(5));
 }
 
@@ -145,12 +173,16 @@ async fn direct_pair_passes_frames_as_values() {
 async fn a_dropped_connection_fails_waiting_requests() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("d.sock");
-    Listener::unix(path.clone()).unwrap().serve(hello("server", "h"), |mut conn, _h| async move {
-        // Read the request, then drop the connection without replying.
-        let _ = conn.rx.recv().await;
-        drop(conn);
-    });
-    let (conn, h) = dial(&Address::Unix(path), hello("client", "h"), None).await.unwrap();
+    Listener::unix(path.clone())
+        .unwrap()
+        .serve(hello("server", "h"), |mut conn, _h| async move {
+            // Read the request, then drop the connection without replying.
+            let _ = conn.rx.recv().await;
+            drop(conn);
+        });
+    let (conn, h) = dial(&Address::Unix(path), hello("client", "h"), None)
+        .await
+        .unwrap();
     let (peer, _i) = Peer::start(conn, h);
     assert!(peer.call("x", serde_json::Value::Null).await.is_err());
     peer.wait_closed().await;

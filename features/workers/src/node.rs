@@ -77,11 +77,7 @@ pub(crate) struct Proc {
 
 impl Proc {
     pub fn connected(&self) -> Option<Arc<Peer>> {
-        self.peer
-            .lock()
-            .unwrap()
-            .clone()
-            .filter(|p| !p.is_closed())
+        self.peer.lock().unwrap().clone().filter(|p| !p.is_closed())
     }
 }
 
@@ -125,9 +121,11 @@ pub struct NodeHost {
     /// Woken when a worker process connects or becomes free.
     pub(crate) notify: Notify,
     overlay: Vec<PathBuf>,
-    /// Calls relayed for peers: (peer, call) → the local process running it.
-    relayed: Mutex<HashMap<(String, u64), (Arc<Proc>, u64)>>,
+    /// Calls relayed for peers: (peer, call) → the local process running it and its call.
+    relayed: Mutex<HashMap<(String, u64), Relayed>>,
 }
+
+type Relayed = (Arc<Proc>, u64);
 
 fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
     Message::Hello {
@@ -174,7 +172,8 @@ impl NodeHost {
     pub async fn run(opts: NodeOptions) -> Result<()> {
         let overlay = overlay_paths(&opts.python)?;
         let tls = client_config(&opts.ca_pem, None)?;
-        let (conn, coord_hello) = dial(&opts.coordinator, hello(&opts, "node", None), Some(tls)).await?;
+        let (conn, coord_hello) =
+            dial(&opts.coordinator, hello(&opts, "node", None), Some(tls)).await?;
         let (coord, mut incoming) = Peer::start(conn, coord_hello);
         let joined = coord
             .call(
@@ -214,10 +213,13 @@ impl NodeHost {
         .await?;
         let addr = data.address("127.0.0.1")?.to_string();
         let me = node.clone();
-        data.serve(hello(&node.opts, "node", Some(addr.clone())), move |c, h| {
-            let me = me.clone();
-            async move { me.peer_connection(c, h).await }
-        });
+        data.serve(
+            hello(&node.opts, "node", Some(addr.clone())),
+            move |c, h| {
+                let me = me.clone();
+                async move { me.peer_connection(c, h).await }
+            },
+        );
         node.coord
             .call("ready", json!({"node": node.id, "listen": addr}))
             .await?;
@@ -321,7 +323,10 @@ impl NodeHost {
             specs: specs.clone(),
             cancelled: AtomicBool::new(false),
         });
-        self.jobs.lock().unwrap().insert(job_id.clone(), job.clone());
+        self.jobs
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), job.clone());
 
         // Start this machine's share of the job's workers.
         for p in placement.iter().filter(|p| p.node == self.id) {
@@ -329,7 +334,9 @@ impl NodeHost {
                 .iter()
                 .find(|s| s.name == p.worker)
                 .cloned()
-                .ok_or_else(|| Error::Planning(format!("placement names unknown worker {}", p.worker)))?;
+                .ok_or_else(|| {
+                    Error::Planning(format!("placement names unknown worker {}", p.worker))
+                })?;
             self.ensure_workers(&project, &spec, p.count, &pn, plan.code.as_ref())
                 .await?;
         }
@@ -484,7 +491,10 @@ impl NodeHost {
             if let Some(p) = existing {
                 let same = {
                     let s = p.spec.lock().unwrap();
-                    s.env == spec.env && s.cpu == spec.cpu && s.gpu == spec.gpu && s.memory == spec.memory
+                    s.env == spec.env
+                        && s.cpu == spec.cpu
+                        && s.gpu == spec.gpu
+                        && s.memory == spec.memory
                 };
                 if same {
                     *p.spec.lock().unwrap() = spec.clone();
@@ -792,7 +802,11 @@ impl NodeHost {
             proc.pid.store(pid, Ordering::SeqCst);
             *proc.cgroup.lock().unwrap() = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
                 .ok()
-                .and_then(|c| c.lines().find_map(|l| l.strip_prefix("0::")).map(str::to_string));
+                .and_then(|c| {
+                    c.lines()
+                        .find_map(|l| l.strip_prefix("0::"))
+                        .map(str::to_string)
+                });
         }
         let logs = proc.logs.clone();
         let (peer, mut incoming) = Peer::start_with_tap(
@@ -912,7 +926,10 @@ impl NodeHost {
                 let base = args["key_base"].clone();
                 let call = self
                     .coord
-                    .call("latest_call", json!({"project": proc.project, "base": base}))
+                    .call(
+                        "latest_call",
+                        json!({"project": proc.project, "base": base}),
+                    )
                     .await?;
                 match call["result_blob"].as_str() {
                     Some(h) => Ok(json!(pn.store.blobs().path(h).await?.display().to_string())),
@@ -921,7 +938,10 @@ impl NodeHost {
             }
             "secret" => {
                 self.coord
-                    .call("secret", json!({"project": proc.project, "name": args["name"]}))
+                    .call(
+                        "secret",
+                        json!({"project": proc.project, "name": args["name"]}),
+                    )
                     .await
             }
             other => Err(Error::Protocol(format!("unknown worker call {other:?}"))),
@@ -937,7 +957,12 @@ impl NodeHost {
             return Ok(p.clone());
         }
         let tls = client_config(&self.opts.ca_pem, Some(&self.identity))?;
-        let (conn, h) = dial(&Address::parse(addr)?, hello(&self.opts, "node", None), Some(tls)).await?;
+        let (conn, h) = dial(
+            &Address::parse(addr)?,
+            hello(&self.opts, "node", None),
+            Some(tls),
+        )
+        .await?;
         let (peer, _incoming) = Peer::start(conn, h);
         peers.insert(node.to_string(), peer.clone());
         Ok(peer)
@@ -979,7 +1004,14 @@ impl NodeHost {
                 mode,
                 process,
                 ..
-            } => (Some(job.clone()), Some(op.clone()), Some(*mode), *seq, None, *process),
+            } => (
+                Some(job.clone()),
+                Some(op.clone()),
+                Some(*mode),
+                *seq,
+                None,
+                *process,
+            ),
             Message::Read { seq, call, .. } => (None, None, None, *seq, Some(*call), None),
             other => {
                 return Err(Error::Protocol(format!("peer sent {}", other.name())));
@@ -1002,7 +1034,10 @@ impl NodeHost {
             let r = crate::pool::exec_on(&proc, f).await;
             let ends = matches!(&r, Ok(f) if matches!(f.message, Message::Return { .. }));
             if closing || ends || r.is_err() {
-                self.relayed.lock().unwrap().remove(&(from.to_string(), call));
+                self.relayed
+                    .lock()
+                    .unwrap()
+                    .remove(&(from.to_string(), call));
                 proc.busy.store(false, Ordering::SeqCst);
                 self.notify.notify_waiters();
             }
@@ -1112,7 +1147,10 @@ impl ControlPlane for RemoteControl {
             let v = self
                 .node
                 .coord
-                .call("find_call", json!({"project": self.project, "key": call_key}))
+                .call(
+                    "find_call",
+                    json!({"project": self.project, "key": call_key}),
+                )
                 .await?;
             serde_json::from_value(v).map_err(Error::protocol)
         })
@@ -1123,7 +1161,10 @@ impl ControlPlane for RemoteControl {
             let v = self
                 .node
                 .coord
-                .call("latest_call", json!({"project": self.project, "base": base}))
+                .call(
+                    "latest_call",
+                    json!({"project": self.project, "base": base}),
+                )
                 .await?;
             serde_json::from_value(v).map_err(Error::protocol)
         })
@@ -1133,7 +1174,10 @@ impl ControlPlane for RemoteControl {
         Box::pin(async move {
             self.node
                 .coord
-                .call("record_call", json!({"project": self.project, "record": record}))
+                .call(
+                    "record_call",
+                    json!({"project": self.project, "record": record}),
+                )
                 .await?;
             Ok(())
         })

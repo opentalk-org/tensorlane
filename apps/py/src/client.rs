@@ -112,8 +112,18 @@ impl Client {
         Ok(())
     }
 
-    fn define_view(&self, py: Python<'_>, name: String, sql: String, params: String) -> PyResult<()> {
-        self.call(py, "define_view", json!({"name": name, "sql": sql, "params": params}))?;
+    fn define_view(
+        &self,
+        py: Python<'_>,
+        name: String,
+        sql: String,
+        params: String,
+    ) -> PyResult<()> {
+        self.call(
+            py,
+            "define_view",
+            json!({"name": name, "sql": sql, "params": params}),
+        )?;
         Ok(())
     }
 
@@ -134,14 +144,28 @@ impl Client {
         de(v)
     }
 
-    fn append(&self, py: Python<'_>, table: String, rows: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    fn append(
+        &self,
+        py: Python<'_>,
+        table: String,
+        rows: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, rows)?;
-        de(self.call_body(py, "append", json!({"table": table}), Some(b))?.0)
+        de(self
+            .call_body(py, "append", json!({"table": table}), Some(b))?
+            .0)
     }
 
-    fn update(&self, py: Python<'_>, table: String, values: &Bound<'_, PyAny>) -> PyResult<Option<u64>> {
+    fn update(
+        &self,
+        py: Python<'_>,
+        table: String,
+        values: &Bound<'_, PyAny>,
+    ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, values)?;
-        de(self.call_body(py, "update", json!({"table": table}), Some(b))?.0)
+        de(self
+            .call_body(py, "update", json!({"table": table}), Some(b))?
+            .0)
     }
 
     fn delete(&self, py: Python<'_>, table: String, row_id: String) -> PyResult<Option<u64>> {
@@ -249,7 +273,11 @@ impl Client {
         Ok(dest.display().to_string())
     }
 
-    fn call_result<'py>(&self, py: Python<'py>, key_base: String) -> PyResult<Option<Bound<'py, PyBytes>>> {
+    fn call_result<'py>(
+        &self,
+        py: Python<'py>,
+        key_base: String,
+    ) -> PyResult<Option<Bound<'py, PyBytes>>> {
         let (v, body) = self.call_body(py, "call_result", json!({"key_base": key_base}), None)?;
         if v.is_null() {
             return Ok(None);
@@ -272,7 +300,11 @@ impl Client {
     }
 
     fn delete_recipe(&self, py: Python<'_>, table: String, column: String) -> PyResult<()> {
-        self.call(py, "delete_recipe", json!({"table": table, "column": column}))?;
+        self.call(
+            py,
+            "delete_recipe",
+            json!({"table": table, "column": column}),
+        )?;
         Ok(())
     }
 

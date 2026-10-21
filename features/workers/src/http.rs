@@ -27,7 +27,10 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     if body.is_some() {
         req.push_str("Content-Type: application/json\r\n");
     }
-    req.push_str(&format!("Content-Length: {}\r\n\r\n{payload}", payload.len()));
+    req.push_str(&format!(
+        "Content-Length: {}\r\n\r\n{payload}",
+        payload.len()
+    ));
     s.write_all(req.as_bytes()).await?;
     s.flush().await?;
     let mut raw = Vec::new();
@@ -44,7 +47,11 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     let chunked = head
         .to_ascii_lowercase()
         .contains("transfer-encoding: chunked");
-    let body = if chunked { dechunk(rest) } else { rest.to_string() };
+    let body = if chunked {
+        dechunk(rest)
+    } else {
+        rest.to_string()
+    };
     Ok(Response { status, body })
 }
 
@@ -92,7 +99,10 @@ pub async fn tcp(
         _ => return Err(Error::Worker(format!("bad API URL {base:?}"))),
     };
     let hostport = hostport.trim_end_matches('/');
-    let host = hostport.rsplit_once(':').map(|(h, _)| h).unwrap_or(hostport);
+    let host = hostport
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(hostport);
     let tcp = tokio::net::TcpStream::connect(hostport)
         .await
         .map_err(|e| Error::Worker(format!("connecting to {base}: {e}")))?;

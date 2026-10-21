@@ -23,7 +23,10 @@ async fn run_at(sock: &str, create: &Value) -> Result<String> {
     let r = http::unix(
         sock,
         "POST",
-        &format!("/v1.43/containers/create?name=fg-{name}-{}", std::process::id()),
+        &format!(
+            "/v1.43/containers/create?name=fg-{name}-{}",
+            std::process::id()
+        ),
         Some(create),
     )
     .await?;
@@ -58,7 +61,9 @@ pub(crate) mod tests {
 
     /// A stand-in API server: records each request line and JSON body, answers `answer`.
     pub(crate) async fn mock(
-        listener: impl Fn() -> futures::future::BoxFuture<'static, Option<Box<dyn Conn>>> + Send + 'static,
+        listener: impl Fn() -> futures::future::BoxFuture<'static, Option<Box<dyn Conn>>>
+        + Send
+        + 'static,
         answer: fn(&str) -> (u16, String),
         seen: Arc<Mutex<Vec<(String, Value)>>>,
     ) {
@@ -72,7 +77,11 @@ pub(crate) mod tests {
                 if let Some((head, body)) = text.split_once("\r\n\r\n") {
                     let len: usize = head
                         .lines()
-                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap()))
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
                         .unwrap_or(0);
                     if body.len() >= len {
                         let line = head.lines().next().unwrap().to_string();
@@ -94,7 +103,10 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) trait Conn: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
+    pub(crate) trait Conn:
+        tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send
+    {
+    }
     impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> Conn for T {}
 
     #[tokio::test]
@@ -129,13 +141,18 @@ pub(crate) mod tests {
             socket_dir: "/run/fg".into(),
             image: None,
         };
-        let id = run_at(sock.to_str().unwrap(), &docker_create(&launch)).await.unwrap();
+        let id = run_at(sock.to_str().unwrap(), &docker_create(&launch))
+            .await
+            .unwrap();
         assert_eq!(id, "c0ffee");
         let seen = seen.lock().unwrap();
         assert!(seen[0].0.starts_with("POST /v1.43/containers/create"));
         let body = &seen[0].1;
         assert_eq!(body["HostConfig"]["IpcMode"], "host");
-        assert_eq!(body["HostConfig"]["DeviceRequests"][0]["Capabilities"][0][0], "gpu");
+        assert_eq!(
+            body["HostConfig"]["DeviceRequests"][0]["Capabilities"][0][0],
+            "gpu"
+        );
         assert!(seen[1].0.starts_with("POST /v1.43/containers/c0ffee/start"));
     }
 }

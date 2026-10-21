@@ -5,9 +5,9 @@
 #![recursion_limit = "256"]
 
 mod coordinator;
-mod streaming;
 mod host;
 mod server;
+mod streaming;
 
 pub use coordinator::{Coordinator, JobOutcome};
 pub use host::ProjectHost;

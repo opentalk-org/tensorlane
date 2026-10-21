@@ -1,5 +1,3 @@
-import pytest
-
 """docs/architecture.md section 8: each use case's program at toy scale, and its "Then the
 user | recomputes" table, counted by a log of real calls (one line per computation)."""
 
@@ -7,6 +5,8 @@ import collections
 import dataclasses
 import pathlib
 from collections.abc import Generator, Iterable, Iterator
+
+import pytest
 
 import fieldgraph as fg
 from conftest import rows

@@ -182,8 +182,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        BatchMode, CallRecord, CallStatus, CommitRecord, GraphSpec, JobPlan, Resources,
-        WireError,
+        BatchMode, CallRecord, CallStatus, CommitRecord, GraphSpec, JobPlan, Resources, WireError,
     };
 
     fn batch(n: i64) -> RecordBatch {
@@ -334,6 +333,7 @@ mod tests {
                     table: "t".into(),
                     lance_version: 4,
                     rows: 10,
+                    columns: Some(vec!["y".into()]),
                 },
             },
             Message::Ack { seq: 6 },

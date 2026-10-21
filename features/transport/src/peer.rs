@@ -103,7 +103,11 @@ impl Peer {
                     let last = is_last(&frame.message);
                     let w = {
                         let mut w = waiting.lock().unwrap();
-                        if last { w.remove(&seq) } else { w.get(&seq).cloned() }
+                        if last {
+                            w.remove(&seq)
+                        } else {
+                            w.get(&seq).cloned()
+                        }
                     };
                     if let Some(w) = w {
                         let _ = w.send(frame);

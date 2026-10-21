@@ -136,7 +136,9 @@ class _Ref:
         self._fg_rows = isinstance(ref, Table | Column)
         self._fg_column = isinstance(ref, Column)
         producer = _attr(ref, "_node")
-        self._fg_yields = getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
+        self._fg_yields = (
+            getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
+        )
         self._fields = tuple(_attr(ref, "_fields") or ())
 
 

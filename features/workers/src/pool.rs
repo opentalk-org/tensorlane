@@ -11,8 +11,8 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use fg_core::{Error, Result};
 use fg_execution::{
-    LogLine, RowError, RowsRequest, RowsResponse, SourceCall, StreamCall, StreamChunk,
-    StreamFeed, StreamRequest, WorkerPool, YieldChunk,
+    LogLine, RowError, RowsRequest, RowsResponse, SourceCall, StreamCall, StreamChunk, StreamFeed,
+    StreamRequest, WorkerPool, YieldChunk,
 };
 use fg_protocol::{BatchMode, Frame, Message, Placement, StreamStart, WireError};
 use futures::future::BoxFuture;
@@ -56,20 +56,24 @@ fn try_local(node: &NodeHost, job: &JobState, op: &str) -> Option<Arc<Proc>> {
     let procs: Vec<Arc<Proc>> = node.procs.lock().unwrap().values().cloned().collect();
     procs.into_iter().find(|p| {
         serves(job, p, op)
-            && p
-                .busy
+            && p.busy
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
     })
 }
 
 /// Claim local process `index` of `worker`, if it is idle now.
-fn try_local_index(node: &NodeHost, job: &JobState, op: &str, worker: &str, index: u32) -> Option<Arc<Proc>> {
+fn try_local_index(
+    node: &NodeHost,
+    job: &JobState,
+    op: &str,
+    worker: &str,
+    index: u32,
+) -> Option<Arc<Proc>> {
     let id = format!("{}/{worker}/{index}", job.project);
     let p = node.procs.lock().unwrap().get(&id).cloned()?;
     (serves(job, &p, op)
-        && p
-            .busy
+        && p.busy
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok())
     .then_some(p)
@@ -166,7 +170,9 @@ impl Inner {
             .placement
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.node != self.node.id && names.contains(&p.worker) && p.addr.is_some())
+            .filter(|(_, p)| {
+                p.node != self.node.id && names.contains(&p.worker) && p.addr.is_some()
+            })
             .filter(|(i, p)| inflight.get(i).copied().unwrap_or(0) < p.count)
             .min_by_key(|(i, _)| inflight.get(i).copied().unwrap_or(0))
             .map(|(i, p)| (i, p.clone()));
@@ -296,7 +302,8 @@ impl Inner {
                 .filter(|p| match target {
                     Target::Slot { worker, slot } => {
                         self.slot_of(worker, *slot).is_some_and(|(_, pl, k)| {
-                            pl.node == self.node.id && p.id == format!("{}/{worker}/{k}", self.job.project)
+                            pl.node == self.node.id
+                                && p.id == format!("{}/{worker}/{k}", self.job.project)
                         })
                     }
                     _ => true,
@@ -340,7 +347,13 @@ impl Inner {
                 let mut msg = msg;
                 let seq = p.connected().map(|x| x.seq()).unwrap_or(0);
                 set_seq(&mut msg, seq);
-                let keep = matches!(msg, Message::Batch { mode: BatchMode::Stream, .. });
+                let keep = matches!(
+                    msg,
+                    Message::Batch {
+                        mode: BatchMode::Stream,
+                        ..
+                    }
+                );
                 if let Some(f) = feed {
                     p.feeds.lock().unwrap().insert(seq, f.clone());
                 }
@@ -360,7 +373,10 @@ impl Inner {
             } => {
                 let peer = self
                     .node
-                    .peer(&placement.node, placement.addr.as_deref().unwrap_or_default())
+                    .peer(
+                        &placement.node,
+                        placement.addr.as_deref().unwrap_or_default(),
+                    )
                     .await?;
                 let mut msg = msg;
                 set_seq(&mut msg, peer.seq());
@@ -396,7 +412,9 @@ impl Inner {
             let exec = self.acquire(&req.op, target).await?;
             let worker = match &exec {
                 Exec::Local(p) | Exec::Shared(p) => p.id.clone(),
-                Exec::Remote { placement, .. } => format!("{}@{}", placement.worker, placement.node),
+                Exec::Remote { placement, .. } => {
+                    format!("{}@{}", placement.worker, placement.node)
+                }
             };
             let msg = Message::Batch {
                 seq: 0,
@@ -427,7 +445,9 @@ impl Inner {
         }
         let (e, oom) = last.expect("at least one attempt");
         Err(if oom {
-            Error::Worker(format!("OutOfMemory: worker was killed by its memory limit ({e})"))
+            Error::Worker(format!(
+                "OutOfMemory: worker was killed by its memory limit ({e})"
+            ))
         } else {
             e
         })
@@ -462,7 +482,11 @@ impl Inner {
         for i in 0..n {
             let id = ids.value(i as usize);
             let root = id.split(':').next().unwrap_or(id);
-            let h = u64::from_le_bytes(blake3::hash(root.as_bytes()).as_bytes()[..8].try_into().unwrap());
+            let h = u64::from_le_bytes(
+                blake3::hash(root.as_bytes()).as_bytes()[..8]
+                    .try_into()
+                    .unwrap(),
+            );
             groups[(h % slots as u64) as usize].push(i);
         }
         let parts = groups
@@ -532,8 +556,10 @@ fn oom_killed(p: &Proc) -> bool {
     std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.events"))
         .ok()
         .and_then(|s| {
-            s.lines()
-                .find_map(|l| l.strip_prefix("oom_kill ").map(|n| n.trim().parse::<u64>().unwrap_or(0)))
+            s.lines().find_map(|l| {
+                l.strip_prefix("oom_kill ")
+                    .map(|n| n.trim().parse::<u64>().unwrap_or(0))
+            })
         })
         .is_some_and(|n| n > 0)
 }
@@ -545,7 +571,10 @@ fn reply_errors(f: &Frame) -> Result<(Vec<RowError>, String)> {
             worker.clone(),
         )),
         Message::Error { kind, message, .. } => Err(Error::from_wire(kind, message)),
-        other => Err(Error::Protocol(format!("expected Result, got {}", other.name()))),
+        other => Err(Error::Protocol(format!(
+            "expected Result, got {}",
+            other.name()
+        ))),
     }
 }
 
@@ -581,7 +610,11 @@ impl WorkerPool for JobPool {
                     .body
                     .as_ref()
                     .and_then(|b| b.column_by_name("cost"))
-                    .and_then(|c| c.as_any().downcast_ref::<arrow_array::Float64Array>().cloned())
+                    .and_then(|c| {
+                        c.as_any()
+                            .downcast_ref::<arrow_array::Float64Array>()
+                            .cloned()
+                    })
                     .ok_or_else(|| Error::Protocol("costs reply without a cost column".into()))?;
                 for (k, i) in idx.iter().enumerate() {
                     costs[*i as usize] = col.value(k);
@@ -627,7 +660,10 @@ impl WorkerPool for JobPool {
                 }
                 other => {
                     this.release(&exec);
-                    return Err(Error::Protocol(format!("expected Result, got {}", other.name())));
+                    return Err(Error::Protocol(format!(
+                        "expected Result, got {}",
+                        other.name()
+                    )));
                 }
             };
             // The call keeps its process until it ends: the generator lives there.
@@ -676,7 +712,10 @@ impl WorkerPool for JobPool {
                 }
                 Ok(other) => {
                     this.release(&exec);
-                    return Err(Error::Protocol(format!("expected Result, got {}", other.name())));
+                    return Err(Error::Protocol(format!(
+                        "expected Result, got {}",
+                        other.name()
+                    )));
                 }
                 Err(e) => {
                     this.release(&exec);
@@ -697,7 +736,12 @@ impl Inner {
     /// Where a call that reads streams runs: DDP rank `r` and `by=` partition `p` on
     /// process `r` / `p` of the op's worker, other calls on any process of this node.
     fn stream_target(&self, req: &StreamRequest) -> Result<Target> {
-        let parts = self.job.plan.calls.get(&req.node).map_or(1, |c| c.partitions);
+        let parts = self
+            .job
+            .plan
+            .calls
+            .get(&req.node)
+            .map_or(1, |c| c.partitions);
         let index = if req.ranks > 1 {
             req.rank
         } else if parts > 1 {
@@ -736,11 +780,19 @@ impl Inner {
 fn stream_body(req: &StreamRequest) -> Result<RecordBatch> {
     let mut fields = Vec::new();
     let mut cols: Vec<arrow_array::ArrayRef> = Vec::new();
-    for (name, b) in [("row", &req.row), ("values", &req.values), ("resume", &req.resume)] {
+    for (name, b) in [
+        ("row", &req.row),
+        ("values", &req.values),
+        ("resume", &req.resume),
+    ] {
         if let Some(b) = b {
             let one = b.slice(0, 1.min(b.num_rows()));
             let st = arrow_array::StructArray::from(one);
-            fields.push(arrow_schema::Field::new(name, arrow_array::Array::data_type(&st).clone(), true));
+            fields.push(arrow_schema::Field::new(
+                name,
+                arrow_array::Array::data_type(&st).clone(),
+                true,
+            ));
             cols.push(Arc::new(st));
         }
     }
@@ -828,7 +880,10 @@ impl StreamCall for Stream {
                     self.end();
                     Err(Error::from_wire(&kind, &message))
                 }
-                other => Err(Error::Protocol(format!("expected Yield, got {}", other.name()))),
+                other => Err(Error::Protocol(format!(
+                    "expected Yield, got {}",
+                    other.name()
+                ))),
             }
         })
     }
@@ -880,19 +935,24 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
                 arrays.push(Some(body.column(0).clone()));
             }
             Err(e) => {
-                errors.extend(Inner::all_failed(idx.len(), e, attempts).into_iter().map(|mut x| {
-                    x.row = idx[x.row as usize];
-                    x
-                }));
+                errors.extend(Inner::all_failed(idx.len(), e, attempts).into_iter().map(
+                    |mut x| {
+                        x.row = idx[x.row as usize];
+                        x
+                    },
+                ));
                 arrays.push(None);
             }
         }
     }
-    let field = field.unwrap_or_else(|| arrow_schema::Field::new("value", arrow_schema::DataType::Null, true));
+    let field = field
+        .unwrap_or_else(|| arrow_schema::Field::new("value", arrow_schema::DataType::Null, true));
     let arrays: Vec<arrow_array::ArrayRef> = parts
         .iter()
         .zip(arrays)
-        .map(|((idx, _), a)| a.unwrap_or_else(|| arrow_array::new_null_array(field.data_type(), idx.len())))
+        .map(|((idx, _), a)| {
+            a.unwrap_or_else(|| arrow_array::new_null_array(field.data_type(), idx.len()))
+        })
         .collect();
     let mut order = vec![(0usize, 0usize); n];
     for (p, (idx, _)) in parts.iter().enumerate() {
@@ -901,10 +961,14 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
         }
     }
     let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
-    let values = arrow::compute::interleave(&refs, &order).map_err(|e| Error::Protocol(e.to_string()))?;
-    let values = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(vec![field])), vec![values])
-        .map_err(|e| Error::Protocol(e.to_string()))?;
-        Ok(RowsResponse {
+    let values =
+        arrow::compute::interleave(&refs, &order).map_err(|e| Error::Protocol(e.to_string()))?;
+    let values = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![field])),
+        vec![values],
+    )
+    .map_err(|e| Error::Protocol(e.to_string()))?;
+    Ok(RowsResponse {
         values,
         errors,
         logs,
@@ -932,10 +996,12 @@ fn merge_yields(parts: Vec<Part>, attempts: u32) -> Result<YieldChunk> {
                     .ok_or_else(|| Error::Protocol("Result without yields".into()))?;
                 batches.push(remap_rows(rows, &idx)?);
             }
-            Err(e) => errors.extend(Inner::all_failed(idx.len(), &e, attempts).into_iter().map(|mut x| {
-                x.row = idx[x.row as usize];
-                x
-            })),
+            Err(e) => errors.extend(Inner::all_failed(idx.len(), &e, attempts).into_iter().map(
+                |mut x| {
+                    x.row = idx[x.row as usize];
+                    x
+                },
+            )),
         }
     }
     let rows = match batches.len() {
@@ -956,7 +1022,8 @@ fn remap_rows(rows: RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
         .as_any()
         .downcast_ref::<arrow_array::UInt32Array>()
         .ok_or_else(|| Error::Protocol("__fg_row is not UInt32".into()))?;
-    let mapped: arrow_array::UInt32Array = local.iter().map(|r| r.map(|r| idx[r as usize])).collect();
+    let mapped: arrow_array::UInt32Array =
+        local.iter().map(|r| r.map(|r| idx[r as usize])).collect();
     let mut cols = rows.columns().to_vec();
     cols[pos] = Arc::new(mapped);
     RecordBatch::try_new(rows.schema(), cols).map_err(|e| Error::Protocol(e.to_string()))
@@ -1058,7 +1125,10 @@ impl SourceCall for Source {
                     }
                 }
                 Message::Error { kind, message, .. } => Err(Error::from_wire(&kind, &message)),
-                other => Err(Error::Protocol(format!("expected Yield, got {}", other.name()))),
+                other => Err(Error::Protocol(format!(
+                    "expected Yield, got {}",
+                    other.name()
+                ))),
             }
         })
     }

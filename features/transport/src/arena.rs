@@ -59,7 +59,8 @@ impl Arena {
         // SAFETY: the file was just created by this process; only this arena writes it,
         // and only into regions it owns (see `alloc`).
         let mut map = unsafe { MmapMut::map_mut(&f)? };
-        let base = NonNull::new(map.as_mut_ptr()).ok_or_else(|| Error::Protocol("null map".into()))?;
+        let base =
+            NonNull::new(map.as_mut_ptr()).ok_or_else(|| Error::Protocol("null map".into()))?;
         Ok(Arena {
             name,
             base,
@@ -223,7 +224,11 @@ mod tests {
         a.release(y);
         assert!(a.alloc(ARENA_BYTES / 2).is_none(), "x is still read");
         a.release(x);
-        assert_eq!(a.alloc(ARENA_BYTES / 2), Some(0), "both released: from the start");
+        assert_eq!(
+            a.alloc(ARENA_BYTES / 2),
+            Some(0),
+            "both released: from the start"
+        );
     }
 
     #[test]

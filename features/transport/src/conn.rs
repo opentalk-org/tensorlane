@@ -54,9 +54,11 @@ impl TransportKind {
 /// the set, which tests use to force a transport; shared memory is offered only when
 /// segments can be created.
 pub fn supported() -> Vec<TransportKind> {
-    let allowed: Option<Vec<TransportKind>> = std::env::var("FG_TRANSPORTS")
-        .ok()
-        .map(|v| v.split(',').filter_map(|s| TransportKind::parse(s.trim())).collect());
+    let allowed: Option<Vec<TransportKind>> = std::env::var("FG_TRANSPORTS").ok().map(|v| {
+        v.split(',')
+            .filter_map(|s| TransportKind::parse(s.trim()))
+            .collect()
+    });
     TransportKind::ALL
         .into_iter()
         .filter(|k| allowed.as_ref().is_none_or(|a| a.contains(k)))

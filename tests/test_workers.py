@@ -500,10 +500,14 @@ def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeyp
         pid_of_key.setdefault(r["k"], set()).add(r["pid"])
     assert all(len(v) == 1 for v in pid_of_key.values()), "each key in one process"
     assert len({next(iter(v)) for v in pid_of_key.values()}) == 3
-    alive = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'by3' AND alive")}
+    alive = {
+        int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'by3' AND alive")
+    }
     assert {next(iter(v)) for v in pid_of_key.values()} <= alive
     # Rank 0's yields are the call's; the group had 2 processes with one rendezvous port.
     lead = rows(p, "SELECT rank, world, port, pid, n FROM ddp")
     assert [r["rank"] for r in lead] == [0] and lead[0]["world"] == 2
-    ddp_pids = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2' AND alive")}
+    ddp_pids = {
+        int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2' AND alive")
+    }
     assert lead[0]["pid"] in ddp_pids and len(ddp_pids) == 2

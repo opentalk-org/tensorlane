@@ -88,7 +88,13 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
     if !ready.exists() {
         tracing::info!(env = %dir.display(), "building worker env");
         let out = Command::new(crate::launch::which("uv").unwrap_or_else(|| "uv".into()))
-            .args(["sync", "--frozen", "--no-install-project", "--no-dev", "--project"])
+            .args([
+                "sync",
+                "--frozen",
+                "--no-install-project",
+                "--no-dev",
+                "--project",
+            ])
             .arg(project_dir)
             .arg("--python")
             .arg(python)
@@ -137,7 +143,11 @@ mod tests {
         let root = Path::new("/r");
         let (a, cache) = env_paths(root, "p", "lock-a", "3.13.1");
         assert_eq!(cache, root.join("uv"));
-        assert_eq!(a, env_paths(root, "other", "lock-a", "3.13.1").0, "shared across projects");
+        assert_eq!(
+            a,
+            env_paths(root, "other", "lock-a", "3.13.1").0,
+            "shared across projects"
+        );
         assert_ne!(a, env_paths(root, "p", "lock-b", "3.13.1").0);
         assert_ne!(a, env_paths(root, "p", "lock-a", "3.12.0").0);
         assert!(a.starts_with("/r/envs"));

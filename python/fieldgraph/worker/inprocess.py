@@ -686,7 +686,9 @@ class _Stream:
         # A generator's own output table: its rows are the yielded values.
         producer = getattr(ref, "_node", None)
         self.yields = _own(
-            ref, "_fg_yields", getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column
+            ref,
+            "_fg_yields",
+            getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column,
         )
 
     def __iter__(self) -> Iterator[Any]:

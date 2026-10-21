@@ -61,9 +61,13 @@ fn serve(path: std::path::PathBuf) {
 }
 
 async fn client(path: &std::path::Path, host: &str) -> (Arc<Peer>, &'static str) {
-    let (conn, h) = dial(&Address::Unix(path.to_path_buf()), hello("client", host), None)
-        .await
-        .unwrap();
+    let (conn, h) = dial(
+        &Address::Unix(path.to_path_buf()),
+        hello("client", host),
+        None,
+    )
+    .await
+    .unwrap();
     let kind = conn.kind.as_str();
     (Peer::start(conn, h).0, kind)
 }
@@ -169,7 +173,12 @@ fn main() {
                 futures::future::join_all(calls).await;
                 rates.push(64_000.0 / t.elapsed().as_secs_f64());
             }
-            report_rate("transport", &format!("{kind}: 1-row batches, 64 in flight"), "msg/s", rates);
+            report_rate(
+                "transport",
+                &format!("{kind}: 1-row batches, 64 in flight"),
+                "msg/s",
+                rates,
+            );
         }
     });
     wire_bytes();

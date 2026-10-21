@@ -194,13 +194,20 @@ fn machine_resources() -> fg_protocol::Resources {
 /// `fg node`: the node runtime of this machine. `FG_HOST_ID` (default: the host name) and
 /// `FG_HOST_LABELS` (comma-separated) identify it; `FG_NODE_LISTEN` (default `0.0.0.0:0`)
 /// is its data port; `FG_PYTHON` the Python with `fieldgraph` installed.
-async fn node(connect: Option<String>, runtime: Option<String>, policy: Option<PathBuf>) -> Result<()> {
+async fn node(
+    connect: Option<String>,
+    runtime: Option<String>,
+    policy: Option<PathBuf>,
+) -> Result<()> {
     if policy.is_some() {
         bail!("fg node --policy: host policies are not implemented yet");
     }
     let connect = connect.context("fg node needs --connect fg://host:port")?;
     let mode = fg_workers::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
-    let host = env_or("FG_HOST_ID", fg_transport::tls::hostname().unwrap_or_default());
+    let host = env_or(
+        "FG_HOST_ID",
+        fg_transport::tls::hostname().unwrap_or_default(),
+    );
     let labels: Vec<String> = env_or("FG_HOST_LABELS", "")
         .split(',')
         .map(str::trim)
@@ -217,7 +224,10 @@ async fn node(connect: Option<String>, runtime: Option<String>, policy: Option<P
         mode,
         run_dir: PathBuf::from(env_or(
             "FG_NODE_DIR",
-            home().join(format!(".cache/fieldgraph/node-{host}")).display().to_string(),
+            home()
+                .join(format!(".cache/fieldgraph/node-{host}"))
+                .display()
+                .to_string(),
         )),
         host,
         labels,
@@ -237,9 +247,9 @@ async fn node(connect: Option<String>, runtime: Option<String>, policy: Option<P
 /// project `FG_PROJECT`, started by hand. It adds a process to that worker on the node
 /// runtime it connects to (the runtime's own `count` processes keep running).
 fn worker(name: String, connect: String) -> Result<()> {
-    let path = connect
-        .strip_prefix("unix://")
-        .context("fg worker connects to its node runtime's socket: --connect unix:///path/node.sock")?;
+    let path = connect.strip_prefix("unix://").context(
+        "fg worker connects to its node runtime's socket: --connect unix:///path/node.sock",
+    )?;
     let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the worker's project")?;
     let python = env_or("FG_PYTHON", "python3");
     let err = std::os::unix::process::CommandExt::exec(

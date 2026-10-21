@@ -65,7 +65,13 @@ impl Tables {
     }
 
     /// Record an edit another process made (a node runtime learns the coordinator's edits).
-    pub fn record_edit(&self, table: &str, version: u64, written: Vec<String>, deleted: Vec<String>) {
+    pub fn record_edit(
+        &self,
+        table: &str,
+        version: u64,
+        written: Vec<String>,
+        deleted: Vec<String>,
+    ) {
         self.changes.record(table, version, written, deleted);
     }
 
