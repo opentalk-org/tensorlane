@@ -199,7 +199,8 @@ impl ExpandStage {
     async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
         let batch = msg.batch;
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&self.node, &self.args, &batch, &self.computed, &self.values)?;
+        let (arrays, input) =
+            call_args(&self.node, &self.args, &batch, &self.computed, &self.values)?;
         let streams = super::stream::row_feed(ctx, &self.args).await?;
         let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
         let keys = cell_keys(&self.key_base, &arrays, &stream_ids, n);

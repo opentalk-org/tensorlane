@@ -367,11 +367,18 @@ impl TableStage {
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
         let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed, &c.values)?;
-        let streams = super::stream::row_feed(ctx, &c.args).await?;
+        // Inside a feedback loop streams are read live, and cells are not cached on their own
+        // (the loop is cached as a whole, design §3.10).
+        let looped = ctx.plan.loop_of(&c.node).is_some();
+        let in_loop = ctx.loop_logs(&c.node);
+        let streams = match in_loop {
+            Some(_) => None,
+            None => super::stream::row_feed(ctx, &c.args).await?,
+        };
         let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
-        let refresh = ctx.refresh(&c.op.name);
+        let refresh = looped || ctx.refresh(&c.op.name);
         let recipe = ctx.recipe(&self.table, &c.name).map(str::to_string);
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
@@ -431,17 +438,29 @@ impl TableStage {
             let req_input = take_rows(&input, &misses)?;
             let started = Instant::now();
             let call_id = new_call_id();
-            let resp = super::misses::call(
-                ctx,
-                c,
-                &batch,
-                &misses,
-                req_input,
-                streams
-                    .as_ref()
-                    .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
-            )
-            .await?;
+            let resp = match &in_loop {
+                Some(logs) => {
+                    let node = ctx
+                        .plan
+                        .graph
+                        .node(&c.node)
+                        .ok_or_else(|| Error::NotFound(format!("node {}", c.node)))?;
+                    super::loop_rows::loop_cells(ctx, node, &c.op.name, &req_input, logs).await?
+                }
+                None => {
+                    super::misses::call(
+                        ctx,
+                        c,
+                        &batch,
+                        &misses,
+                        req_input,
+                        streams
+                            .as_ref()
+                            .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
+                    )
+                    .await?
+                }
+            };
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| ids[*i as usize].clone()).collect();
             report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);
@@ -491,7 +510,7 @@ impl TableStage {
             let ok: Vec<u32> = (0..misses.len() as u32)
                 .filter(|j| !bad[*j as usize])
                 .collect();
-            if c.op.options.store && !ok.is_empty() {
+            if c.op.options.store && !looped && !ok.is_empty() {
                 let ok_keys: Vec<Key> = ok
                     .iter()
                     .map(|j| keys[misses[*j as usize] as usize])

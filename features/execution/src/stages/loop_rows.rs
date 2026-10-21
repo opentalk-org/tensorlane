@@ -1,12 +1,13 @@
-//! A 1→N op with a stream parameter inside a feedback loop (design §3.10): each input row is
-//! one call that reads its stream live and yields as it goes (RL players reading the newest
-//! policy). These calls usually never return; they stop when the loop's returning calls
-//! have returned.
+//! Per-row ops with a stream parameter inside a feedback loop (design §3.10): each input row
+//! is one call that reads its stream live. A 1→N op yields as it goes (RL players reading the
+//! newest policy); these calls usually never return and stop when the loop's returning calls
+//! have returned. A 1→1 op's return value is the row's cell (`loop_cells`).
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, RecordBatch};
+use arrow::array::{ArrayRef, RecordBatch, new_null_array};
+use arrow::datatypes::{DataType, Field, Schema};
 use fg_core::{Error, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
@@ -22,8 +23,8 @@ use super::{report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{positions, set_column, strings, take_rows};
-use crate::worker::StreamRequest;
+use crate::util::{cast_to, common_type, positions, set_column, strings, take_rows};
+use crate::worker::{LogLine, RowError, RowsResponse, StreamRequest};
 
 pub struct LoopRowsStage {
     node: NodeSpec,
@@ -32,6 +33,152 @@ pub struct LoopRowsStage {
     computed: Vec<String>,
     streams: Vec<StreamArg>,
     key_base: Key,
+}
+
+/// Live stream parameters of a node inside a loop: each table read through a live log, the
+/// others at the version the job read.
+fn live_params(
+    ctx: &Ctx,
+    streams: &[StreamArg],
+    logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+) -> Vec<Param> {
+    streams
+        .iter()
+        .map(|s| Param {
+            name: s.param.clone(),
+            source: match logs.get(&s.table) {
+                Some((log, stored)) => Source::Live {
+                    table: s.table.clone(),
+                    log: log.clone(),
+                    stored: *stored,
+                },
+                None => Source::Fixed {
+                    table: s.table.clone(),
+                    version: ctx.plan.fixed.get(&s.table).copied().unwrap_or(0),
+                },
+            },
+            column: s.column.clone(),
+        })
+        .collect()
+}
+
+/// The cells of a 1→1 op with a live stream inside a loop, one call per row of `input`
+/// (the worker input, one column per parameter). A call cut off by the end of the loop
+/// leaves its cell NULL. Nothing here is cached on its own: the loop is cached as a whole.
+pub(crate) async fn loop_cells(
+    ctx: &Arc<Ctx>,
+    node: &NodeSpec,
+    op: &str,
+    input: &RecordBatch,
+    logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+) -> Result<RowsResponse> {
+    let streams = stream_args(node);
+    let mut calls: JoinSet<Result<(usize, Option<RecordBatch>, Vec<RowError>, Vec<LogLine>)>> =
+        JoinSet::new();
+    for i in 0..input.num_rows() {
+        let row = take_rows(input, &[i as u32])?;
+        let (ctx, node, op) = (ctx.clone(), node.clone(), op.to_string());
+        let params = live_params(&ctx, &streams, logs);
+        calls.spawn(async move {
+            let feed = Arc::new(CallFeed::new(
+                ctx.clone(),
+                params,
+                Select::All,
+                None,
+                HashSet::new(),
+            ));
+            let mut call = ctx
+                .workers
+                .start_stream(StreamRequest {
+                    job_id: ctx.job_id.clone(),
+                    node: node.id.clone(),
+                    op,
+                    call_id: new_call_id(),
+                    row: Some(row),
+                    values: None,
+                    resume: None,
+                    starts: Vec::new(),
+                    feed,
+                    rank: 0,
+                    ranks: 1,
+                })
+                .await?;
+            let mut logs = Vec::new();
+            let mut errors = Vec::new();
+            let finished = loop {
+                let next = tokio::select! {
+                    c = call.next() => Some(c?),
+                    _ = ctx.loop_done(&node.id) => None,
+                };
+                match next {
+                    None => break false,
+                    Some(None) => break true,
+                    Some(Some(chunk)) => {
+                        logs.extend(chunk.chunk.logs);
+                        errors.extend(chunk.chunk.errors.into_iter().map(|mut e| {
+                            e.row = i as u32;
+                            e
+                        }));
+                    }
+                }
+            };
+            let value = if finished && errors.is_empty() {
+                call.result().await?
+            } else {
+                None
+            };
+            call.close().await;
+            Ok((i, value, errors, logs))
+        });
+    }
+    let n = input.num_rows();
+    let mut values: Vec<Option<RecordBatch>> = vec![None; n];
+    let mut errors = Vec::new();
+    let mut logs = Vec::new();
+    while let Some(r) = calls.join_next().await {
+        let (i, v, e, l) = r.map_err(Error::worker)??;
+        values[i] = v;
+        errors.extend(e);
+        logs.extend(l);
+    }
+    let field = values
+        .iter()
+        .flatten()
+        .next()
+        .map(|b| b.schema().field(0).clone());
+    let pieces: Vec<ArrayRef> = values
+        .iter()
+        .map(|v| match v {
+            Some(b) => b.column(0).clone(),
+            None => new_null_array(&DataType::Null, 1),
+        })
+        .collect();
+    let refs: Vec<&ArrayRef> = pieces.iter().collect();
+    let dt = common_type(&refs);
+    let cast: Vec<ArrayRef> = pieces
+        .iter()
+        .map(|a| cast_to(a, &dt))
+        .collect::<Result<_>>()?;
+    let column = if cast.is_empty() {
+        new_null_array(&dt, 0)
+    } else {
+        arrow::compute::concat(&cast.iter().map(|a| a.as_ref()).collect::<Vec<_>>())
+            .map_err(Error::storage)?
+    };
+    let meta = field.map(|f| f.metadata().clone()).unwrap_or_default();
+    let values = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("value", column.data_type().clone(), true).with_metadata(meta),
+        ])),
+        vec![column],
+    )
+    .map_err(Error::storage)?;
+    Ok(RowsResponse {
+        values,
+        errors,
+        logs,
+        worker: "default".into(),
+    })
 }
 
 impl LoopRowsStage {
@@ -65,24 +212,7 @@ impl LoopRowsStage {
     }
 
     fn params(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, bool)>) -> Vec<Param> {
-        self.streams
-            .iter()
-            .map(|s| Param {
-                name: s.param.clone(),
-                source: match logs.get(&s.table) {
-                    Some((log, stored)) => Source::Live {
-                        table: s.table.clone(),
-                        log: log.clone(),
-                        stored: *stored,
-                    },
-                    None => Source::Fixed {
-                        table: s.table.clone(),
-                        version: ctx.plan.fixed.get(&s.table).copied().unwrap_or(0),
-                    },
-                },
-                column: s.column.clone(),
-            })
-            .collect()
+        live_params(ctx, &self.streams, logs)
     }
 
     pub async fn run(

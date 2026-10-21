@@ -413,6 +413,7 @@ class InProcessWorker:
         if row is not None:
             cols = codec.decode_batch(_one_batch(row), self._blob_path)
             cols.pop("_id", None)
+            kwargs.update(_take_values(node, cols))
             for k, v in cols.items():
                 kwargs[k] = _as_annotated(node, k, v[0])
         positions = _Positions({p: (ps, off) for p, ps, off in starts})

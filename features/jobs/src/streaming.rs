@@ -290,6 +290,22 @@ pub(crate) fn check(
         };
         for id in l {
             let node = index.node(id)?;
+            if let NodeKind::Call {
+                shape: Shape::RowStream,
+                args,
+                ..
+            } = &node.kind
+                && let Some((own, _)) = index.column_of(id)
+                && let Some(a) = args
+                    .iter()
+                    .find(|a| matches!(&a.value, ArgValue::Stream { table, .. } if table == own))
+            {
+                return Err(Error::Planning(format!(
+                    "{} reads its own table {own:?} live as stream {:?} inside a feedback loop, so each cell would wait for itself; compute it on another table",
+                    describe(index, node),
+                    a.param
+                )));
+            }
             if let Some(reason) = waits(index, node, &in_loop)
                 && !reason.starts_with("a per-row op reads stream")
             {

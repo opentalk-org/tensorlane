@@ -187,3 +187,75 @@ def test_an_agent_talks_to_a_tool_through_a_loop(p):
     job = p.run(out).wait(60)
     assert job.status == "succeeded", job._error
     assert len(rows(p, "SELECT answer FROM requests")) == 10
+
+
+def test_nothing_inside_a_loop_is_cached_on_its_own(tmp_path):
+    store = str(tmp_path / "store")
+    log = tmp_path / "train.txt"
+    calls = tmp_path / "adv.txt"
+
+    def counted_advantage(rewards: list) -> float:
+        with open(calls, "a") as f:
+            f.write("x\n")
+        return sum(rewards)
+
+    def build(learning_rate):
+        p = fg.project("cached", store=store)
+        run, _, episodes, _ = rl(p, log, learning_rate=learning_rate)
+        episodes["adv"] = fg.op(counted_advantage, name="advantage")(episodes.rewards)
+        return p, run
+
+    p, run = build(0.1)
+    assert p.run(run).wait(60).status == "succeeded"
+    first = len(calls.read_text().split())
+    assert first > 0
+    p, run = build(0.2)  # only the trainer's argument changes: the loop runs again
+    job = p.run(run).wait(60)
+    assert job.status == "succeeded", job._error
+    assert len(calls.read_text().split()) > first, "advantage recomputed inside the new loop run"
+
+
+def test_a_per_row_op_reads_a_live_stream_inside_a_loop(p):
+    def agent(answers: Iterable[dict], rounds: int) -> Iterator[dict]:
+        it = iter(answers)
+        for i in range(rounds):
+            yield {"id": f"q{i}", "question": i}
+            reply = next(it)
+            assert reply["seen"] == i + 1, reply
+
+    def coach(questions: Iterable[dict]) -> Iterator[dict]:
+        for q in questions:
+            yield {"id": f"h{q['question']}", "question": q["question"]}
+
+    def tool(question: int, history: Iterable[dict]) -> int:
+        # reads the live questions up to its own: possible only while the agent still runs,
+        # since the agent waits for this answer before asking the next question
+        for n, row in enumerate(history, 1):
+            if row["question"] == question:
+                return n
+        raise AssertionError("own question never arrived")
+
+    answers = p.table("answers")
+    questions = p.table("questions", fg.op(agent)(answers, rounds=5))
+    hints = fg.op(coach)(questions)
+    p.table("answers", hints)
+    hints["seen"] = fg.op(tool)(hints.question, history=questions)
+    job = p.run(questions).wait(60)
+    assert job.status == "succeeded", job._error
+    assert [r["seen"] for r in rows(p, "SELECT seen FROM answers ORDER BY _pos")] == [1, 2, 3, 4, 5]
+
+
+def test_a_per_row_op_reading_its_own_table_live_is_rejected(p):
+    def agent(answers: Iterable[dict]) -> Iterator[dict]:
+        yield {"id": "q0", "question": 0}
+        next(iter(answers))
+
+    def tool(question: int, history: Iterable[dict]) -> int:
+        return len(list(history))
+
+    requests = p.table("requests")
+    out = fg.op(agent)(requests)
+    p.table("requests", out)
+    out["seen"] = fg.op(tool)(out.question, history=requests)
+    with pytest.raises(Exception, match="wait for itself"):
+        p.run(out)

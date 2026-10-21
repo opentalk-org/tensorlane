@@ -37,7 +37,11 @@ pub struct Ctx {
     calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
     loops_done: Vec<watch::Sender<bool>>,
+    /// Live stream inputs of 1→1 ops inside a loop, by node (their table stage reads them).
+    loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
+
+pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, bool)>;
 
 impl Ctx {
     /// The commit sink of a table (`cache:<op>` for an op's cache), created on first use.
@@ -144,6 +148,11 @@ impl Ctx {
         })?;
         call.result_blob
             .ok_or_else(|| Error::Planning(format!("the call of op {op:?} returned no value")))
+    }
+
+    /// The live stream inputs of a 1→1 op inside a feedback loop; `None` outside loops.
+    pub(crate) fn loop_logs(&self, node: &str) -> Option<LiveLogs> {
+        self.loop_logs.lock().unwrap().get(node).cloned()
     }
 
     /// Resolves once the feedback loop holding `node` should stop its never-returning calls.
@@ -260,6 +269,7 @@ impl NodeRuntime {
                     .collect(),
             ),
             loops_done: plan.loops.iter().map(|_| watch::channel(false).0).collect(),
+            loop_logs: Mutex::default(),
         });
 
         // Edges: every consumer of a table stage gets its own; producers feed their table.
@@ -300,6 +310,18 @@ impl NodeRuntime {
                 tokio::spawn(watch_loop(ctx.clone(), i, members));
             }
         }
+        for id in &plan.listed {
+            let node = index.node(id)?;
+            if let NodeKind::Call {
+                shape: Shape::RowStream,
+                ..
+            } = &node.kind
+                && plan.loop_of(id).is_some()
+            {
+                let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
+                ctx.loop_logs.lock().unwrap().insert(id.clone(), logs);
+            }
+        }
         for t in &wiring.tables {
             let stage = table::TableStage::new(
                 &ctx,
@@ -333,14 +355,6 @@ impl NodeRuntime {
                     let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
                     let ctx2 = ctx.clone();
                     set.spawn(async move { stage.run(ctx2, input, logs, out).await });
-                }
-                NodeKind::Call {
-                    shape: Shape::RowStream,
-                    ..
-                } if plan.loop_of(id).is_some() => {
-                    return Err(Error::Planning(format!(
-                        "node {id}: a 1→1 op reading a live stream inside a feedback loop is not supported; make it yield (1→N)"
-                    )));
                 }
                 NodeKind::Call {
                     shape: Shape::Expand | Shape::ExpandStream,
@@ -452,7 +466,7 @@ impl NodeRuntime {
         node: &fg_protocol::NodeSpec,
         consumer_in: &mut HashMap<String, Receiver>,
         set: &mut JoinSet<Result<()>>,
-    ) -> HashMap<String, (Arc<fg_streaming::LiveLog>, bool)> {
+    ) -> LiveLogs {
         let mut logs = HashMap::new();
         for arg in stream::stream_args(node) {
             let Some(mut rx) = consumer_in.remove(&format!("{}<{}", node.id, arg.table)) else {
@@ -616,7 +630,8 @@ impl Wiring {
                     | (NodeKind::Of { .. }, InputKind::Of) => true,
                     (NodeKind::Call { shape, .. }, InputKind::Stream) => {
                         live && (shape.is_single_call()
-                            || (*shape == Shape::ExpandStream && plan.loop_of(id).is_some()))
+                            || (matches!(shape, Shape::ExpandStream | Shape::RowStream)
+                                && plan.loop_of(id).is_some()))
                     }
                     _ => false,
                 };
