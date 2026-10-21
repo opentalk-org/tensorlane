@@ -280,7 +280,7 @@ impl StreamStage {
                 ctx.clone(),
                 logs.clone(),
                 values.clone(),
-                out.as_ref().map(Sender::clone),
+                out.clone(),
             );
             set.spawn(async move { this.partition(&ctx, p, &logs, values, out).await });
         }
@@ -701,7 +701,7 @@ impl StreamStage {
                         ctx,
                         &self.op.name,
                         Some(&call_id),
-                        &[row.clone()],
+                        std::slice::from_ref(&row),
                         &[crate::worker::RowError {
                             row: 0,
                             ..error.clone()

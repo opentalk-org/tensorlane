@@ -273,86 +273,9 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Why a view must wait for complete inputs (design §3.7), or `None` when it is row-local
-/// over its inputs taken one at a time: filters, projections, `UNION ALL`, and joins (a join
-/// waits only when two of its inputs are live, which the caller decides).
-pub fn set_based_reason(sql: &str) -> Result<Option<&'static str>> {
-    const AGGREGATES: [&str; 12] = [
-        "count",
-        "sum",
-        "avg",
-        "min",
-        "max",
-        "array_agg",
-        "string_agg",
-        "median",
-        "stddev",
-        "variance",
-        "bool_and",
-        "bool_or",
-    ];
-    let (sql, _) = rewrite_versions(sql)?;
-    let toks: Vec<Token> = tokens(&sql)?
-        .into_iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    for (i, t) in toks.iter().enumerate() {
-        let Token::Word(w) = t else { continue };
-        let next = toks.get(i + 1);
-        let reason = match w.keyword {
-            Keyword::GROUP if is_kw(next, Keyword::BY) => Some("GROUP BY"),
-            Keyword::ORDER if is_kw(next, Keyword::BY) => Some("ORDER BY"),
-            Keyword::DISTINCT => Some("DISTINCT"),
-            Keyword::OVER => Some("a window function"),
-            Keyword::LIMIT => Some("LIMIT"),
-            Keyword::UNION if !is_kw(next, Keyword::ALL) => Some("UNION (without ALL)"),
-            Keyword::INTERSECT | Keyword::EXCEPT => Some("INTERSECT / EXCEPT"),
-            _ if w.quote_style.is_none()
-                && matches!(next, Some(Token::LParen))
-                && AGGREGATES.contains(&w.value.to_lowercase().as_str()) =>
-            {
-                Some("an aggregate")
-            }
-            _ => None,
-        };
-        if reason.is_some() {
-            return Ok(reason);
-        }
-    }
-    Ok(None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn classifies_row_local_and_set_based_sql() {
-        assert_eq!(
-            set_based_reason("SELECT _id, a FROM t WHERE a > 1 UNION ALL SELECT _id, a FROM u")
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            set_based_reason(
-                "SELECT * FROM t WHERE _id NOT IN (SELECT _id FROM t FOR VERSION AS OF 'call-1')"
-            )
-            .unwrap(),
-            None
-        );
-        assert_eq!(
-            set_based_reason("SELECT DISTINCT c AS _id FROM t").unwrap(),
-            Some("DISTINCT")
-        );
-        assert_eq!(
-            set_based_reason("SELECT k AS _id, count(*) FROM t GROUP BY k").unwrap(),
-            Some("GROUP BY")
-        );
-        assert_eq!(
-            set_based_reason("SELECT * FROM t ORDER BY x LIMIT 1").unwrap(),
-            Some("ORDER BY")
-        );
-    }
 
     #[test]
     fn binds_all_placeholder_styles() {

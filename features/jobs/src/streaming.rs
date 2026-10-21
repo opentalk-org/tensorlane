@@ -240,13 +240,24 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
             }
             None
         }
-        NodeKind::View { sql, inputs, .. } => {
-            if let Ok(Some(reason)) = fg_sql::set_based_reason(sql) {
-                return Some(format!("set-based SQL ({reason}) needs complete inputs"));
+        NodeKind::View {
+            sql,
+            params,
+            inputs,
+            ..
+        } => {
+            let live_inputs: BTreeSet<String> =
+                inputs.iter().filter(|t| live(t)).cloned().collect();
+            let params = fg_sql::Params::Named(params.clone().into_iter().collect());
+            let shape = fg_sql::bind(sql, &params)
+                .and_then(|s| fg_sql::rewrite_versions(&s))
+                .and_then(|(s, _)| fg_sql::classify(&s, &live_inputs));
+            match shape {
+                Ok(fg_sql::ViewShape::SetBased { reason }) => {
+                    Some(format!("set-based SQL ({reason}) needs complete inputs"))
+                }
+                _ => None,
             }
-            let live_inputs = inputs.iter().filter(|t| live(t)).count();
-            let joins = sql.to_lowercase().contains(" join ");
-            (joins && live_inputs > 1).then(|| "a join of two live inputs".to_string())
         }
         _ => None,
     }

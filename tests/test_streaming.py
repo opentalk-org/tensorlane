@@ -583,3 +583,56 @@ def test_continuous_job_rejects_waits_downstream(p):
     s = fg.op(total)(t)
     with pytest.raises(Exception, match="waits for complete input"):
         p.run(t, s, follow=True)
+
+
+def test_a_failing_gate_stops_the_trainer(p, tmp_path):
+    log = tmp_path / "trained.txt"
+
+    def gate(rows: Iterable[dict]) -> bool:
+        rows = list(rows)
+        bad = sum(1 for r in rows if r["x"] < 0)
+        if bad / len(rows) > 0.05:
+            raise ValueError(f"{bad} bad rows")
+        return True
+
+    def fit(rows: Iterable[dict], ok: bool) -> int:
+        with open(log, "a") as f:
+            f.write("trained\n")
+        return len(list(rows))
+
+    data = p.table("data", [{"id": f"r{i}", "x": -1 if i < 6 else i} for i in range(100)])
+    ok = fg.op(gate, retries=0)(data)
+    model = fg.op(fit)(data, ok=ok)
+    job = p.run(ok, model).wait()
+    assert job.status == "failed"
+    assert not log.exists()
+    assert rows(p, "SELECT op FROM fg.errors")[0]["op"].endswith("gate")
+
+
+def test_a_listed_table_read_directly_and_through_an_unlisted_column_is_rejected(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["m"] = fg.op(lambda x: x * 2, name="double")(t.x)
+    p.run(t["m"]).wait()
+    v = p.view("v", "SELECT _id, x, m FROM t")
+    with pytest.raises(Exception, match="double"):
+        p.run(t, v)
+    job = p.run(t, t["m"], v).wait()
+    assert job.status == "succeeded", job._error
+
+
+@pytest.mark.parametrize("kind", ["result", "row_stream", "set_sql"])
+def test_continuous_jobs_reject_each_kind_of_wait(p, kind):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    extra = []
+    if kind == "result":
+        run = fg.op(passes)(t)
+        extra = [run]
+        target = fg.op(total)(run)  # N→1 over a followed stream
+    elif kind == "row_stream":
+        u = p.table("u", [{"id": "b", "x": 2}])
+        u["n"] = fg.op(lambda x, xs: x + len(list(xs)), name="plus", stream=["xs"])(u.x, xs=t)
+        target = u["n"]
+    else:
+        target = p.view("counts", "SELECT 'all' AS _id, count(*) AS n FROM t")
+    with pytest.raises(Exception, match="waits for complete input"):
+        p.run(t, *extra, target, follow=True)

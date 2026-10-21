@@ -84,6 +84,11 @@ struct Pass {
     raw_limit: Option<u64>,
 }
 
+/// (parameter, pass number).
+type PassKey = (String, u64);
+/// (version read, rows handed out, reached the end).
+type PassInfo = (Option<u64>, u64, bool);
+
 pub(crate) struct CallFeed {
     ctx: Arc<Ctx>,
     params: Vec<Param>,
@@ -91,9 +96,9 @@ pub(crate) struct CallFeed {
     by: Option<String>,
     skipped: HashSet<String>,
     /// One lock per pass: a reader waiting for live rows blocks only its own pass.
-    passes: std::sync::Mutex<HashMap<(String, u64), Arc<tokio::sync::Mutex<Option<Pass>>>>>,
-    /// (version, rows handed out, complete) per pass, readable while a pass waits.
-    info: std::sync::Mutex<HashMap<(String, u64), (Option<u64>, u64, bool)>>,
+    passes: std::sync::Mutex<HashMap<PassKey, Arc<tokio::sync::Mutex<Option<Pass>>>>>,
+    /// Per pass, readable while the pass waits for rows.
+    info: std::sync::Mutex<HashMap<PassKey, PassInfo>>,
 }
 
 impl CallFeed {

@@ -106,8 +106,8 @@ impl LoopRowsStage {
                 continue;
             }
             let ids = strings(&msg.batch, "_id");
-            for i in 0..msg.batch.num_rows() {
-                let Some(id) = ids[i].clone() else { continue };
+            for (i, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else { continue };
                 if !started.insert(id) {
                     continue;
                 }
@@ -117,7 +117,7 @@ impl LoopRowsStage {
                     ctx.clone(),
                     logs.clone(),
                     values.clone(),
-                    out.as_ref().map(Sender::clone),
+                    out.clone(),
                 );
                 calls.spawn(async move { this.row_call(&ctx, row, &logs, values, out).await });
             }

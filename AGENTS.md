@@ -10,9 +10,12 @@ set-based ones wait; stored views are kept up to date from version diffs), exter
 Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, system tables,
 dynamic batching in the node runtime, async ops, classes with `init` Values, `@fg.graph`
 (fusion is recorded; in test mode every step already runs in one process), `store=False`
-per-row ops, sealed secrets, `fg sql` and `fg gc`. Streaming calls, feedback loops, continuous jobs, process workers and
-transports, scale-out and auth are not implemented; the API raises `NotImplementedError` for
-them. The layout below is
+per-row ops, sealed secrets, `fg sql` and `fg gc`, streaming calls (N→M, N→1, value calls,
+per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
+(ranks are threads in test mode, so real `torch.distributed` needs process workers),
+live editable tables, `follow=True` within one process, and feedback loops. A continuous job
+does not yet survive a process restart. Process workers and transports, scale-out and auth
+are not implemented; the API raises `NotImplementedError` for them. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

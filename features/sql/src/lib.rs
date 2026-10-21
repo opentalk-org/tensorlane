@@ -12,4 +12,4 @@ pub use engine::{
     DELETED, POS_CARRY, Params, ReadPosition, Snapshot, SqlEngine, bind, cursor_position,
 };
 pub use external::{ExternalKind, ExternalTable, parse_external};
-pub use rewrite::{VersionRef, bind_params, referenced_tables, rewrite_versions, set_based_reason};
+pub use rewrite::{VersionRef, bind_params, referenced_tables, rewrite_versions};
