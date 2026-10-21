@@ -352,13 +352,18 @@ class InProcessWorker:
         return out
 
     def _yield_batch(self, records: list[dict[str, Any]]) -> pa.RecordBatch:
+        types = [r.pop("type") for r in records]
         first = {
             "__fg_row": pa.array([r.pop("__fg_row") for r in records], pa.uint32()),
             "__fg_index": pa.array([r.pop("__fg_index") for r in records], pa.uint32()),
             "__fg_idval": pa.array([r.pop("__fg_idval") for r in records], pa.string()),
-            "type": pa.array([r.pop("type") for r in records], pa.string()),
+            "type": pa.array(types, pa.string()),
         }
-        return codec.encode_records(records, self._put_blob, first)
+        hints = {}
+        for t in dict.fromkeys(types):
+            for name, kind in codec.record_hints(t).items():
+                hints.setdefault(name, kind)
+        return codec.encode_records(records, self._put_blob, first, hints)
 
     def call_expand(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
         node = self._node(node_id)

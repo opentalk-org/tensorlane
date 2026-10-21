@@ -152,6 +152,43 @@ def test_dataclass_values_round_trip(p):
     assert p.get(pts.m) == [Metric(3, 1.5)]
 
 
+@dataclasses.dataclass
+class Labeled:
+    id: str
+    label: str | None
+    score: float | None
+    meta: Metric | None
+
+
+def labeled(n: int) -> Iterator[Labeled]:
+    for i in range(n):
+        yield Labeled(f"x{i}", None, None, None)
+
+
+def test_fields_none_in_every_row_keep_their_declared_columns(p):
+    t = p.table("labeled", fg.op(labeled)(n=2))
+    j = p.run(t).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, label, score, meta FROM labeled ORDER BY _pos") == [
+        {"_id": "x0", "label": None, "score": None, "meta": None},
+        {"_id": "x1", "label": None, "score": None, "meta": None},
+    ]
+    import lance
+    import pyarrow as pa
+
+    schema = lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "tables" / "labeled.lance")).schema
+    assert schema.field("label").type == pa.string()
+    assert schema.field("score").type == pa.float64()
+    assert schema.field("meta").type.get_field_index("loss") >= 0
+
+
+def test_an_op_output_without_rows_has_its_declared_columns(p):
+    t = p.table("none", fg.op(labeled, name="labeled_none")(n=0))
+    j = p.run(t).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, label, score FROM none") == []
+
+
 def test_reading_contract(p):
     import lance
 
@@ -263,3 +300,60 @@ def test_storage_layout_and_version_cost(p, tmp_path):
     for fid in before:
         assert len(after[fid][1] - before[fid][1]) == 1
     assert rows(p, "SELECT y FROM nums WHERE _id = 'a1:5'") == [{"y": -15}]
+
+
+@dataclasses.dataclass
+class Tagged:
+    id: str
+    extra: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
+def tagged(n: int) -> Iterator[Tagged]:
+    yield Tagged("a", {"x": "1"})
+    yield Tagged("b", {"y": "2", "z": "3"})
+    yield Tagged("c")
+
+
+def test_dict_fields_are_maps_whatever_their_keys(p):
+    t = p.table("tagged", fg.op(tagged)(n=3))
+    t["n"] = fg.op(lambda extra: len(extra), name="count_keys")(t.extra)
+    j = p.run(t, t.n).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["n"] for r in rows(p, "SELECT n FROM tagged ORDER BY _pos")] == [1, 2, 0]
+    assert p.get(t.extra) == [{"x": "1"}, {"y": "2", "z": "3"}, {}]
+
+
+@dataclasses.dataclass
+class Clip:
+    data: pathlib.Path
+    frames: int
+
+
+@dataclasses.dataclass
+class Rec:
+    id: str
+    clip: Clip
+    note: str
+
+
+def clips(n: int, root: str) -> Iterator[dict]:
+    for i in range(n):
+        f = pathlib.Path(root) / f"c{i}.bin"
+        f.write_text("x" * 64 + str(i))
+        yield {"id": f"r{i}", "clip": Clip(f, 100 + i), "label": "y" * 40}
+
+
+def to_rec(row: dict) -> Rec:
+    return Rec(row["id"], row["clip"], row["label"])
+
+
+def test_rerun_reads_nested_dataclass_columns_back(p, tmp_path):
+    raw = p.table("raw", fg.op(clips)(n=3, root=str(tmp_path)))
+    raw["rec"] = fg.op(to_rec)(raw)
+    j = p.run(raw, raw.rec).wait()
+    assert j.status == "succeeded", j._error
+    j = p.run(raw, raw.rec).wait()  # replays the source call: a filtered scan of its rows
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT rec.clip.frames AS frames FROM raw WHERE label <> '' ORDER BY _pos")
+    assert [r["frames"] for r in got] == [100, 101, 102]
+    assert [r.clip.frames for r in p.get(raw.rec)] == [100, 101, 102]

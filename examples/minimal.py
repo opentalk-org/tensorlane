@@ -1,4 +1,5 @@
-"""Minimal fieldgraph example (proposed API, docs/design.md). Not runnable until fieldgraph exists.
+"""Minimal fieldgraph example (docs/design.md). Runs in test mode: `python examples/minimal.py`
+(the sentiment model needs `transformers`).
 
 Shapes come from signatures: return = 1→1, yield = 1→N, Iterable param = stream in.
 """
@@ -54,13 +55,7 @@ def train(batches: Iterable[list], steps: int) -> Generator[Metric, None, dict]:
 
 p = fg.project("demo")                                     # local: everything over shared memory
 
-split = fg.op(sentences, key=None)                         # _id = parent id + index\
-p.run(split)
-
-r = p.sql("").to_pandas()
-
-print(r)
-
+split = fg.op(sentences, key=None)                         # _id = parent id + index
 count = fg.op(word_count)
 sentiment = fg.op(Sentiment, init=dict(model="distilbert-base-uncased-finetuned-sst-2-english"),
                   batch=fg.Batch(max_items=64))

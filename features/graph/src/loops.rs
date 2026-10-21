@@ -10,8 +10,8 @@ use crate::index::GraphIndex;
 
 impl<'a> GraphIndex<'a> {
     /// The nodes whose outputs `node` reads: the producers of the tables it reads, the
-    /// columns it reads (a stream, SQL or `of` read takes every column of the table), and
-    /// the calls of the Values it takes.
+    /// columns it reads (a stream or SQL read takes every column of the table; a row passed
+    /// as a record, none), and the calls of the Values it takes.
     pub fn deps(&self, node: &NodeSpec) -> BTreeSet<&'a str> {
         let mut out = BTreeSet::new();
         let table = |t: &str, columns: Option<&[&str]>, out: &mut BTreeSet<&'a str>| {
@@ -37,7 +37,8 @@ impl<'a> GraphIndex<'a> {
                         ArgValue::Column {
                             table: t, column, ..
                         } => table(t, Some(&[column.as_str()]), &mut out),
-                        ArgValue::Rows { table: t } => table(t, None, &mut out),
+                        // A row as a record holds the row's own columns, not computed ones.
+                        ArgValue::Rows { table: t } => table(t, Some(&[]), &mut out),
                         ArgValue::Stream {
                             table: t, column, ..
                         } => match column {
@@ -182,5 +183,28 @@ mod tests {
             loops[0].iter().map(String::as_str).collect::<Vec<_>>(),
             vec!["o", "p", "t"]
         );
+    }
+
+    #[test]
+    fn columns_reading_their_own_row_are_not_a_loop() {
+        // raw["common"] = f(raw); raw["audio"] = g(raw.common): the record f gets holds the
+        // row's own columns, so nothing feeds back.
+        let s: GraphSpec = serde_json::from_value(serde_json::json!({
+            "ops": [op("f"), op("g")],
+            "nodes": [
+                {"id": "f", "kind": "call", "op": "f", "shape": "row", "key_base": "1".repeat(64), "row_table": "raw",
+                 "args": [{"param": "row", "arg": "rows", "table": "raw"}]},
+                {"id": "g", "kind": "call", "op": "g", "shape": "row", "key_base": "2".repeat(64), "row_table": "raw",
+                 "args": [{"param": "x", "arg": "column", "table": "raw", "column": "common", "fields": ["audio"]}]}
+            ],
+            "tables": [
+                {"name": "raw", "source": "editable", "named": true, "columns": [
+                    {"name": "common", "node": "f", "stored": true},
+                    {"name": "audio", "node": "g", "stored": false}
+                ]}
+            ]
+        }))
+        .unwrap();
+        assert!(GraphIndex::new(&s).unwrap().loops().is_empty());
     }
 }

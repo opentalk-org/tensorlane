@@ -23,7 +23,6 @@ use fg_core::{Error, Result, SYSTEM_COLUMNS};
 use fg_system::{CATALOG_TABLES, catalog_table, empty_system_table};
 use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
-use lance::datafusion::LanceTableProvider;
 
 use futures::future::BoxFuture;
 
@@ -251,11 +250,7 @@ impl SqlEngine {
             runtime,
         );
         let df = ctx
-            .read_table(Arc::new(LanceTableProvider::new(
-                Arc::new(ds.clone()),
-                false,
-                false,
-            )))
+            .read_table(crate::provider::lance_provider(ds.clone()))
             .map_err(derr)?
             .sort(vec![col("_pos").sort(true, false)])
             .map_err(derr)?;
@@ -275,11 +270,8 @@ impl SqlEngine {
         match name {
             "calls" | "logs" => match self.tables.latest(&full).await? {
                 Some(ds) => {
-                    ctx.register_table(
-                        raw.as_str(),
-                        Arc::new(LanceTableProvider::new(Arc::new(ds), false, false)),
-                    )
-                    .map_err(derr)?;
+                    ctx.register_table(raw.as_str(), crate::provider::lance_provider(ds))
+                        .map_err(derr)?;
                 }
                 None => {
                     let empty = empty_system_table(name)?;
@@ -294,10 +286,10 @@ impl SqlEngine {
             ) {
                 (Some(e), Some(t)) => {
                     let e = ctx
-                        .read_table(Arc::new(LanceTableProvider::new(Arc::new(e), false, false)))
+                        .read_table(crate::provider::lance_provider(e))
                         .map_err(derr)?;
                     let t = ctx
-                        .read_table(Arc::new(LanceTableProvider::new(Arc::new(t), false, false)))
+                        .read_table(crate::provider::lance_provider(t))
                         .map_err(derr)?;
                     let t = t
                         .select(vec![
@@ -572,11 +564,7 @@ fn register_dataset(
     rows: Option<u64>,
 ) -> Result<()> {
     let mut df = ctx
-        .read_table(Arc::new(LanceTableProvider::new(
-            Arc::new(ds.clone()),
-            false,
-            false,
-        )))
+        .read_table(crate::provider::lance_provider(ds.clone()))
         .map_err(derr)?;
     if let Some(ids) = only {
         df = df

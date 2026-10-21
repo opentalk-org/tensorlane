@@ -1,6 +1,7 @@
 import importlib
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -25,6 +26,8 @@ def module(tmp_path, monkeypatch):
 
     def write(source: str):
         (tmp_path / f"{name}.py").write_text(textwrap.dedent(source))
+        # A rewrite within the same second and of the same size would reload stale bytecode.
+        shutil.rmtree(tmp_path / "__pycache__", ignore_errors=True)
         importlib.invalidate_caches()
         if name in sys.modules:
             return importlib.reload(sys.modules[name])

@@ -13,6 +13,7 @@ from typing import Any
 
 from fieldgraph.cache.keys import blake3_hex, reached, value_hash
 from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, capture
+from fieldgraph.tables import codec
 
 _STREAM_ORIGINS = {
     collections.abc.Iterator,
@@ -142,6 +143,9 @@ class Op:
             p.name for p in params if p.name in stream or _is_stream_annotation(hints.get(p.name))
         ]
         self._is_generator = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
+        self._yield_schema = (
+            codec.declared_schema(_yielded_type(hints.get("return"))) if self._is_generator else None
+        )
         self._is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
         if batch is not None and (self._is_generator or self._streams):
             raise ValueError(f"op {self.name!r}: batch= is for 1→1 ops only (no yield, no stream parameters)")
@@ -231,6 +235,7 @@ class Op:
                 for p in self._params
             ],
             "init_values": [{"param": k, "node": v._node.id} for k, v in self._init_values.items()],
+            "yield_schema": self._yield_schema,
             "options": {
                 "batch": self._batch._spec() if self._batch else None,
                 "by": self._by,
@@ -473,6 +478,14 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     call.__fg_graph__ = fn.__qualname__  # type: ignore[attr-defined]
     return call
+
+
+def _yielded_type(ret: Any) -> Any:
+    """`T` of a generator annotated `Iterator[T]`, `Iterable[T]` or `Generator[T, ...]`."""
+    if typing.get_origin(ret) in _STREAM_ORIGINS:
+        args = typing.get_args(ret)
+        return args[0] if args else None
+    return None
 
 
 def _tables_in(v: Any) -> Iterator[Table]:

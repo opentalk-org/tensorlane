@@ -1,8 +1,10 @@
 """Python values <-> Arrow columns.
 
 Dataclasses become structs (field metadata `fg.class` names the class), `Path`s become blob
-hashes (`fg.blob`), dicts become structs over the union of their keys, lists become Arrow
-lists, and anything else is pickled into a binary column (`fg.pickle`). Decoding rebuilds the
+hashes (`fg.blob`), dicts become structs over the union of their keys (a dataclass field
+annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg.map`), lists
+become Arrow lists, and anything else is pickled into a binary column (`fg.pickle`). Fields
+that are None in every row take their type from the dataclass annotations. Decoding rebuilds the
 values from that metadata, so a worker receives the objects its function returned upstream.
 """
 
@@ -11,6 +13,8 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import pathlib
+import types
+import typing
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -20,6 +24,7 @@ import pyarrow as pa
 CLASS = b"fg.class"
 BLOB = b"fg.blob"
 PICKLE = b"fg.pickle"
+MAP = b"fg.map"
 
 _INT64 = (-(2**63), 2**63 - 1)
 
@@ -64,9 +69,10 @@ def _kind(v: Any) -> _Kind:
     if isinstance(v, pathlib.PurePath):
         return _Kind("path")
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        hints = _class_hints(type(v))
         return _Kind(
             "struct",
-            {f.name: _kind(getattr(v, f.name)) for f in dataclasses.fields(v)},
+            {f.name: _hinted(getattr(v, f.name), hints.get(f.name, _NULL)) for f in dataclasses.fields(v)},
             cls=class_name(type(v)),
         )
     if isinstance(v, Mapping) and all(isinstance(k, str) for k in v):
@@ -84,6 +90,76 @@ def _kind(v: Any) -> _Kind:
     return _PICKLE
 
 
+_SIMPLE = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
+_hints: dict[type, dict[str, _Kind]] = {}
+
+
+def _hint(tp: Any, depth: int = 0) -> _Kind:
+    """The kind an annotation promises, so a field that is None in every row still has its
+    column type (a dataclass declares its columns). Unknown annotations give no hint."""
+    if depth > 8:
+        return _NULL
+    if tp in _SIMPLE:
+        return _Kind(_SIMPLE[tp])
+    if isinstance(tp, type) and issubclass(tp, pathlib.PurePath):
+        return _Kind("path")
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        return _Kind(
+            "struct",
+            {n: k for n, k in _class_hints(tp, depth + 1).items()},
+            cls=class_name(tp),
+        )
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin in (typing.Union, types.UnionType):
+        rest = [a for a in args if a is not type(None)]
+        return _hint(rest[0], depth + 1) if len(rest) == 1 else _NULL
+    if origin in (list, tuple) and args:
+        return _Kind("list", elem=_hint(args[0], depth + 1))
+    if origin is dict and args and args[0] is str:
+        return _Kind("map", elem=_hint(args[1], depth + 1) if len(args) > 1 else _NULL)
+    return _NULL
+
+
+def _hinted(v: Any, hint: _Kind) -> _Kind:
+    """The kind of a field value, given its annotation: a `dict[str, X]` field is a map."""
+    if v is None:
+        return hint
+    if hint.tag == "map" and isinstance(v, Mapping):
+        elem = hint.elem or _NULL
+        for x in v.values():
+            elem = _merge(elem, _kind(x))
+        return _Kind("map", elem=elem)
+    return _kind(v)
+
+
+def _class_hints(cls: type, depth: int = 0) -> dict[str, _Kind]:
+    if cls not in _hints:
+        try:
+            annotations = typing.get_type_hints(cls)
+        except Exception:  # noqa: BLE001 - unresolvable forward references give no hints
+            annotations = {}
+        _hints[cls] = {f.name: _hint(annotations.get(f.name), depth) for f in dataclasses.fields(cls)}
+    return _hints[cls]
+
+
+def declared_schema(cls: Any) -> str | None:
+    """The columns a yielded dataclass type declares, as a hex Arrow IPC schema (the node
+    runtime gives an empty output table these columns); `None` for other types."""
+    if not (isinstance(cls, type) and dataclasses.is_dataclass(cls)):
+        return None
+    fields = [_field(n, k) for n, k in _class_hints(cls).items() if k.tag != "null"]
+    return pa.schema(fields).serialize().to_pybytes().hex()
+
+
+def record_hints(type_name: str) -> dict[str, _Kind]:
+    """Column kinds of the records of one yielded type (`as_record`), from its annotations."""
+    try:
+        cls = _load_class(type_name)
+    except Exception:  # noqa: BLE001 - dict yields and unknown types give no hints
+        return {}
+    return _class_hints(cls) if isinstance(cls, type) and dataclasses.is_dataclass(cls) else {}
+
+
 def _merge(a: _Kind, b: _Kind) -> _Kind:
     if a.tag == "null":
         return b
@@ -95,8 +171,8 @@ def _merge(a: _Kind, b: _Kind) -> _Kind:
             for k, v in (b.fields or {}).items():
                 fields[k] = _merge(fields[k], v) if k in fields else v
             return _Kind("struct", fields, cls=a.cls if a.cls == b.cls else None)
-        if a.tag == "list":
-            return _Kind("list", elem=_merge(a.elem or _NULL, b.elem or _NULL))
+        if a.tag in ("list", "map"):
+            return _Kind(a.tag, elem=_merge(a.elem or _NULL, b.elem or _NULL))
         return a
     if {a.tag, b.tag} <= {"int", "float"}:
         return _Kind("float")
@@ -128,6 +204,11 @@ def _field(name: str, k: _Kind) -> pa.Field:
             meta[CLASS] = k.cls.encode()
     elif k.tag == "list":
         t = pa.list_(_field("item", k.elem or _NULL))
+    elif k.tag == "map":
+        # Stored as list<struct<key, value>> (every reader handles that layout).
+        value = _field("value", k.elem or _Kind("str"))
+        t = pa.list_(pa.field("item", pa.struct([pa.field("key", pa.string(), nullable=False), value])))
+        meta[MAP] = b"1"
     else:
         t = pa.binary()
         meta[PICKLE] = b"1"
@@ -154,16 +235,19 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
         return {n: _to_arrow_value(get(n), fk, put_blob) for n, fk in (k.fields or {}).items()}
     if tag == "list":
         return [_to_arrow_value(x, k.elem or _NULL, put_blob) for x in v]
+    if tag == "map":
+        elem = k.elem or _Kind("str")
+        return [{"key": str(n), "value": _to_arrow_value(x, elem, put_blob)} for n, x in v.items()]
     return v
 
 
 def encode(
-    name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str]
+    name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str], hint: _Kind = _NULL
 ) -> tuple[pa.Field, pa.Array]:
-    """One column from Python values."""
-    k = _NULL
+    """One column from Python values (`hint`: the kind annotations promise)."""
+    k = hint
     for v in values:
-        k = _merge(k, _kind(v))
+        k = _merge(k, _hinted(v, hint))
     f = _field(name, k)
     arr = pa.array([_to_arrow_value(v, k, put_blob) for v in values], type=f.type)
     return f, arr
@@ -173,9 +257,10 @@ def encode_records(
     records: list[Mapping[str, Any]],
     put_blob: Callable[[pathlib.Path], str],
     first: dict[str, pa.Array] | None = None,
+    hints: Mapping[str, _Kind] | None = None,
 ) -> pa.RecordBatch:
     """A batch whose columns are the union of the records' keys (`first`: ready-made leading
-    columns of the same length)."""
+    columns of the same length; `hints`: column kinds from the records' annotations)."""
     names: list[str] = []
     seen: set[str] = set()
     for r in records:
@@ -191,7 +276,7 @@ def encode_records(
     for n in names:
         if first and n in first:
             continue
-        f, a = encode(n, [r.get(n) for r in records], put_blob)
+        f, a = encode(n, [r.get(n) for r in records], put_blob, (hints or {}).get(n, _NULL))
         fields.append(f)
         arrays.append(a)
     if not fields:
@@ -235,6 +320,9 @@ def _rebuild(v: Any, f: pa.Field, blob_path: Callable[[str], str]) -> Any:
     if BLOB in meta:
         return pathlib.Path(blob_path(v))
     t = f.type
+    if MAP in meta:
+        value = t.value_type.field("value")
+        return {e["key"]: _rebuild(e["value"], value, blob_path) for e in v}
     if pa.types.is_struct(t):
         d = {
             t.field(i).name: _rebuild(v.get(t.field(i).name), t.field(i), blob_path)
@@ -242,8 +330,16 @@ def _rebuild(v: Any, f: pa.Field, blob_path: Callable[[str], str]) -> Any:
         }
         cls = _load_class(meta[CLASS].decode()) if CLASS in meta else None
         if cls is not None and dataclasses.is_dataclass(cls):
-            names = {x.name for x in dataclasses.fields(cls) if x.init}
-            obj = cls(**{k: x for k, x in d.items() if k in names})
+            fs = [x for x in dataclasses.fields(cls) if x.init]
+            # Storage drops fields that were None in every row of a commit: they read as None.
+            missing = {
+                x.name: None
+                for x in fs
+                if x.name not in d
+                and x.default is dataclasses.MISSING
+                and x.default_factory is dataclasses.MISSING
+            }
+            obj = cls(**{k: x for k, x in d.items() if k in {x.name for x in fs}}, **missing)
             return obj
         return d
     if pa.types.is_list(t) or pa.types.is_large_list(t):
@@ -252,7 +348,9 @@ def _rebuild(v: Any, f: pa.Field, blob_path: Callable[[str], str]) -> Any:
 
 
 def _needs_rebuild(f: pa.Field) -> bool:
-    if f.metadata and (PICKLE in f.metadata or BLOB in f.metadata or CLASS in f.metadata):
+    if f.metadata and (
+        PICKLE in f.metadata or BLOB in f.metadata or CLASS in f.metadata or MAP in f.metadata
+    ):
         return True
     t = f.type
     if pa.types.is_struct(t):

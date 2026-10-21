@@ -325,7 +325,8 @@ def base_call():
 # committed ones and stream immediately.
 RUNS = {
     "all":        lambda: [recordings, classifiers["voice"], parts, g2p_model, tts["train"],
-                           tts_model, tts_ckpts.eval, asr_model, asr_ckpts.eval, asr_export],
+                           tts_model, tts_ckpts.eval, asr_model, asr_ckpts.eval, best_asr,
+                           asr_export],
     "classifiers": lambda: [classifiers["voice"]],     # stage 2 only (one graph: both trainers)
     # a) process only the new audio, then retrain on all of tts_train
     "new-audio":  lambda: [recordings, parts, tts["train"], tts_model],

@@ -320,6 +320,18 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
+            // `t.of(T)` tables are projections of a call's yields: running the call fills them.
+            if let NodeKind::Call { .. } = &node.kind
+                && let Some(out) = self.table_of(&id)
+            {
+                for n in self.nodes.values() {
+                    if matches!(&n.kind, NodeKind::Of { table, .. } if table == out)
+                        && listed.insert(n.id.clone())
+                    {
+                        frontier.push(n.id.clone());
+                    }
+                }
+            }
             for input in self.inputs(node) {
                 for c in &input.columns {
                     if let Some(cn) = self.column_node(&input.table, c) {

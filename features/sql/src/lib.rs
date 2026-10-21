@@ -5,6 +5,7 @@ mod classify;
 mod current;
 mod engine;
 mod external;
+mod provider;
 mod rewrite;
 
 pub use classify::{Arm, ViewShape, classify};

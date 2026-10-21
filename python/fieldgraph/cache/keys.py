@@ -315,7 +315,9 @@ class _Walker:
             v = scope[root]
             label = ".".join(chain)
             for part in chain[1:]:
-                if isinstance(v, types.ModuleType) and _module_kind(v) == "package":
+                # Names inside packages, the stdlib and builtins are not project code: the
+                # package version covers them, and their state (os.environ) is not hashed.
+                if isinstance(v, types.ModuleType) and _module_kind(v) != "project":
                     break
                 nxt = getattr(v, part, None) if isinstance(v, types.ModuleType | type) else None
                 if nxt is None:
@@ -347,6 +349,16 @@ def _local_names(obj: Any) -> set[str]:
     return set(code.co_varnames) | set(code.co_cellvars)
 
 
+_CODE = (
+    types.FunctionType,
+    type,
+    types.MethodType,
+    functools.partial,
+    types.BuiltinFunctionType,
+    types.BuiltinMethodType,
+)
+
+
 def value_hash(v: Any, walker: _Walker | None = None) -> str:
     """Hash of an argument or constant by value. Paths by content; callables by code."""
     if v is None or isinstance(v, bool | int | float | str | bytes):
@@ -371,9 +383,17 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
         return blake3_hex(
             (f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode()
         )
-    if callable(v):
+    if isinstance(v, _CODE):
         r = reached(v, getattr(v, "__qualname__", repr(v)))
         return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
+    if callable(v):
+        # An instance with __call__ (also typing aliases): its class's code plus its state.
+        r = reached(type(v), type(v).__qualname__)
+        try:
+            state = blake3_hex(cloudpickle.dumps(v))
+        except Exception as e:
+            raise TypeError(f"a {type(v).__name__} value cannot be hashed by value ({e})") from None
+        return blake3_hex(f"obj:{r.code_hash}:{sorted(r.packages.items())}:{state}".encode())
     try:
         return blake3_hex(cloudpickle.dumps(v))
     except Exception as e:

@@ -153,7 +153,8 @@ pub fn align_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<Record
                 None => Ok(null_column(f.data_type(), n)),
                 Some(c) => {
                     let new = batch.schema().field_with_name(f.name()).unwrap().clone();
-                    if unify(c.data_type(), f.data_type()).as_ref() != Some(f.data_type()) {
+                    // Stored first: the stored type keeps its nested field metadata.
+                    if unify(f.data_type(), c.data_type()).as_ref() != Some(f.data_type()) {
                         return Err(mismatch(&new, f));
                     }
                     cast_unified(c, f.data_type())

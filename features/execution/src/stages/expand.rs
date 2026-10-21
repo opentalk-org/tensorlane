@@ -104,7 +104,7 @@ impl ExpandStage {
             sink.flush().await?;
         }
         ctx.sink(&format!("cache:{}", self.op.name)).flush().await?;
-        Ok(())
+        super::yields::ensure_declared(&ctx, &self.table, &self.op).await
     }
 
     /// Children of parents deleted from a live input; returns their `_id`s.

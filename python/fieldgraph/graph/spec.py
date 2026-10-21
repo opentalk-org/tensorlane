@@ -154,6 +154,10 @@ class Builder:
                 "args": args,
                 "row_table": row_table,
             }
+            # Named `t.of(T)` tables of this call's yields: running the call fills them.
+            for t in list(self.project._all_tables()):
+                if isinstance(t._node, OfNode) and t._node.base._node is node:
+                    self.add_table(t)
         elif isinstance(node, ViewNode):
             for t in node.inputs:
                 if t.startswith("fg."):

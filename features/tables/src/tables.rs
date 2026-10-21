@@ -10,6 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::dataset::refs::Ref;
+use lance::dataset::scanner::MaterializationStyle;
 use lance::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
@@ -204,7 +205,7 @@ impl Tables {
             }
             Some(mut ds) => {
                 for b in &batches {
-                    Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
+                    Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
                 }
                 let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
                 let aligned = batches
@@ -302,6 +303,24 @@ impl Tables {
         Ok(())
     }
 
+    /// Create `table` with no rows and `schema` (system columns first), unless it exists.
+    pub async fn create_empty(&self, table: &str, schema: SchemaRef) -> Result<()> {
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        if self.latest(table).await?.is_some() {
+            return Ok(());
+        }
+        let reader = RecordBatchIterator::new(std::iter::empty(), schema);
+        let params = WriteParams {
+            mode: WriteMode::Create,
+            ..write_params()
+        };
+        Dataset::write(reader, self.uri(table).as_str(), Some(params))
+            .await
+            .map_err(lerr)?;
+        Ok(())
+    }
+
     /// Write computed cells of existing rows (a partial-schema update by `_id`; rows that do
     /// not exist are ignored). Returns the new Lance version.
     pub async fn write_cells(&self, table: &str, writes: Vec<CellWrite>) -> Result<Option<u64>> {
@@ -367,7 +386,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
+            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -405,7 +424,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            Box::pin(add_missing_columns(&mut ds, &b.schema())).await?;
+            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -496,6 +515,9 @@ impl Tables {
         }
         if let Some(f) = filter {
             sc.filter(f).map_err(lerr)?;
+            // Lance's default mixes early and late columns, which loses nested field
+            // metadata of added columns and fails the scan.
+            sc.materialization_style(MaterializationStyle::AllLate);
         }
         sc.batch_size(batch_rows);
         let stream = sc.try_into_stream().await.map_err(lerr)?;
@@ -520,6 +542,9 @@ impl Tables {
         }
         if let Some(f) = filter {
             sc.filter(f).map_err(lerr)?;
+            // Lance's default mixes early and late columns, which loses nested field
+            // metadata of added columns and fails the scan.
+            sc.materialization_style(MaterializationStyle::AllLate);
         }
         sc.batch_size(batch_rows);
         sc.try_into_stream().await.map_err(lerr)
@@ -764,16 +789,89 @@ fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
     take_rows(b, &keep)
 }
 
-/// Columns whose type is Null carry no information; Lance cannot store them, and a reader
-/// sees them as NULL anyway.
+/// Columns and struct fields whose type is Null carry no information; Lance cannot store
+/// them, and a reader sees them as NULL anyway. Lists of Null (only empty or null lists so
+/// far) become lists of Utf8, so an empty list stays empty.
 fn drop_null_columns(b: &RecordBatch) -> RecordBatch {
-    let keep: Vec<usize> = (0..b.num_columns())
-        .filter(|&i| b.schema().field(i).data_type() != &DataType::Null)
-        .collect();
-    if keep.len() == b.num_columns() {
-        b.clone()
-    } else {
-        b.project(&keep).expect("projection of existing columns")
+    let schema = b.schema();
+    let mut fields = Vec::new();
+    let mut cols = Vec::new();
+    for (f, a) in schema.fields().iter().zip(b.columns()) {
+        if let Some((nf, na)) = without_nulls(f, a) {
+            fields.push(nf);
+            cols.push(na);
+        }
+    }
+    if fields.len() == b.num_columns()
+        && fields
+            .iter()
+            .zip(schema.fields())
+            .all(|(a, b)| a == b.as_ref())
+    {
+        return b.clone();
+    }
+    let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    RecordBatch::try_new_with_options(
+        schema,
+        cols,
+        &arrow::array::RecordBatchOptions::new().with_row_count(Some(b.num_rows())),
+    )
+    .expect("same columns without their Null parts")
+}
+
+fn without_nulls(f: &Field, a: &ArrayRef) -> Option<(Field, ArrayRef)> {
+    match f.data_type() {
+        DataType::Null => None,
+        DataType::Struct(_) => {
+            let s = a.as_any().downcast_ref::<arrow::array::StructArray>()?;
+            let (fs, cs, nulls) = s.clone().into_parts();
+            let kept: Vec<(Field, ArrayRef)> = fs
+                .iter()
+                .zip(cs.iter())
+                .filter_map(|(cf, ca)| without_nulls(cf, ca))
+                .collect();
+            if kept.is_empty() {
+                return None;
+            }
+            let (nfs, ncs): (Vec<Field>, Vec<ArrayRef>) = kept.into_iter().unzip();
+            let arr = arrow::array::StructArray::try_new(nfs.clone().into(), ncs, nulls).ok()?;
+            Some((
+                f.clone().with_data_type(DataType::Struct(nfs.into())),
+                Arc::new(arr) as ArrayRef,
+            ))
+        }
+        DataType::List(inner) => {
+            let l = a.as_any().downcast_ref::<arrow::array::ListArray>()?;
+            let target = match inner.data_type() {
+                DataType::Null => Some(inner.as_ref().clone().with_data_type(DataType::Utf8)),
+                DataType::Struct(_) | DataType::List(_) => {
+                    without_nulls(inner, l.values()).map(|(nf, _)| nf)
+                }
+                _ => return Some((f.clone(), a.clone())),
+            };
+            let Some(target) = target else {
+                return None;
+            };
+            if &target == inner.as_ref() {
+                return Some((f.clone(), a.clone()));
+            }
+            let values = match inner.data_type() {
+                DataType::Null => arrow::compute::cast(l.values(), &DataType::Utf8).ok()?,
+                _ => without_nulls(inner, l.values())?.1,
+            };
+            let arr = arrow::array::ListArray::try_new(
+                Arc::new(target.clone()),
+                l.offsets().clone(),
+                values,
+                l.nulls().cloned(),
+            )
+            .ok()?;
+            Some((
+                f.clone().with_data_type(DataType::List(Arc::new(target))),
+                Arc::new(arr) as ArrayRef,
+            ))
+        }
+        _ => Some((f.clone(), a.clone())),
     }
 }
 
@@ -902,6 +1000,117 @@ mod tests {
             &user,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn null_fields_inside_structs_and_lists_are_stored() {
+        use arrow::array::{ListArray, NullArray, StructArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        // A yield table mixing two types: the struct is NULL in one row, and one of its
+        // fields is None in every row (type Null).
+        let fields = vec![
+            Field::new("step", DataType::Int64, true),
+            Field::new("state", DataType::Null, true),
+        ];
+        let model = StructArray::try_new(
+            fields.into(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), None])) as ArrayRef,
+                Arc::new(NullArray::new(2)),
+            ],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let empty = ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            OffsetBuffer::new(vec![0, 0, 0].into()),
+            Arc::new(NullArray::new(0)),
+            None,
+        )
+        .unwrap();
+        let user = RecordBatch::try_from_iter([
+            ("model", Arc::new(model) as ArrayRef),
+            ("words", Arc::new(empty) as ArrayRef),
+        ])
+        .unwrap();
+        let b = with_system_columns(
+            SystemColumns {
+                ids: vec!["a".into(), "b".into()],
+                positions: vec![vec![0], vec![1]],
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap();
+        t.upsert_rows("y", vec![b]).await.unwrap().unwrap();
+        let ds = t.latest("y").await.unwrap().unwrap();
+        let schema = Schema::from(ds.schema());
+        assert_eq!(
+            schema.field_with_name("model").unwrap().data_type(),
+            &DataType::Struct(vec![Field::new("step", DataType::Int64, true)].into())
+        );
+        let words = t
+            .scan(&ds, Some(&["words".to_string()]), None, 64)
+            .await
+            .unwrap();
+        let l = words[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .unwrap();
+        assert_eq!((l.len(), l.value_length(0), l.null_count()), (2, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_struct_gains_fields_between_commits() {
+        use arrow::array::StructArray;
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let batch = |id: &str, key: &str| {
+            let extra = StructArray::try_new(
+                vec![Field::new(key, DataType::Utf8, true)].into(),
+                vec![Arc::new(StringArray::from(vec![key])) as ArrayRef],
+                None,
+            )
+            .unwrap();
+            let user =
+                RecordBatch::try_from_iter([("extra", Arc::new(extra) as ArrayRef)]).unwrap();
+            with_system_columns(
+                SystemColumns {
+                    ids: vec![id.into()],
+                    positions: vec![vec![0]],
+                    job: Some("job-1".into()),
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        t.upsert_rows("s", vec![batch("a", "x")]).await.unwrap();
+        t.upsert_rows("s", vec![batch("b", "y")]).await.unwrap();
+        let ds = t.latest("s").await.unwrap().unwrap();
+        let DataType::Struct(fs) = Schema::from(ds.schema())
+            .field_with_name("extra")
+            .unwrap()
+            .data_type()
+            .clone()
+        else {
+            panic!("extra is a struct")
+        };
+        let names: Vec<&str> = fs.iter().map(|f| f.name().as_str()).collect();
+        assert_eq!(names, ["x", "y"]);
+        assert_eq!(ds.count_rows(None).await.unwrap(), 2);
     }
 
     #[tokio::test]

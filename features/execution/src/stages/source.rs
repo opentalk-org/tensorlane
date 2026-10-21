@@ -219,6 +219,7 @@ impl SourceStage {
             .await?;
             sink.flush().await?;
         }
+        super::yields::ensure_declared(ctx, &self.table, &self.op).await?;
         let status = if stopped_early {
             CallStatus::Partial
         } else {

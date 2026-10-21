@@ -46,6 +46,10 @@ pub struct OpSpec {
     /// `init` arguments that are Values: resolved before the process loads (§3.1).
     #[serde(default)]
     pub init_values: Vec<InitValue>,
+    /// Columns the yielded type declares (hex Arrow IPC schema): an output table that gets
+    /// no rows still has them.
+    #[serde(default)]
+    pub yield_schema: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

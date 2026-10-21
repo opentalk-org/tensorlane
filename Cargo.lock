@@ -2611,6 +2611,7 @@ name = "fg-sql"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "async-trait",
  "blake3",
  "bytes",
  "datafusion",

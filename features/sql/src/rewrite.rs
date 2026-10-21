@@ -147,8 +147,21 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
             let d = skip_ws(&toks, c + 1);
             let is_version = matches!(toks.get(a), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("version"));
             if is_version && is_kw(toks.get(b), Keyword::AS) && is_kw(toks.get(c), Keyword::OF) {
+                let mut end = d;
                 let version = match toks.get(d) {
                     Some(Token::SingleQuotedString(s)) => VersionRef::Id(s.clone()),
+                    // An unbound `:param` (a view's definition, before its params are bound).
+                    Some(Token::Colon) => match toks.get(d + 1) {
+                        Some(Token::Word(w)) => {
+                            end = d + 1;
+                            VersionRef::Id(format!(":{}", w.value))
+                        }
+                        other => {
+                            return Err(Error::Sql(format!(
+                                "FOR VERSION AS OF : needs a parameter name, got {other:?}"
+                            )));
+                        }
+                    },
                     Some(Token::Number(n, _)) => VersionRef::Snapshot(
                         n.parse()
                             .map_err(|_| Error::Sql(format!("bad snapshot {n}")))?,
@@ -181,9 +194,18 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
                 }
                 out.push(format!("\"{}\"", versioned_name(&table, &version)));
                 found.push((table, version));
-                i = d + 1;
+                i = end + 1;
                 continue;
             }
+        }
+        // `x[1].f` (a field of a list element) is `x[1]['f']` in DataFusion.
+        if matches!(toks[i], Token::Period)
+            && out.last().is_some_and(|s| s == "]")
+            && let Some(Token::Word(w)) = toks.get(i + 1)
+        {
+            out.push(format!("['{}']", w.value.replace('\'', "''")));
+            i += 2;
+            continue;
         }
         out.push(token_sql(&toks[i]));
         i += 1;
@@ -329,6 +351,25 @@ mod tests {
             found,
             vec![("parquet./p".to_string(), VersionRef::Snapshot(3))]
         );
+    }
+
+    #[test]
+    fn field_of_a_list_element() {
+        let (sql, _) =
+            rewrite_versions("SELECT * FROM t ORDER BY eval.metrics[1].value ASC LIMIT 1").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM t ORDER BY eval.metrics[1]['value'] ASC LIMIT 1"
+        );
+    }
+
+    #[test]
+    fn finds_inputs_of_a_version_bound_by_a_param() {
+        let found = referenced_tables(
+            "SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)",
+        )
+        .unwrap();
+        assert_eq!(found, vec!["tts_train".to_string()]);
     }
 
     #[test]

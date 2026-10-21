@@ -85,6 +85,48 @@ def dyn(name: str) -> int:
     assert any("getattr" in str(x.message) for x in w)
 
 
+def test_typing_aliases_and_callable_objects_in_reached_code(module):
+    code = """
+from typing import Iterator
+
+
+class Scale:
+    def __init__(self, k):
+        self.k = k
+
+    def __call__(self, x):
+        return x * self.k
+
+
+SCALE = Scale({k})
+
+
+def parts(text: str) -> Iterator[dict]:
+    for i, s in enumerate(text.split(".")):
+        yield {{"id": i, "n": SCALE(len(s))}}
+"""
+    a = fg.op(module(code.format(k=2)).parts, name="parts_a")
+    b = fg.op(module(code.format(k=2)).parts, name="parts_b")
+    c = fg.op(module(code.format(k=3)).parts, name="parts_c")
+    assert a._op_key == b._op_key
+    assert c._op_key != a._op_key
+
+
+def test_environment_and_stdlib_state_stay_out_of_the_key(module, monkeypatch):
+    m = module("""
+import os
+
+
+def path_of(name: str) -> str:
+    return os.environ.get("FG_TEST_ROOT", "/") + os.path.sep + name
+""")
+    a = fg.op(m.path_of, name="path_a")
+    monkeypatch.setenv("FG_TEST_ROOT", "/elsewhere")
+    monkeypatch.setenv("FG_UNRELATED", "changed")
+    b = fg.op(m.path_of, name="path_b")
+    assert a._op_key == b._op_key
+
+
 def test_packages_enter_the_key(module):
     m = module("""
 import pyarrow

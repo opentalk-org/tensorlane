@@ -294,10 +294,13 @@ impl StreamStage {
                 set.abort_all();
             }
         }
-        if let Some(t) = &this.table
-            && ctx.has_sink(t)
-        {
-            ctx.sink(t).flush().await?;
+        if let Some(t) = &this.table {
+            if ctx.has_sink(t) {
+                ctx.sink(t).flush().await?;
+            }
+            if first.is_none() && this.stored() {
+                super::yields::ensure_declared(&ctx, t, &this.op).await?;
+            }
         }
         ctx.call_finished(&this.node.id, first.is_none());
         match first {
