@@ -12,7 +12,10 @@ use fg_tables::Tables;
 use futures::TryStreamExt;
 
 #[derive(Parser)]
-#[command(name = "fg", about = "Fieldgraph: streaming dataflow over ordered, versioned tables")]
+#[command(
+    name = "fg",
+    about = "Fieldgraph: streaming dataflow over ordered, versioned tables"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -94,12 +97,25 @@ async fn local_project() -> Result<(Store, Catalog)> {
     let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the project name")?;
     let store = match std::env::var("FG_STORE") {
         Ok(s) => s,
-        Err(_) => format!("{}/.fieldgraph/{project}", std::env::var("HOME").context("HOME is not set")?),
+        Err(_) => format!(
+            "{}/.fieldgraph/{project}",
+            std::env::var("HOME").context("HOME is not set")?
+        ),
     };
-    let cache = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/fieldgraph").join(&project);
+    let cache = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join(".cache/fieldgraph")
+        .join(&project);
     let store = Store::open(&store, &cache).await?;
-    let dir = store.local_dir().context("fg sql against a remote store needs a cluster")?.to_path_buf();
-    let catalog = Catalog::open(&format!("sqlite://{}", dir.join("_catalog.sqlite").display()), &project, store.uri()).await?;
+    let dir = store
+        .local_dir()
+        .context("fg sql against a remote store needs a cluster")?
+        .to_path_buf();
+    let catalog = Catalog::open(
+        &format!("sqlite://{}", dir.join("_catalog.sqlite").display()),
+        &project,
+        store.uri(),
+    )
+    .await?;
     Ok((store, catalog))
 }
 
@@ -110,14 +126,22 @@ async fn main() -> Result<()> {
         Command::Sql { query } => {
             let (store, catalog) = local_project().await?;
             let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog);
-            let batches: Vec<_> = engine.query(&query, &Params::None, &Snapshot::default()).await?.try_collect().await?;
+            let batches: Vec<_> = engine
+                .query(&query, &Params::None, &Snapshot::default())
+                .await?
+                .try_collect()
+                .await?;
             println!("{}", arrow::util::pretty::pretty_format_batches(&batches)?);
         }
-        Command::Secret { action: SecretAction::Set { name } } => {
+        Command::Secret {
+            action: SecretAction::Set { name },
+        } => {
             let (_, catalog) = local_project().await?;
             let mut value = String::new();
             std::io::stdin().read_line(&mut value)?;
-            catalog.set_secret(&name, value.trim_end_matches(['\n', '\r'])).await?;
+            catalog
+                .set_secret(&name, value.trim_end_matches(['\n', '\r']))
+                .await?;
         }
         Command::Server { .. } => bail!("fg server is not implemented yet"),
         Command::Node { .. } => bail!("fg node is not implemented yet"),
