@@ -1,5 +1,4 @@
 import importlib
-import json
 import os
 import pathlib
 import shutil
@@ -16,8 +15,27 @@ import pytest
 
 import fieldgraph as fg
 
-
 MODES = os.environ.get("FG_TEST_MODES", "tm,lc").split(",")
+
+
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers",
+        "in_process(reason): the test observes this process (counters in its memory, its "
+        "environment, objects that cannot leave it), so it runs in test mode only",
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    """Tests marked `in_process` run in test mode only; their cluster variant is deselected
+    (the behavior they check has a cluster counterpart in test_workers.py)."""
+    keep, drop = [], []
+    for item in items:
+        mode = getattr(getattr(item, "callspec", None), "params", {}).get("p")
+        (drop if mode == "lc" and item.get_closest_marker("in_process") else keep).append(item)
+    if drop:
+        config.hook.pytest_deselected(items=drop)
+        items[:] = keep
 
 
 @pytest.fixture(scope="session")
@@ -171,5 +189,3 @@ class Cluster:
     def close(self):
         for p in reversed(self.procs):
             p.kill()
-
-

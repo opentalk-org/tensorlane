@@ -28,6 +28,7 @@ def test_for_version_as_of_a_job(p):
     assert rows(p, "SELECT _id FROM t FOR VERSION AS OF :j", {"j": j1.id}) == [{"_id": "a"}]
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
 def test_version_of_a_running_job_is_an_error(p):
     import threading
 
@@ -172,6 +173,7 @@ def noted(x: int) -> int:
     return x * 10
 
 
+@pytest.mark.in_process("records call order in this process")
 def test_row_local_views_stream(p):
     SEEN.clear()
     src = p.table("src", PRODUCE(n=4 * 256))
@@ -200,6 +202,7 @@ def split_words(x: int) -> Iterator[dict]:
     yield {"word": str(x)}
 
 
+@pytest.mark.in_process("records call order in this process")
 def test_parent_joins_between_live_inputs_stream(p):
     SEEN.clear()
     docs = p.table("docs", PRODUCE(n=3 * 256))
@@ -298,6 +301,7 @@ def counted_text(s: str) -> int:
     return len(s)
 
 
+@pytest.mark.in_process("records calls in this process")
 def test_row_local_views_flow_only_changed_rows(p):
     COUNT.clear()
     t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(50)])
@@ -320,6 +324,7 @@ def test_row_local_views_flow_only_changed_rows(p):
     assert len(rows(p, "SELECT _id FROM pos")) == 54
 
 
+@pytest.mark.in_process("records calls in this process")
 def test_lookup_joins_rejoin_only_changed_ids(p):
     COUNT.clear()
     p.table("events", [{"id": f"e{i}", "user": f"u{i % 100}"} for i in range(5000)])
@@ -338,6 +343,7 @@ def test_lookup_joins_rejoin_only_changed_ids(p):
     assert rows(p, "SELECT name FROM named WHERE _id = 'e101'") == [{"name": "renamed u1"}]
 
 
+@pytest.mark.in_process("counts calls in this process")
 def test_set_based_views_recompute_with_early_cutoff(p):
     COUNT.clear()
     t = p.table("t", [{"id": str(i), "g": i % 3, "x": i} for i in range(30)])
@@ -446,6 +452,7 @@ def _iceberg(tmp_path):
     return uri, s1, s2
 
 
+@pytest.mark.in_process("configures the Iceberg catalog in this process's environment")
 def test_iceberg_snapshots(p, tmp_path, monkeypatch):
     uri, s1, s2 = _iceberg(tmp_path)
     monkeypatch.setenv("FG_ICEBERG_CATALOG", uri)
@@ -468,6 +475,7 @@ def test_iceberg_snapshots(p, tmp_path, monkeypatch):
     assert COUNT["n"] == 2, "a new snapshot computes only the new row"
 
 
+@pytest.mark.in_process("configures the external catalog in this process's environment")
 def test_lookup_against_an_external_snapshot_streams(p, tmp_path, monkeypatch):
     uri, s1, _ = _iceberg(tmp_path)
     monkeypatch.setenv("FG_ICEBERG_CATALOG", uri)
@@ -534,6 +542,7 @@ def test_rows_added_after_a_date(p):
     assert rows(p, "SELECT _id FROM recent") == [{"_id": "new:0"}]
 
 
+@pytest.mark.in_process("collects posted alerts in this process")
 def test_cost_report_and_alert_views(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     t["y"] = fg.op(double)(t.x)
@@ -622,6 +631,7 @@ def test_dataclasses_are_structs_and_paths_are_hashes(p, tmp_path):
     assert rows(p, "SELECT transcript FROM texts") == [{"transcript": "text 2"}]
 
 
+@pytest.mark.in_process("sets object-store credentials in this process's environment")
 def test_external_tables_in_an_object_store(p, tmp_path, monkeypatch):
     import io
     import socket

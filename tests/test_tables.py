@@ -263,7 +263,7 @@ def test_storage_layout_and_version_cost(p, tmp_path):
     """Design section 8: computed columns are data files in their rows' fragments; an
     append stores only the new rows; an edit or a recomputed column rewrites only what it
     touches."""
-    path = tmp_path / "store" / "tables" / "nums.lance"
+    path = pathlib.Path(p._runtime.store_uri) / "tables" / "nums.lance"
     t = p.table("nums", [{"id": str(i), "x": i} for i in range(20_000)])
     for k in range(3):
         t.append([{"id": f"a{k}:{i}", "x": i} for i in range(1_000)])

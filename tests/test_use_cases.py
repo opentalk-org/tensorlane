@@ -1,3 +1,5 @@
+import pytest
+
 """docs/architecture.md section 8: each use case's program at toy scale, and its "Then the
 user | recomputes" table, counted by a log of real calls (one line per computation)."""
 
@@ -79,6 +81,7 @@ def decode_clip(video: list[str]) -> list[str]:
 # ── 8.1 Train your own model on your own files ──────────────────────────────────
 
 
+@pytest.mark.in_process("defines a gpu=1 worker; test mode places it, this machine has no GPU")
 def test_8_1_own_model_on_own_files(p, module, tmp_path):
     log = Log(tmp_path / "log.txt")
     lib = module(TRAIN.format(log=str(log.path)) + DECODE.format(log=str(log.path), suffix=""))

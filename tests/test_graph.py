@@ -21,6 +21,7 @@ class Scale:
         return x * self.factor
 
 
+@pytest.mark.in_process("counts __init__ calls in this process")
 def test_class_loads_once_per_process(p):
     INITS.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
@@ -47,6 +48,7 @@ def batched(x: list[int]) -> list[int]:
     return [v + 100 for v in x]
 
 
+@pytest.mark.in_process("records batches in this process")
 def test_batch_receives_lists(p):
     BATCHES.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(10)])
@@ -61,6 +63,7 @@ def costed(x: list[int]) -> list[int]:
     return x
 
 
+@pytest.mark.in_process("records batches in this process")
 def test_batch_cost_packs_by_max_cost(p):
     BATCHES.clear()
     t = p.table("t", [{"id": str(i), "x": c} for i, c in enumerate([5, 1, 9, 2, 3])])
@@ -93,6 +96,7 @@ def uses_secret(x: int, token: str) -> str:
     return f"{x}:{len(token)}"
 
 
+@pytest.mark.in_process("sets the secret in this process's environment")
 def test_secrets_resolve_on_the_worker_and_are_never_stored(p, monkeypatch):
     monkeypatch.setenv("FG_TEST_TOKEN", "s3cr3t-value")
     t = p.table("t", [{"id": "a", "x": 1}])
@@ -152,8 +156,11 @@ def test_unnamed_columns_compute_when_consumed(p):
     assert progress(j2)["plus1"]["cached"] == 1
 
 
-def test_unimplemented_shapes_fail_loudly(p):
-    with pytest.raises(NotImplementedError):
+def test_a_cluster_nobody_serves_fails_loudly(tmp_path, monkeypatch):
+    ca = tmp_path / "ca.pem"
+    ca.write_text("")
+    monkeypatch.setenv("FG_CA", str(ca))
+    with pytest.raises(Exception, match="tls|connecting"):
         fg.project("x", cluster="fg://localhost:1")
 
 
@@ -188,6 +195,7 @@ def by_cost(x: list[int]) -> list[int]:
     return x
 
 
+@pytest.mark.in_process("records calls in this process")
 def test_batch_cost_function_is_called_with_the_row(p):
     BATCHES.clear()
     t = p.table("t", [{"id": str(i), "x": c} for i, c in enumerate([5, 1, 9, 2, 3])])
@@ -202,6 +210,7 @@ def tagged(x: list[str]) -> list[str]:
     return x
 
 
+@pytest.mark.in_process("records batches in this process")
 def test_rows_of_several_tables_share_one_queue(p):
     BATCHES.clear()
     op = fg.op(tagged, batch=fg.Batch(max_items=32, max_wait_ms=2000))
@@ -225,6 +234,7 @@ def fits_five(x: list[int]) -> list[int]:
     return [v * 2 for v in x]
 
 
+@pytest.mark.in_process("records batches in this process")
 def test_out_of_memory_splits_the_batch_in_half(p):
     BATCHES.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(32)])
@@ -266,6 +276,7 @@ def counted(x: list[int]) -> list[int]:
     return x
 
 
+@pytest.mark.in_process("records batches in this process")
 def test_batched_rows_never_go_one_by_one(p):
     CALLS.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
@@ -288,6 +299,7 @@ async def tracked(x: int) -> int:
     return x
 
 
+@pytest.mark.in_process("counts concurrent calls in this process")
 def test_async_concurrency_is_the_limit(p):
     ACTIVE.update(now=0, max=0)
     t = p.table("t", [{"id": str(i), "x": i} for i in range(40)])
@@ -323,6 +335,7 @@ class Model:
         return x * self.factor
 
 
+@pytest.mark.in_process("records __init__ arguments in this process")
 def test_init_values_are_resolved_before_the_class_loads(p):
     INITS.clear()
     trained = p.table("trained", fg.op(fit)(factor=3))
@@ -391,6 +404,7 @@ def norm(x: int) -> int:
     return x * 10
 
 
+@pytest.mark.in_process("counts calls in this process")
 def test_store_false_runs_inside_its_readers(p):
     NORMS.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
@@ -423,6 +437,7 @@ def test_an_unset_secret_fails_naming_it(p, monkeypatch):
     assert "FG_NOT_SET" in errs[0]["message"]
 
 
+@pytest.mark.in_process("the secret is a literal in this file, which a cluster run ships in its code bundle")
 def test_stored_secrets_are_sealed_everywhere(p, monkeypatch, tmp_path):
     monkeypatch.setenv("FG_SECRET_KEY_FILE", str(tmp_path / "keys" / "secret.key"))
     monkeypatch.delenv("FG_STORED", raising=False)
@@ -548,6 +563,7 @@ def prints_secret(x: int, token: str) -> int:
     return x
 
 
+@pytest.mark.in_process("sets the secret in this process's environment")
 def test_printed_secrets_reach_the_logs_as_printed(p, monkeypatch):
     monkeypatch.setenv("FG_PRINTED", "printed-value")
     t = p.table("t", [{"id": "a", "x": 1}])

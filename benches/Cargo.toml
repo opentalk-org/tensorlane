@@ -13,6 +13,10 @@ fg-cache.workspace = true
 fg-catalog.workspace = true
 fg-batching.workspace = true
 fg-testing.workspace = true
+fg-protocol.workspace = true
+fg-transport.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
 arrow.workspace = true
 futures.workspace = true
 lance.workspace = true
@@ -36,6 +40,10 @@ harness = false
 
 [[bench]]
 name = "catalog"
+harness = false
+
+[[bench]]
+name = "transport"
 harness = false
 
 [lints]

@@ -59,6 +59,7 @@ def always_fails(x: int) -> int:
     raise ValueError(f"bad row {x}")
 
 
+@pytest.mark.in_process("counts attempts in this process")
 def test_retries_then_success(p):
     STATE["calls"] = 0
     t = p.table("t", [{"id": "a", "x": 7}])
@@ -209,6 +210,7 @@ def test_two_ops_with_one_name_in_a_run(p):
         p.run(t.y, t.z)
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
 def test_recipe_conflict_between_running_jobs(p):
     import threading
 
@@ -229,6 +231,7 @@ def test_recipe_conflict_between_running_jobs(p):
     j.wait()
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
 def test_cancel(p):
     import threading
 

@@ -7,14 +7,13 @@ import pathlib
 import signal
 import subprocess
 import sys
-import threading
-import time
 import uuid
 
 import pytest
 
 import fieldgraph as fg
 from conftest import FG, Cluster, free_port, rows, wait_for
+
 
 @pytest.fixture
 def cluster(tmp_path):

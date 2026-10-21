@@ -2529,11 +2529,15 @@ dependencies = [
  "fg-cache",
  "fg-catalog",
  "fg-core",
+ "fg-protocol",
  "fg-store",
  "fg-tables",
  "fg-testing",
+ "fg-transport",
  "futures",
  "lance",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 

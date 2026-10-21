@@ -338,10 +338,27 @@ impl NodeHost {
         if home != self.id {
             return Ok(());
         }
+        // Progress goes to the coordinator in order, and all of it before `finished`.
+        let (progress, mut queued) = tokio::sync::mpsc::unbounded_channel::<Report>();
+        let coord = self.coord.clone();
+        tokio::spawn(async move {
+            while let Some(r) = queued.recv().await {
+                match r {
+                    Report::Progress(args) => {
+                        let _ = coord.call("progress", args).await;
+                    }
+                    Report::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        let flush = progress.clone();
         let control: Arc<dyn ControlPlane> = Arc::new(RemoteControl {
             node: self.clone(),
             project: project.clone(),
             job: job.clone(),
+            progress,
         });
         let runtime = NodeRuntime {
             tables: pn.tables.clone(),
@@ -350,6 +367,10 @@ impl NodeHost {
             config: self.opts.config.clone(),
         };
         let r = runtime.run(plan, control).await;
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if flush.send(Report::Flush(done)).is_ok() {
+            let _ = flushed.await;
+        }
         let (status, error) = match &r {
             Ok(()) => ("succeeded", None),
             Err(Error::Cancelled) => ("cancelled", None),
@@ -1057,6 +1078,14 @@ struct RemoteControl {
     node: Arc<NodeHost>,
     project: String,
     job: Arc<JobState>,
+    progress: tokio::sync::mpsc::UnboundedSender<Report>,
+}
+
+/// What a job's progress reporter sends to the coordinator, in order.
+enum Report {
+    Progress(Value),
+    /// Answered once every report queued before it was sent.
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 impl ControlPlane for RemoteControl {
@@ -1111,11 +1140,9 @@ impl ControlPlane for RemoteControl {
     }
 
     fn progress(&self, job_id: &str, op: &str, delta: Progress) {
-        let coord = self.node.coord.clone();
-        let args = json!({"project": self.project, "job": job_id, "op": op, "delta": delta});
-        tokio::spawn(async move {
-            let _ = coord.call("progress", args).await;
-        });
+        let _ = self.progress.send(Report::Progress(
+            json!({"project": self.project, "job": job_id, "op": op, "delta": delta}),
+        ));
     }
 
     fn is_cancelled(&self, _job_id: &str) -> bool {
