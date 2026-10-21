@@ -93,17 +93,8 @@ impl Runtime {
         sql: String,
         params: String,
     ) -> PyResult<()> {
-        let c = self.catalog.clone();
-        block(py, &self.rt, async move {
-            c.ensure_table(&name, "view").await?;
-            c.define_view(&fg_catalog::ViewRow {
-                name,
-                sql,
-                params,
-                stored: false,
-            })
-            .await
-        })
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.define_view(&name, &sql, &params).await })
     }
 
     /// Make an editable table hold exactly these literal rows.

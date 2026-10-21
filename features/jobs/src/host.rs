@@ -86,6 +86,20 @@ impl ProjectHost {
         Ok(())
     }
 
+    /// Record the definition of a view that stores no rows (`store=False`), so `p.sql` can
+    /// compute it when read.
+    pub async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<()> {
+        self.catalog.ensure_table(name, "view").await?;
+        self.catalog
+            .define_view(&fg_catalog::ViewRow {
+                name: name.to_string(),
+                sql: sql.to_string(),
+                params: params.to_string(),
+                stored: false,
+            })
+            .await
+    }
+
     /// Make an editable table hold exactly these literal rows.
     pub async fn sync_literal(
         &self,

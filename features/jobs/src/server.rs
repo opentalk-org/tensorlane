@@ -596,6 +596,15 @@ impl Server {
                 host.declare(arg_str(&args, "table")?).await?;
                 Value::Null
             }
+            "define_view" => {
+                host.define_view(
+                    arg_str(&args, "name")?,
+                    arg_str(&args, "sql")?,
+                    arg_str(&args, "params")?,
+                )
+                .await?;
+                Value::Null
+            }
             "sync_literal" => json!(
                 host.sync_literal(arg_str(&args, "table")?, need_body()?, arg_str(&args, "hash")?)
                     .await?

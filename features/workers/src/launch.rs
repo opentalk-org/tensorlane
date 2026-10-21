@@ -210,7 +210,7 @@ pub fn k3s_coordinator(image: &str, store: &str, namespace: &str) -> Value {
 /// The `systemd-run` wrapper that puts a process worker in its own cgroup with the
 /// worker's CPU and memory limits, when this machine delegates cgroups to the user.
 pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
-    if std::env::var_os("FG_NO_CGROUP").is_some() || which("systemd-run").is_none() {
+    if !cgroups_delegated() {
         return None;
     }
     let mut w = vec![
@@ -227,6 +227,21 @@ pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
     }
     w.push("--".into());
     Some(w)
+}
+
+/// Whether this machine gives the user transient scopes with resource limits (checked once).
+fn cgroups_delegated() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| {
+        std::env::var_os("FG_NO_CGROUP").is_none()
+            && which("systemd-run").is_some()
+            && std::process::Command::new("systemd-run")
+                .args(["--user", "--scope", "--quiet", "--property=MemoryMax=1G", "true"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
 }
 
 /// The systemd scope a process worker runs in.

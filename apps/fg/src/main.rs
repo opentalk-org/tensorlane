@@ -1,5 +1,7 @@
 //! The `fg` binary: CLI dispatch over the features. It holds no feature logic.
 
+#![recursion_limit = "256"]
+
 use std::path::PathBuf;
 use std::sync::Arc;
 

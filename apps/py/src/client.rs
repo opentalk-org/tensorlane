@@ -112,6 +112,11 @@ impl Client {
         Ok(())
     }
 
+    fn define_view(&self, py: Python<'_>, name: String, sql: String, params: String) -> PyResult<()> {
+        self.call(py, "define_view", json!({"name": name, "sql": sql, "params": params}))?;
+        Ok(())
+    }
+
     fn sync_literal(
         &self,
         py: Python<'_>,

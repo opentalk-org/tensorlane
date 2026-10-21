@@ -497,7 +497,15 @@ impl NodeHost {
         vars.insert("FG_HOST_ID".into(), self.opts.host.clone());
         vars.insert("FG_WORKER_ENV".into(), spec.env.clone().unwrap_or_default());
         vars.insert("PYTHONUNBUFFERED".into(), "1".into());
-        for k in ["FG_TRANSPORTS", "FG_SHM_DIR", "PATH", "HOME", "XDG_CACHE_HOME"] {
+        for k in [
+            "FG_TRANSPORTS",
+            "FG_SHM_DIR",
+            "PATH",
+            "HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+        ] {
             if let Ok(v) = std::env::var(k) {
                 vars.insert(k.into(), v);
             }

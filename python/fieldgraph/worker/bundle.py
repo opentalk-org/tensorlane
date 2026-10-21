@@ -80,7 +80,7 @@ def code_ref(client: Any, nodes: dict[str, Any]) -> dict[str, Any]:
     sites = {nid: n for nid, n in nodes.items() if isinstance(n, CallNode)}
     return {
         "bundle": client.put_blob_bytes(pack(root)),
-        "entry": client.put_blob_bytes(cloudpickle.dumps(_shippable(sites))),
+        "entry": client.put_blob_bytes(_pickle_sites(sites, root)),
         "root": str(root),
         "paths": _import_paths(root),
         "host": os.environ.get("FG_HOST_ID") or socket.gethostname(),
@@ -95,5 +95,28 @@ class _Site:
         self.consts = consts
 
 
-def _shippable(sites: dict[str, Any]) -> dict[str, _Site]:
-    return {nid: _Site(n.op, n.consts) for nid, n in sites.items()}
+def _outside(module: Any, root: pathlib.Path) -> bool:
+    """A module that is neither in the project (the bundle carries it) nor installed."""
+    f = getattr(module, "__file__", None)
+    if f is None or module.__name__ == "__main__":
+        return False
+    p = pathlib.Path(f).resolve()
+    system = [pathlib.Path(x).resolve() for x in (sys.prefix, sys.base_prefix, sys.exec_prefix)]
+    return not (root in p.parents or any(s in p.parents for s in system))
+
+
+def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
+    """The call sites, pickled. Ops from modules outside the project and its packages travel
+    by value, so workers on other machines can run them."""
+    by_value = []
+    for n in sites.values():
+        m = sys.modules.get(getattr(n.op._fn, "__module__", ""))
+        if m is not None and _outside(m, root) and m not in by_value:
+            by_value.append(m)
+    for m in by_value:
+        cloudpickle.register_pickle_by_value(m)
+    try:
+        return cloudpickle.dumps({nid: _Site(n.op, n.consts) for nid, n in sites.items()})
+    finally:
+        for m in by_value:
+            cloudpickle.unregister_pickle_by_value(m)

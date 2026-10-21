@@ -133,9 +133,11 @@ def postgres(tmp_path):
     subprocess.run(["initdb", "-D", str(data), "--auth=trust", "-U", "fg"], check=True, capture_output=True)
     port = free_port()
     subprocess.run(
-        ["pg_ctl", "-D", str(data), "-w", "-o", f"-k {tmp_path} -p {port} -h 127.0.0.1", "start"],
+        ["pg_ctl", "-D", str(data), "-w", "-l", str(tmp_path / "pg.log"), "-o",
+         f"-k {tmp_path} -p {port} -h 127.0.0.1", "start"],
         check=True,
-        capture_output=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     yield f"postgres://fg@127.0.0.1:{port}/postgres"
     subprocess.run(["pg_ctl", "-D", str(data), "-m", "immediate", "stop"], capture_output=True)
@@ -192,7 +194,7 @@ def build(p, m):
     t = p.table("nums", [{"id": str(i), "x": i, "text": f"w{i} v{i}"} for i in range(20)])
     t["d"] = fg.op(m.double)(t.x)
     t["s"] = fg.op(m.Scale, init={"factor": 3})(t.x)
-    words = p.table("words", fg.op(m.split)(t.text))
+    words = p.table("words", fg.op(m.split, key=None)(t.text))
     return t, words
 
 
@@ -207,6 +209,7 @@ def test_cluster_runs_like_test_mode(catalog, request, monkeypatch, module, coun
     for mode, p in (("tm", fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(tmp_path / "s"))),
                     ("lc", cluster.project(monkeypatch))):
         t, words = build(p, m)
+        start = len(counter())
         job = p.run(t.d, t.s, words)
         assert job.wait(120).status == "succeeded", job._error
         expected[mode] = (
@@ -219,7 +222,7 @@ def test_cluster_runs_like_test_mode(catalog, request, monkeypatch, module, coun
             assert len(counter()) == before, "rerun computes nothing"
             workers = rows(p, "SELECT name, host, transport, alive, gpu FROM fg.workers")
             assert {"name": "default", "host": "h1", "transport": "shm", "alive": True, "gpu": 0.0} in workers
-            pids = {e["pid"] for e in counter() if e["op"] == "double"}
+            pids = {e["pid"] for e in counter()[start:] if e["op"] == "double"}
             assert os.getpid() not in pids, "ops ran in worker processes"
     assert expected["tm"] == expected["lc"]
     assert expected["lc"][0][3]["d"] == 6 and expected["lc"][0][3]["s"] == 9
@@ -228,7 +231,17 @@ def test_cluster_runs_like_test_mode(catalog, request, monkeypatch, module, coun
 def test_count_starts_processes_and_hosts_place_them(cluster, monkeypatch, module, counter):
     cluster.node("a", ["a"])
     cluster.node("b", ["b"])
-    m = counted_ops(module, counter.path)
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        import time
+        def double(x: int) -> int:
+            note("double", x)
+            time.sleep(0.0005)
+            return 2 * x
+        """,
+    )
     p = cluster.project(monkeypatch)
     t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(5000)])
     double = fg.op(m.double)

@@ -48,8 +48,13 @@ class _Code:
 
     def __init__(self, services: _NodeServices):
         self.services = services
-        self.entries: set[str] = set()
+        self.entries: dict[str, dict[str, Any]] = {}
+        self.jobs: dict[str, str] = {}
         self.paths: set[str] = set()
+
+    def use(self, job: str) -> None:
+        """Make the call sites of `job` the ones the worker loop looks up."""
+        self.services._nodes = self.entries.get(self.jobs.get(job, ""), {})
 
     def load(self, assign: dict[str, Any]) -> None:
         where = json.loads(assign["workdir"]) if assign.get("workdir") else None
@@ -81,8 +86,8 @@ class _Code:
         entry = assign["entry"]
         if entry and entry not in self.entries:
             with open(self.services.blob_path(entry), "rb") as f:
-                self.services._nodes.update(cloudpickle.load(f))
-            self.entries.add(entry)
+                self.entries[entry] = cloudpickle.load(f)
+        self.jobs[assign["job"]] = entry
 
 
 def _errors(errors: list[tuple[int, int, str, str, str, bool]]) -> list[dict[str, Any]]:
@@ -126,6 +131,7 @@ def main() -> None:
                 code.load(m)
             elif kind == "Batch":
                 job, node, op, mode = m["job"], m["node"], m["op"], m["mode"]
+                code.use(job)
                 link.running(job)
                 try:
                     if mode == "rows":
@@ -155,6 +161,7 @@ def main() -> None:
                     del calls[call]
                     link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
                     continue
+                code.use(job)
                 link.running(job)
                 try:
                     chunk = run.next_chunk()
