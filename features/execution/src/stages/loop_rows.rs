@@ -392,7 +392,7 @@ impl LoopRowsStage {
             .map(|_| Owner {
                 id: parent,
                 pos: parent_pos,
-                key: "",
+                key: None,
                 is_parent: true,
             })
             .collect();

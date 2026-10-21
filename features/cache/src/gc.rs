@@ -306,10 +306,9 @@ async fn prune_cache(
     let mut removed = 0u64;
     let mut pending: Vec<String> = Vec::new();
     while let Some(b) = stream.try_next().await.map_err(Error::sql)? {
-        let keys = b.column(0).as_string::<i32>();
-        for i in 0..keys.len() {
-            if keys.is_valid(i) {
-                pending.push(format!("'{}'", keys.value(i)));
+        for i in 0..b.num_rows() {
+            if let Some(k) = fg_tables::key_at(b.column(0).as_ref(), i) {
+                pending.push(format!("X'{}'", k.to_hex()));
             }
         }
         while pending.len() >= DELETE_CHUNK {

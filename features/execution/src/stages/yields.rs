@@ -4,11 +4,11 @@
 use std::collections::HashSet;
 
 use arrow::array::RecordBatch;
-use fg_core::{Error, Result};
-use fg_tables::{KEY_COLUMN, SystemColumns, with_system_columns};
+use fg_core::{Error, Key, Result};
+use fg_tables::{KEY_COLUMN, SystemColumns, key_array, with_system_columns};
 
 use crate::runtime::Ctx;
-use crate::util::{set_column, str_array, strings, u32s};
+use crate::util::{set_column, strings, u32s};
 
 /// Columns of a yield entry that are bookkeeping, not record fields.
 pub const ROW: &str = "__fg_row";
@@ -20,7 +20,7 @@ pub const IDVAL: &str = "__fg_idval";
 pub struct Owner<'a> {
     pub id: &'a str,
     pub pos: &'a [u64],
-    pub key: &'a str,
+    pub key: Option<Key>,
     pub is_parent: bool,
 }
 
@@ -73,7 +73,7 @@ pub fn rows_from_entries(
     set_column(
         &rows,
         KEY_COLUMN,
-        str_array(owners.iter().map(|o| Some(o.key.to_string())).collect()),
+        key_array(owners.iter().map(|o| o.key)),
         Default::default(),
     )
 }

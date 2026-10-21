@@ -22,14 +22,16 @@ use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, JobPlan, NodeKind, NodeSpec, Progress};
 use fg_sql::{Arm, POS_CARRY, Params, Snapshot, ViewShape, bind, classify, rewrite_versions};
 use fg_system::ErrorEvent;
-use fg_tables::{HASH_COLUMN, SystemColumns, diff_versions, pos_array, with_system_columns};
+use fg_tables::{
+    HASH_COLUMN, SystemColumns, diff_versions, key_array, pos_array, with_system_columns,
+};
 use futures::{StreamExt, TryStreamExt};
 
 use super::fg_catalog_now;
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{is_user_column, positions, quote, set_column, str_array, strings};
+use crate::util::{is_user_column, positions, quote, set_column, strings};
 
 /// Memory a replay sort may use before it spills to disk.
 const SORT_MEMORY: usize = 256 << 20;
@@ -318,7 +320,7 @@ impl ViewStage {
             rows.push(set_column(
                 &r,
                 HASH_COLUMN,
-                str_array(hashes.iter().map(|h| Some(h.to_hex())).collect()),
+                key_array(hashes.iter().copied().map(Some)),
                 Default::default(),
             )?);
         }

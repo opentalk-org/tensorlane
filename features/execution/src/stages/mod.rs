@@ -108,10 +108,6 @@ pub(crate) async fn resolve_value_args(
     Ok((values, key))
 }
 
-pub(crate) fn key_hex(keys: &[Key]) -> Vec<Option<String>> {
-    keys.iter().map(|k| Some(k.to_hex())).collect()
-}
-
 pub(crate) fn report_errors(
     ctx: &Ctx,
     op: &str,

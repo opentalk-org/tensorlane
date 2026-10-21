@@ -9,12 +9,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use fg_benches::{RUNS, header, peak_rss_mb, report_rate};
 use fg_cache::{cell_keys, merge_probe};
 use fg_core::Key;
 use fg_tables::{
-    SystemColumns, Tables, internal_key_column, internal_recipe_column, with_system_columns,
+    SystemColumns, Tables, internal_key_column, internal_recipe_column, key_array,
+    with_system_columns,
 };
 use futures::TryStreamExt;
 
@@ -153,16 +154,15 @@ async fn probe(
         let t = Instant::now();
         let x: ArrayRef = b.column(0).clone();
         let keys = cell_keys(base, &[x], &[], b.num_rows());
-        let found = merge_probe(
-            &keys,
-            b.column(1).as_string::<i32>(),
-            b.column(2).as_string::<i32>(),
-            "r1",
-        );
+        let found = merge_probe(&keys, b.column(1).as_ref(), b.column(2).as_ref(), &recipe());
         hits += found.iter().filter(|h| **h).count() as u64;
         busy += t.elapsed().as_secs_f64();
     }
     (hits, busy)
+}
+
+fn recipe() -> Key {
+    Key::of(b"r1")
 }
 
 /// `n` rows with an argument column `x` and the stored keys of a computed column `c`: even
@@ -173,26 +173,19 @@ async fn write_table(tables: &Tables, n: u64, base: &Key) {
         let end = (start + 1_000_000).min(n);
         let x = Int64Array::from_iter_values((start..end).map(|i| i as i64));
         let keys = cell_keys(base, &[Arc::new(x.clone()) as ArrayRef], &[], x.len());
-        let stored: StringArray = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| {
-                Some(if (start as usize + i).is_multiple_of(2) {
-                    k.to_hex()
-                } else {
-                    Key::of(&k.0).to_hex()
-                })
+        let stored = key_array(keys.iter().enumerate().map(|(i, k)| {
+            Some(if (start as usize + i).is_multiple_of(2) {
+                *k
+            } else {
+                Key::of(&k.0)
             })
-            .collect();
+        }));
         let user = RecordBatch::try_from_iter([
             ("x", Arc::new(x) as ArrayRef),
-            (
-                internal_key_column("c").as_str(),
-                Arc::new(stored) as ArrayRef,
-            ),
+            (internal_key_column("c").as_str(), stored),
             (
                 internal_recipe_column("c").as_str(),
-                Arc::new(StringArray::from(vec!["r1"; (end - start) as usize])) as ArrayRef,
+                key_array(vec![Some(recipe()); (end - start) as usize]),
             ),
         ])
         .unwrap();

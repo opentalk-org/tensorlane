@@ -180,7 +180,7 @@ impl SourceStage {
                     .map(|i| Owner {
                         id: &call_id,
                         pos: &pos[i],
-                        key: "",
+                        key: None,
                         is_parent: false,
                     })
                     .collect();

@@ -997,7 +997,7 @@ impl StreamStage {
             .map(|_| Owner {
                 id: call_id,
                 pos: prefix_pos,
-                key: "",
+                key: None,
                 is_parent: false,
             })
             .collect();

@@ -2558,6 +2558,7 @@ dependencies = [
  "futures",
  "lance",
  "lance-index",
+ "serde_json",
  "tokio",
  "tracing",
 ]

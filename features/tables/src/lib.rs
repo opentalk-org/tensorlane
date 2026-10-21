@@ -12,7 +12,8 @@ mod tables;
 pub use changes::Changes;
 pub use columns::{
     HASH_COLUMN, KEY_COLUMN, SystemColumns, cursor_type, internal_key_column,
-    internal_recipe_column, is_internal, pos_array, pos_type, system_fields, with_system_columns,
+    internal_recipe_column, is_internal, key_array, key_at, key_type, pos_array, pos_type,
+    system_fields, with_system_columns,
 };
 pub use diff::{RowHasher, VersionDiff, diff_versions};
 pub use schema::{align_to_schema, cast_unified, unify, unify_schemas};

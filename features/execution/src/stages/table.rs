@@ -7,17 +7,17 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
+use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
 use arrow::compute::{concat_batches, interleave};
-use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys, merge_probe};
+use fg_cache::{CACHE_KEY, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
 use fg_system::CallEvent;
-use fg_tables::{internal_key_column, internal_recipe_column, is_internal};
+use fg_tables::{internal_key_column, internal_recipe_column, is_internal, key_array, key_at};
 use futures::StreamExt;
 
-use super::{ResolvedValue, call_args, fg_catalog_now, key_hex, report_errors, resolve_value_args};
+use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::runtime::Ctx;
@@ -315,10 +315,9 @@ impl TableStage {
             let Some(stored) = batch.column_by_name(&rc) else {
                 continue;
             };
-            let current = ctx.recipe(&self.table, name);
-            let stored = stored.as_string::<i32>();
+            let current = ctx.recipe(&self.table, name).and_then(Key::from_hex);
             let keep: Vec<bool> = (0..stored.len())
-                .map(|i| current.is_some_and(|c| !stored.is_null(i) && stored.value(i) == c))
+                .map(|i| current.is_some() && key_at(stored.as_ref(), i) == current)
                 .collect();
             if keep.iter().all(|k| *k) {
                 continue;
@@ -401,32 +400,30 @@ impl TableStage {
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
         let refresh = looped || ctx.refresh(&c.op.name);
-        let recipe = ctx.recipe(&self.table, &c.name).map(str::to_string);
+        let recipe = ctx.recipe(&self.table, &c.name).and_then(Key::from_hex);
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
         let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
-        let own_keys = batch
-            .column_by_name(&internal_key_column(&c.name))
-            .map(|a| a.as_string::<i32>().clone());
-        let own_recipe = batch
-            .column_by_name(&internal_recipe_column(&c.name))
-            .map(|a| a.as_string::<i32>().clone());
-        if !refresh && let (Some(k), Some(r), Some(cur)) = (&own_keys, &own_recipe, &recipe) {
-            for (i, hit) in merge_probe(&keys, k, r, cur).into_iter().enumerate() {
+        let own_keys = batch.column_by_name(&internal_key_column(&c.name));
+        let own_recipe = batch.column_by_name(&internal_recipe_column(&c.name));
+        if !refresh && let (Some(k), Some(r), Some(cur)) = (own_keys, own_recipe, &recipe) {
+            for (i, hit) in merge_probe(&keys, k.as_ref(), r.as_ref(), cur)
+                .into_iter()
+                .enumerate()
+            {
                 if hit && !failed[i] {
                     source[i] = Some((0, i));
                 }
             }
         }
         // Probe 2: the op cache, for any table's rows.
-        let cache = OpCache::new(ctx.tables.clone(), &c.op.name);
         let want: Vec<Key> = (0..n)
             .filter(|i| !failed[*i] && source[*i].is_none())
             .map(|i| keys[i])
             .collect();
         let mut cached_batch: Option<RecordBatch> = None;
         if !refresh && c.op.options.store && !want.is_empty() {
-            let found = cache.lookup(&want).await?;
+            let found = ctx.op_cache(&c.op.name).await?.lookup(&want).await?;
             if !found.is_empty() {
                 let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
                 let mut at: HashMap<Key, usize> = HashMap::new();
@@ -542,8 +539,11 @@ impl TableStage {
                         .map_err(Error::storage)?,
                     &ok,
                 )?;
-                let entry = RecordBatch::try_from_iter([(CACHE_KEY, str_array(key_hex(&ok_keys)))])
-                    .map_err(Error::storage)?;
+                let entry = RecordBatch::try_from_iter([(
+                    CACHE_KEY,
+                    key_array(ok_keys.iter().copied().map(Some)),
+                )])
+                .map_err(Error::storage)?;
                 let entry = set_column(&entry, "value", v.column(vi).clone(), meta.clone())?;
                 ctx.sink(&format!("cache:{}", c.op.name))
                     .write(Write::Append(entry))
@@ -612,10 +612,7 @@ impl TableStage {
                 .filter(|i| matches!(source[*i as usize], Some((1, _)) | Some((2, _))))
                 .collect();
             if !write.is_empty() {
-                let wk: Vec<Option<String>> = write
-                    .iter()
-                    .map(|i| Some(keys[*i as usize].to_hex()))
-                    .collect();
+                let wk = key_array(write.iter().map(|i| Some(keys[*i as usize])));
                 let cells = RecordBatch::try_from_iter([(
                     "_id",
                     str_array(write.iter().map(|i| ids[*i as usize].clone()).collect()),
@@ -631,20 +628,20 @@ impl TableStage {
                 let cells = set_column(
                     &cells,
                     &internal_key_column(&c.name),
-                    str_array(wk),
+                    wk,
                     Default::default(),
                 )?;
                 let cells = set_column(
                     &cells,
                     &internal_recipe_column(&c.name),
-                    str_array(vec![recipe.clone(); write.len()]),
+                    key_array(vec![recipe; write.len()]),
                     Default::default(),
                 )?;
                 ctx.sink(&self.table).write(Write::Cells(cells)).await?;
                 out = set_column(
                     &out,
                     &internal_key_column(&c.name),
-                    str_array(keys.iter().map(|k| Some(k.to_hex())).collect()),
+                    key_array(keys.iter().copied().map(Some)),
                     Default::default(),
                 )?;
             }

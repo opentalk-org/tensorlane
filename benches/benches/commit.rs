@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
 use fg_benches::{RUNS, header, report_rate, time};
-use fg_tables::{CellWrite, SystemColumns, Tables, internal_key_column, with_system_columns};
+use fg_tables::{
+    CellWrite, SystemColumns, Tables, internal_key_column, key_array, with_system_columns,
+};
 
 /// Payload bytes per row; with `_id`, `_pos` and `_job` a row is about 100 bytes.
 const PAYLOAD: usize = 64;
@@ -58,9 +60,7 @@ fn cells(start: u64, end: u64) -> CellWrite {
         ),
         (
             internal_key_column("c").as_str(),
-            Arc::new(StringArray::from_iter_values(
-                (start..end).map(|i| fg_core::Key::of(&i.to_le_bytes()).to_hex()),
-            )) as ArrayRef,
+            key_array((start..end).map(|i| Some(fg_core::Key::of(&i.to_le_bytes())))),
         ),
     ])
     .unwrap();

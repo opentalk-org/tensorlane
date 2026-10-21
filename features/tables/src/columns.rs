@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    ArrayRef, ListBuilder, RecordBatch, StringArray, UInt64Builder, new_null_array,
+    Array, ArrayRef, AsArray, FixedSizeBinaryArray, ListBuilder, RecordBatch, StringArray,
+    UInt64Builder, new_null_array,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use fg_core::{Error, Result};
+use fg_core::{Error, Key, Result};
 
 /// Cell key of a computed column `c` is stored in `__fg_key_c`.
 pub fn internal_key_column(column: &str) -> String {
@@ -20,6 +21,39 @@ pub fn internal_recipe_column(column: &str) -> String {
 pub const HASH_COLUMN: &str = "__fg_hash";
 /// Cell key of the producing call (1→N children: the parent's cell key).
 pub const KEY_COLUMN: &str = "__fg_key";
+
+/// Type of the internal key columns (`__fg_key*`, `__fg_recipe_*`, `__fg_hash`): 32 raw
+/// BLAKE3 bytes.
+pub fn key_type() -> DataType {
+    DataType::FixedSizeBinary(32)
+}
+
+pub fn key_array<I: IntoIterator<Item = Option<Key>>>(keys: I) -> ArrayRef {
+    let keys: Vec<Option<Key>> = keys.into_iter().collect();
+    if keys.iter().all(Option::is_none) {
+        return new_null_array(&key_type(), keys.len());
+    }
+    Arc::new(
+        FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            keys.iter().map(|k| k.as_ref().map(|k| k.0)),
+            32,
+        )
+        .expect("32-byte keys"),
+    )
+}
+
+/// The key in row `i` of an internal key column (`None` for NULL or a column of another type).
+pub fn key_at(a: &dyn Array, i: usize) -> Option<Key> {
+    if a.is_null(i) {
+        return None;
+    }
+    match a.data_type() {
+        DataType::FixedSizeBinary(32) => {
+            Some(Key(a.as_fixed_size_binary().value(i).try_into().unwrap()))
+        }
+        _ => None,
+    }
+}
 
 pub fn is_internal(name: &str) -> bool {
     name.starts_with("__fg_")

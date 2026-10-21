@@ -5,14 +5,14 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::concat_batches;
-use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys};
+use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
 use fg_core::{Error, Key, Result};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
-use fg_tables::KEY_COLUMN;
+use fg_tables::{KEY_COLUMN, key_array, key_at};
 use futures::TryStreamExt;
 
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
@@ -20,9 +20,7 @@ use super::{ResolvedValue, call_args, report_errors, report_logs, resolve_value_
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{
-    gather, positions, quote, set_column, str_array, strings, take_rows, u32s, unify,
-};
+use crate::util::{gather, positions, quote, set_column, strings, take_rows, u32s, unify};
 use crate::worker::RowsRequest;
 
 pub struct ExpandStage {
@@ -211,13 +209,12 @@ impl ExpandStage {
         let keys = cell_keys(&self.key_base, &arrays, &stream_ids, n);
         let pids = strings(&batch, "_id");
         let pos = positions(&batch);
-        let cache = OpCache::new(ctx.tables.clone(), &self.op.name);
 
         // Probe the cache: a parent's entries are its children (or one marker row if none).
         let mut from_cache: HashMap<Key, Vec<usize>> = HashMap::new();
         let mut cached: Option<RecordBatch> = None;
         if !ctx.refresh(&self.op.name) {
-            let found = cache.lookup(&keys).await?;
+            let found = ctx.op_cache(&self.op.name).await?.lookup(&keys).await?;
             if !found.is_empty() {
                 let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
                 let idx = u32s(&cb, INDEX);
@@ -315,7 +312,6 @@ impl ExpandStage {
                 owner_of.push(i);
             }
         }
-        let key_hex: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
         let empty_ids: Vec<String> = pids.iter().map(|p| p.clone().unwrap_or_default()).collect();
         let children = if order.is_empty() || sources.is_empty() {
             None
@@ -327,7 +323,7 @@ impl ExpandStage {
                 .map(|i| Owner {
                     id: &empty_ids[*i],
                     pos: &pos[*i],
-                    key: &key_hex[*i],
+                    key: Some(keys[*i]),
                     is_parent: true,
                 })
                 .collect();
@@ -343,27 +339,20 @@ impl ExpandStage {
                 .collect();
             if !ok.is_empty() {
                 let e = take_rows(c, &ok)?;
-                let ks: Vec<Option<String>> = ok
-                    .iter()
-                    .map(|j| {
-                        Some(key_hex[misses[rows[*j as usize].unwrap() as usize] as usize].clone())
-                    })
-                    .collect();
-                entry_parts.push(set_column(
-                    &e,
-                    CACHE_KEY,
-                    str_array(ks),
-                    Default::default(),
-                )?);
+                let ks = key_array(
+                    ok.iter()
+                        .map(|j| Some(keys[misses[rows[*j as usize].unwrap() as usize] as usize])),
+                );
+                entry_parts.push(set_column(&e, CACHE_KEY, ks, Default::default())?);
             }
-            let empty: Vec<Option<String>> = misses
+            let empty: Vec<Option<Key>> = misses
                 .iter()
                 .filter(|i| !failed[**i as usize] && !computed_rows.contains_key(*i))
-                .map(|i| Some(key_hex[*i as usize].clone()))
+                .map(|i| Some(keys[*i as usize]))
                 .collect();
             if !empty.is_empty() {
                 entry_parts.push(
-                    RecordBatch::try_from_iter([(CACHE_KEY, str_array(empty))])
+                    RecordBatch::try_from_iter([(CACHE_KEY, key_array(empty))])
                         .map_err(Error::storage)?,
                 );
             }
@@ -381,11 +370,11 @@ impl ExpandStage {
         if let Some(ch) = &children {
             let present = self.present_keys(ctx, ch).await?;
             let ids = strings(ch, "_id");
-            let ks = strings(ch, KEY_COLUMN);
+            let ks = ch.column_by_name(KEY_COLUMN).unwrap();
             let need: Vec<u32> = (0..ch.num_rows() as u32)
                 .filter(|j| {
                     present.get(ids[*j as usize].as_deref().unwrap_or(""))
-                        != ks[*j as usize].as_ref()
+                        != key_at(ks.as_ref(), *j as usize).as_ref()
                 })
                 .collect();
             if !need.is_empty() {
@@ -409,8 +398,8 @@ impl ExpandStage {
                         format!("_parent = {p}")
                     } else {
                         format!(
-                            "(_parent = {p} AND {KEY_COLUMN} <> {})",
-                            quote(&key_hex[*i])
+                            "(_parent = {p} AND {KEY_COLUMN} <> X'{}')",
+                            keys[*i].to_hex()
                         )
                     }
                 })
@@ -438,7 +427,7 @@ impl ExpandStage {
         &self,
         ctx: &Arc<Ctx>,
         children: &RecordBatch,
-    ) -> Result<HashMap<String, String>> {
+    ) -> Result<HashMap<String, Key>> {
         let Some(ds) = ctx.tables.latest(&self.table).await? else {
             return Ok(HashMap::new());
         };
@@ -468,14 +457,10 @@ impl ExpandStage {
                 .await?;
             for b in got {
                 let i = b.column_by_name("_id").unwrap().as_string::<i32>().clone();
-                let k = b
-                    .column_by_name(KEY_COLUMN)
-                    .unwrap()
-                    .as_string::<i32>()
-                    .clone();
+                let k = b.column_by_name(KEY_COLUMN).unwrap();
                 for r in 0..b.num_rows() {
-                    if !k.is_null(r) {
-                        out.insert(i.value(r).to_string(), k.value(r).to_string());
+                    if let Some(k) = key_at(k.as_ref(), r) {
+                        out.insert(i.value(r).to_string(), k);
                     }
                 }
             }

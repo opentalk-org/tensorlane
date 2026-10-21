@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, BooleanArray, new_null_array};
+use arrow::array::{Array, BooleanArray, new_null_array};
 use arrow::compute::kernels::zip::zip;
 use arrow::datatypes::{DataType, FieldRef};
 use datafusion::common::{Result, ScalarValue, exec_err};
@@ -43,10 +43,10 @@ impl ScalarUDFImpl for Current {
         };
         let value = value.to_array(n)?;
         let recipe = recipe.to_array(n)?;
-        let recipe = recipe.as_string::<i32>();
+        let current = fg_core::Key::from_hex(current);
         let keep = BooleanArray::from(
             (0..n)
-                .map(|i| !recipe.is_null(i) && recipe.value(i) == current)
+                .map(|i| current.is_some() && fg_tables::key_at(recipe.as_ref(), i) == current)
                 .collect::<Vec<_>>(),
         );
         let nulls = new_null_array(value.data_type(), n);

@@ -37,6 +37,8 @@ pub struct Ctx {
     calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
     loops_done: Vec<watch::Sender<bool>>,
+    /// Each op's cache as the job first probed it (features/cache `OpCache`).
+    op_caches: tokio::sync::Mutex<HashMap<String, Arc<fg_cache::OpCache>>>,
     /// Live stream inputs of 1→1 ops inside a loop, by node (their table stage reads them).
     loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
@@ -66,6 +68,17 @@ impl Ctx {
             .entry(key.to_string())
             .or_insert_with(make)
             .clone()
+    }
+
+    /// The op's cache entries to probe, opened on first use.
+    pub async fn op_cache(&self, op: &str) -> Result<Arc<fg_cache::OpCache>> {
+        let mut caches = self.op_caches.lock().await;
+        if let Some(c) = caches.get(op) {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(fg_cache::OpCache::open(&self.tables, op).await?);
+        caches.insert(op.to_string(), c.clone());
+        Ok(c)
     }
 
     pub fn has_sink(&self, table: &str) -> bool {
@@ -269,6 +282,7 @@ impl NodeRuntime {
                     .collect(),
             ),
             loops_done: plan.loops.iter().map(|_| watch::channel(false).0).collect(),
+            op_caches: Default::default(),
             loop_logs: Mutex::default(),
         });
 
@@ -441,9 +455,7 @@ impl NodeRuntime {
                 first_err.get_or_insert(e);
             }
             if let Some(op) = name.strip_prefix("cache:")
-                && let Err(e) = fg_cache::OpCache::new(self.tables.clone(), op)
-                    .optimize()
-                    .await
+                && let Err(e) = fg_cache::index_cache(&self.tables, &name).await
             {
                 tracing::warn!("cache index for {op}: {e}");
             }
