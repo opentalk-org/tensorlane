@@ -431,6 +431,15 @@ impl ViewStage {
 
         // Full computation.
         let mut next = 0u64;
+        let snap = Snapshot {
+            driving: match (&self.shape, self.positions) {
+                (ViewShape::RowLocal { arms, .. }, Positions::Inherit) => {
+                    arms.first().and_then(|a| a.driving.clone())
+                }
+                _ => None,
+            },
+            ..snap
+        };
         let result = self.query(ctx, &self.sql, &snap).await?;
         let rows = self.finish_rows(ctx, result, &mut next).await?;
         let mut seen = HashSet::new();

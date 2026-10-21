@@ -10,7 +10,16 @@ requires-python = ">=3.11"
 dependencies = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"]
 
 [dependency-groups]
-dev = ["pytest>=8", "ruff>=0.6", "pylance>=0.20", "duckdb>=1.0", "maturin>=1.7,<2"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pylance>=0.20",
+    "duckdb>=1.0",
+    "maturin>=1.7,<2",
+    "polars>=1.0",
+    "deltalake>=0.20",
+    "pyiceberg[sql-sqlite]>=0.8",
+]
 
 [tool.maturin]
 manifest-path = "../apps/py/Cargo.toml"

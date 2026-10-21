@@ -21,6 +21,18 @@ fn tokens(sql: &str) -> Result<Vec<Token>> {
         .map_err(Error::sql)
 }
 
+/// A token as SQL text. sqlparser prints quoted strings and identifiers without escaping the
+/// quotes inside them, which would let a bound value end its literal.
+fn token_sql(t: &Token) -> String {
+    match t {
+        Token::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
+        Token::Word(w) if w.quote_style == Some('"') => {
+            format!("\"{}\"", w.value.replace('"', "\"\""))
+        }
+        t => t.to_string(),
+    }
+}
+
 fn literal(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::Null => "NULL".into(),
@@ -84,7 +96,7 @@ pub fn bind_params(
                 out.push_str(&literal(v));
                 i += 1;
             }
-            t => out.push_str(&t.to_string()),
+            t => out.push_str(&token_sql(t)),
         }
         i += 1;
     }
@@ -163,7 +175,7 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
                 continue;
             }
         }
-        out.push(toks[i].to_string());
+        out.push(token_sql(&toks[i]));
         i += 1;
     }
     Ok((out.concat(), found))
@@ -269,6 +281,16 @@ mod tests {
             out,
             "SELECT * FROM t WHERE a = 'o''k' AND s = 'train' AND b = 3 AND x::int > 0"
         );
+    }
+
+    #[test]
+    fn bound_values_stay_values() {
+        let mut named = serde_json::Map::new();
+        named.insert("s".into(), "' OR 1=1 --".into());
+        let bound = bind_params("SELECT 'it''s' AS a FROM t WHERE s = :s", &[], &named).unwrap();
+        assert_eq!(bound, "SELECT 'it''s' AS a FROM t WHERE s = ''' OR 1=1 --'");
+        let (rewritten, _) = rewrite_versions(&bound).unwrap();
+        assert_eq!(rewritten, bound);
     }
 
     #[test]

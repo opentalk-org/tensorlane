@@ -1,6 +1,8 @@
 """SQL over everything (design section 3.7) and time travel (3.3)."""
 
 import pathlib
+import time
+from collections.abc import Iterator
 
 import pytest
 
@@ -144,3 +146,227 @@ def test_sql_never_starts_computation(p):
     t["y"] = fg.op(double)(t.x)
     assert rows(p, "SELECT * FROM t") == [{"_id": "a", "id": "a", "x": 1}], "defining a recipe runs nothing"
     assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
+
+
+# ── views: streaming, waiting, maintenance ─────────────────────────────────────
+
+SEEN: dict[str, list[float]] = {}
+
+
+def produce(n: int) -> Iterator[dict]:
+    """A source that notes when it yields each row, slow enough for readers to overlap it."""
+    for i in range(n):
+        if i % 64 == 0:
+            time.sleep(0.01)
+        SEEN.setdefault("source", []).append(time.monotonic())
+        yield {"id": f"r{i:04d}", "x": i}
+
+
+PRODUCE = fg.op(produce)
+
+
+def noted(x: int) -> int:
+    SEEN.setdefault("downstream", []).append(time.monotonic())
+    return x * 10
+
+
+def test_row_local_views_stream(p):
+    SEEN.clear()
+    src = p.table("src", PRODUCE(n=4 * 256))
+    v = p.view("evens", "SELECT _id, x FROM src WHERE x % 2 = 0")
+    v["y"] = fg.op(noted)(v.x)
+    j = p.run(src, v, v.y).wait()
+    assert j.status == "succeeded", j._error
+    assert min(SEEN["downstream"]) < max(SEEN["source"]), "the downstream op started before the source finished"
+    assert len(rows(p, "SELECT _id FROM evens")) == 2 * 256
+    assert rows(p, "SELECT y FROM evens WHERE _id = 'r0010'") == [{"y": 100}]
+
+
+def test_row_local_views_inherit_positions(p):
+    p.table("t", [{"id": f"k{i}", "x": i} for i in range(10)])
+    v = p.view("odd", "SELECT _id, x * 2 AS y FROM t WHERE x % 2 = 1")
+    p.run(v).wait()
+    src = {r["_id"]: r["_pos"] for r in rows(p, "SELECT _id, _pos FROM t")}
+    got = rows(p, "SELECT _id, _pos FROM odd ORDER BY _pos")
+    assert [r["_id"] for r in got] == ["k1", "k3", "k5", "k7", "k9"]
+    assert all(r["_pos"] == src[r["_id"]] for r in got)
+
+
+def split_words(x: int) -> Iterator[dict]:
+    yield {"word": str(x)}
+
+
+def test_parent_joins_between_live_inputs_stream(p):
+    SEEN.clear()
+    docs = p.table("docs", PRODUCE(n=3 * 256))
+    parts = p.table("parts", fg.op(split_words)(docs.x))
+    v = p.view("joined", "SELECT c._id, c.word, d.x FROM parts c JOIN docs d ON c._parent = d._id")
+    v["y"] = fg.op(noted)(v.x)
+    j = p.run(docs, parts, v, v.y).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM joined")) == 3 * 256
+    assert rows(p, "SELECT word, x FROM joined WHERE _id = 'r0005:0'") == [{"word": "5", "x": 5}]
+    assert min(SEEN["downstream"]) < max(SEEN["source"])
+
+
+def test_set_based_views_wait_for_complete_inputs(p):
+    import duckdb
+    import lance
+
+    src = p.table("src", PRODUCE(n=3 * 256))
+    g = p.view("by_mod", "SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM src GROUP BY x % 7")
+    j = p.run(src, g).wait()
+    assert j.status == "succeeded", j._error
+    store = pathlib.Path(p._runtime.store_uri) / "tables"
+    last_input = max(v["timestamp"] for v in lance.dataset(str(store / "src.lance")).versions())
+    first_output = min(v["timestamp"] for v in lance.dataset(str(store / "by_mod.lance")).versions())
+    assert first_output >= last_input
+    ds = lance.dataset(str(store / "src.lance")).to_table()  # noqa: F841
+    want = duckdb.sql("SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM ds GROUP BY 1 ORDER BY 1")
+    got = rows(p, "SELECT _id, n, s FROM by_mod ORDER BY _id")
+    assert got == [dict(zip(("_id", "n", "s"), r, strict=True)) for r in want.fetchall()]
+
+
+def test_order_by_gives_positions(p):
+    p.table("t", [{"id": f"k{i}", "score": (i * 37) % 11} for i in range(11)])
+    v = p.view("ranked", "SELECT _id, score FROM t ORDER BY score DESC")
+    p.run(v).wait()
+    scores = [r["score"] for r in rows(p, "SELECT score FROM ranked ORDER BY _pos")]
+    assert scores == sorted(scores, reverse=True)
+
+
+def test_params_enter_the_key_and_are_values(p):
+    p.table("t", [{"id": str(i), "split": "train" if i % 3 else "test"} for i in range(9)])
+    v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "train"})
+    p.run(v).wait()
+    assert len(rows(p, "SELECT _id FROM part")) == 6
+    v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "test"})
+    p.run(v).wait()
+    assert {r["split"] for r in rows(p, "SELECT split FROM part")} == {"test"}
+    v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "' OR 1=1 --"})
+    j = p.run(v).wait()
+    assert j.status == "succeeded" and rows(p, "SELECT _id FROM part") == []
+
+
+def test_sql_is_read_only(p):
+    p.table("t", [{"id": "a"}])
+    for q in ("INSERT INTO t VALUES ('b')", "CREATE TABLE u (a INT)", "DROP TABLE t"):
+        with pytest.raises(Exception, match="read-only"):
+            p.sql(q).to_arrow()
+
+
+def test_store_false_views_are_computed_when_read(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    v = p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
+    v2 = p.view("bigger", "SELECT _id, x FROM big WHERE x >= 4")
+    j = p.run(v2).wait()
+    assert j.status == "succeeded", j._error
+    assert not (pathlib.Path(p._runtime.store_uri) / "tables" / "big.lance").exists()
+    assert rows(p, "SELECT _id FROM big ORDER BY x") == [{"_id": "3"}, {"_id": "4"}]
+    t.append([{"id": "9", "x": 9}])
+    assert len(rows(p, "SELECT _id FROM big")) == 3, "recomputed when read"
+    assert rows(p, "SELECT _id FROM bigger ORDER BY _id") == [{"_id": "4"}]
+
+
+def test_duplicate_ids_in_a_view_fail_and_are_recorded(p):
+    p.table("t", [{"id": str(i), "g": i % 2} for i in range(4)])
+    v = p.view("dups", "SELECT CAST(g AS VARCHAR) AS _id FROM t")
+    j = p.run(v).wait()
+    assert j.status == "failed" and "duplicate _id" in j._error
+    errs = rows(p, "SELECT op, message FROM fg.errors WHERE job = ?", [j.id])
+    assert errs and errs[0]["op"] == "dups" and "duplicate _id" in errs[0]["message"]
+
+
+COUNT: dict[str, int] = {}
+
+
+def counted(x: int) -> int:
+    COUNT["n"] = COUNT.get("n", 0) + 1
+    return x + 1
+
+
+def counted_text(s: str) -> int:
+    COUNT["n"] = COUNT.get("n", 0) + 1
+    return len(s)
+
+
+def test_row_local_views_flow_only_changed_rows(p):
+    COUNT.clear()
+    t = p.table("t", [{"id": f"k{i}", "x": i} for i in range(50)])
+    v = p.view("pos", "SELECT _id, x FROM t WHERE x >= 0")
+    v["y"] = fg.op(counted)(v.x)
+    p.run(v, v.y).wait()
+    assert COUNT["n"] == 50
+    COUNT.clear()
+    t.append([{"id": f"n{i}", "x": 100 + i} for i in range(5)])
+    j = p.run(v, v.y).wait()
+    assert COUNT.get("n", 0) == 5 and progress_of(j, "pos")["done"] == 5
+    COUNT.clear()
+    t.update("k1", x=1001)
+    t.update("k2", x=1002)
+    j = p.run(v, v.y).wait()
+    assert COUNT.get("n", 0) == 2 and progress_of(j, "pos")["done"] == 2
+    t.delete("k3")
+    p.run(v, v.y).wait()
+    assert rows(p, "SELECT _id FROM pos WHERE _id = 'k3'") == []
+    assert len(rows(p, "SELECT _id FROM pos")) == 54
+
+
+def test_lookup_joins_rejoin_only_changed_ids(p):
+    COUNT.clear()
+    p.table("events", [{"id": f"e{i}", "user": f"u{i % 100}"} for i in range(5000)])
+    users = p.table("users", [{"id": f"u{i}", "name": f"name{i}"} for i in range(100)])
+    v = p.view("named", "SELECT e._id, e.user, u.name FROM events e JOIN users u ON e.user = u._id")
+    v["n"] = fg.op(counted_text)(v["name"])
+    p.run(v, v.n).wait()
+    assert COUNT["n"] == 5000
+    COUNT.clear()
+    for k in ("u1", "u2", "u3"):
+        users.update(k, name=f"renamed {k}")
+    j = p.run(v, v.n).wait()
+    assert j.status == "succeeded", j._error
+    assert COUNT.get("n", 0) == 150, "only the rows joined to the 3 changed users recompute"
+    assert progress_of(j, "named")["done"] == 150
+    assert rows(p, "SELECT name FROM named WHERE _id = 'e101'") == [{"name": "renamed u1"}]
+
+
+def test_set_based_views_recompute_with_early_cutoff(p):
+    COUNT.clear()
+    t = p.table("t", [{"id": str(i), "g": i % 3, "x": i} for i in range(30)])
+    g = p.view("groups", "SELECT CAST(g AS VARCHAR) AS _id, max(g) AS g FROM t GROUP BY g")
+    g["k"] = fg.op(counted)(g.g)
+    p.run(g, g.k).wait()
+    assert COUNT["n"] == 3
+    COUNT.clear()
+    t.append([{"id": "100", "g": 1, "x": 100}])
+    j = p.run(g, g.k).wait()
+    assert j.status == "succeeded", j._error
+    assert COUNT.get("n", 0) == 0, "the groups' values did not change: downstream hits"
+
+
+def test_for_version_as_of_in_views_and_sql_agree(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    j1 = p.run(t.y).wait()
+    t.append([{"id": "b", "x": 2}])
+    p.run(t.y).wait()
+    q = f"SELECT _id, y FROM t FOR VERSION AS OF '{j1.id}'"
+    v = p.view("old_t", q)
+    p.run(v).wait()
+    assert rows(p, "SELECT _id, y FROM old_t") == rows(p, q) == [{"_id": "a", "y": 2}]
+
+
+def test_polars_and_pandas_read_tables(p):
+    import lance
+    import polars as pl
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    ds = lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance"))
+    assert sorted(pl.from_arrow(ds.to_table()).get_column("y").to_list()) == [0, 2, 4, 6]
+    assert sorted(ds.to_table().to_pandas()["y"].tolist()) == [0, 2, 4, 6]
+
+
+def progress_of(job, op):
+    return {r["op"]: r for r in job.progress().to_pylist()}[op]

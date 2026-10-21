@@ -276,10 +276,7 @@ impl Tables {
         let mut builder =
             MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
         let changed = if schema.field_with_name(crate::HASH_COLUMN).is_ok() {
-            WhenMatched::UpdateIf(format!(
-                "source.{0} IS DISTINCT FROM target.{0}",
-                crate::HASH_COLUMN
-            ))
+            WhenMatched::UpdateIf(format!("source.{0} != target.{0}", crate::HASH_COLUMN))
         } else {
             WhenMatched::UpdateAll
         };
@@ -319,7 +316,7 @@ impl Tables {
             MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
         builder
             .when_matched(WhenMatched::UpdateIf(format!(
-                "source.{0} IS DISTINCT FROM target.{0}",
+                "source.{0} != target.{0}",
                 crate::HASH_COLUMN
             )))
             .when_not_matched(WhenNotMatched::InsertAll);
@@ -545,5 +542,82 @@ mod tests {
             2
         );
         let _ = b.column(0).len();
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use arrow::array::{Array, ArrayRef, Int64Array, StringArray};
+
+    use super::*;
+    use crate::columns::{SystemColumns, with_system_columns};
+
+    fn rows(ids: &[&str], vals: &[i64]) -> RecordBatch {
+        let user = RecordBatch::try_from_iter([
+            ("x", Arc::new(Int64Array::from(vals.to_vec())) as ArrayRef),
+            (
+                crate::HASH_COLUMN,
+                Arc::new(StringArray::from(
+                    vals.iter().map(|v| v.to_string()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: ids.iter().map(|s| s.to_string()).collect(),
+                positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replace_and_sync_rows() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.replace_rows("v", vec![rows(&["a", "b", "c"], &[1, 2, 3])])
+            .await
+            .unwrap();
+        t.replace_rows("v", vec![rows(&["b", "d"], &[20, 4])])
+            .await
+            .unwrap();
+        let ds = t.latest("v").await.unwrap().unwrap();
+        let mut ids: Vec<String> = t
+            .scan(&ds, Some(&["_id".into()]), None, 100)
+            .await
+            .unwrap()
+            .iter()
+            .flat_map(|b| {
+                let s = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+                (0..s.len())
+                    .map(|i| s.value(i).to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["b", "d"]);
+        t.replace_rows("v", vec![]).await.unwrap();
+        let ds = t.latest("v").await.unwrap().unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 0);
+        t.sync_rows("v", vec![rows(&["a"], &[1])]).await.unwrap();
+        assert_eq!(
+            t.sync_rows("v", vec![rows(&["a"], &[1])]).await.unwrap(),
+            None,
+            "an unchanged row is not rewritten"
+        );
+        assert!(
+            t.sync_rows("v", vec![rows(&["a"], &[2])])
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }
