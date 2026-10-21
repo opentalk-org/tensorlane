@@ -849,9 +849,7 @@ fn without_nulls(f: &Field, a: &ArrayRef) -> Option<(Field, ArrayRef)> {
                 }
                 _ => return Some((f.clone(), a.clone())),
             };
-            let Some(target) = target else {
-                return None;
-            };
+            let target = target?;
             if &target == inner.as_ref() {
                 return Some((f.clone(), a.clone()));
             }

@@ -62,6 +62,9 @@ fn live_params(
         .collect()
 }
 
+/// One row's call: its index, return value, errors and logs.
+type RowOutcome = (usize, Option<RecordBatch>, Vec<RowError>, Vec<LogLine>);
+
 /// The cells of a 1→1 op with a live stream inside a loop, one call per row of `input`
 /// (the worker input, one column per parameter). A call cut off by the end of the loop
 /// leaves its cell NULL. Nothing here is cached on its own: the loop is cached as a whole.
@@ -73,8 +76,7 @@ pub(crate) async fn loop_cells(
     logs: &HashMap<String, (Arc<LiveLog>, bool)>,
 ) -> Result<RowsResponse> {
     let streams = stream_args(node);
-    let mut calls: JoinSet<Result<(usize, Option<RecordBatch>, Vec<RowError>, Vec<LogLine>)>> =
-        JoinSet::new();
+    let mut calls: JoinSet<Result<RowOutcome>> = JoinSet::new();
     for i in 0..input.num_rows() {
         let row = take_rows(input, &[i as u32])?;
         let (ctx, node, op) = (ctx.clone(), node.clone(), op.to_string());
