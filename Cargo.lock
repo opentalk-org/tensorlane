@@ -2430,9 +2430,20 @@ dependencies = [
  "fg-cache",
  "fg-catalog",
  "fg-core",
+ "fg-secrets",
  "fg-sql",
  "fg-store",
  "fg-tables",
+ "futures",
+ "tokio",
+]
+
+[[package]]
+name = "fg-batching"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "fg-core",
  "futures",
  "tokio",
 ]
@@ -2486,6 +2497,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "arrow-ipc",
+ "fg-batching",
  "fg-cache",
  "fg-core",
  "fg-graph",
@@ -2554,6 +2566,7 @@ dependencies = [
  "fg-execution",
  "fg-jobs",
  "fg-protocol",
+ "fg-secrets",
  "fg-sql",
  "fg-store",
  "fg-tables",
@@ -2562,6 +2575,16 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "fg-secrets"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "fg-catalog",
+ "fg-core",
+ "tempfile",
 ]
 
 [[package]]

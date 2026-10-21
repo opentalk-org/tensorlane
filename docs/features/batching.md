@@ -1,0 +1,27 @@
+# Batching
+
+How the node runtime packs the rows of a 1→1 op with `batch=fg.Batch(...)` into worker
+calls (design §7). The code is `features/batching` (the queue) and
+`features/execution/src/stages/misses.rs` (how a table stage uses it).
+
+- **One queue per op and arguments.** Table stages of a job that call the same op with the
+  same plain arguments and the same input types share one queue, so rows of several tables
+  share batches. Rows with different plain arguments never share a batch: the function gets
+  one value for each plain argument.
+- **Window.** The queue waits until it holds `4 × max_items` rows or its oldest row has waited
+  `max_wait_ms`, then sorts the window by cost and cuts batches of at most `max_items` rows
+  and `max_cost` total cost. A row whose cost alone exceeds `max_cost` is a batch of one.
+- **Cost.** `cost="col"` reads a numeric argument of the op, or else a column of the table
+  (NULL counts 0). `cost=fn` is called as `fn(**row)` by the worker, once per request over
+  all its rows, with the row's arguments.
+- **In flight.** At most `count × concurrency` batches of one queue are in flight, `count`
+  of the worker serving the op (1 for the default worker).
+- **Out of memory.** A batch fails as out of memory when the function raises an exception
+  whose type is named `OutOfMemoryError` (e.g. `torch.cuda.OutOfMemoryError`) or
+  `MemoryError`, or whose message contains "out of memory" (CUDA errors). The worker reports
+  it without retrying; the queue splits the batch in half and sends both halves again. These
+  splits do not use up `retries`. A single row that runs out of memory is retried `retries`
+  times like any failure, then recorded in `fg.errors`.
+- **Results.** Packing changes placement only. Cell keys, values and the order of the table
+  do not depend on it. Padding inside a batch may change GPU numerics; that is the
+  non-determinism of design §4, and keys ignore it.

@@ -1,0 +1,420 @@
+//! Dynamic batching for 1→1 ops with `batch=` (design §7): one queue per op, call
+//! arguments and input schema. The queue takes a window of pending rows from every caller,
+//! sorts it by cost, and packs batches of at most `max_items` rows and `max_cost` cost,
+//! waiting at most `max_wait` for a batch to fill. A batch whose outcome reports running
+//! out of memory is split in half and both halves are sent again; a single row is final.
+//! Batching only decides placement: it never touches keys or values.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow::array::RecordBatch;
+use arrow::compute::interleave_record_batch;
+use fg_core::{Error, Result};
+use futures::future::BoxFuture;
+use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
+
+/// A window holds this many batches' worth of rows before it is packed without waiting.
+const WINDOW_BATCHES: usize = 4;
+
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub max_items: usize,
+    pub max_cost: Option<f64>,
+    pub max_wait: Duration,
+    /// Batches in flight at once (worker processes × `concurrency`).
+    pub inflight: usize,
+}
+
+/// What a worker returned for one packed batch.
+pub trait Outcome: Send + Sync + 'static {
+    /// The batch ran out of memory as a whole: split it and retry.
+    fn out_of_memory(&self) -> bool;
+}
+
+/// The share of one packed batch that belongs to one submission.
+pub struct Part<O> {
+    pub outcome: Arc<O>,
+    /// (row in the packed batch, row in the submission).
+    pub rows: Vec<(u32, u32)>,
+}
+
+pub type Dispatch<O> = Arc<dyn Fn(RecordBatch) -> BoxFuture<'static, Result<O>> + Send + Sync>;
+
+struct Submission<O> {
+    input: RecordBatch,
+    costs: Vec<f64>,
+    reply: oneshot::Sender<Result<Vec<Part<O>>>>,
+}
+
+/// A handle to one batching queue. Dropping every handle ends the queue once its rows are done.
+pub struct Batcher<O> {
+    tx: mpsc::Sender<Submission<O>>,
+}
+
+impl<O> Clone for Batcher<O> {
+    fn clone(&self) -> Self {
+        Batcher {
+            tx: self.tx.clone(),
+        }
+    }
+}
+
+impl<O: Outcome> Batcher<O> {
+    pub fn spawn(policy: Policy, dispatch: Dispatch<O>) -> Batcher<O> {
+        let (tx, rx) = mpsc::channel(policy.inflight.max(1) * WINDOW_BATCHES);
+        tokio::spawn(Queue::new(policy, dispatch).run(rx));
+        Batcher { tx }
+    }
+
+    /// Queue the rows of `input` (one cost per row) and wait for every row's batch.
+    pub async fn submit(&self, input: RecordBatch, costs: Vec<f64>) -> Result<Vec<Part<O>>> {
+        if input.num_rows() == 0 {
+            return Ok(Vec::new());
+        }
+        if costs.len() != input.num_rows() {
+            return Err(Error::Worker(format!(
+                "{} costs for {} rows",
+                costs.len(),
+                input.num_rows()
+            )));
+        }
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Submission {
+                input,
+                costs,
+                reply,
+            })
+            .await
+            .map_err(|_| Error::Worker("batching queue stopped".into()))?;
+        rx.await
+            .map_err(|_| Error::Worker("batching queue stopped".into()))?
+    }
+}
+
+struct Waiting<O> {
+    input: RecordBatch,
+    reply: Option<oneshot::Sender<Result<Vec<Part<O>>>>>,
+    remaining: usize,
+    parts: Vec<Part<O>>,
+}
+
+/// (submission, row in it).
+type Row = (u64, u32);
+
+struct Queue<O> {
+    policy: Policy,
+    dispatch: Dispatch<O>,
+    next_sub: u64,
+    subs: HashMap<u64, Waiting<O>>,
+    pending: Vec<(Row, f64)>,
+    oldest: Option<Instant>,
+    ready: VecDeque<Vec<Row>>,
+}
+
+impl<O: Outcome> Queue<O> {
+    fn new(policy: Policy, dispatch: Dispatch<O>) -> Queue<O> {
+        Queue {
+            policy,
+            dispatch,
+            next_sub: 0,
+            subs: HashMap::new(),
+            pending: Vec::new(),
+            oldest: None,
+            ready: VecDeque::new(),
+        }
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Submission<O>>) {
+        let mut inflight = FuturesUnordered::new();
+        let mut open = true;
+        loop {
+            let window = self.policy.max_items * WINDOW_BATCHES;
+            let due = self
+                .oldest
+                .is_some_and(|t| t + self.policy.max_wait <= Instant::now());
+            if !self.pending.is_empty() && (!open || due || self.pending.len() >= window) {
+                self.pack();
+            }
+            while inflight.len() < self.policy.inflight.max(1)
+                && let Some(chunk) = self.ready.pop_front()
+            {
+                match self.input_of(&chunk) {
+                    Ok(input) => {
+                        let fut = (self.dispatch)(input);
+                        inflight.push(async move { (chunk, fut.await) });
+                    }
+                    Err(e) => self.fail(&chunk, e),
+                }
+            }
+            if !open && self.pending.is_empty() && self.ready.is_empty() && inflight.is_empty() {
+                return;
+            }
+            let deadline = self.oldest.map(|t| t + self.policy.max_wait);
+            tokio::select! {
+                s = rx.recv(), if open => match s {
+                    Some(s) => self.add(s),
+                    None => open = false,
+                },
+                Some((chunk, outcome)) = inflight.next(), if !inflight.is_empty() => {
+                    self.finish(chunk, outcome);
+                }
+                _ = sleep_until(deadline), if deadline.is_some() => {}
+            }
+        }
+    }
+
+    fn add(&mut self, s: Submission<O>) {
+        let id = self.next_sub;
+        self.next_sub += 1;
+        for (i, c) in s.costs.iter().enumerate() {
+            self.pending.push(((id, i as u32), *c));
+        }
+        self.oldest.get_or_insert_with(Instant::now);
+        self.subs.insert(
+            id,
+            Waiting {
+                remaining: s.input.num_rows(),
+                input: s.input,
+                reply: Some(s.reply),
+                parts: Vec::new(),
+            },
+        );
+    }
+
+    /// Sort the window by cost and cut it into batches.
+    fn pack(&mut self) {
+        let mut window = std::mem::take(&mut self.pending);
+        self.oldest = None;
+        window.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let mut cur: Vec<Row> = Vec::new();
+        let mut total = 0.0;
+        for (row, cost) in window {
+            let over_cost = self.policy.max_cost.is_some_and(|m| total + cost > m);
+            if !cur.is_empty() && (cur.len() >= self.policy.max_items || over_cost) {
+                self.ready.push_back(std::mem::take(&mut cur));
+                total = 0.0;
+            }
+            cur.push(row);
+            total += cost;
+        }
+        if !cur.is_empty() {
+            self.ready.push_back(cur);
+        }
+    }
+
+    fn input_of(&self, chunk: &[Row]) -> Result<RecordBatch> {
+        let mut order: Vec<u64> = Vec::new();
+        let mut at: HashMap<u64, usize> = HashMap::new();
+        let indices: Vec<(usize, usize)> = chunk
+            .iter()
+            .map(|(s, r)| {
+                let k = *at.entry(*s).or_insert_with(|| {
+                    order.push(*s);
+                    order.len() - 1
+                });
+                (k, *r as usize)
+            })
+            .collect();
+        let inputs: Vec<&RecordBatch> = order.iter().map(|s| &self.subs[s].input).collect();
+        interleave_record_batch(&inputs, &indices).map_err(|e| Error::Worker(e.to_string()))
+    }
+
+    fn finish(&mut self, chunk: Vec<Row>, outcome: Result<O>) {
+        let outcome = match outcome {
+            Ok(o) => o,
+            Err(e) => return self.fail(&chunk, e),
+        };
+        if outcome.out_of_memory() && chunk.len() > 1 {
+            let mut first = chunk;
+            let second = first.split_off(first.len() / 2);
+            self.ready.push_front(second);
+            self.ready.push_front(first);
+            return;
+        }
+        let outcome = Arc::new(outcome);
+        let mut by_sub: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();
+        for (i, (s, r)) in chunk.iter().enumerate() {
+            by_sub.entry(*s).or_default().push((i as u32, *r));
+        }
+        for (s, rows) in by_sub {
+            let Some(w) = self.subs.get_mut(&s) else {
+                continue;
+            };
+            w.remaining -= rows.len();
+            w.parts.push(Part {
+                outcome: outcome.clone(),
+                rows,
+            });
+            if w.remaining == 0 {
+                let w = self.subs.remove(&s).unwrap();
+                if let Some(reply) = w.reply {
+                    let _ = reply.send(Ok(w.parts));
+                }
+            }
+        }
+    }
+
+    fn fail(&mut self, chunk: &[Row], e: Error) {
+        let msg = e.to_string();
+        for (s, _) in chunk {
+            if let Some(mut w) = self.subs.remove(s)
+                && let Some(reply) = w.reply.take()
+            {
+                let _ = reply.send(Err(Error::Worker(msg.clone())));
+            }
+        }
+        let failed: Vec<u64> = chunk.iter().map(|(s, _)| *s).collect();
+        self.pending.retain(|((s, _), _)| !failed.contains(s));
+        for c in self.ready.iter_mut() {
+            c.retain(|(s, _)| !failed.contains(s));
+        }
+        self.ready.retain(|c| !c.is_empty());
+    }
+}
+
+async fn sleep_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use arrow::array::{AsArray, Int64Array};
+    use arrow::datatypes::Int64Type;
+
+    use super::*;
+
+    struct Echo {
+        values: Vec<i64>,
+        oom: bool,
+    }
+
+    impl Outcome for Echo {
+        fn out_of_memory(&self) -> bool {
+            self.oom
+        }
+    }
+
+    fn rows(values: &[i64]) -> RecordBatch {
+        RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from(values.to_vec())) as arrow::array::ArrayRef,
+        )])
+        .unwrap()
+    }
+
+    /// A dispatch that records batch contents and fails batches larger than `oom_above`.
+    type Seen = Arc<Mutex<Vec<Vec<i64>>>>;
+
+    fn recorder(oom_above: usize) -> (Dispatch<Echo>, Seen) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let d: Dispatch<Echo> = Arc::new(move |b: RecordBatch| {
+            let values: Vec<i64> = b.column(0).as_primitive::<Int64Type>().values().to_vec();
+            s.lock().unwrap().push(values.clone());
+            let oom = values.len() > oom_above;
+            Box::pin(async move { Ok(Echo { values, oom }) })
+        });
+        (d, seen)
+    }
+
+    fn policy(max_items: usize, max_cost: Option<f64>) -> Policy {
+        Policy {
+            max_items,
+            max_cost,
+            max_wait: Duration::from_millis(20),
+            inflight: 2,
+        }
+    }
+
+    fn values_of(input_len: usize, parts: &[Part<Echo>]) -> Vec<Option<i64>> {
+        let mut out = vec![None; input_len];
+        for p in parts {
+            for (c, r) in &p.rows {
+                out[*r as usize] = Some(p.outcome.values[*c as usize]);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn packs_sorted_by_cost_within_max_cost() {
+        let (d, seen) = recorder(usize::MAX);
+        let b = Batcher::spawn(policy(10, Some(6.0)), d);
+        let costs = [5.0, 1.0, 9.0, 2.0, 3.0];
+        let input = rows(&[5, 1, 9, 2, 3]);
+        let parts = b.submit(input, costs.to_vec()).await.unwrap();
+        assert_eq!(
+            values_of(5, &parts),
+            vec![Some(5), Some(1), Some(9), Some(2), Some(3)]
+        );
+        let mut got = seen.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(got, vec![vec![1, 2, 3], vec![5], vec![9]]);
+    }
+
+    #[tokio::test]
+    async fn rows_of_several_callers_share_batches() {
+        let (d, seen) = recorder(usize::MAX);
+        let b = Batcher::spawn(policy(8, None), d);
+        let (b1, b2, b3) = (b.clone(), b.clone(), b.clone());
+        let (r1, r2, r3) = tokio::join!(
+            b1.submit(rows(&[1, 2, 3]), vec![0.0; 3]),
+            b2.submit(rows(&[4, 5]), vec![0.0; 2]),
+            b3.submit(rows(&[6]), vec![0.0; 1]),
+        );
+        assert_eq!(values_of(3, &r1.unwrap()), vec![Some(1), Some(2), Some(3)]);
+        assert_eq!(values_of(2, &r2.unwrap()), vec![Some(4), Some(5)]);
+        assert_eq!(values_of(1, &r3.unwrap()), vec![Some(6)]);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            1,
+            "one batch for all three callers"
+        );
+    }
+
+    #[tokio::test]
+    async fn out_of_memory_splits_in_half_until_it_fits() {
+        let (d, seen) = recorder(5);
+        let b = Batcher::spawn(policy(32, None), d);
+        let input: Vec<i64> = (0..32).collect();
+        let parts = b.submit(rows(&input), vec![0.0; 32]).await.unwrap();
+        assert_eq!(
+            values_of(32, &parts),
+            input.iter().map(|v| Some(*v)).collect::<Vec<_>>()
+        );
+        let mut sizes: Vec<usize> = seen.lock().unwrap().iter().map(|v| v.len()).collect();
+        sizes.sort();
+        let expected: Vec<usize> = [vec![4; 8], vec![8; 4], vec![16; 2], vec![32]].concat();
+        assert_eq!(sizes, expected, "each half is retried until it fits");
+    }
+
+    #[tokio::test]
+    async fn a_partial_batch_waits_at_most_max_wait() {
+        let (d, _) = recorder(usize::MAX);
+        let b = Batcher::spawn(policy(32, None), d);
+        let start = Instant::now();
+        b.submit(rows(&[1, 2, 3]), vec![0.0; 3]).await.unwrap();
+        let waited = start.elapsed();
+        assert!(waited >= Duration::from_millis(20), "{waited:?}");
+        assert!(waited < Duration::from_millis(500), "{waited:?}");
+    }
+
+    #[tokio::test]
+    async fn dispatch_errors_reach_the_callers() {
+        let d: Dispatch<Echo> =
+            Arc::new(|_| Box::pin(async { Err(Error::Worker("worker died".into())) }));
+        let b = Batcher::spawn(policy(4, None), d);
+        let err = b.submit(rows(&[1, 2]), vec![0.0; 2]).await.err().unwrap();
+        assert!(err.to_string().contains("worker died"));
+    }
+}

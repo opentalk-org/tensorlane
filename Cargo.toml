@@ -20,6 +20,8 @@ fg-jobs = { path = "features/jobs" }
 fg-execution = { path = "features/execution" }
 fg-sql = { path = "features/sql" }
 fg-system = { path = "features/system" }
+fg-batching = { path = "features/batching" }
+fg-secrets = { path = "features/secrets" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 lance-index = "13"
