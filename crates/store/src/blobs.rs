@@ -123,6 +123,38 @@ impl BlobStore {
         Ok(dest)
     }
 
+    /// Every stored blob with its last-modified time (microseconds since the epoch).
+    pub async fn list(&self) -> Result<Vec<(String, i64)>> {
+        let metas: Vec<object_store::ObjectMeta> = self
+            .objects
+            .list(Some(&self.prefix))
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        Ok(metas
+            .into_iter()
+            .filter_map(|m| {
+                let name = m.location.filename()?.to_string();
+                blake3::Hash::from_hex(&name)
+                    .is_ok()
+                    .then(|| (name, m.last_modified.timestamp_micros()))
+            })
+            .collect())
+    }
+
+    /// Erase a blob from the store and from this machine's disk cache.
+    pub async fn remove(&self, hash: &str) -> Result<()> {
+        match self.objects.delete(&self.prefix.clone().join(hash)).await {
+            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+            Err(e) => return Err(Error::storage(e)),
+        }
+        let cached = self.cache.join(hash);
+        if cached.exists() {
+            std::fs::remove_file(cached)?;
+        }
+        Ok(())
+    }
+
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
     }

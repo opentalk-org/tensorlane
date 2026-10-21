@@ -119,6 +119,28 @@ impl Runtime {
         })
     }
 
+    /// Record the definition of a view that stores no rows (`store=False`), so `p.sql` can
+    /// compute it when read.
+    fn define_view(
+        &self,
+        py: Python<'_>,
+        name: String,
+        sql: String,
+        params: String,
+    ) -> PyResult<()> {
+        let c = self.catalog.clone();
+        block(py, &self.rt, async move {
+            c.ensure_table(&name, "view").await?;
+            c.define_view(&fg_catalog::ViewRow {
+                name,
+                sql,
+                params,
+                stored: false,
+            })
+            .await
+        })
+    }
+
     /// Make an editable table hold exactly these literal rows.
     fn sync_literal(
         &self,

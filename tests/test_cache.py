@@ -1,9 +1,12 @@
 """Per-cell cache and op keys (design section 4; section 12 step 1 tests)."""
 
+import pathlib
 import warnings
 
+import pytest
+
 import fieldgraph as fg
-from conftest import progress, rows
+from conftest import fg_cli, progress, rows
 
 CODE = """
 SCALE = {scale}
@@ -138,3 +141,131 @@ def test_editing_a_row_recomputes_only_it(p, module):
     j = p.run(docs.score).wait()
     assert progress(j)["score"]["done"] == 1
     assert {r["_id"]: r["score"] for r in rows(p, "SELECT _id, score FROM docs")} == {"a": 4, "b": 1}
+
+
+# ── retention and fg gc ────────────────────────────────────────────────────────
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+DOUBLE = fg.op(double)
+
+
+def test_gc_keeps_latest_and_pinned_versions(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    j1 = p.run(t.y).wait()
+    j1.pin()
+    t.append([{"id": "b", "x": 2}])
+    j2 = p.run(t.y).wait()
+    t.append([{"id": "c", "x": 3}])
+    j3 = p.run(t.y).wait()
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "collected" in out
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j1.id}'")) == 1, "pinned"
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j3.id}'")) == 3, "latest"
+    assert len(rows(p, "SELECT _id FROM t")) == 3
+    with pytest.raises(fg.VersionGone, match=j2.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j2.id}'")
+    v = p.view("old", f"SELECT _id FROM t FOR VERSION AS OF '{j2.id}'")
+    with pytest.raises(fg.VersionGone, match=j2.id):
+        p.run(v)
+    assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j2.id]) == [{"status": "succeeded"}]
+
+
+def test_gc_keeps_versions_within_the_retention_window(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    j1 = p.run(t.y).wait()
+    t.append([{"id": "b", "x": 2}])
+    p.run(t.y).wait()
+    fg_cli(p, "gc", FG_RETENTION="1d")
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j1.id}'")) == 1
+
+
+def test_gc_drops_removed_columns_and_their_cache(p, module):
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "x" * i} for i in range(5)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    p.run(docs.score).wait()
+    del docs["score"]
+    with pytest.raises(Exception):
+        rows(p, "SELECT score FROM docs")
+    docs["score"] = fg.op(m.score)(docs.text)
+    j = p.run(docs.score).wait()
+    assert progress(j)["score"]["done"] == 0, "cached values stay until GC"
+    del docs["score"]
+    p.run(docs).wait()
+    fg_cli(p, "gc", FG_RETENTION="0")
+    docs["score"] = fg.op(m.score)(docs.text)
+    j = p.run(docs.score).wait()
+    assert progress(j)["score"]["done"] == 5, "after GC the removed column recomputes"
+
+
+def test_reruns_do_not_store_copies(p):
+    def size():
+        return sum(
+            f.stat().st_size
+            for f in (pathlib.Path(p._runtime.store_uri) / "tables").rglob("*")
+            if f.is_file()
+        )
+
+    t = p.table("t", [{"id": f"r{i}", "x": i, "pad": "p" * 200} for i in range(5000)])
+    t["y"] = DOUBLE(t.x)
+    p.run(t.y).wait()
+    base = size()
+    for _ in range(3):
+        p.run(t.y).wait()
+    assert size() - base < 64 * 1024, "unchanged reruns add at most manifests"
+    t.append([{"id": "new", "x": -1, "pad": "q"}])
+    p.run(t.y).wait()
+    assert size() - base < base / 10, "a new row stores the row, not another copy of the table"
+
+
+def fail_always(x: int) -> int:
+    raise ValueError("this row is bad " + "and this message is long " * 20)
+
+
+def test_each_distinct_traceback_is_stored_once(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(2000)])
+    t["y"] = fg.op(fail_always, retries=0)(t.x)
+    p.run(t.y).wait()
+    tb = rows(p, "SELECT traceback FROM fg.errors LIMIT 1")[0]["traceback"]
+    assert len(rows(p, "SELECT _id FROM fg.errors")) == 2000
+    system = pathlib.Path(p._runtime.store_uri) / "system" / "tracebacks.lance"
+    stored = sum(f.stat().st_size for f in system.rglob("*") if f.is_file())
+    assert stored < 20 * len(tb), "the traceback text is stored once, not 2000 times"
+
+
+def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
+    secret = tmp_path / "takedown.bin"
+    secret.write_bytes(b"remove me " * 100)
+    keep = tmp_path / "keep.bin"
+    keep.write_bytes(b"keep me")
+    t = p.table("files", [{"id": "gone", "f": secret}, {"id": "kept", "f": keep}])
+    t["n"] = fg.op(file_size)(t.f)
+    p.run(t.n).wait()
+    t.delete("gone")
+    p.run(t.n).wait()
+    fg_cli(p, "gc", FG_RETENTION="0")
+    import lance
+
+    store = pathlib.Path(p._runtime.store_uri)
+    for path in (store / "tables").glob("*.lance"):
+        ds = lance.dataset(str(path))
+        for v in ds.versions():
+            ids = (
+                lance.dataset(str(path), version=v["version"])
+                .to_table(columns=["_id"])
+                .column("_id")
+                .to_pylist()
+            )
+            assert "gone" not in ids, f"{path.name} version {v['version']}"
+    blobs = {f.name for f in (store / "blobs").iterdir()}
+    assert len(blobs) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
+
+
+def file_size(f: pathlib.Path) -> int:
+    return f.stat().st_size

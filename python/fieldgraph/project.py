@@ -240,6 +240,8 @@ class Project:
         if store and _uses_now(sql):
             raise ValueError(f"view {name!r} uses now(), which is not reproducible: make it store=False")
         inputs = _native.referenced_tables(sql)
+        if not store:
+            self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))
         t = Table(self, name=name, node=ViewNode(sql, params or {}, store, inputs))
         self._tables[name] = t
         return t

@@ -33,6 +33,7 @@ object_store = { version = "0.14", features = ["aws", "gcp"] }
 datafusion-object-store = { package = "object_store", version = "0.13", features = ["aws", "gcp"] }
 parquet = "58"
 bytes = "1"
+chrono = "0.4"
 flate2 = "1"
 snap = "1"
 zstd = "0.13"

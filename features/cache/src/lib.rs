@@ -1,8 +1,11 @@
 //! The per-cell cache (design §4): cell keys computed in Rust over Arrow arrays, and each
-//! op's cache entries in `store/cache/<op>.lance`, probed by key through a scalar index.
+//! op's cache entries in `store/cache/<op>.lance`, probed by key through a scalar index, and
+//! retention (`fg gc`).
 
+mod gc;
 mod keys;
 mod store;
 
+pub use gc::{DEFAULT_RETENTION, GcReport, collect, parse_retention};
 pub use keys::{cell_keys, hash_row_values};
 pub use store::{CACHE_INDEX, CACHE_KEY, OpCache, entry_keys};

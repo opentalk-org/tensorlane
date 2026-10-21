@@ -19,6 +19,7 @@ mod parquet;
 
 use std::sync::Arc;
 
+use datafusion::common::TableReference;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
@@ -147,7 +148,8 @@ pub async fn register(
 ) -> Result<u64> {
     let resolved = resolve(t, snapshot).await?;
     let provider = provider(ctx, &resolved.files).await?;
-    ctx.register_table(name, provider).map_err(Error::sql)?;
+    ctx.register_table(TableReference::bare(name), provider)
+        .map_err(Error::sql)?;
     Ok(resolved.snapshot)
 }
 

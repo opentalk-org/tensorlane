@@ -1,5 +1,6 @@
 """SQL over everything (design section 3.7) and time travel (3.3)."""
 
+import dataclasses
 import pathlib
 import time
 from collections.abc import Iterator
@@ -7,7 +8,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import rows
+from conftest import fg_cli, rows
 
 
 def double(x: int) -> int:
@@ -177,7 +178,9 @@ def test_row_local_views_stream(p):
     v["y"] = fg.op(noted)(v.x)
     j = p.run(src, v, v.y).wait()
     assert j.status == "succeeded", j._error
-    assert min(SEEN["downstream"]) < max(SEEN["source"]), "the downstream op started before the source finished"
+    assert min(SEEN["downstream"]) < max(SEEN["source"]), (
+        "the downstream op started before the source finished"
+    )
     assert len(rows(p, "SELECT _id FROM evens")) == 2 * 256
     assert rows(p, "SELECT y FROM evens WHERE _id = 'r0010'") == [{"y": 100}]
 
@@ -214,7 +217,9 @@ def test_set_based_views_wait_for_complete_inputs(p):
     import lance
 
     src = p.table("src", PRODUCE(n=3 * 256))
-    g = p.view("by_mod", "SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM src GROUP BY x % 7")
+    g = p.view(
+        "by_mod", "SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM src GROUP BY x % 7"
+    )
     j = p.run(src, g).wait()
     assert j.status == "succeeded", j._error
     store = pathlib.Path(p._runtime.store_uri) / "tables"
@@ -222,7 +227,9 @@ def test_set_based_views_wait_for_complete_inputs(p):
     first_output = min(v["timestamp"] for v in lance.dataset(str(store / "by_mod.lance")).versions())
     assert first_output >= last_input
     ds = lance.dataset(str(store / "src.lance")).to_table()  # noqa: F841
-    want = duckdb.sql("SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM ds GROUP BY 1 ORDER BY 1")
+    want = duckdb.sql(
+        "SELECT CAST(x % 7 AS VARCHAR) AS _id, count(*) AS n, sum(x) AS s FROM ds GROUP BY 1 ORDER BY 1"
+    )
     got = rows(p, "SELECT _id, n, s FROM by_mod ORDER BY _id")
     assert got == [dict(zip(("_id", "n", "s"), r, strict=True)) for r in want.fetchall()]
 
@@ -257,7 +264,7 @@ def test_sql_is_read_only(p):
 
 def test_store_false_views_are_computed_when_read(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
-    v = p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
+    p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
     v2 = p.view("bigger", "SELECT _id, x FROM big WHERE x >= 4")
     j = p.run(v2).wait()
     assert j.status == "succeeded", j._error
@@ -370,3 +377,245 @@ def test_polars_and_pandas_read_tables(p):
 
 def progress_of(job, op):
     return {r["op"]: r for r in job.progress().to_pylist()}[op]
+
+
+# ── external tables at a snapshot ──────────────────────────────────────────────
+
+
+def _parquet_dir(tmp_path, rows):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    d = tmp_path / "events"
+    d.mkdir(exist_ok=True)
+    pq.write_table(pa.Table.from_pylist(rows), d / "part-0.parquet")
+    return d
+
+
+def _current_parquet_snapshot(p, d):
+    with pytest.raises(Exception, match="current snapshot is") as e:
+        p.sql(f'SELECT * FROM parquet."{d}" FOR VERSION AS OF 1').to_arrow()
+    return int(str(e.value).rsplit("current snapshot is ", 1)[1].split()[0].strip(".,)\"'"))
+
+
+def test_parquet_snapshots(p, tmp_path):
+    d = _parquet_dir(tmp_path, [{"k": "a", "v": 1}, {"k": "b", "v": 2}])
+    snap = _current_parquet_snapshot(p, d)
+    v = p.view("ev", f'SELECT k AS _id, v FROM parquet."{d}" FOR VERSION AS OF {snap}')
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, v FROM ev ORDER BY _id") == [{"_id": "a", "v": 1}, {"_id": "b", "v": 2}]
+    [job] = rows(p, "SELECT inputs FROM fg.jobs WHERE id = ?", [j.id])
+    assert {"node": job["inputs"][0]["node"], "table": f"parquet.{d}", "version": snap} in job["inputs"]
+    _parquet_dir(tmp_path, [{"k": "c", "v": 3}])
+    with pytest.raises(Exception, match="changed since snapshot"):
+        p.sql(f'SELECT * FROM parquet."{d}" FOR VERSION AS OF {snap}').to_arrow()
+
+
+def test_delta_versions(p, tmp_path):
+    import pyarrow as pa
+    from deltalake import write_deltalake
+
+    path = str(tmp_path / "delta_t")
+    write_deltalake(path, pa.Table.from_pylist([{"k": "a", "v": 1}]))
+    write_deltalake(path, pa.Table.from_pylist([{"k": "b", "v": 2}]), mode="append")
+    v0 = p.view("d0", f'SELECT k AS _id, v FROM delta."{path}" FOR VERSION AS OF 0')
+    v1 = p.view("d1", f'SELECT k AS _id, v FROM delta."{path}" FOR VERSION AS OF 1')
+    j = p.run(v0, v1).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id FROM d0") == [{"_id": "a"}]
+    assert rows(p, "SELECT _id FROM d1 ORDER BY _id") == [{"_id": "a"}, {"_id": "b"}]
+
+
+def _iceberg(tmp_path):
+    import pyarrow as pa
+    from pyiceberg.catalog.sql import SqlCatalog
+
+    wh = tmp_path / "warehouse"
+    wh.mkdir()
+    uri = f"sqlite:///{tmp_path / 'catalog.db'}"
+    cat = SqlCatalog("local", uri=uri, warehouse=f"file://{wh}")
+    cat.create_namespace("db")
+    first = pa.Table.from_pylist([{"k": "a", "v": 1}])
+    t = cat.create_table("db.events", schema=first.schema)
+    t.append(first)
+    s1 = t.current_snapshot().snapshot_id
+    t.append(pa.Table.from_pylist([{"k": "b", "v": 2}]))
+    s2 = t.current_snapshot().snapshot_id
+    return uri, s1, s2
+
+
+def test_iceberg_snapshots(p, tmp_path, monkeypatch):
+    uri, s1, s2 = _iceberg(tmp_path)
+    monkeypatch.setenv("FG_ICEBERG_CATALOG", uri)
+    v = p.view("ice", f"SELECT k AS _id, v FROM iceberg.db.events FOR VERSION AS OF {s1}")
+    v["w"] = fg.op(double)(v.v)
+    j = p.run(v, v.w).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, w FROM ice") == [{"_id": "a", "w": 2}]
+    assert rows(p, f"SELECT count(*) AS n FROM iceberg.db.events FOR VERSION AS OF {s2}") == [{"n": 2}]
+    COUNT.clear()
+    count = fg.op(counted)
+    v = p.view("ice", f"SELECT k AS _id, v FROM iceberg.db.events FOR VERSION AS OF {s1}")
+    v["w"] = count(v.v)
+    p.run(v, v.w).wait()
+    p.run(v, v.w).wait()
+    assert COUNT["n"] == 1, "the same snapshot is a hit"
+    v = p.view("ice", f"SELECT k AS _id, v FROM iceberg.db.events FOR VERSION AS OF {s2}")
+    v["w"] = count(v.v)
+    p.run(v, v.w).wait()
+    assert COUNT["n"] == 2, "a new snapshot computes only the new row"
+
+
+def test_lookup_against_an_external_snapshot_streams(p, tmp_path, monkeypatch):
+    uri, s1, _ = _iceberg(tmp_path)
+    monkeypatch.setenv("FG_ICEBERG_CATALOG", uri)
+    SEEN.clear()
+    src = p.table("src", PRODUCE(n=3 * 256))
+    v = p.view(
+        "with_ext",
+        f"SELECT s._id, s.x, e.v FROM src s LEFT JOIN iceberg.db.events FOR VERSION AS OF {s1} e ON e.k = 'a'",
+    )
+    v["y"] = fg.op(noted)(v.x)
+    j = p.run(src, v, v.y).wait()
+    assert j.status == "succeeded", j._error
+    assert min(SEEN["downstream"]) < max(SEEN["source"])
+    assert rows(p, "SELECT v FROM with_ext WHERE _id = 'r0001'") == [{"v": 1}]
+
+
+def test_unversioned_external_reads_need_store_false(p, tmp_path):
+    d = _parquet_dir(tmp_path, [{"k": "a", "v": 1}])
+    v = p.view("live_ev", f'SELECT k AS _id, v FROM parquet."{d}"')
+    with pytest.raises(Exception, match="without a snapshot"):
+        p.run(v).wait()
+    v = p.view("live_ev", f'SELECT k AS _id, v FROM parquet."{d}"', store=False)
+    v2 = p.view("over", "SELECT _id, v FROM live_ev")
+    j = p.run(v2).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id FROM over") == [{"_id": "a"}]
+
+
+def test_fg_sql_matches_p_sql(p):
+    import csv
+    import io
+    import json
+
+    t = p.table("t", [{"id": str(i), "x": i, "s": f"v{i}"} for i in range(5)])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    q = "SELECT _id, x, y, s FROM t ORDER BY _id"
+    want = rows(p, q)
+    got = list(csv.DictReader(io.StringIO(fg_cli(p, "sql", q, FG_SQL_FORMAT="csv").stdout)))
+    assert [{k: str(v) for k, v in r.items()} for r in want] == got
+    lines = fg_cli(p, "sql", q, FG_SQL_FORMAT="json").stdout.splitlines()
+    assert [json.loads(line) for line in lines] == want
+    assert "y" in fg_cli(p, "sql", q).stdout
+
+
+# ── use cases of design section 9 that are SQL ─────────────────────────────────
+
+
+def test_rows_added_after_a_date(p):
+    docs = p.table("docs", [{"id": "old", "x": 1}])
+    audio = p.table("audio", fg.op(split_words)(docs.x))
+    j1 = p.run(audio).wait()
+    [since] = rows(p, "SELECT finished FROM fg.jobs WHERE id = ?", [j1.id])
+    docs.append([{"id": "new", "x": 2}])
+    j2 = p.run(audio).wait()
+    assert j2.status == "succeeded", j2._error
+    assert rows(p, "SELECT _job FROM audio WHERE _parent = 'new'") == [{"_job": j2.id}]
+    p.view(
+        "recent",
+        "SELECT _id FROM audio WHERE _job IN (SELECT id FROM fg.jobs WHERE finished > :since)",
+        params={"since": str(since["finished"])},
+        store=False,
+    )
+    assert rows(p, "SELECT _id FROM recent") == [{"_id": "new:0"}]
+
+
+def test_cost_report_and_alert_views(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    t["y"] = fg.op(double)(t.x)
+    t["bad"] = fg.op(fail_always, retries=0)(t.x)
+    j = p.run(t.y, t.bad).wait()
+    cost = p.view(
+        "cost",
+        "SELECT op || ':' || job AS _id, op, job, sum(gpu_seconds) AS gpu_seconds, count(*) AS calls "
+        "FROM fg.calls GROUP BY op, job",
+    )
+    alerts = p.view(
+        "alerts", "SELECT op || ':' || job AS _id, op, count(*) AS n FROM fg.errors GROUP BY op, job"
+    )
+    posted: list[str] = []
+    alerts["sent"] = fg.op(lambda op, n: posted.append(f"{op}: {n} errors") or True, name="post_alert")(
+        alerts.op, alerts.n
+    )
+    k = p.run(cost, alerts, alerts.sent).wait()
+    assert k.status == "succeeded", k._error
+    assert {r["op"] for r in rows(p, "SELECT op FROM cost WHERE job = ?", [j.id])} >= {
+        "double",
+        "fail_always",
+    }
+    assert posted == ["fail_always: 4 errors"]
+
+
+def test_freshness_view_compares_with_now(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    p.view(
+        "freshness",
+        "SELECT 't' AS _id, (SELECT max(finished) FROM fg.jobs) > now() - INTERVAL '1 hour' AS fresh",
+        store=False,
+    )
+    assert rows(p, "SELECT fresh FROM freshness") == [{"fresh": True}]
+
+
+def test_human_labelling_review_queue(p):
+    cands = p.table("candidates", [{"id": str(i), "text": f"utterance {i}"} for i in range(4)])
+    reviews = p.table("reviews")
+    queue = p.view(
+        "review_queue",
+        "SELECT c._id, c.text FROM candidates c WHERE c._id NOT IN (SELECT _id FROM reviews)",
+        store=False,
+    )
+    assert cands.name and queue.name
+    reviews.append([{"id": "1", "label": "good"}, {"id": "2", "label": "bad"}])
+    assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM review_queue")) == ["0", "3"]
+    dataset = p.view(
+        "labelled",
+        "SELECT c._id, c.text, r.label FROM candidates c JOIN reviews r ON c._id = r._id WHERE r.label = 'good'",
+    )
+    j = p.run(dataset).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, label FROM labelled") == [{"_id": "1", "label": "good"}]
+
+
+def fail_always(x: int) -> int:
+    raise ValueError(f"bad {x}")
+
+
+@dataclasses.dataclass
+class Processed:
+    transcript: str
+    words: int
+
+
+def process(x: int) -> Processed:
+    return Processed(transcript=f"text {x}", words=x)
+
+
+def test_dataclasses_are_structs_and_paths_are_hashes(p, tmp_path):
+    f = tmp_path / "a.wav"
+    f.write_bytes(b"RIFF....")
+    t = p.table("t", [{"id": "a", "x": 2, "audio": f}])
+    t["processed"] = fg.op(process)(t.x)
+    p.run(t.processed).wait()
+    assert rows(p, "SELECT processed.transcript AS tr, processed.words AS w FROM t") == [
+        {"tr": "text 2", "w": 2}
+    ]
+    [r] = rows(p, "SELECT audio FROM t")
+    assert len(r["audio"]) == 64 and all(c in "0123456789abcdef" for c in r["audio"])
+    v = p.view("texts", "SELECT _id, processed.transcript AS transcript FROM t WHERE processed.words > 1")
+    p.run(v).wait()
+    assert rows(p, "SELECT transcript FROM texts") == [{"transcript": "text 2"}]

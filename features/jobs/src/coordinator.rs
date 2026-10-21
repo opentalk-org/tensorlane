@@ -236,6 +236,23 @@ impl Coordinator {
         for id in &listed {
             let node = index.node(id)?;
             if let NodeKind::View { sql, store, .. } = &node.kind {
+                let (_, versioned) = fg_sql::rewrite_versions(sql)?;
+                for (table, version) in versioned {
+                    let fg_sql::VersionRef::Id(id) = version else {
+                        continue;
+                    };
+                    let job = match id.strip_prefix("call-") {
+                        Some(_) => self.catalog.call(&id).await?.map(|c| c.job),
+                        None => Some(id.clone()),
+                    };
+                    if let Some(job) = job
+                        && self.catalog.is_collected(&job).await?
+                    {
+                        return Err(Error::VersionGone(format!(
+                            "{table} FOR VERSION AS OF '{id}': garbage collection removed the versions of job {job}"
+                        )));
+                    }
+                }
                 for (table, snapshot) in external_reads(sql)? {
                     match snapshot {
                         Some(v) => inputs

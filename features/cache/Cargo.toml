@@ -7,6 +7,11 @@ license.workspace = true
 [dependencies]
 fg-core.workspace = true
 fg-tables.workspace = true
+fg-catalog.workspace = true
+arrow-ipc.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+futures.workspace = true
 arrow.workspace = true
 blake3.workspace = true
 lance.workspace = true

@@ -1,4 +1,7 @@
 import importlib
+import os
+import pathlib
+import subprocess
 import sys
 import textwrap
 import uuid
@@ -36,3 +39,12 @@ def rows(p, sql, params=None):
 
 def progress(job):
     return {r["op"]: r for r in job.progress().to_pylist()}
+
+
+FG = pathlib.Path(__file__).resolve().parents[1] / "target" / "debug" / "fg"
+
+
+def fg_cli(p, *args, **env):
+    """Run the `fg` binary against a test-mode project's store."""
+    full = {**os.environ, "FG_PROJECT": p.name, "FG_STORE": p._runtime.store_uri, **env}
+    return subprocess.run([str(FG), *args], env=full, capture_output=True, text=True, check=True)

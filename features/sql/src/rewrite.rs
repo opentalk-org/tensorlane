@@ -122,6 +122,16 @@ pub fn versioned_name(table: &str, version: &VersionRef) -> String {
     }
 }
 
+/// The table and version a relation name from `versioned_name` stands for.
+pub fn split_versioned(name: &str) -> Option<(String, VersionRef)> {
+    let (table, v) = name.rsplit_once("@@")?;
+    let version = match v.parse::<u64>() {
+        Ok(n) => VersionRef::Snapshot(n),
+        Err(_) => VersionRef::Id(v.to_string()),
+    };
+    Some((table.to_string(), version))
+}
+
 /// Rewrite `<table> FOR VERSION AS OF <ref>` into a quoted relation name; returns the
 /// rewritten SQL and every (table, version) it names.
 pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)> {

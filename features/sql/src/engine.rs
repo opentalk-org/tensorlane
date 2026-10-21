@@ -4,8 +4,8 @@ use std::sync::Arc;
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::MemorySchemaProvider;
-use datafusion::common::Column;
 use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::{Column, TableReference};
 use datafusion::datasource::MemTable;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::FairSpillPool;
@@ -28,7 +28,7 @@ use lance::datafusion::LanceTableProvider;
 use futures::future::BoxFuture;
 
 use crate::external::{self, parse_external};
-use crate::rewrite::{VersionRef, bind_params, rewrite_versions, versioned_name};
+use crate::rewrite::{VersionRef, bind_params, rewrite_versions, split_versioned};
 
 #[derive(Clone, Debug, Default)]
 pub enum Params {
@@ -118,7 +118,7 @@ impl SqlEngine {
             if depth > 32 {
                 return Err(Error::Sql("views nest more than 32 deep (a cycle?)".into()));
             }
-            let (rewritten, versioned) = rewrite_versions(sql)?;
+            let (rewritten, _) = rewrite_versions(sql)?;
             let ctx = SessionContext::new_with_config_rt(
                 SessionConfig::new()
                     .with_information_schema(false)
@@ -162,10 +162,8 @@ impl SqlEngine {
                     self.register_system(&ctx, sys).await?;
                     continue;
                 }
-                if let Some((table, version)) = versioned
-                    .iter()
-                    .find(|(t, v)| &versioned_name(t, v) == name)
-                {
+                if let Some((table, version)) = split_versioned(name) {
+                    let (table, version) = (&table, &version);
                     if let Some(ext) = parse_external(table) {
                         let VersionRef::Snapshot(n) = version else {
                             return Err(Error::Sql(format!(
@@ -204,7 +202,7 @@ impl SqlEngine {
                     let df = self
                         .frame(&inner, &nested, runtime.clone(), depth + 1)
                         .await?;
-                    ctx.register_table(name.as_str(), df.into_view())
+                    ctx.register_table(TableReference::bare(name.as_str()), df.into_view())
                         .map_err(derr)?;
                     fg_tables.insert(name.clone());
                     continue;
@@ -223,7 +221,7 @@ impl SqlEngine {
                         let empty =
                             MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])
                                 .map_err(derr)?;
-                        ctx.register_table(name.as_str(), Arc::new(empty))
+                        ctx.register_table(TableReference::bare(name.as_str()), Arc::new(empty))
                             .map_err(derr)?;
                     }
                     None => continue,
@@ -554,7 +552,8 @@ fn register_memory(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    ctx.register_table(name, view).map_err(derr)?;
+    ctx.register_table(TableReference::bare(name), view)
+        .map_err(derr)?;
     Ok(())
 }
 
@@ -615,7 +614,7 @@ fn register_dataset(
                     None => continue,
                 }
             }
-            _ => exprs.push(quoted.alias_with_metadata(n, meta)),
+            _ => exprs.push(quoted),
         }
     }
     // Columns with a recipe but no computed cell yet read as NULL.
@@ -634,7 +633,8 @@ fn register_dataset(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    ctx.register_table(name, view).map_err(derr)?;
+    ctx.register_table(TableReference::bare(name), view)
+        .map_err(derr)?;
     Ok(())
 }
 
@@ -804,6 +804,28 @@ mod tests {
             &user,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn cursor_positions() {
+        let c = r#"[{"param": "examples", "table": "t", "version": 4, "pass": 0, "offset": 50},
+                    {"param": "validation", "table": "v", "version": 2, "pass": 3, "offset": 7}]"#;
+        assert_eq!(
+            cursor_position(c, "t"),
+            Some(ReadPosition {
+                version: 4,
+                rows: Some(50)
+            })
+        );
+        assert_eq!(
+            cursor_position(c, "v"),
+            Some(ReadPosition {
+                version: 2,
+                rows: None
+            }),
+            "a later pass read the whole version"
+        );
+        assert_eq!(cursor_position(c, "other"), None);
     }
 
     #[tokio::test]
