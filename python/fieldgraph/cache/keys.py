@@ -1,0 +1,384 @@
+"""Op keys from the code an op reaches (design section 4).
+
+Starting from the function (or the whole class), every global name it uses is followed:
+project functions and classes recursively, module-level constants by value, installed
+packages by name and version (from `uv.lock`, else the installed version). Each piece of
+code is hashed as normalized syntax, so comments, docstrings and formatting never change a key.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import dataclasses
+import functools
+import importlib.metadata
+import inspect
+import os
+import pathlib
+import sys
+import sysconfig
+import textwrap
+import tomllib
+import types
+import warnings
+from collections.abc import Callable
+from typing import Any
+
+import cloudpickle
+
+from fieldgraph import _native
+
+
+def blake3_hex(data: bytes) -> str:
+    return _native.hash_bytes(data)
+
+
+@dataclasses.dataclass
+class Reached:
+    code_hash: str
+    packages: dict[str, str]
+    reaches: list[str]
+
+
+_STDLIB = {pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["stdlib"], sysconfig.get_paths()["platstdlib"]}}
+_SITE = {pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}}
+
+
+def _module_kind(module: types.ModuleType | None) -> str:
+    """'project', 'package', 'stdlib' or 'builtin'."""
+    if module is None:
+        return "builtin"
+    name = module.__name__.split(".")[0]
+    if name in sys.builtin_module_names or name in sys.stdlib_module_names:
+        return "stdlib"
+    file = getattr(module, "__file__", None)
+    if not file:
+        return "builtin"
+    path = pathlib.Path(file).resolve()
+    if any(path.is_relative_to(s) for s in _SITE) or "site-packages" in path.parts or "dist-packages" in path.parts:
+        return "package"
+    if any(path.is_relative_to(s) for s in _STDLIB):
+        return "stdlib"
+    return "project"
+
+
+@functools.cache
+def _distributions() -> dict[str, list[str]]:
+    return importlib.metadata.packages_distributions()
+
+
+@functools.cache
+def _lock_versions(lock: str | None) -> dict[str, str]:
+    if not lock:
+        return {}
+    try:
+        data = tomllib.loads(pathlib.Path(lock).read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return {p["name"].lower().replace("_", "-"): p.get("version", "") for p in data.get("package", [])}
+
+
+def find_lock(start: pathlib.Path | None = None) -> str | None:
+    d = (start or pathlib.Path.cwd()).resolve()
+    for p in [d, *d.parents]:
+        if (p / "uv.lock").exists():
+            return str(p / "uv.lock")
+    return None
+
+
+def package_version(top_module: str, lock: str | None) -> tuple[str, str]:
+    dists = _distributions().get(top_module, [top_module])
+    name = dists[0]
+    norm = name.lower().replace("_", "-")
+    locked = _lock_versions(lock).get(norm)
+    if locked:
+        return norm, locked
+    try:
+        return norm, importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return norm, "unknown"
+
+
+class _Normalize(ast.NodeTransformer):
+    """Drop docstrings; the rest of the tree is compared without positions."""
+
+    def _strip(self, node: Any) -> Any:
+        self.generic_visit(node)
+        body = getattr(node, "body", None)
+        if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
+                and isinstance(body[0].value.value, str):
+            node.body = body[1:] or [ast.Pass()]
+        return node
+
+    visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = visit_Module = _strip
+
+
+def _source_tree(obj: Any) -> ast.AST | None:
+    try:
+        src = textwrap.dedent(inspect.getsource(obj))
+    except (OSError, TypeError):
+        return None
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        try:
+            tree = ast.parse("if True:\n" + textwrap.indent(src, " "))
+        except SyntaxError:
+            return None
+    return _Normalize().visit(tree)
+
+
+def _dotted(node: ast.AST) -> list[str] | None:
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return parts[::-1]
+    return None
+
+
+_DYNAMIC = {"eval", "exec", "__import__"}
+
+
+class _Walker:
+    def __init__(self, name: str):
+        self.name = name
+        self.lock = find_lock()
+        self.pieces: list[str] = []
+        self.packages: dict[str, str] = {}
+        self.reaches: list[str] = []
+        self.seen: set[int] = set()
+        self.warned: set[str] = set()
+
+    def warn(self, what: str) -> None:
+        if what not in self.warned:
+            self.warned.add(what)
+            warnings.warn(f"op {self.name!r}: {what}; code reached only this way is invisible to its key",
+                          stacklevel=4)
+
+    def package(self, module_name: str) -> None:
+        name, version = package_version(module_name.split(".")[0], self.lock)
+        self.packages[name] = version
+
+    def follow(self, obj: Any, label: str) -> None:
+        if isinstance(obj, types.ModuleType):
+            kind = _module_kind(obj)
+            if kind == "package":
+                self.package(obj.__name__)
+            return
+        if id(obj) in self.seen:
+            return
+        if isinstance(obj, types.FunctionType | type | types.MethodType | functools.partial):
+            self.seen.add(id(obj))
+        target = obj.__func__ if isinstance(obj, types.MethodType) else obj
+        if isinstance(target, functools.partial):
+            self.follow(target.func, label)
+            self.constant(("partial", target.args, sorted(target.keywords.items())), label)
+            return
+        if isinstance(target, types.FunctionType | type):
+            module = sys.modules.get(getattr(target, "__module__", "") or "")
+            kind = _module_kind(module)
+            if kind == "package":
+                self.package(target.__module__)
+                return
+            if kind in ("stdlib", "builtin") and module is not None and target.__module__ != "__main__":
+                return
+            self.code(target)
+            return
+        if isinstance(target, types.BuiltinFunctionType | types.BuiltinMethodType):
+            mod = getattr(target, "__module__", None)
+            if mod and _module_kind(sys.modules.get(mod)) == "package":
+                self.package(mod)
+            return
+        self.constant(obj, label)
+
+    def constant(self, v: Any, label: str) -> None:
+        self.pieces.append(f"const {label}={value_hash(v, self)}")
+
+    def code(self, obj: Any) -> None:
+        qual = f"{obj.__module__}.{obj.__qualname__}"
+        self.reaches.append(qual)
+        tree = _source_tree(obj)
+        if tree is None:
+            code = getattr(obj, "__code__", None)
+            self.pieces.append(f"code {qual} {blake3_hex(code.co_code) if code else qual}")
+            names = code.co_names if code else ()
+            self.globals_of(obj, [[n] for n in names])
+            return
+        self.pieces.append(f"code {obj.__qualname__} {ast.dump(tree, include_attributes=False)}")
+        chains: list[list[str]] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute | ast.Name) and isinstance(getattr(node, "ctx", None), ast.Load):
+                d = _dotted(node)
+                if d:
+                    chains.append(d)
+            elif isinstance(node, ast.Import):
+                for a in node.names:
+                    self.imported(a.name)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                self.imported(node.module, [a.name for a in node.names])
+            if isinstance(node, ast.Call):
+                fn = _dotted(node.func) or []
+                if fn and fn[-1] in _DYNAMIC:
+                    self.warn(f"{fn[-1]}() is called")
+                if fn == ["getattr"] and len(node.args) >= 2 and not isinstance(node.args[1], ast.Constant):
+                    self.warn("getattr() with a computed name")
+                if fn and fn[-1] == "import_module":
+                    self.warn("importlib.import_module() is called")
+        self.globals_of(obj, chains)
+        if isinstance(obj, type):
+            for base in obj.__bases__:
+                if base is not object:
+                    self.follow(base, base.__qualname__)
+        else:
+            if obj.__defaults__:
+                for i, d in enumerate(obj.__defaults__):
+                    self.follow_value(d, f"{qual}.default{i}")
+            for k, d in (obj.__kwdefaults__ or {}).items():
+                self.follow_value(d, f"{qual}.{k}")
+            wrapped = getattr(obj, "__wrapped__", None)
+            if wrapped is not None:
+                self.follow(wrapped, qual)
+
+    def imported(self, module: str, names: list[str] | None = None) -> None:
+        try:
+            mod = importlib.import_module(module)
+        except Exception:
+            return
+        kind = _module_kind(mod)
+        if kind == "package":
+            self.package(module)
+        elif kind == "project":
+            for n in names or []:
+                if hasattr(mod, n):
+                    self.follow_value(getattr(mod, n), f"{module}.{n}")
+
+    def follow_value(self, v: Any, label: str) -> None:
+        if callable(v) or isinstance(v, types.ModuleType):
+            self.follow(v, label)
+        elif isinstance(v, dict):
+            for k, x in sorted(v.items(), key=lambda kv: repr(kv[0])):
+                self.follow_value(x, f"{label}[{k!r}]")
+        else:
+            self.constant(v, label)
+
+    def globals_of(self, obj: Any, chains: list[list[str]]) -> None:
+        fn = obj
+        scope: dict[str, Any] = {}
+        if isinstance(obj, type):
+            module = sys.modules.get(obj.__module__)
+            scope = dict(vars(module)) if module else {}
+        else:
+            scope = dict(getattr(fn, "__globals__", {}))
+            code = getattr(fn, "__code__", None)
+            if code is not None and fn.__closure__:
+                for name, cell in zip(code.co_freevars, fn.__closure__, strict=False):
+                    try:
+                        scope[name] = cell.cell_contents
+                    except ValueError:
+                        pass
+        local_names = _local_names(obj)
+        for chain in chains:
+            root = chain[0]
+            if root in local_names or root not in scope:
+                continue
+            v = scope[root]
+            label = ".".join(chain)
+            for part in chain[1:]:
+                if isinstance(v, types.ModuleType) and _module_kind(v) == "package":
+                    break
+                nxt = getattr(v, part, None) if isinstance(v, types.ModuleType | type) else None
+                if nxt is None:
+                    break
+                v = nxt
+            if isinstance(v, types.ModuleType):
+                self.follow(v, label)
+            elif v is not builtins and v is not obj:
+                self.follow_value(v, label)
+
+
+def _local_names(obj: Any) -> set[str]:
+    code = getattr(obj, "__code__", None)
+    if code is None:
+        return set()
+    return set(code.co_varnames) | set(code.co_cellvars)
+
+
+def value_hash(v: Any, walker: _Walker | None = None) -> str:
+    """Hash of an argument or constant by value. Paths by content; callables by code."""
+    if v is None or isinstance(v, bool | int | float | str | bytes):
+        return blake3_hex(repr((type(v).__name__, v)).encode())
+    if isinstance(v, pathlib.PurePath):
+        return "path:" + path_hash(pathlib.Path(v))
+    if isinstance(v, list | tuple):
+        return blake3_hex(("seq:" + ",".join(value_hash(x, walker) for x in v)).encode())
+    if isinstance(v, set | frozenset):
+        return blake3_hex(("set:" + ",".join(sorted(value_hash(x, walker) for x in v))).encode())
+    if isinstance(v, dict):
+        items = sorted((value_hash(k, walker), value_hash(x, walker)) for k, x in v.items())
+        return blake3_hex(("map:" + ",".join(f"{a}={b}" for a, b in items)).encode())
+    secret = getattr(v, "__fg_secret__", None)
+    if secret is not None:
+        return blake3_hex(f"secret:{secret}".encode())
+    identity = getattr(v, "__fg_identity__", None)
+    if identity is not None:
+        return blake3_hex(f"ref:{identity()}".encode())
+    if dataclasses.is_dataclass(v) and not isinstance(v, type):
+        fields = {f.name: getattr(v, f.name) for f in dataclasses.fields(v)}
+        return blake3_hex((f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode())
+    if callable(v):
+        r = reached(v, getattr(v, "__qualname__", repr(v)))
+        return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
+    try:
+        return blake3_hex(cloudpickle.dumps(v))
+    except Exception:
+        return blake3_hex(repr(v).encode())
+
+
+_path_cache: dict[tuple[str, int, int], str] = {}
+
+
+def path_hash(p: pathlib.Path) -> str:
+    """Content hash of a file, cached per path/size/mtime."""
+    try:
+        st = p.stat()
+    except OSError:
+        return blake3_hex(f"missing:{p}".encode())
+    k = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+    if k not in _path_cache:
+        if p.is_dir():
+            parts = sorted(f"{q.relative_to(p)}={path_hash(q)}" for q in p.rglob("*") if q.is_file())
+            _path_cache[k] = blake3_hex("\n".join(parts).encode())
+        else:
+            _path_cache[k] = blake3_hex(p.read_bytes())
+    return _path_cache[k]
+
+
+def reached(fn: Callable[..., Any], name: str) -> Reached:
+    """The code `fn` reaches, its packages, and the qualified names followed."""
+    w = _Walker(name)
+    w.follow(fn, name)
+    return Reached(
+        code_hash=blake3_hex("\n".join(w.pieces).encode()),
+        packages=dict(sorted(w.packages.items())),
+        reaches=w.reaches,
+    )
+
+
+def git_state(cwd: str | None = None) -> tuple[str | None, str | None]:
+    """`(commit, hash of uncommitted changes)` of the client's working tree."""
+    import subprocess
+
+    cwd = cwd or os.getcwd()
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=5)
+        if commit.returncode != 0:
+            return None, None
+        diff = subprocess.run(["git", "diff", "HEAD"], cwd=cwd, capture_output=True, timeout=10)
+        dirty = blake3_hex(diff.stdout) if diff.stdout else None
+        return commit.stdout.strip(), dirty
+    except (OSError, subprocess.SubprocessError):
+        return None, None

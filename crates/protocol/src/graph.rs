@@ -129,8 +129,9 @@ pub enum NodeKind {
         store: bool,
         inputs: Vec<String>,
     },
-    /// `t.of(T)`: yields of one type, its fields as columns.
-    Of { table: String, type_name: String },
+    /// `t.of(T)`: yields of one type, its fields as columns (`fields` = None for `dict`:
+    /// every column the yields have).
+    Of { table: String, type_name: String, fields: Option<Vec<String>> },
     /// An `@fg.graph` call: one node in lineage; listing any output lists every inner node.
     Graph { name: String, key: Key, inner: Vec<String> },
 }
@@ -163,6 +164,7 @@ pub enum ArgValue {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableSpec {
     pub name: String,
+    #[serde(flatten)]
     pub source: TableSource,
     pub columns: Vec<ColumnSpec>,
     /// Named with `p.table` / `p.view`; anonymous tables get internal names.
@@ -174,6 +176,9 @@ pub struct TableSpec {
 pub enum TableSource {
     /// Literal rows or `None`: editable with append/update/delete.
     Editable,
+    /// A table this client did not define (e.g. another team's, named in SQL): always read
+    /// as committed.
+    Existing,
     /// The output of a node (a yielding call, a view or an `of`).
     Node { node: String },
 }

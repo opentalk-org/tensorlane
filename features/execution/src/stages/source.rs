@@ -1,0 +1,162 @@
+//! A source: a generator with no table input. One call yields the table; its call key is
+//! hash(op key, plain args), so an unchanged source is a hit and its committed rows are
+//! replayed to readers.
+
+use std::sync::Arc;
+
+use arrow::array::RecordBatch;
+use arrow_ipc::writer::StreamWriter;
+use fg_core::{Error, Hasher, Key, Result, new_call_id};
+use fg_graph::GraphIndex;
+use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress};
+use futures::StreamExt;
+
+use super::yields::{INDEX, Owner, rows_from_entries};
+use super::{report_errors, report_logs};
+use crate::commit::Write;
+use crate::edge::{Msg, Sender};
+use crate::runtime::Ctx;
+use crate::util::{quote, u32s};
+
+pub struct SourceStage {
+    node: String,
+    op: OpSpec,
+    call_key: Key,
+    table: String,
+}
+
+impl SourceStage {
+    pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<SourceStage> {
+        let NodeKind::Call { op, key_base, .. } = &node.kind else { return Err(Error::Planning(format!("{} is not a call", node.id))) };
+        let table = index.table_of(&node.id).ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
+        let call_key = Hasher::new("fg-call").raw(&key_base.0).finish();
+        Ok(SourceStage { node: node.id.clone(), op: index.op(op)?.clone(), call_key, table: table.to_string() })
+    }
+
+    pub async fn run(self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
+        if !ctx.refresh(&self.op.name) {
+            if let Some(prev) = ctx.control.find_call(self.call_key).await? {
+                if prev.status == CallStatus::Succeeded && ctx.tables.latest(&self.table).await?.is_some() {
+                    return self.replay(&ctx, &prev.id, out).await;
+                }
+            }
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match self.call(&ctx, out.as_ref(), attempt).await {
+                Ok(()) => return Ok(()),
+                Err(Error::Worker(e)) if attempt <= self.op.options.retries => {
+                    tracing::warn!("source {} attempt {attempt} failed: {e}", self.op.name);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    async fn replay(&self, ctx: &Arc<Ctx>, call: &str, out: Option<Sender>) -> Result<()> {
+        let Some(out) = out else { return Ok(()) };
+        let ds = ctx.tables.latest(&self.table).await?.unwrap();
+        let mut stream = ctx.tables.scan_stream(&ds, None, Some(&format!("_call = {}", quote(call))), ctx.config.batch_rows).await?;
+        let mut n = 0;
+        while let Some(b) = stream.next().await {
+            let b = b.map_err(Error::storage)?;
+            n += b.num_rows() as u64;
+            out.send(Msg { batch: b, fresh: false }).await?;
+        }
+        ctx.control.progress(&ctx.job_id, &self.op.name, Progress { rows_in: 1, done: 0, cached: n, failed: 0 });
+        Ok(())
+    }
+
+    async fn call(&self, ctx: &Arc<Ctx>, out: Option<&Sender>, attempt: u32) -> Result<()> {
+        let call_id = new_call_id();
+        let record = |status, rows_out, result_blob| CallRecord {
+            id: call_id.clone(),
+            job_id: ctx.job_id.clone(),
+            op: self.op.name.clone(),
+            call_key: self.call_key,
+            table: Some(self.table.clone()),
+            status,
+            rows_out,
+            result_blob,
+            cursor: None,
+        };
+        ctx.control.record_call(record(CallStatus::Running, 0, None)).await?;
+        let mut src = ctx.workers.start_source(&ctx.job_id, &self.node, &self.op.name).await?;
+        let limit = ctx.plan.limit;
+        let mut produced = 0u64;
+        let mut stopped_early = false;
+        while let Some(chunk) = src.next().await? {
+            ctx.check_cancelled()?;
+            report_logs(ctx, &self.op.name, "default", &chunk.logs);
+            if !chunk.errors.is_empty() {
+                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &chunk.errors);
+                let e = &chunk.errors[0];
+                ctx.control.record_call(record(CallStatus::Failed, produced, None)).await?;
+                if attempt > self.op.options.retries {
+                    return Err(Error::Worker(format!("{}: {}: {}", self.op.name, e.error_type, e.message)));
+                }
+                return Err(Error::Worker(e.message.clone()));
+            }
+            let mut rows = chunk.rows;
+            if let Some(l) = limit {
+                let room = l.saturating_sub(produced) as usize;
+                if rows.num_rows() > room {
+                    rows = rows.slice(0, room);
+                    stopped_early = true;
+                }
+            }
+            if rows.num_rows() > 0 {
+                let idx = u32s(&rows, INDEX);
+                let pos: Vec<Vec<u64>> = idx.iter().map(|_| Vec::new()).collect();
+                let owners: Vec<Owner<'_>> = (0..rows.num_rows()).map(|i| Owner { id: &call_id, pos: &pos[i], key: "", is_parent: false }).collect();
+                let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(&call_id))?;
+                let batch = drop_key(batch)?;
+                produced += batch.num_rows() as u64;
+                ctx.sink(&self.table).write(Write::Upsert(batch.clone())).await?;
+                if let Some(o) = out {
+                    o.send(Msg { batch, fresh: true }).await?;
+                }
+            }
+            if stopped_early || limit.is_some_and(|l| produced >= l) {
+                stopped_early = true;
+                break;
+            }
+        }
+        let result = if stopped_early {
+            src.close().await;
+            None
+        } else {
+            src.result().await?
+        };
+        let result_blob = match result {
+            Some(b) => Some(ctx.tables.store().blobs().put_bytes(ipc_bytes(&b)?).await?),
+            None => None,
+        };
+        let sink = ctx.sink(&self.table);
+        sink.flush().await?;
+        if !stopped_early {
+            sink.write(Write::Delete(format!("_call IS NULL OR _call <> {}", quote(&call_id)))).await?;
+            sink.flush().await?;
+        }
+        let status = if stopped_early { CallStatus::Partial } else { CallStatus::Succeeded };
+        ctx.control.record_call(record(status, produced, result_blob)).await?;
+        ctx.control.progress(&ctx.job_id, &self.op.name, Progress { rows_in: 1, done: produced, cached: 0, failed: 0 });
+        Ok(())
+    }
+}
+
+fn drop_key(b: RecordBatch) -> Result<RecordBatch> {
+    let keep: Vec<usize> = (0..b.num_columns()).filter(|i| b.schema().field(*i).name() != fg_tables::KEY_COLUMN).collect();
+    b.project(&keep).map_err(Error::storage)
+}
+
+/// Arrow IPC stream bytes of a return value (stored as a blob; `.result` reads it).
+pub fn ipc_bytes(b: &RecordBatch) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut w = StreamWriter::try_new(&mut out, &b.schema()).map_err(Error::storage)?;
+    w.write(b).map_err(Error::storage)?;
+    w.finish().map_err(Error::storage)?;
+    drop(w);
+    Ok(out)
+}

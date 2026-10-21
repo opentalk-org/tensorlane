@@ -1,0 +1,11 @@
+line-length = 110
+target-version = "py311"
+extend-exclude = ["examples/speech/envs"]
+
+[lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501"]
+
+[lint.per-file-ignores]
+"*.pyi" = ["F401", "F811", "UP", "E", "W", "I"]
+"examples/**" = ["B", "UP", "I", "F841", "E741"]

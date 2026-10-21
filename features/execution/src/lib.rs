@@ -1,0 +1,17 @@
+//! The node runtime's pipeline (design §7): each job becomes stages connected by bounded
+//! edges (stored edges spill to disk, `store=False` edges block), batches go through cache
+//! probes to workers, and results commit to Lance through per-table commit sinks.
+
+mod commit;
+mod edge;
+mod runtime;
+mod stages;
+mod util;
+mod worker;
+
+pub use commit::{CommitSink, Write};
+pub use edge::{edge, EdgeKind, Msg, Receiver, Sender};
+pub use runtime::{Ctx, NodeRuntime};
+pub use stages::source::ipc_bytes;
+pub use stages::yields::{IDVAL, INDEX, ROW};
+pub use worker::{LogLine, RowError, RowsRequest, RowsResponse, SourceCall, WorkerPool, YieldChunk};

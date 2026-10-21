@@ -1,0 +1,128 @@
+//! The in-process worker (test mode, direct-call transport): requests go straight to the
+//! Python worker object (`fieldgraph.worker.InProcessWorker`), which calls user functions.
+
+use std::sync::Arc;
+
+use arrow::array::RecordBatch;
+use fg_core::{Error, Result};
+use fg_execution::{LogLine, RowError, RowsRequest, RowsResponse, SourceCall, WorkerPool, YieldChunk};
+use futures::future::BoxFuture;
+use pyo3::prelude::*;
+
+use crate::arrow_ffi::{batch_from_py, batch_to_reader};
+
+pub struct PyWorkerPool {
+    worker: Arc<Py<PyAny>>,
+}
+
+impl PyWorkerPool {
+    pub fn new(worker: Py<PyAny>) -> PyWorkerPool {
+        PyWorkerPool { worker: Arc::new(worker) }
+    }
+}
+
+fn perr(e: PyErr) -> Error {
+    Python::attach(|py| {
+        let tb = e.traceback(py).and_then(|t| t.format().ok()).unwrap_or_default();
+        Error::Worker(format!("{e}\n{tb}"))
+    })
+}
+
+type Errors = Vec<(u32, u32, String, String, String, bool)>;
+type Logs = Vec<(String, String)>;
+
+fn convert(errors: Errors, logs: Logs) -> (Vec<RowError>, Vec<LogLine>) {
+    (
+        errors
+            .into_iter()
+            .map(|(row, attempt, error_type, message, traceback, out_of_memory)| RowError { row, attempt, error_type, message, traceback, out_of_memory })
+            .collect(),
+        logs.into_iter().map(|(stream, line)| LogLine { stream, line }).collect(),
+    )
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce(Python<'_>) -> PyResult<T> + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(move || Python::attach(f).map_err(perr)).await.map_err(Error::worker)?
+}
+
+impl WorkerPool for PyWorkerPool {
+    fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>> {
+        let w = self.worker.clone();
+        Box::pin(async move {
+            blocking(move |py| {
+                let input = batch_to_reader(py, req.input)?;
+                let (values, errors, logs, worker): (Py<PyAny>, Errors, Logs, String) =
+                    w.call_method1(py, "call_rows", (req.job_id, req.node, req.op, input))?.extract(py)?;
+                let values = batch_from_py(py, values.bind(py))?;
+                let (errors, logs) = convert(errors, logs);
+                Ok(RowsResponse { values, errors, logs, worker })
+            })
+            .await
+        })
+    }
+
+    fn call_expand(&self, req: RowsRequest) -> BoxFuture<'_, Result<YieldChunk>> {
+        let w = self.worker.clone();
+        Box::pin(async move {
+            blocking(move |py| {
+                let input = batch_to_reader(py, req.input)?;
+                let (rows, errors, logs): (Py<PyAny>, Errors, Logs) = w.call_method1(py, "call_expand", (req.job_id, req.node, req.op, input))?.extract(py)?;
+                let rows = batch_from_py(py, rows.bind(py))?;
+                let (errors, logs) = convert(errors, logs);
+                Ok(YieldChunk { rows, errors, logs })
+            })
+            .await
+        })
+    }
+
+    fn start_source(&self, job_id: &str, node: &str, op: &str) -> BoxFuture<'_, Result<Box<dyn SourceCall>>> {
+        let w = self.worker.clone();
+        let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
+        Box::pin(async move {
+            let call = blocking(move |py| w.call_method1(py, "start_source", (job_id, node, op))).await?;
+            Ok(Box::new(PySource { call: Arc::new(call) }) as Box<dyn SourceCall>)
+        })
+    }
+}
+
+struct PySource {
+    call: Arc<Py<PyAny>>,
+}
+
+impl SourceCall for PySource {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<YieldChunk>>> {
+        let c = self.call.clone();
+        Box::pin(async move {
+            blocking(move |py| {
+                let r: Option<(Py<PyAny>, Errors, Logs)> = c.call_method0(py, "next_chunk")?.extract(py)?;
+                match r {
+                    None => Ok(None),
+                    Some((rows, errors, logs)) => {
+                        let rows = batch_from_py(py, rows.bind(py))?;
+                        let (errors, logs) = convert(errors, logs);
+                        Ok(Some(YieldChunk { rows, errors, logs }))
+                    }
+                }
+            })
+            .await
+        })
+    }
+
+    fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>> {
+        let c = self.call.clone();
+        Box::pin(async move {
+            blocking(move |py| {
+                let r: Option<Py<PyAny>> = c.call_method0(py, "result")?.extract(py)?;
+                r.map(|b| batch_from_py(py, b.bind(py))).transpose()
+            })
+            .await
+        })
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, ()> {
+        let c = self.call.clone();
+        Box::pin(async move {
+            let _ = blocking(move |py| c.call_method0(py, "close").map(|_| ())).await;
+        })
+    }
+}

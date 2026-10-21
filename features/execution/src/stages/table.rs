@@ -1,0 +1,351 @@
+//! A table's pipeline: rows arrive (from a listed producer, or a scan of the version read
+//! at job start), flow through the table's listed per-row columns in dependency order, and
+//! go on to the table's readers. Each column: cell keys → probe (the row's own stored key,
+//! then the op cache) → misses to a worker → results committed as cells and cache entries.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
+use arrow::compute::{concat_batches, interleave};
+use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys};
+use fg_core::{Error, Key, Result, new_call_id};
+use fg_graph::GraphIndex;
+use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
+use fg_system::CallEvent;
+use fg_tables::{internal_key_column, internal_recipe_column, is_internal};
+use futures::StreamExt;
+
+use super::{call_args, fg_catalog_now, key_hex, report_errors, report_logs};
+use crate::commit::Write;
+use crate::edge::{Msg, Receiver, Sender, broadcast};
+use crate::runtime::Ctx;
+use crate::util::{cast_to, common_type, set_column, str_array, strings, take_rows};
+use crate::worker::RowsRequest;
+
+struct ColumnPlan {
+    node: String,
+    /// Column name in stage batches: the recipe name, or `~<node>` when unnamed.
+    name: String,
+    stored: bool,
+    op: OpSpec,
+    key_base: Key,
+    args: Vec<ArgSpec>,
+}
+
+pub struct TableStage {
+    table: String,
+    columns: Vec<ColumnPlan>,
+}
+
+impl TableStage {
+    pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, table: &str, nodes: Vec<String>) -> Result<TableStage> {
+        let spec = index.table(table).ok();
+        let mut cols = Vec::new();
+        for id in &nodes {
+            let node = index.node(id)?;
+            let NodeKind::Call { op, key_base, args, .. } = &node.kind else { continue };
+            let cs = spec.and_then(|s| s.columns.iter().find(|c| &c.node == id));
+            cols.push(ColumnPlan {
+                node: id.clone(),
+                name: cs.map(|c| c.name.clone()).unwrap_or_else(|| format!("~{id}")),
+                stored: cs.is_some_and(|c| c.stored),
+                op: index.op(op)?.clone(),
+                key_base: *key_base,
+                args: args.clone(),
+            });
+        }
+        // Dependency order: a column reading another computed column of this table runs after it.
+        let mut ordered: Vec<ColumnPlan> = Vec::new();
+        while !cols.is_empty() {
+            let pos = cols
+                .iter()
+                .position(|c| {
+                    c.args.iter().all(|a| match &a.value {
+                        ArgValue::Column { column, .. } => !cols.iter().any(|o| &o.name == column && o.node != c.node),
+                        _ => true,
+                    })
+                })
+                .ok_or_else(|| Error::Planning(format!("columns of {table} depend on each other in a cycle")))?;
+            ordered.push(cols.remove(pos));
+        }
+        Ok(TableStage { table: table.to_string(), columns: ordered })
+    }
+
+    pub async fn run(self, ctx: Arc<Ctx>, input: Option<Receiver>, outs: Vec<Sender>) -> Result<()> {
+        let this = Arc::new(self);
+        let inflight = ctx.config.inflight_batches.max(1);
+        match input {
+            Some(mut rx) => {
+                let (tx, mut results) = tokio::sync::mpsc::channel::<tokio::task::JoinHandle<Result<Option<Msg>>>>(inflight);
+                let feeder = {
+                    let this = this.clone();
+                    let ctx = ctx.clone();
+                    async move {
+                        while let Some(msg) = rx.recv().await? {
+                            ctx.check_cancelled()?;
+                            let (this, ctx) = (this.clone(), ctx.clone());
+                            if tx.send(tokio::spawn(async move { this.process(&ctx, msg).await })).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok::<_, Error>(())
+                    }
+                };
+                let drain = async {
+                    while let Some(h) = results.recv().await {
+                        if let Some(m) = h.await.map_err(Error::worker)?? {
+                            broadcast(&outs, m).await?;
+                        }
+                    }
+                    Ok::<_, Error>(())
+                };
+                let (a, b) = tokio::join!(feeder, drain);
+                a?;
+                b?;
+            }
+            None => {
+                let version = ctx.plan.fixed.get(&this.table).copied();
+                let ds = match version {
+                    Some(0) => None,
+                    Some(v) => Some(ctx.tables.at(&this.table, v).await?),
+                    None => ctx.tables.latest(&this.table).await?,
+                };
+                if let Some(ds) = ds {
+                    let limit = if ctx.plan.live_tables.contains(&this.table) { ctx.plan.limit } else { None };
+                    let stream = ctx.tables.scan_stream(&ds, None, None, ctx.config.batch_rows).await?;
+                    let mut seen = 0u64;
+                    let mut results = stream
+                        .map(|b| {
+                            let (this, ctx) = (this.clone(), ctx.clone());
+                            async move {
+                                let mut b = b.map_err(Error::storage)?;
+                                if let Some(l) = limit {
+                                    b = b.slice(0, b.num_rows().min(l as usize));
+                                }
+                                ctx.check_cancelled()?;
+                                let b = this.mask_stale(&ctx, b)?;
+                                this.process(&ctx, Msg { batch: b, fresh: false }).await
+                            }
+                        })
+                        .buffered(inflight);
+                    while let Some(r) = results.next().await {
+                        if let Some(m) = r? {
+                            seen += m.batch.num_rows() as u64;
+                            broadcast(&outs, m).await?;
+                            if limit.is_some_and(|l| seen >= l) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ctx.has_sink(&this.table) {
+            ctx.sink(&this.table).flush().await?;
+        }
+        for c in &this.columns {
+            if ctx.has_sink(&format!("cache:{}", c.op.name)) {
+                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Cells computed under a recipe other than the pinned one read as NULL (design §3.3).
+    fn mask_stale(&self, ctx: &Ctx, batch: RecordBatch) -> Result<RecordBatch> {
+        let schema = batch.schema();
+        let mut out = batch.clone();
+        for f in schema.fields() {
+            let name = f.name();
+            if is_internal(name) || name.starts_with('_') {
+                continue;
+            }
+            let rc = internal_recipe_column(name);
+            let Some(stored) = batch.column_by_name(&rc) else { continue };
+            let current = ctx.recipe(&self.table, name);
+            let stored = stored.as_string::<i32>();
+            let keep: Vec<bool> = (0..stored.len()).map(|i| current.is_some_and(|c| !stored.is_null(i) && stored.value(i) == c)).collect();
+            if keep.iter().all(|k| *k) {
+                continue;
+            }
+            let col = batch.column_by_name(name).unwrap();
+            let nulls = new_null_array(col.data_type(), col.len());
+            let mask = arrow::array::BooleanArray::from(keep);
+            let masked = arrow::compute::kernels::zip::zip(&mask, col, &nulls).map_err(Error::storage)?;
+            out = set_column(&out, name, masked, f.metadata().clone())?;
+        }
+        Ok(out)
+    }
+
+    async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
+        let mut batch = msg.batch;
+        let mut failed = vec![false; batch.num_rows()];
+        let mut fresh = msg.fresh;
+        for c in &self.columns {
+            let (b, computed) = self.compute(ctx, c, batch, &mut failed).await?;
+            batch = b;
+            fresh |= computed;
+        }
+        let keep: Vec<u32> = (0..batch.num_rows() as u32).filter(|i| !failed[*i as usize]).collect();
+        let batch = take_rows(&batch, &keep)?;
+        let visible: Vec<usize> = (0..batch.num_columns()).filter(|i| !is_internal(batch.schema().field(*i).name())).collect();
+        let batch = batch.project(&visible).map_err(Error::storage)?;
+        Ok((batch.num_rows() > 0).then_some(Msg { batch, fresh }))
+    }
+
+    /// Compute one column for a batch. Returns the batch with the column set and whether
+    /// any cell changed.
+    async fn compute(&self, ctx: &Arc<Ctx>, c: &ColumnPlan, batch: RecordBatch, failed: &mut [bool]) -> Result<(RecordBatch, bool)> {
+        let n = batch.num_rows();
+        let (arrays, input) = call_args(&c.node, &c.args, &batch)?;
+        let keys = cell_keys(&c.key_base, &arrays, &[], n);
+        let ids = strings(&batch, "_id");
+        let refresh = ctx.refresh(&c.op.name);
+        let recipe = ctx.recipe(&self.table, &c.name).map(str::to_string);
+
+        // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
+        let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
+        let own_keys = batch.column_by_name(&internal_key_column(&c.name)).map(|a| a.as_string::<i32>().clone());
+        let own_recipe = batch.column_by_name(&internal_recipe_column(&c.name)).map(|a| a.as_string::<i32>().clone());
+        if !refresh {
+            if let (Some(k), Some(r), Some(cur)) = (&own_keys, &own_recipe, &recipe) {
+                for i in 0..n {
+                    if !failed[i] && !k.is_null(i) && k.value(i) == keys[i].to_hex() && !r.is_null(i) && r.value(i) == cur {
+                        source[i] = Some((0, i));
+                    }
+                }
+            }
+        }
+        // Probe 2: the op cache, for any table's rows.
+        let cache = OpCache::new(ctx.tables.clone(), &c.op.name);
+        let want: Vec<Key> = (0..n).filter(|i| !failed[*i] && source[*i].is_none()).map(|i| keys[i]).collect();
+        let mut cached_batch: Option<RecordBatch> = None;
+        if !refresh && !want.is_empty() {
+            let found = cache.lookup(&want).await?;
+            if !found.is_empty() {
+                let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
+                let mut at: HashMap<Key, usize> = HashMap::new();
+                for (j, k) in entry_keys(&cb).into_iter().enumerate() {
+                    if let Some(k) = k {
+                        at.entry(k).or_insert(j);
+                    }
+                }
+                for i in 0..n {
+                    if !failed[i] && source[i].is_none() {
+                        if let Some(j) = at.get(&keys[i]) {
+                            source[i] = Some((1, *j));
+                        }
+                    }
+                }
+                cached_batch = Some(cb);
+            }
+        }
+        let own_hits = source.iter().filter(|s| matches!(s, Some((0, _)))).count() as u64;
+        let cache_hits = source.iter().filter(|s| matches!(s, Some((1, _)))).count() as u64;
+
+        // Misses go to a worker.
+        let misses: Vec<u32> = (0..n as u32).filter(|i| !failed[*i as usize] && source[*i as usize].is_none()).collect();
+        let mut computed_values: Option<(ArrayRef, crate::util::Metadata)> = None;
+        let mut computed_ok = 0u64;
+        let mut errors_n = 0u64;
+        if !misses.is_empty() {
+            let req_input = take_rows(&input, &misses)?;
+            let started = Instant::now();
+            let call_id = new_call_id();
+            let resp = ctx.workers.call_rows(RowsRequest { job_id: ctx.job_id.clone(), node: c.node.clone(), op: c.op.name.clone(), input: req_input }).await?;
+            let miss_ids: Vec<Option<String>> = misses.iter().map(|i| ids[*i as usize].clone()).collect();
+            report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);
+            report_logs(ctx, &c.op.name, &resp.worker, &resp.logs);
+            let mut bad = vec![false; misses.len()];
+            for e in &resp.errors {
+                bad[e.row as usize] = true;
+            }
+            for (j, i) in misses.iter().enumerate() {
+                if bad[j] {
+                    failed[*i as usize] = true;
+                } else {
+                    source[*i as usize] = Some((2, j));
+                }
+            }
+            errors_n = resp.errors.len() as u64;
+            computed_ok = misses.len() as u64 - errors_n;
+            let vi = resp.values.schema().index_of("value").map_err(|_| Error::Worker("worker result has no value column".into()))?;
+            let values = resp.values.column(vi).clone();
+            let meta = resp.values.schema().field(vi).metadata().clone();
+            ctx.system.call(CallEvent {
+                id: call_id,
+                job: ctx.job_id.clone(),
+                op: c.op.name.clone(),
+                op_key: c.op.op_key.to_hex(),
+                call_key: None,
+                partition: 0,
+                worker: resp.worker.clone(),
+                attempt: 1,
+                started: fg_catalog_now() - started.elapsed().as_micros() as i64,
+                finished: Some(fg_catalog_now()),
+                status: if errors_n == 0 { "succeeded".into() } else { "failed".into() },
+                rows_in: misses.len() as u64,
+                rows_out: computed_ok,
+                rows_cached: own_hits + cache_hits,
+                cursor: None,
+                gpu_seconds: 0.0,
+            });
+            // Cache entries for the cells just computed.
+            let ok: Vec<u32> = (0..misses.len() as u32).filter(|j| !bad[*j as usize]).collect();
+            if !ok.is_empty() {
+                let ok_keys: Vec<Key> = ok.iter().map(|j| keys[misses[*j as usize] as usize]).collect();
+                let v = take_rows(&RecordBatch::try_new(resp.values.schema(), resp.values.columns().to_vec()).map_err(Error::storage)?, &ok)?;
+                let entry = RecordBatch::try_from_iter([(CACHE_KEY, str_array(key_hex(&ok_keys)))]).map_err(Error::storage)?;
+                let entry = set_column(&entry, "value", v.column(vi).clone(), meta.clone())?;
+                ctx.sink(&format!("cache:{}", c.op.name)).write(Write::Append(entry)).await?;
+            }
+            computed_values = Some((values, meta));
+            if started.elapsed() > ctx.config.commit_interval {
+                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
+            }
+        }
+
+        // Assemble the column from its three sources.
+        let existing = batch.column_by_name(&c.name).cloned().unwrap_or_else(|| new_null_array(&arrow::datatypes::DataType::Null, n));
+        let existing_meta = batch.schema().field_with_name(&c.name).map(|f| f.metadata().clone()).unwrap_or_default();
+        let (cached_vals, cached_meta) = match &cached_batch {
+            Some(cb) => {
+                let i = cb.schema().index_of("value").map_err(Error::storage)?;
+                (cb.column(i).clone(), cb.schema().field(i).metadata().clone())
+            }
+            None => (new_null_array(&arrow::datatypes::DataType::Null, 0), Default::default()),
+        };
+        let (computed, computed_meta) = computed_values.unwrap_or_else(|| (new_null_array(&arrow::datatypes::DataType::Null, 0), Default::default()));
+        let dt = common_type(&[&computed, &cached_vals, &existing]);
+        let meta = [&computed_meta, &cached_meta, &existing_meta].into_iter().find(|m| !m.is_empty()).cloned().unwrap_or_default();
+        let pieces = [cast_to(&existing, &dt)?, cast_to(&cached_vals, &dt)?, cast_to(&computed, &dt)?];
+        let nulls = new_null_array(&dt, 1);
+        let refs: Vec<&dyn Array> = vec![pieces[0].as_ref(), pieces[1].as_ref(), pieces[2].as_ref(), nulls.as_ref()];
+        let idx: Vec<(usize, usize)> = source.iter().map(|s| s.unwrap_or((3, 0))).collect();
+        let column = interleave(&refs, &idx).map_err(Error::storage)?;
+        let mut out = set_column(&batch, &c.name, column.clone(), meta.clone())?;
+
+        // Cells to commit: computed or taken from the cache (the row did not hold them yet).
+        if c.stored {
+            let write: Vec<u32> = (0..n as u32).filter(|i| matches!(source[*i as usize], Some((1, _)) | Some((2, _)))).collect();
+            if !write.is_empty() {
+                let wk: Vec<Option<String>> = write.iter().map(|i| Some(keys[*i as usize].to_hex())).collect();
+                let cells = RecordBatch::try_from_iter([("_id", str_array(write.iter().map(|i| ids[*i as usize].clone()).collect()))]).map_err(Error::storage)?;
+                let vals = arrow::compute::take(column.as_ref(), &arrow::array::UInt32Array::from(write.clone()), None).map_err(Error::storage)?;
+                let cells = set_column(&cells, &c.name, vals, meta)?;
+                let cells = set_column(&cells, &internal_key_column(&c.name), str_array(wk), Default::default())?;
+                let cells = set_column(&cells, &internal_recipe_column(&c.name), str_array(vec![recipe.clone(); write.len()]), Default::default())?;
+                ctx.sink(&self.table).write(Write::Cells(cells)).await?;
+                out = set_column(&out, &internal_key_column(&c.name), str_array(keys.iter().map(|k| Some(k.to_hex())).collect()), Default::default())?;
+            }
+        }
+        ctx.control.progress(
+            &ctx.job_id,
+            &c.op.name,
+            Progress { rows_in: n as u64, done: computed_ok, cached: own_hits + cache_hits, failed: errors_n },
+        );
+        Ok((out, computed_ok > 0 || cache_hits > 0))
+    }
+}

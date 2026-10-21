@@ -1,0 +1,54 @@
+//! `fieldgraph._native`: the Rust runtime embedded in the Python package. In test mode it
+//! runs the coordinator and a node runtime in-process; Arrow batches cross the boundary
+//! through the Arrow C stream interface without copying.
+
+mod arrow_ffi;
+mod runtime;
+mod workers;
+
+use pyo3::prelude::*;
+
+pyo3::create_exception!(_native, RecipeConflict, pyo3::exceptions::PyException);
+pyo3::create_exception!(_native, VersionGone, pyo3::exceptions::PyException);
+pyo3::create_exception!(_native, PermissionDenied, pyo3::exceptions::PyException);
+pyo3::create_exception!(_native, FieldgraphError, pyo3::exceptions::PyException);
+pyo3::create_exception!(_native, PlanningError, pyo3::exceptions::PyValueError);
+
+/// Map a runtime error to the Python exception of the same name.
+pub(crate) fn to_py(e: fg_core::Error) -> PyErr {
+    use fg_core::Error as E;
+    match e {
+        E::RecipeConflict(m) => RecipeConflict::new_err(m),
+        E::VersionGone(m) => VersionGone::new_err(m),
+        E::PermissionDenied(m) => PermissionDenied::new_err(m),
+        E::Definition(m) | E::Planning(m) => PlanningError::new_err(m),
+        E::NotFound(m) => pyo3::exceptions::PyKeyError::new_err(m),
+        other => FieldgraphError::new_err(other.to_string()),
+    }
+}
+
+/// BLAKE3-256 of bytes, hex: the hash every Fieldgraph key uses.
+#[pyfunction]
+fn hash_bytes(data: &[u8]) -> String {
+    fg_core::Key::of(data).to_hex()
+}
+
+/// Tables a SQL query reads.
+#[pyfunction]
+fn referenced_tables(sql: &str) -> PyResult<Vec<String>> {
+    fg_sql::referenced_tables(sql).map_err(to_py)
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    fg_core::init_logging();
+    m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
+    m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
+    m.add_class::<runtime::Runtime>()?;
+    m.add("RecipeConflict", m.py().get_type::<RecipeConflict>())?;
+    m.add("VersionGone", m.py().get_type::<VersionGone>())?;
+    m.add("PermissionDenied", m.py().get_type::<PermissionDenied>())?;
+    m.add("FieldgraphError", m.py().get_type::<FieldgraphError>())?;
+    m.add("PlanningError", m.py().get_type::<PlanningError>())?;
+    Ok(())
+}

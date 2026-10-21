@@ -1,0 +1,89 @@
+//! `t.of(T)`: the rows of a yields table whose `type` is `T`, with `T`'s fields as columns.
+
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
+use arrow::compute::filter_record_batch;
+use fg_core::{Error, Result};
+use fg_graph::GraphIndex;
+use fg_protocol::{NodeKind, NodeSpec};
+use fg_sql::{Params, Snapshot};
+use futures::TryStreamExt;
+
+use crate::commit::Write;
+use crate::edge::{Msg, Receiver, Sender};
+use crate::runtime::Ctx;
+use crate::util::{is_user_column, quote, strings};
+
+pub struct OfStage {
+    base: String,
+    table: String,
+    type_name: String,
+    fields: Option<Vec<String>>,
+}
+
+impl OfStage {
+    pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<OfStage> {
+        let NodeKind::Of { table, type_name, fields } = &node.kind else { return Err(Error::Planning(format!("{} is not an of()", node.id))) };
+        let out = index.table_of(&node.id).ok_or_else(|| Error::Planning(format!("{} has no table", node.id)))?;
+        Ok(OfStage { base: table.clone(), table: out.to_string(), type_name: type_name.clone(), fields: fields.clone() })
+    }
+
+    pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
+        while let Some(msg) = input.recv().await? {
+            ctx.check_cancelled()?;
+            let b = self.select(&msg.batch)?;
+            if b.num_rows() == 0 {
+                continue;
+            }
+            if msg.fresh || ctx.tables.latest(&self.table).await?.is_none() {
+                ctx.sink(&self.table).write(Write::Upsert(b.clone())).await?;
+            }
+            if let Some(o) = &out {
+                o.send(Msg { batch: b, fresh: msg.fresh }).await?;
+            }
+        }
+        drop(out);
+        ctx.sink(&self.table).flush().await?;
+        if ctx.plan.limit.is_none() && ctx.tables.latest(&self.table).await?.is_some() && ctx.tables.latest(&self.base).await?.is_some() {
+            let sql = format!(
+                "SELECT _id FROM \"{}\" WHERE _id NOT IN (SELECT _id FROM \"{}\" WHERE \"type\" = {})",
+                self.table,
+                self.base,
+                quote(&self.type_name)
+            );
+            let gone: Vec<RecordBatch> = ctx.sql.query(&sql, &Params::None, &Snapshot::default()).await?.try_collect().await.map_err(Error::sql)?;
+            for b in gone {
+                let ids: Vec<String> = strings(&b, "_id").into_iter().flatten().map(|s| quote(&s)).collect();
+                for chunk in ids.chunks(1000) {
+                    ctx.sink(&self.table).write(Write::Delete(format!("_id IN ({})", chunk.join(",")))).await?;
+                }
+            }
+            ctx.sink(&self.table).flush().await?;
+        }
+        Ok(())
+    }
+
+    fn select(&self, b: &RecordBatch) -> Result<RecordBatch> {
+        let Some(t) = b.column_by_name("type") else { return Ok(b.slice(0, 0)) };
+        let t = t.as_string::<i32>();
+        let mask = BooleanArray::from((0..t.len()).map(|i| !t.is_null(i) && t.value(i) == self.type_name).collect::<Vec<_>>());
+        let f = filter_record_batch(b, &mask).map_err(Error::storage)?;
+        let keep: Vec<usize> = (0..f.num_columns())
+            .filter(|i| {
+                let name = f.schema().field(*i).name().clone();
+                if !is_user_column(&name) {
+                    return name.starts_with('_') && !name.starts_with("__fg_");
+                }
+                if name == "type" {
+                    return false;
+                }
+                match &self.fields {
+                    Some(fs) => fs.contains(&name),
+                    None => f.column(*i).null_count() < f.num_rows(),
+                }
+            })
+            .collect();
+        f.project(&keep).map_err(Error::storage)
+    }
+}

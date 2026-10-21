@@ -1,0 +1,346 @@
+"""`fg.project`, `Project`, `Job` and `Result`: the client. It sends graphs and receives
+status, logs and query results; it never holds table data (`p.get` is the exception)."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import socket
+import time
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from typing import Any
+
+import pandas
+import pyarrow as pa
+
+from fieldgraph import _native
+from fieldgraph.cache.keys import blake3_hex, git_state
+from fieldgraph.graph import ops as _ops
+from fieldgraph.graph.ops import Op
+from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
+from fieldgraph.graph.spec import Builder
+from fieldgraph.tables import codec
+from fieldgraph.worker.inprocess import InProcessWorker
+
+
+def project(name: str, *, store: str | None = None, cluster: str | None = None) -> Project:
+    """Open or create a project."""
+    if not isinstance(name, str) or not name or "/" in name:
+        raise ValueError("a project name is a non-empty string without '/'")
+    if cluster is not None:
+        raise NotImplementedError("fg.project(cluster=...) needs the cluster client, which is not implemented yet")
+    p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
+    _ops._projects.append(p)
+    return p
+
+
+class Result:
+    """Streamed query result. Iterating yields pyarrow.RecordBatch."""
+
+    def __init__(self, open_reader: Any):
+        self._open = open_reader
+
+    def __iter__(self) -> Iterator[pa.RecordBatch]:
+        yield from self._open()
+
+    def to_arrow(self) -> pa.Table:
+        return self._open().read_all()
+
+    def to_pandas(self) -> pandas.DataFrame:
+        return self.to_arrow().to_pandas()
+
+    def to_pylist(self) -> list[dict]:
+        return self.to_arrow().to_pylist()
+
+
+class Job:
+    """A run of `p.run`: its id, status, progress and logs."""
+
+    id: str
+
+    def __init__(self, project: Project, job_id: str):
+        self._project = project
+        self.id = job_id
+
+    @property
+    def status(self) -> str:
+        return self._project._runtime.status(self.id)[0]
+
+    @property
+    def _error(self) -> str | None:
+        return self._project._runtime.status(self.id)[1]
+
+    def wait(self, timeout: float | None = None) -> Job:
+        self._project._runtime.wait(self.id, timeout)
+        return self
+
+    def cancel(self) -> None:
+        self._project._runtime.cancel(self.id)
+
+    def progress(self) -> Result:
+        """Per op: rows done, cached, pending, failed; throughput; workers."""
+        data = json.loads(self._project._runtime.progress(self.id) or "{}")
+        info = self._project.sql("SELECT started, finished FROM fg.jobs WHERE id = ?", [self.id]).to_pylist()
+        elapsed = None
+        if info and info[0]["started"] is not None:
+            end = info[0]["finished"]
+            start = info[0]["started"]
+            elapsed = ((end.timestamp() if end else time.time()) - start.timestamp()) or None
+        rows = []
+        for op, p in sorted(data.items()):
+            pending = max(0, p["rows_in"] - p["done"] - p["cached"] - p["failed"])
+            rows.append({"op": op, "rows_in": p["rows_in"], "done": p["done"], "cached": p["cached"],
+                         "pending": pending, "failed": p["failed"],
+                         "throughput": (p["done"] / elapsed) if elapsed else 0.0, "workers": 1})
+        schema = pa.schema([("op", pa.string()), ("rows_in", pa.int64()), ("done", pa.int64()),
+                            ("cached", pa.int64()), ("pending", pa.int64()), ("failed", pa.int64()),
+                            ("throughput", pa.float64()), ("workers", pa.int64())])
+        table = pa.Table.from_pylist(rows, schema=schema)
+        return Result(lambda: table.to_reader())
+
+    def logs(self, *, op: Op | str | None = None, follow: bool = False) -> Iterator[str]:
+        """Worker stdout/stderr lines, optionally for one op."""
+        name = op.name if isinstance(op, Op) else op
+        seen = 0
+        while True:
+            finished = self.status not in ("queued", "running")
+            q = "SELECT line FROM fg.logs WHERE job = ?" + (" AND op = ?" if name else "") + " ORDER BY time"
+            lines = [r["line"] for r in self._project.sql(q, [self.id, name] if name else [self.id]).to_pylist()]
+            yield from lines[seen:]
+            seen = len(lines)
+            if not follow or finished:
+                return
+            self._project._runtime.wait(self.id, 0.2)
+
+    def pin(self) -> None:
+        """Keep this job's outputs and history regardless of retention."""
+        self._project._runtime.pin(self.id)
+
+    def __repr__(self) -> str:
+        return f"Job({self.id}, {self.status})"
+
+
+class Project:
+    name: str
+
+    def __init__(self, name: str, store: str):
+        self.name = name
+        cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "fieldgraph" / name
+        cache.mkdir(parents=True, exist_ok=True)
+        self._worker = InProcessWorker(self)
+        self._runtime = _native.Runtime(name, store, str(cache), self._worker)
+        self._tables: dict[str, Table] = {}
+        self._anonymous: list[Table] = []
+        self._declared: set[str] = set()
+        self._nodes: dict[str, CallNode] = {}
+        self._workers: dict[str, dict[str, Any]] = {}
+        self._runtime.register_worker("default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB",
+                                      [], "direct")
+
+    def __repr__(self) -> str:
+        return f"Project({self.name})"
+
+    def _all_tables(self) -> Iterable[Table]:
+        yield from self._tables.values()
+        yield from self._anonymous
+
+    # ── tables ──────────────────────────────────────────────────────────────
+
+    def table(self, name: str, source: Iterable[Mapping | Any] | Table | None = None) -> Table:
+        """Name a table: literal rows (editable), an op's output Table, or None (empty editable)."""
+        if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
+            raise ValueError("table names are non-empty, contain no '.', and do not start with '_'")
+        if source is None:
+            if name in self._tables and not self._tables[name]._editable:
+                raise ValueError(f"table {name!r} already has a source")
+            self._runtime.declare(name)
+            t = Table(self, name=name, editable=True)
+            self._tables[name] = t
+            self._declared.add(name)
+            return t
+        if isinstance(source, Table):
+            if source.name is not None and source.name != name:
+                raise ValueError(f"that table is already named {source.name!r}")
+            if source._node is None:
+                raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
+            if name in self._declared:
+                raise NotImplementedError(
+                    f"table {name!r} was declared empty and now gets a source: feedback loops are not implemented yet")
+            object.__setattr__(source, "_name", name)
+            self._tables[name] = source
+            return source
+        if isinstance(source, Column | Value):
+            raise TypeError("p.table(name, source) takes rows or a Table; name a column with t['col'] = ...")
+        rows = [_row_dict(r) for r in source]
+        batch = _encode_rows(rows, self._put_blob)
+        sink = pa.BufferOutputStream()
+        with pa.ipc.new_stream(sink, batch.schema) as w:
+            w.write_batch(batch)
+        self._runtime.sync_literal(name, batch, blake3_hex(sink.getvalue().to_pybytes()))
+        t = Table(self, name=name, editable=True)
+        self._tables[name] = t
+        return t
+
+    def _append(self, table: str, rows: Iterable[Mapping | Any]) -> None:
+        recs = [_row_dict(r) for r in rows]
+        if recs:
+            self._runtime.append(table, _encode_rows(recs, self._put_blob))
+
+    def _update(self, table: str, row_id: str, values: Mapping[str, Any]) -> None:
+        if not values:
+            raise ValueError("update() needs at least one column value")
+        rec = {"id": row_id, **values}
+        self._runtime.update(table, _encode_rows([rec], self._put_blob))
+
+    def _delete(self, table: str, row_id: str) -> None:
+        self._runtime.delete(table, str(row_id))
+
+    def _put_blob(self, p: pathlib.Path) -> str:
+        if not p.exists():
+            raise FileNotFoundError(f"file {p} does not exist")
+        return self._runtime.put_blob(str(p))
+
+    def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None, store: bool = True) -> Table:
+        """A SQL node over other tables."""
+        if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
+            raise ValueError("view names are non-empty, contain no '.', and do not start with '_'")
+        if not isinstance(sql, str) or not sql.strip():
+            raise ValueError("p.view needs a SQL query")
+        if store and _uses_now(sql):
+            raise ValueError(f"view {name!r} uses now(), which is not reproducible: make it store=False")
+        inputs = _native.referenced_tables(sql)
+        t = Table(self, name=name, node=ViewNode(sql, params or {}, store, inputs))
+        self._tables[name] = t
+        return t
+
+    def worker(self, name: str, *, ops: Sequence[Op | Any | str], env: str | None = None, cpu: float = 1,
+               gpu: float = 0, memory: str = "4GB", count: int = 1, hosts: str | Sequence[str] = "*") -> None:
+        """Define a kind of worker process."""
+        if count < 1 or cpu < 0 or gpu < 0:
+            raise ValueError("count >= 1, cpu >= 0 and gpu >= 0 are required")
+        names = []
+        for o in ops:
+            if isinstance(o, Op):
+                names.append(o.name)
+            elif isinstance(o, str):
+                names.append(o)
+            elif callable(o):
+                names.append(getattr(o, "__qualname__", repr(o)))
+            else:
+                raise TypeError("p.worker(ops=) takes Ops, graphs or op names")
+        self._workers[name] = {"name": name, "ops": names, "env": env, "cpu": float(cpu), "gpu": float(gpu),
+                               "memory": memory, "count": count,
+                               "hosts": [hosts] if isinstance(hosts, str) else list(hosts)}
+
+    def _worker_specs(self, ops: set[str]) -> list[dict[str, Any]]:
+        """Worker definitions, each listing only the ops of this run."""
+        return [{**w, "ops": [o for o in w["ops"] if o in ops]} for w in self._workers.values()]
+
+    # ── runs ────────────────────────────────────────────────────────────────
+
+    def run(self, *targets: Column | Table | Value, follow: bool = False, refresh: Sequence[Op] = (),
+            limit: int | None = None, name: str | None = None) -> Job:
+        """Run the nodes that produced the targets. Nothing else runs."""
+        if not targets:
+            raise ValueError("p.run needs at least one target")
+        if follow:
+            raise NotImplementedError("continuous jobs (follow=True) are not implemented yet")
+        if limit is not None and (not isinstance(limit, int) or limit < 1):
+            raise ValueError("limit= is a positive int")
+        for r in refresh:
+            if not isinstance(r, Op):
+                raise TypeError("refresh= takes Ops")
+        b = Builder(self)
+        target_specs = [b.target(t) for t in targets]
+        spec = b.spec()
+        for nid, node in b.node_objs.items():
+            if isinstance(node, CallNode):
+                self._nodes[nid] = node
+        for t in b.table_objs.values():
+            if t.name and t.name.startswith("_") and t not in self._anonymous:
+                self._anonymous.append(t)
+        for w in self._workers.values():
+            for o in w["ops"]:
+                if o not in _ops._registry and o not in _graph_names():
+                    raise ValueError(f"p.worker({w['name']!r}) names unknown op {o!r}")
+        commit, dirty = git_state()
+        request = {"graph": spec, "targets": target_specs, "follow": follow, "refresh": [r.name for r in refresh],
+                   "limit": limit, "name": name, "git_commit": commit, "git_dirty_hash": dirty,
+                   "client_host": socket.gethostname()}
+        return Job(self, self._runtime.submit(json.dumps(request)))
+
+    def job(self, id: str) -> Job:
+        """Attach to an existing job."""
+        self._runtime.status(id)
+        return Job(self, id)
+
+    def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> Result:
+        """Read-only query over committed data, streamed back."""
+        if params is not None and not isinstance(params, Sequence | Mapping) or isinstance(params, str):
+            raise TypeError("params is a list or a dict")
+        payload = None if params is None else json.dumps(list(params) if isinstance(params, Sequence) else dict(params),
+                                                         default=str)
+        return Result(lambda: self._runtime.sql(query, payload))
+
+    def get(self, ref: Value | Column | str) -> Any:
+        """Bring a value to the client. Blobs inside come back as local Paths."""
+        if isinstance(ref, str):
+            return pathlib.Path(self._runtime.blob_path(ref))
+        if isinstance(ref, Value):
+            node = ref._node
+            if not isinstance(node, CallNode):
+                raise TypeError("p.get(Value) takes a call result")
+            data = self._runtime.call_result(node.key_base)
+            if data is None:
+                raise LookupError("that value has not been computed (run the call that produces it first)")
+            batch = pa.ipc.open_stream(data).read_all().to_batches()[0]
+            value = codec.decode(batch.column(0), batch.schema.field(0), self._runtime.blob_path)[0]
+            for f in ref._fields:
+                value = value[f] if isinstance(value, Mapping) else getattr(value, f)
+            return value
+        if isinstance(ref, Column):
+            table = ref._table.name
+            if table is None:
+                raise LookupError("that column's table has never run")
+            col = ref._name
+            if ref._node is not None:
+                named = [n for n, x in ref._table._columns.items() if x is ref._node]
+                if not named:
+                    raise LookupError("unnamed columns are not stored; name it with t['col'] = ... or read it in a node")
+                col = named[0]
+            sel = '"' + col.replace('"', '""') + '"' + "".join(f"['{f}']" for f in ref._fields)
+            reader = self._runtime.sql(f'SELECT {sel} AS v FROM "{table}" ORDER BY _pos', None)
+            t = reader.read_all()
+            return codec.decode(t.column(0).combine_chunks(), t.schema.field(0), self._runtime.blob_path)
+        raise TypeError("p.get takes a Value, a Column or a blob hash")
+
+
+def _graph_names() -> set[str]:
+    from fieldgraph.graph.refs import _graph_index
+
+    return {g.name for gs in _graph_index.values() for g in gs}
+
+
+def _uses_now(sql: str) -> bool:
+    lowered = sql.lower().replace(" ", "")
+    return "now()" in lowered or "current_timestamp" in lowered
+
+
+def _row_dict(r: Any) -> dict[str, Any]:
+    if isinstance(r, Mapping):
+        d = dict(r)
+    else:
+        _, d = codec.as_record(r)
+    return d
+
+
+def _encode_rows(rows: list[dict[str, Any]], put_blob: Any) -> pa.RecordBatch:
+    ids = []
+    for i, r in enumerate(rows):
+        if "id" not in r or r["id"] is None:
+            raise ValueError(f"row {i} has no 'id': editable rows get their _id from their id field")
+        ids.append(str(r["id"]))
+    first = {"_id": pa.array(ids, pa.string())}
+    return codec.encode_records(rows, put_blob, first)
+

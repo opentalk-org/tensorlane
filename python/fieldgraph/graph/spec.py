@@ -1,0 +1,165 @@
+"""The `GraphSpec` sent at `p.run`: every node, table and op the targets reach."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from fieldgraph.cache.keys import value_hash
+from fieldgraph.graph.ops import Op
+from fieldgraph.graph.refs import CallNode, Column, GraphNode, Node, OfNode, Table, Value, ViewNode, graphs_containing
+
+if TYPE_CHECKING:
+    from fieldgraph.project import Project
+
+
+def anonymous_name(node: Node) -> str:
+    """Stable name of an unnamed table: the same call site gives the same table every run."""
+    if isinstance(node, CallNode):
+        return f"_t_{node.op.name}_{node.key_base[:12]}".replace(".", "_").replace("<", "").replace(">", "")
+    if isinstance(node, OfNode):
+        base = node.base.name or anonymous_name(node.base._node)
+        return f"_of_{base}_{node.type_name.split(':')[-1]}".replace(".", "_")
+    return f"_t_{node.id}"
+
+
+class Builder:
+    def __init__(self, project: Project):
+        self.project = project
+        self.ops: dict[str, Op] = {}
+        self.nodes: dict[str, dict[str, Any]] = {}
+        self.node_objs: dict[str, Node] = {}
+        self.tables: dict[str, dict[str, Any]] = {}
+        self.table_objs: dict[str, Table] = {}
+
+    def table_name(self, t: Table) -> str:
+        if t.name is None:
+            object.__setattr__(t, "_name", anonymous_name(t._node))
+        return t.name
+
+    def add_table(self, t: Table) -> str:
+        name = self.table_name(t)
+        if name in self.tables:
+            return name
+        if t._existing:
+            self.tables[name] = {"name": name, "source": "existing", "columns": [], "named": True}
+            return name
+        if t._node is None:
+            self.tables[name] = {"name": name, "source": "editable", "columns": [], "named": True}
+        else:
+            self.tables[name] = {"name": name, "source": "node", "node": t._node.id, "columns": [],
+                                 "named": not name.startswith("_")}
+        self.table_objs[name] = t
+        if t._node is not None:
+            self.add_node(t._node)
+        for col, node in t._columns.items():
+            self.tables[name]["columns"].append({"name": col, "node": node.id, "stored": True})
+            self.add_node(node)
+        return name
+
+    def add_hidden(self, t: Table, node: CallNode) -> None:
+        name = self.add_table(t)
+        cols = self.tables[name]["columns"]
+        if not any(c["node"] == node.id for c in cols):
+            cols.append({"name": f"~{node.id}", "node": node.id, "stored": False})
+
+    def column_name(self, c: Column) -> str:
+        if c._node is not None:
+            named = [n for n, x in c._table._columns.items() if x is c._node]
+            if named:
+                return named[0]
+            self.add_hidden(c._table, c._node)
+            self.add_node(c._node)
+            return f"~{c._node.id}"
+        return c._name
+
+    def add_node(self, node: Node) -> str:
+        if node.id in self.nodes:
+            return node.id
+        self.nodes[node.id] = {}
+        self.node_objs[node.id] = node
+        if isinstance(node, CallNode):
+            self.ops[node.op.name] = node.op
+            args = []
+            for param, v in node.args:
+                if isinstance(v, Column):
+                    t = self.add_table(v._table)
+                    args.append({"param": param, "arg": "column", "table": t, "column": self.column_name(v),
+                                 "fields": list(v._fields)})
+                elif isinstance(v, Table):
+                    t = self.add_table(v)
+                    kind = "stream" if param in node.op.streams else "rows"
+                    args.append({"param": param, "arg": kind, "table": t})
+                elif isinstance(v, Value):
+                    args.append({"param": param, "arg": "value", "node": self.add_node(v._node)})
+            for param, v in node.consts.items():
+                secret = getattr(v, "__fg_secret__", None)
+                if secret is not None:
+                    args.append({"param": param, "arg": "secret", "name": secret})
+                else:
+                    args.append({"param": param, "arg": "const", "hash": value_hash(v), "repr": _short_repr(v)})
+            row_table = self.add_table(node.row_table) if node.row_table is not None else None
+            self.nodes[node.id] = {"id": node.id, "kind": "call", "op": node.op.name, "shape": node.shape,
+                                   "key_base": node.key_base, "args": args, "row_table": row_table}
+        elif isinstance(node, ViewNode):
+            for t in node.inputs:
+                if t.startswith("fg."):
+                    continue
+                obj = self.project._tables.get(t)
+                if obj is None:
+                    obj = Table(self.project, name=t, existing=True)
+                self.add_table(obj)
+            self.nodes[node.id] = {"id": node.id, "kind": "view", "sql": node.sql, "params": node.params,
+                                   "store": node.store, "inputs": node.inputs}
+        elif isinstance(node, OfNode):
+            base = self.add_table(node.base)
+            self.nodes[node.id] = {"id": node.id, "kind": "of", "table": base, "type_name": node.type_name,
+                                   "fields": node.fields}
+        elif isinstance(node, GraphNode):
+            for n in node.inner:
+                self.add_node(n)
+                self.add_outputs(n)
+            self.nodes[node.id] = {"id": node.id, "kind": "graph", "name": node.name, "key": node.key,
+                                   "inner": [n.id for n in node.inner]}
+        for g in graphs_containing(node):
+            self.add_node(g)
+        return node.id
+
+    def add_outputs(self, n: Node) -> None:
+        """Make sure a graph's inner node has its table (or column) in the spec."""
+        for t in list(self.project._all_tables()):
+            if t._node is n:
+                self.add_table(t)
+            for node in t._columns.values():
+                if node is n:
+                    self.add_table(t)
+            if isinstance(n, CallNode) and n.id in t._hidden:
+                self.add_hidden(t, n)
+
+    def target(self, ref: Any) -> dict[str, Any]:
+        if isinstance(ref, Table):
+            name = self.add_table(ref)
+            return {"target": "table", "table": name}
+        if isinstance(ref, Column):
+            if ref._node is None:
+                raise ValueError(f"{ref!r} is not a computed column; list its table instead")
+            name = self.add_table(ref._table)
+            col = self.column_name(ref)
+            if col.startswith("~"):
+                return {"target": "node", "node": self.add_node(ref._node)}
+            return {"target": "column", "table": name, "column": col}
+        if isinstance(ref, Value):
+            if ref._table is not None:
+                self.add_table(ref._table)
+            return {"target": "node", "node": self.add_node(ref._node)}
+        if isinstance(ref, Op):
+            raise TypeError(f"p.run takes the Column, Table or Value an op call returned, not the op {ref.name!r}")
+        raise TypeError(f"p.run takes Columns, Tables and Values, not {type(ref).__name__}")
+
+    def spec(self) -> dict[str, Any]:
+        return {"ops": [o.spec() for o in self.ops.values()], "nodes": list(self.nodes.values()),
+                "tables": list(self.tables.values()), "workers": self.project._worker_specs(set(self.ops))}
+
+
+def _short_repr(v: Any) -> str:
+    r = repr(v)
+    return r if len(r) <= 200 else r[:197] + "..."

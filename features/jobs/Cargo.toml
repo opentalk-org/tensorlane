@@ -1,0 +1,19 @@
+[package]
+name = "fg-jobs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fg-core.workspace = true
+fg-protocol.workspace = true
+fg-catalog.workspace = true
+fg-tables.workspace = true
+fg-graph.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

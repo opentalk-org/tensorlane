@@ -1,0 +1,304 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use fg_catalog::{CallRow, Catalog, JobRow, OpRow, now_micros};
+use fg_core::{Error, Key, Result, new_job_id};
+use fg_graph::GraphIndex;
+use fg_protocol::{CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest, Target};
+use fg_tables::Tables;
+use futures::future::BoxFuture;
+
+/// How a job ended.
+#[derive(Clone, Debug)]
+pub enum JobOutcome {
+    Succeeded,
+    Failed(String),
+    Cancelled,
+}
+
+struct Running {
+    cancelled: AtomicBool,
+    progress: Mutex<BTreeMap<String, Progress>>,
+    /// `table.column` → recipe version, pinned at submit.
+    recipes: BTreeMap<String, String>,
+    outputs: Mutex<BTreeSet<String>>,
+}
+
+/// The coordinator of one project: plans jobs and keeps their records. It holds no row
+/// data and no per-row state.
+pub struct Coordinator {
+    catalog: Catalog,
+    tables: Arc<Tables>,
+    running: Mutex<HashMap<String, Arc<Running>>>,
+    finished_progress: Mutex<HashMap<String, BTreeMap<String, Progress>>>,
+}
+
+fn target_name(t: &Target) -> String {
+    match t {
+        Target::Table { table } => table.clone(),
+        Target::Column { table, column } => format!("{table}.{column}"),
+        Target::Node { node } => node.clone(),
+    }
+}
+
+impl Coordinator {
+    pub fn new(catalog: Catalog, tables: Arc<Tables>) -> Coordinator {
+        Coordinator { catalog, tables, running: Mutex::default(), finished_progress: Mutex::default() }
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Plan a run (design §3.4) and record the job. Nothing has run when this returns.
+    pub async fn submit(&self, req: RunRequest) -> Result<JobPlan> {
+        let index = GraphIndex::new(&req.graph)?;
+        let (listed, live_tables) = index.listed(&req.targets)?;
+        for w in &req.graph.workers {
+            for op in &w.ops {
+                if index.op(op).is_err() {
+                    return Err(Error::Planning(format!("p.worker({:?}) names unknown op {op:?}", w.name)));
+                }
+            }
+        }
+
+        // Recipes of every named column this run defines; two running jobs may not define
+        // different recipes for one column.
+        let mut recipes = BTreeMap::new();
+        for t in &req.graph.tables {
+            for c in t.columns.iter().filter(|c| c.stored) {
+                if let NodeKind::Call { key_base, .. } = &index.node(&c.node)?.kind {
+                    recipes.insert(format!("{}.{}", t.name, c.name), key_base.to_hex());
+                }
+            }
+        }
+        {
+            let running = self.running.lock().unwrap();
+            for (id, r) in running.iter() {
+                for (col, v) in &recipes {
+                    if let Some(other) = r.recipes.get(col) {
+                        if other != v {
+                            return Err(Error::RecipeConflict(format!("{col} has a different recipe in running job {id}")));
+                        }
+                    }
+                }
+            }
+        }
+
+        let job_id = new_job_id();
+        let row = JobRow {
+            id: job_id.clone(),
+            name: req.name.clone(),
+            status: "queued".into(),
+            submitted: now_micros(),
+            started: None,
+            finished: None,
+            git_commit: req.git_commit.clone(),
+            git_dirty_hash: req.git_dirty_hash.clone(),
+            client_host: Some(req.client_host.clone()),
+            targets: serde_json::to_string(&req.targets.iter().map(target_name).collect::<Vec<_>>()).unwrap_or_default(),
+            pinned: false,
+            inputs: "[]".into(),
+            error: None,
+        };
+        self.catalog.insert_job(&row).await?;
+
+        let current: HashMap<String, String> =
+            self.catalog.current_recipes().await?.into_iter().map(|r| (format!("{}.{}", r.table_name, r.column), r.version)).collect();
+        for (col, v) in &recipes {
+            if current.get(col) != Some(v) {
+                let (t, c) = col.split_once('.').unwrap();
+                self.catalog.define_recipe(t, c, v, v, Some(&job_id)).await?;
+            }
+        }
+        // The plan pins every current recipe, so readers can tell stale cells from current ones.
+        let pinned: BTreeMap<String, String> =
+            self.catalog.current_recipes().await?.into_iter().map(|r| (format!("{}.{}", r.table_name, r.column), r.version)).collect();
+        for t in req.graph.tables.iter().filter(|t| !matches!(t.source, fg_protocol::TableSource::Existing)) {
+            let kind = match index.producer(&t.name) {
+                None => "editable",
+                Some(n) => match &n.kind {
+                    NodeKind::View { .. } => "view",
+                    NodeKind::Of { .. } => "of",
+                    _ => "op_output",
+                },
+            };
+            self.catalog.ensure_table(&t.name, kind).await?;
+        }
+        for op in &req.graph.ops {
+            let args: Vec<String> = req
+                .graph
+                .nodes
+                .iter()
+                .filter_map(|n| match &n.kind {
+                    NodeKind::Call { op: o, args, .. } if o == &op.name && listed.contains(&n.id) => Some(args),
+                    _ => None,
+                })
+                .flat_map(|args| args.iter().filter_map(|a| match &a.value {
+                    fg_protocol::ArgValue::Const { repr, .. } => Some(format!("{}={repr}", a.param)),
+                    _ => None,
+                }))
+                .collect();
+            self.catalog
+                .record_op(&OpRow {
+                    name: op.name.clone(),
+                    op_key: op.op_key.to_hex(),
+                    code_hash: op.code_hash.clone(),
+                    packages: serde_json::to_string(&op.packages).unwrap_or_default(),
+                    reaches: serde_json::to_string(&op.reaches).unwrap_or_default(),
+                    init: op.init.clone(),
+                    args: serde_json::to_string(&args).unwrap_or_default(),
+                    defined_in_job: Some(job_id.clone()),
+                    doc: op.doc.clone(),
+                })
+                .await?;
+        }
+
+        // Unlisted inputs are read at the version committed now (rule 4).
+        let mut fixed = BTreeMap::new();
+        let mut inputs = Vec::new();
+        for id in &listed {
+            let node = index.node(id)?;
+            for input in index.inputs(node) {
+                let producer_listed = index.producer(&input.table).is_some_and(|p| listed.contains(&p.id));
+                if producer_listed || live_tables.contains(&input.table) || fixed.contains_key(&input.table) {
+                    continue;
+                }
+                let version = self.tables.latest_version(&input.table).await?.unwrap_or(0);
+                if version > 0 {
+                    self.tables.tag(&input.table, &job_id, version).await?;
+                }
+                fixed.insert(input.table.clone(), version);
+                inputs.push(serde_json::json!({"node": id, "table": input.table, "version": version}));
+            }
+        }
+        for t in &live_tables {
+            let version = self.tables.latest_version(t).await?.unwrap_or(0);
+            inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
+        }
+        self.catalog.set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string()).await?;
+        self.catalog.set_job_status(&job_id, "running", None).await?;
+        self.running.lock().unwrap().insert(
+            job_id.clone(),
+            Arc::new(Running { cancelled: AtomicBool::new(false), progress: Mutex::default(), recipes: recipes.clone(), outputs: Mutex::default() }),
+        );
+        Ok(JobPlan {
+            job_id,
+            graph: req.graph,
+            listed,
+            live_tables,
+            fixed,
+            recipes: pinned,
+            refresh: req.refresh.into_iter().collect(),
+            limit: req.limit,
+            follow: req.follow,
+        })
+    }
+
+    /// Record the end of a job; its outputs are tagged with the job id at their final
+    /// version (`FOR VERSION AS OF '<job>'`).
+    pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
+        let running = self.running.lock().unwrap().remove(job_id);
+        if let Some(r) = &running {
+            let outputs = r.outputs.lock().unwrap().clone();
+            for t in outputs {
+                if let Some(v) = self.tables.latest_version(&t).await? {
+                    self.tables.tag(&t, job_id, v).await?;
+                }
+            }
+            let progress = r.progress.lock().unwrap().clone();
+            self.finished_progress.lock().unwrap().insert(job_id.to_string(), progress);
+        }
+        let (status, err) = match &outcome {
+            JobOutcome::Succeeded => ("succeeded", None),
+            JobOutcome::Failed(e) => ("failed", Some(e.as_str())),
+            JobOutcome::Cancelled => ("cancelled", None),
+        };
+        self.catalog.set_job_status(job_id, status, err).await
+    }
+
+    pub fn cancel(&self, job_id: &str) {
+        if let Some(r) = self.running.lock().unwrap().get(job_id) {
+            r.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Per-op counters of a running or finished job (finished jobs: kept in memory while
+    /// this coordinator runs; the durable record is `fg.calls`).
+    pub fn progress_of(&self, job_id: &str) -> BTreeMap<String, Progress> {
+        if let Some(r) = self.running.lock().unwrap().get(job_id) {
+            return r.progress.lock().unwrap().clone();
+        }
+        self.finished_progress.lock().unwrap().get(job_id).cloned().unwrap_or_default()
+    }
+
+    pub async fn pin(&self, job_id: &str) -> Result<()> {
+        self.catalog.pin_job(job_id).await
+    }
+}
+
+impl ControlPlane for Coordinator {
+    fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>> {
+        Box::pin(async move {
+            if let Some(r) = self.running.lock().unwrap().get(&record.job_id) {
+                r.outputs.lock().unwrap().insert(record.table.clone());
+            }
+            let seq = self.catalog.record_commit(&record.table, record.lance_version, Some(&record.job_id), record.rows).await?;
+            Ok(seq as u64)
+        })
+    }
+
+    fn find_call(&self, call_key: Key) -> BoxFuture<'_, Result<Option<CallRecord>>> {
+        Box::pin(async move {
+            Ok(self.catalog.call_by_key(&call_key.to_hex()).await?.map(|c| CallRecord {
+                id: c.id,
+                job_id: c.job,
+                op: c.op,
+                call_key,
+                table: c.table,
+                status: CallStatus::parse(&c.status),
+                rows_out: c.rows_out as u64,
+                result_blob: c.result_blob,
+                cursor: c.cursor,
+            }))
+        })
+    }
+
+    fn record_call(&self, r: CallRecord) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let finished = (r.status != CallStatus::Running).then(now_micros);
+            let started = self.catalog.call(&r.id).await?.map(|c| c.started).unwrap_or_else(now_micros);
+            self.catalog
+                .upsert_call(&CallRow {
+                    id: r.id,
+                    job: r.job_id,
+                    op: r.op,
+                    call_key: r.call_key.to_hex(),
+                    table: r.table,
+                    status: r.status.as_str().into(),
+                    rows_out: r.rows_out as i64,
+                    result_blob: r.result_blob,
+                    cursor: r.cursor,
+                    started,
+                    finished,
+                })
+                .await
+        })
+    }
+
+    fn progress(&self, job_id: &str, op: &str, d: Progress) {
+        if let Some(r) = self.running.lock().unwrap().get(job_id) {
+            let mut p = r.progress.lock().unwrap();
+            let e = p.entry(op.to_string()).or_default();
+            e.rows_in += d.rows_in;
+            e.done += d.done;
+            e.cached += d.cached;
+            e.failed += d.failed;
+        }
+    }
+
+    fn is_cancelled(&self, job_id: &str) -> bool {
+        self.running.lock().unwrap().get(job_id).is_some_and(|r| r.cancelled.load(Ordering::SeqCst))
+    }
+}

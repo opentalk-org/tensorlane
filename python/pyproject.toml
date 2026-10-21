@@ -1,0 +1,30 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fieldgraph"
+version = "0.1.0"
+description = "Streaming dataflow and ML pipeline framework: ordered, versioned tables, a per-cell cache and SQL over everything."
+requires-python = ">=3.11"
+dependencies = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"]
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.6", "pylance>=0.20", "duckdb>=1.0", "maturin>=1.7,<2"]
+
+[tool.maturin]
+manifest-path = "../apps/py/Cargo.toml"
+module-name = "fieldgraph._native"
+python-source = "."
+python-packages = ["fieldgraph"]
+profile = "dev"
+
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "../Cargo.toml" },
+    { file = "../Cargo.lock" },
+    { file = "../apps/**/*.rs" },
+    { file = "../crates/**/*.rs" },
+    { file = "../features/**/*.rs" },
+]

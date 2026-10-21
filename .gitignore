@@ -6,4 +6,3 @@ __pycache__/
 .pytest_cache/
 /.claude/worktrees/
 *.so
-Cargo.lock.bak
