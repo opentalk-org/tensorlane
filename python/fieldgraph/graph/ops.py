@@ -202,6 +202,18 @@ class Op:
     def __repr__(self) -> str:
         return f"Op({self.name})"
 
+    def _annotation(self, param: str) -> str | None:
+        """`module:qualname` of the resume parameter's annotated type (`X | None` gives X)."""
+        if param != self._resume:
+            return None
+        from fieldgraph.tables.codec import class_name
+
+        hint = self._hints.get(param)
+        args = [a for a in typing.get_args(hint) if a is not type(None)] if typing.get_origin(hint) else []
+        if args:
+            hint = args[0]
+        return class_name(hint) if isinstance(hint, type) else None
+
     def _spec(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -214,7 +226,10 @@ class Op:
             "is_class": self._is_class,
             "is_async": self._is_async,
             "is_generator": self._is_generator,
-            "params": [{"name": p.name, "stream": p.name in self._streams} for p in self._params],
+            "params": [
+                {"name": p.name, "stream": p.name in self._streams, "annotation": self._annotation(p.name)}
+                for p in self._params
+            ],
             "init_values": [{"param": k, "node": v._node.id} for k, v in self._init_values.items()],
             "options": {
                 "batch": self._batch._spec() if self._batch else None,
@@ -239,15 +254,22 @@ class Op:
         consts: dict[str, Any] = {}
         has_stream = has_value = False
         for p in self._params:
-            if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
-                raise TypeError(f"op {self.name!r}: *args/**kwargs parameters are not supported")
+            if p.kind == p.VAR_POSITIONAL:
+                raise TypeError(f"op {self.name!r}: *args parameters are not supported")
+            if p.kind == p.VAR_KEYWORD:
+                for k, v in bound.arguments.get(p.name, {}).items():
+                    if isinstance(v, Column | Table | Value):
+                        raise TypeError(
+                            f"op {self.name!r}: **{p.name} takes plain values, not {type(v).__name__}"
+                        )
+                    consts[k] = v
+                continue
             v = bound.arguments.get(p.name)
             if isinstance(v, Column):
                 if p.name in self._streams:
-                    raise NotImplementedError(
-                        "a Column passed to a stream parameter is not supported yet; pass the table"
-                    )
-                row_tables.append(v._table)
+                    has_stream = True
+                else:
+                    row_tables.append(v._table)
                 arg_specs.append((p.name, v))
             elif isinstance(v, Table):
                 if p.name in self._streams:
@@ -265,6 +287,11 @@ class Op:
                     arg_specs.append((f"{p.name}#{i}", c))
                 consts[p.name] = template
             else:
+                if p.name in self._streams and v is not None:
+                    raise TypeError(
+                        f"op {self.name!r}: stream parameter {p.name!r} takes a Table or a Column, "
+                        f"not {type(v).__name__}"
+                    )
                 consts[p.name] = v
         tables = {id(t): t for t in row_tables}
         if len(tables) > 1:
@@ -281,10 +308,10 @@ class Op:
             shape = (
                 ("row_stream" if row_table else "reduce") if has_stream else ("row" if row_table else "value")
             )
-        if shape not in ("row", "expand", "source") or has_value:
+        if has_value and shape in ("row", "expand", "row_stream", "expand_stream", "source"):
             raise NotImplementedError(
-                f"op {self.name!r}: {shape} calls{' with Value arguments' if has_value else ''} "
-                "are not implemented yet (streaming calls, N→1 and Value inputs come next)"
+                f"op {self.name!r}: Value arguments of per-row ops and sources are not implemented yet; "
+                "pass the Value to a streaming op, or to init= of a class op"
             )
         hashes = {}
         for k, v in consts.items():
@@ -303,11 +330,14 @@ class Op:
             ).encode()
         )
         node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
-        if shape == "row":
+        if shape in ("row", "row_stream"):
             col = Column(row_table, f"~{node.id}", node)
             row_table._hidden[node.id] = node
             return col
-        return Table(row_table._project if row_table is not None else _current_project(), node=node)
+        if shape in ("reduce", "value"):
+            return Value(node)
+        project = row_table._project if row_table is not None else _project_of(arg_specs)
+        return Table(project, node=node)
 
 
 def _arg_kind(v: Any) -> str:
@@ -370,6 +400,17 @@ def _contains_ref(v: Any) -> bool:
 
 
 _projects: list[Any] = []
+
+
+def _project_of(args: list[tuple[str, Any]]) -> Any:
+    for _, v in args:
+        if isinstance(v, Table):
+            return v._project
+        if isinstance(v, Column):
+            return v._table._project
+        if isinstance(v, Value) and v._table is not None:
+            return v._table._project
+    return _current_project()
 
 
 def _current_project() -> Any:

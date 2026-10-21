@@ -54,8 +54,11 @@ enum Cmd {
 }
 
 pub struct CommitSink {
+    table: String,
     tx: mpsc::Sender<Cmd>,
     handle: JoinHandle<Result<u64>>,
+    /// Why the sink stopped, for the writers that find it gone.
+    failure: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CommitSink {
@@ -63,15 +66,35 @@ impl CommitSink {
     /// reported as commits to the coordinator.
     pub fn spawn(table: String, ctx: Arc<Ctx>) -> CommitSink {
         let (tx, rx) = mpsc::channel(64);
-        let handle = tokio::spawn(run(table, ctx, rx));
-        CommitSink { tx, handle }
+        let failure = Arc::new(std::sync::Mutex::new(None));
+        let handle = {
+            let (table, failure) = (table.clone(), failure.clone());
+            tokio::spawn(async move {
+                let r = run(table, ctx, rx).await;
+                if let Err(e) = &r {
+                    *failure.lock().unwrap() = Some(e.to_string());
+                }
+                r
+            })
+        };
+        CommitSink {
+            table,
+            tx,
+            handle,
+            failure,
+        }
+    }
+
+    fn stopped(&self) -> Error {
+        let why = self.failure.lock().unwrap().clone().unwrap_or_default();
+        Error::Storage(format!("committing {} failed: {why}", self.table))
     }
 
     pub async fn write(&self, w: Write) -> Result<()> {
         self.tx
             .send(Cmd::Write(w))
             .await
-            .map_err(|_| Error::Storage("commit sink stopped".into()))
+            .map_err(|_| self.stopped())
     }
 
     /// Commit everything written so far.
@@ -80,9 +103,8 @@ impl CommitSink {
         self.tx
             .send(Cmd::Flush(tx))
             .await
-            .map_err(|_| Error::Storage("commit sink stopped".into()))?;
-        rx.await
-            .map_err(|_| Error::Storage("commit sink stopped".into()))?
+            .map_err(|_| self.stopped())?;
+        rx.await.map_err(|_| self.stopped())?
     }
 
     /// Final commit; returns the rows written.

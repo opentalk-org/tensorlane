@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import io
 import os
 import socket
@@ -212,7 +213,7 @@ class InProcessWorker:
 
     # ── 1→1 ─────────────────────────────────────────────────────────────────
 
-    def call_rows(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader):
+    def call_rows(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
         node = self._node(node_id)
         batch = reader.read_all().combine_chunks().to_batches()
         rows = batch[0] if batch else None
@@ -221,6 +222,7 @@ class InProcessWorker:
         cols.pop("_id", None)
         values: list[Any] = [None] * n
         errors: list[tuple[int, int, str, str, str, bool]] = []
+        streams = self._row_streams(node, feed)
         with _Logged() as logs:
             setup = self._setup(node, n)
             if isinstance(setup, list):
@@ -249,7 +251,7 @@ class InProcessWorker:
             else:
                 consts, fn = setup
                 for i in range(n):
-                    kwargs = _row_kwargs(consts, cols, i)
+                    kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                     try:
                         _, values[i] = self._attempts(node, lambda kw=kwargs: self._call(fn, kw))
                     except _Failure as f:
@@ -354,7 +356,7 @@ class InProcessWorker:
         }
         return codec.encode_records(records, self._put_blob, first)
 
-    def call_expand(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader):
+    def call_expand(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
         node = self._node(node_id)
         batches = reader.read_all().combine_chunks().to_batches()
         rows = batches[0] if batches else None
@@ -363,13 +365,14 @@ class InProcessWorker:
         cols.pop("_id", None)
         records: list[dict[str, Any]] = []
         errors: list[tuple[int, int, str, str, str, bool]] = []
+        streams = self._row_streams(node, feed)
         with _Logged() as logs:
             setup = self._setup(node, n)
             if isinstance(setup, list):
                 return self._yield_batch(records), setup, logs
             consts, fn = setup
             for i in range(n):
-                kwargs = _row_kwargs(consts, cols, i)
+                kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                 try:
                     _, items = self._attempts(node, lambda kw=kwargs: list(self._yields(node, fn(**kw))))
                     records.extend(self._records(node, items, i))
@@ -382,6 +385,61 @@ class InProcessWorker:
     def start_source(self, job: str, node_id: str, op: str) -> _SourceRun:
         node = self._node(node_id)
         return _SourceRun(self, node)
+
+    # ── streaming calls ─────────────────────────────────────────────────────
+
+    def start_stream(
+        self,
+        job: str,
+        node_id: str,
+        op: str,
+        call_id: str,
+        row: pa.RecordBatchReader | None,
+        values: pa.RecordBatchReader | None,
+        resume: pa.RecordBatchReader | None,
+        starts: list[tuple[str, int, int]],
+        feed: Any,
+        rank: int,
+        ranks: int,
+    ) -> _StreamRun:
+        node = self._node(node_id)
+        kwargs = self._resolve(node.consts)
+        for name, vals in self._values(node, values).items():
+            kwargs[name] = vals
+        if row is not None:
+            cols = codec.decode_batch(_one_batch(row), self._blob_path)
+            cols.pop("_id", None)
+            for k, v in cols.items():
+                kwargs[k] = _as_annotated(node, k, v[0])
+        positions = _Positions({p: (ps, off) for p, ps, off in starts})
+        for param in node.op._streams:
+            if param in _stream_params(node):
+                kwargs[param] = _Stream(self, node, param, feed, positions)
+        if resume is not None:
+            kwargs[node.op._resume] = _record_value(_one_batch(resume), self._blob_path)
+        env = _rank_env(rank, ranks, call_id) if ranks > 1 else None
+        return _StreamRun(self, node, kwargs, positions, env)
+
+    def _row_streams(self, node: CallNode, feed: Any) -> dict[str, _Stream]:
+        """Stream parameters of a per-row op: every `iter()`, in any row, is a new full pass."""
+        if feed is None:
+            return {}
+        positions = _Positions({})
+        return {p: _Stream(self, node, p, feed, positions) for p in _stream_params(node)}
+
+    def _values(self, node: CallNode, values: pa.RecordBatchReader | None) -> dict[str, Any]:
+        """`Value` arguments, with the field access the client applied (`v.model`)."""
+        if values is None:
+            return {}
+        cols = codec.decode_batch(_one_batch(values), self._blob_path)
+        out = {}
+        refs = {name: v for name, v in node.args}
+        for name, vals in cols.items():
+            v = vals[0]
+            for f in getattr(refs.get(name), "_fields", ()):
+                v = v[f] if isinstance(v, dict) else getattr(v, f)
+            out[name] = v
+        return out
 
 
 class _SourceRun:
@@ -455,6 +513,286 @@ def _row_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], i: int) -> d
     for base, values in slots.items():
         out[base] = fill(consts[base], values)
     return out
+
+
+def _annotated(node: CallNode, kwargs: dict[str, Any], cols: dict[str, list[Any]]) -> dict[str, Any]:
+    return {k: _as_annotated(node, k, v) if k in cols else v for k, v in kwargs.items()}
+
+
+def _invoke(fn: Callable[..., Any], node: CallNode, kwargs: dict[str, Any]) -> Any:
+    """Call with positional-only parameters passed by position (`dataclasses.replace(obj, /, ...)`)."""
+    positional = [p.name for p in node.op._params if p.kind == p.POSITIONAL_ONLY]
+    if not positional:
+        return fn(**kwargs)
+    kw = dict(kwargs)
+    return fn(*[kw.pop(n) for n in positional], **kw)
+
+
+def _one_batch(reader: pa.RecordBatchReader) -> pa.RecordBatch:
+    return reader.read_all().combine_chunks().to_batches()[0]
+
+
+def _stream_params(node: CallNode) -> set[str]:
+    from fieldgraph.graph.refs import Column, Table
+
+    return {name for name, v in node.args if isinstance(v, Table | Column) and name in node.op._streams}
+
+
+def _element_type(node: CallNode, param: str) -> Any:
+    """The `A` of a parameter annotated `Iterable[A]` (or `A` for a plain parameter)."""
+    import typing
+
+    hint = node.op._hints.get(param)
+    if param in node.op._streams:
+        args = typing.get_args(hint)
+        return args[0] if args else None
+    return hint
+
+
+def _as_annotated(node: CallNode, param: str, value: Any) -> Any:
+    """A row given as a dict becomes the annotated dataclass (`Table` to a plain or stream
+    parameter: each row as one record)."""
+    import dataclasses
+
+    t = _element_type(node, param)
+    if isinstance(value, dict) and isinstance(t, type) and dataclasses.is_dataclass(t):
+        names = {f.name for f in dataclasses.fields(t) if f.init}
+        return t(**{k: v for k, v in value.items() if k in names})
+    return value
+
+
+def _record_value(batch: pa.RecordBatch, blob_path: Callable[[str], str]) -> Any:
+    """A yielded value rebuilt from its yield-table row (`type` plus its fields)."""
+    cols = codec.decode_batch(batch, blob_path)
+    return _yielded({k: v[0] for k, v in cols.items()})
+
+
+def _yielded(row: dict[str, Any]) -> Any:
+    import dataclasses
+
+    row = {k: v for k, v in row.items() if not k.startswith("_")}
+    type_name = row.pop("type", None)
+    if type_name == "dict" or type_name is None:
+        return {k: v for k, v in row.items() if v is not None}
+    cls = codec._load_class(type_name)
+    if isinstance(cls, type) and dataclasses.is_dataclass(cls):
+        names = {f.name for f in dataclasses.fields(cls) if f.init}
+        return cls(**{k: v for k, v in row.items() if k in names})
+    return row.get("value")
+
+
+def _rank_env(rank: int, ranks: int, call_id: str) -> dict[str, str]:
+    port = 20000 + int(call_id.removeprefix("call-")[:4], 16) % 20000
+    return {
+        "RANK": str(rank),
+        "LOCAL_RANK": str(rank),
+        "WORLD_SIZE": str(ranks),
+        "LOCAL_WORLD_SIZE": str(ranks),
+        "MASTER_ADDR": "127.0.0.1",
+        "MASTER_PORT": str(port),
+    }
+
+
+class _Positions:
+    """Where a call stands in each stream parameter: (pass, rows consumed), plus the `_id`
+    of the row it is processing (named in errors)."""
+
+    def __init__(self, starts: dict[str, tuple[int, int]]):
+        self.lock = threading.Lock()
+        self.starts = dict(starts)
+        self.current: dict[str, tuple[int, int]] = dict(starts)
+        self.next_pass: dict[str, int] = {p: ps for p, (ps, _) in starts.items()}
+        self.row: str | None = None
+
+    def open_pass(self, param: str) -> tuple[int, int]:
+        with self.lock:
+            if param in self.starts:
+                ps, off = self.starts.pop(param)
+                self.next_pass[param] = ps + 1
+            else:
+                ps, off = self.next_pass.get(param, 0), 0
+                self.next_pass[param] = ps + 1
+            self.current[param] = (ps, off)
+            return ps, off
+
+    def consumed(self, param: str, ps: int, off: int, row_id: str | None) -> None:
+        with self.lock:
+            self.current[param] = (ps, off)
+            self.row = row_id
+
+    def json(self) -> str:
+        import json
+
+        with self.lock:
+            return json.dumps(
+                {
+                    "positions": [
+                        {"param": p, "pass": ps, "offset": off}
+                        for p, (ps, off) in sorted(self.current.items())
+                    ],
+                    "row": self.row,
+                }
+            )
+
+
+class _Stream:
+    """A stream parameter: each `iter()` is a new pass from the start, rows in table order,
+    fetched from the node runtime (`Read` / `Rows`) as the function consumes them."""
+
+    def __init__(self, worker: InProcessWorker, node: CallNode, param: str, feed: Any, positions: _Positions):
+        self.worker, self.node, self.param, self.feed, self.positions = worker, node, param, feed, positions
+        ref = next((v for name, v in node.args if name == param), None)
+        self.column = type(ref).__name__ == "Column"
+        # A generator's own output table: its rows are the yielded values.
+        producer = getattr(ref, "_node", None)
+        self.yields = getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column
+
+    def __iter__(self) -> Iterator[Any]:
+        ps, off = self.positions.open_pass(self.param)
+        while True:
+            reader = self.feed.read(self.param, ps, off)
+            if reader is None:
+                return
+            batch = _one_batch(reader)
+            cols = codec.decode_batch(batch, self.worker._blob_path)
+            ids = cols.pop("_id")
+            if self.column:
+                rows = cols["value"]
+            elif self.yields and "type" in cols:
+                names = list(cols)
+                rows = [_yielded({k: cols[k][i] for k in names}) for i in range(batch.num_rows)]
+            else:
+                names = list(cols)
+                rows = [
+                    _as_annotated(self.node, self.param, {k: cols[k][i] for k in names})
+                    for i in range(batch.num_rows)
+                ]
+            for i, r in enumerate(rows):
+                off += 1
+                self.positions.consumed(self.param, ps, off, ids[i])
+                yield r
+
+    def __repr__(self) -> str:
+        return f"<stream {self.param}>"
+
+
+class _RankEnviron(dict):
+    """`os.environ` with per-thread overrides: in-process DDP ranks are threads, and each
+    sees its own RANK / WORLD_SIZE / MASTER_* variables."""
+
+    local = threading.local()
+
+    def __getitem__(self, k: str) -> str:
+        over = getattr(self.local, "env", None)
+        if over is not None and k in over:
+            return over[k]
+        return super().__getitem__(k)
+
+    def get(self, k: str, default: Any = None) -> Any:
+        try:
+            return self[k]
+        except KeyError:
+            return default
+
+    def __contains__(self, k: object) -> bool:
+        over = getattr(self.local, "env", None)
+        return (over is not None and k in over) or super().__contains__(k)
+
+
+class _StreamRun:
+    """One running streaming call: yields are pulled in chunks by the node runtime, each
+    with the read positions at the moment it was yielded."""
+
+    def __init__(
+        self,
+        worker: InProcessWorker,
+        node: CallNode,
+        kwargs: dict[str, Any],
+        positions: _Positions,
+        env: dict[str, str] | None,
+    ):
+        self.worker, self.node, self.kwargs, self.positions, self.env = worker, node, kwargs, positions, env
+        self.index = 0
+        self.returned: Any = None
+        self.done = False
+        self.gen: Iterator[Any] | None = None
+        self.is_generator = node.op._is_generator
+
+    def _start(self) -> None:
+        fn = self.worker._callable(self.node)
+        if self.is_generator:
+            self.gen = self._wrap(_invoke(fn, self.node, self.kwargs))
+        else:
+            out = _invoke(fn, self.node, self.kwargs)
+            if asyncio.iscoroutine(out):
+                out = asyncio.run(out)
+            self.returned = out
+            self.done = True
+
+    def _wrap(self, gen: Any) -> Iterator[Any]:
+        self.returned = yield from self.worker._yields(self.node, gen)
+
+    def _env(self) -> Any:
+        if self.env is None:
+            return contextlib.nullcontext()
+        if not isinstance(os.environ, _RankEnviron):
+            os.environ = _RankEnviron(os.environ)  # type: ignore[assignment]  # noqa: B003 - keeps its contents
+        return _with_env(self.env)
+
+    def next_chunk(self):
+        if self.done and self.gen is None:
+            return None
+        items: list[Any] = []
+        cursors: list[str] = []
+        errors: list[tuple[int, int, str, str, str, bool]] = []
+        with _Logged() as logs, self._env():
+            try:
+                if self.gen is None and not self.done:
+                    self._start()
+                # One yield per chunk: a generator may block reading a live stream right
+                # after yielding, and its readers (a feedback loop) need that yield first.
+                if self.gen is not None:
+                    try:
+                        items.append(next(self.gen))
+                        cursors.append(self.positions.json())
+                    except StopIteration:
+                        self.gen = None
+                        self.done = True
+            except Exception as e:  # noqa: BLE001
+                f = _failure(e)
+                errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
+                self.gen = None
+                self.done = True
+        if not items and not errors and self.done:
+            return None
+        records = self.worker._records(self.node, items, 0)
+        for k, r in enumerate(records):
+            r["__fg_index"] = self.index + k
+            r["__fg_cursor"] = cursors[k]
+        self.index += len(records)
+        batch = self.worker._yield_batch(records) if records else pa.RecordBatch.from_pydict({})
+        return batch, errors, logs, self.positions.json()
+
+    def result(self):
+        if self.returned is None:
+            return None
+        field, arr = codec.encode("value", [self.returned], self.worker._put_blob)
+        return pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
+
+    def close(self) -> None:
+        if self.gen is not None:
+            self.gen.close()
+        self.gen = None
+        self.done = True
+
+
+@contextlib.contextmanager
+def _with_env(env: dict[str, str]) -> Iterator[None]:
+    _RankEnviron.local.env = env
+    try:
+        yield
+    finally:
+        _RankEnviron.local.env = None
 
 
 def _batch_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], n: int) -> dict[str, Any]:

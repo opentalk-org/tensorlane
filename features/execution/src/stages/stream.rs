@@ -1,0 +1,1119 @@
+//! Streaming calls (design §3.5, §5): N→M and N→1 calls, value calls, and their partitions
+//! (`by=`) and DDP groups. Each call of a call site ends in one of four ways:
+//! - **hit**: a finished call with the same call key; its committed yields are replayed
+//! - **continue**: with `resume=`, the previous call read each stream once to its end and
+//!   its inputs only grew; it continues from its last yield
+//! - **rewind**: as above, but a row it read changed; it continues from its last yield whose
+//!   read positions are before that row, and later yields are replaced
+//! - **new call**: anything else; its yields replace the old ones when it finishes
+//!
+//! Failures retry in place: with `resume=` from the last yield of the resume type, without
+//! it from the start. A row the call fails at `retries` times is recorded and skipped.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow::array::{
+    Array, ArrayRef, AsArray, ListBuilder, RecordBatch, StringBuilder, StructBuilder, UInt64Builder,
+};
+use arrow::datatypes::{DataType, Schema};
+use arrow_ipc::reader::StreamReader;
+use fg_core::{Error, Hasher, Key, Result, new_call_id};
+use fg_graph::GraphIndex;
+use fg_protocol::{
+    ArgValue, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
+};
+use fg_sql::{Params, Snapshot};
+use fg_streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
+use fg_system::CallEvent;
+use fg_tables::{KEY_COLUMN, cursor_type};
+use futures::TryStreamExt;
+use tokio::task::JoinSet;
+
+use super::feed::{CallFeed, Param, Select, Source, prefix};
+use super::source::ipc_bytes;
+use super::yields::{INDEX, Owner, rows_from_entries};
+use super::{fg_catalog_now, report_errors, report_logs};
+use crate::commit::Write;
+use crate::edge::{Msg, Sender};
+use crate::runtime::Ctx;
+use crate::util::{quote, set_column, strings};
+use crate::worker::{StreamCall, StreamChunk, StreamRequest, StreamStart};
+
+pub const CURSOR: &str = "__fg_cursor";
+
+/// A stream argument: parameter, table, and the Column passed (if any).
+#[derive(Clone)]
+pub(crate) struct StreamArg {
+    pub param: String,
+    pub table: String,
+    pub column: Option<(String, Vec<String>)>,
+}
+
+pub(crate) fn stream_args(node: &NodeSpec) -> Vec<StreamArg> {
+    let NodeKind::Call { args, .. } = &node.kind else {
+        return Vec::new();
+    };
+    args.iter()
+        .filter_map(|a| match &a.value {
+            ArgValue::Stream {
+                table,
+                column,
+                fields,
+            } => Some(StreamArg {
+                param: a.param.clone(),
+                table: table.clone(),
+                column: column.clone().map(|c| (c, fields.clone())),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Values of a node's `Value` arguments as one row (one column per parameter), waiting for
+/// calls that run in this job.
+pub(crate) async fn resolve_values(ctx: &Arc<Ctx>, node: &NodeSpec) -> Result<Option<RecordBatch>> {
+    let NodeKind::Call { args, .. } = &node.kind else {
+        return Ok(None);
+    };
+    let mut fields = Vec::new();
+    let mut cols: Vec<ArrayRef> = Vec::new();
+    for a in args {
+        let ArgValue::Value { node: producer } = &a.value else {
+            continue;
+        };
+        let batch = ctx.value(producer).await?;
+        let f = batch.schema().field(0).clone().with_name(&a.param);
+        fields.push(f);
+        cols.push(batch.column(0).clone());
+    }
+    if cols.is_empty() {
+        return Ok(None);
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+        .map(Some)
+        .map_err(Error::storage)
+}
+
+/// The stream parameters of a per-row op, read in full for each row (design §3.1): each
+/// is read at one version, once its producer in this job has finished. Returns the feed
+/// and the identity of each stream (part of every cell key).
+pub(crate) async fn row_feed(
+    ctx: &Arc<Ctx>,
+    args: &[fg_protocol::ArgSpec],
+) -> Result<Option<(Arc<CallFeed>, Vec<Key>)>> {
+    let mut params = Vec::new();
+    let mut ids = Vec::new();
+    for a in args {
+        let ArgValue::Stream {
+            table,
+            column,
+            fields,
+        } = &a.value
+        else {
+            continue;
+        };
+        let version = match ctx.plan.fixed.get(table) {
+            Some(v) => *v,
+            None => {
+                ctx.wait_done(table).await?;
+                ctx.tables.latest_version(table).await?.unwrap_or(0)
+            }
+        };
+        let mut h = Hasher::new("fg-stream");
+        h.field(table.as_bytes()).field(&version.to_le_bytes());
+        if let Some(c) = column {
+            h.field(c.as_bytes()).field(fields.join(".").as_bytes());
+        }
+        ids.push(h.finish());
+        params.push(Param {
+            name: a.param.clone(),
+            source: Source::Fixed {
+                table: table.clone(),
+                version,
+            },
+            column: column.clone().map(|c| (c, fields.clone())),
+        });
+    }
+    if params.is_empty() {
+        return Ok(None);
+    }
+    let feed = CallFeed::new(ctx.clone(), params, Select::All, None, HashSet::new());
+    Ok(Some((Arc::new(feed), ids)))
+}
+
+/// The Arrow IPC value of a call's return (`.result`).
+pub(crate) fn decode_value(bytes: &[u8]) -> Result<RecordBatch> {
+    let mut r = StreamReader::try_new(std::io::Cursor::new(bytes.to_vec()), None)
+        .map_err(Error::storage)?;
+    r.next()
+        .ok_or_else(|| Error::Storage("empty value".into()))?
+        .map_err(Error::storage)
+}
+
+/// Keys of one partition of a call site.
+fn derive(key: Key, partition: u32, partitions: u32) -> Key {
+    if partitions <= 1 {
+        return key;
+    }
+    let mut h = Hasher::new("fg-partition");
+    h.raw(&key.0)
+        .field(&partition.to_le_bytes())
+        .field(&partitions.to_le_bytes());
+    h.finish()
+}
+
+/// Where a call starts.
+enum Start {
+    Fresh,
+    Resume {
+        /// Yields up to this index are kept; later ones are replaced.
+        keep_until: u64,
+        value: Option<RecordBatch>,
+        starts: Vec<StreamStart>,
+        skipped: Vec<String>,
+        /// Read positions the kept yields end at (for the final cursor of passes not read).
+        continues: String,
+    },
+}
+
+/// How an attempt ended.
+enum Attempt {
+    Done {
+        result: Option<RecordBatch>,
+        positions: Vec<Position>,
+        yields: u64,
+    },
+    Failed {
+        positions: Vec<Position>,
+        row: Option<String>,
+        error: crate::worker::RowError,
+    },
+}
+
+/// The last yield of the `resume=` type, kept to restart a failed attempt from it.
+#[derive(Clone)]
+struct ResumeState {
+    index: u64,
+    value: RecordBatch,
+    positions: Vec<Position>,
+}
+
+#[derive(Clone)]
+pub struct StreamStage {
+    node: NodeSpec,
+    op: OpSpec,
+    plan: CallPlan,
+    table: Option<String>,
+    streams: Vec<StreamArg>,
+    resume_type: Option<String>,
+    in_loop: bool,
+}
+
+impl StreamStage {
+    pub fn new(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<StreamStage> {
+        let NodeKind::Call { op, .. } = &node.kind else {
+            return Err(Error::Planning(format!("{} is not a call", node.id)));
+        };
+        let op = index.op(op)?.clone();
+        let plan = ctx
+            .plan
+            .calls
+            .get(&node.id)
+            .cloned()
+            .ok_or_else(|| Error::Planning(format!("{} has no call plan", node.id)))?;
+        let resume_type = op.options.resume.as_ref().and_then(|r| {
+            op.params
+                .iter()
+                .find(|p| &p.name == r)
+                .and_then(|p| p.annotation.clone())
+        });
+        Ok(StreamStage {
+            node: node.clone(),
+            plan,
+            table: index.table_of(&node.id).map(str::to_string),
+            streams: stream_args(node),
+            resume_type,
+            in_loop: ctx.plan.loop_of(&node.id).is_some(),
+            op,
+        })
+    }
+
+    fn stored(&self) -> bool {
+        self.op.options.store && self.table.is_some()
+    }
+
+    fn sources(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, bool)>) -> Vec<Param> {
+        self.streams
+            .iter()
+            .map(|s| Param {
+                name: s.param.clone(),
+                source: match logs.get(&s.table) {
+                    Some((log, stored)) => Source::Live {
+                        table: s.table.clone(),
+                        log: log.clone(),
+                        stored: *stored,
+                    },
+                    None => Source::Fixed {
+                        table: s.table.clone(),
+                        version: ctx.plan.fixed.get(&s.table).copied().unwrap_or(0),
+                    },
+                },
+                column: s.column.clone(),
+            })
+            .collect()
+    }
+
+    pub async fn run(
+        self,
+        ctx: Arc<Ctx>,
+        logs: HashMap<String, (Arc<LiveLog>, bool)>,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let values = resolve_values(&ctx, &self.node).await?;
+        let parts = self.plan.partitions.max(1);
+        let this = Arc::new(self);
+        let mut set: JoinSet<Result<()>> = JoinSet::new();
+        for p in 0..parts {
+            let (this, ctx, logs, values, out) = (
+                this.clone(),
+                ctx.clone(),
+                logs.clone(),
+                values.clone(),
+                out.as_ref().map(Sender::clone),
+            );
+            set.spawn(async move { this.partition(&ctx, p, &logs, values, out).await });
+        }
+        drop(out);
+        let mut first = None;
+        while let Some(r) = set.join_next().await {
+            if let Err(e) = r.map_err(Error::worker).and_then(|r| r)
+                && first.is_none()
+            {
+                first = Some(e);
+                set.abort_all();
+            }
+        }
+        if let Some(t) = &this.table
+            && ctx.has_sink(t)
+        {
+            ctx.sink(t).flush().await?;
+        }
+        ctx.call_finished(&this.node.id, first.is_none());
+        match first {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn select(&self, partition: u32, rank: u32) -> Select {
+        if self.plan.partitions > 1 {
+            Select::Bucket {
+                index: partition,
+                count: self.plan.partitions,
+            }
+        } else if self.plan.ranks > 1 {
+            Select::Rank {
+                rank,
+                ranks: self.plan.ranks,
+            }
+        } else {
+            Select::All
+        }
+    }
+
+    fn prefix_pos(&self, partition: u32) -> Vec<u64> {
+        if self.plan.partitions > 1 {
+            vec![partition as u64]
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn partition(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        values: Option<RecordBatch>,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let parts = self.plan.partitions.max(1);
+        let key = derive(self.plan.call_key, p, parts);
+        let base = derive(self.plan.base, p, parts);
+        let cacheable = !self.in_loop && !ctx.refresh(&self.op.name);
+        if cacheable
+            && self.stored_or_value()
+            && let Some(prev) = ctx.control.find_call(key).await?
+            && prev.status == CallStatus::Succeeded
+        {
+            let n = self.replay(ctx, p, out.as_ref()).await?;
+            ctx.control.progress(
+                &ctx.job_id,
+                &self.op.name,
+                Progress {
+                    rows_in: 1,
+                    done: 0,
+                    cached: n.max(1),
+                    failed: 0,
+                },
+            );
+            return Ok(());
+        }
+        let mut start = Start::Fresh;
+        if cacheable
+            && self.op.options.resume.is_some()
+            && self.stored()
+            && let Some(prev) = ctx.control.latest_call(base).await?
+            && let Some(cursor) = prev.cursor.as_deref().and_then(CallCursor::from_json)
+            && !cursor.streams.is_empty()
+            && cursor.read_each_stream_once()
+        {
+            start = self.continuation(ctx, p, logs, &cursor).await?;
+        }
+        self.run_call(ctx, p, key, base, logs, values, start, out)
+            .await
+    }
+
+    fn stored_or_value(&self) -> bool {
+        self.stored() || self.table.is_none()
+    }
+
+    /// Rows of this partition of the output table, in table order.
+    async fn partition_rows(&self, ctx: &Ctx, p: u32, columns: &str) -> Result<Vec<RecordBatch>> {
+        let Some(t) = &self.table else {
+            return Ok(Vec::new());
+        };
+        if ctx.tables.latest(t).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let filter = if self.plan.partitions > 1 {
+            format!(" WHERE array_element(_pos, 1) = {p}")
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT {columns} FROM \"{}\"{filter} ORDER BY _pos",
+            t.replace('"', "\"\"")
+        );
+        ctx.sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)
+    }
+
+    async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<u64> {
+        let Some(out) = out else { return Ok(0) };
+        let mut n = 0;
+        for b in self
+            .partition_rows(ctx, p, "*, _pos, _job, _parent, _call, _cursor")
+            .await?
+        {
+            n += b.num_rows() as u64;
+            out.send(Msg::rows(b, false)).await?;
+        }
+        Ok(n)
+    }
+
+    /// The yields of this partition with their read positions.
+    async fn yield_points(&self, ctx: &Ctx, p: u32) -> Result<Vec<YieldPoint>> {
+        let mut out = Vec::new();
+        for b in self
+            .partition_rows(ctx, p, "_pos, \"type\", _cursor")
+            .await?
+        {
+            let pos = crate::util::positions(&b);
+            let types = strings(&b, "type");
+            let cursors = b.column_by_name("_cursor").cloned();
+            for i in 0..b.num_rows() {
+                out.push(YieldPoint {
+                    index: pos[i].last().copied().unwrap_or(0),
+                    is_resume_type: self.resume_type.is_some() && types[i] == self.resume_type,
+                    positions: cursors
+                        .as_ref()
+                        .map(|c| decode_cursor(c, i))
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The yielded value at `index` of this partition, as one row of its columns.
+    async fn yield_value(&self, ctx: &Ctx, p: u32, index: u64) -> Result<Option<RecordBatch>> {
+        let Some(t) = &self.table else {
+            return Ok(None);
+        };
+        let mut cond = format!(
+            "array_element(_pos, {}) = {index}",
+            self.prefix_pos(p).len() + 1
+        );
+        if self.plan.partitions > 1 {
+            cond.push_str(&format!(" AND array_element(_pos, 1) = {p}"));
+        }
+        let sql = format!("SELECT * FROM \"{}\" WHERE {cond}", t.replace('"', "\"\""));
+        let batches: Vec<RecordBatch> = ctx
+            .sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)?;
+        let Some(b) = batches.into_iter().find(|b| b.num_rows() > 0) else {
+            return Ok(None);
+        };
+        let keep: Vec<usize> = (0..b.num_columns())
+            .filter(|i| b.schema().field(*i).name() != "_id")
+            .collect();
+        Ok(Some(b.slice(0, 1).project(&keep).map_err(Error::storage)?))
+    }
+
+    /// Continue or rewind (design §3.5): compare what the previous call read with the
+    /// inputs now, and pick the yield to resume from.
+    async fn continuation(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        cursor: &CallCursor,
+    ) -> Result<Start> {
+        let skipped: HashSet<String> = cursor.skipped.iter().cloned().collect();
+        let current = self.sources(ctx, logs);
+        let mut limits = Vec::new();
+        for read in &cursor.streams {
+            let Some(now) = current.iter().find(|c| c.name == read.param) else {
+                return Ok(Start::Fresh);
+            };
+            let old = Param {
+                name: read.param.clone(),
+                source: Source::Fixed {
+                    table: read.table.clone(),
+                    version: read.passes[0].version,
+                },
+                column: now.column.clone(),
+            };
+            let rows = read.passes[0].rows;
+            let select = self.select(p, 0);
+            let by = self.op.options.by.clone();
+            let before = prefix(
+                &CallFeed::new(ctx.clone(), vec![old], select, by.clone(), skipped.clone()),
+                &read.param,
+                rows,
+            )
+            .await;
+            let Ok(before) = before else {
+                // The version it read is gone: start over.
+                return Ok(Start::Fresh);
+            };
+            let after = prefix(
+                &CallFeed::new(ctx.clone(), vec![now.clone()], select, by, skipped.clone()),
+                &read.param,
+                rows,
+            )
+            .await?;
+            let changed = before
+                .iter()
+                .zip(after.iter())
+                .position(|(a, b)| a != b)
+                .or((after.len() < before.len()).then_some(after.len()));
+            if let Some(m) = changed {
+                limits.push((read.param.clone(), m as u64));
+            }
+        }
+        let yields = self.yield_points(ctx, p).await?;
+        let Some(point) = resume_point(&yields, &limits) else {
+            return Ok(Start::Fresh);
+        };
+        let value = self.yield_value(ctx, p, point.index).await?;
+        Ok(Start::Resume {
+            keep_until: point.index,
+            value,
+            starts: point
+                .positions
+                .iter()
+                .map(|q| StreamStart {
+                    param: q.param.clone(),
+                    pass: q.pass,
+                    offset: q.offset,
+                })
+                .collect(),
+            skipped: cursor.skipped.clone(),
+            continues: serde_json::to_string(&point.positions).unwrap_or_default(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_call(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        key: Key,
+        base: Key,
+        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        values: Option<RecordBatch>,
+        mut start: Start,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let retries = self.op.options.retries;
+        let mut skipped: HashSet<String> = match &start {
+            Start::Resume { skipped, .. } => skipped.iter().cloned().collect(),
+            Start::Fresh => HashSet::new(),
+        };
+        let mut fails: HashMap<Option<String>, u32> = HashMap::new();
+        let mut run_calls: Vec<String>;
+        let mut attempt = 0u32;
+        loop {
+            attempt += 1;
+            ctx.check_cancelled()?;
+            let call_id = new_call_id();
+            // Only this attempt's yields survive past the resume point.
+            run_calls = vec![call_id.clone()];
+            let keep_until = match &start {
+                Start::Resume { keep_until, .. } => Some(*keep_until),
+                Start::Fresh => None,
+            };
+            if self.stored() {
+                self.drop_after(ctx, p, keep_until, &run_calls).await?;
+            }
+            let record = |status, rows_out, result_blob: Option<String>, cursor: Option<String>| {
+                CallRecord {
+                    id: call_id.clone(),
+                    job_id: ctx.job_id.clone(),
+                    op: self.op.name.clone(),
+                    call_key: key,
+                    table: self.table.clone(),
+                    status,
+                    rows_out,
+                    result_blob,
+                    cursor,
+                    base: Some(base),
+                }
+            };
+            ctx.control
+                .record_call(record(CallStatus::Running, 0, None, None))
+                .await?;
+            let started = fg_catalog_now();
+            let feed_params = self.sources(ctx, logs);
+            let feeds: Vec<Arc<CallFeed>> = (0..self.plan.ranks.max(1))
+                .map(|r| {
+                    Arc::new(CallFeed::new(
+                        ctx.clone(),
+                        feed_params.clone(),
+                        self.select(p, r),
+                        self.op.options.by.clone(),
+                        skipped.clone(),
+                    ))
+                })
+                .collect();
+            let outcome = self
+                .attempt(
+                    ctx,
+                    p,
+                    &call_id,
+                    &feeds,
+                    values.clone(),
+                    &start,
+                    out.as_ref(),
+                )
+                .await?;
+            match outcome {
+                Attempt::Done {
+                    result,
+                    positions,
+                    yields,
+                } => {
+                    let result_blob = match &result {
+                        Some(b) => Some(ctx.tables.store().blobs().put_bytes(ipc_bytes(b)?).await?),
+                        None => None,
+                    };
+                    let cursor = CallCursor {
+                        streams: feeds[0].reads(&positions).await?,
+                        skipped: skipped.iter().cloned().collect(),
+                    };
+                    if let Some(t) = &self.table
+                        && self.stored()
+                    {
+                        let sink = ctx.sink(t);
+                        sink.flush().await?;
+                        self.drop_after(ctx, p, keep_until, &run_calls).await?;
+                        sink.flush().await?;
+                    }
+                    // `FOR VERSION AS OF '<call id>'`: the rows this call read.
+                    for s in &cursor.streams {
+                        if let Some(last) = s.passes.first()
+                            && last.version > 0
+                        {
+                            ctx.tables.tag(&s.table, &call_id, last.version).await?;
+                        }
+                    }
+                    let cursor_json = cursor.to_json();
+                    ctx.control
+                        .record_call(record(
+                            CallStatus::Succeeded,
+                            yields,
+                            result_blob,
+                            Some(cursor_json.clone()),
+                        ))
+                        .await?;
+                    let rows_in: u64 = cursor
+                        .streams
+                        .iter()
+                        .flat_map(|s| s.passes.iter().map(|p| p.rows))
+                        .sum();
+                    ctx.system.call(CallEvent {
+                        id: call_id.clone(),
+                        job: ctx.job_id.clone(),
+                        op: self.op.name.clone(),
+                        op_key: self.op.op_key.to_hex(),
+                        call_key: Some(key.to_hex()),
+                        partition: p,
+                        worker: "default".into(),
+                        attempt,
+                        started,
+                        finished: Some(fg_catalog_now()),
+                        status: "succeeded".into(),
+                        rows_in,
+                        rows_out: yields,
+                        rows_cached: 0,
+                        cursor: Some(cursor_json),
+                        gpu_seconds: 0.0,
+                    });
+                    ctx.control.progress(
+                        &ctx.job_id,
+                        &self.op.name,
+                        Progress {
+                            rows_in: 1,
+                            done: 1,
+                            cached: 0,
+                            failed: 0,
+                        },
+                    );
+                    return Ok(());
+                }
+                Attempt::Failed {
+                    positions,
+                    row,
+                    error,
+                } => {
+                    report_errors(
+                        ctx,
+                        &self.op.name,
+                        Some(&call_id),
+                        &[row.clone()],
+                        &[crate::worker::RowError {
+                            row: 0,
+                            ..error.clone()
+                        }],
+                    );
+                    ctx.control
+                        .record_call(record(
+                            CallStatus::Failed,
+                            0,
+                            None,
+                            Some(serde_json::to_string(&positions).unwrap_or_default()),
+                        ))
+                        .await?;
+                    let n = fails.entry(row.clone()).or_default();
+                    *n += 1;
+                    let give_up = match &row {
+                        // A row that keeps failing is skipped (design §3.5).
+                        Some(id) if *n >= retries.max(1) => {
+                            skipped.insert(id.clone());
+                            false
+                        }
+                        Some(_) => false,
+                        None => *n > retries,
+                    };
+                    if give_up || attempt > 64 {
+                        ctx.system.flush().await?;
+                        return Err(Error::Worker(format!(
+                            "{}: {}: {}",
+                            self.op.name, error.error_type, error.message
+                        )));
+                    }
+                    start = match self.last_resume(ctx, p, &start).await? {
+                        Some(r) => Start::Resume {
+                            keep_until: r.index,
+                            value: Some(r.value),
+                            starts: r
+                                .positions
+                                .iter()
+                                .map(|q| StreamStart {
+                                    param: q.param.clone(),
+                                    pass: q.pass,
+                                    offset: q.offset,
+                                })
+                                .collect(),
+                            skipped: skipped.iter().cloned().collect(),
+                            continues: serde_json::to_string(&r.positions).unwrap_or_default(),
+                        },
+                        None => Start::Fresh,
+                    };
+                }
+            }
+        }
+    }
+
+    /// With `resume=`, the newest yield of the resume type committed so far (by this run's
+    /// calls or kept from the call it continues).
+    async fn last_resume(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        start: &Start,
+    ) -> Result<Option<ResumeState>> {
+        if self.op.options.resume.is_none() || !self.stored() {
+            return Ok(None);
+        }
+        if let Some(t) = &self.table {
+            ctx.sink(t).flush().await?;
+        }
+        let yields = self.yield_points(ctx, p).await?;
+        let Some(point) = resume_point(&yields, &[]) else {
+            return Ok(match start {
+                Start::Resume {
+                    keep_until,
+                    value: Some(v),
+                    continues,
+                    ..
+                } => Some(ResumeState {
+                    index: *keep_until,
+                    value: v.clone(),
+                    positions: serde_json::from_str(continues).unwrap_or_default(),
+                }),
+                _ => None,
+            });
+        };
+        let Some(value) = self.yield_value(ctx, p, point.index).await? else {
+            return Ok(None);
+        };
+        Ok(Some(ResumeState {
+            index: point.index,
+            value,
+            positions: point.positions.clone(),
+        }))
+    }
+
+    /// Delete yields of this partition that the current run replaces: those after
+    /// `keep_until`, except the ones this run's calls wrote.
+    async fn drop_after(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        keep_until: Option<u64>,
+        run_calls: &[String],
+    ) -> Result<()> {
+        let Some(t) = &self.table else { return Ok(()) };
+        let sink = ctx.sink(t);
+        sink.flush().await?;
+        let depth = self.prefix_pos(p).len() + 1;
+        let mut gone = Vec::new();
+        for b in self.partition_rows(ctx, p, "_id, _pos, _call").await? {
+            let ids = strings(&b, "_id");
+            let calls = strings(&b, "_call");
+            let pos = crate::util::positions(&b);
+            for i in 0..b.num_rows() {
+                let index = pos[i].get(depth - 1).copied().unwrap_or(0);
+                let kept = keep_until.is_some_and(|k| index <= k)
+                    || calls[i].as_ref().is_some_and(|c| run_calls.contains(c));
+                if !kept && let Some(id) = &ids[i] {
+                    gone.push(quote(id));
+                }
+            }
+        }
+        for chunk in gone.chunks(1000) {
+            sink.write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
+                .await?;
+        }
+        sink.flush().await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        call_id: &str,
+        feeds: &[Arc<CallFeed>],
+        values: Option<RecordBatch>,
+        start: &Start,
+        out: Option<&Sender>,
+    ) -> Result<Attempt> {
+        let (resume, starts, mut next_index) = match start {
+            Start::Fresh => (None, Vec::new(), 0),
+            Start::Resume {
+                keep_until,
+                value,
+                starts,
+                ..
+            } => (value.clone(), starts.clone(), keep_until + 1),
+        };
+        let mut calls: Vec<Box<dyn StreamCall>> = Vec::new();
+        for (rank, feed) in feeds.iter().enumerate() {
+            let call = ctx
+                .workers
+                .start_stream(StreamRequest {
+                    job_id: ctx.job_id.clone(),
+                    node: self.node.id.clone(),
+                    op: self.op.name.clone(),
+                    call_id: call_id.to_string(),
+                    row: None,
+                    values: values.clone(),
+                    resume: resume.clone(),
+                    starts: starts.clone(),
+                    feed: feed.clone(),
+                    rank: rank as u32,
+                    ranks: feeds.len() as u32,
+                })
+                .await?;
+            calls.push(call);
+        }
+        let mut lead = calls.remove(0);
+        // Other ranks run alongside; their yields are not the call's (rank 0's are).
+        let (fail_tx, mut fail_rx) = tokio::sync::mpsc::channel::<StreamChunk>(1);
+        let mut others = JoinSet::new();
+        for mut c in calls {
+            let fail_tx = fail_tx.clone();
+            others.spawn(async move {
+                loop {
+                    match c.next().await {
+                        Ok(Some(chunk)) if !chunk.chunk.errors.is_empty() => {
+                            let _ = fail_tx.send(chunk).await;
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        _ => break,
+                    }
+                }
+                c.close().await;
+            });
+        }
+        drop(fail_tx);
+        let mut positions: Vec<Position> = Vec::new();
+        let prefix_pos = self.prefix_pos(p);
+        let timeout = self
+            .op
+            .options
+            .timeout
+            .map(std::time::Duration::from_secs_f64);
+        let outcome = loop {
+            ctx.check_cancelled()?;
+            let next = async {
+                tokio::select! {
+                    c = lead.next() => c.map(|c| c.map(|c| (c, true))),
+                    Some(c) = fail_rx.recv() => Ok(Some((c, false))),
+                }
+            };
+            let next = match (timeout, feeds.len() > 1) {
+                (Some(t), true) => match tokio::time::timeout(t, next).await {
+                    Ok(r) => r,
+                    // The group stopped making progress: restart it from its last yield.
+                    Err(_) => {
+                        break Attempt::Failed {
+                            positions: positions.clone(),
+                            row: None,
+                            error: stall_error(t),
+                        };
+                    }
+                },
+                _ => next.await,
+            };
+            let Some((chunk, is_lead)) = next? else {
+                let result = lead.result().await?;
+                break Attempt::Done {
+                    result,
+                    positions,
+                    yields: next_index,
+                };
+            };
+            if let Some(ps) = &chunk.positions
+                && is_lead
+            {
+                positions = parse_positions(ps);
+            }
+            report_logs(ctx, &self.op.name, "default", &chunk.chunk.logs);
+            if let Some(e) = chunk.chunk.errors.first() {
+                let row = chunk.positions.as_deref().and_then(failed_row);
+                break Attempt::Failed {
+                    positions: positions.clone(),
+                    row,
+                    error: e.clone(),
+                };
+            }
+            let rows = chunk.chunk.rows;
+            if rows.num_rows() == 0 || rows.column_by_name(INDEX).is_none() {
+                continue;
+            }
+            let batch = self
+                .yield_rows(ctx, &rows, call_id, &prefix_pos, next_index, &feeds[0])
+                .await?;
+            next_index += batch.num_rows() as u64;
+            if let Some(t) = &self.table
+                && self.stored()
+            {
+                ctx.sink(t).write(Write::Upsert(batch.clone())).await?;
+            }
+            if let Some(o) = out {
+                o.send(Msg::rows(batch, true)).await?;
+            }
+        };
+        if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {
+            lead.close().await;
+        }
+        others.abort_all();
+        Ok(outcome)
+    }
+
+    /// Table rows of yielded records: `_id` from the key field or `<call>:<index>`, `_pos`
+    /// = [partition,] index, `_call`, and `_cursor` from the positions at each yield.
+    async fn yield_rows(
+        &self,
+        ctx: &Ctx,
+        rows: &RecordBatch,
+        call_id: &str,
+        prefix_pos: &[u64],
+        start_index: u64,
+        feed: &CallFeed,
+    ) -> Result<RecordBatch> {
+        let n = rows.num_rows();
+        let index: ArrayRef = Arc::new(arrow::array::UInt32Array::from(
+            (0..n)
+                .map(|i| (start_index + i as u64) as u32)
+                .collect::<Vec<_>>(),
+        ));
+        let rows = set_column(rows, INDEX, index, Default::default())?;
+        let cursors = strings(&rows, CURSOR);
+        let keep: Vec<usize> = (0..rows.num_columns())
+            .filter(|i| rows.schema().field(*i).name() != CURSOR)
+            .collect();
+        let rows = rows.project(&keep).map_err(Error::storage)?;
+        let owners: Vec<Owner<'_>> = (0..n)
+            .map(|_| Owner {
+                id: call_id,
+                pos: prefix_pos,
+                key: "",
+                is_parent: false,
+            })
+            .collect();
+        let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(call_id))?;
+        let keep: Vec<usize> = (0..batch.num_columns())
+            .filter(|i| batch.schema().field(*i).name() != KEY_COLUMN)
+            .collect();
+        let batch = batch.project(&keep).map_err(Error::storage)?;
+        let cursor = cursor_rows(&cursors, &self.streams, feed).await;
+        set_column(&batch, "_cursor", cursor, Default::default())
+    }
+}
+
+/// The `_cursor` column of yields from the positions the worker sent with each.
+pub(crate) async fn cursor_rows(
+    cursors: &[Option<String>],
+    streams: &[StreamArg],
+    feed: &CallFeed,
+) -> ArrayRef {
+    let mut positions = Vec::with_capacity(cursors.len());
+    for c in cursors {
+        let ps = c.as_deref().map(parse_positions).unwrap_or_default();
+        let mut with_versions = Vec::new();
+        for q in ps {
+            let v = feed.pass_version(&q.param, q.pass).await;
+            let table = streams
+                .iter()
+                .find(|s| s.param == q.param)
+                .map(|s| s.table.clone())
+                .unwrap_or_default();
+            with_versions.push((q, table, v));
+        }
+        positions.push(with_versions);
+    }
+    cursor_array(&positions)
+}
+
+fn stall_error(t: std::time::Duration) -> crate::worker::RowError {
+    crate::worker::RowError {
+        row: 0,
+        attempt: 1,
+        error_type: "Stalled".into(),
+        message: format!("the DDP group made no progress for {t:?}; restarting the group"),
+        traceback: String::new(),
+        out_of_memory: false,
+    }
+}
+
+/// Read positions sent by the worker: `{"positions": [...], "row": "<_id>"}` or a list.
+fn parse_positions(s: &str) -> Vec<Position> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        positions: Vec<Position>,
+    }
+    serde_json::from_str::<Report>(s)
+        .map(|r| r.positions)
+        .or_else(|_| serde_json::from_str::<Vec<Position>>(s))
+        .unwrap_or_default()
+}
+
+/// The `_id` of the stream row a failed function was processing.
+fn failed_row(s: &str) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Report {
+        row: Option<String>,
+    }
+    serde_json::from_str::<Report>(s).ok().and_then(|r| r.row)
+}
+
+fn cursor_array(rows: &[Vec<(Position, String, u64)>]) -> ArrayRef {
+    let DataType::List(item) = cursor_type() else {
+        unreachable!()
+    };
+    let DataType::Struct(fields) = item.data_type().clone() else {
+        unreachable!()
+    };
+    let mut b = ListBuilder::new(StructBuilder::from_fields(fields.clone(), 0)).with_field(item);
+    for row in rows {
+        for (q, table, version) in row {
+            let s = b.values();
+            s.field_builder::<StringBuilder>(0)
+                .unwrap()
+                .append_value(&q.param);
+            s.field_builder::<StringBuilder>(1)
+                .unwrap()
+                .append_value(table);
+            s.field_builder::<UInt64Builder>(2)
+                .unwrap()
+                .append_value(*version);
+            s.field_builder::<UInt64Builder>(3)
+                .unwrap()
+                .append_value(q.pass);
+            s.field_builder::<UInt64Builder>(4)
+                .unwrap()
+                .append_value(q.offset);
+            s.append(true);
+        }
+        b.append(true);
+    }
+    Arc::new(b.finish())
+}
+
+/// Positions of one `_cursor` cell.
+pub(crate) fn decode_cursor(col: &ArrayRef, row: usize) -> Vec<Position> {
+    let Some(list) = col.as_list_opt::<i32>() else {
+        return Vec::new();
+    };
+    if list.is_null(row) {
+        return Vec::new();
+    }
+    let items = list.value(row);
+    let s = items.as_struct();
+    let param = s.column(0).as_string::<i32>();
+    let pass = s.column(3).as_primitive::<arrow::datatypes::UInt64Type>();
+    let offset = s.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
+    (0..s.len())
+        .map(|i| Position {
+            param: param.value(i).to_string(),
+            pass: pass.value(i),
+            offset: offset.value(i),
+        })
+        .collect()
+}

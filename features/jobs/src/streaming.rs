@@ -1,0 +1,418 @@
+//! Planning streaming calls and feedback loops (design §3.4, §3.5, §3.10): call keys known
+//! before the run, DDP group sizes, loops as one node, and the plans rejected up front.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use fg_core::{Error, Hasher, Key, Result};
+use fg_graph::{GraphIndex, InputKind};
+use fg_protocol::{ArgValue, CallPlan, LoopPlan, NodeKind, NodeSpec, Shape};
+
+pub(crate) struct StreamingPlan {
+    pub calls: BTreeMap<String, CallPlan>,
+    pub loops: Vec<LoopPlan>,
+}
+
+pub(crate) struct Inputs<'p> {
+    pub listed: &'p BTreeSet<String>,
+    pub live_tables: &'p BTreeSet<String>,
+    /// Versions of unlisted inputs and live tables at job start.
+    pub versions: &'p BTreeMap<String, u64>,
+}
+
+/// `count` of the worker serving an op (1 on the implicit default worker).
+fn worker_count(index: &GraphIndex<'_>, op: &str) -> u32 {
+    index
+        .spec
+        .workers
+        .iter()
+        .find(|w| w.ops.iter().any(|o| o == op))
+        .map(|w| w.count.max(1))
+        .unwrap_or(1)
+}
+
+/// The group size of a streaming op without `by=` (part of its key, design §1 rule 5).
+pub(crate) fn ranks(index: &GraphIndex<'_>, node: &NodeSpec) -> u32 {
+    match &node.kind {
+        NodeKind::Call { op, shape, .. }
+            if matches!(shape, Shape::Stream | Shape::Reduce)
+                && index.op(op).is_ok_and(|o| o.options.by.is_none()) =>
+        {
+            worker_count(index, op)
+        }
+        _ => 1,
+    }
+}
+
+struct Identities<'a, 'p> {
+    index: &'p GraphIndex<'a>,
+    inputs: &'p Inputs<'p>,
+    loops: &'p [LoopPlan],
+    nodes: HashMap<String, Key>,
+}
+
+impl Identities<'_, '_> {
+    fn self_key(&self, node: &NodeSpec) -> Key {
+        let mut h = Hasher::new("fg-self");
+        match &node.kind {
+            NodeKind::Call { key_base, .. } => {
+                h.raw(&key_base.0);
+                h.field(&ranks(self.index, node).to_le_bytes());
+            }
+            NodeKind::View { sql, params, .. } => {
+                h.field(sql.as_bytes());
+                h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
+            }
+            NodeKind::Of {
+                type_name, fields, ..
+            } => {
+                h.field(type_name.as_bytes());
+                h.field(serde_json::to_string(fields).unwrap_or_default().as_bytes());
+            }
+            NodeKind::Graph { key, .. } => {
+                h.raw(&key.0);
+            }
+        }
+        h.finish()
+    }
+
+    /// Identity of a table as read by a listed node: a live editable table or an unlisted
+    /// one by its version at job start; a table computed in this job by its producer's
+    /// identity and those of its listed columns.
+    /// `columns`: only these columns (a per-row read), else every listed column.
+    fn table(&mut self, table: &str, columns: Option<&[String]>) -> Key {
+        let mut h = Hasher::new("fg-table");
+        let listed_producer = self
+            .index
+            .producer(table)
+            .filter(|p| self.inputs.listed.contains(&p.id));
+        match listed_producer {
+            Some(p) => {
+                let id = self.node(&p.id.clone());
+                h.field(b"node").raw(&id.0);
+            }
+            None => {
+                let v = self.inputs.versions.get(table).copied().unwrap_or(0);
+                let kind: &[u8] = if self.inputs.live_tables.contains(table) {
+                    b"live"
+                } else {
+                    b"version"
+                };
+                h.field(kind)
+                    .field(table.as_bytes())
+                    .field(&v.to_le_bytes());
+            }
+        }
+        if let Ok(spec) = self.index.table(table) {
+            let cols: Vec<(String, String)> = spec
+                .columns
+                .iter()
+                .filter(|c| self.inputs.listed.contains(&c.node))
+                .filter(|c| columns.is_none_or(|cs| cs.contains(&c.name)))
+                .map(|c| (c.name.clone(), c.node.clone()))
+                .collect();
+            for (name, node) in cols {
+                let id = self.node(&node);
+                h.field(name.as_bytes()).raw(&id.0);
+            }
+        }
+        h.finish()
+    }
+
+    fn node(&mut self, id: &str) -> Key {
+        if let Some(k) = self.nodes.get(id) {
+            return *k;
+        }
+        let Ok(node) = self.index.node(id) else {
+            return Key::of(id.as_bytes());
+        };
+        let key = if let Some(l) = self.loops.iter().find(|l| l.nodes.contains(id)) {
+            let mut h = Hasher::new("fg-in-loop");
+            h.raw(&l.key.0).raw(&self.self_key(node).0);
+            h.finish()
+        } else {
+            let mut h = Hasher::new("fg-node");
+            h.raw(&self.self_key(node).0);
+            for t in self.index.inputs(node) {
+                let columns = match t.kind {
+                    InputKind::Value => continue,
+                    InputKind::Rows => Some(t.columns.as_slice()),
+                    _ => None,
+                };
+                let k = self.table(&t.table, columns);
+                h.field(t.table.as_bytes()).raw(&k.0);
+            }
+            if let NodeKind::Call { args, .. } = &node.kind {
+                for a in args {
+                    if let ArgValue::Value { node: v } = &a.value {
+                        let k = self.node(v);
+                        h.field(a.param.as_bytes()).raw(&k.0);
+                    }
+                }
+            }
+            h.finish()
+        };
+        self.nodes.insert(id.to_string(), key);
+        key
+    }
+
+    /// hash(the loop's own keys, identities of its inputs from outside the loop).
+    fn loop_key(&mut self, nodes: &BTreeSet<String>) -> Key {
+        let mut own: Vec<Key> = Vec::new();
+        let mut outside: BTreeMap<String, Key> = BTreeMap::new();
+        for id in nodes {
+            let Ok(node) = self.index.node(id) else {
+                continue;
+            };
+            own.push(self.self_key(node));
+            for d in self.index.deps(node) {
+                if nodes.contains(d) {
+                    continue;
+                }
+                let k = self.node(d);
+                outside.insert(format!("node:{d}"), k);
+            }
+            for t in self.index.inputs(node) {
+                let internal = self
+                    .index
+                    .producer(&t.table)
+                    .is_some_and(|p| nodes.contains(&p.id));
+                if !internal && self.index.producer(&t.table).is_none() {
+                    let k = self.table(&t.table, Some(&[]));
+                    outside.insert(format!("table:{}", t.table), k);
+                }
+            }
+        }
+        own.sort();
+        let mut h = Hasher::new("fg-loop");
+        for k in own {
+            h.raw(&k.0);
+        }
+        let mut outside: Vec<Key> = outside.into_values().collect();
+        outside.sort();
+        for k in outside {
+            h.raw(&k.0);
+        }
+        h.finish()
+    }
+}
+
+fn describe(index: &GraphIndex<'_>, node: &NodeSpec) -> String {
+    match &node.kind {
+        NodeKind::Call { op, .. } => format!("op {op:?}"),
+        NodeKind::View { .. } => format!(
+            "view {:?}",
+            index.table_of(&node.id).unwrap_or(node.id.as_str())
+        ),
+        NodeKind::Of { type_name, .. } => format!("of({type_name})"),
+        NodeKind::Graph { name, .. } => format!("graph {name:?}"),
+    }
+}
+
+/// Why a node cannot start before its inputs are complete, if it must wait.
+fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -> Option<String> {
+    match &node.kind {
+        NodeKind::Call { shape, args, .. } => {
+            if *shape == Shape::Reduce {
+                return Some("an N→1 op reads its whole input".into());
+            }
+            for a in args {
+                match &a.value {
+                    ArgValue::Value { node: v } if index.node(v).is_ok() => {
+                        let producer = index.node(v).unwrap();
+                        if live(&producer.id) {
+                            return Some(format!(
+                                "argument {:?} is a Value of a call that has to return first",
+                                a.param
+                            ));
+                        }
+                    }
+                    ArgValue::Stream { table, .. }
+                        if matches!(shape, Shape::RowStream | Shape::ExpandStream)
+                            && live(table) =>
+                    {
+                        return Some(format!(
+                            "a per-row op reads stream {:?} in full for each row",
+                            a.param
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        NodeKind::View { sql, inputs, .. } => {
+            if let Ok(Some(reason)) = fg_sql::set_based_reason(sql) {
+                return Some(format!("set-based SQL ({reason}) needs complete inputs"));
+            }
+            let live_inputs = inputs.iter().filter(|t| live(t)).count();
+            let joins = sql.to_lowercase().contains(" join ");
+            (joins && live_inputs > 1).then(|| "a join of two live inputs".to_string())
+        }
+        _ => None,
+    }
+}
+
+/// Plans rejected before anything runs: waits inside loops, waits downstream of followed
+/// nodes in a continuous job, and diamonds through an unlisted per-row node.
+pub(crate) fn check(
+    index: &GraphIndex<'_>,
+    listed: &BTreeSet<String>,
+    live_tables: &BTreeSet<String>,
+    follow: bool,
+) -> Result<()> {
+    let loops_nodes: Vec<BTreeSet<String>> = index
+        .loops()
+        .into_iter()
+        .filter(|l| l.iter().any(|n| listed.contains(n)))
+        .collect();
+
+    // A node is live for its readers when it runs in this job; a table when its producer
+    // runs in this job or it is a listed editable table.
+    let produced_live = |t: &str| {
+        live_tables.contains(t) || index.producer(t).is_some_and(|p| listed.contains(&p.id))
+    };
+    let live = |name: &str| listed.contains(name) || produced_live(name);
+
+    for l in &loops_nodes {
+        let in_loop = |name: &str| {
+            l.contains(name) || index.producer(name).is_some_and(|p| l.contains(&p.id))
+        };
+        for id in l {
+            let node = index.node(id)?;
+            if let Some(reason) = waits(index, node, &in_loop)
+                && !reason.starts_with("a per-row op reads stream")
+            {
+                return Err(Error::Planning(format!(
+                    "{} is inside a feedback loop and would wait forever: {reason}",
+                    describe(index, node)
+                )));
+            }
+        }
+    }
+
+    for id in listed {
+        let node = index.node(id)?;
+        let loop_of = loops_nodes.iter().find(|l| l.contains(id));
+        let outside_live = |name: &str| {
+            let in_same_loop = loop_of.is_some_and(|l| {
+                l.contains(name) || index.producer(name).is_some_and(|p| l.contains(&p.id))
+            });
+            !in_same_loop && live(name)
+        };
+        if follow && let Some(reason) = waits(index, node, &outside_live) {
+            return Err(Error::Planning(format!(
+                "{} waits for complete input downstream of a followed node in a continuous job: {reason}",
+                describe(index, node)
+            )));
+        }
+        // A listed node reading a live table both directly and through an unlisted per-row
+        // node would mix live rows with stale ones (design §3.4).
+        let direct: BTreeSet<String> = index
+            .inputs(node)
+            .into_iter()
+            .map(|i| i.table)
+            .filter(|t| produced_live(t))
+            .collect();
+        for d in index.deps(node) {
+            if listed.contains(d) {
+                continue;
+            }
+            let middle = index.node(d)?;
+            let NodeKind::Call {
+                shape, row_table, ..
+            } = &middle.kind
+            else {
+                continue;
+            };
+            if shape.is_per_row()
+                && let Some(t) = row_table
+                && direct.contains(t)
+                && index.stores(middle)
+            {
+                return Err(Error::Planning(format!(
+                    "{} reads {t:?} both directly and through {}, which is not listed: list it too",
+                    describe(index, node),
+                    describe(index, middle)
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<StreamingPlan> {
+    let listed = inputs.listed;
+    let loops_nodes: Vec<BTreeSet<String>> = index
+        .loops()
+        .into_iter()
+        .filter(|l| l.iter().any(|n| listed.contains(n)))
+        .collect();
+    let mut ids = Identities {
+        index,
+        inputs,
+        loops: &[],
+        nodes: HashMap::new(),
+    };
+    let mut loops = Vec::new();
+    for l in loops_nodes {
+        let key = ids.loop_key(&l);
+        loops.push(LoopPlan { key, nodes: l });
+    }
+    let mut ids = Identities {
+        index,
+        inputs,
+        loops: &loops,
+        nodes: HashMap::new(),
+    };
+    let mut calls = BTreeMap::new();
+    for id in listed {
+        let node = index.node(id)?;
+        let NodeKind::Call {
+            op,
+            shape,
+            key_base,
+            ..
+        } = &node.kind
+        else {
+            continue;
+        };
+        if !(shape.is_single_call() || matches!(shape, Shape::RowStream | Shape::ExpandStream)) {
+            continue;
+        }
+        let o = index.op(op)?;
+        let partitions = if o.options.by.is_some() {
+            worker_count(index, op)
+        } else {
+            1
+        };
+        calls.insert(
+            id.clone(),
+            CallPlan {
+                call_key: ids.node(id),
+                base: *key_base,
+                ranks: ranks(index, node),
+                partitions,
+            },
+        );
+    }
+    Ok(StreamingPlan { calls, loops })
+}
+
+/// The op key recorded in `fg.ops`: a DDP group size is part of it (design §4).
+pub(crate) fn recorded_op_key(index: &GraphIndex<'_>, op: &str, op_key: Key) -> Key {
+    let group = index
+        .spec
+        .nodes
+        .iter()
+        .filter(|n| matches!(&n.kind, NodeKind::Call { op: o, .. } if o == op))
+        .map(|n| ranks(index, n))
+        .max()
+        .unwrap_or(1);
+    if group <= 1 {
+        return op_key;
+    }
+    let mut h = Hasher::new("fg-group");
+    h.raw(&op_key.0).field(&group.to_le_bytes());
+    h.finish()
+}

@@ -2,6 +2,8 @@
 //! mode it is a direct call into the in-process Python worker; with process workers the same
 //! requests travel as FGP `Batch` / `Result` / `Yield` / `Return` messages.
 
+use std::sync::Arc;
+
 use arrow::array::RecordBatch;
 use fg_core::Result;
 use futures::future::BoxFuture;
@@ -27,12 +29,14 @@ pub struct LogLine {
 
 /// Rows for a per-row call: one column per parameter that reads the row (named by the
 /// parameter; a `Rows` parameter is a struct of the row's user columns).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RowsRequest {
     pub job_id: String,
     pub node: String,
     pub op: String,
     pub input: RecordBatch,
+    /// Stream parameters of a per-row op, read in full for each row.
+    pub streams: Option<Arc<dyn StreamFeed>>,
 }
 
 /// Results of a 1→1 call: column `value`, one row per input row (failed rows are null and
@@ -55,6 +59,46 @@ pub struct YieldChunk {
     pub logs: Vec<LogLine>,
 }
 
+/// Rows of a running call's stream parameters (the `Read` / `Rows` messages). Each pass is
+/// numbered by the worker: `iter()` over a parameter starts the next pass at offset 0.
+pub trait StreamFeed: Send + Sync {
+    /// Rows of `param` from `offset` in `pass`, in table order; `None` at the end of the pass.
+    fn read(
+        &self,
+        param: &str,
+        pass: u64,
+        offset: u64,
+    ) -> BoxFuture<'_, Result<Option<RecordBatch>>>;
+}
+
+/// Where a stream parameter starts: a resumed call continues a pass at an offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamStart {
+    pub param: String,
+    pub pass: u64,
+    pub offset: u64,
+}
+
+/// A call that reads whole streams (N→M, N→1), a value call, or a per-row call with a
+/// live stream inside a feedback loop.
+pub struct StreamRequest {
+    pub job_id: String,
+    pub node: String,
+    pub op: String,
+    pub call_id: String,
+    /// The row a per-row call runs on (one column per parameter, as in `RowsRequest`).
+    pub row: Option<RecordBatch>,
+    /// Values of `Value` arguments: one row, one column per parameter.
+    pub values: Option<RecordBatch>,
+    /// The `resume=` argument's replacement: one row, column `value` (design §5).
+    pub resume: Option<RecordBatch>,
+    pub starts: Vec<StreamStart>,
+    pub feed: Arc<dyn StreamFeed>,
+    /// DDP rank and group size (1 without a group).
+    pub rank: u32,
+    pub ranks: u32,
+}
+
 /// A running generator call with no table input (a source).
 pub trait SourceCall: Send {
     /// The next yields, `None` when the generator finished.
@@ -63,6 +107,23 @@ pub trait SourceCall: Send {
     fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>>;
     /// Stop early (`limit=`, cancel).
     fn close(&mut self) -> BoxFuture<'_, ()>;
+}
+
+/// A running call that reads streams. `next` yields chunks whose rows carry `__fg_cursor`
+/// (JSON of the read positions when the value was yielded).
+pub trait StreamCall: Send {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<StreamChunk>>>;
+    /// The return value (column `value`, one row) after `next` returned `None`.
+    fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>>;
+    fn close(&mut self) -> BoxFuture<'_, ()>;
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamChunk {
+    pub chunk: YieldChunk,
+    /// Read positions when the chunk ended, JSON `{"positions": [...], "row": <_id>}`:
+    /// `row` is the stream row the function was processing, so a failure names its row.
+    pub positions: Option<String>,
 }
 
 pub trait WorkerPool: Send + Sync {
@@ -84,4 +145,5 @@ pub trait WorkerPool: Send + Sync {
         node: &str,
         op: &str,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
+    fn start_stream(&self, req: StreamRequest) -> BoxFuture<'_, Result<Box<dyn StreamCall>>>;
 }

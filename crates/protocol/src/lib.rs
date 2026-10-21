@@ -11,7 +11,8 @@ mod message;
 pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Progress};
 pub use frame::{Frame, decode_frame, encode_frame};
 pub use graph::{
-    ArgSpec, ArgValue, BatchSpec, ColumnSpec, GraphSpec, JobPlan, NodeKind, NodeSpec, OpOptions,
-    OpSpec, ParamSpec, RunRequest, Shape, TableSource, TableSpec, Target, WorkerSpec,
+    ArgSpec, ArgValue, BatchSpec, CallPlan, ColumnSpec, GraphSpec, JobPlan, LoopPlan, NodeKind,
+    NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource, TableSpec, Target,
+    WorkerSpec,
 };
 pub use message::Message;

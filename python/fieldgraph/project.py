@@ -193,9 +193,11 @@ class Project:
             if source._node is None:
                 raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
             if name in self._declared:
-                raise NotImplementedError(
-                    f"table {name!r} was declared empty and now gets a source: feedback loops are not implemented yet"
-                )
+                # Filling a declared table closes a feedback loop (design 3.10): readers of the
+                # declared table now read this node's output, and it is no longer editable.
+                object.__setattr__(self._tables[name], "_editable", False)
+                object.__setattr__(self._tables[name], "_filled_by", source)
+                self._declared.discard(name)
             object.__setattr__(source, "_name", name)
             self._tables[name] = source
             return source
@@ -310,8 +312,6 @@ class Project:
         """Run the nodes that produced the targets. Nothing else runs."""
         if not targets:
             raise ValueError("p.run needs at least one target")
-        if follow:
-            raise NotImplementedError("continuous jobs (follow=True) are not implemented yet")
         if limit is not None and (not isinstance(limit, int) or limit < 1):
             raise ValueError("limit= is a positive int")
         for r in refresh:

@@ -108,7 +108,7 @@ impl<'a> GraphIndex<'a> {
                     for a in args {
                         if let ArgValue::Column { table, .. }
                         | ArgValue::Rows { table }
-                        | ArgValue::Stream { table } = &a.value
+                        | ArgValue::Stream { table, .. } = &a.value
                             && !tables.contains_key(table.as_str())
                         {
                             return Err(Error::Definition(format!(
@@ -234,7 +234,7 @@ impl<'a> GraphIndex<'a> {
                             push(table, InputKind::Rows, Some(column))
                         }
                         ArgValue::Rows { table } => push(table, InputKind::Rows, None),
-                        ArgValue::Stream { table } => push(table, InputKind::Stream, None),
+                        ArgValue::Stream { table, .. } => push(table, InputKind::Stream, None),
                         ArgValue::Value { node } => {
                             if let Some(t) = self.table_of(node) {
                                 push(t, InputKind::Value, None);
@@ -290,8 +290,17 @@ impl<'a> GraphIndex<'a> {
                 }
             }
         }
+        let loops = self.loops();
         let mut frontier: Vec<String> = listed.iter().cloned().collect();
         while let Some(id) = frontier.pop() {
+            // Listing any node of a feedback loop runs the whole loop (design §3.10).
+            for l in loops.iter().filter(|l| l.contains(&id)) {
+                for m in l {
+                    if listed.insert(m.clone()) {
+                        frontier.push(m.clone());
+                    }
+                }
+            }
             if let Some(graphs) = self.graphs_of.get(id.as_str()) {
                 for g in graphs {
                     if let NodeKind::Graph { inner, .. } = &self.node(g)?.kind {

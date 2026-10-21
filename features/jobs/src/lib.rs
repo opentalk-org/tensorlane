@@ -3,5 +3,6 @@
 //! cancellation and the history recorded in `fg.jobs`.
 
 mod coordinator;
+mod streaming;
 
 pub use coordinator::{Coordinator, JobOutcome};

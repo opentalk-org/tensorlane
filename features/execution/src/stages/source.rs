@@ -21,6 +21,7 @@ use crate::util::{quote, u32s};
 pub struct SourceStage {
     node: String,
     op: OpSpec,
+    key_base: Key,
     call_key: Key,
     table: String,
 }
@@ -42,23 +43,30 @@ impl SourceStage {
         Ok(SourceStage {
             node: node.id.clone(),
             op: index.op(op)?.clone(),
+            key_base: *key_base,
             call_key,
             table: table.to_string(),
         })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
+        let r = self.run_calls(&ctx, out).await;
+        ctx.call_finished(&self.node, r.is_ok());
+        r
+    }
+
+    async fn run_calls(&self, ctx: &Arc<Ctx>, out: Option<Sender>) -> Result<()> {
         if !ctx.refresh(&self.op.name)
             && let Some(prev) = ctx.control.find_call(self.call_key).await?
             && prev.status == CallStatus::Succeeded
             && ctx.tables.latest(&self.table).await?.is_some()
         {
-            return self.replay(&ctx, &prev.id, out).await;
+            return self.replay(ctx, &prev.id, out).await;
         }
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.call(&ctx, out.as_ref(), attempt).await {
+            match self.call(ctx, out.as_ref(), attempt).await {
                 Ok(()) => return Ok(()),
                 Err(Error::Worker(e)) if attempt <= self.op.options.retries => {
                     tracing::warn!("source {} attempt {attempt} failed: {e}", self.op.name);
@@ -84,11 +92,7 @@ impl SourceStage {
         while let Some(b) = stream.next().await {
             let b = b.map_err(Error::storage)?;
             n += b.num_rows() as u64;
-            out.send(Msg {
-                batch: b,
-                fresh: false,
-            })
-            .await?;
+            out.send(Msg::rows(b, false)).await?;
         }
         ctx.control.progress(
             &ctx.job_id,
@@ -115,6 +119,7 @@ impl SourceStage {
             rows_out,
             result_blob,
             cursor: None,
+            base: Some(self.key_base),
         };
         ctx.control
             .record_call(record(CallStatus::Running, 0, None))
@@ -169,7 +174,7 @@ impl SourceStage {
                     .write(Write::Upsert(batch.clone()))
                     .await?;
                 if let Some(o) = out {
-                    o.send(Msg { batch, fresh: true }).await?;
+                    o.send(Msg::rows(batch, true)).await?;
                 }
             }
             if stopped_early || limit.is_some_and(|l| produced >= l) {

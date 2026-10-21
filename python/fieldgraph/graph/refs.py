@@ -165,6 +165,7 @@ class Table:
         object.__setattr__(self, "_existing", existing)
         object.__setattr__(self, "_columns", {})
         object.__setattr__(self, "_hidden", {})
+        object.__setattr__(self, "_filled_by", None)
 
     @property
     def name(self) -> str | None:
@@ -241,6 +242,10 @@ class Table:
         node = self._node
         if not isinstance(node, CallNode) or node.shape not in ("source", "stream"):
             raise TypeError(".result exists only on a table produced by one generator call")
+        if node.op._by is not None:
+            raise TypeError(
+                f"op {node.op.name!r} runs by={node.op._by!r}: one call per process, so no single .result"
+            )
         return Value(node, table=self)
 
     def __repr__(self) -> str:

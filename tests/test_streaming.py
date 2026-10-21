@@ -1,0 +1,585 @@
+"""Streaming calls (design 3.1, 3.5, 5): N→M, N→1 and value calls, passes, call keys, and
+continue / rewind / new call."""
+
+import dataclasses
+from collections.abc import Generator, Iterable, Iterator
+
+import pytest
+
+import fieldgraph as fg
+from conftest import rows
+
+
+@dataclasses.dataclass
+class Metric:
+    step: int
+    loss: float
+
+
+@dataclasses.dataclass
+class State:
+    seen: list
+    count: int
+
+
+def collate(rows: Iterable[dict], size: int) -> Iterator[list]:
+    batch = []
+    for row in rows:
+        batch.append(row["x"])
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def total(xs: Iterable[dict]) -> int:
+    return sum(r["x"] for r in xs)
+
+
+def passes(xs: Iterable[dict]) -> Iterator[dict]:
+    for p in range(3):
+        yield {"pass": p, "n": len(list(xs)), "order": [r["x"] for r in xs][:3]}
+
+
+def train(batches: Iterable[list], steps: int) -> Generator[Metric, None, dict]:
+    for step, batch in zip(range(steps), batches, strict=False):
+        yield Metric(step, loss=1 / (1 + step + len(batch)))
+    return {"steps": steps}
+
+
+def train_untyped(batches, steps):
+    for step, batch in zip(range(steps), batches, strict=False):
+        yield Metric(step, loss=1 / (1 + step + len(batch)))
+    return {"steps": steps}
+
+
+def numbered(p, name, n, start=0):
+    return p.table(name, [{"id": f"r{i:03d}", "x": i} for i in range(start, start + n)])
+
+
+def test_n_to_m_gives_a_table(p):
+    t = numbered(p, "t", 70)
+    out = p.table("batches", fg.op(collate)(t, size=32))
+    p.run(out).wait()
+    got = rows(p, "SELECT _id, _pos, _call, value FROM batches ORDER BY _pos")
+    assert [len(r["value"]) for r in got] == [32, 32, 6]
+    call = got[0]["_call"]
+    assert call.startswith("call-")
+    assert [r["_id"] for r in got] == [f"{call}:0", f"{call}:1", f"{call}:2"]
+    assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'collate'")) == 1
+
+
+def test_n_to_1_gives_a_value(p):
+    t = numbered(p, "t", 10)
+    s = fg.op(total)(t)
+    job = p.run(s).wait()
+    assert job.status == "succeeded", job._error
+    assert p.get(s) == 45
+
+
+def test_each_iter_is_a_new_pass_in_table_order(p):
+    t = p.table("t", [{"id": f"r{i}", "x": x} for i, x in enumerate([5, 3, 9, 1])])
+    out = p.table("passes", fg.op(passes)(t))
+    p.run(out).wait()
+    got = rows(p, "SELECT * FROM passes ORDER BY _pos")
+    assert [r["n"] for r in got] == [4, 4, 4]
+    assert all(r["order"] == [5, 3, 9] for r in got)
+
+
+@pytest.mark.parametrize("fn,kw", [(train, {}), (train_untyped, {"stream": ["batches"]})])
+def test_trainer_yields_metrics_and_returns(p, fn, kw):
+    t = numbered(p, "t", 300)
+    batches = fg.op(collate, store=False)(t, size=3)
+    run = fg.op(fn, **kw)(batches, steps=100)
+    metrics = p.table("metrics", run.of(Metric))
+    job = p.run(run, metrics).wait()
+    assert job.status == "succeeded", job._error
+    got = rows(p, "SELECT step, loss FROM metrics ORDER BY _pos")
+    assert [r["step"] for r in got] == list(range(100))
+    assert p.get(run.result) == {"steps": 100}
+
+
+def test_stream_marked_by_name_or_per_row(p):
+    def count_rows(examples):
+        return len(list(examples))
+
+    t = numbered(p, "t", 7)
+    n = fg.op(count_rows, stream=["examples"])(t)
+    p.run(n).wait()
+    assert p.get(n) == 7
+    t["n"] = fg.op(count_rows, name="per_row")(t.x)
+    with pytest.raises(Exception):  # noqa: B017 - len() of an int row value
+        p.run(t["n"]).wait()
+        raise_if_failed(p)
+
+
+def raise_if_failed(p):
+    errs = rows(p, "SELECT error_type FROM fg.errors")
+    if errs:
+        raise RuntimeError(errs)
+
+
+def test_column_to_a_stream_parameter(p):
+    def mean(xs: Iterable[float]) -> float:
+        xs = list(xs)
+        return sum(xs) / len(xs)
+
+    t = numbered(p, "t", 4)
+    m = fg.op(mean)(t.x)
+    p.run(m).wait()
+    assert p.get(m) == 1.5
+
+
+def test_rerun_is_a_hit_and_a_new_row_is_a_new_call(p, tmp_path):
+    log = tmp_path / "calls.txt"
+
+    def count(xs: Iterable[dict]) -> Iterator[dict]:
+        with open(log, "a") as f:
+            f.write("call\n")
+        yield {"n": len(list(xs))}
+
+    t = numbered(p, "t", 5)
+    out = p.table("counts", fg.op(count)(t))
+    p.run(out).wait()
+    p.run(out).wait()
+    assert log.read_text().count("call") == 1
+    t.append([{"id": "new", "x": 1}])
+    p.run(out).wait()
+    assert log.read_text().count("call") == 2
+    assert rows(p, "SELECT n FROM counts") == [{"n": 6}]
+
+
+def test_value_arguments_live_and_committed(p, tmp_path):
+    log = tmp_path / "base.txt"
+
+    def base_model(xs: Iterable[dict]) -> int:
+        with open(log, "a") as f:
+            f.write("base\n")
+        return sum(r["x"] for r in xs)
+
+    def finetune(xs: Iterable[dict], initial: int) -> int:
+        return initial * 1000 + len(list(xs))
+
+    t = numbered(p, "t", 4)
+    base = fg.op(base_model)(t)
+    tuned = fg.op(finetune)(t, initial=base)
+    p.run(base, tuned).wait()
+    assert p.get(tuned) == 6004
+    # base unlisted: its committed value is used, it does not run again
+    tuned2 = fg.op(finetune, name="finetune2")(t, initial=base)
+    job = p.run(tuned2).wait()
+    assert job.status == "succeeded", job._error
+    assert p.get(tuned2) == 6004
+    assert log.read_text().count("base") == 1
+
+
+def test_value_call_from_a_result(p):
+    def fit(xs: Iterable[dict]) -> Generator[Metric, None, Metric]:
+        n = 0
+        for r in xs:
+            n += r["x"]
+            yield Metric(n, 0.0)
+        return Metric(n, 1.0)
+
+    t = numbered(p, "t", 3)
+    run = fg.op(fit)(t)
+    fresh = fg.op(dataclasses.replace)(run.result, loss=0.5)
+    p.run(run, fresh).wait()
+    assert p.get(fresh) == Metric(3, 0.5)
+
+
+@dataclasses.dataclass
+class Seen:
+    keys: list
+
+
+def make_dedup(log):
+    def dedup(rows: Iterable[dict], seen: Seen | None = None) -> Iterator:
+        seen = seen or Seen([])
+        n = 0
+        for r in rows:
+            with open(log, "a") as f:
+                f.write(f"{r['x']}\n")
+            if r["key"] not in seen.keys:
+                seen.keys.append(r["key"])
+                yield {"id": r["key"], "x": r["x"]}
+            n += 1
+            if n % 10 == 0:
+                yield Seen(list(seen.keys))
+
+    return dedup
+
+
+def keyed(p, n):
+    return p.table("events", [{"id": f"r{i:03d}", "x": i, "key": f"k{i // 2}"} for i in range(n)])
+
+
+def reads(log):
+    return [int(x) for x in log.read_text().split()] if log.exists() else []
+
+
+def test_continue_reads_only_new_rows(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 100)
+    run = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
+    unique = p.table("unique", run.of(dict))
+    p.run(run, unique).wait()
+    assert len(reads(log)) == 100
+    log.unlink()
+    t.append([{"id": f"r{i:03d}", "x": i, "key": f"k{i // 2}"} for i in range(100, 120)])
+    job = p.run(run, unique).wait()
+    assert job.status == "succeeded", job._error
+    assert reads(log) == list(range(100, 120))
+    assert len(rows(p, "SELECT _id FROM unique")) == 60
+
+
+def test_rewind_after_an_edit_matches_a_fresh_run(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 100)
+    run = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
+    unique = p.table("unique", run.of(dict))
+    p.run(run, unique).wait()
+    log.unlink()
+    t.delete("r055")
+    job = p.run(run, unique).wait()
+    assert job.status == "succeeded", job._error
+    # rows 50.. are read again: the last state yielded before row 55 was after 50 rows
+    assert reads(log)[0] == 50
+    edited = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+
+    p2 = fg.project("fresh", store=str(tmp_path / "fresh"))
+    t2 = keyed(p2, 100)
+    t2.delete("r055")
+    run2 = fg.op(make_dedup(tmp_path / "fresh.txt"), name="dedup", resume="seen")(t2)
+    unique2 = p2.table("unique", run2.of(dict))
+    p2.run(run2, unique2).wait()
+    assert edited == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
+
+
+def test_without_resume_new_rows_make_a_new_call(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 30)
+    run = fg.op(make_dedup(log), name="dedup")(t)
+    p.run(run).wait()
+    log.unlink()
+    t.append([{"id": "r900", "x": 900, "key": "new"}])
+    p.run(run).wait()
+    assert len(reads(log)) == 31
+    calls = rows(p, "SELECT id FROM fg.calls WHERE op = 'dedup'")
+    assert len(calls) == 2
+
+
+def test_multi_pass_functions_make_a_new_call(p, tmp_path):
+    log = tmp_path / "reads.txt"
+
+    def twice(rows: Iterable[dict], state: Seen | None = None) -> Iterator:
+        for _ in range(2):
+            for r in rows:
+                with open(log, "a") as f:
+                    f.write(f"{r['x']}\n")
+        yield Seen([1])
+
+    t = keyed(p, 10)
+    run = fg.op(twice, resume="state")(t)
+    p.run(run).wait()
+    log.unlink()
+    t.append([{"id": "r900", "x": 900, "key": "new"}])
+    p.run(run).wait()
+    assert len(reads(log)) == 22
+
+
+@dataclasses.dataclass
+class Ckpt:
+    step: int
+
+
+def make_trainer(log, fail_at, resumable):
+    def trainer(rows: Iterable[dict], initial: Ckpt) -> Generator[object, None, Ckpt]:
+        step = initial.step
+        with open(log, "a") as f:
+            f.write(f"start {step}\n")
+        it = iter(rows)
+        for r in it:
+            step += 1
+            with open(log, "a") as f:
+                f.write(f"read {r['x']}\n")
+            if step == fail_at and not (log.parent / "failed").exists():
+                (log.parent / "failed").write_text("1")
+                raise RuntimeError("boom")
+            yield Metric(step, 0.0)
+            if step % 10 == 0:
+                yield Ckpt(step)
+        return Ckpt(step)
+
+    trainer.__name__ = "trainer"
+    return trainer
+
+
+def test_failure_with_resume_continues_from_the_last_checkpoint(p, tmp_path):
+    log = tmp_path / "log.txt"
+    t = numbered(p, "t", 50)
+    run = fg.op(make_trainer(log, 37, True), name="trainer", resume="initial")(t, initial=Ckpt(0))
+    metrics = p.table("metrics", run.of(Metric))
+    job = p.run(run, metrics).wait()
+    assert job.status == "succeeded", job._error
+    starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
+    assert starts == ["start 0", "start 30"]
+    first_after = log.read_text().splitlines().index("start 30") + 1
+    assert log.read_text().splitlines()[first_after] == "read 30"
+    steps = [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")]
+    assert steps == list(range(1, 51))
+    assert p.get(run.result) == Ckpt(50)
+
+
+def test_failure_without_resume_restarts_and_replaces_yields(p, tmp_path):
+    log = tmp_path / "log.txt"
+    t = numbered(p, "t", 50)
+    run = fg.op(make_trainer(log, 37, False), name="trainer")(t, initial=Ckpt(0))
+    metrics = p.table("metrics", run.of(Metric))
+    job = p.run(run, metrics).wait()
+    assert job.status == "succeeded", job._error
+    starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
+    assert starts == ["start 0", "start 0"]
+    steps = [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")]
+    assert steps == list(range(1, 51))
+
+
+def test_a_row_failing_every_attempt_is_recorded_and_skipped(p):
+    def strict(rows: Iterable[dict]) -> Iterator[dict]:
+        for r in rows:
+            if r["x"] == 42:
+                raise ValueError("bad row")
+            yield {"id": r["_id"] if "_id" in r else str(r["x"]), "x": r["x"]}
+
+    t = numbered(p, "t", 60)
+    out = p.table("out", fg.op(strict)(t))
+    job = p.run(out).wait()
+    assert job.status == "succeeded", job._error
+    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors")
+    assert [e["_id"] for e in errs] == ["r042"] * 3
+    assert len(rows(p, "SELECT * FROM out")) == 59
+
+
+def test_version_as_of_a_call_is_what_it_read(p):
+    t = numbered(p, "t", 50)
+    s = fg.op(total, name="total")(t)
+    p.run(s).wait()
+    rec = rows(p, "SELECT id, cursor FROM fg.calls WHERE op = 'total'")[0]
+    call = rec["id"]
+    import json
+
+    (entry,) = json.loads(rec["cursor"])
+    assert {k: entry[k] for k in ("param", "table", "pass", "offset")} == {
+        "param": "xs",
+        "table": "t",
+        "pass": 0,
+        "offset": 50,
+    }
+    t.append([{"id": f"n{i}", "x": i} for i in range(30)])
+    got = rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{call}' ORDER BY _pos")
+    assert [r["_id"] for r in got] == [f"r{i:03d}" for i in range(50)]
+
+
+@dataclasses.dataclass
+class Used:
+    spent: list  # [speaker, seconds] pairs
+
+
+def budget(rows: Iterable[dict], max_seconds: float, used: Used | None = None) -> Iterator:
+    spent = {k: v for k, v in (used.spent if used else [])}
+    for n, r in enumerate(rows, 1):
+        k = r["speaker"]
+        if spent.get(k, 0) + r["seconds"] <= max_seconds:
+            spent[k] = spent.get(k, 0) + r["seconds"]
+            yield {"id": r["rid"], "speaker": k, "seconds": r["seconds"]}
+        if n % 5 == 0:
+            yield Used([[k, v] for k, v in sorted(spent.items())])
+
+
+def utterances(p, n, start=0):
+    return [
+        {"id": f"u{i:03d}", "rid": f"u{i:03d}", "speaker": f"s{i % 7}", "seconds": 1 + i % 3}
+        for i in range(start, start + n)
+    ]
+
+
+def test_by_routes_each_key_to_one_call(p):
+    t = p.table("utts", utterances(p, 120))
+    quota = fg.op(budget, by="speaker", resume="used")
+    p.worker("quota", ops=[quota], count=3)
+    run = quota(t, max_seconds=10)
+    admitted = p.table("admitted", run.of(dict))
+    job = p.run(run, admitted).wait()
+    assert job.status == "succeeded", job._error
+    calls = rows(p, "SELECT id FROM fg.calls WHERE op = 'budget' AND status = 'succeeded'")
+    assert len(calls) == 3
+    got = rows(p, "SELECT speaker, _call, _pos FROM admitted ORDER BY _pos")
+    owner = {}
+    for r in got:
+        assert owner.setdefault(r["speaker"], r["_call"]) == r["_call"]
+    per_speaker = {}
+    for r in rows(p, "SELECT speaker, seconds FROM admitted"):
+        per_speaker[r["speaker"]] = per_speaker.get(r["speaker"], 0) + r["seconds"]
+    assert all(v <= 10 for v in per_speaker.values())
+    with pytest.raises(TypeError, match="by="):
+        run.result  # noqa: B018 - one call per process
+
+
+def test_by_quota_continues_and_matches_a_fresh_run(p, tmp_path):
+    t = p.table("utts", utterances(p, 60))
+    quota = fg.op(budget, by="speaker", resume="used")
+    p.worker("quota", ops=[quota], count=2)
+    run = quota(t, max_seconds=12)
+    admitted = p.table("admitted", run.of(dict))
+    p.run(run, admitted).wait()
+    t.append(utterances(p, 50, start=60))
+    job = p.run(run, admitted).wait()
+    assert job.status == "succeeded", job._error
+    got = sorted(r["_id"] for r in rows(p, "SELECT _id FROM admitted"))
+
+    p2 = fg.project("fresh", store=str(tmp_path / "fresh"))
+    t2 = p2.table("utts", utterances(p2, 110))
+    q2 = fg.op(budget, by="speaker", resume="used")
+    p2.worker("quota", ops=[q2], count=2)
+    r2 = q2(t2, max_seconds=12)
+    a2 = p2.table("admitted", r2.of(dict))
+    p2.run(r2, a2).wait()
+    assert got == sorted(r["_id"] for r in rows(p2, "SELECT _id FROM admitted"))
+
+
+def test_count_without_by_is_one_ddp_call(p):
+    import os
+
+    def ranked(rows: Iterable[dict]) -> Iterator[dict]:
+        rank = int(os.environ["RANK"])
+        xs = [r["x"] for r in rows]
+        yield {
+            "rank": rank,
+            "world": os.environ["WORLD_SIZE"],
+            "local": os.environ["LOCAL_RANK"],
+            "master": os.environ["MASTER_ADDR"] + ":" + os.environ["MASTER_PORT"],
+            "xs": xs,
+        }
+
+    t = numbered(p, "t", 100)
+    op = fg.op(ranked, name="ranked")
+    p.worker("ddp", ops=[op], count=3)
+    out = p.table("ranks", op(t))
+    job = p.run(out).wait()
+    assert job.status == "succeeded", job._error
+    got = rows(p, "SELECT * FROM ranks")
+    assert len(got) == 1
+    r = got[0]
+    assert (r["rank"], r["world"], r["local"]) == (0, "3", "0")
+    assert r["xs"] == list(range(0, 99, 3))
+    assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'ranked'")) == 1
+
+
+def test_group_size_is_part_of_the_op_key(p):
+    t = numbered(p, "t", 9)
+    op = fg.op(total)
+    s = op(t)
+    p.worker("w", ops=[op], count=2)
+    p.run(s).wait()
+    k2 = rows(p, "SELECT op_key FROM fg.ops WHERE name = 'total'")
+    p.worker("w", ops=[op], count=3)
+    p.run(s).wait()
+    k3 = rows(p, "SELECT op_key FROM fg.ops WHERE name = 'total'")
+    assert len({r["op_key"] for r in k2 + k3}) == 2
+
+
+def test_row_plus_stream_reads_the_stream_in_full_per_row(p):
+    def plus_count(x: int, xs: Iterable[dict]) -> int:
+        return x + len(list(xs))
+
+    def pairs(x: int, xs: Iterable[dict]) -> Iterator[dict]:
+        for r in xs:
+            yield {"a": x, "b": r["x"]}
+
+    t = numbered(p, "t", 3)
+    stream = numbered(p, "s", 7)
+    t["y"] = fg.op(plus_count)(t.x, xs=stream)
+    out = p.table("pairs", fg.op(pairs)(t.x, xs=stream))
+    job = p.run(t["y"], out).wait()
+    assert job.status == "succeeded", job._error
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [7, 8, 9]
+    assert len(rows(p, "SELECT * FROM pairs")) == 21
+
+
+def test_eval_per_checkpoint_row_rebuilds_records(p, tmp_path):
+    log = tmp_path / "evals.txt"
+
+    def fit(rows: Iterable[dict], steps: int) -> Iterator[Ckpt]:
+        for s in range(1, steps + 1):
+            yield Ckpt(s)
+
+    def evaluate(ckpt: Ckpt, examples: Iterable[dict]) -> dict:
+        with open(log, "a") as f:
+            f.write(f"{ckpt.step}\n")
+        assert isinstance(ckpt, Ckpt)
+        return {"score": ckpt.step * len(list(examples))}
+
+    data = numbered(p, "data", 5)
+    test = numbered(p, "test", 4)
+    run = fg.op(fit)(data, steps=3)
+    ckpts = p.table("ckpts", run.of(Ckpt))
+    ckpts["eval"] = fg.op(evaluate)(ckpts, examples=test)
+    p.run(run, ckpts, ckpts["eval"]).wait()
+    got = rows(p, "SELECT step, eval FROM ckpts ORDER BY _pos")
+    assert [r["eval"]["score"] for r in got] == [4, 8, 12]
+    log.unlink()
+    p.run(ckpts["eval"]).wait()
+    assert not log.exists()
+    test.append([{"id": "extra", "x": 1}])
+    p.run(ckpts["eval"]).wait()
+    assert sorted(int(x) for x in log.read_text().split()) == [1, 2, 3]
+
+
+def wait_for(cond, timeout=20.0):
+    import time
+
+    deadline = time.monotonic() + timeout
+    while not cond():
+        if time.monotonic() > deadline:
+            raise AssertionError("condition not met before the deadline")
+        time.sleep(0.05)
+
+
+def test_follow_job_reads_a_listed_editable_table_live(p):
+    reviews = p.table("reviews", [{"id": "a", "text": "good"}])
+    reviews["n"] = fg.op(lambda text: len(text), name="length")(reviews.text)
+    job = p.run(reviews, reviews["n"], follow=True)
+    try:
+        wait_for(lambda: rows(p, "SELECT n FROM reviews") == [{"n": 4}])
+        reviews.append([{"id": "b", "text": "terrible"}])
+        reviews.update("a", text="ok")
+        wait_for(lambda: sorted(r["n"] or 0 for r in rows(p, "SELECT n FROM reviews")) == [2, 8])
+        assert job.status == "running"
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+
+def test_follow_job_derived_rows_follow_deletes(p):
+    def words(text: str) -> Iterator[dict]:
+        for i, w in enumerate(text.split()):
+            yield {"id": f"{i}", "w": w}
+
+    docs = p.table("docs", [{"id": "a", "text": "x y"}, {"id": "b", "text": "z"}])
+    out = p.table("words", fg.op(words, key=None)(docs.text))
+    job = p.run(docs, out, follow=True)
+    try:
+        wait_for(lambda: len(rows(p, "SELECT * FROM words")) == 3)
+        docs.delete("a")
+        wait_for(lambda: [r["w"] for r in rows(p, "SELECT w FROM words")] == ["z"])
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
+def test_continuous_job_rejects_waits_downstream(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    s = fg.op(total)(t)
+    with pytest.raises(Exception, match="waits for complete input"):
+        p.run(t, s, follow=True)

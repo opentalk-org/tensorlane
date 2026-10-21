@@ -62,6 +62,7 @@ pub struct CallRow {
     pub cursor: Option<String>,
     pub started: i64,
     pub finished: Option<i64>,
+    pub base: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -2,7 +2,7 @@
 
 import asyncio
 import pathlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 
 import pytest
 
@@ -152,16 +152,7 @@ def test_unnamed_columns_compute_when_consumed(p):
     assert progress(j2)["plus1"]["cached"] == 1
 
 
-def total(xs: Iterable[int]) -> int:
-    return sum(xs)
-
-
 def test_unimplemented_shapes_fail_loudly(p):
-    t = p.table("t", [{"id": "a", "x": 2}])
-    with pytest.raises(NotImplementedError):
-        fg.op(total)(t)
-    with pytest.raises(NotImplementedError):
-        p.run(t, follow=True)
     with pytest.raises(NotImplementedError):
         fg.project("x", cluster="fg://localhost:1")
 

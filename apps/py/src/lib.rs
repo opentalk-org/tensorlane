@@ -45,6 +45,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
     m.add_class::<runtime::Runtime>()?;
+    m.add_class::<workers::Feed>()?;
     m.add("RecipeConflict", m.py().get_type::<RecipeConflict>())?;
     m.add("VersionGone", m.py().get_type::<VersionGone>())?;
     m.add("PermissionDenied", m.py().get_type::<PermissionDenied>())?;

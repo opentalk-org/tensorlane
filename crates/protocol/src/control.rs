@@ -58,6 +58,9 @@ pub struct CallRecord {
     pub result_blob: Option<String>,
     /// JSON of the final read positions.
     pub cursor: Option<String>,
+    /// The call site (`CallPlan::base`).
+    #[serde(default)]
+    pub base: Option<Key>,
 }
 
 /// Per-op counters reported while a job runs (`job.progress()`).
@@ -75,6 +78,8 @@ pub trait ControlPlane: Send + Sync {
     fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>>;
     fn find_call(&self, call_key: Key) -> BoxFuture<'_, Result<Option<CallRecord>>>;
     fn record_call(&self, record: CallRecord) -> BoxFuture<'_, Result<()>>;
+    /// The newest succeeded call of a call site.
+    fn latest_call(&self, base: Key) -> BoxFuture<'_, Result<Option<CallRecord>>>;
     fn progress(&self, job_id: &str, op: &str, delta: Progress);
     fn is_cancelled(&self, job_id: &str) -> bool;
 }

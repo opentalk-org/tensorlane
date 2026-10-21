@@ -1,0 +1,189 @@
+"""Feedback loops (design 3.10): a table declared by name and filled downstream of its
+readers; the loop runs as one node, reads live, ends when its returning calls return, and
+is cached as a whole."""
+
+import dataclasses
+import threading
+import time
+from collections.abc import Iterable, Iterator
+
+import pytest
+
+import fieldgraph as fg
+from conftest import rows
+
+
+@dataclasses.dataclass
+class Policy:
+    step: int
+
+
+@dataclasses.dataclass
+class Episode:
+    id: str
+    player: int
+    policy_step: int
+    rewards: list
+
+
+@dataclasses.dataclass
+class Loss:
+    step: int
+    loss: float
+
+
+class Latest:
+    """Follows a stream in a background thread; .value is the newest item so far."""
+
+    def __init__(self, stream, first):
+        self.value = first
+        threading.Thread(target=self._follow, args=(stream,), daemon=True).start()
+
+    def _follow(self, stream):
+        for item in stream:
+            self.value = item
+
+
+def play(player: dict, checkpoints: Iterable[Policy], initial: Policy) -> Iterator[Episode]:
+    policy = Latest(checkpoints, initial)
+    n = 0
+    while True:
+        yield Episode(f"{player['id']}:{n}", player["id"], policy.value.step, [1.0, 0.5])
+        n += 1
+        time.sleep(0.01)
+
+
+def advantage(rewards: list) -> float:
+    return sum(rewards)
+
+
+def batches(rows: Iterable[dict], size: int) -> Iterator[list]:
+    batch = []
+    for row in rows:
+        batch.append(row["adv"])
+        if len(batch) == size:
+            yield batch
+            batch = []
+
+
+def make_train(log):
+    def train(batches: Iterable[list], initial: Policy, learning_rate: float, steps: int):
+        with open(log, "a") as f:
+            f.write("start\n")
+        step = initial.step
+        for batch in batches:
+            step += 1
+            yield Loss(step, learning_rate * sum(batch))
+            if step % 3 == 0:
+                yield Policy(step)
+            if step == steps:
+                return Policy(step)
+
+    return train
+
+
+def rl(p, log, learning_rate=0.1):
+    player = fg.op(play)
+    adv = fg.op(advantage)
+    batcher = fg.op(batches, store=False)
+    trainer = fg.op(make_train(log), name="train", resume="initial")
+    ckpts = p.table("policy_ckpts")
+    players = p.table("players", [{"id": i} for i in range(2)])
+    episodes = p.table("episodes", player(players, checkpoints=ckpts, initial=Policy(0)))
+    episodes["adv"] = adv(episodes.rewards)
+    view = p.view("train_rows", "SELECT _id, adv, policy_step FROM episodes")
+    run = trainer(batcher(view, size=2), initial=Policy(0), learning_rate=learning_rate, steps=10)
+    p.table("policy_ckpts", run.of(Policy))
+    metrics = p.table("metrics", run.of(Loss))
+    return run, ckpts, episodes, metrics
+
+
+def test_rl_loop_runs_as_one_node_and_ends_when_the_trainer_returns(p, tmp_path):
+    log = tmp_path / "train.txt"
+    run, _, _, metrics = rl(p, log)
+    job = p.run(run, metrics).wait(60)
+    assert job.status == "succeeded", job._error
+    assert p.get(run.result) == Policy(10)
+    steps = [r["policy_step"] for r in rows(p, "SELECT policy_step FROM episodes")]
+    assert max(steps) > 0, "players picked up checkpoints the trainer yielded during the run"
+    assert len(rows(p, "SELECT * FROM metrics")) == 10
+    statuses = {r["status"] for r in rows(p, "SELECT status FROM fg.calls WHERE op = 'play'")}
+    assert statuses <= {"cancelled", "succeeded"}
+    cursors = rows(p, "SELECT _cursor FROM metrics LIMIT 1")
+    assert cursors[0]["_cursor"][0]["param"] == "batches"
+
+
+def test_listing_any_node_of_the_loop_runs_it_and_a_rerun_is_a_hit(tmp_path):
+    store = str(tmp_path / "store")
+    p = fg.project("loops", store=store)
+    log = tmp_path / "train.txt"
+    run, ckpts, episodes, _ = rl(p, log)
+    job = p.run(episodes).wait(60)
+    assert job.status == "succeeded", job._error
+    assert log.read_text().count("start") == 1
+    p.run(ckpts).wait(60)
+    assert log.read_text().count("start") == 1
+    p2 = fg.project("loops", store=store)
+    run2, _, _, _ = rl(p2, log, learning_rate=0.2)
+    job = p2.run(run2).wait(60)
+    assert job.status == "succeeded", job._error
+    assert log.read_text().count("start") == 2
+
+
+def test_waits_inside_a_loop_are_rejected(p):
+    def total(xs: Iterable[dict]) -> int:
+        return len(list(xs))
+
+    def echo(xs: Iterable[dict], n: int) -> Iterator[dict]:
+        for i, _ in enumerate(xs):
+            yield {"id": str(i)}
+
+    loop_in = p.table("feedback")
+    s = fg.op(total)(loop_in)
+    out = fg.op(echo)(loop_in, n=s)
+    p.table("feedback", out)
+    with pytest.raises(Exception, match="feedback loop"):
+        p.run(out)
+
+
+def test_co_training_two_trainers_read_each_other(p):
+    def make(name):
+        def train(other: Iterable[Policy], steps: int) -> Iterator[Policy]:
+            seen = Latest(other, Policy(0))
+            for s in range(1, steps + 1):
+                yield Policy(s * 10 + seen.value.step % 10)
+                time.sleep(0.005)
+            return None
+
+        return fg.op(train, name=name)
+
+    a_ckpts = p.table("a_ckpts")
+    b_ckpts = p.table("b_ckpts")
+    a = make("train_a")(b_ckpts, steps=5)
+    b = make("train_b")(a_ckpts, steps=5)
+    p.table("a_ckpts", a.of(Policy))
+    p.table("b_ckpts", b.of(Policy))
+    job = p.run(a).wait(60)
+    assert job.status == "succeeded", job._error
+    assert len(rows(p, "SELECT * FROM a_ckpts")) == 5
+    assert len(rows(p, "SELECT * FROM b_ckpts")) == 5
+
+
+def test_an_agent_talks_to_a_tool_through_a_loop(p):
+    def agent(answers: Iterable[dict], rounds: int) -> Iterator[dict]:
+        it = iter(answers)
+        for i in range(rounds):
+            yield {"id": f"q{i}", "question": i}
+            reply = next(it)
+            assert reply["answer"] == i * i
+
+    def tool(question: int) -> int:
+        return question * question
+
+    requests = p.table("requests")
+    out = fg.op(agent)(requests, rounds=10)
+    p.table("requests", out)
+    out["answer"] = fg.op(tool)(out.question)
+    job = p.run(out).wait(60)
+    assert job.status == "succeeded", job._error
+    assert len(rows(p, "SELECT answer FROM requests")) == 10

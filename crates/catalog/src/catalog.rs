@@ -433,7 +433,7 @@ impl Catalog {
     // ── calls (streaming, source and set-based: one record per call) ───────────
 
     pub async fn upsert_call(&self, c: &CallRow) -> Result<()> {
-        sqlx::query("INSERT INTO calls (project, id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+        sqlx::query("INSERT INTO calls (project, id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished, base) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
                      ON CONFLICT (project, id) DO UPDATE SET status = excluded.status, rows_out = excluded.rows_out, result_blob = excluded.result_blob, cursor = excluded.cursor, finished = excluded.finished")
             .bind(&self.project)
             .bind(&c.id)
@@ -447,6 +447,7 @@ impl Catalog {
             .bind(&c.cursor)
             .bind(c.started)
             .bind(c.finished)
+            .bind(&c.base)
             .execute(&self.pool)
             .await
             .map_err(err)?;
@@ -464,6 +465,32 @@ impl Catalog {
         .await
         .map_err(err)?;
         row.as_ref().map(call_row).transpose()
+    }
+
+    /// The newest succeeded call of a call site.
+    pub async fn latest_call(&self, base: &str) -> Result<Option<CallRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{CALL_SELECT} WHERE project = $1 AND base = $2 AND status = 'succeeded' ORDER BY finished DESC LIMIT 1"
+        )))
+        .bind(&self.project)
+        .bind(base)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.as_ref().map(call_row).transpose()
+    }
+
+    /// Calls of a job still recorded as running (after a restart they are resumed).
+    pub async fn running_calls(&self, job: &str) -> Result<Vec<CallRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{CALL_SELECT} WHERE project = $1 AND job = $2 AND status = 'running'"
+        )))
+        .bind(&self.project)
+        .bind(job)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter().map(call_row).collect()
     }
 
     pub async fn call(&self, id: &str) -> Result<Option<CallRow>> {
@@ -560,7 +587,7 @@ impl Catalog {
 }
 
 const JOB_SELECT: &str = "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error FROM jobs";
-const CALL_SELECT: &str = "SELECT id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished FROM calls";
+const CALL_SELECT: &str = "SELECT id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished, base FROM calls";
 
 fn recipe_row(r: &AnyRow) -> Result<RecipeRow> {
     Ok(RecipeRow {
@@ -604,6 +631,7 @@ fn call_row(r: &AnyRow) -> Result<CallRow> {
         cursor: r.try_get(8).map_err(err)?,
         started: r.try_get(9).map_err(err)?,
         finished: r.try_get(10).map_err(err)?,
+        base: r.try_get(11).map_err(err)?,
     })
 }
 

@@ -1,9 +1,12 @@
 //! The stages a job is built from (plan.md "Execution model").
 
 pub mod expand;
+pub mod feed;
+pub mod loop_rows;
 mod misses;
 pub mod of;
 pub mod source;
+pub mod stream;
 pub mod table;
 pub mod view;
 pub mod yields;
@@ -26,6 +29,7 @@ pub(crate) fn call_args(
     node: &str,
     args: &[ArgSpec],
     batch: &RecordBatch,
+    computed: &[String],
 ) -> Result<(Vec<ArrayRef>, RecordBatch)> {
     let mut arrays = Vec::new();
     let mut fields = vec![Field::new("_id", arrow::datatypes::DataType::Utf8, true)];
@@ -38,11 +42,11 @@ pub(crate) fn call_args(
     for a in args {
         let (arr, meta) = match &a.value {
             ArgValue::Column { column, fields, .. } => extract(batch, column, fields),
-            ArgValue::Rows { .. } => (row_struct(batch)?, Default::default()),
-            ArgValue::Const { .. } | ArgValue::Secret { .. } => continue,
-            ArgValue::Stream { .. } | ArgValue::Value { .. } => {
+            ArgValue::Rows { .. } => (row_struct(batch, computed)?, Default::default()),
+            ArgValue::Const { .. } | ArgValue::Secret { .. } | ArgValue::Stream { .. } => continue,
+            ArgValue::Value { .. } => {
                 return Err(Error::Planning(format!(
-                    "node {node}: stream and Value arguments of per-row ops are not implemented yet"
+                    "node {node}: Value arguments of per-row ops are not implemented yet"
                 )));
             }
         };

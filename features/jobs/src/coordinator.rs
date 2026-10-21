@@ -84,6 +84,7 @@ impl Coordinator {
     pub async fn submit(&self, req: RunRequest) -> Result<JobPlan> {
         let index = GraphIndex::new(&req.graph)?;
         let (listed, live_tables) = index.listed(&req.targets)?;
+        crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
         for w in &req.graph.workers {
             for op in &w.ops {
                 if index.op(op).is_err() {
@@ -254,7 +255,7 @@ impl Coordinator {
             self.catalog
                 .record_op(&OpRow {
                     name: op.name.clone(),
-                    op_key: op.op_key.to_hex(),
+                    op_key: crate::streaming::recorded_op_key(&index, &op.name, op.op_key).to_hex(),
                     code_hash: op.code_hash.clone(),
                     packages: serde_json::to_string(&op.packages).unwrap_or_default(),
                     reaches: serde_json::to_string(&op.reaches).unwrap_or_default(),
@@ -324,10 +325,20 @@ impl Coordinator {
                 );
             }
         }
+        let mut versions = fixed.clone();
         for t in &live_tables {
             let version = self.tables.latest_version(t).await?.unwrap_or(0);
+            versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
+        let streaming = crate::streaming::plan(
+            &index,
+            &crate::streaming::Inputs {
+                listed: &listed,
+                live_tables: &live_tables,
+                versions: &versions,
+            },
+        )?;
         self.catalog
             .set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string())
             .await?;
@@ -353,6 +364,8 @@ impl Coordinator {
             refresh: req.refresh.into_iter().collect(),
             limit: req.limit,
             follow: req.follow,
+            calls: streaming.calls,
+            loops: streaming.loops,
         })
     }
 
@@ -441,6 +454,30 @@ impl ControlPlane for Coordinator {
                     rows_out: c.rows_out as u64,
                     result_blob: c.result_blob,
                     cursor: c.cursor,
+                    base: c.base.as_deref().and_then(Key::from_hex),
+                }))
+        })
+    }
+
+    fn latest_call(&self, base: Key) -> BoxFuture<'_, Result<Option<CallRecord>>> {
+        Box::pin(async move {
+            Ok(self
+                .catalog
+                .latest_call(&base.to_hex())
+                .await?
+                .and_then(|c| {
+                    Some(CallRecord {
+                        call_key: Key::from_hex(&c.call_key)?,
+                        id: c.id,
+                        job_id: c.job,
+                        op: c.op,
+                        table: c.table,
+                        status: CallStatus::parse(&c.status),
+                        rows_out: c.rows_out as u64,
+                        result_blob: c.result_blob,
+                        cursor: c.cursor,
+                        base: Some(base),
+                    })
                 }))
         })
     }
@@ -467,6 +504,7 @@ impl ControlPlane for Coordinator {
                     cursor: r.cursor,
                     started,
                     finished,
+                    base: r.base.map(|b| b.to_hex()),
                 })
                 .await
         })

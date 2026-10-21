@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+use arrow::array::RecordBatch;
 use fg_core::{Config, Error, Result};
 use fg_graph::{GraphIndex, InputKind};
 use fg_protocol::{ControlPlane, JobPlan, NodeKind, Shape, TableSource};
@@ -15,7 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::commit::CommitSink;
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
-use crate::stages::{expand, of, source, table, view};
+use crate::stages::{expand, loop_rows, of, source, stream, table, view};
 use crate::worker::{RowsResponse, WorkerPool};
 use fg_batching::Batcher;
 
@@ -32,6 +33,10 @@ pub struct Ctx {
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
     batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
+    /// Calls whose Value others take: `Some(succeeded)` once they end.
+    calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
+    /// Per loop (index in `plan.loops`): set when its returning calls have returned.
+    loops_done: Vec<watch::Sender<bool>>,
 }
 
 impl Ctx {
@@ -90,6 +95,65 @@ impl Ctx {
     pub fn refresh(&self, op: &str) -> bool {
         self.plan.refresh.contains(op)
     }
+
+    /// Record the end of a call node (sources, streaming and value calls).
+    pub fn call_finished(&self, node: &str, ok: bool) {
+        if let Some(tx) = self.calls_done.lock().unwrap().get(node) {
+            tx.send_replace(Some(ok));
+        }
+    }
+
+    /// The value a call node returned (`.result`, an N→1 output, a value call): live when
+    /// the call runs in this job, else its committed value. One row, column `value`.
+    pub async fn value(&self, node: &str) -> Result<RecordBatch> {
+        let blob = self.value_blob(node).await?;
+        stream::decode_value(&self.tables.store().blobs().read(&blob).await?)
+    }
+
+    /// The blob holding a call node's return value (see `value`).
+    pub async fn value_blob(&self, node: &str) -> Result<String> {
+        let rx = self
+            .calls_done
+            .lock()
+            .unwrap()
+            .get(node)
+            .map(|tx| tx.subscribe());
+        if let Some(mut rx) = rx {
+            let ok = *rx
+                .wait_for(|d| d.is_some())
+                .await
+                .map_err(|_| Error::Cancelled)?;
+            if ok != Some(true) {
+                return Err(Error::Planning(format!(
+                    "the call producing the Value of {node} failed"
+                )));
+            }
+        }
+        let n = self
+            .plan
+            .graph
+            .node(node)
+            .ok_or_else(|| Error::NotFound(format!("node {node}")))?;
+        let NodeKind::Call { key_base, op, .. } = &n.kind else {
+            return Err(Error::Planning(format!("{node} is not a call")));
+        };
+        let call = self.control.latest_call(*key_base).await?.ok_or_else(|| {
+            Error::Planning(format!(
+                "the Value of op {op:?} has never been computed: list the call that produces it"
+            ))
+        })?;
+        call.result_blob
+            .ok_or_else(|| Error::Planning(format!("the call of op {op:?} returned no value")))
+    }
+
+    /// Resolves once the feedback loop holding `node` should stop its never-returning calls.
+    pub async fn loop_done(&self, node: &str) {
+        let Some(i) = self.plan.loops.iter().position(|l| l.nodes.contains(node)) else {
+            return std::future::pending().await;
+        };
+        let mut rx = self.loops_done[i].subscribe();
+        let _ = rx.wait_for(|d| *d).await;
+    }
 }
 
 /// One machine's runtime. Holds no per-job state between jobs.
@@ -103,6 +167,72 @@ pub struct NodeRuntime {
 impl NodeRuntime {
     /// Run a job to its end. Errors from any stage cancel the others.
     pub async fn run(&self, plan: JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
+        let plan = self.skip_finished_loops(plan, &control).await?;
+        let result = self.run_plan(&plan, control.clone()).await;
+        if result.is_ok() && !plan.follow {
+            for l in &plan.loops {
+                control
+                    .record_call(fg_protocol::CallRecord {
+                        id: fg_core::new_call_id(),
+                        job_id: plan.job_id.clone(),
+                        op: "loop".into(),
+                        call_key: l.key,
+                        table: None,
+                        status: fg_protocol::CallStatus::Succeeded,
+                        rows_out: 0,
+                        result_blob: None,
+                        cursor: None,
+                        base: None,
+                    })
+                    .await?;
+            }
+        }
+        result
+    }
+
+    /// A feedback loop is cached as a whole (design §3.10): with the same key and finished,
+    /// none of its nodes run, and readers outside it read its committed tables.
+    async fn skip_finished_loops(
+        &self,
+        mut plan: JobPlan,
+        control: &Arc<dyn ControlPlane>,
+    ) -> Result<JobPlan> {
+        let mut keep = Vec::new();
+        for l in std::mem::take(&mut plan.loops) {
+            let refreshed = plan
+                .graph
+                .ops
+                .iter()
+                .any(|o| plan.refresh.contains(&o.name));
+            let hit = !refreshed
+                && !plan.follow
+                && control
+                    .find_call(l.key)
+                    .await?
+                    .is_some_and(|c| c.status == fg_protocol::CallStatus::Succeeded);
+            if !hit {
+                keep.push(l);
+                continue;
+            }
+            for n in &l.nodes {
+                plan.listed.remove(n);
+                let table = plan
+                    .graph
+                    .tables
+                    .iter()
+                    .find(|t| matches!(&t.source, TableSource::Node { node } if node == n));
+                if let Some(t) = table {
+                    let v = self.tables.latest_version(&t.name).await?.unwrap_or(0);
+                    plan.fixed.insert(t.name.clone(), v);
+                }
+            }
+        }
+        plan.loops = keep;
+        Ok(plan)
+    }
+
+    async fn run_plan(&self, plan: &JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
+        let plan = plan.clone();
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
         let ctx = Arc::new(Ctx {
@@ -117,6 +247,19 @@ impl NodeRuntime {
             sinks: Mutex::default(),
             batchers: Mutex::default(),
             done: Mutex::default(),
+            calls_done: Mutex::new(
+                plan.listed
+                    .iter()
+                    .filter(|id| {
+                        matches!(
+                            index.node(id).map(|n| &n.kind),
+                            Ok(NodeKind::Call { shape, .. }) if shape.is_single_call() || *shape == Shape::Source
+                        )
+                    })
+                    .map(|id| (id.clone(), watch::channel(None).0))
+                    .collect(),
+            ),
+            loops_done: plan.loops.iter().map(|_| watch::channel(false).0).collect(),
         });
 
         // Edges: every consumer of a table stage gets its own; producers feed their table.
@@ -151,6 +294,12 @@ impl NodeRuntime {
         }
 
         let mut set: JoinSet<Result<()>> = JoinSet::new();
+        if !plan.follow {
+            for (i, l) in plan.loops.iter().enumerate() {
+                let members = returning_calls(&index, &l.nodes);
+                tokio::spawn(watch_loop(ctx.clone(), i, members));
+            }
+        }
         for t in &wiring.tables {
             let stage = table::TableStage::new(
                 &ctx,
@@ -173,7 +322,28 @@ impl NodeRuntime {
             let out = producer_out.remove(id);
             match &node.kind {
                 NodeKind::Call {
-                    shape: Shape::Expand,
+                    shape: Shape::ExpandStream,
+                    row_table: Some(parent),
+                    ..
+                } if plan.loop_of(id).is_some() => {
+                    let input = consumer_in
+                        .remove(&format!("{id}<{parent}"))
+                        .ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
+                    let stage = loop_rows::LoopRowsStage::new(&index, node)?;
+                    let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
+                    let ctx2 = ctx.clone();
+                    set.spawn(async move { stage.run(ctx2, input, logs, out).await });
+                }
+                NodeKind::Call {
+                    shape: Shape::RowStream,
+                    ..
+                } if plan.loop_of(id).is_some() => {
+                    return Err(Error::Planning(format!(
+                        "node {id}: a 1→1 op reading a live stream inside a feedback loop is not supported; make it yield (1→N)"
+                    )));
+                }
+                NodeKind::Call {
+                    shape: Shape::Expand | Shape::ExpandStream,
                     row_table: Some(parent),
                     ..
                 } => {
@@ -193,8 +363,15 @@ impl NodeRuntime {
                     set.spawn(async move { stage.run(ctx2, out).await });
                 }
                 NodeKind::Call {
-                    shape: Shape::Row, ..
+                    shape: Shape::Row | Shape::RowStream,
+                    ..
                 } => {}
+                NodeKind::Call { shape, .. } if shape.is_single_call() => {
+                    let stage = stream::StreamStage::new(&ctx, &index, node)?;
+                    let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
+                    let ctx2 = ctx.clone();
+                    set.spawn(async move { stage.run(ctx2, logs, out).await });
+                }
                 NodeKind::Call { shape, .. } => {
                     return Err(Error::Planning(format!(
                         "node {id}: {shape:?} calls (streaming, N→1, row+stream) are not implemented yet"
@@ -267,6 +444,109 @@ impl NodeRuntime {
     }
 }
 
+impl NodeRuntime {
+    /// Live logs of a node's stream inputs produced in this job, each fed from its edge.
+    fn live_logs(
+        &self,
+        index: &GraphIndex<'_>,
+        node: &fg_protocol::NodeSpec,
+        consumer_in: &mut HashMap<String, Receiver>,
+        set: &mut JoinSet<Result<()>>,
+    ) -> HashMap<String, (Arc<fg_streaming::LiveLog>, bool)> {
+        let mut logs = HashMap::new();
+        for arg in stream::stream_args(node) {
+            let Some(mut rx) = consumer_in.remove(&format!("{}<{}", node.id, arg.table)) else {
+                continue;
+            };
+            let log = Arc::new(fg_streaming::LiveLog::new(self.config.edge_batches));
+            let stored = index.producer(&arg.table).is_none_or(|p| index.stores(p));
+            logs.insert(arg.table.clone(), (log.clone(), stored));
+            set.spawn(async move {
+                let r = async {
+                    while let Some(m) = rx.recv().await? {
+                        // A running call keeps what it read; an edited input is compared
+                        // again by the next run (rewind).
+                        if !m.deleted {
+                            log.push(m.batch)?;
+                        }
+                    }
+                    Ok(())
+                }
+                .await;
+                log.close();
+                r
+            });
+        }
+        logs
+    }
+}
+
+/// When a feedback loop stops its never-returning calls (design §3.10): once every call that
+/// returns has returned, or every one still running reads only rows those calls produce
+/// (the RL batcher after the trainer returned), so they are cancelled and the rest drains.
+async fn watch_loop(ctx: Arc<Ctx>, i: usize, members: Vec<(String, Vec<String>)>) {
+    let calls: Vec<String> = members.iter().map(|(n, _)| n.clone()).collect();
+    let mut rxs: Vec<watch::Receiver<Option<bool>>> = {
+        let done = ctx.calls_done.lock().unwrap();
+        calls
+            .iter()
+            .filter_map(|c| done.get(c).map(|tx| tx.subscribe()))
+            .collect()
+    };
+    loop {
+        let finished: Vec<String> = {
+            let done = ctx.calls_done.lock().unwrap();
+            calls
+                .iter()
+                .filter(|c| done.get(*c).is_some_and(|tx| tx.borrow().is_some()))
+                .cloned()
+                .collect()
+        };
+        let running: Vec<&(String, Vec<String>)> = members
+            .iter()
+            .filter(|(n, _)| !finished.contains(n))
+            .collect();
+        let fed_only_by_rows = running
+            .iter()
+            .all(|(n, upstream)| upstream.iter().all(|u| u == n || finished.contains(u)));
+        if !finished.is_empty() && fed_only_by_rows || running.is_empty() {
+            ctx.loops_done[i].send_replace(true);
+            return;
+        }
+        let changes = rxs.iter_mut().map(|rx| Box::pin(rx.changed()));
+        let _ = futures::future::select_all(changes).await;
+    }
+}
+
+/// For each call of a loop that returns (N→M, N→1): the other such calls upstream of it
+/// inside the loop.
+fn returning_calls(index: &GraphIndex<'_>, nodes: &BTreeSet<String>) -> Vec<(String, Vec<String>)> {
+    let single = |id: &str| matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { shape, .. }) if shape.is_single_call());
+    nodes
+        .iter()
+        .filter(|n| single(n))
+        .map(|n| {
+            let mut seen = BTreeSet::new();
+            let mut stack = vec![n.clone()];
+            let mut upstream = Vec::new();
+            while let Some(x) = stack.pop() {
+                let Ok(node) = index.node(&x) else { continue };
+                for d in index.deps(node) {
+                    if !nodes.contains(d) || !seen.insert(d.to_string()) {
+                        continue;
+                    }
+                    if single(d) {
+                        upstream.push(d.to_string());
+                    } else {
+                        stack.push(d.to_string());
+                    }
+                }
+            }
+            (n.clone(), upstream)
+        })
+        .collect()
+}
+
 /// Which stages a job has and how they connect.
 struct Wiring {
     /// Tables with a table stage.
@@ -294,7 +574,7 @@ impl Wiring {
                 w.listed_producer.insert(t.to_string(), id.clone());
             }
             if let NodeKind::Call {
-                shape: Shape::Row,
+                shape: Shape::Row | Shape::RowStream,
                 row_table,
                 ..
             } = &node.kind
@@ -321,16 +601,25 @@ impl Wiring {
                     continue;
                 }
                 w.tables.insert(input.table.clone());
-                let through_edge = matches!(
-                    (&node.kind, input.kind),
+                let live = plan.live_tables.contains(&input.table)
+                    || index
+                        .producer(&input.table)
+                        .is_some_and(|p| plan.listed.contains(&p.id));
+                let through_edge = match (&node.kind, input.kind) {
                     (
                         NodeKind::Call {
-                            shape: Shape::Expand,
+                            shape: Shape::Expand | Shape::ExpandStream,
                             ..
                         },
-                        InputKind::Rows
-                    ) | (NodeKind::Of { .. }, InputKind::Of)
-                );
+                        InputKind::Rows,
+                    )
+                    | (NodeKind::Of { .. }, InputKind::Of) => true,
+                    (NodeKind::Call { shape, .. }, InputKind::Stream) => {
+                        live && (shape.is_single_call()
+                            || (*shape == Shape::ExpandStream && plan.loop_of(id).is_some()))
+                    }
+                    _ => false,
+                };
                 if through_edge {
                     let c = w.consumers.entry(input.table.clone()).or_default();
                     if !c.contains(id) {

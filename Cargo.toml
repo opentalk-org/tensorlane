@@ -22,6 +22,7 @@ fg-sql = { path = "features/sql" }
 fg-system = { path = "features/system" }
 fg-batching = { path = "features/batching" }
 fg-secrets = { path = "features/secrets" }
+fg-streaming = { path = "features/streaming" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 lance-index = "13"

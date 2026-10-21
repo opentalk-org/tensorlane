@@ -3,5 +3,6 @@
 //! from signatures; this crate checks references and answers "what does this node read".
 
 mod index;
+mod loops;
 
 pub use index::{GraphIndex, Input, InputKind};

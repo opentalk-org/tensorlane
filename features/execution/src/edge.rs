@@ -16,10 +16,37 @@ use tokio::sync::Notify;
 
 /// One message: a batch of rows in table order. `fresh` is false when the rows were
 /// replayed from committed data (cache hits), so derived stored outputs need no rewrite.
+/// With `deleted`, the batch holds only the `_id`s of rows that are gone (a live editable
+/// table's delete), and readers drop what they derived from them.
 #[derive(Clone, Debug)]
 pub struct Msg {
     pub batch: RecordBatch,
     pub fresh: bool,
+    pub deleted: bool,
+}
+
+impl Msg {
+    pub fn rows(batch: RecordBatch, fresh: bool) -> Msg {
+        Msg {
+            batch,
+            fresh,
+            deleted: false,
+        }
+    }
+
+    /// Rows gone from a live input: a batch of their `_id`s.
+    pub fn deleted(ids: Vec<String>) -> Msg {
+        let batch = RecordBatch::try_from_iter([(
+            "_id",
+            Arc::new(arrow::array::StringArray::from(ids)) as arrow::array::ArrayRef,
+        )])
+        .expect("one string column");
+        Msg {
+            batch,
+            fresh: true,
+            deleted: true,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +131,7 @@ fn encode(msg: &Msg) -> Result<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(body.len() + 9);
     out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    out.push(msg.fresh as u8);
+    out.push(msg.fresh as u8 | (msg.deleted as u8) << 1);
     out.extend_from_slice(&body);
     Ok(out)
 }
@@ -128,7 +155,8 @@ fn read_spilled(sp: &mut Spill) -> Result<Msg> {
         .map_err(Error::storage)?;
     Ok(Msg {
         batch,
-        fresh: fresh[0] != 0,
+        fresh: fresh[0] & 1 != 0,
+        deleted: fresh[0] & 2 != 0,
     })
 }
 
@@ -219,14 +247,11 @@ mod tests {
     use super::*;
 
     fn msg(v: i64) -> Msg {
-        Msg {
-            batch: RecordBatch::try_from_iter([(
-                "x",
-                Arc::new(Int64Array::from(vec![v])) as ArrayRef,
-            )])
-            .unwrap(),
-            fresh: true,
-        }
+        Msg::rows(
+            RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![v])) as ArrayRef)])
+                .unwrap(),
+            true,
+        )
     }
 
     #[tokio::test]

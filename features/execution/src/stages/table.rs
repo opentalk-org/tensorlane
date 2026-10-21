@@ -12,7 +12,7 @@ use arrow::compute::{concat_batches, interleave};
 use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys};
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
-use fg_protocol::{ArgSpec, ArgValue, CallStatus, NodeKind, OpSpec, Progress};
+use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
 use fg_system::CallEvent;
 use fg_tables::{internal_key_column, internal_recipe_column, is_internal};
 use futures::StreamExt;
@@ -21,7 +21,7 @@ use super::{call_args, fg_catalog_now, key_hex, report_errors};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::runtime::Ctx;
-use crate::util::{cast_to, common_type, set_column, str_array, strings, take_rows};
+use crate::util::{cast_to, common_type, quote, set_column, str_array, strings, take_rows};
 
 pub(crate) struct ColumnPlan {
     pub(crate) node: String,
@@ -33,12 +33,15 @@ pub(crate) struct ColumnPlan {
     pub(crate) args: Vec<ArgSpec>,
     /// `init` Values: (producer's table, the call key holding the value). Their content
     /// joins `key_base` before the first row is keyed.
-    init_values: Vec<(Option<String>, Key)>,
+    /// Nodes whose return values are `init` arguments of the op.
+    init_values: Vec<String>,
 }
 
 pub struct TableStage {
     table: String,
     columns: Vec<ColumnPlan>,
+    /// Every computed column of the table (listed or not).
+    computed: Vec<String>,
 }
 
 impl TableStage {
@@ -62,16 +65,13 @@ impl TableStage {
             let op_spec = index.op(op)?;
             let mut init_values = Vec::new();
             for iv in &op_spec.init_values {
-                let NodeKind::Call { key_base, .. } = &index.node(&iv.node)?.kind else {
+                let NodeKind::Call { .. } = &index.node(&iv.node)?.kind else {
                     return Err(Error::Planning(format!(
                         "op {}: init {:?} is not the result of a call",
                         op_spec.name, iv.param
                     )));
                 };
-                init_values.push((
-                    index.table_of(&iv.node).map(str::to_string),
-                    super::source::result_call_key(key_base),
-                ));
+                init_values.push(iv.node.clone());
             }
             cols.push(ColumnPlan {
                 node: id.clone(),
@@ -108,6 +108,9 @@ impl TableStage {
         Ok(TableStage {
             table: table.to_string(),
             columns: ordered,
+            computed: spec
+                .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
         })
     }
 
@@ -115,20 +118,11 @@ impl TableStage {
     /// mix each value's content into its column's keys: a retrained model recomputes.
     async fn resolve_init_values(&mut self, ctx: &Ctx) -> Result<()> {
         for c in &mut self.columns {
-            for (table, call_key) in &c.init_values {
-                if let Some(t) = table {
-                    ctx.wait_done(t).await?;
-                }
-                let call = ctx.control.find_call(*call_key).await?;
-                let Some(blob) = call
-                    .filter(|r| r.status == CallStatus::Succeeded)
-                    .and_then(|r| r.result_blob)
-                else {
-                    return Err(Error::Planning(format!(
-                        "op {}: an init Value has no committed result; list the call that produces it",
-                        c.op.name
-                    )));
-                };
+            for node in &c.init_values {
+                let blob = ctx
+                    .value_blob(node)
+                    .await
+                    .map_err(|e| Error::Planning(format!("op {}: init Value: {e}", c.op.name)))?;
                 c.key_base = Hasher::new("fg-init")
                     .raw(&c.key_base.0)
                     .raw(blob.as_bytes())
@@ -189,6 +183,7 @@ impl TableStage {
                     Some(v) => Some(ctx.tables.at(&this.table, v).await?),
                     None => ctx.tables.latest(&this.table).await?,
                 };
+                let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
                 if let Some(ds) = ds {
                     let limit = if ctx.plan.live_tables.contains(&this.table) {
                         ctx.plan.limit
@@ -210,14 +205,7 @@ impl TableStage {
                                 }
                                 ctx.check_cancelled()?;
                                 let b = this.mask_stale(&ctx, b)?;
-                                this.process(
-                                    &ctx,
-                                    Msg {
-                                        batch: b,
-                                        fresh: false,
-                                    },
-                                )
-                                .await
+                                this.process(&ctx, Msg::rows(b, false)).await
                             }
                         })
                         .buffered(inflight);
@@ -231,6 +219,9 @@ impl TableStage {
                         }
                     }
                 }
+                if ctx.plan.live_tables.contains(&this.table) {
+                    this.follow_edits(&ctx, &outs, read_version).await?;
+                }
             }
         }
         if ctx.has_sink(&this.table) {
@@ -242,6 +233,65 @@ impl TableStage {
             }
         }
         Ok(())
+    }
+
+    /// A listed editable table is read live (design §3.4): edits after the version read at
+    /// job start flow through the columns to the readers. An updated row is sent as a delete
+    /// then the new row; a deleted row as a delete. A finite job takes the edits made until
+    /// its scan ends; a continuous job follows edits until it is cancelled.
+    async fn follow_edits(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        outs: &[Sender],
+        mut version: u64,
+    ) -> Result<()> {
+        let mut rx = ctx.tables.subscribe(&self.table);
+        loop {
+            ctx.check_cancelled()?;
+            let changes = ctx
+                .tables
+                .changes_since(&self.table, version)
+                .ok_or_else(|| {
+                    Error::Storage(format!(
+                        "{}: too many edits since version {version} to follow live",
+                        self.table
+                    ))
+                })?;
+            if changes.version > version {
+                let gone: Vec<String> = changes
+                    .deleted
+                    .iter()
+                    .chain(&changes.written)
+                    .cloned()
+                    .collect();
+                if !gone.is_empty() {
+                    broadcast(outs, Msg::deleted(gone)).await?;
+                }
+                if !changes.written.is_empty()
+                    && let Some(ds) = ctx.tables.latest(&self.table).await?
+                {
+                    for chunk in changes.written.chunks(1000) {
+                        let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
+                        let filter = format!("_id IN ({})", list.join(","));
+                        for b in ctx
+                            .tables
+                            .scan(&ds, None, Some(&filter), ctx.config.batch_rows)
+                            .await?
+                        {
+                            let b = self.mask_stale(ctx, b)?;
+                            if let Some(m) = self.process(ctx, Msg::rows(b, true)).await? {
+                                broadcast(outs, m).await?;
+                            }
+                        }
+                    }
+                }
+                version = changes.version;
+            }
+            if !ctx.plan.follow {
+                return Ok(());
+            }
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await;
+        }
     }
 
     /// Cells computed under a recipe other than the pinned one read as NULL (design §3.3).
@@ -276,6 +326,9 @@ impl TableStage {
     }
 
     async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
+        if msg.deleted {
+            return Ok(Some(msg));
+        }
         let mut batch = msg.batch;
         let mut failed = vec![false; batch.num_rows()];
         let mut fresh = msg.fresh;
@@ -292,7 +345,7 @@ impl TableStage {
             .filter(|i| !is_internal(batch.schema().field(*i).name()))
             .collect();
         let batch = batch.project(&visible).map_err(Error::storage)?;
-        Ok((batch.num_rows() > 0).then_some(Msg { batch, fresh }))
+        Ok((batch.num_rows() > 0).then_some(Msg::rows(batch, fresh)))
     }
 
     /// Compute one column for a batch. Returns the batch with the column set and whether
@@ -305,8 +358,10 @@ impl TableStage {
         failed: &mut [bool],
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&c.node, &c.args, &batch)?;
-        let keys = cell_keys(&c.key_base, &arrays, &[], n);
+        let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed)?;
+        let streams = super::stream::row_feed(ctx, &c.args).await?;
+        let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
         let refresh = ctx.refresh(&c.op.name);
         let recipe = ctx.recipe(&self.table, &c.name).map(str::to_string);
@@ -373,7 +428,17 @@ impl TableStage {
             let req_input = take_rows(&input, &misses)?;
             let started = Instant::now();
             let call_id = new_call_id();
-            let resp = super::misses::call(ctx, c, &batch, &misses, req_input).await?;
+            let resp = super::misses::call(
+                ctx,
+                c,
+                &batch,
+                &misses,
+                req_input,
+                streams
+                    .as_ref()
+                    .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
+            )
+            .await?;
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| ids[*i as usize].clone()).collect();
             report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);

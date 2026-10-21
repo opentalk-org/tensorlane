@@ -10,7 +10,7 @@ use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::Catalog;
-use fg_core::{Config, Error, Hasher, Key};
+use fg_core::{Config, Error, Key};
 use fg_execution::NodeRuntime;
 use fg_jobs::{Coordinator, JobOutcome};
 use fg_protocol::{ControlPlane, RunRequest};
@@ -345,17 +345,13 @@ impl Runtime {
         py: Python<'py>,
         key_base: String,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let key =
+        let base =
             Key::from_hex(&key_base).ok_or_else(|| to_py(Error::Definition("bad key".into())))?;
-        let call_key = Hasher::new("fg-call").raw(&key.0).finish();
         let (c, s) = (self.coordinator.clone(), self.store.clone());
         let bytes = block(py, &self.rt, async move {
-            let Some(call) = c.find_call(call_key).await? else {
+            let Some(call) = c.latest_call(base).await? else {
                 return Ok(None);
             };
-            if call.status != fg_protocol::CallStatus::Succeeded {
-                return Ok(None);
-            }
             match call.result_blob {
                 Some(h) => Ok(Some(s.blobs().read(&h).await?)),
                 None => Ok(None),

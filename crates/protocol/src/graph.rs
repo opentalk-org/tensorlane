@@ -59,6 +59,10 @@ pub struct InitValue {
 pub struct ParamSpec {
     pub name: String,
     pub stream: bool,
+    /// The annotated type (`module:qualname`), for the `resume=` parameter: its last yielded
+    /// value of this type replaces it on resume.
+    #[serde(default)]
+    pub annotation: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +105,9 @@ pub enum Shape {
     RowStream,
     /// 1→N with a stream parameter read in full per row; a Table.
     ExpandStream,
+    /// One call with no table input that returns (its arguments are constants and
+    /// Values); a Value.
+    Value,
 }
 
 impl Shape {
@@ -108,6 +115,16 @@ impl Shape {
         matches!(
             self,
             Shape::Row | Shape::Expand | Shape::RowStream | Shape::ExpandStream
+        )
+    }
+    /// One call reading whole streams (or none): N→M, N→1 and value calls.
+    pub fn is_single_call(self) -> bool {
+        matches!(self, Shape::Stream | Shape::Reduce | Shape::Value)
+    }
+    pub fn has_stream(self) -> bool {
+        matches!(
+            self,
+            Shape::Stream | Shape::Reduce | Shape::RowStream | Shape::ExpandStream
         )
     }
     pub fn yields_rows(self) -> bool {
@@ -183,8 +200,15 @@ pub enum ArgValue {
     },
     /// A table passed to a plain parameter: each row as one record.
     Rows { table: String },
-    /// A table passed to a stream parameter: its rows in table order.
-    Stream { table: String },
+    /// A table (or one column of it) passed to a stream parameter: its rows (values) in
+    /// table order.
+    Stream {
+        table: String,
+        #[serde(default)]
+        column: Option<String>,
+        #[serde(default)]
+        fields: Vec<String>,
+    },
     /// A single value (an N→1 output or a `.result`).
     Value { node: String },
     /// Resolved on the worker; only the name is hashed.
@@ -273,9 +297,41 @@ pub struct JobPlan {
     pub refresh: BTreeSet<String>,
     pub limit: Option<u64>,
     pub follow: bool,
+    /// Calls that read whole streams or Values (N→M, N→1, value calls, and per-row calls
+    /// with a stream parameter), keyed by node id: their keys are known before the run.
+    #[serde(default)]
+    pub calls: BTreeMap<String, CallPlan>,
+    /// Feedback loops: each runs as one node (design §3.10).
+    #[serde(default)]
+    pub loops: Vec<LoopPlan>,
+}
+
+/// How one streaming node runs (design §3.5).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallPlan {
+    /// hash(op key, plain args, identity of each input).
+    pub call_key: Key,
+    /// The node's `key_base` (op key and plain args): calls of one call site share it, so
+    /// a call can continue an earlier one and `.result` finds the committed value.
+    pub base: Key,
+    /// `count` of a streaming op without `by=`: one call with this many ranks (DDP).
+    pub ranks: u32,
+    /// `count` of a `by=` op: one call per process, each owning `hash(key) mod count`.
+    pub partitions: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LoopPlan {
+    /// hash(the loop's op keys and args, identities of its inputs from outside the loop).
+    pub key: Key,
+    pub nodes: BTreeSet<String>,
 }
 
 impl JobPlan {
+    /// The loop a node belongs to.
+    pub fn loop_of(&self, node: &str) -> Option<&LoopPlan> {
+        self.loops.iter().find(|l| l.nodes.contains(node))
+    }
     pub fn is_listed(&self, node: &str) -> bool {
         self.listed.contains(node)
     }

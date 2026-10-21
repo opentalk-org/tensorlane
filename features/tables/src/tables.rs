@@ -24,6 +24,7 @@ pub struct CellWrite {
 pub struct Tables {
     store: Store,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) changes: crate::changes::ChangeLog,
 }
 
 fn lerr(e: lance::Error) -> Error {
@@ -35,7 +36,19 @@ impl Tables {
         Tables {
             store,
             locks: Mutex::new(HashMap::new()),
+            changes: Default::default(),
         }
+    }
+
+    /// The latest version of an editable table, updated on every edit made through this
+    /// process (`append`, `update`, `delete`).
+    pub fn subscribe(&self, table: &str) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe(table)
+    }
+
+    /// Edits of an editable table after `version`; `None` once they are too far back.
+    pub fn changes_since(&self, table: &str, version: u64) -> Option<crate::changes::Changes> {
+        self.changes.since(table, version)
     }
 
     pub fn store(&self) -> &Store {

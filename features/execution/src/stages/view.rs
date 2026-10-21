@@ -345,6 +345,7 @@ impl ViewStage {
                 rows_out: rows,
                 result_blob: None,
                 cursor: Some(cursor),
+                base: None,
             })
             .await
     }
@@ -372,7 +373,7 @@ impl ViewStage {
                         .iter()
                         .any(|id| id.as_ref().is_some_and(|id| c.contains(id))),
                 };
-                o.send(Msg { batch: b, fresh }).await?;
+                o.send(Msg::rows(b, fresh)).await?;
             }
         }
         Ok(n)
@@ -457,11 +458,7 @@ impl ViewStage {
         if !self.store {
             if let Some(o) = &out {
                 for r in rows {
-                    o.send(Msg {
-                        batch: r,
-                        fresh: true,
-                    })
-                    .await?;
+                    o.send(Msg::rows(r, true)).await?;
                 }
             }
             self.progress(ctx, total, total, 0);
@@ -608,11 +605,7 @@ impl ViewStage {
                     s.write(Write::Sync(r.clone())).await?;
                 }
                 if let Some(o) = &out {
-                    o.send(Msg {
-                        batch: r,
-                        fresh: changed_def,
-                    })
-                    .await?;
+                    o.send(Msg::rows(r, changed_def)).await?;
                 }
             }
         }
@@ -665,7 +658,7 @@ impl ViewStage {
                     if let Some(o) = &out
                         && r.num_rows() > 0
                     {
-                        o.send(Msg { batch: r, fresh }).await?;
+                        o.send(Msg::rows(r, fresh)).await?;
                     }
                 }
             }

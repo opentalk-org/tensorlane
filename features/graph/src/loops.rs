@@ -1,0 +1,186 @@
+//! Dependencies between nodes, and feedback loops: a table declared by name and filled
+//! later by a node downstream of its readers (design §3.10). The nodes of a loop are one
+//! node: they run together and are cached as a whole.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fg_protocol::{ArgValue, NodeKind, NodeSpec, TableSource};
+
+use crate::index::GraphIndex;
+
+impl<'a> GraphIndex<'a> {
+    /// The nodes whose outputs `node` reads: the producers of the tables it reads, the
+    /// columns it reads (a stream, SQL or `of` read takes every column of the table), and
+    /// the calls of the Values it takes.
+    pub fn deps(&self, node: &NodeSpec) -> BTreeSet<&'a str> {
+        let mut out = BTreeSet::new();
+        let table = |t: &str, columns: Option<&[&str]>, out: &mut BTreeSet<&'a str>| {
+            let Ok(spec) = self.table(t) else { return };
+            if let TableSource::Node { node } = &spec.source {
+                out.insert(node.as_str());
+            }
+            for c in &spec.columns {
+                if columns.is_none_or(|cs| cs.contains(&c.name.as_str())) {
+                    out.insert(c.node.as_str());
+                }
+            }
+        };
+        match &node.kind {
+            NodeKind::Call {
+                args, row_table, ..
+            } => {
+                if let Some(t) = row_table {
+                    table(t, Some(&[]), &mut out);
+                }
+                for a in args {
+                    match &a.value {
+                        ArgValue::Column {
+                            table: t, column, ..
+                        } => table(t, Some(&[column.as_str()]), &mut out),
+                        ArgValue::Rows { table: t } => table(t, None, &mut out),
+                        ArgValue::Stream {
+                            table: t, column, ..
+                        } => match column {
+                            Some(c) => table(t, Some(&[c.as_str()]), &mut out),
+                            None => table(t, None, &mut out),
+                        },
+                        ArgValue::Value { node } => {
+                            if let Ok(n) = self.node(node) {
+                                out.insert(n.id.as_str());
+                            }
+                        }
+                        ArgValue::Const { .. } | ArgValue::Secret { .. } => {}
+                    }
+                }
+            }
+            NodeKind::View { inputs, .. } => {
+                for t in inputs {
+                    table(t, None, &mut out);
+                }
+            }
+            NodeKind::Of { table: t, .. } => table(t, Some(&[]), &mut out),
+            NodeKind::Graph { .. } => {}
+        }
+        out.remove(node.id.as_str());
+        out
+    }
+
+    /// Feedback loops: strongly connected sets of two or more nodes (Tarjan).
+    pub fn loops(&self) -> Vec<BTreeSet<String>> {
+        let nodes: Vec<&NodeSpec> = self
+            .spec
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.kind, NodeKind::Graph { .. }))
+            .collect();
+        let pos: BTreeMap<&str, usize> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id.as_str(), i))
+            .collect();
+        let edges: Vec<Vec<usize>> = nodes
+            .iter()
+            .map(|n| {
+                self.deps(n)
+                    .into_iter()
+                    .filter_map(|d| pos.get(d).copied())
+                    .collect()
+            })
+            .collect();
+        let n = nodes.len();
+        let mut index = vec![usize::MAX; n];
+        let mut low = vec![0; n];
+        let mut on_stack = vec![false; n];
+        let mut stack = Vec::new();
+        let mut next = 0;
+        let mut out = Vec::new();
+        // Iterative Tarjan: (node, next edge to visit).
+        for root in 0..n {
+            if index[root] != usize::MAX {
+                continue;
+            }
+            let mut work = vec![(root, 0usize)];
+            index[root] = next;
+            low[root] = next;
+            next += 1;
+            stack.push(root);
+            on_stack[root] = true;
+            while let Some(&mut (v, ref mut e)) = work.last_mut() {
+                if *e < edges[v].len() {
+                    let w = edges[v][*e];
+                    *e += 1;
+                    if index[w] == usize::MAX {
+                        index[w] = next;
+                        low[w] = next;
+                        next += 1;
+                        stack.push(w);
+                        on_stack[w] = true;
+                        work.push((w, 0));
+                    } else if on_stack[w] {
+                        low[v] = low[v].min(index[w]);
+                    }
+                    continue;
+                }
+                work.pop();
+                if let Some(&(parent, _)) = work.last() {
+                    low[parent] = low[parent].min(low[v]);
+                }
+                if low[v] == index[v] {
+                    let mut scc = BTreeSet::new();
+                    loop {
+                        let w = stack.pop().unwrap();
+                        on_stack[w] = false;
+                        scc.insert(nodes[w].id.clone());
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if scc.len() > 1 {
+                        out.push(scc);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fg_protocol::GraphSpec;
+
+    use super::*;
+
+    fn op(name: &str) -> serde_json::Value {
+        serde_json::json!({"name": name, "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
+            "is_class": false, "is_async": false, "is_generator": true, "params": [{"name": "xs", "stream": true}],
+            "options": {"batch": null, "by": null, "key": "id", "store": true, "concurrency": 1, "retries": 3, "timeout": null, "resume": null}})
+    }
+
+    #[test]
+    fn a_declared_table_filled_downstream_closes_a_loop() {
+        let s: GraphSpec = serde_json::from_value(serde_json::json!({
+            "ops": [op("play"), op("train")],
+            "nodes": [
+                {"id": "p", "kind": "call", "op": "play", "shape": "stream", "key_base": "1".repeat(64), "row_table": null,
+                 "args": [{"param": "xs", "arg": "stream", "table": "ckpts"}]},
+                {"id": "t", "kind": "call", "op": "train", "shape": "stream", "key_base": "2".repeat(64), "row_table": null,
+                 "args": [{"param": "xs", "arg": "stream", "table": "episodes"}]},
+                {"id": "o", "kind": "of", "table": "run", "type_name": "C", "fields": null}
+            ],
+            "tables": [
+                {"name": "episodes", "source": "node", "node": "p", "named": true, "columns": []},
+                {"name": "run", "source": "node", "node": "t", "named": false, "columns": []},
+                {"name": "ckpts", "source": "node", "node": "o", "named": true, "columns": []}
+            ]
+        }))
+        .unwrap();
+        let g = GraphIndex::new(&s).unwrap();
+        let loops = g.loops();
+        assert_eq!(loops.len(), 1);
+        assert_eq!(
+            loops[0].iter().map(String::as_str).collect::<Vec<_>>(),
+            vec!["o", "p", "t"]
+        );
+    }
+}

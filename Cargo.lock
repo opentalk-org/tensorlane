@@ -2497,6 +2497,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "arrow-ipc",
+ "datafusion",
  "fg-batching",
  "fg-cache",
  "fg-core",
@@ -2504,6 +2505,7 @@ dependencies = [
  "fg-protocol",
  "fg-sql",
  "fg-store",
+ "fg-streaming",
  "fg-system",
  "fg-tables",
  "fg-testing",
@@ -2626,6 +2628,19 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "fg-streaming"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "arrow-ipc",
+ "fg-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

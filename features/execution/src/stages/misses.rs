@@ -32,11 +32,13 @@ pub(crate) async fn call(
     batch: &RecordBatch,
     misses: &[u32],
     input: RecordBatch,
+    streams: Option<Arc<dyn crate::worker::StreamFeed>>,
 ) -> Result<RowsResponse> {
     let Some(spec) = &c.op.options.batch else {
         let resp = ctx
             .workers
             .call_rows(RowsRequest {
+                streams,
                 job_id: ctx.job_id.clone(),
                 node: c.node.clone(),
                 op: c.op.name.clone(),
@@ -131,6 +133,7 @@ async fn costs(
         return ctx
             .workers
             .call_costs(RowsRequest {
+                streams: None,
                 job_id: ctx.job_id.clone(),
                 node: c.node.clone(),
                 op: c.op.name.clone(),
@@ -211,6 +214,7 @@ fn batcher(
                 let resp = ctx
                     .workers
                     .call_rows(RowsRequest {
+                        streams: None,
                         job_id: ctx.job_id.clone(),
                         node,
                         op: op.clone(),

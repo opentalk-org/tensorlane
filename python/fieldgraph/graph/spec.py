@@ -47,6 +47,9 @@ class Builder:
         return t.name
 
     def add_table(self, t: Table) -> str:
+        filled = getattr(t, "_filled_by", None)
+        if filled is not None:
+            return self.add_table(filled)
         name = self.table_name(t)
         if name in self.tables:
             return name
@@ -103,7 +106,18 @@ class Builder:
                 self.add_node(v._node)
             args = []
             for param, v in node.args:
-                if isinstance(v, Column):
+                if isinstance(v, Column) and param in node.op._streams:
+                    t = self.add_table(v._table)
+                    args.append(
+                        {
+                            "param": param,
+                            "arg": "stream",
+                            "table": t,
+                            "column": self.column_name(v),
+                            "fields": list(v._fields),
+                        }
+                    )
+                elif isinstance(v, Column):
                     t = self.add_table(v._table)
                     args.append(
                         {
@@ -119,6 +133,8 @@ class Builder:
                     kind = "stream" if param in node.op._streams else "rows"
                     args.append({"param": param, "arg": kind, "table": t})
                 elif isinstance(v, Value):
+                    if v._table is not None:
+                        self.add_table(v._table)
                     args.append({"param": param, "arg": "value", "node": self.add_node(v._node)})
             for param, v in node.consts.items():
                 secret = getattr(v, "__fg_secret__", None)

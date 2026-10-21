@@ -60,7 +60,7 @@ impl Tables {
         let positions = (0..ids.len() as u64).map(|i| vec![start + i]).collect();
         let batch = with_system_columns(
             SystemColumns {
-                ids,
+                ids: ids.clone(),
                 positions,
                 job: None,
                 parents: None,
@@ -68,7 +68,11 @@ impl Tables {
             },
             &user_columns(rows),
         )?;
-        self.upsert_rows(table, vec![batch]).await
+        let v = self.upsert_rows(table, vec![batch]).await?;
+        if let Some(v) = v {
+            self.changes.record(table, v, ids, vec![]);
+        }
+        Ok(v)
     }
 
     /// Make the table hold exactly these literal rows, in this order. Writes nothing (no new
@@ -124,6 +128,9 @@ impl Tables {
         if let Some(v) = version.or(self.latest_version(table).await?) {
             self.tag(table, &literal_tag(content_hash), v).await?;
         }
+        if let Some(v) = version {
+            self.changes.record(table, v, ids, vec![]);
+        }
         Ok(version)
     }
 
@@ -152,12 +159,21 @@ impl Tables {
         }
         let batch =
             RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)?;
-        self.write_cells(table, vec![CellWrite { batch }]).await
+        let v = self.write_cells(table, vec![CellWrite { batch }]).await?;
+        if let Some(v) = v {
+            self.changes.record(table, v, vec![id.clone()], vec![]);
+        }
+        Ok(v)
     }
 
     pub async fn delete_row(&self, table: &str, id: &str) -> Result<Option<u64>> {
-        self.delete(table, &format!("_id = '{}'", id.replace('\'', "''")))
-            .await
+        let v = self
+            .delete(table, &format!("_id = '{}'", id.replace('\'', "''")))
+            .await?;
+        if let Some(v) = v {
+            self.changes.record(table, v, vec![], vec![id.to_string()]);
+        }
+        Ok(v)
     }
 }
 

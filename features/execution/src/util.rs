@@ -69,13 +69,17 @@ pub fn extract(batch: &RecordBatch, column: &str, fields: &[String]) -> (ArrayRe
     (a, meta)
 }
 
-/// The row's user columns as one struct (a table passed to a plain parameter).
-pub fn row_struct(batch: &RecordBatch) -> Result<ArrayRef> {
+/// The row's user columns as one struct (a table passed to a plain parameter). Computed
+/// columns of the table are not part of the record, so adding one changes no cell key.
+pub fn row_struct(batch: &RecordBatch, computed: &[String]) -> Result<ArrayRef> {
     let schema = batch.schema();
     let mut fields = Vec::new();
     let mut cols = Vec::new();
     for (f, c) in schema.fields().iter().zip(batch.columns()) {
-        if is_user_column(f.name()) && f.data_type() != &DataType::Null {
+        if is_user_column(f.name())
+            && f.data_type() != &DataType::Null
+            && !computed.contains(f.name())
+        {
             fields.push(f.as_ref().clone().with_nullable(true));
             cols.push(c.clone());
         }

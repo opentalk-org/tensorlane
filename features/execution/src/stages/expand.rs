@@ -32,6 +32,8 @@ pub struct ExpandStage {
     args: Vec<ArgSpec>,
     parent: String,
     table: String,
+    /// Computed columns of the parent table (not part of its rows as records).
+    computed: Vec<String>,
 }
 
 impl ExpandStage {
@@ -56,12 +58,25 @@ impl ExpandStage {
             args: args.clone(),
             parent: parent.clone(),
             table: table.to_string(),
+            computed: index
+                .table(parent)
+                .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default(),
         })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
+            if msg.deleted {
+                let gone = self.delete_children(&ctx, &msg.batch).await?;
+                if let Some(o) = &out
+                    && !gone.is_empty()
+                {
+                    o.send(Msg::deleted(gone)).await?;
+                }
+                continue;
+            }
             if let Some(children) = self.process(&ctx, msg).await?
                 && let Some(o) = &out
             {
@@ -77,6 +92,46 @@ impl ExpandStage {
         }
         ctx.sink(&format!("cache:{}", self.op.name)).flush().await?;
         Ok(())
+    }
+
+    /// Children of parents deleted from a live input; returns their `_id`s.
+    async fn delete_children(&self, ctx: &Arc<Ctx>, parents: &RecordBatch) -> Result<Vec<String>> {
+        let sink = ctx.sink(&self.table);
+        sink.flush().await?;
+        if ctx.tables.latest(&self.table).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let list: Vec<String> = strings(parents, "_id")
+            .into_iter()
+            .flatten()
+            .map(|s| quote(&s))
+            .collect();
+        if list.is_empty() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT _id FROM \"{}\" WHERE _parent IN ({})",
+            self.table,
+            list.join(",")
+        );
+        let batches: Vec<RecordBatch> = ctx
+            .sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)?;
+        let gone: Vec<String> = batches
+            .iter()
+            .flat_map(|b| strings(b, "_id"))
+            .flatten()
+            .collect();
+        for chunk in gone.chunks(1000) {
+            let ids: Vec<String> = chunk.iter().map(|s| quote(s)).collect();
+            sink.write(Write::Delete(format!("_id IN ({})", ids.join(","))))
+                .await?;
+        }
+        Ok(gone)
     }
 
     /// Children whose parent is gone from the version this job read (design §4, validity
@@ -131,8 +186,10 @@ impl ExpandStage {
     async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
         let batch = msg.batch;
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&self.node, &self.args, &batch)?;
-        let keys = cell_keys(&self.key_base, &arrays, &[], n);
+        let (arrays, input) = call_args(&self.node, &self.args, &batch, &self.computed)?;
+        let streams = super::stream::row_feed(ctx, &self.args).await?;
+        let stream_ids = streams.as_ref().map(|s| s.1.clone()).unwrap_or_default();
+        let keys = cell_keys(&self.key_base, &arrays, &stream_ids, n);
         let pids = strings(&batch, "_id");
         let pos = positions(&batch);
         let cache = OpCache::new(ctx.tables.clone(), &self.op.name);
@@ -177,6 +234,9 @@ impl ExpandStage {
             let resp = ctx
                 .workers
                 .call_expand(RowsRequest {
+                    streams: streams
+                        .as_ref()
+                        .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
                     job_id: ctx.job_id.clone(),
                     node: self.node.clone(),
                     op: self.op.name.clone(),
@@ -349,10 +409,9 @@ impl ExpandStage {
                 failed: failed.iter().filter(|f| **f).count() as u64,
             },
         );
-        Ok(children.filter(|c| c.num_rows() > 0).map(|batch| Msg {
-            batch,
-            fresh: wrote || msg.fresh,
-        }))
+        Ok(children
+            .filter(|c| c.num_rows() > 0)
+            .map(|batch| Msg::rows(batch, wrote || msg.fresh)))
     }
 
     /// `_id → key` of these children already in the output table.
