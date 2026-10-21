@@ -1,0 +1,820 @@
+# Fieldgraph — simple design
+
+A streaming dataflow of ordered, versioned tables. Python and SQL nodes turn tables into
+tables, results are cached per cell, SQL runs over everything, and jobs record their own
+history. Rows flow through the whole pipeline as soon as they exist, from scraping to
+training. Schedules, sensors, alerts and checks are built from the same tables and nodes,
+and the stored tables are an open format that other tools read directly. Every component
+is a process speaking one protocol; the transport underneath is chosen per connection.
+
+Status: proposal. Nothing here is implemented yet.
+- [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
+- [minimal.py](../examples/minimal.py): a minimal program.
+- [pipeline.py](../examples/speech/pipeline.py): the full speech pipeline.
+- [rl.py](../examples/speech/rl.py): async actor-learner RL, a pipeline with a feedback loop.
+- [architecture.md](architecture.md): diagrams and use cases line by line.
+- [`examples/speech/library/`](../examples/speech/library): the real node code.
+
+Two constraints shape every section: the API never grows to fix a use case, and the runtime
+stays simple enough to optimize. A fix that needs either is dropped and listed in section 10.
+
+## 1 Model
+
+Five rules. Everything else follows from them, and a new use case must be expressible
+with them, not with new features.
+
+1. **One kind of data: an ordered, versioned table.**
+   - Every row has `_id` and a position `_pos`.
+   - A column is a projection of a table, and a single value is a 1-row table.
+   - Function outputs, yields, SQL results, checkpoints, metrics and the system's own
+     records (`fg.jobs`, `fg.errors`, …) are all tables.
+2. **One kind of node: a function from input tables to an output table.** It is written in
+   Python (`fg.op`) or SQL (`p.view`, any SQL). An `@fg.graph` groups nodes into one node.
+3. **Versions are data.** Every committed state of a table is a version. It is addressable
+   in SQL as `t FOR VERSION AS OF '<job or call>'`, and every job records what it read.
+4. **One run rule.** `p.run` runs the listed nodes and nothing else.
+   - Listed nodes read each other live (streaming); so do they read listed editable tables.
+   - Unlisted inputs are read at the version committed when the job starts.
+   - The nodes of a feedback loop run together, as one node (section 3.10).
+5. **Results depend only on what was read, never on how it ran.**
+   - A node starts as early as its kind allows: row-local nodes per row, streaming
+     functions per row in order, set-based SQL when its inputs are complete.
+   - Placement and speed options (`batch`, `by`, `concurrency`, `store`, workers, fusion)
+     never change results. The one exception is `count` on a streaming op without `by=`:
+     it is a group size, like a DDP world size, so it is part of that op's key.
+   - What a node read from a live input depends on when it read it; that is recorded
+     (`_cursor`), so the result is reproducible from the record.
+
+## Requirements → API
+
+| Requirement | API | Mechanism |
+| --- | --- | --- |
+| Store metrics | generator `yield`, `t.of(T)` | Yields are rows; `of` selects one type with its fields as columns |
+| Store checkpoints | `yield` a value with `Path`s, `p.get` | Files upload before the yield commits; `p.get` downloads |
+| History: job, checkpoint, step, config, code, data | `fg.jobs` (incl. `inputs`), `fg.calls`, `fg.ops`, `_job`, `_call`, `_cursor`, `FOR VERSION AS OF`, `job.pin` | Code hash, args, env, git commit; versions read by every job; read positions per yield |
+| Serve data with SQL | `p.view`, `p.sql`, `fg sql`, `Result` | Any SQL (DataFusion) over committed data, including time travel |
+| Open data | none (storage format) | Tables are Lance datasets with a published reading contract (section 8) |
+| Smart cache | automatic; `store=`, `refresh=` | Per-cell keys; op versions come from the code each op reaches and the packages it imports (section 4) |
+| Local / other machines / parallel | `p.worker`, `fg.project(cluster=)` | Partitions; same machine first, then network (sections 6–7) |
+| Any Python function, stateless or stateful | `fg.op`: function, async, generator, class | Signature decides shape; classes load once per process |
+| Run jobs | `p.run`, `Job`, `p.job` | Runs exactly the listed nodes; `progress`, `logs`, `cancel` |
+| Schedules, sensors, alerts | source ops, `follow=True`, views over system tables | Continuous jobs (section 3.4); recipes in section 9 |
+| Data checks | columns, views, N→1 ops | Row checks filter; a failing gate stops what depends on it (section 9) |
+| Human in the loop | editable tables | Listed editable tables are read live (section 3.4) |
+| Ultrafast, Rust where it can be | none (implementation) | Rust coordinator, node runtime, protocol, Lance, DataFusion, BLAKE3; Python only in user functions |
+| Resilient to failures | `retries=`, `timeout=`, `resume=` | Idempotent commits with read positions; generator resume; continuous jobs survive restarts |
+| Batching, dynamic batching, collating | `fg.Batch`; streaming functions | Dynamic cost-sorted batches for 1→1 ops; collating is `Iterator → Iterator` |
+| Smart reprocess, process more, streaming | automatic; `follow=` | Only new or changed rows compute; listed nodes stream |
+| Training emits any outputs, no training features | generator + `resume=` | Trainer = generator |
+| Training streams its data | stream params (`Iterable`), `stream=` | Rows in table order; each `iter()` is a new pass |
+| 10–100 machines, 50M–1B rows | none (implementation) | No per-row central state (section 7) |
+| Stream-first, full pipeline | list the stages in one `p.run` | Listed nodes stream into each other; stored outputs buffer on disk, `store=False` ones block when full |
+| Generalization, no predefined fields | none | One table kind, one node kind; no training/metric/audio types |
+| 1→1, 1→N, N→M, N→1 | function signature | Section 3.1 |
+| Group nodes as one input → output | `@fg.graph` | One node; fused when one worker serves it |
+| Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker` CLI | FGP over in-process / shared memory / socket / QUIC; workers in any language |
+| Run as plain processes, Docker or k3s | `p.worker(env=)` + `fg node --runtime` | One uv lockfile per env, built once per machine from a shared uv cache (section 7) |
+| Client never materializes data | `p.get` is the only explicit exception | Client sends graphs, receives status and query results |
+| Libraries of nodes | Python packages exporting ops and graphs | Op keys follow the code and package versions each op uses |
+| Credentials | `fg.secret` | Resolved on the worker; never stored or hashed |
+| Shared clusters | `fg token`, `fg node --policy`, `fg store set` | Per-project isolation, host policies (section 6) |
+| Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
+| Run only some stages; finetune; new-data-only; batch plans | rules 3–4 + SQL | Section 9 |
+| Control what is cached | `store=` on ops and views, `job.pin`, `fg gc` | Section 4 |
+
+## 2 API
+
+The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgraph.pyi):
+
+| Object | Names |
+| --- | --- |
+| `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
+| `Project` | `table`, `view`, `worker`, `run`, `job`, `sql`, `get` |
+| `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
+| `Column` / `Value` | field access `.field` |
+| `Op` | call, `name` |
+| `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
+| `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg token create`, `fg store set` |
+| Errors | `RecipeConflict`, `VersionGone`, `PermissionDenied` |
+
+**Stability rule.**
+- Names and meanings are frozen. Changes are additive only: new keyword-only options, new
+  methods, new system-table columns.
+- Options are keyword-only, and unknown keywords are errors.
+- The FGP wire protocol and the internals in sections 6–7 may change; the storage layout is
+  frozen as the reading contract (section 8).
+
+## 3 Semantics
+
+### 3.1 Shape comes from the signature
+
+| Function | Input | Output | Shape | Calling the op gives |
+| --- | --- | --- | --- | --- |
+| `def f(x: A) -> B` | one row | `return` | 1→1 | a `Column` |
+| `def f(x: A) -> Iterator[B]` (yields) | one row | many | 1→N | a `Table`; rows get `_parent` |
+| `def f(xs: Iterable[A]) -> Iterator[B]` (yields) | a stream | many | N→M | a `Table` |
+| `def f(xs: Iterable[A]) -> B` | a stream | `return` | N→1 | a `Value` |
+| `def f(x: A, xs: Iterable[C]) -> B` | one row + a stream | `return` | 1→1 | a `Column`; the stream is read in full for each row |
+| `def f(x: A, xs: Iterable[C]) -> Iterator[B]` (yields) | one row + a stream | many | 1→N | a `Table`; the stream is read in full for each row |
+
+A function with no table input that yields is a **source**: one call produces the table.
+Sources that never end (a clock, a poller) feed continuous jobs (section 3.4). Inside a
+feedback loop, "in full" becomes "live": the stream delivers rows as they are committed
+(section 3.10).
+
+**How the parts are recognized.**
+- **Streams.** A parameter annotated `Iterator[...]` / `Iterable[...]` is a stream; for
+  unannotated functions use `stream=("examples",)`.
+- **Passes.** Each `iter()` over a stream parameter is a new pass from the start, so a
+  trainer can loop over `examples` for several epochs and over `validation` at every
+  checkpoint. A pass over a live input ends when its producer finishes (in a continuous
+  job, only the first pass streams; later passes read what was committed when they start).
+- **Generators.** Any function that yields is a generator, whatever its annotation
+  (`Generator[Y, None, R]` is the precise one). If it also returns, it gives a `Table` of
+  its yields, and `.result` is the return value.
+- **Lists.** A returned `list` is one value, never rows.
+
+**Classes** follow the same rules for `__call__`, with `__init__(**init)` run once per
+worker process. A `Value` inside `init` (e.g. a trained model) is resolved before the
+process loads, and its version enters the op key.
+
+**`async def`** works for any shape, with `concurrency=N` calls in flight per process.
+
+**Execution hints:**
+- **`batch=`**, for 1→1 ops only: the function gets lists of at most `max_items` (dynamic,
+  sorted by `cost`) and returns a list of equal length; plain arguments stay single values.
+- **`by="k"`**, for streaming ops only: all rows with the same `k` go to the same process,
+  in table order. Per-key state is then a local variable (dedup, quotas, counters).
+
+**Errors at definition time:**
+- `batch` combined with yield or stream parameters
+- `by` without a stream parameter
+- `resume=` naming a parameter without a type annotation
+- two different ops with the same `name` (wrap one class twice with distinct `name=`)
+
+**Warnings at definition time:** code the op reaches only dynamically (`getattr` with a
+computed name, `importlib.import_module`, `eval`), which its key cannot follow (section 4).
+
+**Descriptions.** An op's docstring, its dataclass field docs and SQL comments are its
+description in the catalog (`fg.ops.doc`, `fg.recipes`); there is no separate parameter.
+
+### 3.2 Arguments
+
+| Argument | Meaning |
+| --- | --- |
+| Plain value | Constant; hashed by value |
+| `Column` (also inside lists/dicts) | Per-row values; all columns of one call come from one table |
+| `Table` to a stream parameter | The table's rows, in table order |
+| `Table` to a plain parameter | Each row as one record (e.g. a `Checkpoint` rebuilt from `t.of(Checkpoint)`) |
+| `Value` / `t.result` | A single value; live if its call is listed in the job, else its committed value |
+| `fg.secret("NAME")` | Resolved on the worker; never stored, logged or hashed |
+
+**Hashing.**
+- `Path`s are hashed by content (cached per path/size/mtime).
+- Callables passed as values are hashed by their code plus constructor values. Objects that
+  need a model should be ops or `init` values, so nothing loads on the client.
+- External things must carry their version in an argument (section 4).
+
+### 3.3 Tables: IDs, order, versions, editing
+
+**IDs.**
+- Yielded records use their `key` field (default `id`) as `_id`. Records without that field
+  get `_parent:index` (1→N) or `_call:index` (streaming calls), so metrics and checkpoints
+  need no id.
+- A SQL node must select a unique `_id`; unions namespace it (`'yt:' || _id`). In SQL, `*`
+  means `_id` plus user columns, never the other system columns.
+- A duplicate `_id` is an error.
+
+**Order (`_pos`).** Every table version is an ordered sequence, and a row's position never
+depends on timing, batching or placement:
+
+| Table | Order |
+| --- | --- |
+| Literal or appended | Append order |
+| Yielded by one call | Yield order |
+| Computed column | Part of its table: same rows, same order |
+| Output of a 1→N op | Its parent's position, then index |
+| SQL with `ORDER BY` | That order |
+| Row-local SQL without `ORDER BY` | Inherits input positions; `UNION ALL` interleaves its inputs in commit order |
+| Set-based SQL without `ORDER BY` | Unspecified; add `ORDER BY` when order matters |
+
+- Readers of a stream get rows in this order. Reading the same version again gives the same
+  order, so order-dependent functions (first-come quotas, collators) are deterministic for
+  that version.
+- `UNION ALL` of independent sources is the one place where timing picks the order. Add
+  `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
+- A row that fails all its attempts is absent (recorded in `fg.errors`), and so are its
+  descendants. Retries happen in place, so a slow row delays ordered readers by up to
+  `retries × timeout` (set `timeout` on slow ops); per-row readers never wait.
+
+**Versions.**
+- Each commit of a node's output creates a new version. Versions share unchanged data:
+  storage grows with new or changed rows, not with the number of runs (section 8).
+- `t FOR VERSION AS OF '<id>'`, in a view or in `p.sql`:
+  - a finished job id: the version that job read, or for its outputs, the version when it
+    finished
+  - a call id (`fg.calls.id`): exactly the rows that call read, up to its final cursor
+  - a running job or call is an error.
+
+**Editing.**
+- Literal or empty tables are editable with `append`, `update` and `delete`, from any
+  client: a script, a notebook, a labelling app. A change is a new version. Derived nodes
+  see it in the next job, or during a job that lists the table (section 3.4).
+- Computed tables are never edited directly. Keep corrections in an editable table and
+  join them in SQL.
+
+**Yield tables.** `t.of(T)` rows are the yields that are instances of `T`, with `T`'s fields
+as columns (`dict` yields: their keys). The raw call table has `type` and a struct `value`.
+`.result` exists only on a table produced by one call.
+
+**Recipes.**
+- Assigning `t["col"] = …` defines a recipe; unnamed columns still compute when consumed.
+- Recipes are versioned. A job pins the recipe versions it was submitted with, and
+  `fg.recipes` records changes. Rows not yet computed under the current recipe read as
+  NULL, never as the old recipe's value.
+- Two running jobs may not define different recipes for the same column (`RecipeConflict`).
+
+### 3.4 What a run computes
+
+**The rule.** `p.run(*targets)` runs the nodes that produced the targets, and nothing else.
+- A node is one op, one SQL node or one `@fg.graph` call.
+- Listed nodes stream into each other.
+- A listed editable table is read live: rows appended, updated or deleted during the job
+  reach its readers.
+- Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
+  committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
+  later are not seen.
+- A `store=False` node has no committed version, so it runs as part of whichever node reads
+  it.
+- Inside each listed node, only rows/calls without a cache entry compute (section 4).
+
+**Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of
+finishing.
+- They run on the cluster, not in the client: a continuous job survives the client exiting
+  and coordinator or node restarts, and each call restarts from its last yield and recorded
+  read positions. `job.cancel()` stops it.
+- A never-ending source makes a schedule (a clock that yields a row per tick) or a sensor
+  (a poller that yields new files or events); everything listed downstream runs for each new
+  row. Views over the system tables turn the same mechanism into alerts (section 9).
+
+**Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
+- in a continuous job, a node that waits for complete input (N→1, `.result`, set-based SQL,
+  a per-row op with a stream parameter) downstream of a followed node
+- a listed node that reads a listed table's rows both directly and through an unlisted
+  per-row node; list the middle node too
+- a step placed on a host whose policy rejects it (section 6)
+
+**Example: `p.run(tts_eval)`**, where `tts_eval` evaluates each checkpoint row on the test
+set:
+1. **Plan.** Only the eval op runs. Checkpoints and the test set are unlisted, so they are
+   read at their versions committed at job start.
+2. **Keys.** For each checkpoint row: row key = hash(eval op key, checkpoint hash, test-set
+   version).
+3. **Probe.** Hits are skipped.
+4. **Run.** Misses run: new checkpoints, changed eval code or config, or a changed test set.
+5. **Empty inputs.** If there are no checkpoint rows, nothing runs and `progress` shows 0
+   input rows.
+
+### 3.5 Streaming calls
+
+One rule decides what a listed streaming call does:
+
+| Situation | Result |
+| --- | --- |
+| Same call key, finished before | Hit: nothing runs |
+| Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
+| As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
+| Anything else | A new call |
+
+- **Call key** = hash(op key, plain args, identity of each input). An unlisted input's
+  identity is its committed version; a listed input's identity is its node's key, computed
+  the same way. So the key is known before the run, and rerunning an unchanged pipeline is
+  all hits.
+- **Who continues** depends on how the function reads, not on a flag:
+
+  | Function | New input rows |
+  | --- | --- |
+  | Reads its stream once and never ends, with `resume=` (dedup, quotas, pollers, online learning) | **Continues** over the new rows |
+  | Reads several passes or stops at `steps` (epoch trainers) | **New call**: retrains on all data, so the model depends on the data, not on when it arrived |
+  | Finetune | An explicit second call from `base.result` (section 9) |
+- **Failure.** With `resume=`, the call continues from its last yield. Without it, the call
+  restarts and its yields are replaced. A streaming call that fails at the same input row
+  `retries` times records that row in `fg.errors` and skips it.
+- **Parallel streaming.**
+  - With `by=`, a worker with `count=N` runs N processes, each owning a disjoint set of keys.
+  - Without `by=`, `count=N` makes one call with N ranks (a DDP group). Rows are dealt to
+    ranks in stream order, every rank gets the same number of rows per pass, rank 0's yields
+    are the call's yields, and one cursor covers the group. Ranks get `torch.distributed`
+    env vars. If the group stops making progress, the whole group restarts from its last
+    yield.
+
+### 3.6 Grouping nodes: `@fg.graph`
+
+- **Calling.** A decorated function wiring nodes is called like an op. It returns a
+  `Column`, `Table`, `Value`, or a dict/tuple of them.
+- **Stages.** Running any output of a graph call runs every node inside it, which makes a
+  graph the natural unit for pipeline stages.
+- **No hidden columns.** It may create and name its own tables and columns, but never adds
+  columns to tables passed in; the caller names its outputs.
+- **Identity.** It is one named node in lineage. Its version is the hash of its inner keys.
+- **Fused.** `p.worker(..., ops=[g])` runs the whole graph in each process of that worker,
+  handing data between steps in memory. Fusion is placement only: what is stored and cached
+  is the same as unfused. All inner ops must work in that one `env`.
+
+### 3.7 SQL
+
+- **Any SQL** in the DataFusion dialect is allowed in `p.view`, plus `FOR VERSION AS OF`
+  and UDFs. A view is a node like any op: stored, cached and versioned. With `store=False`,
+  it is recomputed when read.
+- **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
+  `fg.logs`, …), which stream in continuous jobs like any table; and external Iceberg,
+  Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
+  8812`), read through DataFusion table providers with the snapshot id as their version.
+- **Streams:** filter, project, `UNION ALL`, joins on `_id` / `_parent`, and joins whose
+  other side is read at a fixed version (an unlisted input, an unlisted editable table, an
+  external snapshot, or `FOR VERSION AS OF`), which are lookups.
+  `NOT IN (SELECT _id FROM t FOR VERSION AS OF …)` is such a lookup.
+- **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, window functions, `ORDER BY`, and
+  joins of two live inputs. This is rule 5: correct either way, only the start time
+  differs. For per-key logic that must stream, use a streaming function with `by=`, and
+  have it yield whole rows instead of joining its output back.
+- **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
+- **Time and unversioned reads.** A view using `now()`, or reading an external table
+  without a snapshot, is not reproducible; it must be `store=False`.
+- **Other engines** (e.g. ClickHouse) run through a plain op that yields rows. The query's
+  data version must be one of its arguments (section 4).
+
+### 3.8 Workers
+
+- Workers are defined in code with `p.worker`, and clusters differ only by host labels.
+- Ops on no worker run on the implicit CPU `default` worker.
+- `ops=` may name ops created inside a graph by their `name`; unknown names are an error at
+  `p.run`.
+- **`env=`** names how a worker's Python environment is made:
+  - a directory with `pyproject.toml` and `uv.lock`, relative to the client project: a uv
+    environment holding third-party packages only (project code travels in the code bundle),
+    the usual case
+  - `"docker://<image>@sha256:…"`: a ready-made image, for system dependencies uv cannot
+    install
+  - `None`: the client project's own lockfile
+
+  The same `env` runs as a plain process, a Docker container or a k3s pod, chosen per
+  machine (section 7), and gives the same keys in all three.
+- An op whose workers resolve different versions of the packages it imports is an error
+  (its key would depend on routing).
+- A worker is any process speaking FGP (section 6), so ops can be written in other
+  languages; their reached code and dependency versions enter the op key as for Python.
+
+### 3.9 The client and tests
+
+- Defining nodes and workers runs nothing.
+- The client never holds table data. It sends graphs and receives status, logs and `p.sql`
+  results, streamed, with blobs as hashes.
+- `p.get` is the explicit way to bring a value (and its files) to the client.
+- `limit=N` caps rows from each listed source, for dev runs; what it computes is reused by
+  the full run.
+- **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
+  coordinator, node runtime and workers in-process (direct-call transport) with the same
+  semantics, so pipelines are tested under pytest on the code path production uses.
+
+### 3.10 Feedback loops
+
+Some pipelines feed a node's output back into an earlier node: RL players read the newest
+policy that the trainer, downstream of them, yields; self-play; active learning; agents.
+
+**Writing one.** Declare a table by name, read it, and fill it later with the same name:
+
+```python
+ckpts = p.table("policy_ckpts")                                   # declared, no source
+episodes = p.table("episodes", player(players, checkpoints=ckpts, ...))
+run = trainer(batcher(episodes, size=256), ...)
+p.table("policy_ckpts", run.of(Checkpoint))                       # fills it: closes the loop
+```
+
+A table declared without a source is editable until a source is assigned; then it is that
+node's output. A loop needs no other syntax, and a loop written through SQL names is the
+same thing.
+
+**Rules.** The nodes on a loop are one node:
+- **Run.** Listing any node of a loop runs the whole loop. Inside it, stream reads are live,
+  including the stream parameter of a per-row op.
+- **End.** The loop ends when every call in it that returns has returned (e.g. the trainer
+  at `steps`); calls that never return (players) are then cancelled. In a continuous job it
+  runs until cancelled.
+- **Cache.** The loop has one key: hash(its op keys and args, identities of its inputs from
+  outside the loop). Same key and finished: a hit. Otherwise it runs. Nothing inside a loop
+  is cached across runs on its own.
+- **Resume.** Committed rows stay. Each streaming call resumes by its own `resume=` (a
+  trainer from its last checkpoint and read position, re-reading rows committed after it);
+  calls without `resume=` restart.
+- **Determinism.** What a node inside read and when depends on timing. It is recorded
+  (`_cursor`, plus whatever the function yields, e.g. the policy step of each episode), not
+  predicted.
+- **Rejected when planned:** a node inside a loop that waits for complete input from the
+  loop (N→1, `.result`, set-based SQL); it would wait forever.
+
+## 4 Cache contract
+
+**Keys.** Caching is per cell: one entry per computed column per row.
+- **Op key** = hash(the code the op reaches, the versions of the packages that code
+  imports, `init` values, plain args, the options that change results). An op's version is
+  never written by hand: it changes exactly when its code or packages do.
+  - **Code the op reaches.** Starting from the function, or the whole body of a class, the
+    client follows every global name it uses, including imports inside functions:
+    functions and classes of the project and local libraries are followed recursively;
+    module-level constants are hashed by value (a dict of functions is followed into each
+    function); closures, defaults and decorators are followed the same way. Each piece is
+    hashed as normalized syntax, so comments, docstrings and formatting do not count.
+    Editing code no op reaches changes no key.
+  - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
+    the package; its version comes from the env's `uv.lock`. Unrelated packages, system
+    libraries, drivers and CUDA are not in the key; their effect on numerics is treated like
+    other non-determinism (below). A tool whose version changes results is an argument
+    (validity rule 1).
+  - **Options.** `key=`, `stream=` and the function's shape change results and are in the
+    key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `store`,
+    `retries`, `timeout`, workers, fusion) are not (rule 5).
+  - Secrets contribute only their name. A graph's key is the hash of its inner keys.
+  - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed),
+    so comparing two versions of an op shows which function or package changed.
+- **Per-row nodes:** cell key = hash(op key, the values this op reads from the row, the
+  version of each stream parameter). It does not depend on which table or view the row was
+  read through, so a cell computed on a view of a slice is a hit for the full table.
+- **Streaming and set-based nodes:** call key (section 3.5).
+
+**How changes propagate:**
+
+| Node kind | New input rows | Changed or deleted input rows |
+| --- | --- | --- |
+| Per-row op | Only new rows compute; old rows hit | Only those rows recompute (or disappear) |
+| Row-local SQL | Only new rows flow | Only those `_id`s flow again. When the fixed-version side of a lookup join gets a new version, the runtime diffs the two versions and re-joins only the changed `_id`s |
+| Set-based SQL | Recomputes over all rows; new rows can change old results, so this is correct, not waste | Recomputes |
+| Downstream of any recomputed node | Rows whose values are unchanged hit (early cutoff) | Same |
+| Streaming function | Continue, rewind or new call (section 3.5): dedup and quotas continue; a listed trainer retrains, an unlisted one is reused | Rewind to the first changed row it had read |
+
+**Validity rules:**
+1. **External things carry their version in an argument.** That includes hub model
+   revisions, dataset revisions, external table snapshots and versioned table names like
+   `default.tts2_pool_v1`, scrape snapshot dates, the version of a system tool whose output
+   matters (e.g. `espeak-ng`), and data files code reads (passed as `Path`s, hashed by
+   content). Fieldgraph cannot see changes behind
+   a name. Unversioned external inputs must use `store=False` or `refresh=`.
+2. **Package versions are part of the op key; system libraries are not** (see packages
+   above).
+3. **Deletes and updates propagate.** A version of a derived table contains only rows whose
+   inputs exist in the versions it read. Per-row outputs of deleted rows disappear,
+   set-based nodes recompute, and streaming calls rewind (section 3.5). Physically erasing
+   old versions (e.g. a takedown) is `fg gc` once no pinned job references them.
+4. **Order is part of the data** (section 3.3), so order-dependent functions give the same
+   result for the same input version.
+
+**Non-deterministic ops** (LLM sampling, GPU kernels, scraping; batch padding can also
+change GPU numerics): the cache records what ran; it does not prove a rerun would match.
+Use `refresh=[op]` or change an argument.
+
+**Controlling what is stored:**
+
+| You want | Control |
+| --- | --- |
+| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it |
+| Recompute despite the cache | `p.run(..., refresh=[op])` |
+| Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
+| Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
+| Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
+
+A trainer with `store=False` saves no metrics or checkpoints and cannot resume, so keep the
+default for trainers. Job records, errors, logs and read positions are always kept; they
+are per job and per call, not per row.
+
+## 5 Resume (training without training features)
+
+- **Generic resume.** On retry, continuation or rewind, a generator is called again with the
+  same arguments, except:
+  - the argument named by `resume=` is replaced by its last yielded value of that
+    argument's annotated type
+  - stream arguments restart at the read positions recorded with that yield
+
+  This resumes a trainer from its last checkpoint, a crawler or poller from its last page,
+  or a dedup from its last yielded state.
+- **Rows read but not used yet** (a shuffle buffer) are the function's own state: keep them
+  in the yielded checkpoint, or they are skipped on resume.
+- **Evaluating as you go.** Evaluating every checkpoint is a column on `t.of(Checkpoint)`,
+  and plotting loss is a `SELECT` over `t.of(Metric)`.
+- **Untracked state.** The runtime never looks inside yielded files.
+
+## 6 Processes and protocol (internal)
+
+**Everything is a process speaking FGP** (fieldgraph protocol):
+- the coordinator (the only central server, control only)
+- one node runtime per machine
+- worker processes defined with `p.worker`, in Python or any language with an FGP SDK
+- clients
+
+**Messages.** Small control messages plus Arrow IPC record batches:
+
+| Message | Direction | Contents |
+| --- | --- | --- |
+| `Hello` | both | process id, role, project, worker name, ops served, language, resources, transports, host id |
+| `Assign` | node → worker | op key, code bundle hash and entry point, `init` args, batch policy, for each op it serves |
+| `Batch` / `Result` | node ↔ worker | Arrow batch of input columns (blobs as hashes) / outputs or per-row errors |
+| `Read` / `Rows` | worker ↔ node | stream arguments: next rows from a position |
+| `Yield` / `Return` | worker → node | one yielded value / the final value |
+| `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
+| `Log` | worker → node | stdout/stderr lines |
+| `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
+| `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
+
+**Transports.** Each connection picks the fastest transport both sides support, at `Hello`.
+Messages and semantics are identical on all of them. v1 has three:
+
+| Peers | Transport |
+| --- | --- |
+| Same process (SQL, keyed routing, commits in the node runtime; fused graph steps; test mode) | Direct call |
+| Same machine | Shared-memory arena of Arrow buffers, pinned for GPU copies; queues pass handles. Fallback: Unix socket |
+| Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU later) |
+
+**Code moves as a blob.** The client packs the project's own code (`uv build`) into a
+content-addressed bundle; workers fetch it by hash like any blob, so the same code runs in
+every deployment mode. In test mode and on the client's own machine, workers import from
+the working directory.
+
+**Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
+its local disk cache, then the peer that announced it, then the object store. A worker on
+the same machine gets a file path, and nothing is copied.
+
+**Routing.** A batch goes to a worker serving its op on the same machine first, else the
+least-loaded remote one. Only the op's input columns travel.
+
+**Failure.** A dropped connection is a dead peer. Unacknowledged batches are re-sent, and
+idempotent commits by row key absorb duplicates.
+
+**Security and tenancy.** A local project needs none of this; a shared cluster uses all of
+it.
+- **Tokens** (`fg token create`): a project token defines, runs and queries one project; a
+  node token joins one project with a host label; an operator node token serves any project
+  within its host policy. Clients read theirs from `FG_TOKEN` or
+  `~/.fieldgraph/credentials`.
+- **TLS** on every TCP connection; nodes use mutual TLS bound to their token.
+- **The project is the boundary.** Every message carries its project; `p.sql`, `p.get`,
+  system tables, blob fetches and logs see only the caller's project, else
+  `PermissionDenied`. Each project has its own store, cache, secrets, disk-cache directory
+  and worker processes; processes are never shared across projects.
+- **Host policies.** `fg node --policy <file>` lists the op names, op keys and envs a host
+  accepts; on such hosts code comes from the node's own env, never from a client's bundle. Each step runs only on a host that
+  accepts it. A `store=False` step or fused graph whose reader's host rejects it runs on an
+  accepting host and streams to the reader; if no host accepts it, planning fails.
+- **Store credentials.** A project's store is the operator's bucket or the client's own
+  (`fg store set` registers a role); short-lived credentials come with each lease.
+
+## 7 Execution
+
+Built in two layers. v1 is small and is what the semantics are tested against. Scale-out
+changes only how v1 is laid out across machines, never what a user sees.
+
+**v1: one coordinator, one commit sequence.**
+- **Coordinator** (Rust, Postgres; SQLite locally) knows projects, tables, recipes, op keys,
+  versions, jobs, calls, leases and processes. It stores nothing per row. Every commit gets
+  the next number in one sequence; a version is a commit number. It keeps continuous jobs
+  running: after a restart it re-leases their calls from the recorded positions.
+- **Node runtime** (Rust, one per machine) runs each node as a pipeline with bounded
+  queues: read → probe cache → queue misses → `Batch` to a worker → `Result` → commit.
+  - **Buffering between steps.** A stored output is its own buffer: the producer commits
+    at full speed and each reader reads the committed table at its own pace, so a fast
+    download runs ahead of a slow trainer on disk, not in RAM. A `store=False` output
+    goes through a bounded in-memory queue (rows and bytes); when it is full the sender
+    blocks, and the stall travels upstream until it reaches a stored step.
+  - **Bounded resources.** Every in-memory queue is bounded; a worker gets its next
+    `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
+    waiting for upload are bounded, so a slow object store blocks the producer; the disk
+    cache evicts committed blobs. Storage of stored outputs is not bounded: it is the
+    data you asked to keep.
+  - **Order.** Workers finish out of order; results are committed as they finish, with
+    their position stored. Only ordered readers sort, at delivery, through a reorder
+    buffer that spills to disk.
+  - **Dynamic batching** (1→1 ops with `batch`): one queue per op per machine; it takes a
+    window of pending rows, sorts by `cost`, and packs up to `max_items` / `max_cost` /
+    `max_wait_ms`. A batch that runs out of GPU memory is split in half and retried; a row
+    too big on its own runs alone.
+  - **`store=False` values** read by several consumers are computed once per job per
+    machine.
+  - **Workers.** It starts the defined workers for its host, in the machine's deployment
+    mode, and restarts crashed ones.
+  - **Commits** every ~10 s or 64 MB per node: outputs, cache entries and read positions in
+    Lance. A commit is durable only after every blob it references is in the object store.
+    Commits are idempotent by row key, so execution is at-least-once but results are
+    exactly-once. Ops slower than the commit interval (paid APIs, LLM calls) commit each
+    row as it finishes, so a crash repeats at most the rows in flight.
+- **Cache probe** is a merge of input rows against cache entries in position order; nothing
+  is loaded into a hash table.
+- **`by=` routing** is hash(key) mod `count`; state is per process. Changing `count` of a
+  `by=` op recomputes it from scratch (cost, not result).
+
+**Deployment modes.** A machine's node runtime launches workers in one of three modes
+(`fg node --runtime …`); a cluster can mix them, and pipeline code never changes:
+
+| Mode | A worker is | uv cache and envs | Shared memory |
+| --- | --- | --- | --- |
+| `process` | a subprocess in its own cgroup | host directories | native `/dev/shm` |
+| `docker` | a container from a small base image (Python, CUDA runtime), `--gpus` | host directories mounted | `--ipc=host` and the node socket mounted |
+| `k3s` (any Kubernetes) | a pod on the same machine, started by the node runtime through the API; the node runtime is a DaemonSet | `hostPath` volumes | `hostIPC` and the node socket on a `hostPath` |
+
+- **Environments are built once per machine per lockfile.** `uv sync --frozen` builds
+  `/var/cache/fg/envs/<hash of uv.lock and Python version>` from the machine's uv cache
+  `/var/cache/fg/uv`. uv hard-links packages from the cache, so ten envs with `torch` store
+  it once, and every job and worker on the machine shares each env. Concurrent builds wait
+  for the first.
+- **One cache per machine**, not on a network filesystem (hard links do not cross
+  filesystems). Cold machines warm faster from a package mirror. Projects with private
+  packages use their own cache directory (section 6).
+- `docker://` envs run as images in `docker` and `k3s` mode, and are unpacked in `process`
+  mode.
+- The coordinator runs as a process or a Deployment, with Postgres.
+
+**Scale-out (10–100 machines), each invisible to the API:**
+- **Partitions.** Rows are assigned to P partitions (fixed per project, default 1024) by
+  hash of their root `_id`; descendants follow their `_parent`. The coordinator leases
+  partitions to nodes, and overloaded nodes hand some off.
+- **Per-machine commit logs.** Each machine writes one log per ~10 s for all its partitions,
+  with a footer index for ranged reads; large Lance files are built from the logs in the
+  background. About 10 object-store writes/s for 100 machines.
+- **Fencing.** Every log and commit carries its lease generation; the coordinator rejects
+  stale ones, and readers find logs only through the coordinator.
+- **Blob packs.** Small blobs are packed into one file per commit and partition.
+- **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
+- **`by=` buckets.** Keys hash to 4096 fixed buckets with per-bucket state, so a bucket can
+  move to another process. A single hot key is still one process.
+- **Coordinator outage.** Lease clocks pause while it is down; logs are self-describing, so
+  it can rebuild its records from them.
+
+**Scale check, 1B rows.**
+- Cache entries: ~30B over all ops, ~1–2 TB of keys, stored with the outputs and probed by
+  merge, never held in RAM.
+- Coordinator: about 10 commits/s, none per row. `fg.calls` for 1→N ops is per parent row,
+  so it lives in Lance like `fg.logs` and `fg.errors`.
+- Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,
+  which fits 25 GbE.
+
+## 8 Storage
+
+| Thing | Where |
+| --- | --- |
+| Tables, columns, cache, yields, read positions | Lance datasets under `store` |
+| Computed columns | Fragments aligned with their table's fragments: same rows, same order, so reading a table with its columns is a sequential scan |
+| Stored views | Row references as position ranges, which survive compaction. Views read by trainers or many times are materialized as columns |
+| Versions | A commit number; unchanged fragments are shared |
+| Files (audio, checkpoints, large yielded state) | Content-addressed `store/blobs/<blake3>` plus node disk caches |
+| Catalog | Postgres (SQLite when local) |
+| `fg.calls`, `fg.logs`, `fg.errors` | Lance tables; each distinct traceback stored once |
+| Secrets | Coordinator secret store (`fg secret set`) or worker environment |
+| SQL | DataFusion: views and `p.sql`; dataclasses as structs, `Path`s as content hashes |
+
+**Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
+rows rewrites only their fragments. Recomputing a column stores one new copy of that
+column, kept until GC. Blobs are never duplicated.
+
+**Reading contract.** Stored results are readable without Fieldgraph, and the layout is
+frozen and versioned like the API:
+- Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
+  files in the same fragments.
+- Each commit is a Lance version; job and call ids are Lance tags, so
+  `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
+- System columns `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor` have fixed types;
+  internal columns (cache keys) are named `__fg_*` and are ignored by readers.
+- Dataclasses are Arrow structs; file fields hold a blob hash, the bytes are at
+  `store/blobs/<hash>`.
+- `store/_fieldgraph.json` names the contract and Lance format versions; changes are
+  additive.
+- Only Fieldgraph writes. Stored views are position references, readable through `p.sql`;
+  a view outside tools need is materialized with `p.table`. With per-machine logs
+  (section 7), outside readers see compacted versions.
+
+**Retention.** GC keeps the latest version, versions within the retention window, and the
+versions pinned jobs read or wrote. Reading a version GC removed is an error naming the job
+(`VersionGone`), never silently another version.
+
+## 9 Use cases (acceptance: each uses only the rules above)
+
+**Data and training.**
+
+| Use case | How |
+| --- | --- |
+| a) New audio: process, then train | `p.run(recordings, parts, tts["train"], tts_model)`. Only new rows are processed; `tts_train` changed, so training is a new call on all data |
+| b) Changed TTS config | `p.run(tts_model)`. Only training runs, on committed data |
+| c) b, ignoring someone's new audio | `p.run(tts_model)` if their audio is not in `tts_train` yet. If it is, train on a view `tts_train FOR VERSION AS OF '<job>'` pinned to the version you want |
+| Evaluate checkpoints | `p.run(tts_ckpts.eval)` (section 3.4) |
+| Finetune from a model | A second training call with `initial_checkpoint=base.result`; `base` unlisted, so it's reused |
+| Finetune on rows the base never saw | SQL view below, then train on it |
+| Audio added after a date | `WHERE _job IN (SELECT id FROM fg.jobs WHERE finished > :since)`: a row's `_job` is the job that committed it |
+| Compute a slice first (backfill) | The column on a view of the slice (`recent["asr"] = asr(recent.audio)`); cell keys do not depend on the table, so the full table later hits those rows |
+| Batch plan, then stream it into training | A SQL node or external-SQL op yields plan rows in batch order (one row per sample with `batch_idx`). Per-row `fetch` and `decode` keep that order; a `collate` streaming op (no `by=`, `count=1`) groups consecutive rows by `batch_idx`; the trainer reads batches. Store the plan (`store=True`) or recompute it (`store=False`) |
+| Dedup and quotas while streaming | Streaming functions with `by=` and `resume=` that yield whole rows; they continue over new rows and rewind on edits |
+| Full pipeline | List every stage in one `p.run`; they stream end to end |
+| Async RL: players use the newest policy, the trainer streams their episodes | A feedback loop (section 3.10); see [rl.py](../examples/speech/rl.py) |
+| Co-training A and B | Slow feedback: alternating rounds unrolled in Python, `a = train_A(a, b).result; b = train_B(a, b).result`, each round cached. Step-level: one trainer holding both models, or a feedback loop |
+
+Rows the base model never read (`:base_call` is the base training call, from `fg.calls`):
+
+```sql
+SELECT * FROM tts_train
+WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
+```
+
+**Automation and operations** (continuous jobs, section 3.4).
+
+| Use case | How |
+| --- | --- |
+| Schedule | A source that yields a row per tick (`clock(every="1h")`); nodes reading it run once per tick |
+| Sensor (new files, API events) | A source that polls and yields new items, with `resume=` holding what it has seen |
+| Alert | A view over `fg.errors` / `fg.jobs` read by an op that posts the message |
+| Freshness | A `store=False` view joining a table's `_job` to `fg.jobs.finished` and comparing the newest with `now()`, alerted like above |
+| Cost report | A view summing `fg.calls.gpu_seconds` by op and job |
+| Read results from other tools | DuckDB, Polars, pandas or Spark open the Lance datasets (reading contract, section 8) |
+| Warehouse data as input | A view over an Iceberg/Delta/Parquet snapshot (section 3.7) |
+
+**Quality and people.**
+
+| Use case | How |
+| --- | --- |
+| Row checks | A column (`parts["ok"] = check(...)`); the next view filters `WHERE ok` |
+| Blocking check (gate) | An N→1 op that raises if a dataset fails (e.g. > 5% bad rows); the trainer takes its Value as an argument, so it never starts on a failed dataset |
+| Human labelling | Candidates view → review-queue view → an editable `reviews` table written by the labelling app → a dataset view joining it. List `reviews` to read labels live (section 3.4) |
+| Test a pipeline | Test mode (section 3.9) with `limit=`; the same code runs in production |
+| Train for others on your GPUs | A shared cluster: per-project tokens, the client's store, host policies that accept only your ops (section 6) |
+
+## 10 Deliberately left out, and known limits
+
+Left out:
+- An HTTP API and a UI (both are built over `p.sql` and the system tables).
+- Schedule, sensor, check and partition objects (sources, continuous jobs, columns and views
+  cover them).
+- Roles within a project; the project is the unit of access.
+- A custom bandwidth scheduler, global cross-partition transactions, Merkle snapshot trees.
+- Explode, group, snapshot and latest primitives; `p.lineage` and `p.sql(at=)` (SQL covers
+  them).
+- Special training, metric or checkpoint types.
+- Incremental `GROUP BY` / `DISTINCT` (use a `by=` streaming function).
+- Auto-scaling replicas; `count` is what you define.
+
+Known limits (each explained where it is defined): timing-dependent order across a
+`UNION ALL` of live sources and in reads of live inputs (3.3, rule 5); epoch trainers
+retrain on new data, online trainers continue (3.5); a feedback loop is timing-dependent
+and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
+inputs wait, and set-based SQL waits for complete inputs and recomputes in full when one
+changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
+using `now()` or unversioned external reads are not stored (3.7); code reached only
+dynamically is invisible to keys (4); execution is at-least-once, so external side effects
+of the rows in flight can repeat after a crash: pass `_id` as an idempotency key or record
+sent effects in an editable table (7); outside readers see compacted versions only (8); the
+ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
+
+## 11 Library (`examples/speech/library/`)
+
+The speech library is framework-free (no `fieldgraph` import) and follows this design; its tests run
+on CPU (`tests/`).
+
+- **Models load once:** classes with `__init__(model, ...)` and a batched `__call__`:
+  `asr.Transcriber`, `audio.Diarizer`, `audio.Denoiser`, `quality.MOS`, `quality.Classifier`
+  (a trained `Checkpoint` or a `Model`), `prompts.Processor`, `g2p.Phonemizer`,
+  `g2p.AlignmentReward`. The batched parameter is named after its column (`audio`, `text`).
+- **Row producers yield:** `sources.search`, `channel_videos`, `wikipedia`, `hf_rows`
+  (raw HF rows, every column, streaming), `hf_emotions`, `audio.cut`.
+- **Trainers stream and yield** (`learning.fit`): iterables read once per pass through a
+  shuffle buffer; yield `Metric`/`Checkpoint`, return the final `Checkpoint`. Resume state
+  holds the buffer, pass and rows read; the caller hands the stream back positioned (a
+  runtime does; `learning.Resumed` does it for a list). The resume identity covers
+  objective, seed and optimizer settings, not data. DDP from env vars; rank 0 yields.
+  `learning.drain` runs a trainer from plain Python.
+- **Quota:** `training.speaker_budget(rows, column, max_seconds, used: Used | None)` yields
+  admitted rows (dicts) and `Used` totals every 1000 rows; run `by` the column.
+- **Classifier training:** `audio.prosody` gives F0/energy/spectral features;
+  `quality.train_voice` (age, gender, a hashed speaker head for timbre) and
+  `quality.train_style` (emotion) train a small network on them; `Classifier` serves it
+  with the same features. Label names and aliases are fixed in the initial checkpoint's
+  config, since a streaming trainer cannot scan for them.
+- **Other:** `sources.hf_recording` (common format plus `extra` as strings), `asr.features`
+  (Whisper log-mel `.npy`, read by `training.asr`), `training.export_asr` (transformers or
+  CTranslate2), `files.materialize` (Hub revisions pinned for every backend).
+- **Not run here:** GPU backends (NeMo, faster-whisper, pyannote, DeepFilterNet, NISQA,
+  vox, CTranslate2), Hub/YouTube downloads and DDP need their environments.
+
+## 12 Build order
+
+1. **v1 on one machine, in test mode first.** FGP with direct-call and shared-memory
+   transports, a Python worker in `process` mode with uv envs, reached-code op keys, per-row and yielding ops, row-local SQL, per-cell cache,
+   versions, commits and read positions, `table`, `view`, `run`, `sql`, `get`, system
+   tables as SQL inputs, the reading contract.
+   Test: rerun → 0 recomputed rows; model swap → only its dependents; kill -9 a worker or
+   the node → resume with no duplicates; `FOR VERSION AS OF` returns a past version; DuckDB
+   reads a table at a job tag.
+2. **Streaming calls** (continue, rewind, passes, DDP groups), set-based SQL, lookup diffs,
+   classes, batching, async, resume, continuous jobs, `@fg.graph` and fusion, secrets, on
+   one GPU box. Measure GPU utilization, shared-memory throughput, and the time for the
+   first row to reach training.
+3. **Scale-out**: `docker` and `k3s` modes, TCP with TLS, partitions, per-machine logs, fencing, `by=` buckets,
+   tokens and host policies, external snapshots, across 3–5 machines. Measure network bytes
+   per audio hour.
+4. **Scale tests** at 100M then 1B synthetic rows on 10–100 nodes. Measure coordinator
+   load, object-store requests/s, cache probe throughput, version growth, recovery time,
+   one slow node, a hot `by=` key, and one delete under a running dedup.
