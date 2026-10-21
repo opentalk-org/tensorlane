@@ -7,14 +7,13 @@ they produce go to FG_SPEECH_FILES.
 
 import hashlib
 import os
+from collections.abc import Iterable, Iterator
 from pathlib import Path
-from typing import Iterable, Iterator
 
 from library.types import (
     Audio,
     Checkpoint,
     Evaluation,
-    LabeledVoice,
     Labels,
     Metric,
     Model,
