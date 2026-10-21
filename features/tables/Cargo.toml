@@ -11,6 +11,8 @@ fg-catalog.workspace = true
 arrow.workspace = true
 futures.workspace = true
 lance.workspace = true
+lance-index.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 

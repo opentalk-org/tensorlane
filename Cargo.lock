@@ -2449,6 +2449,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "fg-benches"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "fg-batching",
+ "fg-cache",
+ "fg-catalog",
+ "fg-core",
+ "fg-store",
+ "fg-tables",
+ "fg-testing",
+ "futures",
+ "lance",
+ "tokio",
+]
+
+[[package]]
 name = "fg-cache"
 version = "0.1.0"
 dependencies = [
@@ -2669,6 +2686,8 @@ dependencies = [
  "fg-testing",
  "futures",
  "lance",
+ "lance-index",
+ "serde_json",
  "tokio",
  "tracing",
 ]

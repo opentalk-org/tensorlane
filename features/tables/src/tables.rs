@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{RecordBatch, RecordBatchIterator};
+use arrow::array::{Array, AsArray, RecordBatch, RecordBatchIterator, UInt32Array};
+use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use fg_core::{Error, Result};
 use fg_store::Store;
@@ -9,9 +10,22 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::dataset::refs::Ref;
-use lance::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
+use lance::dataset::{
+    MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
+};
+use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::ScalarIndexParams;
 
 use crate::schema::align_to_schema;
+
+/// Name of the scalar index over `_id`.
+pub const ID_INDEX: &str = "__fg_id_idx";
+/// Tables smaller than this are scanned; from here on `_id` is indexed.
+const ID_INDEX_MIN_ROWS: usize = 50_000;
+/// Ids per `IN (...)` probe.
+const PROBE_CHUNK: usize = 4096;
 
 /// New values of one computed column: a batch of `_id`, the column, and its internal
 /// `__fg_key_<c>` / `__fg_recipe_<c>` columns.
@@ -191,24 +205,89 @@ impl Tables {
                     .iter()
                     .map(|b| align_to_schema(&drop_null_columns(b), &schema))
                     .collect::<Result<Vec<_>>>()?;
-                if merge {
-                    let ds = Arc::new(ds);
-                    let mut builder =
-                        MergeInsertBuilder::try_new(ds, vec!["_id".to_string()]).map_err(lerr)?;
-                    builder
-                        .when_matched(WhenMatched::UpdateAll)
-                        .when_not_matched(WhenNotMatched::InsertAll);
-                    let job = builder.try_build().map_err(lerr)?;
-                    let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
-                    let (ds, _) = job.execute_reader(reader).await.map_err(lerr)?;
-                    Ok(Some(ds.version().version))
+                let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
+                let version = if merge {
+                    self.merge_rows(table, ds, batch).await?
                 } else {
-                    let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
+                    let reader = RecordBatchIterator::new([Ok(batch)], schema);
                     ds.append(reader, None).await.map_err(lerr)?;
-                    Ok(Some(ds.version().version))
-                }
+                    ds.version().version
+                };
+                self.maintain_id_index(table).await?;
+                Ok(Some(version))
             }
         }
+    }
+
+    /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Finding
+    /// which is which probes the `_id` index, never a join over the whole table.
+    async fn merge_rows(&self, table: &str, mut ds: Dataset, batch: RecordBatch) -> Result<u64> {
+        let batch = dedupe_rows(table, &batch)?;
+        let existing = existing_rows(&ds, &batch).await?;
+        check_duplicates(table, &batch, &existing)?;
+        let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
+        let (new, old): (Vec<u32>, Vec<u32>) = (0..batch.num_rows() as u32)
+            .partition(|i| !existing.contains_key(ids.value(*i as usize)));
+        let schema = batch.schema();
+        if !new.is_empty() {
+            let rows = take_rows(&batch, &new)?;
+            ds.append(RecordBatchIterator::new([Ok(rows)], schema.clone()), None)
+                .await
+                .map_err(lerr)?;
+        }
+        if old.is_empty() {
+            return Ok(ds.version().version);
+        }
+        let rows = take_rows(&batch, &old)?;
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
+        builder
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll);
+        let job = builder.try_build().map_err(lerr)?;
+        let (ds, _) = job
+            .execute_reader(RecordBatchIterator::new([Ok(rows)], schema))
+            .await
+            .map_err(lerr)?;
+        Ok(ds.version().version)
+    }
+
+    /// Index `_id` once a table is large enough for scans to cost more than the index, and
+    /// fold rows appended since into it; lookups, merges and probes then read the index.
+    async fn maintain_id_index(&self, table: &str) -> Result<()> {
+        let Some(mut ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        let indexed = ds
+            .load_indices()
+            .await
+            .map_err(lerr)?
+            .iter()
+            .any(|i| i.name == ID_INDEX);
+        if !indexed {
+            if ds.count_rows(None).await.map_err(lerr)? < ID_INDEX_MIN_ROWS {
+                return Ok(());
+            }
+            ds.create_index(
+                &["_id"],
+                IndexType::BTree,
+                Some(ID_INDEX.to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .map_err(lerr)?;
+            return Ok(());
+        }
+        let stats: serde_json::Value =
+            serde_json::from_str(&ds.index_statistics(ID_INDEX).await.map_err(lerr)?)
+                .map_err(Error::storage)?;
+        if stats["num_unindexed_rows"].as_u64().unwrap_or(0) >= ID_INDEX_MIN_ROWS as u64 {
+            ds.optimize_indices(&OptimizeOptions::default())
+                .await
+                .map_err(lerr)?;
+        }
+        Ok(())
     }
 
     /// Write computed cells of existing rows (a partial-schema update by `_id`; rows that do
@@ -246,12 +325,15 @@ impl Tables {
                 })
                 .collect::<Result<_>>()?;
             let schema = Arc::new(Schema::new(fields));
-            let aligned = align_to_schema(&batch, &schema)?;
+            let aligned = align_to_schema(&last_per_id(&batch)?, &schema)?;
             let mut builder =
                 MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
+            // New data files for these columns in the fragments that hold the rows (design §8):
+            // rows never move, so a table read with its computed columns stays sequential.
             builder
                 .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::DoNothing);
+                .when_not_matched(WhenNotMatched::DoNothing)
+                .write_mode(MergeInsertWriteMode::RewriteColumns);
             let job = builder.try_build().map_err(lerr)?;
             let reader = RecordBatchIterator::new([Ok(aligned)], schema);
             let (next, _) = job.execute_reader(reader).await.map_err(lerr)?;
@@ -399,6 +481,130 @@ impl Tables {
         sc.batch_size(batch_rows);
         sc.try_into_stream().await.map_err(lerr)
     }
+}
+
+fn take_rows(b: &RecordBatch, rows: &[u32]) -> Result<RecordBatch> {
+    arrow::compute::take_record_batch(b, &UInt32Array::from(rows.to_vec())).map_err(Error::storage)
+}
+
+/// `_pos` of a row as a list of positions.
+fn pos_of(b: &RecordBatch, i: usize) -> Option<Vec<u64>> {
+    let p = b.column_by_name("_pos")?.as_list::<i32>();
+    let v = p.value(i);
+    let v = v.as_primitive::<arrow::datatypes::UInt64Type>();
+    Some(v.values().to_vec())
+}
+
+fn job_of(b: &RecordBatch, i: usize) -> Option<String> {
+    let j = b.column_by_name("_job")?.as_string::<i32>();
+    (!j.is_null(i)).then(|| j.value(i).to_string())
+}
+
+/// One row per `_id` in a write. The same `_id` at the same `_pos` is a retry (the later
+/// row wins); at another `_pos`, written by the same job, it is a duplicate `_id`.
+fn dedupe_rows(table: &str, b: &RecordBatch) -> Result<RecordBatch> {
+    let ids = b.column_by_name("_id").unwrap().as_string::<i32>();
+    let mut last: HashMap<&str, u32> = HashMap::with_capacity(ids.len());
+    for i in 0..ids.len() {
+        if let Some(prev) = last.insert(ids.value(i), i as u32) {
+            let (p, q) = (prev as usize, i);
+            if job_of(b, p).is_some()
+                && job_of(b, p) == job_of(b, q)
+                && pos_of(b, p) != pos_of(b, q)
+            {
+                return Err(Error::Definition(format!(
+                    "duplicate _id {:?} in {table}",
+                    ids.value(i)
+                )));
+            }
+        }
+    }
+    if last.len() == ids.len() {
+        return Ok(b.clone());
+    }
+    let mut keep: Vec<u32> = last.into_values().collect();
+    keep.sort_unstable();
+    take_rows(b, &keep)
+}
+
+/// Rows of `ds` whose `_id` is in `batch`: `_id` → (`_pos`, `_job`).
+async fn existing_rows(
+    ds: &Dataset,
+    batch: &RecordBatch,
+) -> Result<HashMap<String, (Option<Vec<u64>>, Option<String>)>> {
+    let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
+    let mut out = HashMap::new();
+    let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
+    for chunk in all.chunks(PROBE_CHUNK) {
+        let list = chunk
+            .iter()
+            .map(|s| format!("'{}'", s.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut sc = ds.scan();
+        let cols: Vec<&str> = ["_id", "_pos", "_job"]
+            .into_iter()
+            .filter(|c| ds.schema().field(c).is_some())
+            .collect();
+        sc.project(&cols).map_err(lerr)?;
+        sc.filter(&format!("_id IN ({list})")).map_err(lerr)?;
+        let found: Vec<RecordBatch> = sc
+            .try_into_stream()
+            .await
+            .map_err(lerr)?
+            .try_collect()
+            .await
+            .map_err(lerr)?;
+        for b in found {
+            let fid = b.column(0).as_string::<i32>();
+            for i in 0..b.num_rows() {
+                out.insert(fid.value(i).to_string(), (pos_of(&b, i), job_of(&b, i)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// A row that already exists, committed by the same job at another position, is a second
+/// row with that `_id` (design §3.3: a duplicate `_id` is an error).
+fn check_duplicates(
+    table: &str,
+    batch: &RecordBatch,
+    existing: &HashMap<String, (Option<Vec<u64>>, Option<String>)>,
+) -> Result<()> {
+    let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
+    for i in 0..batch.num_rows() {
+        if let Some((pos, job)) = existing.get(ids.value(i))
+            && job.is_some()
+            && *job == job_of(batch, i)
+            && *pos != pos_of(batch, i)
+        {
+            return Err(Error::Definition(format!(
+                "duplicate _id {:?} in {table}",
+                ids.value(i)
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Keep the last row of each `_id` (a retried batch may write the same cell twice in one
+/// commit; the later value wins).
+fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
+    let Some(ids) = b.column_by_name("_id") else {
+        return Ok(b.clone());
+    };
+    let ids = ids.as_string::<i32>();
+    let mut last: HashMap<&str, u32> = HashMap::with_capacity(ids.len());
+    for i in 0..ids.len() {
+        last.insert(ids.value(i), i as u32);
+    }
+    if last.len() == ids.len() {
+        return Ok(b.clone());
+    }
+    let mut keep: Vec<u32> = last.into_values().collect();
+    keep.sort_unstable();
+    take_rows(b, &keep)
 }
 
 /// Columns whose type is Null carry no information; Lance cannot store them, and a reader
@@ -632,5 +838,241 @@ mod replace_tests {
                 .unwrap()
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use arrow::array::{ArrayRef, AsArray, Int64Array, StringArray};
+    use arrow::compute::concat_batches;
+
+    use super::*;
+    use crate::columns::{SystemColumns, with_system_columns};
+
+    fn rows(ids: std::ops::Range<u64>) -> RecordBatch {
+        let n = (ids.end - ids.start) as usize;
+        let user = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(ids.clone().map(|i| i as i64))) as ArrayRef,
+        )])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: ids.clone().map(|i| format!("r{i}")).collect(),
+                positions: ids.map(|i| vec![i]).collect(),
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .map(|b| {
+            assert_eq!(b.num_rows(), n);
+            b
+        })
+        .unwrap()
+    }
+
+    fn cells(ids: &[&str]) -> CellWrite {
+        let batch = RecordBatch::try_from_iter([
+            ("_id", Arc::new(StringArray::from(ids.to_vec())) as ArrayRef),
+            (
+                "y",
+                Arc::new(StringArray::from(
+                    ids.iter().map(|i| format!("Y{i}")).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        CellWrite { batch }
+    }
+
+    /// Fragment ids and, per fragment, its row count and data files (path, field ids).
+    fn layout(ds: &Dataset) -> Vec<(u64, usize, Vec<(String, Vec<i32>)>)> {
+        ds.get_fragments()
+            .iter()
+            .map(|f| {
+                let m = f.metadata();
+                (
+                    m.id,
+                    m.physical_rows.unwrap_or(0),
+                    m.files
+                        .iter()
+                        .map(|d| (d.path.to_string(), d.fields.to_vec()))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn cells_are_data_files_in_their_rows_fragments() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        for k in 0..3u64 {
+            t.append_rows("t", vec![rows(k * 10..k * 10 + 10)])
+                .await
+                .unwrap();
+        }
+        let before = layout(&t.latest("t").await.unwrap().unwrap());
+        assert_eq!(before.len(), 3);
+
+        // A computed column over every row: one new data file per fragment, no new fragment.
+        let all: Vec<String> = (0..30).map(|i| format!("r{i}")).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        t.write_cells("t", vec![cells(&all)]).await.unwrap();
+        let after = layout(&t.latest("t").await.unwrap().unwrap());
+        assert_eq!(
+            after.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            before.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            "rows stay in their fragments"
+        );
+        for (b, a) in before.iter().zip(&after) {
+            assert_eq!(a.2.len(), b.2.len() + 1, "the column is one more data file");
+        }
+
+        // Recomputing one cell rewrites the column in that row's fragment only.
+        t.write_cells("t", vec![cells(&["r12"])]).await.unwrap();
+        let again = layout(&t.latest("t").await.unwrap().unwrap());
+        assert_eq!(again[0].2, after[0].2);
+        assert_eq!(again[2].2, after[2].2);
+        assert_ne!(again[1].2, after[1].2);
+
+        // A scan returns the rows in append order with their cells.
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let out = t
+            .scan(&ds, Some(&["_id".into(), "y".into()]), None, 100)
+            .await
+            .unwrap();
+        let b = concat_batches(&out[0].schema(), &out).unwrap();
+        let ids = b.column(0).as_string::<i32>();
+        let ys = b.column(1).as_string::<i32>();
+        assert_eq!(ids.value(12), "r12");
+        assert_eq!(ys.value(12), "Yr12");
+        assert_eq!(ys.value(29), "Yr29");
+    }
+}
+
+#[cfg(test)]
+mod upsert_tests {
+    use arrow::array::{ArrayRef, Int64Array};
+
+    use super::*;
+    use crate::columns::{SystemColumns, with_system_columns};
+
+    fn rows(ids: &[String], pos: &[u64], job: &str) -> RecordBatch {
+        let user = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(pos.iter().map(|p| *p as i64))) as ArrayRef,
+        )])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: ids.to_vec(),
+                positions: pos.iter().map(|p| vec![*p]).collect(),
+                job: Some(job.into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    fn ids(r: std::ops::Range<u64>) -> Vec<String> {
+        r.map(|i| format!("r{i}")).collect()
+    }
+
+    #[tokio::test]
+    async fn duplicate_ids_across_commits_fail_retries_do_not() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.upsert_rows("t", vec![rows(&ids(0..3), &[0, 1, 2], "job-a")])
+            .await
+            .unwrap();
+        // The same rows again (a retried commit) replace themselves.
+        t.upsert_rows("t", vec![rows(&ids(1..3), &[1, 2], "job-a")])
+            .await
+            .unwrap();
+        assert_eq!(
+            t.latest("t")
+                .await
+                .unwrap()
+                .unwrap()
+                .count_rows(None)
+                .await
+                .unwrap(),
+            3
+        );
+        // A later batch of the same job yielding an existing _id at a new position fails.
+        let err = t
+            .upsert_rows("t", vec![rows(&["r1".to_string()], &[7], "job-a")])
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate _id \"r1\""), "{err}");
+        // Within one write, too.
+        let err = t
+            .upsert_rows(
+                "t",
+                vec![rows(&["r9".into(), "r9".into()], &[9, 10], "job-a")],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("duplicate _id \"r9\""), "{err}");
+        // Another job recomputing the table replaces the row.
+        t.upsert_rows("t", vec![rows(&["r1".to_string()], &[7], "job-b")])
+            .await
+            .unwrap();
+        assert_eq!(
+            t.latest("t")
+                .await
+                .unwrap()
+                .unwrap()
+                .count_rows(None)
+                .await
+                .unwrap(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn large_tables_index_their_ids() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let n = ID_INDEX_MIN_ROWS as u64 + 10;
+        let pos: Vec<u64> = (0..n).collect();
+        t.upsert_rows("t", vec![rows(&ids(0..n), &pos, "job-a")])
+            .await
+            .unwrap();
+        t.upsert_rows(
+            "t",
+            vec![rows(
+                &ids(n..n + 5),
+                &[n, n + 1, n + 2, n + 3, n + 4],
+                "job-a",
+            )],
+        )
+        .await
+        .unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let idx = ds.load_indices().await.unwrap();
+        assert!(idx.iter().any(|i| i.name == ID_INDEX));
+        assert_eq!(ds.count_rows(None).await.unwrap() as u64, n + 5);
+        // A probe of new and existing ids through the index finds exactly the existing ones.
+        let probe = rows(
+            &["r3".into(), "zz".into(), format!("r{}", n + 4)],
+            &[3, 0, n + 4],
+            "job-a",
+        );
+        assert_eq!(existing_rows(&ds, &probe).await.unwrap().len(), 2);
     }
 }

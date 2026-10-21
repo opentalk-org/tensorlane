@@ -15,6 +15,11 @@ impl Key {
         blake3::Hash::from_bytes(self.0).to_hex().to_string()
     }
 
+    /// Whether `s` is this key's hex form, without allocating.
+    pub fn hex_eq(&self, s: &str) -> bool {
+        blake3::Hash::from_bytes(self.0).to_hex().as_str() == s
+    }
+
     pub fn from_hex(s: &str) -> Option<Key> {
         blake3::Hash::from_hex(s).ok().map(|h| Key(*h.as_bytes()))
     }

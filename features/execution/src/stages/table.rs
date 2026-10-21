@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
 use arrow::compute::{concat_batches, interleave};
-use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys};
+use fg_cache::{CACHE_KEY, OpCache, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
@@ -375,13 +375,8 @@ impl TableStage {
             .column_by_name(&internal_recipe_column(&c.name))
             .map(|a| a.as_string::<i32>().clone());
         if !refresh && let (Some(k), Some(r), Some(cur)) = (&own_keys, &own_recipe, &recipe) {
-            for i in 0..n {
-                if !failed[i]
-                    && !k.is_null(i)
-                    && k.value(i) == keys[i].to_hex()
-                    && !r.is_null(i)
-                    && r.value(i) == cur
-                {
+            for (i, hit) in merge_probe(&keys, k, r, cur).into_iter().enumerate() {
+                if hit && !failed[i] {
                     source[i] = Some((0, i));
                 }
             }
