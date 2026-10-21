@@ -201,3 +201,65 @@ def test_yielded_dicts_with_varying_keys(p):
     got = rows(p, "SELECT step, lr FROM steps ORDER BY _pos")
     assert [r["step"] for r in got] == [0, 1, 2, 3]
     assert [r["lr"] is None for r in got] == [True, False, True, False]
+
+
+def fragments(path):
+    import lance
+
+    ds = lance.dataset(path)
+    return {f.fragment_id: (f.physical_rows, {d.path for d in f.metadata.files}) for f in ds.get_fragments()}
+
+
+def dataset_bytes(path) -> int:
+    return sum(f.stat().st_size for f in pathlib.Path(path).rglob("*") if f.is_file())
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+def triple(x: int) -> int:
+    return 3 * x
+
+
+def test_storage_layout_and_version_cost(p, tmp_path):
+    """Design section 8: computed columns are data files in their rows' fragments; an
+    append stores only the new rows; an edit or a recomputed column rewrites only what it
+    touches."""
+    path = tmp_path / "store" / "tables" / "nums.lance"
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(20_000)])
+    for k in range(3):
+        t.append([{"id": f"a{k}:{i}", "x": i} for i in range(1_000)])
+    base = fragments(path)
+    assert len(base) == 4
+
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    with_y = fragments(path)
+    assert set(with_y) == set(base), "rows stay in their fragments"
+    for fid, (n, files) in with_y.items():
+        assert n == base[fid][0]
+        assert len(files - base[fid][1]) == 1, "the column is one data file per fragment"
+
+    # Appending 1 000 rows stores about their size, not a copy of the table.
+    before = dataset_bytes(path)
+    t.append([{"id": f"b:{i}", "x": i} for i in range(1_000)])
+    grown = dataset_bytes(path) - before
+    assert grown < 0.02 * before + 64 * 1024, (grown, before)
+
+    # Editing one row touches only its fragment.
+    before = fragments(path)
+    t.update("a1:5", x=-5)
+    after = fragments(path)
+    changed = [f for f in after if f in before and after[f] != before[f]]
+    assert len(changed) <= 1 and set(before) <= set(after), (changed, before.keys(), after.keys())
+
+    # A new recipe for the column: one new copy of it, in each fragment.
+    t["y"] = fg.op(triple)(t.x)
+    before = fragments(path)
+    assert p.run(t.y).wait().status == "succeeded"
+    after = fragments(path)
+    assert set(after) == set(before)
+    for fid in before:
+        assert len(after[fid][1] - before[fid][1]) == 1
+    assert rows(p, "SELECT y FROM nums WHERE _id = 'a1:5'") == [{"y": -15}]

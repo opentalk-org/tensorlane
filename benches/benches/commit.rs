@@ -82,6 +82,7 @@ fn main() {
     let mut append = (Vec::new(), Vec::new());
     let mut upsert = (Vec::new(), Vec::new());
     let mut cell = Vec::new();
+    let mut small_cells = Vec::new();
     for _ in 0..RUNS {
         let tmp = fg_testing::TempStore::new();
         let tables = rt.block_on(async {
@@ -121,6 +122,21 @@ fn main() {
             })
         });
         cell.push(n as f64 / s / 1e6);
+        // Cells in small commits over the whole table: the commit rate of a short commit
+        // interval, where each commit must cost about its own cells, not the table.
+        let small = 16_384u64;
+        let (_, s) = time(|| {
+            rt.block_on(async {
+                for start in (0..n).step_by(small as usize) {
+                    let end = (start + small).min(n);
+                    tables
+                        .write_cells("u", vec![cells(start, end)])
+                        .await
+                        .unwrap();
+                }
+            })
+        });
+        small_cells.push(n as f64 / s / 1e6);
     }
     let input = format!("{n} rows of ~{} B", bytes as u64 / n);
     report_rate("commit", &format!("append, {input}"), "M rows/s", append.0);
@@ -142,5 +158,11 @@ fn main() {
         &format!("cells of a column, {n} rows"),
         "M rows/s",
         cell,
+    );
+    report_rate(
+        "commit",
+        &format!("cells in 16k-row commits, {n} rows"),
+        "M rows/s",
+        small_cells,
     );
 }

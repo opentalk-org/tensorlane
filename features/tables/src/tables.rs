@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, AsArray, RecordBatch, RecordBatchIterator, UInt32Array};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, RecordBatchIterator, UInt32Array};
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use fg_core::{Error, Result};
@@ -10,9 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
 use lance::dataset::refs::Ref;
-use lance::dataset::{
-    MergeInsertBuilder, MergeInsertWriteMode, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
-};
+use lance::dataset::{MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -24,8 +22,13 @@ use crate::schema::{align_to_schema, cast_unified, unify, unify_schemas};
 pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
 const ID_INDEX_MIN_ROWS: usize = 50_000;
-/// Ids per `IN (...)` probe.
-const PROBE_CHUNK: usize = 4096;
+/// Rows per fragment. A computed column's commit rewrites that column in each fragment it
+/// touches, so fragments are kept small enough for that to cost about the cells written.
+const FRAGMENT_ROWS: usize = 65_536;
+/// Ids per `_id` probe.
+const PROBE_CHUNK: usize = 1 << 20;
+/// Ids per `DELETE ... IN (...)` of replaced rows.
+const DELETE_CHUNK: usize = 8192;
 
 /// New values of one computed column: a batch of `_id`, the column, and its internal
 /// `__fg_key_<c>` / `__fg_recipe_<c>` columns.
@@ -192,7 +195,7 @@ impl Tables {
                 let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
                 let params = WriteParams {
                     mode: WriteMode::Create,
-                    ..Default::default()
+                    ..write_params()
                 };
                 let ds = Dataset::write(reader, self.uri(table).as_str(), Some(params))
                     .await
@@ -213,7 +216,9 @@ impl Tables {
                     Box::pin(self.merge_rows(table, ds, batch)).await?
                 } else {
                     let reader = RecordBatchIterator::new([Ok(batch)], schema);
-                    ds.append(reader, None).await.map_err(lerr)?;
+                    ds.append(reader, Some(write_params()))
+                        .await
+                        .map_err(lerr)?;
                     ds.version().version
                 };
                 Box::pin(self.maintain_id_index(table)).await?;
@@ -222,45 +227,45 @@ impl Tables {
         }
     }
 
-    /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Finding
-    /// which is which probes the `_id` index, never a join over the whole table.
+    /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Which
+    /// is which comes from one probe of the `_id` index per commit; Lance's merge would
+    /// build a hash table of the whole table's ids instead.
     async fn merge_rows(&self, table: &str, mut ds: Dataset, batch: RecordBatch) -> Result<u64> {
         let batch = dedupe_rows(table, &batch)?;
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
         let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
-        let (new, old): (Vec<u32>, Vec<u32>) = (0..batch.num_rows() as u32)
-            .partition(|i| !existing.contains_key(ids.value(*i as usize)));
+        let replaced: Vec<&str> = (0..batch.num_rows())
+            .map(|i| ids.value(i))
+            .filter(|id| existing.contains_key(*id))
+            .collect();
+        for chunk in replaced.chunks(DELETE_CHUNK) {
+            let list = chunk
+                .iter()
+                .map(|id| format!("'{}'", id.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",");
+            ds.delete(&format!("_id IN ({list})")).await.map_err(lerr)?;
+        }
         let schema = batch.schema();
-        if !new.is_empty() {
-            let rows = take_rows(&batch, &new)?;
-            ds.append(RecordBatchIterator::new([Ok(rows)], schema.clone()), None)
-                .await
-                .map_err(lerr)?;
-        }
-        if old.is_empty() {
-            return Ok(ds.version().version);
-        }
-        let rows = take_rows(&batch, &old)?;
-        let mut builder =
-            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
-        builder
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::InsertAll);
-        let job = builder.try_build().map_err(lerr)?;
-        let (ds, _) = job
-            .execute_reader(RecordBatchIterator::new([Ok(rows)], schema))
-            .await
-            .map_err(lerr)?;
+        ds.append(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            Some(write_params()),
+        )
+        .await
+        .map_err(lerr)?;
         Ok(ds.version().version)
     }
 
     /// Index `_id` once a table is large enough for scans to cost more than the index, and
-    /// fold rows appended since into it; lookups, merges and probes then read the index.
+    /// fold rows appended since into it; lookups and upsert probes then read the index.
     async fn maintain_id_index(&self, table: &str) -> Result<()> {
         let Some(mut ds) = self.latest(table).await? else {
             return Ok(());
         };
+        if ds.schema().field("_id").is_none() {
+            return Ok(());
+        }
         let indexed = ds
             .load_indices()
             .await
@@ -285,7 +290,11 @@ impl Tables {
         let stats: serde_json::Value =
             serde_json::from_str(&ds.index_statistics(ID_INDEX).await.map_err(lerr)?)
                 .map_err(Error::storage)?;
-        if stats["num_unindexed_rows"].as_u64().unwrap_or(0) >= ID_INDEX_MIN_ROWS as u64 {
+        // Folding rows in costs a pass over the index, so it waits until the unindexed rows
+        // are a quarter of the indexed ones: amortized, each row is folded in O(1) times.
+        let unindexed = stats["num_unindexed_rows"].as_u64().unwrap_or(0);
+        let indexed = stats["num_indexed_rows"].as_u64().unwrap_or(0);
+        if unindexed >= (ID_INDEX_MIN_ROWS as u64).max(indexed / 4) {
             ds.optimize_indices(&OptimizeOptions::default())
                 .await
                 .map_err(lerr)?;
@@ -329,19 +338,13 @@ impl Tables {
                 .collect::<Result<_>>()?;
             let schema = Arc::new(Schema::new(fields));
             let aligned = align_to_schema(&last_per_id(&batch)?, &schema)?;
-            let mut builder =
-                MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
-            // New data files for these columns in the fragments that hold the rows (design §8):
-            // rows never move, so a table read with its computed columns stays sequential.
-            builder
-                .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(WhenNotMatched::DoNothing)
-                .write_mode(MergeInsertWriteMode::RewriteColumns);
-            let job = builder.try_build().map_err(lerr)?;
-            let reader = RecordBatchIterator::new([Ok(aligned)], schema);
-            let (next, _) = job.execute_reader(reader).await.map_err(lerr)?;
-            version = Some(next.version().version);
-            ds = Arc::try_unwrap(next).unwrap_or_else(|a| (*a).clone());
+            if let Some(v) = Box::pin(patch_columns(&ds, aligned)).await? {
+                version = Some(v);
+                ds = self
+                    .latest(table)
+                    .await?
+                    .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
+            }
         }
         Ok(version)
     }
@@ -425,6 +428,43 @@ impl Tables {
         Ok((changed && ds.version().version != before).then(|| ds.version().version))
     }
 
+    /// The `_id`s of the latest version for which `pred` holds, read as a stream.
+    pub async fn ids_where(&self, table: &str, pred: impl Fn(&str) -> bool) -> Result<Vec<String>> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(Vec::new());
+        };
+        let mut stream = self
+            .scan_stream(&ds, Some(&["_id".to_string()]), None, 65_536)
+            .await?;
+        let mut out = Vec::new();
+        while let Some(b) = stream.try_next().await.map_err(lerr)? {
+            let ids = b.column(0).as_string::<i32>();
+            out.extend(
+                (0..ids.len())
+                    .map(|i| ids.value(i))
+                    .filter(|id| pred(id))
+                    .map(String::from),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Delete rows by `_id`. Returns the new version if any row went.
+    pub async fn delete_ids(&self, table: &str, ids: &[String]) -> Result<Option<u64>> {
+        let mut version = None;
+        for chunk in ids.chunks(DELETE_CHUNK) {
+            let list = chunk
+                .iter()
+                .map(|id| format!("'{}'", id.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(",");
+            if let Some(v) = self.delete(table, &format!("_id IN ({list})")).await? {
+                version = Some(v);
+            }
+        }
+        Ok(version)
+    }
+
     /// Delete rows matching a Lance SQL predicate. Returns the new version if any row went.
     pub async fn delete(&self, table: &str, predicate: &str) -> Result<Option<u64>> {
         let lock = self.lock(table);
@@ -486,6 +526,124 @@ impl Tables {
     }
 }
 
+/// Write `cells` (`_id` plus columns) into the fragments holding their rows: new data files
+/// for these columns in each fragment touched (design §8), so rows never move and a table
+/// read with its computed columns stays a sequential scan. The rows are found through the
+/// `_id` index, so a commit costs its cells and the fragments they touch, not the table.
+/// Cells of rows the table lacks are dropped. Returns the new version, if any.
+async fn patch_columns(ds: &Dataset, cells: RecordBatch) -> Result<Option<u64>> {
+    use lance::dataset::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
+    use lance::deps::datafusion::prelude::{col, lit};
+    // Lance's row address column (`lance_core::ROW_ADDR`).
+    const ROW_ADDR: &str = "_rowaddr";
+
+    let ids = cells.column_by_name("_id").unwrap().as_string::<i32>();
+    let mut at: HashMap<String, u64> = HashMap::with_capacity(ids.len());
+    let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
+    for chunk in all.chunks(PROBE_CHUNK) {
+        let mut sc = ds.scan();
+        sc.project(&["_id"]).map_err(lerr)?;
+        sc.with_row_address();
+        sc.filter_expr(col("_id").in_list(chunk.iter().map(|s| lit(*s)).collect(), false));
+        let found: Vec<RecordBatch> = sc
+            .try_into_stream()
+            .await
+            .map_err(lerr)?
+            .try_collect()
+            .await
+            .map_err(lerr)?;
+        for b in found {
+            let fid = b.column_by_name("_id").unwrap().as_string::<i32>();
+            let addr = b
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_primitive::<arrow::datatypes::UInt64Type>();
+            for i in 0..b.num_rows() {
+                at.insert(fid.value(i).to_string(), addr.value(i));
+            }
+        }
+    }
+    // Rows per fragment, each with its address.
+    let mut by_fragment: std::collections::BTreeMap<u64, Vec<(u32, u64)>> = Default::default();
+    for (i, id) in all.iter().enumerate() {
+        if let Some(a) = at.get(*id) {
+            by_fragment.entry(a >> 32).or_default().push((i as u32, *a));
+        }
+    }
+    if by_fragment.is_empty() {
+        return Ok(None);
+    }
+    let value_cols: Vec<usize> = (0..cells.num_columns())
+        .filter(|i| cells.schema().field(*i).name() != "_id")
+        .collect();
+    let values = cells.project(&value_cols).map_err(Error::storage)?;
+    let mut updated = Vec::new();
+    let mut fields: Vec<u32> = Vec::new();
+    let mut offsets = HashMap::new();
+    for (fid, rows) in by_fragment {
+        let take: Vec<u32> = rows.iter().map(|r| r.0).collect();
+        let part = take_rows(&values, &take)?;
+        let mut cols: Vec<ArrayRef> = vec![Arc::new(arrow::array::UInt64Array::from_iter_values(
+            rows.iter().map(|r| r.1),
+        ))];
+        let mut fs = vec![Field::new(ROW_ADDR, DataType::UInt64, false)];
+        for (f, c) in part.schema().fields().iter().zip(part.columns()) {
+            fs.push(f.as_ref().clone());
+            cols.push(c.clone());
+        }
+        let schema = Arc::new(Schema::new(fs));
+        let batch = RecordBatch::try_new(schema.clone(), cols).map_err(Error::storage)?;
+        let mut fragment = ds
+            .get_fragment(fid as usize)
+            .ok_or_else(|| Error::Storage(format!("fragment {fid} is gone")))?;
+        let r = fragment
+            .update_columns_with_offsets(
+                RecordBatchIterator::new([Ok(batch)], schema),
+                ROW_ADDR,
+                ROW_ADDR,
+            )
+            .await
+            .map_err(lerr)?;
+        for f in r.fields_modified {
+            if !fields.contains(&f) {
+                fields.push(f);
+            }
+        }
+        offsets.insert(r.fragment.id, r.matched_offsets);
+        updated.push(r.fragment);
+    }
+    let next = Dataset::commit(
+        Arc::new(ds.clone()),
+        Operation::Update {
+            removed_fragment_ids: vec![],
+            updated_fragments: updated,
+            new_fragments: vec![],
+            fields_modified: fields,
+            compacted_sstables: Vec::new(),
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteColumns),
+            inserted_rows_filter: None,
+            updated_fragment_offsets: Some(UpdatedFragmentOffsets(offsets)),
+        },
+        Some(ds.version().version),
+        None,
+        None,
+        ds.session(),
+        true,
+    )
+    .await
+    .map_err(lerr)?;
+    Ok(Some(next.version().version))
+}
+
+fn write_params() -> WriteParams {
+    WriteParams {
+        max_rows_per_file: FRAGMENT_ROWS,
+        max_rows_per_group: FRAGMENT_ROWS.min(WriteParams::default().max_rows_per_group),
+        ..Default::default()
+    }
+}
+
 fn take_rows(b: &RecordBatch, rows: &[u32]) -> Result<RecordBatch> {
     arrow::compute::take_record_batch(b, &UInt32Array::from(rows.to_vec())).map_err(Error::storage)
 }
@@ -535,22 +693,18 @@ async fn existing_rows(
     ds: &Dataset,
     batch: &RecordBatch,
 ) -> Result<HashMap<String, (Option<Vec<u64>>, Option<String>)>> {
+    use lance::deps::datafusion::prelude::{col, lit};
     let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
     let mut out = HashMap::new();
     let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
     for chunk in all.chunks(PROBE_CHUNK) {
-        let list = chunk
-            .iter()
-            .map(|s| format!("'{}'", s.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
         let mut sc = ds.scan();
         let cols: Vec<&str> = ["_id", "_pos", "_job"]
             .into_iter()
             .filter(|c| ds.schema().field(c).is_some())
             .collect();
         sc.project(&cols).map_err(lerr)?;
-        sc.filter(&format!("_id IN ({list})")).map_err(lerr)?;
+        sc.filter_expr(col("_id").in_list(chunk.iter().map(|s| lit(*s)).collect(), false));
         let found: Vec<RecordBatch> = sc
             .try_into_stream()
             .await
@@ -935,10 +1089,7 @@ mod layout_tests {
             },
             &user,
         )
-        .map(|b| {
-            assert_eq!(b.num_rows(), n);
-            b
-        })
+        .inspect(|b| assert_eq!(b.num_rows(), n))
         .unwrap()
     }
 
@@ -956,8 +1107,10 @@ mod layout_tests {
         CellWrite { batch }
     }
 
-    /// Fragment ids and, per fragment, its row count and data files (path, field ids).
-    fn layout(ds: &Dataset) -> Vec<(u64, usize, Vec<(String, Vec<i32>)>)> {
+    /// A fragment's id, row count and data files (path, field ids).
+    type FragmentLayout = (u64, usize, Vec<(String, Vec<i32>)>);
+
+    fn layout(ds: &Dataset) -> Vec<FragmentLayout> {
         ds.get_fragments()
             .iter()
             .map(|f| {
@@ -1263,5 +1416,30 @@ mod evolution_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("column score"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use arrow::array::{ArrayRef, StringArray};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn tables_without_ids_are_not_indexed() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let keys: Vec<String> = (0..ID_INDEX_MIN_ROWS + 1).map(|i| i.to_string()).collect();
+        let b = RecordBatch::try_from_iter([(
+            "__fg_key",
+            Arc::new(StringArray::from(keys)) as ArrayRef,
+        )])
+        .unwrap();
+        t.append_rows("cache:op", vec![b]).await.unwrap();
+        let ds = t.latest("cache:op").await.unwrap().unwrap();
+        assert!(ds.load_indices().await.unwrap().is_empty());
     }
 }

@@ -96,6 +96,7 @@ impl Tables {
         {
             return Ok(None);
         }
+        let existed = self.latest(table).await?.is_some();
         let n = ids.len() as u64;
         let positions = (0..n).map(|i| vec![i]).collect();
         let batch = with_system_columns(
@@ -109,17 +110,12 @@ impl Tables {
             &user_columns(rows),
         )?;
         let mut version = self.upsert_rows(table, vec![batch]).await?;
-        if !ids.is_empty() {
-            let list = ids
-                .iter()
-                .map(|s| format!("'{}'", s.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(", ");
-            if let Some(v) = self.delete(table, &format!("_id NOT IN ({list})")).await? {
+        if existed {
+            let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+            let gone = self.ids_where(table, |id| !keep.contains(id)).await?;
+            if let Some(v) = self.delete_ids(table, &gone).await? {
                 version = Some(v);
             }
-        } else if let Some(v) = self.delete(table, "true").await? {
-            version = Some(v);
         }
         let current = catalog.table(table).await?.map(|t| t.next_pos).unwrap_or(0);
         if (current as u64) < n {

@@ -99,9 +99,12 @@ pub fn cell_keys(key_base: &Key, args: &[ArrayRef], extra: &[Key], rows: usize) 
     for e in extra {
         base.update(&e.0);
     }
+    // Each row is a keyed hash under the digest of the shared prefix: starting a keyed
+    // hasher is cheap, where cloning a hasher holding the prefix copies ~2 KB per row.
+    let base = *base.finalize().as_bytes();
     (0..rows)
         .map(|i| {
-            let mut h = base.clone();
+            let mut h = blake3::Hasher::new_keyed(&base);
             for a in args {
                 feed(&mut h, a.as_ref(), i);
             }

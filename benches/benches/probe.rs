@@ -1,7 +1,8 @@
 //! Cache-probe merge (design §7, checklist C-PERF-002): a table's stored cell keys are read
 //! from Lance in position order and merged against the keys computed for the same rows.
-//! Half the rows hit. Runs once per input size in a child process, so each size reports its
-//! own peak memory; the single-core figure pins the child to one CPU with `taskset`.
+//! Half the rows hit. A child process writes each size's table; other children probe it,
+//! so each probe reports its own peak memory; the single-core figure pins the child to one
+//! CPU with `taskset`.
 //!
 //! `cargo bench -p fg-benches --bench probe` (sizes: `FG_BENCH_ROWS=1000000,10000000`).
 
@@ -20,9 +21,19 @@ use futures::TryStreamExt;
 const CHUNK: u64 = 65_536;
 
 fn main() {
-    if let Ok(n) = std::env::var("FG_BENCH_PROBE_CHILD") {
-        let threads: usize = std::env::var("FG_BENCH_THREADS").unwrap().parse().unwrap();
-        child(n.parse().unwrap(), threads);
+    if let Ok(dir) = std::env::var("FG_BENCH_DIR") {
+        let n: u64 = std::env::var("FG_BENCH_N").unwrap().parse().unwrap();
+        match std::env::var("FG_BENCH_THREADS") {
+            Ok(t) => child(&dir, n, t.parse().unwrap()),
+            Err(_) => runtime(1).block_on(async {
+                write_table(
+                    &tables(std::path::Path::new(&dir)).await,
+                    n,
+                    &Key::of(b"bench-op"),
+                )
+                .await
+            }),
+        }
         return;
     }
     header("probe");
@@ -30,7 +41,9 @@ fn main() {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let exe = std::env::current_exe().unwrap();
     for n in sizes.split(',') {
-        for (threads, pin) in [(1, true), (cores, false)] {
+        let tmp = fg_testing::TempStore::new();
+        let dir = tmp.store();
+        let run = |threads: Option<usize>, pin: bool| {
             let mut cmd = if pin {
                 let mut c = std::process::Command::new("taskset");
                 c.args(["-c", "0"]).arg(&exe);
@@ -38,30 +51,37 @@ fn main() {
             } else {
                 std::process::Command::new(&exe)
             };
-            let status = cmd
-                .env("FG_BENCH_PROBE_CHILD", n)
-                .env("FG_BENCH_THREADS", threads.to_string())
-                .status()
-                .unwrap();
-            assert!(status.success());
-        }
+            cmd.env("FG_BENCH_DIR", &dir).env("FG_BENCH_N", n);
+            if let Some(t) = threads {
+                cmd.env("FG_BENCH_THREADS", t.to_string());
+            }
+            assert!(cmd.status().unwrap().success());
+        };
+        run(None, false);
+        run(Some(1), true);
+        run(Some(cores), false);
     }
 }
 
-fn child(n: u64, threads: usize) {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn runtime(threads: usize) -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()
         .build()
+        .unwrap()
+}
+
+async fn tables(dir: &std::path::Path) -> Tables {
+    let store = fg_store::Store::open(dir.to_str().unwrap(), &dir.join("../cache"))
+        .await
         .unwrap();
-    rt.block_on(async move {
-        let tmp = fg_testing::TempStore::new();
-        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
-            .await
-            .unwrap();
-        let tables = Arc::new(Tables::new(store));
+    Tables::new(store)
+}
+
+fn child(dir: &str, n: u64, threads: usize) {
+    runtime(threads).block_on(async move {
+        let tables = tables(std::path::Path::new(dir)).await;
         let base = Key::of(b"bench-op");
-        write_table(&tables, n, &base).await;
         let ds = Arc::new(tables.latest("t").await.unwrap().unwrap());
         let frags = ds.get_fragments();
         let mut e2e = Vec::new();
@@ -126,6 +146,7 @@ async fn probe(
     sc.with_fragments(frags);
     sc.project(&["x", kc.as_str(), rc.as_str()]).unwrap();
     sc.batch_size(CHUNK as usize);
+    sc.io_buffer_size(64 << 20);
     let mut stream = sc.try_into_stream().await.unwrap();
     let (mut hits, mut busy) = (0u64, 0f64);
     while let Some(b) = stream.try_next().await.unwrap() {
@@ -156,7 +177,7 @@ async fn write_table(tables: &Tables, n: u64, base: &Key) {
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                Some(if (start as usize + i) % 2 == 0 {
+                Some(if (start as usize + i).is_multiple_of(2) {
                     k.to_hex()
                 } else {
                     Key::of(&k.0).to_hex()
