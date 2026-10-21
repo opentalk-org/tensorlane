@@ -1,0 +1,25 @@
+[package]
+name = "fg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "fg"
+path = "src/main.rs"
+
+[dependencies]
+fg-core.workspace = true
+fg-store.workspace = true
+fg-catalog.workspace = true
+fg-tables.workspace = true
+fg-sql.workspace = true
+anyhow.workspace = true
+arrow.workspace = true
+clap.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

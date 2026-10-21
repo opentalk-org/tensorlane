@@ -38,7 +38,9 @@ pub fn decode_frame(bytes: &[u8]) -> Result<Frame> {
         return Err(Error::Protocol("short frame".into()));
     }
     let hlen = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    let header = bytes.get(4..4 + hlen).ok_or_else(|| Error::Protocol("short header".into()))?;
+    let header = bytes
+        .get(4..4 + hlen)
+        .ok_or_else(|| Error::Protocol("short header".into()))?;
     let message: Message = serde_json::from_slice(header).map_err(Error::protocol)?;
     let rest = &bytes[4 + hlen..];
     let body = if rest.is_empty() {
@@ -65,8 +67,10 @@ mod tests {
             Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef,
         )])
         .unwrap();
-        let frame =
-            Frame { message: Message::Result { seq: 7 }, body: Some(batch.clone()) };
+        let frame = Frame {
+            message: Message::Result { seq: 7 },
+            body: Some(batch.clone()),
+        };
         let bytes = encode_frame(&frame).unwrap();
         let back = decode_frame(&bytes[4..]).unwrap();
         assert!(matches!(back.message, Message::Result { seq: 7 }));

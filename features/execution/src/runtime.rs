@@ -35,7 +35,12 @@ pub struct Ctx {
 impl Ctx {
     /// The commit sink of a table (`cache:<op>` for an op's cache), created on first use.
     pub fn sink(self: &Arc<Self>, table: &str) -> Arc<CommitSink> {
-        self.sinks.lock().unwrap().entry(table.to_string()).or_insert_with(|| Arc::new(CommitSink::spawn(table.to_string(), self.clone()))).clone()
+        self.sinks
+            .lock()
+            .unwrap()
+            .entry(table.to_string())
+            .or_insert_with(|| Arc::new(CommitSink::spawn(table.to_string(), self.clone())))
+            .clone()
     }
 
     pub fn has_sink(&self, table: &str) -> bool {
@@ -46,13 +51,19 @@ impl Ctx {
     pub async fn wait_done(&self, table: &str) -> Result<()> {
         let rx = self.done.lock().unwrap().get(table).cloned();
         if let Some(mut rx) = rx {
-            rx.wait_for(|d| *d).await.map_err(|_| Error::Planning(format!("{table} never completed")))?;
+            rx.wait_for(|d| *d)
+                .await
+                .map_err(|_| Error::Planning(format!("{table} never completed")))?;
         }
         Ok(())
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
-        if self.control.is_cancelled(&self.job_id) { Err(Error::Cancelled) } else { Ok(()) }
+        if self.control.is_cancelled(&self.job_id) {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
     }
 
     /// The recipe version this job pinned for a column.
@@ -96,7 +107,11 @@ impl NodeRuntime {
         let mut consumer_in: HashMap<String, Receiver> = HashMap::new();
         for (t, consumers) in &wiring.consumers {
             for c in consumers {
-                let kind = if wiring.stored(&index, c) { EdgeKind::Stored } else { EdgeKind::Bounded };
+                let kind = if wiring.stored(&index, c) {
+                    EdgeKind::Stored
+                } else {
+                    EdgeKind::Bounded
+                };
                 let (tx, rx) = edge(kind, self.config.edge_batches);
                 table_out.entry(t.clone()).or_default().push(tx);
                 consumer_in.insert(format!("{c}<{t}"), rx);
@@ -120,7 +135,12 @@ impl NodeRuntime {
 
         let mut set: JoinSet<Result<()>> = JoinSet::new();
         for t in &wiring.tables {
-            let stage = table::TableStage::new(&ctx, &index, t, wiring.columns.get(t).cloned().unwrap_or_default())?;
+            let stage = table::TableStage::new(
+                &ctx,
+                &index,
+                t,
+                wiring.columns.get(t).cloned().unwrap_or_default(),
+            )?;
             let input = table_in.remove(t);
             let outs = table_out.remove(t).unwrap_or_default();
             let done = done_tx.remove(t).unwrap();
@@ -135,25 +155,38 @@ impl NodeRuntime {
             let node = index.node(id)?;
             let out = producer_out.remove(id);
             match &node.kind {
-                NodeKind::Call { shape: Shape::Expand, row_table: Some(parent), .. } => {
-                    let input = consumer_in.remove(&format!("{id}<{parent}")).ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
+                NodeKind::Call {
+                    shape: Shape::Expand,
+                    row_table: Some(parent),
+                    ..
+                } => {
+                    let input = consumer_in
+                        .remove(&format!("{id}<{parent}"))
+                        .ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
                     let stage = expand::ExpandStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
                     set.spawn(async move { stage.run(ctx2, input, out).await });
                 }
-                NodeKind::Call { shape: Shape::Source, .. } => {
+                NodeKind::Call {
+                    shape: Shape::Source,
+                    ..
+                } => {
                     let stage = source::SourceStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
                     set.spawn(async move { stage.run(ctx2, out).await });
                 }
-                NodeKind::Call { shape: Shape::Row, .. } => {}
+                NodeKind::Call {
+                    shape: Shape::Row, ..
+                } => {}
                 NodeKind::Call { shape, .. } => {
                     return Err(Error::Planning(format!(
                         "node {id}: {shape:?} calls (streaming, N→1, row+stream) are not implemented yet"
                     )));
                 }
                 NodeKind::Of { table: base, .. } => {
-                    let input = consumer_in.remove(&format!("{id}<{base}")).ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
+                    let input = consumer_in
+                        .remove(&format!("{id}<{base}"))
+                        .ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
                     let stage = of::OfStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
                     set.spawn(async move { stage.run(ctx2, input, out).await });
@@ -171,12 +204,14 @@ impl NodeRuntime {
 
         let mut first_err: Option<Error> = None;
         while let Some(r) = set.join_next().await {
-            let r = r.map_err(|e| Error::Worker(format!("stage panicked: {e}"))).and_then(|r| r);
-            if let Err(e) = r {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                    set.abort_all();
-                }
+            let r = r
+                .map_err(|e| Error::Worker(format!("stage panicked: {e}")))
+                .and_then(|r| r);
+            if let Err(e) = r
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+                set.abort_all();
             }
         }
         let sinks: Vec<(String, Arc<CommitSink>)> = ctx.sinks.lock().unwrap().drain().collect();
@@ -188,10 +223,12 @@ impl NodeRuntime {
             if let Err(e) = r {
                 first_err.get_or_insert(e);
             }
-            if let Some(op) = name.strip_prefix("cache:") {
-                if let Err(e) = fg_cache::OpCache::new(self.tables.clone(), op).optimize().await {
-                    tracing::warn!("cache index for {op}: {e}");
-                }
+            if let Some(op) = name.strip_prefix("cache:")
+                && let Err(e) = fg_cache::OpCache::new(self.tables.clone(), op)
+                    .optimize()
+                    .await
+            {
+                tracing::warn!("cache index for {op}: {e}");
             }
         }
         if let Err(e) = ctx.system.flush().await {
@@ -218,15 +255,29 @@ struct Wiring {
 
 impl Wiring {
     fn new(index: &GraphIndex<'_>, plan: &JobPlan) -> Result<Wiring> {
-        let mut w = Wiring { tables: BTreeSet::new(), columns: BTreeMap::new(), listed_producer: BTreeMap::new(), consumers: BTreeMap::new() };
+        let mut w = Wiring {
+            tables: BTreeSet::new(),
+            columns: BTreeMap::new(),
+            listed_producer: BTreeMap::new(),
+            consumers: BTreeMap::new(),
+        };
         for id in &plan.listed {
             let node = index.node(id)?;
             if let Some(t) = index.table_of(id) {
                 w.tables.insert(t.to_string());
                 w.listed_producer.insert(t.to_string(), id.clone());
             }
-            if let NodeKind::Call { shape: Shape::Row, row_table, .. } = &node.kind {
-                let t = index.column_of(id).map(|(t, _)| t.to_string()).or_else(|| row_table.clone()).ok_or_else(|| Error::Planning(format!("column node {id} has no table")))?;
+            if let NodeKind::Call {
+                shape: Shape::Row,
+                row_table,
+                ..
+            } = &node.kind
+            {
+                let t = index
+                    .column_of(id)
+                    .map(|(t, _)| t.to_string())
+                    .or_else(|| row_table.clone())
+                    .ok_or_else(|| Error::Planning(format!("column node {id} has no table")))?;
                 w.tables.insert(t.clone());
                 w.columns.entry(t).or_default().push(id.clone());
             }
@@ -235,11 +286,16 @@ impl Wiring {
                     continue;
                 }
                 w.tables.insert(input.table.clone());
-                let through_edge = match (&node.kind, input.kind) {
-                    (NodeKind::Call { shape: Shape::Expand, .. }, InputKind::Rows) => true,
-                    (NodeKind::Of { .. }, InputKind::Of) => true,
-                    _ => false,
-                };
+                let through_edge = matches!(
+                    (&node.kind, input.kind),
+                    (
+                        NodeKind::Call {
+                            shape: Shape::Expand,
+                            ..
+                        },
+                        InputKind::Rows
+                    ) | (NodeKind::Of { .. }, InputKind::Of)
+                );
                 if through_edge {
                     let c = w.consumers.entry(input.table.clone()).or_default();
                     if !c.contains(id) {
@@ -255,17 +311,22 @@ impl Wiring {
         let needed: BTreeSet<String> = w
             .tables
             .iter()
-            .filter(|t| w.listed_producer.contains_key(*t) || w.columns.contains_key(*t) || w.consumers.contains_key(*t) || plan.live_tables.contains(*t))
+            .filter(|t| {
+                w.listed_producer.contains_key(*t)
+                    || w.columns.contains_key(*t)
+                    || w.consumers.contains_key(*t)
+                    || plan.live_tables.contains(*t)
+            })
             .cloned()
             .collect();
         w.tables = needed;
         for t in &w.tables {
-            if let Ok(spec) = index.table(t) {
-                if let TableSource::Node { node } = &spec.source {
-                    if !plan.listed.contains(node) && w.listed_producer.contains_key(t) {
-                        return Err(Error::Planning(format!("{t} has an unlisted producer")));
-                    }
-                }
+            if let Ok(spec) = index.table(t)
+                && let TableSource::Node { node } = &spec.source
+                && !plan.listed.contains(node)
+                && w.listed_producer.contains_key(t)
+            {
+                return Err(Error::Planning(format!("{t} has an unlisted producer")));
             }
         }
         Ok(w)

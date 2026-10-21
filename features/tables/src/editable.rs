@@ -13,16 +13,25 @@ use crate::tables::{CellWrite, Tables};
 
 /// The `_id` column of client rows (`id` field, stringified by the client).
 fn ids_of(rows: &RecordBatch) -> Result<Vec<String>> {
-    let col = rows.column_by_name("_id").ok_or_else(|| Error::Definition("rows need an id".into()))?;
-    let col = col.as_string_opt::<i32>().ok_or_else(|| Error::Definition("_id must be a string".into()))?;
+    let col = rows
+        .column_by_name("_id")
+        .ok_or_else(|| Error::Definition("rows need an id".into()))?;
+    let col = col
+        .as_string_opt::<i32>()
+        .ok_or_else(|| Error::Definition("_id must be a string".into()))?;
     if col.null_count() > 0 {
         return Err(Error::Definition("every row needs an id".into()));
     }
-    Ok(col.iter().map(|s| s.unwrap_or_default().to_string()).collect())
+    Ok(col
+        .iter()
+        .map(|s| s.unwrap_or_default().to_string())
+        .collect())
 }
 
 fn user_columns(rows: &RecordBatch) -> RecordBatch {
-    let keep: Vec<usize> = (0..rows.num_columns()).filter(|&i| !rows.schema().field(i).name().starts_with('_')).collect();
+    let keep: Vec<usize> = (0..rows.num_columns())
+        .filter(|&i| !rows.schema().field(i).name().starts_with('_'))
+        .collect();
     rows.project(&keep).expect("existing columns")
 }
 
@@ -38,33 +47,70 @@ fn check_unique(ids: &[String]) -> Result<()> {
 
 impl Tables {
     /// Append client rows; positions continue the table's append order.
-    pub async fn append(&self, catalog: &Catalog, table: &str, rows: &RecordBatch) -> Result<Option<u64>> {
+    pub async fn append(
+        &self,
+        catalog: &Catalog,
+        table: &str,
+        rows: &RecordBatch,
+    ) -> Result<Option<u64>> {
         let ids = ids_of(rows)?;
         check_unique(&ids)?;
         catalog.ensure_table(table, "editable").await?;
         let start = catalog.reserve_positions(table, ids.len() as i64).await? as u64;
         let positions = (0..ids.len() as u64).map(|i| vec![start + i]).collect();
-        let batch = with_system_columns(SystemColumns { ids, positions, job: None, parents: None, call: None }, &user_columns(rows))?;
+        let batch = with_system_columns(
+            SystemColumns {
+                ids,
+                positions,
+                job: None,
+                parents: None,
+                call: None,
+            },
+            &user_columns(rows),
+        )?;
         self.upsert_rows(table, vec![batch]).await
     }
 
     /// Make the table hold exactly these literal rows, in this order. Writes nothing (no new
     /// version) when they are unchanged.
-    pub async fn sync_literal(&self, catalog: &Catalog, table: &str, rows: &RecordBatch, content_hash: &str) -> Result<Option<u64>> {
+    pub async fn sync_literal(
+        &self,
+        catalog: &Catalog,
+        table: &str,
+        rows: &RecordBatch,
+        content_hash: &str,
+    ) -> Result<Option<u64>> {
         catalog.ensure_table(table, "editable").await?;
         let ids = ids_of(rows)?;
         check_unique(&ids)?;
-        if let Some(ds) = self.latest(table).await? {
-            if ds.tags().get_version(&literal_tag(content_hash)).await.is_ok() {
-                return Ok(None);
-            }
+        if let Some(ds) = self.latest(table).await?
+            && ds
+                .tags()
+                .get_version(&literal_tag(content_hash))
+                .await
+                .is_ok()
+        {
+            return Ok(None);
         }
         let n = ids.len() as u64;
         let positions = (0..n).map(|i| vec![i]).collect();
-        let batch = with_system_columns(SystemColumns { ids: ids.clone(), positions, job: None, parents: None, call: None }, &user_columns(rows))?;
+        let batch = with_system_columns(
+            SystemColumns {
+                ids: ids.clone(),
+                positions,
+                job: None,
+                parents: None,
+                call: None,
+            },
+            &user_columns(rows),
+        )?;
         let mut version = self.upsert_rows(table, vec![batch]).await?;
         if !ids.is_empty() {
-            let list = ids.iter().map(|s| format!("'{}'", s.replace('\'', "''"))).collect::<Vec<_>>().join(", ");
+            let list = ids
+                .iter()
+                .map(|s| format!("'{}'", s.replace('\'', "''")))
+                .collect::<Vec<_>>()
+                .join(", ");
             if let Some(v) = self.delete(table, &format!("_id NOT IN ({list})")).await? {
                 version = Some(v);
             }
@@ -89,7 +135,12 @@ impl Tables {
         }
         let ds = self.latest(table).await?.unwrap();
         let id = &ids[0];
-        if ds.count_rows(Some(format!("_id = '{}'", id.replace('\'', "''")))).await.map_err(Error::storage)? == 0 {
+        if ds
+            .count_rows(Some(format!("_id = '{}'", id.replace('\'', "''"))))
+            .await
+            .map_err(Error::storage)?
+            == 0
+        {
             return Err(Error::NotFound(format!("row {id:?} in {table}")));
         }
         let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
@@ -99,12 +150,14 @@ impl Tables {
             fields.push(f.as_ref().clone().with_nullable(true));
             cols.push(c.clone());
         }
-        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)?;
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)?;
         self.write_cells(table, vec![CellWrite { batch }]).await
     }
 
     pub async fn delete_row(&self, table: &str, id: &str) -> Result<Option<u64>> {
-        self.delete(table, &format!("_id = '{}'", id.replace('\'', "''"))).await
+        self.delete(table, &format!("_id = '{}'", id.replace('\'', "''")))
+            .await
     }
 }
 

@@ -26,7 +26,11 @@ pub struct OpCache {
 
 impl OpCache {
     pub fn new(tables: Arc<Tables>, op: &str) -> OpCache {
-        OpCache { tables, op: op.to_string(), table: format!("cache:{op}") }
+        OpCache {
+            tables,
+            op: op.to_string(),
+            table: format!("cache:{op}"),
+        }
     }
 
     pub fn op_name(&self) -> &str {
@@ -36,11 +40,21 @@ impl OpCache {
     /// Entries whose key is in `keys` (any order; a key may appear more than once if two
     /// jobs computed it concurrently: the values are equal by construction of the key).
     pub async fn lookup(&self, keys: &[Key]) -> Result<Vec<RecordBatch>> {
-        let Some(ds) = self.tables.latest(&self.table).await? else { return Ok(Vec::new()) };
+        let Some(ds) = self.tables.latest(&self.table).await? else {
+            return Ok(Vec::new());
+        };
         let mut out = Vec::new();
         for chunk in keys.chunks(LOOKUP_CHUNK) {
-            let list = chunk.iter().map(|k| format!("'{}'", k.to_hex())).collect::<Vec<_>>().join(",");
-            out.extend(self.tables.scan(&ds, None, Some(&format!("{CACHE_KEY} IN ({list})")), 8192).await?);
+            let list = chunk
+                .iter()
+                .map(|k| format!("'{}'", k.to_hex()))
+                .collect::<Vec<_>>()
+                .join(",");
+            out.extend(
+                self.tables
+                    .scan(&ds, None, Some(&format!("{CACHE_KEY} IN ({list})")), 8192)
+                    .await?,
+            );
         }
         Ok(out)
     }
@@ -52,14 +66,29 @@ impl OpCache {
 
     /// Bring the key index up to date (new entries are probed without it until then).
     pub async fn optimize(&self) -> Result<()> {
-        let Some(mut ds) = self.tables.latest(&self.table).await? else { return Ok(()) };
-        let has = ds.load_indices().await.map_err(Error::storage)?.iter().any(|i| i.name == CACHE_INDEX);
+        let Some(mut ds) = self.tables.latest(&self.table).await? else {
+            return Ok(());
+        };
+        let has = ds
+            .load_indices()
+            .await
+            .map_err(Error::storage)?
+            .iter()
+            .any(|i| i.name == CACHE_INDEX);
         if has {
-            ds.optimize_indices(&OptimizeOptions::default()).await.map_err(Error::storage)?;
-        } else {
-            ds.create_index(&[CACHE_KEY], IndexType::BTree, Some(CACHE_INDEX.to_string()), &ScalarIndexParams::default(), true)
+            ds.optimize_indices(&OptimizeOptions::default())
                 .await
                 .map_err(Error::storage)?;
+        } else {
+            ds.create_index(
+                &[CACHE_KEY],
+                IndexType::BTree,
+                Some(CACHE_INDEX.to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .map_err(Error::storage)?;
         }
         Ok(())
     }
@@ -67,9 +96,19 @@ impl OpCache {
 
 /// The hex keys of an entries batch.
 pub fn entry_keys(batch: &RecordBatch) -> Vec<Option<Key>> {
-    let Some(col) = batch.column_by_name(CACHE_KEY) else { return vec![None; batch.num_rows()] };
+    let Some(col) = batch.column_by_name(CACHE_KEY) else {
+        return vec![None; batch.num_rows()];
+    };
     let s = col.as_string::<i32>();
-    (0..s.len()).map(|i| if s.is_null(i) { None } else { Key::from_hex(s.value(i)) }).collect()
+    (0..s.len())
+        .map(|i| {
+            if s.is_null(i) {
+                None
+            } else {
+                Key::from_hex(s.value(i))
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -81,17 +120,30 @@ mod tests {
     #[tokio::test]
     async fn insert_lookup_index() {
         let tmp = fg_testing::TempStore::new();
-        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache()).await.unwrap();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
         let cache = OpCache::new(Arc::new(Tables::new(store)), "count");
         let keys: Vec<Key> = (0..10u8).map(|i| Key::of(&[i])).collect();
         let batch = RecordBatch::try_from_iter([
-            (CACHE_KEY, Arc::new(StringArray::from(keys.iter().map(|k| k.to_hex()).collect::<Vec<_>>())) as ArrayRef),
-            ("value", Arc::new(Int64Array::from((0..10).collect::<Vec<i64>>())) as ArrayRef),
+            (
+                CACHE_KEY,
+                Arc::new(StringArray::from(
+                    keys.iter().map(|k| k.to_hex()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                "value",
+                Arc::new(Int64Array::from((0..10).collect::<Vec<i64>>())) as ArrayRef,
+            ),
         ])
         .unwrap();
         cache.insert(vec![batch]).await.unwrap();
         cache.optimize().await.unwrap();
-        let got = cache.lookup(&[keys[3], keys[7], Key::of(b"missing")]).await.unwrap();
+        let got = cache
+            .lookup(&[keys[3], keys[7], Key::of(b"missing")])
+            .await
+            .unwrap();
         let n: usize = got.iter().map(|b| b.num_rows()).sum();
         assert_eq!(n, 2);
         let k = entry_keys(&got[0]);

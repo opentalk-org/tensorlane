@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, ListBuilder, RecordBatch, StringArray, UInt64Builder, new_null_array};
+use arrow::array::{
+    ArrayRef, ListBuilder, RecordBatch, StringArray, UInt64Builder, new_null_array,
+};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_core::{Error, Result};
 
@@ -56,7 +58,11 @@ pub fn system_fields() -> Vec<Field> {
 }
 
 pub fn pos_array<I: IntoIterator<Item = Vec<u64>>>(positions: I) -> ArrayRef {
-    let mut b = ListBuilder::new(UInt64Builder::new()).with_field(Arc::new(Field::new("item", DataType::UInt64, true)));
+    let mut b = ListBuilder::new(UInt64Builder::new()).with_field(Arc::new(Field::new(
+        "item",
+        DataType::UInt64,
+        true,
+    )));
     for p in positions {
         for v in p {
             b.values().append_value(v);
@@ -79,7 +85,11 @@ pub struct SystemColumns {
 pub fn with_system_columns(sys: SystemColumns, user: &RecordBatch) -> Result<RecordBatch> {
     let n = sys.ids.len();
     if n != user.num_rows() {
-        return Err(Error::Storage(format!("{} ids for {} rows", n, user.num_rows())));
+        return Err(Error::Storage(format!(
+            "{} ids for {} rows",
+            n,
+            user.num_rows()
+        )));
     }
     let mut fields = system_fields();
     let mut cols: Vec<ArrayRef> = vec![

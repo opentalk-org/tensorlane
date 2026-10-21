@@ -6,5 +6,5 @@
 mod catalog_tables;
 mod writer;
 
-pub use catalog_tables::{catalog_table, CATALOG_TABLES};
-pub use writer::{CallEvent, ErrorEvent, LogEvent, SystemWriter, LANCE_TABLES};
+pub use catalog_tables::{CATALOG_TABLES, catalog_table};
+pub use writer::{CallEvent, ErrorEvent, LANCE_TABLES, LogEvent, SystemWriter, empty_system_table};

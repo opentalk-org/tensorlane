@@ -9,7 +9,9 @@ pub struct TempStore {
 
 impl TempStore {
     pub fn new() -> TempStore {
-        TempStore { dir: tempfile::tempdir().expect("temp dir") }
+        TempStore {
+            dir: tempfile::tempdir().expect("temp dir"),
+        }
     }
     pub fn store(&self) -> PathBuf {
         self.dir.path().join("store")

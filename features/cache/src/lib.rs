@@ -5,4 +5,4 @@ mod keys;
 mod store;
 
 pub use keys::{cell_keys, hash_row_values};
-pub use store::{entry_keys, OpCache, CACHE_INDEX, CACHE_KEY};
+pub use store::{CACHE_INDEX, CACHE_KEY, OpCache, entry_keys};

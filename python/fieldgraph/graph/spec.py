@@ -6,7 +6,17 @@ from typing import TYPE_CHECKING, Any
 
 from fieldgraph.cache.keys import value_hash
 from fieldgraph.graph.ops import Op
-from fieldgraph.graph.refs import CallNode, Column, GraphNode, Node, OfNode, Table, Value, ViewNode, graphs_containing
+from fieldgraph.graph.refs import (
+    CallNode,
+    Column,
+    GraphNode,
+    Node,
+    OfNode,
+    Table,
+    Value,
+    ViewNode,
+    graphs_containing,
+)
 
 if TYPE_CHECKING:
     from fieldgraph.project import Project
@@ -46,8 +56,13 @@ class Builder:
         if t._node is None:
             self.tables[name] = {"name": name, "source": "editable", "columns": [], "named": True}
         else:
-            self.tables[name] = {"name": name, "source": "node", "node": t._node.id, "columns": [],
-                                 "named": not name.startswith("_")}
+            self.tables[name] = {
+                "name": name,
+                "source": "node",
+                "node": t._node.id,
+                "columns": [],
+                "named": not name.startswith("_"),
+            }
         self.table_objs[name] = t
         if t._node is not None:
             self.add_node(t._node)
@@ -78,16 +93,26 @@ class Builder:
         self.nodes[node.id] = {}
         self.node_objs[node.id] = node
         if isinstance(node, CallNode):
+            prev = self.ops.get(node.op.name)
+            if prev is not None and prev is not node.op and prev._op_key != node.op._op_key:
+                raise ValueError(f"two different ops are named {node.op.name!r}; give one a distinct name=")
             self.ops[node.op.name] = node.op
             args = []
             for param, v in node.args:
                 if isinstance(v, Column):
                     t = self.add_table(v._table)
-                    args.append({"param": param, "arg": "column", "table": t, "column": self.column_name(v),
-                                 "fields": list(v._fields)})
+                    args.append(
+                        {
+                            "param": param,
+                            "arg": "column",
+                            "table": t,
+                            "column": self.column_name(v),
+                            "fields": list(v._fields),
+                        }
+                    )
                 elif isinstance(v, Table):
                     t = self.add_table(v)
-                    kind = "stream" if param in node.op.streams else "rows"
+                    kind = "stream" if param in node.op._streams else "rows"
                     args.append({"param": param, "arg": kind, "table": t})
                 elif isinstance(v, Value):
                     args.append({"param": param, "arg": "value", "node": self.add_node(v._node)})
@@ -96,10 +121,19 @@ class Builder:
                 if secret is not None:
                     args.append({"param": param, "arg": "secret", "name": secret})
                 else:
-                    args.append({"param": param, "arg": "const", "hash": value_hash(v), "repr": _short_repr(v)})
+                    args.append(
+                        {"param": param, "arg": "const", "hash": value_hash(v), "repr": _short_repr(v)}
+                    )
             row_table = self.add_table(node.row_table) if node.row_table is not None else None
-            self.nodes[node.id] = {"id": node.id, "kind": "call", "op": node.op.name, "shape": node.shape,
-                                   "key_base": node.key_base, "args": args, "row_table": row_table}
+            self.nodes[node.id] = {
+                "id": node.id,
+                "kind": "call",
+                "op": node.op.name,
+                "shape": node.shape,
+                "key_base": node.key_base,
+                "args": args,
+                "row_table": row_table,
+            }
         elif isinstance(node, ViewNode):
             for t in node.inputs:
                 if t.startswith("fg."):
@@ -108,18 +142,34 @@ class Builder:
                 if obj is None:
                     obj = Table(self.project, name=t, existing=True)
                 self.add_table(obj)
-            self.nodes[node.id] = {"id": node.id, "kind": "view", "sql": node.sql, "params": node.params,
-                                   "store": node.store, "inputs": node.inputs}
+            self.nodes[node.id] = {
+                "id": node.id,
+                "kind": "view",
+                "sql": node.sql,
+                "params": node.params,
+                "store": node.store,
+                "inputs": node.inputs,
+            }
         elif isinstance(node, OfNode):
             base = self.add_table(node.base)
-            self.nodes[node.id] = {"id": node.id, "kind": "of", "table": base, "type_name": node.type_name,
-                                   "fields": node.fields}
+            self.nodes[node.id] = {
+                "id": node.id,
+                "kind": "of",
+                "table": base,
+                "type_name": node.type_name,
+                "fields": node.fields,
+            }
         elif isinstance(node, GraphNode):
             for n in node.inner:
                 self.add_node(n)
                 self.add_outputs(n)
-            self.nodes[node.id] = {"id": node.id, "kind": "graph", "name": node.name, "key": node.key,
-                                   "inner": [n.id for n in node.inner]}
+            self.nodes[node.id] = {
+                "id": node.id,
+                "kind": "graph",
+                "name": node.name,
+                "key": node.key,
+                "inner": [n.id for n in node.inner],
+            }
         for g in graphs_containing(node):
             self.add_node(g)
         return node.id
@@ -152,12 +202,18 @@ class Builder:
                 self.add_table(ref._table)
             return {"target": "node", "node": self.add_node(ref._node)}
         if isinstance(ref, Op):
-            raise TypeError(f"p.run takes the Column, Table or Value an op call returned, not the op {ref.name!r}")
+            raise TypeError(
+                f"p.run takes the Column, Table or Value an op call returned, not the op {ref.name!r}"
+            )
         raise TypeError(f"p.run takes Columns, Tables and Values, not {type(ref).__name__}")
 
     def spec(self) -> dict[str, Any]:
-        return {"ops": [o.spec() for o in self.ops.values()], "nodes": list(self.nodes.values()),
-                "tables": list(self.tables.values()), "workers": self.project._worker_specs(set(self.ops))}
+        return {
+            "ops": [o._spec() for o in self.ops.values()],
+            "nodes": list(self.nodes.values()),
+            "tables": list(self.tables.values()),
+            "workers": self.project._worker_specs(set(self.ops)),
+        }
 
 
 def _short_repr(v: Any) -> str:

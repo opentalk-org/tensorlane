@@ -14,13 +14,24 @@ from typing import Any
 from fieldgraph.cache.keys import blake3_hex, reached, value_hash
 from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, capture
 
-_STREAM_ORIGINS = {collections.abc.Iterator, collections.abc.Iterable, collections.abc.Generator,
-                   collections.abc.AsyncIterator, collections.abc.AsyncIterable}
+_STREAM_ORIGINS = {
+    collections.abc.Iterator,
+    collections.abc.Iterable,
+    collections.abc.Generator,
+    collections.abc.AsyncIterator,
+    collections.abc.AsyncIterable,
+}
 
 
 class Batch:
-    def __init__(self, *, max_items: int = 32, max_cost: float | None = None,
-                 cost: str | Callable[..., float] | None = None, max_wait_ms: int = 50) -> None:
+    def __init__(
+        self,
+        *,
+        max_items: int = 32,
+        max_cost: float | None = None,
+        cost: str | Callable[..., float] | None = None,
+        max_wait_ms: int = 50,
+    ) -> None:
         if not isinstance(max_items, int) or max_items < 1:
             raise ValueError("Batch(max_items=) must be a positive int")
         if max_cost is not None and max_cost <= 0:
@@ -31,18 +42,22 @@ class Batch:
             raise TypeError("Batch(cost=) is a column name or a function")
         if max_wait_ms < 0:
             raise ValueError("Batch(max_wait_ms=) must be >= 0")
-        self.max_items = max_items
-        self.max_cost = max_cost
-        self.cost = cost
-        self.max_wait_ms = max_wait_ms
+        self._max_items = max_items
+        self._max_cost = max_cost
+        self._cost = cost
+        self._max_wait_ms = max_wait_ms
 
-    def spec(self) -> dict[str, Any]:
-        return {"max_items": self.max_items, "max_cost": self.max_cost,
-                "cost_column": self.cost if isinstance(self.cost, str) else None,
-                "cost_callable": callable(self.cost), "max_wait_ms": self.max_wait_ms}
+    def _spec(self) -> dict[str, Any]:
+        return {
+            "max_items": self._max_items,
+            "max_cost": self._max_cost,
+            "cost_column": self._cost if isinstance(self._cost, str) else None,
+            "cost_callable": callable(self._cost),
+            "max_wait_ms": self._max_wait_ms,
+        }
 
     def __repr__(self) -> str:
-        return f"Batch(max_items={self.max_items}, max_cost={self.max_cost}, cost={self.cost!r})"
+        return f"Batch(max_items={self._max_items}, max_cost={self._max_cost}, cost={self._cost!r})"
 
 
 class Secret:
@@ -70,12 +85,6 @@ def _is_stream_annotation(a: Any) -> bool:
 _registry: dict[str, tuple[Any, str]] = {}
 
 
-def _same_definition(a: Any, b: Any) -> bool:
-    """Whether `b` is `a` redefined (same module and name), e.g. an edited function reloaded."""
-    return (getattr(a, "__module__", None), getattr(a, "__qualname__", None)) == (
-        getattr(b, "__module__", None), getattr(b, "__qualname__", None))
-
-
 def _target(fn: Any) -> Callable[..., Any]:
     return fn.__call__ if isinstance(fn, type) else fn
 
@@ -85,16 +94,29 @@ class Op:
 
     name: str
 
-    def __init__(self, fn: Callable[..., Any], *, name: str | None, init: Mapping[str, Any] | None,
-                 batch: Batch | None, by: str | None, key: str | None, stream: Sequence[str],
-                 store: bool, concurrency: int, retries: int, timeout: float | None, resume: str | None):
+    def __init__(
+        self,
+        fn: Callable[..., Any],
+        *,
+        name: str | None,
+        init: Mapping[str, Any] | None,
+        batch: Batch | None,
+        by: str | None,
+        key: str | None,
+        stream: Sequence[str],
+        store: bool,
+        concurrency: int,
+        retries: int,
+        timeout: float | None,
+        resume: str | None,
+    ):
         if not callable(fn):
             raise TypeError("fg.op wraps a function, async function, generator or class")
-        self.fn = fn
-        self.is_class = isinstance(fn, type)
+        self._fn = fn
+        self._is_class = isinstance(fn, type)
         target = _target(fn)
         self.name = name or getattr(fn, "__qualname__", None) or repr(fn)
-        if init is not None and not self.is_class:
+        if init is not None and not self._is_class:
             raise ValueError(f"op {self.name!r}: init= is only for classes")
         if batch is not None and not isinstance(batch, Batch):
             raise TypeError("batch= takes an fg.Batch")
@@ -104,7 +126,7 @@ class Op:
             raise TypeError("stream= is a sequence of parameter names, e.g. stream=['rows']")
         sig = inspect.signature(target)
         params = list(sig.parameters.values())
-        if self.is_class and params and params[0].name == "self":
+        if self._is_class and params and params[0].name == "self":
             params = params[1:]
         try:
             hints = typing.get_type_hints(target)
@@ -114,67 +136,92 @@ class Op:
         for s in stream:
             if s not in names:
                 raise ValueError(f"op {self.name!r}: stream= names unknown parameter {s!r}")
-        self.params = params
-        self.signature = sig.replace(parameters=params)
-        self.streams = [p.name for p in params if p.name in stream or _is_stream_annotation(hints.get(p.name))]
-        self.is_generator = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
-        self.is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
-        if batch is not None and (self.is_generator or self.streams):
+        self._params = params
+        self._signature = sig.replace(parameters=params)
+        self._streams = [
+            p.name for p in params if p.name in stream or _is_stream_annotation(hints.get(p.name))
+        ]
+        self._is_generator = inspect.isgeneratorfunction(target) or inspect.isasyncgenfunction(target)
+        self._is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
+        if batch is not None and (self._is_generator or self._streams):
             raise ValueError(f"op {self.name!r}: batch= is for 1→1 ops only (no yield, no stream parameters)")
-        if by is not None and not self.streams:
+        if by is not None and not self._streams:
             raise ValueError(f"op {self.name!r}: by= needs a stream parameter")
         if resume is not None:
             if resume not in names:
                 raise ValueError(f"op {self.name!r}: resume= names unknown parameter {resume!r}")
             if resume not in hints:
                 raise ValueError(f"op {self.name!r}: resume= names {resume!r}, which has no type annotation")
-            if not self.is_generator:
+            if not self._is_generator:
                 raise ValueError(f"op {self.name!r}: resume= is for generators")
-        if concurrency > 1 and not self.is_async:
+        if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
-        self.init = dict(init or {})
-        self.batch = batch
-        self.by = by
-        self.key = key
-        self.stream = list(stream)
-        self.store = store
-        self.concurrency = concurrency
-        self.retries = retries
-        self.timeout = timeout
-        self.resume = resume
-        self.hints = hints
+        self._init = dict(init or {})
+        self._batch = batch
+        self._by = by
+        self._key = key
+        self._stream = list(stream)
+        self._store = store
+        self._concurrency = concurrency
+        self._retries = retries
+        self._timeout = timeout
+        self._resume = resume
+        self._hints = hints
 
         r = reached(fn, self.name)
-        self.code_hash = r.code_hash
-        self.packages = r.packages
-        self.reaches = r.reaches
-        init_hash = value_hash(self.init)
-        shape_bits = json.dumps({"key": key, "stream": sorted(self.streams), "generator": self.is_generator,
-                                 "class": self.is_class, "resume": resume, "init": init_hash}, sort_keys=True)
-        self.op_key = blake3_hex(f"{self.code_hash}|{sorted(self.packages.items())}|{shape_bits}".encode())
+        self._code_hash = r.code_hash
+        self._packages = r.packages
+        self._reaches = r.reaches
+        init_hash = value_hash(self._init)
+        shape_bits = json.dumps(
+            {
+                "key": key,
+                "stream": sorted(self._streams),
+                "generator": self._is_generator,
+                "class": self._is_class,
+                "resume": resume,
+                "init": init_hash,
+            },
+            sort_keys=True,
+        )
+        self._op_key = blake3_hex(f"{self._code_hash}|{sorted(self._packages.items())}|{shape_bits}".encode())
         prev = _registry.get(self.name)
-        if prev is not None and prev[1] != self.op_key and _same_definition(prev[0], fn) == (prev[0] is fn):
+        if prev is not None and prev[0] is fn and prev[1] != self._op_key:
             raise ValueError(f"two different ops are named {self.name!r}; give one a distinct name=")
-        _registry[self.name] = (fn, self.op_key)
-        self.doc = inspect.getdoc(fn)
+        _registry[self.name] = (fn, self._op_key)
+        self._doc = inspect.getdoc(fn)
 
     def __repr__(self) -> str:
         return f"Op({self.name})"
 
-    def spec(self) -> dict[str, Any]:
+    def _spec(self) -> dict[str, Any]:
         return {
-            "name": self.name, "op_key": self.op_key, "code_hash": self.code_hash, "packages": self.packages,
-            "reaches": self.reaches, "init": repr(self.init) if self.init else "", "doc": self.doc,
-            "is_class": self.is_class, "is_async": self.is_async, "is_generator": self.is_generator,
-            "params": [{"name": p.name, "stream": p.name in self.streams} for p in self.params],
-            "options": {"batch": self.batch.spec() if self.batch else None, "by": self.by, "key": self.key,
-                        "store": self.store, "concurrency": self.concurrency, "retries": self.retries,
-                        "timeout": self.timeout, "resume": self.resume},
+            "name": self.name,
+            "op_key": self._op_key,
+            "code_hash": self._code_hash,
+            "packages": self._packages,
+            "reaches": self._reaches,
+            "init": repr(self._init) if self._init else "",
+            "doc": self._doc,
+            "is_class": self._is_class,
+            "is_async": self._is_async,
+            "is_generator": self._is_generator,
+            "params": [{"name": p.name, "stream": p.name in self._streams} for p in self._params],
+            "options": {
+                "batch": self._batch._spec() if self._batch else None,
+                "by": self._by,
+                "key": self._key,
+                "store": self._store,
+                "concurrency": self._concurrency,
+                "retries": self._retries,
+                "timeout": self._timeout,
+                "resume": self._resume,
+            },
         }
 
     def __call__(self, *args: Any, **kwargs: Any) -> Column | Table | Value:
         try:
-            bound = self.signature.bind(*args, **kwargs)
+            bound = self._signature.bind(*args, **kwargs)
         except TypeError as e:
             raise TypeError(f"op {self.name!r}: {e}") from None
         bound.apply_defaults()
@@ -182,17 +229,19 @@ class Op:
         arg_specs: list[tuple[str, Any]] = []
         consts: dict[str, Any] = {}
         has_stream = has_value = False
-        for p in self.params:
+        for p in self._params:
             if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise TypeError(f"op {self.name!r}: *args/**kwargs parameters are not supported")
             v = bound.arguments.get(p.name)
             if isinstance(v, Column):
-                if p.name in self.streams:
-                    raise NotImplementedError("a Column passed to a stream parameter is not supported yet; pass the table")
+                if p.name in self._streams:
+                    raise NotImplementedError(
+                        "a Column passed to a stream parameter is not supported yet; pass the table"
+                    )
                 row_tables.append(v._table)
                 arg_specs.append((p.name, v))
             elif isinstance(v, Table):
-                if p.name in self.streams:
+                if p.name in self._streams:
                     has_stream = True
                 else:
                     row_tables.append(v)
@@ -209,17 +258,31 @@ class Op:
             names = sorted(str(t.name) for t in tables.values())
             raise ValueError(f"op {self.name!r}: all columns of one call come from one table (got {names})")
         row_table = next(iter(tables.values()), None)
-        if self.is_generator:
-            shape = ("expand_stream" if row_table else "stream") if has_stream else ("expand" if row_table else "source")
+        if self._is_generator:
+            shape = (
+                ("expand_stream" if row_table else "stream")
+                if has_stream
+                else ("expand" if row_table else "source")
+            )
         else:
-            shape = ("row_stream" if row_table else "reduce") if has_stream else ("row" if row_table else "value")
+            shape = (
+                ("row_stream" if row_table else "reduce") if has_stream else ("row" if row_table else "value")
+            )
         if shape not in ("row", "expand", "source") or has_value:
             raise NotImplementedError(
                 f"op {self.name!r}: {shape} calls{' with Value arguments' if has_value else ''} "
-                "are not implemented yet (streaming calls, N→1 and Value inputs come next)")
-        key_base = blake3_hex(("call|" + self.op_key + "|" + "|".join(
-            f"{k}={value_hash(v)}" for k, v in sorted(consts.items())) + "|" + "|".join(
-            f"{name}:{_arg_kind(v)}" for name, v in arg_specs)).encode())
+                "are not implemented yet (streaming calls, N→1 and Value inputs come next)"
+            )
+        key_base = blake3_hex(
+            (
+                "call|"
+                + self._op_key
+                + "|"
+                + "|".join(f"{k}={value_hash(v)}" for k, v in sorted(consts.items()))
+                + "|"
+                + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
+            ).encode()
+        )
         node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
         if shape == "row":
             col = Column(row_table, f"~{node.id}", node)
@@ -238,8 +301,10 @@ def _arg_kind(v: Any) -> str:
 
 def _contains_ref(v: Any) -> bool:
     items = v.values() if isinstance(v, dict) else v
-    return any(isinstance(x, Column | Table | Value) or (isinstance(x, list | tuple | dict) and _contains_ref(x))
-               for x in items)
+    return any(
+        isinstance(x, Column | Table | Value) or (isinstance(x, list | tuple | dict) and _contains_ref(x))
+        for x in items
+    )
 
 
 _projects: list[Any] = []
@@ -251,13 +316,36 @@ def _current_project() -> Any:
     return _projects[-1]
 
 
-def op(fn: Callable[..., Any], *, name: str | None = None, init: Mapping[str, Any] | None = None,
-       batch: Batch | None = None, by: str | None = None, key: str | None = "id", stream: Sequence[str] = (),
-       store: bool = True, concurrency: int = 1, retries: int = 3, timeout: float | None = None,
-       resume: str | None = None) -> Op:
+def op(
+    fn: Callable[..., Any],
+    *,
+    name: str | None = None,
+    init: Mapping[str, Any] | None = None,
+    batch: Batch | None = None,
+    by: str | None = None,
+    key: str | None = "id",
+    stream: Sequence[str] = (),
+    store: bool = True,
+    concurrency: int = 1,
+    retries: int = 3,
+    timeout: float | None = None,
+    resume: str | None = None,
+) -> Op:
     """Wrap a function, async function, generator or class; its signature decides its shape."""
-    return Op(fn, name=name, init=init, batch=batch, by=by, key=key, stream=stream, store=store,
-              concurrency=concurrency, retries=retries, timeout=timeout, resume=resume)
+    return Op(
+        fn,
+        name=name,
+        init=init,
+        batch=batch,
+        by=by,
+        key=key,
+        stream=stream,
+        store=store,
+        concurrency=concurrency,
+        retries=retries,
+        timeout=timeout,
+        resume=resume,
+    )
 
 
 def graph(fn: Callable[..., Any]) -> Callable[..., Any]:

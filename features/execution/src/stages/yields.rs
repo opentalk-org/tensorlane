@@ -23,7 +23,12 @@ pub struct Owner<'a> {
     pub is_parent: bool,
 }
 
-pub fn rows_from_entries(entries: &RecordBatch, owners: &[Owner<'_>], job: &str, call: Option<&str>) -> Result<RecordBatch> {
+pub fn rows_from_entries(
+    entries: &RecordBatch,
+    owners: &[Owner<'_>],
+    job: &str,
+    call: Option<&str>,
+) -> Result<RecordBatch> {
     let idx = u32s(entries, INDEX);
     let idval = strings(entries, IDVAL);
     let mut ids = Vec::with_capacity(owners.len());
@@ -32,7 +37,9 @@ pub fn rows_from_entries(entries: &RecordBatch, owners: &[Owner<'_>], job: &str,
         let i = idx[k].unwrap_or(0);
         let id = idval[k].clone().unwrap_or_else(|| format!("{}:{i}", o.id));
         if !seen.insert(id.clone()) {
-            return Err(Error::Definition(format!("duplicate _id {id:?}: yielded records need distinct key fields (or key=None)")));
+            return Err(Error::Definition(format!(
+                "duplicate _id {id:?}: yielded records need distinct key fields (or key=None)"
+            )));
         }
         ids.push(id);
     }
@@ -41,15 +48,31 @@ pub fn rows_from_entries(entries: &RecordBatch, owners: &[Owner<'_>], job: &str,
         p.push(i.unwrap_or(0) as u64);
         p
     });
-    let keep: Vec<usize> = (0..entries.num_columns()).filter(|c| {
-        let n = entries.schema().field(*c).name().clone();
-        n != ROW && n != INDEX && n != IDVAL && n != KEY_COLUMN
-    }).collect();
+    let keep: Vec<usize> = (0..entries.num_columns())
+        .filter(|c| {
+            let n = entries.schema().field(*c).name().clone();
+            n != ROW && n != INDEX && n != IDVAL && n != KEY_COLUMN
+        })
+        .collect();
     let user = entries.project(&keep).map_err(Error::storage)?;
-    let parents = owners.iter().any(|o| o.is_parent).then(|| owners.iter().map(|o| Some(o.id.to_string())).collect());
+    let parents = owners
+        .iter()
+        .any(|o| o.is_parent)
+        .then(|| owners.iter().map(|o| Some(o.id.to_string())).collect());
     let rows = with_system_columns(
-        SystemColumns { ids, positions: positions.collect(), job: Some(job.to_string()), parents, call: call.map(str::to_string) },
+        SystemColumns {
+            ids,
+            positions: positions.collect(),
+            job: Some(job.to_string()),
+            parents,
+            call: call.map(str::to_string),
+        },
         &user,
     )?;
-    set_column(&rows, KEY_COLUMN, str_array(owners.iter().map(|o| Some(o.key.to_string())).collect()), Default::default())
+    set_column(
+        &rows,
+        KEY_COLUMN,
+        str_array(owners.iter().map(|o| Some(o.key.to_string())).collect()),
+        Default::default(),
+    )
 }

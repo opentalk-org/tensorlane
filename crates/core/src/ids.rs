@@ -9,7 +9,10 @@ pub const SYSTEM_COLUMNS: [&str; 6] = ["_id", "_pos", "_job", "_parent", "_call"
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn unique_hex(kind: &str, len: usize) -> String {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let key = Hasher::new(kind)
         .field(&nanos.to_le_bytes())
         .field(&std::process::id().to_le_bytes())

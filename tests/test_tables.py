@@ -1,0 +1,168 @@
+"""Tables: ids, order, versions, editing, yields (design section 3.3, 8)."""
+
+import dataclasses
+import pathlib
+from collections.abc import Iterator
+
+import pytest
+
+import fieldgraph as fg
+from conftest import rows
+
+
+def test_literal_rows_and_edits(p):
+    t = p.table("labels", [{"id": "a", "label": "cat"}, {"id": "b", "label": "dog"}])
+    assert rows(p, "SELECT * FROM labels ORDER BY _pos") == [
+        {"_id": "a", "id": "a", "label": "cat"},
+        {"_id": "b", "id": "b", "label": "dog"},
+    ]
+    t.append([{"id": "c", "label": "cow"}])
+    t.update("a", label="lion")
+    t.delete("b")
+    got = rows(p, "SELECT _id, label FROM labels ORDER BY _pos")
+    assert got == [{"_id": "a", "label": "lion"}, {"_id": "c", "label": "cow"}]
+    assert [r["_pos"] for r in rows(p, "SELECT _pos FROM labels ORDER BY _pos")] == [[0], [2]]
+
+
+def test_redefining_unchanged_literal_rows_writes_nothing(p):
+    p.table("t", [{"id": "a", "x": 1}])
+    v = p._runtime.table_version("t")
+    p.table("t", [{"id": "a", "x": 1}])
+    assert p._runtime.table_version("t") == v
+    p.table("t", [{"id": "a", "x": 2}])
+    assert p._runtime.table_version("t") > v
+
+
+def test_duplicate_ids_are_errors(p):
+    with pytest.raises(Exception, match="duplicate"):
+        p.table("t", [{"id": "a"}, {"id": "a"}])
+
+
+def test_star_is_id_plus_user_columns(p):
+    p.table("t", [{"id": "a", "x": 1}])
+    assert list(rows(p, "SELECT * FROM t")[0]) == ["_id", "id", "x"]
+    r = rows(p, "SELECT _id, _pos, _job, _parent, _call, _cursor FROM t")[0]
+    assert r["_pos"] == [0] and r["_parent"] is None
+
+
+def sentences(text: str) -> Iterator[dict]:
+    for i, s in enumerate(text.split(".")):
+        if s.strip():
+            yield {"id": f"s{i}", "text": s.strip()}
+
+
+def test_one_to_many_ids_parents_and_order(p):
+    docs = p.table("docs", [{"id": "a", "text": "One. Two."}, {"id": "b", "text": "Three."}])
+    by_index = p.table("by_index", fg.op(sentences, key=None)(docs.text))
+    j = p.run(by_index).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT _id, _parent, _pos, text FROM by_index ORDER BY _pos")
+    assert got == [
+        {"_id": "a:0", "_parent": "a", "_pos": [0, 0], "text": "One"},
+        {"_id": "a:1", "_parent": "a", "_pos": [0, 1], "text": "Two"},
+        {"_id": "b:0", "_parent": "b", "_pos": [1, 0], "text": "Three"},
+    ]
+
+
+def test_key_field_gives_the_id(p):
+    docs = p.table("docs", [{"id": "a", "text": "One. Two."}])
+    keyed = p.table("keyed", fg.op(sentences, name="keyed_sentences")(docs.text))
+    p.run(keyed).wait()
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM keyed ORDER BY _pos")] == ["s0", "s1"]
+
+
+def test_deleting_a_parent_removes_its_children(p):
+    docs = p.table("docs", [{"id": "a", "text": "One. Two."}, {"id": "b", "text": "Three."}])
+    out = p.table("out", fg.op(sentences, key=None)(docs.text))
+    p.run(out).wait()
+    docs.delete("a")
+    p.run(out).wait()
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM out")] == ["b:0"]
+
+
+@dataclasses.dataclass
+class Metric:
+    step: int
+    loss: float
+
+
+@dataclasses.dataclass
+class Note:
+    text: str
+
+
+def trainer(steps: int):
+    for s in range(steps):
+        yield Metric(s, 1.0 / (s + 1))
+        if s % 2 == 0:
+            yield Note(f"step {s}")
+    return {"steps": steps}
+
+
+def test_source_yields_of_and_result(p):
+    run = fg.op(trainer)(steps=4)
+    metrics = p.table("metrics", run.of(Metric))
+    j = p.run(run, metrics).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT step, loss FROM metrics ORDER BY _pos") == [
+        {"step": s, "loss": 1.0 / (s + 1)} for s in range(4)
+    ]
+    assert p.get(run.result) == {"steps": 4}
+    raw = rows(p, f'SELECT type FROM "{run.name}" ORDER BY _pos')
+    assert {r["type"] for r in raw} == {f"{__name__}:Metric", f"{__name__}:Note"}
+    j2 = p.run(run, metrics).wait()
+    assert j2.status == "succeeded"
+    assert {r["op"]: r for r in j2.progress().to_pylist()}["trainer"]["done"] == 0
+
+
+def make_file(path: str) -> pathlib.Path:
+    out = pathlib.Path(path).with_suffix(".out")
+    out.write_text(pathlib.Path(path).read_text().upper())
+    return out
+
+
+def read_file(f: pathlib.Path) -> str:
+    return f.read_text()
+
+
+def test_paths_are_blobs(p, tmp_path):
+    src = tmp_path / "a.txt"
+    src.write_text("hello")
+    files = p.table("files", [{"id": "a", "path": str(src)}])
+    files["made"] = fg.op(make_file)(files.path)
+    files["text"] = fg.op(read_file)(files.made)
+    j = p.run(files.made, files.text).wait()
+    assert j.status == "succeeded", j._error
+    r = rows(p, "SELECT made, text FROM files")[0]
+    assert r["text"] == "HELLO"
+    blob = p.get(r["made"])
+    assert blob.read_text() == "HELLO"
+    assert (pathlib.Path(p._runtime.store_uri) / "blobs" / r["made"]).exists()
+    [path] = p.get(files.made)
+    assert isinstance(path, pathlib.Path) and path.read_text() == "HELLO"
+
+
+def test_dataclass_values_round_trip(p):
+    pts = p.table("pts", [{"id": "a", "n": 3}])
+    pts["m"] = fg.op(lambda n: Metric(n, n / 2), name="mk")(pts.n)
+    pts["s"] = fg.op(lambda m: m.step + m.loss, name="use")(pts.m)
+    j = p.run(pts.m, pts.s).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT m, s FROM pts") == [{"m": {"step": 3, "loss": 1.5}, "s": 4.5}]
+    assert p.get(pts.m) == [Metric(3, 1.5)]
+
+
+def test_reading_contract(p):
+    import lance
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(lambda x: x + 1, name="inc")(t.x)
+    j = p.run(t.y).wait()
+    store = pathlib.Path(p._runtime.store_uri)
+    assert (store / "_fieldgraph.json").exists()
+    ds = lance.dataset(str(store / "tables" / "t.lance"), version=j.id)
+    tbl = ds.to_table()
+    assert tbl.column("y").to_pylist() == [2]
+    assert {"_id", "_pos", "_job", "_parent", "_call", "_cursor"} <= set(tbl.column_names)
+    t.append([{"id": "b", "x": 5}])
+    assert lance.dataset(str(store / "tables" / "t.lance"), version=j.id).count_rows() == 1

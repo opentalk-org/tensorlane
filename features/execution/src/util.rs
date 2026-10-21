@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt32Array, new_null_array};
+use arrow::array::{
+    Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt32Array, new_null_array,
+};
 use arrow::compute::{cast, take};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_core::{Error, Result};
@@ -19,13 +21,17 @@ pub fn strings(batch: &RecordBatch, name: &str) -> Vec<Option<String>> {
         Some(c) => {
             let c = cast(c, &DataType::Utf8).expect("string cast");
             let s = c.as_string::<i32>();
-            (0..s.len()).map(|i| (!s.is_null(i)).then(|| s.value(i).to_string())).collect()
+            (0..s.len())
+                .map(|i| (!s.is_null(i)).then(|| s.value(i).to_string()))
+                .collect()
         }
     }
 }
 
 pub fn positions(batch: &RecordBatch) -> Vec<Vec<u64>> {
-    let Some(c) = batch.column_by_name("_pos") else { return vec![Vec::new(); batch.num_rows()] };
+    let Some(c) = batch.column_by_name("_pos") else {
+        return vec![Vec::new(); batch.num_rows()];
+    };
     let l = c.as_list::<i32>();
     (0..l.len())
         .map(|i| {
@@ -44,17 +50,21 @@ pub fn extract(batch: &RecordBatch, column: &str, fields: &[String]) -> (ArrayRe
     let schema = batch.schema();
     let (mut a, mut meta) = match schema.index_of(column) {
         Ok(i) => (batch.column(i).clone(), schema.field(i).metadata().clone()),
-        Err(_) => (new_null_array(&DataType::Null, batch.num_rows()), Metadata::new()),
+        Err(_) => (
+            new_null_array(&DataType::Null, batch.num_rows()),
+            Metadata::new(),
+        ),
     };
     for f in fields {
         let next = match (a.as_struct_opt(), a.data_type()) {
-            (Some(s), DataType::Struct(fs)) => match fs.iter().position(|x| x.name() == f) {
-                Some(i) => Some((s.column(i).clone(), fs[i].metadata().clone())),
-                None => None,
-            },
+            (Some(s), DataType::Struct(fs)) => fs
+                .iter()
+                .position(|x| x.name() == f)
+                .map(|i| (s.column(i).clone(), fs[i].metadata().clone())),
             _ => None,
         };
-        (a, meta) = next.unwrap_or_else(|| (new_null_array(&DataType::Null, a.len()), Metadata::new()));
+        (a, meta) =
+            next.unwrap_or_else(|| (new_null_array(&DataType::Null, a.len()), Metadata::new()));
     }
     (a, meta)
 }
@@ -71,14 +81,24 @@ pub fn row_struct(batch: &RecordBatch) -> Result<ArrayRef> {
         }
     }
     if fields.is_empty() {
-        return Ok(new_null_array(&DataType::Struct(Fields::empty()), batch.num_rows()));
+        return Ok(new_null_array(
+            &DataType::Struct(Fields::empty()),
+            batch.num_rows(),
+        ));
     }
-    Ok(Arc::new(StructArray::try_new(Fields::from(fields), cols, None).map_err(Error::storage)?))
+    Ok(Arc::new(
+        StructArray::try_new(Fields::from(fields), cols, None).map_err(Error::storage)?,
+    ))
 }
 
 /// Replace (or append) a column; `metadata` keeps how the client rebuilds values
 /// (dataclass, blob, pickle).
-pub fn set_column(batch: &RecordBatch, name: &str, array: ArrayRef, metadata: std::collections::HashMap<String, String>) -> Result<RecordBatch> {
+pub fn set_column(
+    batch: &RecordBatch,
+    name: &str,
+    array: ArrayRef,
+    metadata: std::collections::HashMap<String, String>,
+) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
     let mut cols = batch.columns().to_vec();
@@ -98,7 +118,11 @@ pub fn set_column(batch: &RecordBatch, name: &str, array: ArrayRef, metadata: st
 
 pub fn take_rows(batch: &RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
     let idx = UInt32Array::from(idx.to_vec());
-    let cols = batch.columns().iter().map(|c| take(c.as_ref(), &idx, None).map_err(Error::storage)).collect::<Result<Vec<_>>>()?;
+    let cols = batch
+        .columns()
+        .iter()
+        .map(|c| take(c.as_ref(), &idx, None).map_err(Error::storage))
+        .collect::<Result<Vec<_>>>()?;
     RecordBatch::try_new(batch.schema(), cols).map_err(Error::storage)
 }
 
@@ -110,7 +134,12 @@ pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
     if a.data_type() == &DataType::Null || a.null_count() == a.len() {
         return Ok(new_null_array(dt, a.len()));
     }
-    cast(a.as_ref(), dt).map_err(|e| Error::Storage(format!("cannot store a {} value in a {dt} column: {e}", a.data_type())))
+    cast(a.as_ref(), dt).map_err(|e| {
+        Error::Storage(format!(
+            "cannot store a {} value in a {dt} column: {e}",
+            a.data_type()
+        ))
+    })
 }
 
 /// Pick the column type for pieces of one column: the first non-null type.
@@ -149,7 +178,12 @@ pub fn unify(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
         let dt = common_type(&cols);
         let meta = batches
             .iter()
-            .filter_map(|b| b.schema().field_with_name(n).ok().map(|f| f.metadata().clone()))
+            .filter_map(|b| {
+                b.schema()
+                    .field_with_name(n)
+                    .ok()
+                    .map(|f| f.metadata().clone())
+            })
             .find(|m| !m.is_empty())
             .unwrap_or_default();
         fields.push(Field::new(n, dt, true).with_metadata(meta));
@@ -189,7 +223,9 @@ pub fn u32s(batch: &RecordBatch, name: &str) -> Vec<Option<u32>> {
         Some(c) => {
             let c = cast(c, &DataType::UInt32).expect("u32 cast");
             let p = c.as_primitive::<arrow::datatypes::UInt32Type>();
-            (0..p.len()).map(|i| (!p.is_null(i)).then(|| p.value(i))).collect()
+            (0..p.len())
+                .map(|i| (!p.is_null(i)).then(|| p.value(i)))
+                .collect()
         }
     }
 }

@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array, UInt64Array};
+use arrow::array::{
+    ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array,
+};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use fg_core::{Error, Key, Result};
 use fg_tables::Tables;
@@ -82,7 +85,11 @@ fn t(v: Vec<Option<i64>>) -> ArrayRef {
 
 impl SystemWriter {
     pub fn new(tables: Arc<Tables>) -> SystemWriter {
-        SystemWriter { tables, buf: Mutex::default(), tracebacks: Mutex::default() }
+        SystemWriter {
+            tables,
+            buf: Mutex::default(),
+            tracebacks: Mutex::default(),
+        }
     }
 
     pub fn call(&self, e: CallEvent) {
@@ -101,9 +108,15 @@ impl SystemWriter {
     }
 
     pub async fn flush(&self) -> Result<()> {
-        let Buffers { calls, errors, logs } = std::mem::take(&mut *self.buf.lock().unwrap());
+        let Buffers {
+            calls,
+            errors,
+            logs,
+        } = std::mem::take(&mut *self.buf.lock().unwrap());
         if !calls.is_empty() {
-            self.tables.append_rows("fg.calls", vec![calls_batch(&calls)?]).await?;
+            self.tables
+                .append_rows("fg.calls", vec![calls_batch(&calls)?])
+                .await?;
         }
         if !errors.is_empty() {
             let mut new_tb = Vec::new();
@@ -121,17 +134,34 @@ impl SystemWriter {
             if !new_tb.is_empty() {
                 let b = RecordBatch::try_from_iter([
                     ("_id", s(new_tb.iter().map(|x| Some(x.0.clone())).collect())),
-                    ("text", s(new_tb.iter().map(|x| Some(x.1.clone())).collect())),
+                    (
+                        "text",
+                        s(new_tb.iter().map(|x| Some(x.1.clone())).collect()),
+                    ),
                 ])
                 .map_err(Error::storage)?;
                 self.tables.upsert_rows("fg.tracebacks", vec![b]).await?;
             }
-            self.tables.append_rows("fg.errors", vec![errors_batch(&errors, hashes)?]).await?;
+            self.tables
+                .append_rows("fg.errors", vec![errors_batch(&errors, hashes)?])
+                .await?;
         }
         if !logs.is_empty() {
-            self.tables.append_rows("fg.logs", vec![logs_batch(&logs)?]).await?;
+            self.tables
+                .append_rows("fg.logs", vec![logs_batch(&logs)?])
+                .await?;
         }
         Ok(())
+    }
+}
+
+/// An empty batch with the schema of a Lance-backed system table.
+pub fn empty_system_table(name: &str) -> Result<RecordBatch> {
+    match name {
+        "calls" => calls_batch(&[]),
+        "errors" => errors_batch(&[], vec![]),
+        "logs" => logs_batch(&[]),
+        other => Err(Error::NotFound(format!("system table fg.{other}"))),
     }
 }
 
@@ -162,17 +192,29 @@ fn calls_batch(c: &[CallEvent]) -> Result<RecordBatch> {
             s(c.iter().map(|e| Some(e.op.clone())).collect()),
             s(c.iter().map(|e| Some(e.op_key.clone())).collect()),
             s(c.iter().map(|e| e.call_key.clone()).collect()),
-            Arc::new(UInt32Array::from(c.iter().map(|e| e.partition).collect::<Vec<_>>())),
+            Arc::new(UInt32Array::from(
+                c.iter().map(|e| e.partition).collect::<Vec<_>>(),
+            )),
             s(c.iter().map(|e| Some(e.worker.clone())).collect()),
-            Arc::new(UInt32Array::from(c.iter().map(|e| e.attempt).collect::<Vec<_>>())),
+            Arc::new(UInt32Array::from(
+                c.iter().map(|e| e.attempt).collect::<Vec<_>>(),
+            )),
             t(c.iter().map(|e| Some(e.started)).collect()),
             t(c.iter().map(|e| e.finished).collect()),
             s(c.iter().map(|e| Some(e.status.clone())).collect()),
-            Arc::new(UInt64Array::from(c.iter().map(|e| e.rows_in).collect::<Vec<_>>())),
-            Arc::new(UInt64Array::from(c.iter().map(|e| e.rows_out).collect::<Vec<_>>())),
-            Arc::new(UInt64Array::from(c.iter().map(|e| e.rows_cached).collect::<Vec<_>>())),
+            Arc::new(UInt64Array::from(
+                c.iter().map(|e| e.rows_in).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt64Array::from(
+                c.iter().map(|e| e.rows_out).collect::<Vec<_>>(),
+            )),
+            Arc::new(UInt64Array::from(
+                c.iter().map(|e| e.rows_cached).collect::<Vec<_>>(),
+            )),
             s(c.iter().map(|e| e.cursor.clone()).collect()),
-            Arc::new(Float64Array::from(c.iter().map(|e| e.gpu_seconds).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(
+                c.iter().map(|e| e.gpu_seconds).collect::<Vec<_>>(),
+            )),
         ],
     )
     .map_err(Error::storage)
@@ -197,7 +239,9 @@ fn errors_batch(e: &[ErrorEvent], hashes: Vec<String>) -> Result<RecordBatch> {
             s(e.iter().map(|x| Some(x.op.clone())).collect()),
             s(e.iter().map(|x| x.call.clone()).collect()),
             s(e.iter().map(|x| x.row_id.clone()).collect()),
-            Arc::new(UInt32Array::from(e.iter().map(|x| x.attempt).collect::<Vec<_>>())),
+            Arc::new(UInt32Array::from(
+                e.iter().map(|x| x.attempt).collect::<Vec<_>>(),
+            )),
             s(e.iter().map(|x| Some(x.error_type.clone())).collect()),
             s(e.iter().map(|x| Some(x.message.clone())).collect()),
             s(hashes.into_iter().map(Some).collect()),
@@ -239,11 +283,23 @@ mod tests {
     #[tokio::test]
     async fn tracebacks_stored_once() {
         let tmp = fg_testing::TempStore::new();
-        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache()).await.unwrap();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
         let tables = Arc::new(Tables::new(store));
         let w = SystemWriter::new(tables.clone());
         for i in 0..3 {
-            w.error(ErrorEvent { job: "j".into(), op: "o".into(), call: None, row_id: Some(format!("r{i}")), attempt: 3, error_type: "ValueError".into(), message: "bad".into(), traceback: "same tb".into(), time: 0 });
+            w.error(ErrorEvent {
+                job: "j".into(),
+                op: "o".into(),
+                call: None,
+                row_id: Some(format!("r{i}")),
+                attempt: 3,
+                error_type: "ValueError".into(),
+                message: "bad".into(),
+                traceback: "same tb".into(),
+                time: 0,
+            });
         }
         w.flush().await.unwrap();
         let tb = tables.latest("fg.tracebacks").await.unwrap().unwrap();

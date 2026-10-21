@@ -29,7 +29,9 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
     if not isinstance(name, str) or not name or "/" in name:
         raise ValueError("a project name is a non-empty string without '/'")
     if cluster is not None:
-        raise NotImplementedError("fg.project(cluster=...) needs the cluster client, which is not implemented yet")
+        raise NotImplementedError(
+            "fg.project(cluster=...) needs the cluster client, which is not implemented yet"
+        )
     p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
     _ops._projects.append(p)
     return p
@@ -90,12 +92,30 @@ class Job:
         rows = []
         for op, p in sorted(data.items()):
             pending = max(0, p["rows_in"] - p["done"] - p["cached"] - p["failed"])
-            rows.append({"op": op, "rows_in": p["rows_in"], "done": p["done"], "cached": p["cached"],
-                         "pending": pending, "failed": p["failed"],
-                         "throughput": (p["done"] / elapsed) if elapsed else 0.0, "workers": 1})
-        schema = pa.schema([("op", pa.string()), ("rows_in", pa.int64()), ("done", pa.int64()),
-                            ("cached", pa.int64()), ("pending", pa.int64()), ("failed", pa.int64()),
-                            ("throughput", pa.float64()), ("workers", pa.int64())])
+            rows.append(
+                {
+                    "op": op,
+                    "rows_in": p["rows_in"],
+                    "done": p["done"],
+                    "cached": p["cached"],
+                    "pending": pending,
+                    "failed": p["failed"],
+                    "throughput": (p["done"] / elapsed) if elapsed else 0.0,
+                    "workers": 1,
+                }
+            )
+        schema = pa.schema(
+            [
+                ("op", pa.string()),
+                ("rows_in", pa.int64()),
+                ("done", pa.int64()),
+                ("cached", pa.int64()),
+                ("pending", pa.int64()),
+                ("failed", pa.int64()),
+                ("throughput", pa.float64()),
+                ("workers", pa.int64()),
+            ]
+        )
         table = pa.Table.from_pylist(rows, schema=schema)
         return Result(lambda: table.to_reader())
 
@@ -106,7 +126,9 @@ class Job:
         while True:
             finished = self.status not in ("queued", "running")
             q = "SELECT line FROM fg.logs WHERE job = ?" + (" AND op = ?" if name else "") + " ORDER BY time"
-            lines = [r["line"] for r in self._project.sql(q, [self.id, name] if name else [self.id]).to_pylist()]
+            lines = [
+                r["line"] for r in self._project.sql(q, [self.id, name] if name else [self.id]).to_pylist()
+            ]
             yield from lines[seen:]
             seen = len(lines)
             if not follow or finished:
@@ -126,7 +148,11 @@ class Project:
 
     def __init__(self, name: str, store: str):
         self.name = name
-        cache = pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache")) / "fieldgraph" / name
+        cache = (
+            pathlib.Path(os.environ.get("XDG_CACHE_HOME", pathlib.Path.home() / ".cache"))
+            / "fieldgraph"
+            / name
+        )
         cache.mkdir(parents=True, exist_ok=True)
         self._worker = InProcessWorker(self)
         self._runtime = _native.Runtime(name, store, str(cache), self._worker)
@@ -135,8 +161,9 @@ class Project:
         self._declared: set[str] = set()
         self._nodes: dict[str, CallNode] = {}
         self._workers: dict[str, dict[str, Any]] = {}
-        self._runtime.register_worker("default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB",
-                                      [], "direct")
+        self._runtime.register_worker(
+            "default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB", [], "direct"
+        )
 
     def __repr__(self) -> str:
         return f"Project({self.name})"
@@ -166,7 +193,8 @@ class Project:
                 raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
             if name in self._declared:
                 raise NotImplementedError(
-                    f"table {name!r} was declared empty and now gets a source: feedback loops are not implemented yet")
+                    f"table {name!r} was declared empty and now gets a source: feedback loops are not implemented yet"
+                )
             object.__setattr__(source, "_name", name)
             self._tables[name] = source
             return source
@@ -201,7 +229,9 @@ class Project:
             raise FileNotFoundError(f"file {p} does not exist")
         return self._runtime.put_blob(str(p))
 
-    def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None, store: bool = True) -> Table:
+    def view(
+        self, name: str, sql: str, *, params: Mapping[str, Any] | None = None, store: bool = True
+    ) -> Table:
         """A SQL node over other tables."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("view names are non-empty, contain no '.', and do not start with '_'")
@@ -214,8 +244,18 @@ class Project:
         self._tables[name] = t
         return t
 
-    def worker(self, name: str, *, ops: Sequence[Op | Any | str], env: str | None = None, cpu: float = 1,
-               gpu: float = 0, memory: str = "4GB", count: int = 1, hosts: str | Sequence[str] = "*") -> None:
+    def worker(
+        self,
+        name: str,
+        *,
+        ops: Sequence[Op | Any | str],
+        env: str | None = None,
+        cpu: float = 1,
+        gpu: float = 0,
+        memory: str = "4GB",
+        count: int = 1,
+        hosts: str | Sequence[str] = "*",
+    ) -> None:
         """Define a kind of worker process."""
         if count < 1 or cpu < 0 or gpu < 0:
             raise ValueError("count >= 1, cpu >= 0 and gpu >= 0 are required")
@@ -229,9 +269,16 @@ class Project:
                 names.append(getattr(o, "__qualname__", repr(o)))
             else:
                 raise TypeError("p.worker(ops=) takes Ops, graphs or op names")
-        self._workers[name] = {"name": name, "ops": names, "env": env, "cpu": float(cpu), "gpu": float(gpu),
-                               "memory": memory, "count": count,
-                               "hosts": [hosts] if isinstance(hosts, str) else list(hosts)}
+        self._workers[name] = {
+            "name": name,
+            "ops": names,
+            "env": env,
+            "cpu": float(cpu),
+            "gpu": float(gpu),
+            "memory": memory,
+            "count": count,
+            "hosts": [hosts] if isinstance(hosts, str) else list(hosts),
+        }
 
     def _worker_specs(self, ops: set[str]) -> list[dict[str, Any]]:
         """Worker definitions, each listing only the ops of this run."""
@@ -239,8 +286,14 @@ class Project:
 
     # ── runs ────────────────────────────────────────────────────────────────
 
-    def run(self, *targets: Column | Table | Value, follow: bool = False, refresh: Sequence[Op] = (),
-            limit: int | None = None, name: str | None = None) -> Job:
+    def run(
+        self,
+        *targets: Column | Table | Value,
+        follow: bool = False,
+        refresh: Sequence[Op] = (),
+        limit: int | None = None,
+        name: str | None = None,
+    ) -> Job:
         """Run the nodes that produced the targets. Nothing else runs."""
         if not targets:
             raise ValueError("p.run needs at least one target")
@@ -265,9 +318,17 @@ class Project:
                 if o not in _ops._registry and o not in _graph_names():
                     raise ValueError(f"p.worker({w['name']!r}) names unknown op {o!r}")
         commit, dirty = git_state()
-        request = {"graph": spec, "targets": target_specs, "follow": follow, "refresh": [r.name for r in refresh],
-                   "limit": limit, "name": name, "git_commit": commit, "git_dirty_hash": dirty,
-                   "client_host": socket.gethostname()}
+        request = {
+            "graph": spec,
+            "targets": target_specs,
+            "follow": follow,
+            "refresh": [r.name for r in refresh],
+            "limit": limit,
+            "name": name,
+            "git_commit": commit,
+            "git_dirty_hash": dirty,
+            "client_host": socket.gethostname(),
+        }
         return Job(self, self._runtime.submit(json.dumps(request)))
 
     def job(self, id: str) -> Job:
@@ -279,8 +340,11 @@ class Project:
         """Read-only query over committed data, streamed back."""
         if params is not None and not isinstance(params, Sequence | Mapping) or isinstance(params, str):
             raise TypeError("params is a list or a dict")
-        payload = None if params is None else json.dumps(list(params) if isinstance(params, Sequence) else dict(params),
-                                                         default=str)
+        payload = (
+            None
+            if params is None
+            else json.dumps(list(params) if isinstance(params, Sequence) else dict(params), default=str)
+        )
         return Result(lambda: self._runtime.sql(query, payload))
 
     def get(self, ref: Value | Column | str) -> Any:
@@ -307,12 +371,16 @@ class Project:
             if ref._node is not None:
                 named = [n for n, x in ref._table._columns.items() if x is ref._node]
                 if not named:
-                    raise LookupError("unnamed columns are not stored; name it with t['col'] = ... or read it in a node")
+                    raise LookupError(
+                        "unnamed columns are not stored; name it with t['col'] = ... or read it in a node"
+                    )
                 col = named[0]
-            sel = '"' + col.replace('"', '""') + '"' + "".join(f"['{f}']" for f in ref._fields)
-            reader = self._runtime.sql(f'SELECT {sel} AS v FROM "{table}" ORDER BY _pos', None)
-            t = reader.read_all()
-            return codec.decode(t.column(0).combine_chunks(), t.schema.field(0), self._runtime.blob_path)
+            quoted = '"' + col.replace('"', '""') + '"'
+            t = self._runtime.sql(f'SELECT {quoted} FROM "{table}" ORDER BY _pos', None).read_all()
+            arr, field = t.column(0).combine_chunks(), t.schema.field(0)
+            for f in ref._fields:
+                arr, field = arr.field(f), field.type.field(f)
+            return codec.decode(arr, field, self._runtime.blob_path)
         raise TypeError("p.get takes a Value, a Column or a blob hash")
 
 
@@ -343,4 +411,3 @@ def _encode_rows(rows: list[dict[str, Any]], put_blob: Any) -> pa.RecordBatch:
         ids.append(str(r["id"]))
     first = {"_id": pa.array(ids, pa.string())}
     return codec.encode_records(rows, put_blob, first)
-

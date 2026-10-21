@@ -16,11 +16,17 @@ pub fn align_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<Record
     }
     for f in batch.schema().fields() {
         if target.field_with_name(f.name()).is_err() {
-            return Err(Error::Storage(format!("column {} is not in the table schema", f.name())));
+            return Err(Error::Storage(format!(
+                "column {} is not in the table schema",
+                f.name()
+            )));
         }
     }
     let n = batch.num_rows();
-    let opts = CastOptions { safe: false, ..Default::default() };
+    let opts = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
     let cols = target
         .fields()
         .iter()
@@ -40,7 +46,8 @@ pub fn align_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<Record
             }
         })
         .collect::<Result<Vec<_>>>()?;
-    RecordBatch::try_new(Arc::new(Schema::new(target.fields().clone())), cols).map_err(Error::storage)
+    RecordBatch::try_new(Arc::new(Schema::new(target.fields().clone())), cols)
+        .map_err(Error::storage)
 }
 
 #[cfg(test)]
@@ -52,10 +59,22 @@ mod tests {
 
     #[test]
     fn widens_and_null_fills() {
-        let target = Arc::new(Schema::new(vec![Field::new("a", DataType::Float64, true), Field::new("b", DataType::Utf8, true)]));
-        let b = RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)]).unwrap();
+        let target = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Float64, true),
+            Field::new("b", DataType::Utf8, true),
+        ]));
+        let b =
+            RecordBatch::try_from_iter([("a", Arc::new(Int64Array::from(vec![1, 2])) as ArrayRef)])
+                .unwrap();
         let out = align_to_schema(&b, &target).unwrap();
-        assert_eq!(out.column(0).as_any().downcast_ref::<Float64Array>().unwrap().value(1), 2.0);
+        assert_eq!(
+            out.column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(1),
+            2.0
+        );
         assert_eq!(out.column(1).null_count(), 2);
     }
 }

@@ -30,6 +30,9 @@ impl Default for Config {
 impl Config {
     /// Test mode keeps the same semantics but commits often so tests see rows quickly.
     pub fn test_mode() -> Self {
-        Config { commit_interval: Duration::from_millis(200), ..Config::default() }
+        Config {
+            commit_interval: Duration::from_millis(200),
+            ..Config::default()
+        }
     }
 }

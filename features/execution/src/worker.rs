@@ -68,5 +68,10 @@ pub trait SourceCall: Send {
 pub trait WorkerPool: Send + Sync {
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>>;
     fn call_expand(&self, req: RowsRequest) -> BoxFuture<'_, Result<YieldChunk>>;
-    fn start_source(&self, job_id: &str, node: &str, op: &str) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
+    fn start_source(
+        &self,
+        job_id: &str,
+        node: &str,
+        op: &str,
+    ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
 }

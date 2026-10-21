@@ -36,13 +36,24 @@ fn string_list(values: Vec<Vec<String>>) -> ArrayRef {
 
 fn json_strings(s: &str) -> Vec<String> {
     match serde_json::from_str::<serde_json::Value>(s) {
-        Ok(serde_json::Value::Array(a)) => a.into_iter().map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).collect(),
+        Ok(serde_json::Value::Array(a)) => a
+            .into_iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .collect(),
         _ => Vec::new(),
     }
 }
 
 fn input_fields() -> Fields {
-    Fields::from(vec![Field::new("node", DataType::Utf8, true), Field::new("table", DataType::Utf8, true), Field::new("version", DataType::UInt64, true)])
+    Fields::from(vec![
+        Field::new("node", DataType::Utf8, true),
+        Field::new("table", DataType::Utf8, true),
+        Field::new("version", DataType::UInt64, true),
+    ])
 }
 
 /// Build one catalog-backed system table (`jobs`, `ops`, `recipes`, `workers`).
@@ -50,14 +61,22 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
     match name {
         "jobs" => {
             let jobs = catalog.jobs().await?;
-            let mut inputs = ListBuilder::new(StructBuilder::from_fields(input_fields(), jobs.len()));
+            let mut inputs =
+                ListBuilder::new(StructBuilder::from_fields(input_fields(), jobs.len()));
             for j in &jobs {
-                let parsed: Vec<serde_json::Value> = serde_json::from_str(&j.inputs).unwrap_or_default();
+                let parsed: Vec<serde_json::Value> =
+                    serde_json::from_str(&j.inputs).unwrap_or_default();
                 for i in parsed {
                     let s = inputs.values();
-                    s.field_builder::<StringBuilder>(0).unwrap().append_option(i["node"].as_str());
-                    s.field_builder::<StringBuilder>(1).unwrap().append_option(i["table"].as_str());
-                    s.field_builder::<UInt64Builder>(2).unwrap().append_option(i["version"].as_u64());
+                    s.field_builder::<StringBuilder>(0)
+                        .unwrap()
+                        .append_option(i["node"].as_str());
+                    s.field_builder::<StringBuilder>(1)
+                        .unwrap()
+                        .append_option(i["table"].as_str());
+                    s.field_builder::<UInt64Builder>(2)
+                        .unwrap()
+                        .append_option(i["version"].as_u64());
                     s.append(true);
                 }
                 inputs.append(true);
@@ -72,9 +91,21 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("git_commit", DataType::Utf8, true),
                 Field::new("git_dirty_hash", DataType::Utf8, true),
                 Field::new("client_host", DataType::Utf8, true),
-                Field::new("targets", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true),
+                Field::new(
+                    "targets",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    true,
+                ),
                 Field::new("pinned", DataType::Boolean, false),
-                Field::new("inputs", DataType::List(Arc::new(Field::new("item", DataType::Struct(input_fields()), true))), true),
+                Field::new(
+                    "inputs",
+                    DataType::List(Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(input_fields()),
+                        true,
+                    ))),
+                    true,
+                ),
             ]);
             RecordBatch::try_new(
                 Arc::new(schema),
@@ -89,7 +120,9 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     strings(jobs.iter().map(|j| j.git_dirty_hash.clone()).collect()),
                     strings(jobs.iter().map(|j| j.client_host.clone()).collect()),
                     string_list(jobs.iter().map(|j| json_strings(&j.targets)).collect()),
-                    Arc::new(BooleanArray::from(jobs.iter().map(|j| j.pinned).collect::<Vec<_>>())),
+                    Arc::new(BooleanArray::from(
+                        jobs.iter().map(|j| j.pinned).collect::<Vec<_>>(),
+                    )),
                     Arc::new(inputs.finish()),
                 ],
             )
@@ -102,7 +135,11 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("op_key", DataType::Utf8, false),
                 Field::new("code_hash", DataType::Utf8, false),
                 Field::new("packages", DataType::Utf8, true),
-                Field::new("reaches", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true),
+                Field::new(
+                    "reaches",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    true,
+                ),
                 Field::new("init", DataType::Utf8, true),
                 Field::new("args", DataType::Utf8, true),
                 Field::new("defined_in_job", DataType::Utf8, true),
@@ -138,7 +175,11 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 vec![
                     strings(rs.iter().map(|r| Some(r.table_name.clone())).collect()),
                     strings(rs.iter().map(|r| Some(r.column.clone())).collect()),
-                    strings(rs.iter().map(|r| (!r.op_key.is_empty()).then(|| r.op_key.clone())).collect()),
+                    strings(
+                        rs.iter()
+                            .map(|r| (!r.op_key.is_empty()).then(|| r.op_key.clone()))
+                            .collect(),
+                    ),
                     strings(rs.iter().map(|r| r.job.clone()).collect()),
                     times(rs.iter().map(|r| Some(r.defined)).collect()),
                 ],
@@ -155,7 +196,11 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("cpu", DataType::Float64, true),
                 Field::new("gpu", DataType::Float64, true),
                 Field::new("memory", DataType::Utf8, true),
-                Field::new("ops", DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))), true),
+                Field::new(
+                    "ops",
+                    DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                    true,
+                ),
                 Field::new("transport", DataType::Utf8, true),
                 Field::new("started", ts(), true),
                 Field::new("alive", DataType::Boolean, false),
@@ -167,13 +212,19 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     strings(ws.iter().map(|w| Some(w.process.clone())).collect()),
                     strings(ws.iter().map(|w| Some(w.host.clone())).collect()),
                     strings(ws.iter().map(|w| w.env.clone()).collect()),
-                    Arc::new(Float64Array::from(ws.iter().map(|w| w.cpu).collect::<Vec<_>>())),
-                    Arc::new(Float64Array::from(ws.iter().map(|w| w.gpu).collect::<Vec<_>>())),
+                    Arc::new(Float64Array::from(
+                        ws.iter().map(|w| w.cpu).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Float64Array::from(
+                        ws.iter().map(|w| w.gpu).collect::<Vec<_>>(),
+                    )),
                     strings(ws.iter().map(|w| Some(w.memory.clone())).collect()),
                     string_list(ws.iter().map(|w| json_strings(&w.ops)).collect()),
                     strings(ws.iter().map(|w| Some(w.transport.clone())).collect()),
                     times(ws.iter().map(|w| Some(w.started)).collect()),
-                    Arc::new(BooleanArray::from(ws.iter().map(|w| w.alive).collect::<Vec<_>>())),
+                    Arc::new(BooleanArray::from(
+                        ws.iter().map(|w| w.alive).collect::<Vec<_>>(),
+                    )),
                 ],
             )
             .map_err(Error::storage)

@@ -1,0 +1,254 @@
+"""What a run computes (design section 3.4), job records, errors and retries."""
+
+import json
+from collections.abc import Iterator
+
+import pytest
+
+import fieldgraph as fg
+from conftest import progress, rows
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+def plus_one(x: int) -> int:
+    return x + 1
+
+
+def test_unlisted_inputs_read_at_job_start_and_recorded(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    t["e"] = fg.op(plus_one)(t.d)
+    j1 = p.run(t.d).wait()
+    assert j1.status == "succeeded"
+    assert rows(p, "SELECT d, e FROM t") == [{"d": 2, "e": None}], "only listed nodes run"
+    j2 = p.run(t.e).wait()
+    assert rows(p, "SELECT e FROM t") == [{"e": 3}]
+    [job] = rows(p, "SELECT inputs, targets, status, git_commit FROM fg.jobs WHERE id = ?", [j2.id])
+    assert job["status"] == "succeeded"
+    assert job["targets"] == ["t.e"]
+    assert {i["table"] for i in job["inputs"]} == {"t"}
+
+
+def test_listing_a_column_reads_its_unlisted_inputs_as_committed(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    t["e"] = fg.op(plus_one)(t.d)
+    j = p.run(t.e).wait()
+    assert j.status == "succeeded"
+    assert rows(p, "SELECT d, e FROM t") == [{"d": None, "e": None}], "d is unlisted: NULL, so e has no input"
+
+
+def flaky_state():
+    return {"calls": 0}
+
+
+STATE = {"calls": 0}
+
+
+def flaky(x: int) -> int:
+    STATE["calls"] += 1
+    if STATE["calls"] < 3:
+        raise RuntimeError("transient")
+    return x
+
+
+def always_fails(x: int) -> int:
+    raise ValueError(f"bad row {x}")
+
+
+def test_retries_then_success(p):
+    STATE["calls"] = 0
+    t = p.table("t", [{"id": "a", "x": 7}])
+    t["y"] = fg.op(flaky, retries=3)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded"
+    assert rows(p, "SELECT y FROM t") == [{"y": 7}]
+    assert STATE["calls"] == 3
+
+
+def test_failed_rows_are_recorded_and_absent_downstream(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    t["y"] = fg.op(always_fails, retries=1)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded"
+    errs = rows(
+        p,
+        "SELECT _id, error_type, message, attempt, traceback FROM fg.errors WHERE job = ? ORDER BY _id",
+        [j.id],
+    )
+    assert [(e["_id"], e["error_type"], e["attempt"]) for e in errs] == [
+        ("a", "ValueError", 2),
+        ("b", "ValueError", 2),
+    ]
+    assert "bad row 1" in errs[0]["message"] and "Traceback" in errs[0]["traceback"]
+    assert progress(j)["always_fails"]["failed"] == 2
+
+
+def test_timeout_counts_as_a_failure(p):
+    import time
+
+    def slow(x: int) -> int:
+        time.sleep(2)
+        return x
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(slow, timeout=0.1, retries=0)(t.x)
+    j = p.run(t.y).wait()
+    assert rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [j.id]) == [
+        {"error_type": "TimeoutError"}
+    ]
+
+
+def numbers(n: int) -> Iterator[dict]:
+    for i in range(n):
+        yield {"id": f"r{i}", "v": i}
+
+
+def test_limit_caps_sources_and_full_run_reuses(p):
+    src = p.table("src", fg.op(numbers)(n=50))
+    src["d"] = fg.op(double)(src.v)
+    j = p.run(src, src.d, limit=10).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n FROM src") == [{"n": 10}]
+    j2 = p.run(src, src.d).wait()
+    assert rows(p, "SELECT count(*) AS n FROM src") == [{"n": 50}]
+    assert progress(j2)["double"]["cached"] == 10
+    assert progress(j2)["double"]["done"] == 40
+
+
+def test_logs_are_captured_per_job(p):
+    def talk(x: int) -> int:
+        print(f"row {x}")
+        return x
+
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    talk_op = fg.op(talk)
+    t["y"] = talk_op(t.x)
+    j = p.run(t.y).wait()
+    assert sorted(j.logs()) == ["row 1", "row 2"]
+    assert sorted(j.logs(op=talk_op)) == ["row 1", "row 2"]
+    assert list(j.logs(op="other")) == []
+    assert rows(p, "SELECT DISTINCT stream FROM fg.logs") == [{"stream": "stdout"}]
+
+
+def test_pin_and_attach(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    j = p.run(t.y).wait()
+    j.pin()
+    again = p.job(j.id)
+    assert again.status == "succeeded"
+    assert rows(p, "SELECT pinned FROM fg.jobs WHERE id = ?", [j.id]) == [{"pinned": True}]
+
+
+def test_ops_and_recipes_are_recorded(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    j = p.run(t.y).wait()
+    [op] = rows(
+        p, "SELECT name, op_key, code_hash, reaches, defined_in_job FROM fg.ops WHERE name = 'double'"
+    )
+    assert op["defined_in_job"] == j.id and f"{__name__}.double" in op["reaches"]
+    assert rows(p, 'SELECT table_name, "column" FROM fg.recipes') == [{"table_name": "t", "column": "y"}]
+    calls = rows(p, "SELECT op, status, rows_in FROM fg.calls WHERE job = ?", [j.id])
+    assert calls == [{"op": "double", "status": "succeeded", "rows_in": 1}]
+
+
+def test_changing_a_recipe_hides_stale_cells(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    t["y"] = fg.op(plus_one)(t.x)
+    t["z"] = fg.op(double)(t.x)
+    p.run(t.z).wait()
+    assert rows(p, "SELECT y, z FROM t") == [{"y": None, "z": 2}], "y was computed under the old recipe"
+    p.run(t.y).wait()
+    assert rows(p, "SELECT y FROM t") == [{"y": 2}]
+
+
+def test_deleting_a_recipe(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    del t["y"]
+    assert list(rows(p, "SELECT * FROM t")[0]) == ["_id", "id", "x"]
+
+
+def test_definition_time_errors():
+    def gen(x: int) -> Iterator[int]:
+        yield x
+
+    def stream(xs: Iterator[int]) -> int:
+        return sum(xs)
+
+    def unannotated(x, state):
+        yield x
+
+    with pytest.raises(ValueError, match="batch="):
+        fg.op(gen, batch=fg.Batch())
+    with pytest.raises(ValueError, match="batch="):
+        fg.op(stream, batch=fg.Batch())
+    with pytest.raises(ValueError, match="by="):
+        fg.op(double, by="k")
+    with pytest.raises(ValueError, match="annotation"):
+        fg.op(unannotated, resume="state")
+    a = fg.op(gen, name="dup")
+    with pytest.raises(ValueError, match="distinct name"):
+        fg.op(gen, name="dup", key=None)
+    assert a.name == "dup"
+
+
+def test_two_ops_with_one_name_in_a_run(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double, name="same")(t.x)
+    t["z"] = fg.op(plus_one, name="same")(t.x)
+    with pytest.raises(ValueError, match="distinct name"):
+        p.run(t.y, t.z)
+
+
+def test_recipe_conflict_between_running_jobs(p):
+    import threading
+
+    gate = threading.Event()
+
+    def wait_gate(x: int) -> int:
+        gate.wait(10)
+        return x
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(wait_gate)(t.x)
+    j = p.run(t.y)
+    t["y"] = fg.op(double)(t.x)
+    with pytest.raises(fg.RecipeConflict):
+        p.run(t.y)
+    gate.set()
+    j.wait()
+
+
+def test_cancel(p):
+    import threading
+
+    gate = threading.Event()
+
+    def blocked(x: int) -> int:
+        gate.wait(10)
+        return x
+
+    src = p.table("src", fg.op(numbers, name="nums")(n=3000))
+    src["y"] = fg.op(blocked)(src.v)
+    j = p.run(src, src.y)
+    j.cancel()
+    gate.set()
+    assert j.wait(30).status == "cancelled"
+
+
+def test_progress_reports_per_op(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    t["y"] = fg.op(double)(t.x)
+    j = p.run(t.y).wait()
+    pr = progress(j)["double"]
+    assert (pr["rows_in"], pr["done"], pr["cached"], pr["pending"], pr["failed"]) == (4, 4, 0, 0, 0)
+    assert json.loads(p._runtime.progress(j.id))

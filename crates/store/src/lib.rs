@@ -6,4 +6,4 @@ mod blobs;
 mod layout;
 
 pub use blobs::BlobStore;
-pub use layout::{Store, CONTRACT_VERSION};
+pub use layout::{CONTRACT_VERSION, Store};

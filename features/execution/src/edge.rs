@@ -61,17 +61,28 @@ pub fn edge(kind: EdgeKind, capacity: usize) -> (Sender, Receiver) {
     let inner = Arc::new(Inner {
         kind,
         capacity: capacity.max(1),
-        state: Mutex::new(State { mem: VecDeque::new(), spill: None, senders: 1 }),
+        state: Mutex::new(State {
+            mem: VecDeque::new(),
+            spill: None,
+            senders: 1,
+        }),
         readable: Notify::new(),
         writable: Notify::new(),
     });
-    (Sender { inner: inner.clone() }, Receiver { inner })
+    (
+        Sender {
+            inner: inner.clone(),
+        },
+        Receiver { inner },
+    )
 }
 
 impl Clone for Sender {
     fn clone(&self) -> Self {
         self.inner.state.lock().unwrap().senders += 1;
-        Sender { inner: self.inner.clone() }
+        Sender {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -86,7 +97,8 @@ impl Drop for Sender {
 fn encode(msg: &Msg) -> Result<Vec<u8>> {
     let mut body = Vec::new();
     {
-        let mut w = StreamWriter::try_new(&mut body, &msg.batch.schema()).map_err(Error::storage)?;
+        let mut w =
+            StreamWriter::try_new(&mut body, &msg.batch.schema()).map_err(Error::storage)?;
         w.write(&msg.batch).map_err(Error::storage)?;
         w.finish().map_err(Error::storage)?;
     }
@@ -110,8 +122,14 @@ fn read_spilled(sp: &mut Spill) -> Result<Msg> {
     sp.read_pos += 9 + n as u64;
     sp.count -= 1;
     let mut sr = StreamReader::try_new(std::io::Cursor::new(body), None).map_err(Error::storage)?;
-    let batch = sr.next().ok_or_else(|| Error::Storage("empty spill record".into()))?.map_err(Error::storage)?;
-    Ok(Msg { batch, fresh: fresh[0] != 0 })
+    let batch = sr
+        .next()
+        .ok_or_else(|| Error::Storage("empty spill record".into()))?
+        .map_err(Error::storage)?;
+    Ok(Msg {
+        batch,
+        fresh: fresh[0] != 0,
+    })
 }
 
 impl Sender {
@@ -128,7 +146,12 @@ impl Sender {
                 }
                 if self.inner.kind == EdgeKind::Stored {
                     if st.spill.is_none() {
-                        st.spill = Some(Spill { file: tempfile::tempfile()?, write_pos: 0, read_pos: 0, count: 0 });
+                        st.spill = Some(Spill {
+                            file: tempfile::tempfile()?,
+                            write_pos: 0,
+                            read_pos: 0,
+                            count: 0,
+                        });
                     }
                     let sp = st.spill.as_mut().unwrap();
                     let bytes = encode(&msg)?;
@@ -161,14 +184,14 @@ impl Receiver {
                     self.inner.writable.notify_one();
                     return Ok(Some(m));
                 }
-                if let Some(sp) = st.spill.as_mut() {
-                    if sp.count > 0 {
-                        let m = read_spilled(sp)?;
-                        if sp.count == 0 {
-                            st.spill = None;
-                        }
-                        return Ok(Some(m));
+                if let Some(sp) = st.spill.as_mut()
+                    && sp.count > 0
+                {
+                    let m = read_spilled(sp)?;
+                    if sp.count == 0 {
+                        st.spill = None;
                     }
+                    return Ok(Some(m));
                 }
                 if st.senders == 0 {
                     return Ok(None);
@@ -196,7 +219,14 @@ mod tests {
     use super::*;
 
     fn msg(v: i64) -> Msg {
-        Msg { batch: RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![v])) as ArrayRef)]).unwrap(), fresh: true }
+        Msg {
+            batch: RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from(vec![v])) as ArrayRef,
+            )])
+            .unwrap(),
+            fresh: true,
+        }
     }
 
     #[tokio::test]
@@ -208,7 +238,14 @@ mod tests {
         drop(tx);
         let mut got = Vec::new();
         while let Some(m) = rx.recv().await.unwrap() {
-            got.push(m.batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0));
+            got.push(
+                m.batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .value(0),
+            );
         }
         assert_eq!(got, (0..10).collect::<Vec<_>>());
     }
@@ -217,7 +254,8 @@ mod tests {
     async fn bounded_edge_blocks_until_read() {
         let (tx, mut rx) = edge(EdgeKind::Bounded, 1);
         tx.send(msg(1)).await.unwrap();
-        let blocked = tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(msg(2))).await;
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(msg(2))).await;
         assert!(blocked.is_err(), "a full bounded edge blocks the sender");
         assert!(rx.recv().await.unwrap().is_some());
         tx.send(msg(3)).await.unwrap();

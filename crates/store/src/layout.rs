@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fg_core::{Error, Result};
-use object_store::{ObjectStore, ObjectStoreExt};
 use object_store::local::LocalFileSystem;
+use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::BlobStore;
 
@@ -32,14 +32,29 @@ impl Store {
             let dir = PathBuf::from(uri);
             std::fs::create_dir_all(&dir)?;
             let dir = dir.canonicalize()?;
-            (Arc::new(LocalFileSystem::new()), object_store::path::Path::from_filesystem_path(&dir).map_err(Error::storage)?, Some(dir))
+            (
+                Arc::new(LocalFileSystem::new()),
+                object_store::path::Path::from_filesystem_path(&dir).map_err(Error::storage)?,
+                Some(dir),
+            )
         };
         let uri = match &local {
             Some(dir) => dir.to_string_lossy().into_owned(),
             None => uri.trim_end_matches('/').to_string(),
         };
-        let blobs = BlobStore::new(objects.clone(), prefix.clone().join("blobs"), local.as_ref().map(|d| d.join("blobs")), cache_dir.join("blobs"));
-        let store = Store { uri, local, objects, prefix, blobs };
+        let blobs = BlobStore::new(
+            objects.clone(),
+            prefix.clone().join("blobs"),
+            local.as_ref().map(|d| d.join("blobs")),
+            cache_dir.join("blobs"),
+        );
+        let store = Store {
+            uri,
+            local,
+            objects,
+            prefix,
+            blobs,
+        };
         store.write_contract().await?;
         Ok(store)
     }
@@ -91,8 +106,10 @@ impl Store {
             "versions": "each commit is a Lance version; job and call ids are Lance tags"
         });
         let bytes = serde_json::to_vec_pretty(&body).map_err(Error::storage)?;
-        self.objects.put(&path, bytes.into()).await.map_err(Error::storage)?;
+        self.objects
+            .put(&path, bytes.into())
+            .await
+            .map_err(Error::storage)?;
         Ok(())
     }
 }
-

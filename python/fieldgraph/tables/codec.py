@@ -27,8 +27,13 @@ _INT64 = (-(2**63), 2**63 - 1)
 class _Kind:
     __slots__ = ("tag", "fields", "cls", "elem")
 
-    def __init__(self, tag: str, fields: dict[str, _Kind] | None = None, cls: str | None = None,
-                 elem: _Kind | None = None):
+    def __init__(
+        self,
+        tag: str,
+        fields: dict[str, _Kind] | None = None,
+        cls: str | None = None,
+        elem: _Kind | None = None,
+    ):
         self.tag = tag
         self.fields = fields
         self.cls = cls
@@ -59,8 +64,11 @@ def _kind(v: Any) -> _Kind:
     if isinstance(v, pathlib.PurePath):
         return _Kind("path")
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
-        return _Kind("struct", {f.name: _kind(getattr(v, f.name)) for f in dataclasses.fields(v)},
-                     cls=class_name(type(v)))
+        return _Kind(
+            "struct",
+            {f.name: _kind(getattr(v, f.name)) for f in dataclasses.fields(v)},
+            cls=class_name(type(v)),
+        )
     if isinstance(v, Mapping) and all(isinstance(k, str) for k in v):
         if not v:
             return _PICKLE
@@ -149,7 +157,9 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
     return v
 
 
-def encode(name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str]) -> tuple[pa.Field, pa.Array]:
+def encode(
+    name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str]
+) -> tuple[pa.Field, pa.Array]:
     """One column from Python values."""
     k = _NULL
     for v in values:
@@ -159,8 +169,11 @@ def encode(name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str]
     return f, arr
 
 
-def encode_records(records: list[Mapping[str, Any]], put_blob: Callable[[pathlib.Path], str],
-                   first: dict[str, pa.Array] | None = None) -> pa.RecordBatch:
+def encode_records(
+    records: list[Mapping[str, Any]],
+    put_blob: Callable[[pathlib.Path], str],
+    first: dict[str, pa.Array] | None = None,
+) -> pa.RecordBatch:
     """A batch whose columns are the union of the records' keys (`first`: ready-made leading
     columns of the same length)."""
     names: list[str] = []
@@ -223,7 +236,10 @@ def _rebuild(v: Any, f: pa.Field, blob_path: Callable[[str], str]) -> Any:
         return pathlib.Path(blob_path(v))
     t = f.type
     if pa.types.is_struct(t):
-        d = {t.field(i).name: _rebuild(v.get(t.field(i).name), t.field(i), blob_path) for i in range(t.num_fields)}
+        d = {
+            t.field(i).name: _rebuild(v.get(t.field(i).name), t.field(i), blob_path)
+            for i in range(t.num_fields)
+        }
         cls = _load_class(meta[CLASS].decode()) if CLASS in meta else None
         if cls is not None and dataclasses.is_dataclass(cls):
             names = {x.name for x in dataclasses.fields(cls) if x.init}

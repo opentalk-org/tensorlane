@@ -68,25 +68,24 @@ class _Tee(io.TextIOBase):
         return getattr(self.original, name)
 
 
-_tees: list[_Tee] = []
-
-
-def _install_tees() -> None:
-    if not _tees:
-        out, err = _Tee("stdout", sys.stdout), _Tee("stderr", sys.stderr)
-        sys.stdout, sys.stderr = out, err
-        _tees.extend([out, err])
+def _install_tees() -> list[_Tee]:
+    """Wrap the current stdout/stderr (someone, e.g. pytest, may have replaced them)."""
+    if not isinstance(sys.stdout, _Tee):
+        sys.stdout = _Tee("stdout", sys.stdout)
+    if not isinstance(sys.stderr, _Tee):
+        sys.stderr = _Tee("stderr", sys.stderr)
+    return [sys.stdout, sys.stderr]
 
 
 class _Logged:
     def __enter__(self) -> list[tuple[str, str]]:
-        _install_tees()
+        self.tees = _install_tees()
         self.lines: list[tuple[str, str]] = []
         _capture.lines = self.lines
         return self.lines
 
     def __exit__(self, *exc: object) -> None:
-        for t in _tees:
+        for t in self.tees:
             t.flush_partial()
         _capture.lines = None
 
@@ -121,12 +120,12 @@ class InProcessWorker:
 
     def _callable(self, node: CallNode) -> Callable[..., Any]:
         op = node.op
-        if not op.is_class:
-            return op.fn
+        if not op._is_class:
+            return op._fn
         with self.lock:
             inst = self.instances.get(op.name)
             if inst is None:
-                inst = op.fn(**self._resolve(op.init))
+                inst = op._fn(**self._resolve(op._init))
                 self.instances[op.name] = inst
         return inst
 
@@ -154,7 +153,7 @@ class InProcessWorker:
     def _attempts(self, node: CallNode, fn: Callable[[], Any]) -> Any:
         """Run `fn` up to retries+1 times; raise the last failure."""
         last: _Failure | None = None
-        for attempt in range(1, node.op.retries + 2):
+        for attempt in range(1, node.op._retries + 2):
             try:
                 return attempt, self._timed(node, fn)
             except _Failure as f:
@@ -164,7 +163,7 @@ class InProcessWorker:
         raise last
 
     def _timed(self, node: CallNode, fn: Callable[[], Any]) -> Any:
-        timeout = node.op.timeout
+        timeout = node.op._timeout
         try:
             if timeout is None:
                 return fn()
@@ -200,20 +199,25 @@ class InProcessWorker:
         errors: list[tuple[int, int, str, str, str, bool]] = []
         with _Logged() as logs:
             fn = self._callable(node)
-            if node.op.batch is not None:
+            if node.op._batch is not None:
                 for chunk in _chunks(node, cols, n):
                     kwargs = {**consts, **{k: [cols[k][i] for i in chunk] for k in cols}}
                     try:
                         _, out = self._attempts(node, lambda kw=kwargs: self._call(fn, kw))
                         out = list(out)
                         if len(out) != len(chunk):
-                            raise _Failure("ValueError", f"batched op returned {len(out)} values for {len(chunk)} rows", "", False)
+                            raise _Failure(
+                                "ValueError",
+                                f"batched op returned {len(out)} values for {len(chunk)} rows",
+                                "",
+                                False,
+                            )
                         for i, v in zip(chunk, out, strict=True):
                             values[i] = v
                     except _Failure as f:
                         for i in chunk:
                             errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
-            elif node.op.is_async and node.op.concurrency > 1:
+            elif node.op._is_async and node.op._concurrency > 1:
                 values, errors = self._async_rows(node, fn, cols, consts, n)
             else:
                 for i in range(n):
@@ -223,26 +227,36 @@ class InProcessWorker:
                     except _Failure as f:
                         errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
         bad = {e[0] for e in errors}
-        field, arr = codec.encode("value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob)
+        field, arr = codec.encode(
+            "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
+        )
         out = pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
         return out, errors, logs, self.name
 
-    def _async_rows(self, node: CallNode, fn: Callable[..., Any], cols: dict[str, list[Any]],
-                    consts: dict[str, Any], n: int):
+    def _async_rows(
+        self,
+        node: CallNode,
+        fn: Callable[..., Any],
+        cols: dict[str, list[Any]],
+        consts: dict[str, Any],
+        n: int,
+    ):
         values: list[Any] = [None] * n
         errors: list[tuple[int, int, str, str, str, bool]] = []
-        sem_size = node.op.concurrency
+        sem_size = node.op._concurrency
 
         async def one(i: int, sem: asyncio.Semaphore) -> None:
             kwargs = {**consts, **{k: cols[k][i] for k in cols}}
             async with sem:
-                for attempt in range(1, node.op.retries + 2):
+                for attempt in range(1, node.op._retries + 2):
                     try:
                         coro = fn(**kwargs)
-                        values[i] = await (asyncio.wait_for(coro, node.op.timeout) if node.op.timeout else coro)
+                        values[i] = await (
+                            asyncio.wait_for(coro, node.op._timeout) if node.op._timeout else coro
+                        )
                         return
                     except Exception as e:  # noqa: BLE001
-                        if attempt == node.op.retries + 1:
+                        if attempt == node.op._retries + 1:
                             f = _failure(e)
                             errors.append((i, attempt, f.error_type, f.message, f.tb, f.oom))
 
@@ -272,12 +286,16 @@ class InProcessWorker:
 
     def _records(self, node: CallNode, items: list[Any], row: int) -> list[dict[str, Any]]:
         out = []
-        key = node.op.key
+        key = node.op._key
         for i, item in enumerate(items):
             type_name, fields = codec.as_record(item)
             idval = fields.get(key) if key is not None else None
-            rec = {"__fg_row": row, "__fg_index": i, "__fg_idval": None if idval is None else str(idval),
-                   "type": type_name}
+            rec = {
+                "__fg_row": row,
+                "__fg_index": i,
+                "__fg_idval": None if idval is None else str(idval),
+                "type": type_name,
+            }
             rec.update(fields)
             out.append(rec)
         return out
@@ -380,22 +398,22 @@ class _SourceRun:
 def _chunks(node: CallNode, cols: dict[str, list[Any]], n: int) -> list[list[int]]:
     """Rows of a batched op grouped into batches: sorted by cost, packed by max_items and
     max_cost (a row too big on its own runs alone)."""
-    b = node.op.batch
+    b = node.op._batch
     assert b is not None
     order = list(range(n))
     costs: list[float] | None = None
-    if b.cost is not None:
-        if isinstance(b.cost, str):
-            costs = [float(cols.get(b.cost, [0] * n)[i] or 0) for i in range(n)]
+    if b._cost is not None:
+        if isinstance(b._cost, str):
+            costs = [float(cols.get(b._cost, [0] * n)[i] or 0) for i in range(n)]
         else:
-            costs = [float(b.cost(**{k: cols[k][i] for k in cols})) for i in range(n)]
+            costs = [float(b._cost(**{k: cols[k][i] for k in cols})) for i in range(n)]
         order.sort(key=lambda i: costs[i])
     out: list[list[int]] = []
     cur: list[int] = []
     total = 0.0
     for i in order:
         c = costs[i] if costs else 0.0
-        if cur and (len(cur) >= b.max_items or (b.max_cost is not None and total + c > b.max_cost)):
+        if cur and (len(cur) >= b._max_items or (b._max_cost is not None and total + c > b._max_cost)):
             out.append(cur)
             cur, total = [], 0.0
         cur.append(i)

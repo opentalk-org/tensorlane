@@ -95,10 +95,16 @@ pub enum Shape {
 
 impl Shape {
     pub fn is_per_row(self) -> bool {
-        matches!(self, Shape::Row | Shape::Expand | Shape::RowStream | Shape::ExpandStream)
+        matches!(
+            self,
+            Shape::Row | Shape::Expand | Shape::RowStream | Shape::ExpandStream
+        )
     }
     pub fn yields_rows(self) -> bool {
-        matches!(self, Shape::Expand | Shape::Source | Shape::Stream | Shape::ExpandStream)
+        matches!(
+            self,
+            Shape::Expand | Shape::Source | Shape::Stream | Shape::ExpandStream
+        )
     }
 }
 
@@ -131,9 +137,17 @@ pub enum NodeKind {
     },
     /// `t.of(T)`: yields of one type, its fields as columns (`fields` = None for `dict`:
     /// every column the yields have).
-    Of { table: String, type_name: String, fields: Option<Vec<String>> },
+    Of {
+        table: String,
+        type_name: String,
+        fields: Option<Vec<String>>,
+    },
     /// An `@fg.graph` call: one node in lineage; listing any output lists every inner node.
-    Graph { name: String, key: Key, inner: Vec<String> },
+    Graph {
+        name: String,
+        key: Key,
+        inner: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -150,7 +164,11 @@ pub enum ArgValue {
     Const { hash: Key, repr: String },
     /// Per-row values of a column (named, or the hidden name of an unnamed computed column),
     /// with struct field access.
-    Column { table: String, column: String, fields: Vec<String> },
+    Column {
+        table: String,
+        column: String,
+        fields: Vec<String>,
+    },
     /// A table passed to a plain parameter: each row as one record.
     Rows { table: String },
     /// A table passed to a stream parameter: its rows in table order.
@@ -250,6 +268,8 @@ impl JobPlan {
         self.listed.contains(node)
     }
     pub fn recipe(&self, table: &str, column: &str) -> Option<&str> {
-        self.recipes.get(&format!("{table}.{column}")).map(String::as_str)
+        self.recipes
+            .get(&format!("{table}.{column}"))
+            .map(String::as_str)
     }
 }

@@ -27,19 +27,28 @@ pub struct SourceStage {
 
 impl SourceStage {
     pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<SourceStage> {
-        let NodeKind::Call { op, key_base, .. } = &node.kind else { return Err(Error::Planning(format!("{} is not a call", node.id))) };
-        let table = index.table_of(&node.id).ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
+        let NodeKind::Call { op, key_base, .. } = &node.kind else {
+            return Err(Error::Planning(format!("{} is not a call", node.id)));
+        };
+        let table = index
+            .table_of(&node.id)
+            .ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
         let call_key = Hasher::new("fg-call").raw(&key_base.0).finish();
-        Ok(SourceStage { node: node.id.clone(), op: index.op(op)?.clone(), call_key, table: table.to_string() })
+        Ok(SourceStage {
+            node: node.id.clone(),
+            op: index.op(op)?.clone(),
+            call_key,
+            table: table.to_string(),
+        })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, out: Option<Sender>) -> Result<()> {
-        if !ctx.refresh(&self.op.name) {
-            if let Some(prev) = ctx.control.find_call(self.call_key).await? {
-                if prev.status == CallStatus::Succeeded && ctx.tables.latest(&self.table).await?.is_some() {
-                    return self.replay(&ctx, &prev.id, out).await;
-                }
-            }
+        if !ctx.refresh(&self.op.name)
+            && let Some(prev) = ctx.control.find_call(self.call_key).await?
+            && prev.status == CallStatus::Succeeded
+            && ctx.tables.latest(&self.table).await?.is_some()
+        {
+            return self.replay(&ctx, &prev.id, out).await;
         }
         let mut attempt = 0;
         loop {
@@ -57,14 +66,35 @@ impl SourceStage {
     async fn replay(&self, ctx: &Arc<Ctx>, call: &str, out: Option<Sender>) -> Result<()> {
         let Some(out) = out else { return Ok(()) };
         let ds = ctx.tables.latest(&self.table).await?.unwrap();
-        let mut stream = ctx.tables.scan_stream(&ds, None, Some(&format!("_call = {}", quote(call))), ctx.config.batch_rows).await?;
+        let mut stream = ctx
+            .tables
+            .scan_stream(
+                &ds,
+                None,
+                Some(&format!("_call = {}", quote(call))),
+                ctx.config.batch_rows,
+            )
+            .await?;
         let mut n = 0;
         while let Some(b) = stream.next().await {
             let b = b.map_err(Error::storage)?;
             n += b.num_rows() as u64;
-            out.send(Msg { batch: b, fresh: false }).await?;
+            out.send(Msg {
+                batch: b,
+                fresh: false,
+            })
+            .await?;
         }
-        ctx.control.progress(&ctx.job_id, &self.op.name, Progress { rows_in: 1, done: 0, cached: n, failed: 0 });
+        ctx.control.progress(
+            &ctx.job_id,
+            &self.op.name,
+            Progress {
+                rows_in: 1,
+                done: 0,
+                cached: n,
+                failed: 0,
+            },
+        );
         Ok(())
     }
 
@@ -81,8 +111,13 @@ impl SourceStage {
             result_blob,
             cursor: None,
         };
-        ctx.control.record_call(record(CallStatus::Running, 0, None)).await?;
-        let mut src = ctx.workers.start_source(&ctx.job_id, &self.node, &self.op.name).await?;
+        ctx.control
+            .record_call(record(CallStatus::Running, 0, None))
+            .await?;
+        let mut src = ctx
+            .workers
+            .start_source(&ctx.job_id, &self.node, &self.op.name)
+            .await?;
         let limit = ctx.plan.limit;
         let mut produced = 0u64;
         let mut stopped_early = false;
@@ -92,9 +127,14 @@ impl SourceStage {
             if !chunk.errors.is_empty() {
                 report_errors(ctx, &self.op.name, Some(&call_id), &[None], &chunk.errors);
                 let e = &chunk.errors[0];
-                ctx.control.record_call(record(CallStatus::Failed, produced, None)).await?;
+                ctx.control
+                    .record_call(record(CallStatus::Failed, produced, None))
+                    .await?;
                 if attempt > self.op.options.retries {
-                    return Err(Error::Worker(format!("{}: {}: {}", self.op.name, e.error_type, e.message)));
+                    return Err(Error::Worker(format!(
+                        "{}: {}: {}",
+                        self.op.name, e.error_type, e.message
+                    )));
                 }
                 return Err(Error::Worker(e.message.clone()));
             }
@@ -109,11 +149,20 @@ impl SourceStage {
             if rows.num_rows() > 0 {
                 let idx = u32s(&rows, INDEX);
                 let pos: Vec<Vec<u64>> = idx.iter().map(|_| Vec::new()).collect();
-                let owners: Vec<Owner<'_>> = (0..rows.num_rows()).map(|i| Owner { id: &call_id, pos: &pos[i], key: "", is_parent: false }).collect();
+                let owners: Vec<Owner<'_>> = (0..rows.num_rows())
+                    .map(|i| Owner {
+                        id: &call_id,
+                        pos: &pos[i],
+                        key: "",
+                        is_parent: false,
+                    })
+                    .collect();
                 let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(&call_id))?;
                 let batch = drop_key(batch)?;
                 produced += batch.num_rows() as u64;
-                ctx.sink(&self.table).write(Write::Upsert(batch.clone())).await?;
+                ctx.sink(&self.table)
+                    .write(Write::Upsert(batch.clone()))
+                    .await?;
                 if let Some(o) = out {
                     o.send(Msg { batch, fresh: true }).await?;
                 }
@@ -136,18 +185,39 @@ impl SourceStage {
         let sink = ctx.sink(&self.table);
         sink.flush().await?;
         if !stopped_early {
-            sink.write(Write::Delete(format!("_call IS NULL OR _call <> {}", quote(&call_id)))).await?;
+            sink.write(Write::Delete(format!(
+                "_call IS NULL OR _call <> {}",
+                quote(&call_id)
+            )))
+            .await?;
             sink.flush().await?;
         }
-        let status = if stopped_early { CallStatus::Partial } else { CallStatus::Succeeded };
-        ctx.control.record_call(record(status, produced, result_blob)).await?;
-        ctx.control.progress(&ctx.job_id, &self.op.name, Progress { rows_in: 1, done: produced, cached: 0, failed: 0 });
+        let status = if stopped_early {
+            CallStatus::Partial
+        } else {
+            CallStatus::Succeeded
+        };
+        ctx.control
+            .record_call(record(status, produced, result_blob))
+            .await?;
+        ctx.control.progress(
+            &ctx.job_id,
+            &self.op.name,
+            Progress {
+                rows_in: 1,
+                done: produced,
+                cached: 0,
+                failed: 0,
+            },
+        );
         Ok(())
     }
 }
 
 fn drop_key(b: RecordBatch) -> Result<RecordBatch> {
-    let keep: Vec<usize> = (0..b.num_columns()).filter(|i| b.schema().field(*i).name() != fg_tables::KEY_COLUMN).collect();
+    let keep: Vec<usize> = (0..b.num_columns())
+        .filter(|i| b.schema().field(*i).name() != fg_tables::KEY_COLUMN)
+        .collect();
     b.project(&keep).map_err(Error::storage)
 }
 

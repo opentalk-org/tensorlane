@@ -4,8 +4,13 @@ The runtime is Rust; Python appears only in the client API, the op-key hasher an
 worker that calls user functions. The design is in `docs/design.md`, the frozen end-user
 API in `docs/api/fieldgraph.pyi`.
 
-Status: design only. No runtime code exists yet. The layout below is the layout to build;
-create a directory when its first code lands, and keep this list in sync with the tree.
+Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in one process)
+runs editable tables, per-row (1→1) and 1→N ops, sources, views that wait for complete
+inputs, the per-cell cache, versions and time travel, system tables and `fg sql`. Streaming
+calls, feedback loops, continuous jobs, process workers and transports, scale-out, auth and
+GC are not implemented; the API raises `NotImplementedError` for them. The layout below is
+the layout to build; create a directory when its first code lands, and keep this list in
+sync with the tree.
 
 ## Repository layout
 
@@ -34,8 +39,9 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `token`, `store`, `secret`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
-  - `python/fieldgraph/__init__.pyi` - The end-user API. Until the package exists, it lives at `docs/api/fieldgraph.pyi`
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `worker/` (the worker loop calling user functions, generators and classes)
+  - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
+  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `worker/` (the worker loop calling user functions, generators and classes)
+  - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
 - `examples/minimal.py` - The minimal program
@@ -186,7 +192,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 uv sync --project python                               # builds fieldgraph._native with maturin
 uv run --project python pytest tests                   # acceptance tests
-uv run ruff check . && uv run ruff format --check .
+uv run --project python ruff check . && uv run --project python ruff format --check .
 ```
 
 - Unit tests sit in the file they test (`#[cfg(test)] mod tests`). Feature integration

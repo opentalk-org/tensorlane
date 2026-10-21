@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/protocol", "crates/store", "crates/catalog", "crates/testing", "features/tables", "features/system", "features/sql", "features/cache", "features/graph", "features/jobs", "features/execution", "apps/py"]
+members = ["crates/*", "features/*", "apps/*"]
 
 [workspace.package]
 version = "0.1.0"

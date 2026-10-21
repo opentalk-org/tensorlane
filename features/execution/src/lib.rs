@@ -10,8 +10,10 @@ mod util;
 mod worker;
 
 pub use commit::{CommitSink, Write};
-pub use edge::{edge, EdgeKind, Msg, Receiver, Sender};
+pub use edge::{EdgeKind, Msg, Receiver, Sender, edge};
 pub use runtime::{Ctx, NodeRuntime};
 pub use stages::source::ipc_bytes;
 pub use stages::yields::{IDVAL, INDEX, ROW};
-pub use worker::{LogLine, RowError, RowsRequest, RowsResponse, SourceCall, WorkerPool, YieldChunk};
+pub use worker::{
+    LogLine, RowError, RowsRequest, RowsResponse, SourceCall, WorkerPool, YieldChunk,
+};

@@ -16,7 +16,9 @@ pub enum VersionRef {
 }
 
 fn tokens(sql: &str) -> Result<Vec<Token>> {
-    Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(Error::sql)
+    Tokenizer::new(&GenericDialect {}, sql)
+        .tokenize()
+        .map_err(Error::sql)
 }
 
 fn literal(v: &serde_json::Value) -> String {
@@ -25,13 +27,20 @@ fn literal(v: &serde_json::Value) -> String {
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
         serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
-        serde_json::Value::Array(a) => format!("make_array({})", a.iter().map(literal).collect::<Vec<_>>().join(", ")),
+        serde_json::Value::Array(a) => format!(
+            "make_array({})",
+            a.iter().map(literal).collect::<Vec<_>>().join(", ")
+        ),
         serde_json::Value::Object(_) => format!("'{}'", v.to_string().replace('\'', "''")),
     }
 }
 
 /// Replace `?` / `$n` (positional) and `:name` (named) placeholders with literals.
-pub fn bind_params(sql: &str, positional: &[serde_json::Value], named: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+pub fn bind_params(
+    sql: &str,
+    positional: &[serde_json::Value],
+    named: &serde_json::Map<String, serde_json::Value>,
+) -> Result<String> {
     let toks = tokens(sql)?;
     let mut out = String::with_capacity(sql.len());
     let mut next = 0usize;
@@ -39,23 +48,39 @@ pub fn bind_params(sql: &str, positional: &[serde_json::Value], named: &serde_js
     while i < toks.len() {
         match &toks[i] {
             Token::Placeholder(p) if p == "?" => {
-                let v = positional.get(next).ok_or_else(|| Error::Sql(format!("missing parameter {}", next + 1)))?;
+                let v = positional
+                    .get(next)
+                    .ok_or_else(|| Error::Sql(format!("missing parameter {}", next + 1)))?;
                 next += 1;
                 out.push_str(&literal(v));
             }
             Token::Placeholder(p) if p.starts_with('$') && p[1..].parse::<usize>().is_ok() => {
                 let n: usize = p[1..].parse().unwrap();
-                let v = positional.get(n.wrapping_sub(1)).ok_or_else(|| Error::Sql(format!("missing parameter {p}")))?;
+                let v = positional
+                    .get(n.wrapping_sub(1))
+                    .ok_or_else(|| Error::Sql(format!("missing parameter {p}")))?;
                 out.push_str(&literal(v));
             }
             Token::Placeholder(p) if p.starts_with(':') => {
                 let name = &p[1..];
-                let v = named.get(name).ok_or_else(|| Error::Sql(format!("missing parameter :{name}")))?;
+                let v = named
+                    .get(name)
+                    .ok_or_else(|| Error::Sql(format!("missing parameter :{name}")))?;
                 out.push_str(&literal(v));
             }
-            Token::Colon if matches!(toks.get(i + 1), Some(Token::Word(_))) && !matches!(toks.get(i.wrapping_sub(1)), Some(Token::Word(_)) | Some(Token::RBracket)) => {
-                let Token::Word(w) = &toks[i + 1] else { unreachable!() };
-                let v = named.get(&w.value).ok_or_else(|| Error::Sql(format!("missing parameter :{}", w.value)))?;
+            Token::Colon
+                if matches!(toks.get(i + 1), Some(Token::Word(_)))
+                    && !matches!(
+                        toks.get(i.wrapping_sub(1)),
+                        Some(Token::Word(_)) | Some(Token::RBracket)
+                    ) =>
+            {
+                let Token::Word(w) = &toks[i + 1] else {
+                    unreachable!()
+                };
+                let v = named
+                    .get(&w.value)
+                    .ok_or_else(|| Error::Sql(format!("missing parameter :{}", w.value)))?;
                 out.push_str(&literal(v));
                 i += 1;
             }
@@ -102,8 +127,15 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
             if is_version && is_kw(toks.get(b), Keyword::AS) && is_kw(toks.get(c), Keyword::OF) {
                 let version = match toks.get(d) {
                     Some(Token::SingleQuotedString(s)) => VersionRef::Id(s.clone()),
-                    Some(Token::Number(n, _)) => VersionRef::Snapshot(n.parse().map_err(|_| Error::Sql(format!("bad snapshot {n}")))?),
-                    other => return Err(Error::Sql(format!("FOR VERSION AS OF needs a job/call id or snapshot number, got {other:?}"))),
+                    Some(Token::Number(n, _)) => VersionRef::Snapshot(
+                        n.parse()
+                            .map_err(|_| Error::Sql(format!("bad snapshot {n}")))?,
+                    ),
+                    other => {
+                        return Err(Error::Sql(format!(
+                            "FOR VERSION AS OF needs a job/call id or snapshot number, got {other:?}"
+                        )));
+                    }
                 };
                 // Pop whitespace, then the (possibly dotted) table name.
                 while out.last().is_some_and(|s| s.trim().is_empty()) {
@@ -111,7 +143,10 @@ pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)
                 }
                 let mut parts = Vec::new();
                 while let Some(last) = out.last() {
-                    if last == "." || parts.is_empty() || parts.last().is_some_and(|p: &String| p == ".") {
+                    if last == "."
+                        || parts.is_empty()
+                        || parts.last().is_some_and(|p: &String| p == ".")
+                    {
                         parts.push(out.pop().unwrap());
                     } else {
                         break;
@@ -147,7 +182,11 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
             let mut name = String::new();
             loop {
                 match toks.get(j) {
-                    Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword || w.quote_style.is_some() || name.ends_with('.') => {
+                    Some(Token::Word(w))
+                        if w.keyword == Keyword::NoKeyword
+                            || w.quote_style.is_some()
+                            || name.ends_with('.') =>
+                    {
                         name.push_str(&w.value)
                     }
                     Some(Token::Period) if !name.is_empty() => name.push('.'),
@@ -174,16 +213,31 @@ mod tests {
     fn binds_all_placeholder_styles() {
         let mut named = serde_json::Map::new();
         named.insert("split".into(), "train".into());
-        let out = bind_params("SELECT * FROM t WHERE a = ? AND s = :split AND b = $2 AND x::int > 0", &["o'k".into(), 3.into()], &named).unwrap();
-        assert_eq!(out, "SELECT * FROM t WHERE a = 'o''k' AND s = 'train' AND b = 3 AND x::int > 0");
+        let out = bind_params(
+            "SELECT * FROM t WHERE a = ? AND s = :split AND b = $2 AND x::int > 0",
+            &["o'k".into(), 3.into()],
+            &named,
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "SELECT * FROM t WHERE a = 'o''k' AND s = 'train' AND b = 3 AND x::int > 0"
+        );
     }
 
     #[test]
     fn rewrites_version_clauses() {
         let (sql, found) = rewrite_versions("SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF 'call-1')").unwrap();
-        assert_eq!(sql, "SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM \"tts_train@@call-1\")");
-        assert_eq!(found, vec![("tts_train".to_string(), VersionRef::Id("call-1".into()))]);
-        let (sql, _) = rewrite_versions("select * from iceberg.db.events for version as of 8812").unwrap();
+        assert_eq!(
+            sql,
+            "SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM \"tts_train@@call-1\")"
+        );
+        assert_eq!(
+            found,
+            vec![("tts_train".to_string(), VersionRef::Id("call-1".into()))]
+        );
+        let (sql, _) =
+            rewrite_versions("select * from iceberg.db.events for version as of 8812").unwrap();
         assert_eq!(sql, "select * from \"iceberg.db.events@@8812\"");
     }
 

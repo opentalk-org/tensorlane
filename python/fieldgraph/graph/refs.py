@@ -28,8 +28,15 @@ class Node:
 
 
 class CallNode(Node):
-    def __init__(self, op: Op, shape: str, args: list[tuple[str, Any]], consts: dict[str, Any],
-                 row_table: Table | None, key_base: str):
+    def __init__(
+        self,
+        op: Op,
+        shape: str,
+        args: list[tuple[str, Any]],
+        consts: dict[str, Any],
+        row_table: Table | None,
+        key_base: str,
+    ):
         super().__init__("call")
         self.op = op
         self.shape = shape
@@ -138,8 +145,15 @@ class Value:
 class Table:
     """An ordered, versioned table. Every row has _id and a position (_pos)."""
 
-    def __init__(self, project: Project, *, name: str | None = None, node: Node | None = None,
-                 editable: bool = False, existing: bool = False):
+    def __init__(
+        self,
+        project: Project,
+        *,
+        name: str | None = None,
+        node: Node | None = None,
+        editable: bool = False,
+        existing: bool = False,
+    ):
         object.__setattr__(self, "_project", project)
         object.__setattr__(self, "_name", name)
         object.__setattr__(self, "_node", node)

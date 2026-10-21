@@ -1,5 +1,8 @@
 use arrow::array::{Array, ArrayRef, AsArray};
-use arrow::datatypes::{DataType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type, UInt32Type, UInt64Type, Float32Type, Float64Type, Float16Type};
+use arrow::datatypes::{
+    DataType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
+    UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+};
 use fg_core::Key;
 
 /// Feed one value's canonical, type-tagged encoding. The encoding depends on the logical
@@ -19,7 +22,11 @@ fn feed(h: &mut blake3::Hasher, a: &dyn Array, i: usize) {
     macro_rules! float {
         ($t:ty) => {{
             h.update(b"f");
-            h.update(&(f64::from(a.as_primitive::<$t>().value(i))).to_bits().to_le_bytes());
+            h.update(
+                &(f64::from(a.as_primitive::<$t>().value(i)))
+                    .to_bits()
+                    .to_le_bytes(),
+            );
         }};
     }
     match a.data_type() {
@@ -123,15 +130,36 @@ mod tests {
         let b = cell_keys(&base, &[Arc::new(Int64Array::from(vec![5, 7]))], &[], 2);
         assert_eq!(a[0], b[0]);
         assert_ne!(a[1], b[1]);
-        let other = cell_keys(&Key::of(b"op2"), &[Arc::new(Int32Array::from(vec![5]))], &[], 1);
+        let other = cell_keys(
+            &Key::of(b"op2"),
+            &[Arc::new(Int32Array::from(vec![5]))],
+            &[],
+            1,
+        );
         assert_ne!(a[0], other[0]);
     }
 
     #[test]
     fn argument_boundaries_matter() {
         let base = Key::of(b"op");
-        let a = cell_keys(&base, &[Arc::new(StringArray::from(vec!["ab"])), Arc::new(StringArray::from(vec!["c"]))], &[], 1);
-        let b = cell_keys(&base, &[Arc::new(StringArray::from(vec!["a"])), Arc::new(StringArray::from(vec!["bc"]))], &[], 1);
+        let a = cell_keys(
+            &base,
+            &[
+                Arc::new(StringArray::from(vec!["ab"])),
+                Arc::new(StringArray::from(vec!["c"])),
+            ],
+            &[],
+            1,
+        );
+        let b = cell_keys(
+            &base,
+            &[
+                Arc::new(StringArray::from(vec!["a"])),
+                Arc::new(StringArray::from(vec!["bc"])),
+            ],
+            &[],
+            1,
+        );
         assert_ne!(a, b);
     }
 }

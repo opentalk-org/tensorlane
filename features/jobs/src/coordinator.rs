@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use fg_catalog::{CallRow, Catalog, JobRow, OpRow, now_micros};
 use fg_core::{Error, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
-use fg_protocol::{CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest, Target};
+use fg_protocol::{
+    CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest,
+    Target,
+};
 use fg_tables::Tables;
 use futures::future::BoxFuture;
 
@@ -44,7 +47,12 @@ fn target_name(t: &Target) -> String {
 
 impl Coordinator {
     pub fn new(catalog: Catalog, tables: Arc<Tables>) -> Coordinator {
-        Coordinator { catalog, tables, running: Mutex::default(), finished_progress: Mutex::default() }
+        Coordinator {
+            catalog,
+            tables,
+            running: Mutex::default(),
+            finished_progress: Mutex::default(),
+        }
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -58,7 +66,10 @@ impl Coordinator {
         for w in &req.graph.workers {
             for op in &w.ops {
                 if index.op(op).is_err() {
-                    return Err(Error::Planning(format!("p.worker({:?}) names unknown op {op:?}", w.name)));
+                    return Err(Error::Planning(format!(
+                        "p.worker({:?}) names unknown op {op:?}",
+                        w.name
+                    )));
                 }
             }
         }
@@ -77,10 +88,12 @@ impl Coordinator {
             let running = self.running.lock().unwrap();
             for (id, r) in running.iter() {
                 for (col, v) in &recipes {
-                    if let Some(other) = r.recipes.get(col) {
-                        if other != v {
-                            return Err(Error::RecipeConflict(format!("{col} has a different recipe in running job {id}")));
-                        }
+                    if let Some(other) = r.recipes.get(col)
+                        && other != v
+                    {
+                        return Err(Error::RecipeConflict(format!(
+                            "{col} has a different recipe in running job {id}"
+                        )));
                     }
                 }
             }
@@ -97,25 +110,45 @@ impl Coordinator {
             git_commit: req.git_commit.clone(),
             git_dirty_hash: req.git_dirty_hash.clone(),
             client_host: Some(req.client_host.clone()),
-            targets: serde_json::to_string(&req.targets.iter().map(target_name).collect::<Vec<_>>()).unwrap_or_default(),
+            targets: serde_json::to_string(
+                &req.targets.iter().map(target_name).collect::<Vec<_>>(),
+            )
+            .unwrap_or_default(),
             pinned: false,
             inputs: "[]".into(),
             error: None,
         };
         self.catalog.insert_job(&row).await?;
 
-        let current: HashMap<String, String> =
-            self.catalog.current_recipes().await?.into_iter().map(|r| (format!("{}.{}", r.table_name, r.column), r.version)).collect();
+        let current: HashMap<String, String> = self
+            .catalog
+            .current_recipes()
+            .await?
+            .into_iter()
+            .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+            .collect();
         for (col, v) in &recipes {
             if current.get(col) != Some(v) {
                 let (t, c) = col.split_once('.').unwrap();
-                self.catalog.define_recipe(t, c, v, v, Some(&job_id)).await?;
+                self.catalog
+                    .define_recipe(t, c, v, v, Some(&job_id))
+                    .await?;
             }
         }
         // The plan pins every current recipe, so readers can tell stale cells from current ones.
-        let pinned: BTreeMap<String, String> =
-            self.catalog.current_recipes().await?.into_iter().map(|r| (format!("{}.{}", r.table_name, r.column), r.version)).collect();
-        for t in req.graph.tables.iter().filter(|t| !matches!(t.source, fg_protocol::TableSource::Existing)) {
+        let pinned: BTreeMap<String, String> = self
+            .catalog
+            .current_recipes()
+            .await?
+            .into_iter()
+            .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+            .collect();
+        for t in req
+            .graph
+            .tables
+            .iter()
+            .filter(|t| !matches!(t.source, fg_protocol::TableSource::Existing))
+        {
             let kind = match index.producer(&t.name) {
                 None => "editable",
                 Some(n) => match &n.kind {
@@ -132,13 +165,21 @@ impl Coordinator {
                 .nodes
                 .iter()
                 .filter_map(|n| match &n.kind {
-                    NodeKind::Call { op: o, args, .. } if o == &op.name && listed.contains(&n.id) => Some(args),
+                    NodeKind::Call { op: o, args, .. }
+                        if o == &op.name && listed.contains(&n.id) =>
+                    {
+                        Some(args)
+                    }
                     _ => None,
                 })
-                .flat_map(|args| args.iter().filter_map(|a| match &a.value {
-                    fg_protocol::ArgValue::Const { repr, .. } => Some(format!("{}={repr}", a.param)),
-                    _ => None,
-                }))
+                .flat_map(|args| {
+                    args.iter().filter_map(|a| match &a.value {
+                        fg_protocol::ArgValue::Const { repr, .. } => {
+                            Some(format!("{}={repr}", a.param))
+                        }
+                        _ => None,
+                    })
+                })
                 .collect();
             self.catalog
                 .record_op(&OpRow {
@@ -161,8 +202,13 @@ impl Coordinator {
         for id in &listed {
             let node = index.node(id)?;
             for input in index.inputs(node) {
-                let producer_listed = index.producer(&input.table).is_some_and(|p| listed.contains(&p.id));
-                if producer_listed || live_tables.contains(&input.table) || fixed.contains_key(&input.table) {
+                let producer_listed = index
+                    .producer(&input.table)
+                    .is_some_and(|p| listed.contains(&p.id));
+                if producer_listed
+                    || live_tables.contains(&input.table)
+                    || fixed.contains_key(&input.table)
+                {
                     continue;
                 }
                 let version = self.tables.latest_version(&input.table).await?.unwrap_or(0);
@@ -170,18 +216,29 @@ impl Coordinator {
                     self.tables.tag(&input.table, &job_id, version).await?;
                 }
                 fixed.insert(input.table.clone(), version);
-                inputs.push(serde_json::json!({"node": id, "table": input.table, "version": version}));
+                inputs.push(
+                    serde_json::json!({"node": id, "table": input.table, "version": version}),
+                );
             }
         }
         for t in &live_tables {
             let version = self.tables.latest_version(t).await?.unwrap_or(0);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
-        self.catalog.set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string()).await?;
-        self.catalog.set_job_status(&job_id, "running", None).await?;
+        self.catalog
+            .set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string())
+            .await?;
+        self.catalog
+            .set_job_status(&job_id, "running", None)
+            .await?;
         self.running.lock().unwrap().insert(
             job_id.clone(),
-            Arc::new(Running { cancelled: AtomicBool::new(false), progress: Mutex::default(), recipes: recipes.clone(), outputs: Mutex::default() }),
+            Arc::new(Running {
+                cancelled: AtomicBool::new(false),
+                progress: Mutex::default(),
+                recipes: recipes.clone(),
+                outputs: Mutex::default(),
+            }),
         );
         Ok(JobPlan {
             job_id,
@@ -208,7 +265,10 @@ impl Coordinator {
                 }
             }
             let progress = r.progress.lock().unwrap().clone();
-            self.finished_progress.lock().unwrap().insert(job_id.to_string(), progress);
+            self.finished_progress
+                .lock()
+                .unwrap()
+                .insert(job_id.to_string(), progress);
         }
         let (status, err) = match &outcome {
             JobOutcome::Succeeded => ("succeeded", None),
@@ -230,7 +290,12 @@ impl Coordinator {
         if let Some(r) = self.running.lock().unwrap().get(job_id) {
             return r.progress.lock().unwrap().clone();
         }
-        self.finished_progress.lock().unwrap().get(job_id).cloned().unwrap_or_default()
+        self.finished_progress
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub async fn pin(&self, job_id: &str) -> Result<()> {
@@ -244,31 +309,48 @@ impl ControlPlane for Coordinator {
             if let Some(r) = self.running.lock().unwrap().get(&record.job_id) {
                 r.outputs.lock().unwrap().insert(record.table.clone());
             }
-            let seq = self.catalog.record_commit(&record.table, record.lance_version, Some(&record.job_id), record.rows).await?;
+            let seq = self
+                .catalog
+                .record_commit(
+                    &record.table,
+                    record.lance_version,
+                    Some(&record.job_id),
+                    record.rows,
+                )
+                .await?;
             Ok(seq as u64)
         })
     }
 
     fn find_call(&self, call_key: Key) -> BoxFuture<'_, Result<Option<CallRecord>>> {
         Box::pin(async move {
-            Ok(self.catalog.call_by_key(&call_key.to_hex()).await?.map(|c| CallRecord {
-                id: c.id,
-                job_id: c.job,
-                op: c.op,
-                call_key,
-                table: c.table,
-                status: CallStatus::parse(&c.status),
-                rows_out: c.rows_out as u64,
-                result_blob: c.result_blob,
-                cursor: c.cursor,
-            }))
+            Ok(self
+                .catalog
+                .call_by_key(&call_key.to_hex())
+                .await?
+                .map(|c| CallRecord {
+                    id: c.id,
+                    job_id: c.job,
+                    op: c.op,
+                    call_key,
+                    table: c.table,
+                    status: CallStatus::parse(&c.status),
+                    rows_out: c.rows_out as u64,
+                    result_blob: c.result_blob,
+                    cursor: c.cursor,
+                }))
         })
     }
 
     fn record_call(&self, r: CallRecord) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let finished = (r.status != CallStatus::Running).then(now_micros);
-            let started = self.catalog.call(&r.id).await?.map(|c| c.started).unwrap_or_else(now_micros);
+            let started = self
+                .catalog
+                .call(&r.id)
+                .await?
+                .map(|c| c.started)
+                .unwrap_or_else(now_micros);
             self.catalog
                 .upsert_call(&CallRow {
                     id: r.id,
@@ -299,6 +381,10 @@ impl ControlPlane for Coordinator {
     }
 
     fn is_cancelled(&self, job_id: &str) -> bool {
-        self.running.lock().unwrap().get(job_id).is_some_and(|r| r.cancelled.load(Ordering::SeqCst))
+        self.running
+            .lock()
+            .unwrap()
+            .get(job_id)
+            .is_some_and(|r| r.cancelled.load(Ordering::SeqCst))
     }
 }

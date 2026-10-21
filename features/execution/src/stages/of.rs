@@ -24,9 +24,23 @@ pub struct OfStage {
 
 impl OfStage {
     pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<OfStage> {
-        let NodeKind::Of { table, type_name, fields } = &node.kind else { return Err(Error::Planning(format!("{} is not an of()", node.id))) };
-        let out = index.table_of(&node.id).ok_or_else(|| Error::Planning(format!("{} has no table", node.id)))?;
-        Ok(OfStage { base: table.clone(), table: out.to_string(), type_name: type_name.clone(), fields: fields.clone() })
+        let NodeKind::Of {
+            table,
+            type_name,
+            fields,
+        } = &node.kind
+        else {
+            return Err(Error::Planning(format!("{} is not an of()", node.id)));
+        };
+        let out = index
+            .table_of(&node.id)
+            .ok_or_else(|| Error::Planning(format!("{} has no table", node.id)))?;
+        Ok(OfStage {
+            base: table.clone(),
+            table: out.to_string(),
+            type_name: type_name.clone(),
+            fields: fields.clone(),
+        })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
@@ -37,26 +51,47 @@ impl OfStage {
                 continue;
             }
             if msg.fresh || ctx.tables.latest(&self.table).await?.is_none() {
-                ctx.sink(&self.table).write(Write::Upsert(b.clone())).await?;
+                ctx.sink(&self.table)
+                    .write(Write::Upsert(b.clone()))
+                    .await?;
             }
             if let Some(o) = &out {
-                o.send(Msg { batch: b, fresh: msg.fresh }).await?;
+                o.send(Msg {
+                    batch: b,
+                    fresh: msg.fresh,
+                })
+                .await?;
             }
         }
         drop(out);
         ctx.sink(&self.table).flush().await?;
-        if ctx.plan.limit.is_none() && ctx.tables.latest(&self.table).await?.is_some() && ctx.tables.latest(&self.base).await?.is_some() {
+        if ctx.plan.limit.is_none()
+            && ctx.tables.latest(&self.table).await?.is_some()
+            && ctx.tables.latest(&self.base).await?.is_some()
+        {
             let sql = format!(
                 "SELECT _id FROM \"{}\" WHERE _id NOT IN (SELECT _id FROM \"{}\" WHERE \"type\" = {})",
                 self.table,
                 self.base,
                 quote(&self.type_name)
             );
-            let gone: Vec<RecordBatch> = ctx.sql.query(&sql, &Params::None, &Snapshot::default()).await?.try_collect().await.map_err(Error::sql)?;
+            let gone: Vec<RecordBatch> = ctx
+                .sql
+                .query(&sql, &Params::None, &Snapshot::default())
+                .await?
+                .try_collect()
+                .await
+                .map_err(Error::sql)?;
             for b in gone {
-                let ids: Vec<String> = strings(&b, "_id").into_iter().flatten().map(|s| quote(&s)).collect();
+                let ids: Vec<String> = strings(&b, "_id")
+                    .into_iter()
+                    .flatten()
+                    .map(|s| quote(&s))
+                    .collect();
                 for chunk in ids.chunks(1000) {
-                    ctx.sink(&self.table).write(Write::Delete(format!("_id IN ({})", chunk.join(",")))).await?;
+                    ctx.sink(&self.table)
+                        .write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
+                        .await?;
                 }
             }
             ctx.sink(&self.table).flush().await?;
@@ -65,9 +100,15 @@ impl OfStage {
     }
 
     fn select(&self, b: &RecordBatch) -> Result<RecordBatch> {
-        let Some(t) = b.column_by_name("type") else { return Ok(b.slice(0, 0)) };
+        let Some(t) = b.column_by_name("type") else {
+            return Ok(b.slice(0, 0));
+        };
         let t = t.as_string::<i32>();
-        let mask = BooleanArray::from((0..t.len()).map(|i| !t.is_null(i) && t.value(i) == self.type_name).collect::<Vec<_>>());
+        let mask = BooleanArray::from(
+            (0..t.len())
+                .map(|i| !t.is_null(i) && t.value(i) == self.type_name)
+                .collect::<Vec<_>>(),
+        );
         let f = filter_record_batch(b, &mask).map_err(Error::storage)?;
         let keep: Vec<usize> = (0..f.num_columns())
             .filter(|i| {

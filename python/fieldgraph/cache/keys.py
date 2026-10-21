@@ -41,8 +41,12 @@ class Reached:
     reaches: list[str]
 
 
-_STDLIB = {pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["stdlib"], sysconfig.get_paths()["platstdlib"]}}
-_SITE = {pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}}
+_STDLIB = {
+    pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["stdlib"], sysconfig.get_paths()["platstdlib"]}
+}
+_SITE = {
+    pathlib.Path(p).resolve() for p in {sysconfig.get_paths()["purelib"], sysconfig.get_paths()["platlib"]}
+}
 
 
 def _module_kind(module: types.ModuleType | None) -> str:
@@ -50,13 +54,19 @@ def _module_kind(module: types.ModuleType | None) -> str:
     if module is None:
         return "builtin"
     name = module.__name__.split(".")[0]
+    if name == "fieldgraph":
+        return "package"
     if name in sys.builtin_module_names or name in sys.stdlib_module_names:
         return "stdlib"
     file = getattr(module, "__file__", None)
     if not file:
         return "builtin"
     path = pathlib.Path(file).resolve()
-    if any(path.is_relative_to(s) for s in _SITE) or "site-packages" in path.parts or "dist-packages" in path.parts:
+    if (
+        any(path.is_relative_to(s) for s in _SITE)
+        or "site-packages" in path.parts
+        or "dist-packages" in path.parts
+    ):
         return "package"
     if any(path.is_relative_to(s) for s in _STDLIB):
         return "stdlib"
@@ -106,8 +116,12 @@ class _Normalize(ast.NodeTransformer):
     def _strip(self, node: Any) -> Any:
         self.generic_visit(node)
         body = getattr(node, "body", None)
-        if body and isinstance(body[0], ast.Expr) and isinstance(getattr(body[0], "value", None), ast.Constant) \
-                and isinstance(body[0].value.value, str):
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(getattr(body[0], "value", None), ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
             node.body = body[1:] or [ast.Pass()]
         return node
 
@@ -156,8 +170,9 @@ class _Walker:
     def warn(self, what: str) -> None:
         if what not in self.warned:
             self.warned.add(what)
-            warnings.warn(f"op {self.name!r}: {what}; code reached only this way is invisible to its key",
-                          stacklevel=4)
+            warnings.warn(
+                f"op {self.name!r}: {what}; code reached only this way is invisible to its key", stacklevel=4
+            )
 
     def package(self, module_name: str) -> None:
         name, version = package_version(module_name.split(".")[0], self.lock)
@@ -201,17 +216,19 @@ class _Walker:
     def code(self, obj: Any) -> None:
         qual = f"{obj.__module__}.{obj.__qualname__}"
         self.reaches.append(qual)
-        tree = _source_tree(obj)
+        tree = None if getattr(obj, "__name__", "") == "<lambda>" else _source_tree(obj)
         if tree is None:
+            # Lambdas and code without source: the bytecode, which ignores comments and layout.
             code = getattr(obj, "__code__", None)
-            self.pieces.append(f"code {qual} {blake3_hex(code.co_code) if code else qual}")
-            names = code.co_names if code else ()
-            self.globals_of(obj, [[n] for n in names])
+            self.pieces.append(f"code {qual} {_code_digest(code) if code else qual}")
+            self.globals_of(obj, [[n] for n in _code_names(code)] if code else [])
             return
         self.pieces.append(f"code {obj.__qualname__} {ast.dump(tree, include_attributes=False)}")
         chains: list[list[str]] = []
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute | ast.Name) and isinstance(getattr(node, "ctx", None), ast.Load):
+            if isinstance(node, ast.Attribute | ast.Name) and isinstance(
+                getattr(node, "ctx", None), ast.Load
+            ):
                 d = _dotted(node)
                 if d:
                     chains.append(d)
@@ -300,6 +317,19 @@ class _Walker:
                 self.follow_value(v, label)
 
 
+def _code_digest(code: types.CodeType) -> str:
+    consts = [_code_digest(c) if isinstance(c, types.CodeType) else repr(c) for c in code.co_consts]
+    return blake3_hex(code.co_code + repr((consts, code.co_names, code.co_varnames)).encode())
+
+
+def _code_names(code: types.CodeType) -> list[str]:
+    names = list(code.co_names)
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            names.extend(_code_names(c))
+    return names
+
+
 def _local_names(obj: Any) -> set[str]:
     code = getattr(obj, "__code__", None)
     if code is None:
@@ -328,7 +358,9 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
         return blake3_hex(f"ref:{identity()}".encode())
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
         fields = {f.name: getattr(v, f.name) for f in dataclasses.fields(v)}
-        return blake3_hex((f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode())
+        return blake3_hex(
+            (f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode()
+        )
     if callable(v):
         r = reached(v, getattr(v, "__qualname__", repr(v)))
         return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
@@ -374,7 +406,9 @@ def git_state(cwd: str | None = None) -> tuple[str | None, str | None]:
 
     cwd = cwd or os.getcwd()
     try:
-        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=5)
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=5
+        )
         if commit.returncode != 0:
             return None, None
         diff = subprocess.run(["git", "diff", "HEAD"], cwd=cwd, capture_output=True, timeout=10)

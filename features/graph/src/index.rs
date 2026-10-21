@@ -1,7 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 
 use fg_core::{Error, Result};
-use fg_protocol::{ArgValue, GraphSpec, NodeKind, NodeSpec, OpSpec, Shape, TableSource, TableSpec, Target};
+use fg_protocol::{
+    ArgValue, GraphSpec, NodeKind, NodeSpec, OpSpec, Shape, TableSource, TableSpec, Target,
+};
 
 /// How a node reads one of its inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +52,13 @@ impl<'a> GraphIndex<'a> {
         }
         let mut ops = HashMap::new();
         for o in &spec.ops {
-            if let Some(prev) = ops.insert(o.name.as_str(), o) {
-                if prev.op_key != o.op_key {
-                    return Err(Error::Definition(format!("two different ops are named {:?}; give one a distinct name=", o.name)));
-                }
+            if let Some(prev) = ops.insert(o.name.as_str(), o)
+                && prev.op_key != o.op_key
+            {
+                return Err(Error::Definition(format!(
+                    "two different ops are named {:?}; give one a distinct name=",
+                    o.name
+                )));
             }
         }
         let mut tables = HashMap::new();
@@ -61,17 +66,26 @@ impl<'a> GraphIndex<'a> {
         let mut table_of = HashMap::new();
         for t in &spec.tables {
             if tables.insert(t.name.as_str(), t).is_some() {
-                return Err(Error::Definition(format!("table {:?} is defined twice", t.name)));
+                return Err(Error::Definition(format!(
+                    "table {:?} is defined twice",
+                    t.name
+                )));
             }
             if let TableSource::Node { node } = &t.source {
                 if !nodes.contains_key(node.as_str()) {
-                    return Err(Error::Definition(format!("table {:?} names unknown node {node}", t.name)));
+                    return Err(Error::Definition(format!(
+                        "table {:?} names unknown node {node}",
+                        t.name
+                    )));
                 }
                 table_of.insert(node.as_str(), t.name.as_str());
             }
             for c in &t.columns {
                 if !nodes.contains_key(c.node.as_str()) {
-                    return Err(Error::Definition(format!("column {}.{} names unknown node {}", t.name, c.name, c.node)));
+                    return Err(Error::Definition(format!(
+                        "column {}.{} names unknown node {}",
+                        t.name, c.name, c.node
+                    )));
                 }
                 column_of.insert(c.node.as_str(), (t.name.as_str(), c.name.as_str()));
             }
@@ -79,21 +93,37 @@ impl<'a> GraphIndex<'a> {
         let mut graphs_of: HashMap<&str, Vec<&str>> = HashMap::new();
         for n in &spec.nodes {
             match &n.kind {
-                NodeKind::Call { op, args, row_table, .. } => {
+                NodeKind::Call {
+                    op,
+                    args,
+                    row_table,
+                    ..
+                } => {
                     if !ops.contains_key(op.as_str()) {
-                        return Err(Error::Definition(format!("node {} calls unknown op {op}", n.id)));
+                        return Err(Error::Definition(format!(
+                            "node {} calls unknown op {op}",
+                            n.id
+                        )));
                     }
                     for a in args {
-                        if let ArgValue::Column { table, .. } | ArgValue::Rows { table } | ArgValue::Stream { table } = &a.value {
-                            if !tables.contains_key(table.as_str()) {
-                                return Err(Error::Definition(format!("node {} reads unknown table {table}", n.id)));
-                            }
+                        if let ArgValue::Column { table, .. }
+                        | ArgValue::Rows { table }
+                        | ArgValue::Stream { table } = &a.value
+                            && !tables.contains_key(table.as_str())
+                        {
+                            return Err(Error::Definition(format!(
+                                "node {} reads unknown table {table}",
+                                n.id
+                            )));
                         }
                     }
-                    if let Some(t) = row_table {
-                        if !tables.contains_key(t.as_str()) {
-                            return Err(Error::Definition(format!("node {} iterates unknown table {t}", n.id)));
-                        }
+                    if let Some(t) = row_table
+                        && !tables.contains_key(t.as_str())
+                    {
+                        return Err(Error::Definition(format!(
+                            "node {} iterates unknown table {t}",
+                            n.id
+                        )));
                     }
                 }
                 NodeKind::Graph { inner, .. } => {
@@ -104,15 +134,29 @@ impl<'a> GraphIndex<'a> {
                 _ => {}
             }
         }
-        Ok(GraphIndex { spec, nodes, tables, ops, column_of, table_of, graphs_of })
+        Ok(GraphIndex {
+            spec,
+            nodes,
+            tables,
+            ops,
+            column_of,
+            table_of,
+            graphs_of,
+        })
     }
 
     pub fn node(&self, id: &str) -> Result<&'a NodeSpec> {
-        self.nodes.get(id).copied().ok_or_else(|| Error::NotFound(format!("node {id}")))
+        self.nodes
+            .get(id)
+            .copied()
+            .ok_or_else(|| Error::NotFound(format!("node {id}")))
     }
 
     pub fn table(&self, name: &str) -> Result<&'a TableSpec> {
-        self.tables.get(name).copied().ok_or_else(|| Error::NotFound(format!("table {name}")))
+        self.tables
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::NotFound(format!("table {name}")))
     }
 
     pub fn has_table(&self, name: &str) -> bool {
@@ -120,7 +164,10 @@ impl<'a> GraphIndex<'a> {
     }
 
     pub fn op(&self, name: &str) -> Result<&'a OpSpec> {
-        self.ops.get(name).copied().ok_or_else(|| Error::NotFound(format!("op {name}")))
+        self.ops
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::NotFound(format!("op {name}")))
     }
 
     /// The op of a call node.
@@ -161,23 +208,31 @@ impl<'a> GraphIndex<'a> {
         let mut out: Vec<Input> = Vec::new();
         let mut push = |table: &str, kind: InputKind, column: Option<&str>| {
             if let Some(i) = out.iter_mut().find(|i| i.table == table && i.kind == kind) {
-                if let Some(c) = column {
-                    if !i.columns.iter().any(|x| x == c) {
-                        i.columns.push(c.to_string());
-                    }
+                if let Some(c) = column
+                    && !i.columns.iter().any(|x| x == c)
+                {
+                    i.columns.push(c.to_string());
                 }
             } else {
-                out.push(Input { table: table.to_string(), kind, columns: column.map(|c| vec![c.to_string()]).unwrap_or_default() });
+                out.push(Input {
+                    table: table.to_string(),
+                    kind,
+                    columns: column.map(|c| vec![c.to_string()]).unwrap_or_default(),
+                });
             }
         };
         match &node.kind {
-            NodeKind::Call { args, row_table, .. } => {
+            NodeKind::Call {
+                args, row_table, ..
+            } => {
                 if let Some(t) = row_table {
                     push(t, InputKind::Rows, None);
                 }
                 for a in args {
                     match &a.value {
-                        ArgValue::Column { table, column, .. } => push(table, InputKind::Rows, Some(column)),
+                        ArgValue::Column { table, column, .. } => {
+                            push(table, InputKind::Rows, Some(column))
+                        }
                         ArgValue::Rows { table } => push(table, InputKind::Rows, None),
                         ArgValue::Stream { table } => push(table, InputKind::Stream, None),
                         ArgValue::Value { node } => {
@@ -216,13 +271,17 @@ impl<'a> GraphIndex<'a> {
                     }
                     None => {
                         if !matches!(self.table(table)?.source, TableSource::Editable) {
-                            return Err(Error::Planning(format!("{table} is not defined here, so it cannot be run")));
+                            return Err(Error::Planning(format!(
+                                "{table} is not defined here, so it cannot be run"
+                            )));
                         }
                         live_tables.insert(table.clone());
                     }
                 },
                 Target::Column { table, column } => {
-                    let n = self.column_node(table, column).ok_or_else(|| Error::Planning(format!("{table}.{column} is not a computed column")))?;
+                    let n = self.column_node(table, column).ok_or_else(|| {
+                        Error::Planning(format!("{table}.{column} is not a computed column"))
+                    })?;
                     listed.insert(n.id.clone());
                 }
                 Target::Node { node } => {
@@ -255,16 +314,21 @@ impl<'a> GraphIndex<'a> {
             for input in self.inputs(node) {
                 for c in &input.columns {
                     if let Some(cn) = self.column_node(&input.table, c) {
-                        let stored = self.table(&input.table)?.columns.iter().any(|x| x.name == *c && x.stored);
+                        let stored = self
+                            .table(&input.table)?
+                            .columns
+                            .iter()
+                            .any(|x| x.name == *c && x.stored);
                         if (!stored || !self.stores(cn)) && listed.insert(cn.id.clone()) {
                             frontier.push(cn.id.clone());
                         }
                     }
                 }
-                if let Some(p) = self.producer(&input.table) {
-                    if !self.stores(p) && listed.insert(p.id.clone()) {
-                        frontier.push(p.id.clone());
-                    }
+                if let Some(p) = self.producer(&input.table)
+                    && !self.stores(p)
+                    && listed.insert(p.id.clone())
+                {
+                    frontier.push(p.id.clone());
                 }
             }
         }
@@ -312,10 +376,19 @@ mod tests {
     fn run_rule_lists_column_producers() {
         let s = spec();
         let g = GraphIndex::new(&s).unwrap();
-        let (listed, live) = g.listed(&[Target::Column { table: "docs".into(), column: "words".into() }]).unwrap();
+        let (listed, live) = g
+            .listed(&[Target::Column {
+                table: "docs".into(),
+                column: "words".into(),
+            }])
+            .unwrap();
         assert_eq!(listed.into_iter().collect::<Vec<_>>(), vec!["n1"]);
         assert!(live.is_empty());
-        let (_, live) = g.listed(&[Target::Table { table: "docs".into() }]).unwrap();
+        let (_, live) = g
+            .listed(&[Target::Table {
+                table: "docs".into(),
+            }])
+            .unwrap();
         assert!(live.contains("docs"));
         assert_eq!(g.inputs(g.node("n1").unwrap())[0].columns, vec!["text"]);
     }

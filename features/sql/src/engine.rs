@@ -5,16 +5,16 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::datasource::MemTable;
 use datafusion::execution::SendableRecordBatchStream;
-use datafusion::logical_expr::{col, lit, when};
+use datafusion::logical_expr::{col, lit};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use datafusion::sql::parser::Statement as DfStatement;
 use datafusion::sql::sqlparser::ast::{
-    ExcludeSelectItem, Ident, ObjectNamePart, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr,
-    Statement, TableFactor, Visit, Visitor,
+    ExcludeSelectItem, Ident, ObjectNamePart, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
 use fg_catalog::Catalog;
 use fg_core::{Error, Result, SYSTEM_COLUMNS};
-use fg_system::{CATALOG_TABLES, catalog_table};
+use fg_system::{CATALOG_TABLES, catalog_table, empty_system_table};
 use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
@@ -54,30 +54,49 @@ impl SqlEngine {
     }
 
     /// Run a query, streamed back.
-    pub async fn query(&self, sql: &str, params: &Params, snapshot: &Snapshot) -> Result<SendableRecordBatchStream> {
+    pub async fn query(
+        &self,
+        sql: &str,
+        params: &Params,
+        snapshot: &Snapshot,
+    ) -> Result<SendableRecordBatchStream> {
         let df = self.dataframe(sql, params, snapshot).await?;
         df.execute_stream().await.map_err(derr)
     }
 
-    pub async fn dataframe(&self, sql: &str, params: &Params, snapshot: &Snapshot) -> Result<DataFrame> {
+    pub async fn dataframe(
+        &self,
+        sql: &str,
+        params: &Params,
+        snapshot: &Snapshot,
+    ) -> Result<DataFrame> {
         let bound = match params {
             Params::None => sql.to_string(),
             Params::Positional(p) => bind_params(sql, p, &Default::default())?,
             Params::Named(n) => bind_params(sql, &[], n)?,
         };
         let (rewritten, versioned) = rewrite_versions(&bound)?;
-        let ctx = SessionContext::new_with_config(SessionConfig::new().with_information_schema(false));
+        let ctx =
+            SessionContext::new_with_config(SessionConfig::new().with_information_schema(false));
         ctx.catalog("datafusion")
             .expect("default catalog")
             .register_schema("fg", Arc::new(MemorySchemaProvider::new()))
             .map_err(derr)?;
         let state = ctx.state();
-        let mut stmt = state.sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic).map_err(derr)?;
+        let mut stmt = state
+            .sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic)
+            .map_err(derr)?;
 
         let relations = relations(&stmt);
         let recipes = match &snapshot.recipes {
             Some(r) => r.clone(),
-            None => self.catalog.current_recipes().await?.into_iter().map(|r| (format!("{}.{}", r.table_name, r.column), r.version)).collect(),
+            None => self
+                .catalog
+                .current_recipes()
+                .await?
+                .into_iter()
+                .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+                .collect(),
         };
         let mut fg_tables = HashSet::new();
         for name in &relations {
@@ -85,7 +104,10 @@ impl SqlEngine {
                 self.register_system(&ctx, sys).await?;
                 continue;
             }
-            if let Some((table, version)) = versioned.iter().find(|(t, v)| &versioned_name(t, v) == name) {
+            if let Some((table, version)) = versioned
+                .iter()
+                .find(|(t, v)| &versioned_name(t, v) == name)
+            {
                 let ds = self.resolve_version(table, version).await?;
                 register_dataset(&ctx, name, &ds, None)?;
                 fg_tables.insert(name.clone());
@@ -98,8 +120,11 @@ impl SqlEngine {
             match ds {
                 Some(ds) => register_dataset(&ctx, name, &ds, Some((name, &recipes)))?,
                 None if self.catalog.table(name).await?.is_some() => {
-                    let empty = MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]]).map_err(derr)?;
-                    ctx.register_table(name.as_str(), Arc::new(empty)).map_err(derr)?;
+                    let empty =
+                        MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])
+                            .map_err(derr)?;
+                    ctx.register_table(name.as_str(), Arc::new(empty))
+                        .map_err(derr)?;
                 }
                 None => continue,
             }
@@ -117,40 +142,84 @@ impl SqlEngine {
         if CATALOG_TABLES.contains(&name) {
             let batch = catalog_table(&self.catalog, name).await?;
             let mem = MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
-            ctx.register_table(full.as_str(), Arc::new(mem)).map_err(derr)?;
+            ctx.register_table(full.as_str(), Arc::new(mem))
+                .map_err(derr)?;
             return Ok(());
         }
-        let schema_of = |n: &str| -> Schema {
-            match n {
-                "errors" => Schema::new(["job", "op", "call", "_id", "error_type", "message", "traceback"].map(|c| Field::new(c, DataType::Utf8, true)).to_vec()),
-                _ => Schema::new(vec![Field::new("job", DataType::Utf8, true)]),
-            }
-        };
         match name {
             "calls" | "logs" => match self.tables.latest(&full).await? {
                 Some(ds) => {
-                    ctx.register_table(full.as_str(), Arc::new(LanceTableProvider::new(Arc::new(ds), false, false))).map_err(derr)?;
+                    ctx.register_table(
+                        full.as_str(),
+                        Arc::new(LanceTableProvider::new(Arc::new(ds), false, false)),
+                    )
+                    .map_err(derr)?;
                 }
                 None => {
-                    let mem = MemTable::try_new(Arc::new(empty_system_schema(name)), vec![vec![]]).map_err(derr)?;
-                    ctx.register_table(full.as_str(), Arc::new(mem)).map_err(derr)?;
+                    let empty = empty_system_table(name)?;
+                    let mem = MemTable::try_new(empty.schema(), vec![vec![]]).map_err(derr)?;
+                    ctx.register_table(full.as_str(), Arc::new(mem))
+                        .map_err(derr)?;
                 }
             },
-            "errors" => match (self.tables.latest("fg.errors").await?, self.tables.latest("fg.tracebacks").await?) {
+            "errors" => match (
+                self.tables.latest("fg.errors").await?,
+                self.tables.latest("fg.tracebacks").await?,
+            ) {
                 (Some(e), Some(t)) => {
-                    let e = ctx.read_table(Arc::new(LanceTableProvider::new(Arc::new(e), false, false))).map_err(derr)?;
-                    let t = ctx.read_table(Arc::new(LanceTableProvider::new(Arc::new(t), false, false))).map_err(derr)?;
-                    let t = t.select(vec![col("_id").alias("__tb_hash"), col("text").alias("traceback")]).map_err(derr)?;
-                    let joined = e
-                        .join(t, datafusion::logical_expr::JoinType::Left, &["traceback_hash"], &["__tb_hash"], None)
-                        .map_err(derr)?
-                        .select(["job", "op", "call", "_id", "attempt", "error_type", "message", "traceback", "time"].map(|c| col(format!("\"{c}\""))).to_vec())
+                    let e = ctx
+                        .read_table(Arc::new(LanceTableProvider::new(Arc::new(e), false, false)))
                         .map_err(derr)?;
-                    ctx.register_table(full.as_str(), joined.into_view()).map_err(derr)?;
+                    let t = ctx
+                        .read_table(Arc::new(LanceTableProvider::new(Arc::new(t), false, false)))
+                        .map_err(derr)?;
+                    let t = t
+                        .select(vec![
+                            col("_id").alias("__tb_hash"),
+                            col("text").alias("traceback"),
+                        ])
+                        .map_err(derr)?;
+                    let joined = e
+                        .join(
+                            t,
+                            datafusion::logical_expr::JoinType::Left,
+                            &["traceback_hash"],
+                            &["__tb_hash"],
+                            None,
+                        )
+                        .map_err(derr)?
+                        .select(
+                            [
+                                "job",
+                                "op",
+                                "call",
+                                "_id",
+                                "attempt",
+                                "error_type",
+                                "message",
+                                "traceback",
+                                "time",
+                            ]
+                            .map(|c| col(format!("\"{c}\"")))
+                            .to_vec(),
+                        )
+                        .map_err(derr)?;
+                    ctx.register_table(full.as_str(), joined.into_view())
+                        .map_err(derr)?;
                 }
                 _ => {
-                    let mem = MemTable::try_new(Arc::new(schema_of("errors")), vec![vec![]]).map_err(derr)?;
-                    ctx.register_table(full.as_str(), Arc::new(mem)).map_err(derr)?;
+                    let mut fields: Vec<Field> = empty_system_table("errors")?
+                        .schema()
+                        .fields()
+                        .iter()
+                        .filter(|f| f.name() != "traceback_hash")
+                        .map(|f| f.as_ref().clone())
+                        .collect();
+                    fields.insert(7, Field::new("traceback", DataType::Utf8, true));
+                    let mem = MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]])
+                        .map_err(derr)?;
+                    ctx.register_table(full.as_str(), Arc::new(mem))
+                        .map_err(derr)?;
                 }
             },
             other => return Err(Error::NotFound(format!("system table fg.{other}"))),
@@ -162,14 +231,23 @@ impl SqlEngine {
     async fn resolve_version(&self, table: &str, version: &VersionRef) -> Result<Dataset> {
         match version {
             VersionRef::Id(id) if id.starts_with("job-") => {
-                let job = self.catalog.job(id).await?.ok_or_else(|| Error::NotFound(format!("job {id}")))?;
+                let job = self
+                    .catalog
+                    .job(id)
+                    .await?
+                    .ok_or_else(|| Error::NotFound(format!("job {id}")))?;
                 if matches!(job.status.as_str(), "queued" | "running") {
-                    return Err(Error::Sql(format!("job {id} is still {}; FOR VERSION AS OF needs a finished job", job.status)));
+                    return Err(Error::Sql(format!(
+                        "job {id} is still {}; FOR VERSION AS OF needs a finished job",
+                        job.status
+                    )));
                 }
                 if self.tables.tag_version(table, id).await?.is_some() {
                     return self.tables.at_tag(table, id).await;
                 }
-                Err(Error::NotFound(format!("job {id} neither read nor wrote {table}")))
+                Err(Error::NotFound(format!(
+                    "job {id} neither read nor wrote {table}"
+                )))
             }
             VersionRef::Id(id) if id.starts_with("call-") => {
                 let call = self.catalog.call(id).await?;
@@ -181,24 +259,34 @@ impl SqlEngine {
                 }
                 Err(Error::NotFound(format!("call {id} did not read {table}")))
             }
-            VersionRef::Id(id) => Err(Error::Sql(format!("FOR VERSION AS OF '{id}': not a job or call id"))),
-            VersionRef::Snapshot(n) => Err(Error::Sql(format!("{table} FOR VERSION AS OF {n}: numeric snapshots are for external tables"))),
+            VersionRef::Id(id) => Err(Error::Sql(format!(
+                "FOR VERSION AS OF '{id}': not a job or call id"
+            ))),
+            VersionRef::Snapshot(n) => Err(Error::Sql(format!(
+                "{table} FOR VERSION AS OF {n}: numeric snapshots are for external tables"
+            ))),
         }
     }
 }
 
-fn empty_system_schema(name: &str) -> Schema {
-    let cols: &[&str] = match name {
-        "calls" => &["id", "job", "op", "op_key", "call_key", "worker", "status", "cursor"],
-        _ => &["job", "op", "worker", "process", "stream", "line"],
-    };
-    Schema::new(cols.iter().map(|c| Field::new(*c, DataType::Utf8, true)).collect::<Vec<_>>())
-}
+/// Recipe version of a column whose recipe was removed (`del t["c"]`).
+pub const DELETED: &str = "deleted-";
 
 /// Register a table hiding internal `__fg_*` columns; with `recipes`, cells computed under a
 /// recipe other than the current one read as NULL (design §3.3).
-fn register_dataset(ctx: &SessionContext, name: &str, ds: &Dataset, recipes: Option<(&str, &HashMap<String, String>)>) -> Result<()> {
-    let df = ctx.read_table(Arc::new(LanceTableProvider::new(Arc::new(ds.clone()), false, false))).map_err(derr)?;
+fn register_dataset(
+    ctx: &SessionContext,
+    name: &str,
+    ds: &Dataset,
+    recipes: Option<(&str, &HashMap<String, String>)>,
+) -> Result<()> {
+    let df = ctx
+        .read_table(Arc::new(LanceTableProvider::new(
+            Arc::new(ds.clone()),
+            false,
+            false,
+        )))
+        .map_err(derr)?;
     let schema = df.schema().clone();
     let names: HashSet<&str> = schema.fields().iter().map(|f| f.name().as_str()).collect();
     let mut exprs = Vec::new();
@@ -209,12 +297,33 @@ fn register_dataset(ctx: &SessionContext, name: &str, ds: &Dataset, recipes: Opt
         }
         let quoted = col(format!("\"{n}\""));
         let rc = internal_recipe_column(n);
+        let meta = (!f.metadata().is_empty())
+            .then(|| datafusion::common::metadata::FieldMetadata::from(f.metadata()));
         match recipes {
-            Some((table, recipes)) if names.contains(rc.as_str()) => match recipes.get(&format!("{table}.{n}")) {
-                Some(current) => exprs.push(when(col(format!("\"{rc}\"")).eq(lit(current.clone())), quoted).end().map_err(derr)?.alias(n)),
-                None => continue,
-            },
-            _ => exprs.push(quoted),
+            Some((table, recipes)) if names.contains(rc.as_str()) => {
+                match recipes.get(&format!("{table}.{n}")) {
+                    Some(current) if current.starts_with(DELETED) => continue,
+                    Some(current) => exprs.push(
+                        crate::current::udf()
+                            .call(vec![quoted, col(format!("\"{rc}\"")), lit(current.clone())])
+                            .alias_with_metadata(n, meta),
+                    ),
+                    None => continue,
+                }
+            }
+            _ => exprs.push(quoted.alias_with_metadata(n, meta)),
+        }
+    }
+    // Columns with a recipe but no computed cell yet read as NULL.
+    if let Some((table, recipes)) = recipes {
+        let prefix = format!("{table}.");
+        for (k, v) in recipes {
+            if let Some(c) = k.strip_prefix(&prefix)
+                && !names.contains(c)
+                && !v.starts_with(DELETED)
+            {
+                exprs.push(lit(datafusion::common::ScalarValue::Null).alias(c));
+            }
         }
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
@@ -226,7 +335,10 @@ struct Relations(Vec<String>);
 
 impl Visitor for Relations {
     type Break = ();
-    fn pre_visit_relation(&mut self, relation: &datafusion::sql::sqlparser::ast::ObjectName) -> std::ops::ControlFlow<()> {
+    fn pre_visit_relation(
+        &mut self,
+        relation: &datafusion::sql::sqlparser::ast::ObjectName,
+    ) -> std::ops::ControlFlow<()> {
         let name = relation
             .0
             .iter()
@@ -322,7 +434,10 @@ fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
     for item in &mut sel.projection {
         match item {
             SelectItem::Wildcard(opts) if all_fg => add_exclude(&mut opts.opt_exclude, &hidden),
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(name), opts) => {
+            SelectItem::QualifiedWildcard(
+                SelectItemQualifiedWildcardKind::ObjectName(name),
+                opts,
+            ) => {
                 let q = name.to_string();
                 if fg_names.contains(&q) {
                     add_exclude(&mut opts.opt_exclude, &hidden);
@@ -357,25 +472,59 @@ mod tests {
 
     async fn setup() -> (fg_testing::TempStore, SqlEngine, Arc<Tables>) {
         let tmp = fg_testing::TempStore::new();
-        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache()).await.unwrap();
-        let catalog = Catalog::open(&tmp.catalog_url(), "p", store.uri()).await.unwrap();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let catalog = Catalog::open(&tmp.catalog_url(), "p", store.uri())
+            .await
+            .unwrap();
         let tables = Arc::new(Tables::new(store));
         (tmp, SqlEngine::new(tables.clone(), catalog), tables)
     }
 
     fn rows(ids: &[&str], x: &[i64]) -> RecordBatch {
-        let user = RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(x.to_vec())) as ArrayRef)]).unwrap();
-        with_system_columns(SystemColumns { ids: ids.iter().map(|s| s.to_string()).collect(), positions: (0..ids.len() as u64).map(|i| vec![i]).collect(), job: None, parents: None, call: None }, &user).unwrap()
+        let user =
+            RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(x.to_vec())) as ArrayRef)])
+                .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: ids.iter().map(|s| s.to_string()).collect(),
+                positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
+                job: None,
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
     }
 
     #[tokio::test]
     async fn star_hides_system_columns_and_time_travel_works() {
         let (_tmp, sql, tables) = setup().await;
-        let v1 = tables.upsert_rows("t", vec![rows(&["a"], &[1])]).await.unwrap().unwrap();
+        let v1 = tables
+            .upsert_rows("t", vec![rows(&["a"], &[1])])
+            .await
+            .unwrap()
+            .unwrap();
         tables.tag("t", "call-x", v1).await.unwrap();
-        tables.upsert_rows("t", vec![rows(&["b"], &[2])]).await.unwrap();
-        let batches: Vec<RecordBatch> = sql.query("SELECT * FROM t", &Params::None, &Snapshot::default()).await.unwrap().try_collect().await.unwrap();
-        let names: Vec<String> = batches[0].schema().fields().iter().map(|f| f.name().clone()).collect();
+        tables
+            .upsert_rows("t", vec![rows(&["b"], &[2])])
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = sql
+            .query("SELECT * FROM t", &Params::None, &Snapshot::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let names: Vec<String> = batches[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
         assert_eq!(names, vec!["_id", "x"]);
         let b: Vec<RecordBatch> = sql
             .query("SELECT _id, _pos FROM t WHERE _id NOT IN (SELECT _id FROM t FOR VERSION AS OF 'call-x')", &Params::None, &Snapshot::default())
@@ -386,14 +535,24 @@ mod tests {
             .unwrap();
         assert_eq!(b.iter().map(|b| b.num_rows()).sum::<usize>(), 1);
         let p: Vec<RecordBatch> = sql
-            .query("SELECT count(*) AS n FROM t WHERE x > ?", &Params::Positional(vec![0.into()]), &Snapshot::default())
+            .query(
+                "SELECT count(*) AS n FROM t WHERE x > ?",
+                &Params::Positional(vec![0.into()]),
+                &Snapshot::default(),
+            )
             .await
             .unwrap()
             .try_collect()
             .await
             .unwrap();
         assert_eq!(p[0].num_rows(), 1);
-        let j: Vec<RecordBatch> = sql.query("SELECT * FROM fg.jobs", &Params::None, &Snapshot::default()).await.unwrap().try_collect().await.unwrap();
+        let j: Vec<RecordBatch> = sql
+            .query("SELECT * FROM fg.jobs", &Params::None, &Snapshot::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
         assert!(j.iter().all(|b| b.num_rows() == 0));
     }
 }

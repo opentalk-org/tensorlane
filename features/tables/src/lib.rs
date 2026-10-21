@@ -8,8 +8,8 @@ mod schema;
 mod tables;
 
 pub use columns::{
-    cursor_type, internal_key_column, internal_recipe_column, is_internal, pos_array, pos_type,
-    system_fields, with_system_columns, SystemColumns, HASH_COLUMN, KEY_COLUMN,
+    HASH_COLUMN, KEY_COLUMN, SystemColumns, cursor_type, internal_key_column,
+    internal_recipe_column, is_internal, pos_array, pos_type, system_fields, with_system_columns,
 };
 pub use schema::align_to_schema;
 pub use tables::{CellWrite, Tables};

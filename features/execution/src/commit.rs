@@ -62,14 +62,21 @@ impl CommitSink {
     }
 
     pub async fn write(&self, w: Write) -> Result<()> {
-        self.tx.send(Cmd::Write(w)).await.map_err(|_| Error::Storage("commit sink stopped".into()))
+        self.tx
+            .send(Cmd::Write(w))
+            .await
+            .map_err(|_| Error::Storage("commit sink stopped".into()))
     }
 
     /// Commit everything written so far.
     pub async fn flush(&self) -> Result<()> {
         let (tx, rx) = oneshot::channel();
-        self.tx.send(Cmd::Flush(tx)).await.map_err(|_| Error::Storage("commit sink stopped".into()))?;
-        rx.await.map_err(|_| Error::Storage("commit sink stopped".into()))?
+        self.tx
+            .send(Cmd::Flush(tx))
+            .await
+            .map_err(|_| Error::Storage("commit sink stopped".into()))?;
+        rx.await
+            .map_err(|_| Error::Storage("commit sink stopped".into()))?
     }
 
     /// Final commit; returns the rows written.
@@ -143,9 +150,15 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
     let mut groups: Vec<Write> = Vec::new();
     for w in writes {
         match (groups.last_mut(), w) {
-            (Some(Write::Upsert(a)), Write::Upsert(b)) if a.schema() == b.schema() => *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?,
-            (Some(Write::Append(a)), Write::Append(b)) if a.schema() == b.schema() => *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?,
-            (Some(Write::Cells(a)), Write::Cells(b)) if a.schema() == b.schema() => *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?,
+            (Some(Write::Upsert(a)), Write::Upsert(b)) if a.schema() == b.schema() => {
+                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+            }
+            (Some(Write::Append(a)), Write::Append(b)) if a.schema() == b.schema() => {
+                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+            }
+            (Some(Write::Cells(a)), Write::Cells(b)) if a.schema() == b.schema() => {
+                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+            }
             (_, w) => groups.push(w),
         }
     }
@@ -153,17 +166,29 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
         let v = match g {
             Write::Upsert(b) => ctx.tables.upsert_rows(table, vec![b]).await?,
             Write::Append(b) => ctx.tables.append_rows(table, vec![b]).await?,
-            Write::Cells(b) => ctx.tables.write_cells(table, vec![fg_tables::CellWrite { batch: b }]).await?,
+            Write::Cells(b) => {
+                ctx.tables
+                    .write_cells(table, vec![fg_tables::CellWrite { batch: b }])
+                    .await?
+            }
             Write::Delete(p) => ctx.tables.delete(table, &p).await?,
         };
         if v.is_some() {
             version = v;
         }
     }
-    if let Some(v) = version {
-        if !table.starts_with("cache:") && !table.starts_with("fg.") {
-            ctx.control.committed(CommitRecord { job_id: ctx.job_id.clone(), table: table.to_string(), lance_version: v, rows }).await?;
-        }
+    if let Some(v) = version
+        && !table.starts_with("cache:")
+        && !table.starts_with("fg.")
+    {
+        ctx.control
+            .committed(CommitRecord {
+                job_id: ctx.job_id.clone(),
+                table: table.to_string(),
+                lance_version: v,
+                rows,
+            })
+            .await?;
     }
     ctx.system.flush().await?;
     Ok(rows)

@@ -7,7 +7,8 @@ training. Schedules, sensors, alerts and checks are built from the same tables a
 and the stored tables are an open format that other tools read directly. Every component
 is a process speaking one protocol; the transport underneath is chosen per connection.
 
-Status: proposal. Nothing here is implemented yet.
+Status: partly implemented (section 12 step 1, in test mode). [AGENTS.md](../AGENTS.md) lists
+what runs and what does not.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
 - [minimal.py](../examples/minimal.py): a minimal program.
 - [pipeline.py](../examples/speech/pipeline.py): the full speech pipeline.

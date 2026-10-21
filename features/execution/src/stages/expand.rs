@@ -20,7 +20,9 @@ use super::{call_args, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{gather, positions, quote, set_column, str_array, strings, take_rows, u32s, unify};
+use crate::util::{
+    gather, positions, quote, set_column, str_array, strings, take_rows, u32s, unify,
+};
 use crate::worker::RowsRequest;
 
 pub struct ExpandStage {
@@ -34,20 +36,36 @@ pub struct ExpandStage {
 
 impl ExpandStage {
     pub fn new(_ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<ExpandStage> {
-        let NodeKind::Call { op, key_base, args, row_table: Some(parent), .. } = &node.kind else {
+        let NodeKind::Call {
+            op,
+            key_base,
+            args,
+            row_table: Some(parent),
+            ..
+        } = &node.kind
+        else {
             return Err(Error::Planning(format!("{} is not a 1→N call", node.id)));
         };
-        let table = index.table_of(&node.id).ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
-        Ok(ExpandStage { node: node.id.clone(), op: index.op(op)?.clone(), key_base: *key_base, args: args.clone(), parent: parent.clone(), table: table.to_string() })
+        let table = index
+            .table_of(&node.id)
+            .ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
+        Ok(ExpandStage {
+            node: node.id.clone(),
+            op: index.op(op)?.clone(),
+            key_base: *key_base,
+            args: args.clone(),
+            parent: parent.clone(),
+            table: table.to_string(),
+        })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
-            if let Some(children) = self.process(&ctx, msg).await? {
-                if let Some(o) = &out {
-                    o.send(children).await?;
-                }
+            if let Some(children) = self.process(&ctx, msg).await?
+                && let Some(o) = &out
+            {
+                o.send(children).await?;
             }
         }
         drop(out);
@@ -70,7 +88,9 @@ impl ExpandStage {
         let mut snap = Snapshot::default();
         if let Some(v) = ctx.plan.fixed.get(&self.parent) {
             if *v == 0 {
-                ctx.sink(&self.table).write(Write::Delete("true".into())).await?;
+                ctx.sink(&self.table)
+                    .write(Write::Delete("true".into()))
+                    .await?;
                 return Ok(());
             }
             snap.versions.insert(self.parent.clone(), *v);
@@ -78,14 +98,30 @@ impl ExpandStage {
         if ctx.tables.latest(&self.parent).await?.is_none() {
             return Ok(());
         }
-        let sql = format!("SELECT _id FROM \"{}\" WHERE _parent IS NULL OR _parent NOT IN (SELECT _id FROM \"{}\")", self.table, self.parent);
-        let batches: Vec<RecordBatch> = ctx.sql.query(&sql, &Params::None, &snap).await?.try_collect().await.map_err(Error::sql)?;
+        let sql = format!(
+            "SELECT _id FROM \"{}\" WHERE _parent IS NULL OR _parent NOT IN (SELECT _id FROM \"{}\")",
+            self.table, self.parent
+        );
+        let batches: Vec<RecordBatch> = ctx
+            .sql
+            .query(&sql, &Params::None, &snap)
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)?;
         for b in batches {
             let ids = strings(&b, "_id");
             for chunk in ids.chunks(1000) {
-                let list = chunk.iter().flatten().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+                let list = chunk
+                    .iter()
+                    .flatten()
+                    .map(|s| quote(s))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 if !list.is_empty() {
-                    ctx.sink(&self.table).write(Write::Delete(format!("_id IN ({list})"))).await?;
+                    ctx.sink(&self.table)
+                        .write(Write::Delete(format!("_id IN ({list})")))
+                        .await?;
                 }
             }
         }
@@ -112,23 +148,43 @@ impl ExpandStage {
                 let mut by_key: BTreeMap<Key, Vec<(u32, usize)>> = BTreeMap::new();
                 for (j, k) in entry_keys(&cb).into_iter().enumerate() {
                     if let Some(k) = k {
-                        by_key.entry(k).or_default().push((idx[j].unwrap_or(u32::MAX), j));
+                        by_key
+                            .entry(k)
+                            .or_default()
+                            .push((idx[j].unwrap_or(u32::MAX), j));
                     }
                 }
                 for (k, mut v) in by_key {
                     v.sort();
                     v.dedup_by_key(|x| x.0);
-                    from_cache.insert(k, v.into_iter().filter(|x| x.0 != u32::MAX).map(|x| x.1).collect());
+                    from_cache.insert(
+                        k,
+                        v.into_iter()
+                            .filter(|x| x.0 != u32::MAX)
+                            .map(|x| x.1)
+                            .collect(),
+                    );
                 }
                 cached = Some(cb);
             }
         }
-        let misses: Vec<u32> = (0..n as u32).filter(|i| !from_cache.contains_key(&keys[*i as usize])).collect();
+        let misses: Vec<u32> = (0..n as u32)
+            .filter(|i| !from_cache.contains_key(&keys[*i as usize]))
+            .collect();
         let mut computed: Option<RecordBatch> = None;
         let mut failed = vec![false; n];
         if !misses.is_empty() {
-            let resp = ctx.workers.call_expand(RowsRequest { job_id: ctx.job_id.clone(), node: self.node.clone(), op: self.op.name.clone(), input: take_rows(&input, &misses)? }).await?;
-            let miss_ids: Vec<Option<String>> = misses.iter().map(|i| pids[*i as usize].clone()).collect();
+            let resp = ctx
+                .workers
+                .call_expand(RowsRequest {
+                    job_id: ctx.job_id.clone(),
+                    node: self.node.clone(),
+                    op: self.op.name.clone(),
+                    input: take_rows(&input, &misses)?,
+                })
+                .await?;
+            let miss_ids: Vec<Option<String>> =
+                misses.iter().map(|i| pids[*i as usize].clone()).collect();
             report_errors(ctx, &self.op.name, None, &miss_ids, &resp.errors);
             report_logs(ctx, &self.op.name, "default", &resp.logs);
             for e in &resp.errors {
@@ -169,7 +225,10 @@ impl ExpandStage {
                 Some(rows) => rows.iter().map(|j| (0, *j)).collect(),
                 None => {
                     fresh_parents.push(i);
-                    computed_rows.get(&(i as u32)).map(|v| v.iter().map(|j| (comp_slot, *j)).collect()).unwrap_or_default()
+                    computed_rows
+                        .get(&(i as u32))
+                        .map(|v| v.iter().map(|j| (comp_slot, *j)).collect())
+                        .unwrap_or_default()
                 }
             };
             for p in picks {
@@ -184,7 +243,15 @@ impl ExpandStage {
         } else {
             let unified = unify(&sources)?;
             let entries = gather(&unified, &order)?;
-            let owners: Vec<Owner<'_>> = owner_of.iter().map(|i| Owner { id: &empty_ids[*i], pos: &pos[*i], key: &key_hex[*i], is_parent: true }).collect();
+            let owners: Vec<Owner<'_>> = owner_of
+                .iter()
+                .map(|i| Owner {
+                    id: &empty_ids[*i],
+                    pos: &pos[*i],
+                    key: &key_hex[*i],
+                    is_parent: true,
+                })
+                .collect();
             Some(rows_from_entries(&entries, &owners, &ctx.job_id, None)?)
         };
 
@@ -192,11 +259,23 @@ impl ExpandStage {
         if let Some(c) = &computed {
             let rows = u32s(c, ROW);
             let mut entry_parts = Vec::new();
-            let ok: Vec<u32> = (0..c.num_rows() as u32).filter(|j| rows[*j as usize].is_some_and(|r| !failed[misses[r as usize] as usize])).collect();
+            let ok: Vec<u32> = (0..c.num_rows() as u32)
+                .filter(|j| rows[*j as usize].is_some_and(|r| !failed[misses[r as usize] as usize]))
+                .collect();
             if !ok.is_empty() {
                 let e = take_rows(c, &ok)?;
-                let ks: Vec<Option<String>> = ok.iter().map(|j| Some(key_hex[misses[rows[*j as usize].unwrap() as usize] as usize].clone())).collect();
-                entry_parts.push(set_column(&e, CACHE_KEY, str_array(ks), Default::default())?);
+                let ks: Vec<Option<String>> = ok
+                    .iter()
+                    .map(|j| {
+                        Some(key_hex[misses[rows[*j as usize].unwrap() as usize] as usize].clone())
+                    })
+                    .collect();
+                entry_parts.push(set_column(
+                    &e,
+                    CACHE_KEY,
+                    str_array(ks),
+                    Default::default(),
+                )?);
             }
             let empty: Vec<Option<String>> = misses
                 .iter()
@@ -204,11 +283,16 @@ impl ExpandStage {
                 .map(|i| Some(key_hex[*i as usize].clone()))
                 .collect();
             if !empty.is_empty() {
-                entry_parts.push(RecordBatch::try_from_iter([(CACHE_KEY, str_array(empty))]).map_err(Error::storage)?);
+                entry_parts.push(
+                    RecordBatch::try_from_iter([(CACHE_KEY, str_array(empty))])
+                        .map_err(Error::storage)?,
+                );
             }
             if !entry_parts.is_empty() {
                 for e in unify(&entry_parts)? {
-                    ctx.sink(&format!("cache:{}", self.op.name)).write(Write::Append(e)).await?;
+                    ctx.sink(&format!("cache:{}", self.op.name))
+                        .write(Write::Append(e))
+                        .await?;
                 }
             }
         }
@@ -219,19 +303,37 @@ impl ExpandStage {
             let present = self.present_keys(ctx, ch).await?;
             let ids = strings(ch, "_id");
             let ks = strings(ch, KEY_COLUMN);
-            let need: Vec<u32> = (0..ch.num_rows() as u32).filter(|j| present.get(ids[*j as usize].as_deref().unwrap_or("")) != ks[*j as usize].as_ref()).collect();
+            let need: Vec<u32> = (0..ch.num_rows() as u32)
+                .filter(|j| {
+                    present.get(ids[*j as usize].as_deref().unwrap_or(""))
+                        != ks[*j as usize].as_ref()
+                })
+                .collect();
             if !need.is_empty() {
-                ctx.sink(&self.table).write(Write::Upsert(take_rows(ch, &need)?)).await?;
+                ctx.sink(&self.table)
+                    .write(Write::Upsert(take_rows(ch, &need)?))
+                    .await?;
                 wrote = true;
             }
         }
-        let rewrite: Vec<usize> = fresh_parents.iter().copied().chain((0..n).filter(|i| failed[*i])).collect();
+        let rewrite: Vec<usize> = fresh_parents
+            .iter()
+            .copied()
+            .chain((0..n).filter(|i| failed[*i]))
+            .collect();
         if !rewrite.is_empty() && ctx.tables.latest(&self.table).await?.is_some() {
             let pred = rewrite
                 .iter()
                 .map(|i| {
                     let p = quote(pids[*i].as_deref().unwrap_or(""));
-                    if failed[*i] { format!("_parent = {p}") } else { format!("(_parent = {p} AND {KEY_COLUMN} <> {})", quote(&key_hex[*i])) }
+                    if failed[*i] {
+                        format!("_parent = {p}")
+                    } else {
+                        format!(
+                            "(_parent = {p} AND {KEY_COLUMN} <> {})",
+                            quote(&key_hex[*i])
+                        )
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(" OR ");
@@ -240,28 +342,59 @@ impl ExpandStage {
         ctx.control.progress(
             &ctx.job_id,
             &self.op.name,
-            Progress { rows_in: n as u64, done: fresh_parents.len() as u64, cached: (n - fresh_parents.len() - failed.iter().filter(|f| **f).count()) as u64, failed: failed.iter().filter(|f| **f).count() as u64 },
+            Progress {
+                rows_in: n as u64,
+                done: fresh_parents.len() as u64,
+                cached: (n - fresh_parents.len() - failed.iter().filter(|f| **f).count()) as u64,
+                failed: failed.iter().filter(|f| **f).count() as u64,
+            },
         );
-        Ok(children.filter(|c| c.num_rows() > 0).map(|batch| Msg { batch, fresh: wrote || msg.fresh }))
+        Ok(children.filter(|c| c.num_rows() > 0).map(|batch| Msg {
+            batch,
+            fresh: wrote || msg.fresh,
+        }))
     }
 
     /// `_id → key` of these children already in the output table.
-    async fn present_keys(&self, ctx: &Arc<Ctx>, children: &RecordBatch) -> Result<HashMap<String, String>> {
-        let Some(ds) = ctx.tables.latest(&self.table).await? else { return Ok(HashMap::new()) };
+    async fn present_keys(
+        &self,
+        ctx: &Arc<Ctx>,
+        children: &RecordBatch,
+    ) -> Result<HashMap<String, String>> {
+        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+            return Ok(HashMap::new());
+        };
         if ds.schema().field(KEY_COLUMN).is_none() {
             return Ok(HashMap::new());
         }
         let ids = strings(children, "_id");
         let mut out = HashMap::new();
         for chunk in ids.chunks(1000) {
-            let list = chunk.iter().flatten().map(|s| quote(s)).collect::<Vec<_>>().join(",");
+            let list = chunk
+                .iter()
+                .flatten()
+                .map(|s| quote(s))
+                .collect::<Vec<_>>()
+                .join(",");
             if list.is_empty() {
                 continue;
             }
-            let got = ctx.tables.scan(&ds, Some(&["_id".to_string(), KEY_COLUMN.to_string()]), Some(&format!("_id IN ({list})")), 8192).await?;
+            let got = ctx
+                .tables
+                .scan(
+                    &ds,
+                    Some(&["_id".to_string(), KEY_COLUMN.to_string()]),
+                    Some(&format!("_id IN ({list})")),
+                    8192,
+                )
+                .await?;
             for b in got {
                 let i = b.column_by_name("_id").unwrap().as_string::<i32>().clone();
-                let k = b.column_by_name(KEY_COLUMN).unwrap().as_string::<i32>().clone();
+                let k = b
+                    .column_by_name(KEY_COLUMN)
+                    .unwrap()
+                    .as_string::<i32>()
+                    .clone();
                 for r in 0..b.num_rows() {
                     if !k.is_null(r) {
                         out.insert(i.value(r).to_string(), k.value(r).to_string());
@@ -272,4 +405,3 @@ impl ExpandStage {
         Ok(out)
     }
 }
-
