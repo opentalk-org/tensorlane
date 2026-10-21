@@ -1,0 +1,123 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use fg_core::{Error, Result};
+use futures::TryStreamExt;
+use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::path::Path as ObjectPath;
+use tokio::io::AsyncWriteExt;
+
+/// Content-addressed files at `store/blobs/<blake3 hex>`. A blob is never written twice;
+/// on a local store the blob file itself is the path handed to workers (no copy).
+#[derive(Clone)]
+pub struct BlobStore {
+    objects: Arc<dyn ObjectStore>,
+    prefix: ObjectPath,
+    local: Option<PathBuf>,
+    cache: PathBuf,
+}
+
+impl BlobStore {
+    pub(crate) fn new(objects: Arc<dyn ObjectStore>, prefix: ObjectPath, local: Option<PathBuf>, cache: PathBuf) -> Self {
+        BlobStore { objects, prefix, local, cache }
+    }
+
+    /// Hash a file by content and store it. Returns the hex hash. The blob is durable when
+    /// this returns, so a commit referencing it may proceed.
+    pub async fn put_file(&self, path: &Path) -> Result<String> {
+        let path = path.to_path_buf();
+        let hash = tokio::task::spawn_blocking(move || -> Result<(String, PathBuf)> {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_mmap(&path)?;
+            Ok((hasher.finalize().to_hex().to_string(), path))
+        })
+        .await
+        .map_err(Error::storage)??;
+        let (hash, path) = hash;
+        if let Some(dir) = &self.local {
+            let dest = dir.join(&hash);
+            if !dest.exists() {
+                std::fs::create_dir_all(dir)?;
+                let tmp = dir.join(format!(".{hash}.{}", std::process::id()));
+                if std::fs::hard_link(&path, &tmp).is_err() {
+                    std::fs::copy(&path, &tmp)?;
+                }
+                std::fs::rename(&tmp, &dest)?;
+            }
+            return Ok(hash);
+        }
+        let key = self.prefix.clone().join(hash.as_str());
+        if self.objects.head(&key).await.is_err() {
+            let bytes = tokio::fs::read(&path).await?;
+            self.objects.put(&key, bytes.into()).await.map_err(Error::storage)?;
+        }
+        Ok(hash)
+    }
+
+    /// Store bytes (e.g. an encoded return value). Returns the hex hash.
+    pub async fn put_bytes(&self, bytes: Vec<u8>) -> Result<String> {
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        if let Some(dir) = &self.local {
+            let dest = dir.join(&hash);
+            if !dest.exists() {
+                std::fs::create_dir_all(dir)?;
+                let tmp = dir.join(format!(".{hash}.{}", std::process::id()));
+                std::fs::write(&tmp, &bytes)?;
+                std::fs::rename(&tmp, &dest)?;
+            }
+            return Ok(hash);
+        }
+        let key = self.prefix.clone().join(hash.as_str());
+        self.objects.put(&key, bytes.into()).await.map_err(Error::storage)?;
+        Ok(hash)
+    }
+
+    /// A local path holding the blob: the store file itself when local, else the disk cache
+    /// (fetched from the object store on a miss).
+    pub async fn path(&self, hash: &str) -> Result<PathBuf> {
+        if blake3::Hash::from_hex(hash).is_err() {
+            return Err(Error::NotFound(format!("not a blob hash: {hash:?}")));
+        }
+        if let Some(dir) = &self.local {
+            let p = dir.join(hash);
+            return if p.exists() { Ok(p) } else { Err(Error::NotFound(format!("blob {hash}"))) };
+        }
+        let dest = self.cache.join(hash);
+        if dest.exists() {
+            return Ok(dest);
+        }
+        std::fs::create_dir_all(&self.cache)?;
+        let got = self.objects.get(&self.prefix.clone().join(hash)).await.map_err(|e| Error::NotFound(format!("blob {hash}: {e}")))?;
+        let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        let mut stream = got.into_stream();
+        while let Some(chunk) = stream.try_next().await.map_err(Error::storage)? {
+            file.write_all(chunk.as_ref()).await?;
+        }
+        file.flush().await?;
+        tokio::fs::rename(&tmp, &dest).await?;
+        Ok(dest)
+    }
+
+    pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
+        Ok(tokio::fs::read(self.path(hash).await?).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Store;
+
+    #[tokio::test]
+    async fn put_twice_is_one_blob() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("s").to_str().unwrap(), &dir.path().join("c")).await.unwrap();
+        let f = dir.path().join("a.txt");
+        std::fs::write(&f, b"hello").unwrap();
+        let h1 = store.blobs().put_file(&f).await.unwrap();
+        let h2 = store.blobs().put_bytes(b"hello".to_vec()).await.unwrap();
+        assert_eq!(h1, h2);
+        assert_eq!(store.blobs().read(&h1).await.unwrap(), b"hello");
+        assert!(dir.path().join("s/_fieldgraph.json").exists());
+    }
+}

@@ -1,0 +1,195 @@
+//! Text-level rewrites done before DataFusion parses a query: binding parameters and
+//! turning `t FOR VERSION AS OF <ref>` into a relation name the engine registers.
+
+use datafusion::sql::sqlparser::dialect::GenericDialect;
+use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
+use fg_core::{Error, Result};
+
+/// The version named in `FOR VERSION AS OF`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum VersionRef {
+    /// A job or call id (a string literal).
+    Id(String),
+    /// A number: an external table's snapshot id.
+    Snapshot(u64),
+}
+
+fn tokens(sql: &str) -> Result<Vec<Token>> {
+    Tokenizer::new(&GenericDialect {}, sql).tokenize().map_err(Error::sql)
+}
+
+fn literal(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "NULL".into(),
+        serde_json::Value::Bool(b) => b.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        serde_json::Value::Array(a) => format!("make_array({})", a.iter().map(literal).collect::<Vec<_>>().join(", ")),
+        serde_json::Value::Object(_) => format!("'{}'", v.to_string().replace('\'', "''")),
+    }
+}
+
+/// Replace `?` / `$n` (positional) and `:name` (named) placeholders with literals.
+pub fn bind_params(sql: &str, positional: &[serde_json::Value], named: &serde_json::Map<String, serde_json::Value>) -> Result<String> {
+    let toks = tokens(sql)?;
+    let mut out = String::with_capacity(sql.len());
+    let mut next = 0usize;
+    let mut i = 0;
+    while i < toks.len() {
+        match &toks[i] {
+            Token::Placeholder(p) if p == "?" => {
+                let v = positional.get(next).ok_or_else(|| Error::Sql(format!("missing parameter {}", next + 1)))?;
+                next += 1;
+                out.push_str(&literal(v));
+            }
+            Token::Placeholder(p) if p.starts_with('$') && p[1..].parse::<usize>().is_ok() => {
+                let n: usize = p[1..].parse().unwrap();
+                let v = positional.get(n.wrapping_sub(1)).ok_or_else(|| Error::Sql(format!("missing parameter {p}")))?;
+                out.push_str(&literal(v));
+            }
+            Token::Placeholder(p) if p.starts_with(':') => {
+                let name = &p[1..];
+                let v = named.get(name).ok_or_else(|| Error::Sql(format!("missing parameter :{name}")))?;
+                out.push_str(&literal(v));
+            }
+            Token::Colon if matches!(toks.get(i + 1), Some(Token::Word(_))) && !matches!(toks.get(i.wrapping_sub(1)), Some(Token::Word(_)) | Some(Token::RBracket)) => {
+                let Token::Word(w) = &toks[i + 1] else { unreachable!() };
+                let v = named.get(&w.value).ok_or_else(|| Error::Sql(format!("missing parameter :{}", w.value)))?;
+                out.push_str(&literal(v));
+                i += 1;
+            }
+            t => out.push_str(&t.to_string()),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn is_kw(t: Option<&Token>, kw: Keyword) -> bool {
+    matches!(t, Some(Token::Word(Word { keyword, .. })) if *keyword == kw)
+}
+
+fn skip_ws(toks: &[Token], mut i: usize) -> usize {
+    while matches!(toks.get(i), Some(Token::Whitespace(_))) {
+        i += 1;
+    }
+    i
+}
+
+/// Name under which the engine registers `table` at `version`.
+pub fn versioned_name(table: &str, version: &VersionRef) -> String {
+    match version {
+        VersionRef::Id(id) => format!("{table}@@{id}"),
+        VersionRef::Snapshot(n) => format!("{table}@@{n}"),
+    }
+}
+
+/// Rewrite `<table> FOR VERSION AS OF <ref>` into a quoted relation name; returns the
+/// rewritten SQL and every (table, version) it names.
+pub fn rewrite_versions(sql: &str) -> Result<(String, Vec<(String, VersionRef)>)> {
+    let toks = tokens(sql)?;
+    let mut out: Vec<String> = Vec::with_capacity(toks.len());
+    let mut found = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if is_kw(toks.get(i), Keyword::FOR) {
+            let a = skip_ws(&toks, i + 1);
+            let b = skip_ws(&toks, a + 1);
+            let c = skip_ws(&toks, b + 1);
+            let d = skip_ws(&toks, c + 1);
+            let is_version = matches!(toks.get(a), Some(Token::Word(w)) if w.value.eq_ignore_ascii_case("version"));
+            if is_version && is_kw(toks.get(b), Keyword::AS) && is_kw(toks.get(c), Keyword::OF) {
+                let version = match toks.get(d) {
+                    Some(Token::SingleQuotedString(s)) => VersionRef::Id(s.clone()),
+                    Some(Token::Number(n, _)) => VersionRef::Snapshot(n.parse().map_err(|_| Error::Sql(format!("bad snapshot {n}")))?),
+                    other => return Err(Error::Sql(format!("FOR VERSION AS OF needs a job/call id or snapshot number, got {other:?}"))),
+                };
+                // Pop whitespace, then the (possibly dotted) table name.
+                while out.last().is_some_and(|s| s.trim().is_empty()) {
+                    out.pop();
+                }
+                let mut parts = Vec::new();
+                while let Some(last) = out.last() {
+                    if last == "." || parts.is_empty() || parts.last().is_some_and(|p: &String| p == ".") {
+                        parts.push(out.pop().unwrap());
+                    } else {
+                        break;
+                    }
+                }
+                parts.reverse();
+                let table: String = parts.iter().map(|p| p.trim_matches('"')).collect();
+                if table.is_empty() {
+                    return Err(Error::Sql("FOR VERSION AS OF without a table".into()));
+                }
+                out.push(format!("\"{}\"", versioned_name(&table, &version)));
+                found.push((table, version));
+                i = d + 1;
+                continue;
+            }
+        }
+        out.push(toks[i].to_string());
+        i += 1;
+    }
+    Ok((out.concat(), found))
+}
+
+/// Relation names a query reads (after rewrites), best effort from tokens following
+/// FROM/JOIN. Used to find a view's inputs.
+pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
+    let (sql, _) = rewrite_versions(sql)?;
+    let toks = tokens(&sql)?;
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < toks.len() {
+        if is_kw(toks.get(i), Keyword::FROM) || is_kw(toks.get(i), Keyword::JOIN) {
+            let mut j = skip_ws(&toks, i + 1);
+            let mut name = String::new();
+            loop {
+                match toks.get(j) {
+                    Some(Token::Word(w)) if w.keyword == Keyword::NoKeyword || w.quote_style.is_some() || name.ends_with('.') => {
+                        name.push_str(&w.value)
+                    }
+                    Some(Token::Period) if !name.is_empty() => name.push('.'),
+                    _ => break,
+                }
+                j += 1;
+            }
+            if !name.is_empty() && !name.ends_with('.') && !names.contains(&name) {
+                names.push(name);
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_all_placeholder_styles() {
+        let mut named = serde_json::Map::new();
+        named.insert("split".into(), "train".into());
+        let out = bind_params("SELECT * FROM t WHERE a = ? AND s = :split AND b = $2 AND x::int > 0", &["o'k".into(), 3.into()], &named).unwrap();
+        assert_eq!(out, "SELECT * FROM t WHERE a = 'o''k' AND s = 'train' AND b = 3 AND x::int > 0");
+    }
+
+    #[test]
+    fn rewrites_version_clauses() {
+        let (sql, found) = rewrite_versions("SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF 'call-1')").unwrap();
+        assert_eq!(sql, "SELECT * FROM tts_train WHERE _id NOT IN (SELECT _id FROM \"tts_train@@call-1\")");
+        assert_eq!(found, vec![("tts_train".to_string(), VersionRef::Id("call-1".into()))]);
+        let (sql, _) = rewrite_versions("select * from iceberg.db.events for version as of 8812").unwrap();
+        assert_eq!(sql, "select * from \"iceberg.db.events@@8812\"");
+    }
+
+    #[test]
+    fn finds_inputs() {
+        let t = referenced_tables("SELECT c._id FROM cut_parts c JOIN recordings r ON c._parent = r._id UNION ALL SELECT _id FROM fg.jobs").unwrap();
+        assert_eq!(t, vec!["cut_parts", "recordings", "fg.jobs"]);
+    }
+}

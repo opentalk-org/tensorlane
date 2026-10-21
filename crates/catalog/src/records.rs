@@ -1,0 +1,80 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TableRow {
+    pub name: String,
+    pub kind: String,
+    pub next_pos: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RecipeRow {
+    pub table_name: String,
+    pub column: String,
+    pub op_key: String,
+    pub version: String,
+    pub job: Option<String>,
+    pub defined: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpRow {
+    pub name: String,
+    pub op_key: String,
+    pub code_hash: String,
+    pub packages: String,
+    pub reaches: String,
+    pub init: String,
+    pub args: String,
+    pub defined_in_job: Option<String>,
+    pub doc: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobRow {
+    pub id: String,
+    pub name: Option<String>,
+    pub status: String,
+    pub submitted: i64,
+    pub started: Option<i64>,
+    pub finished: Option<i64>,
+    pub git_commit: Option<String>,
+    pub git_dirty_hash: Option<String>,
+    pub client_host: Option<String>,
+    /// JSON list of target descriptions.
+    pub targets: String,
+    pub pinned: bool,
+    /// JSON list of `{node, table, version}`.
+    pub inputs: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallRow {
+    pub id: String,
+    pub job: String,
+    pub op: String,
+    pub call_key: String,
+    pub table: Option<String>,
+    pub status: String,
+    pub rows_out: i64,
+    pub result_blob: Option<String>,
+    pub cursor: Option<String>,
+    pub started: i64,
+    pub finished: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerRow {
+    pub name: String,
+    pub process: String,
+    pub host: String,
+    pub env: Option<String>,
+    pub cpu: f64,
+    pub gpu: f64,
+    pub memory: String,
+    pub ops: String,
+    pub transport: String,
+    pub started: i64,
+    pub alive: bool,
+}

@@ -1,0 +1,96 @@
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// A BLAKE3-256 key: op keys, cell keys, call keys, blob hashes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key(pub [u8; 32]);
+
+impl Key {
+    pub fn of(bytes: &[u8]) -> Key {
+        Key(*blake3::hash(bytes).as_bytes())
+    }
+
+    pub fn to_hex(&self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
+
+    pub fn from_hex(s: &str) -> Option<Key> {
+        blake3::Hash::from_hex(s).ok().map(|h| Key(*h.as_bytes()))
+    }
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Key({})", &self.to_hex()[..12])
+    }
+}
+
+impl fmt::Display for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl Serialize for Key {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_hex())
+    }
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Key, D::Error> {
+        let s = String::deserialize(d)?;
+        Key::from_hex(&s).ok_or_else(|| serde::de::Error::custom(format!("bad key {s:?}")))
+    }
+}
+
+/// Incremental hasher with length-prefixed fields, so concatenations cannot collide.
+pub struct Hasher(blake3::Hasher);
+
+impl Default for Hasher {
+    fn default() -> Self {
+        Hasher(blake3::Hasher::new())
+    }
+}
+
+impl Hasher {
+    pub fn new(domain: &str) -> Hasher {
+        let mut h = Hasher::default();
+        h.field(domain.as_bytes());
+        h
+    }
+
+    pub fn field(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
+        self
+    }
+
+    pub fn raw(&mut self, bytes: &[u8]) -> &mut Self {
+        self.0.update(bytes);
+        self
+    }
+
+    pub fn finish(&self) -> Key {
+        Key(*self.0.finalize().as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_round_trip() {
+        let k = Key::of(b"x");
+        assert_eq!(Key::from_hex(&k.to_hex()), Some(k));
+    }
+
+    #[test]
+    fn fields_are_length_prefixed() {
+        let a = Hasher::new("t").field(b"ab").field(b"c").finish();
+        let b = Hasher::new("t").field(b"a").field(b"bc").finish();
+        assert_ne!(a, b);
+    }
+}

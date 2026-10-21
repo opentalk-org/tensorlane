@@ -1,0 +1,502 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fg_core::{Error, Result};
+use sqlx::any::{AnyPoolOptions, AnyRow};
+use sqlx::{AnyPool, Row};
+
+use crate::records::{CallRow, JobRow, OpRow, RecipeRow, TableRow, WorkerRow};
+use crate::schema::MIGRATIONS;
+
+pub fn now_micros() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as i64
+}
+
+/// The catalog of one project. Every query is scoped to that project: the project is the
+/// tenancy boundary (design §6).
+#[derive(Clone)]
+pub struct Catalog {
+    pool: AnyPool,
+    project: String,
+}
+
+fn err(e: sqlx::Error) -> Error {
+    Error::catalog(e)
+}
+
+impl Catalog {
+    /// `url`: `sqlite://<path>` (created if missing) or `postgres://…`.
+    pub async fn open(url: &str, project: &str, store: &str) -> Result<Catalog> {
+        sqlx::any::install_default_drivers();
+        let url = if url.starts_with("sqlite:") && !url.contains('?') { format!("{url}?mode=rwc") } else { url.to_string() };
+        let max = if url.starts_with("sqlite:") { 1 } else { 8 };
+        let pool = AnyPoolOptions::new().max_connections(max).connect(&url).await.map_err(err)?;
+        if url.starts_with("sqlite:") {
+            sqlx::query("PRAGMA journal_mode=WAL").execute(&pool).await.map_err(err)?;
+            sqlx::query("PRAGMA busy_timeout=10000").execute(&pool).await.map_err(err)?;
+        }
+        for m in MIGRATIONS {
+            sqlx::query(*m).execute(&pool).await.map_err(err)?;
+        }
+        let cat = Catalog { pool, project: project.to_string() };
+        sqlx::query("INSERT INTO projects (name, store, created) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING")
+            .bind(project)
+            .bind(store)
+            .bind(now_micros())
+            .execute(&cat.pool)
+            .await
+            .map_err(err)?;
+        Ok(cat)
+    }
+
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// The next number of a project-wide sequence (`commit`: the one commit sequence).
+    pub async fn next(&self, counter: &str) -> Result<i64> {
+        sqlx::query("INSERT INTO counters (project, name, value) VALUES ($1, $2, 0) ON CONFLICT (project, name) DO NOTHING")
+            .bind(&self.project)
+            .bind(counter)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        let row = sqlx::query("UPDATE counters SET value = value + 1 WHERE project = $1 AND name = $2 RETURNING value")
+            .bind(&self.project)
+            .bind(counter)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(err)?;
+        row.try_get::<i64, _>(0).map_err(err)
+    }
+
+    // ── tables and versions ────────────────────────────────────────────────────
+
+    pub async fn ensure_table(&self, name: &str, kind: &str) -> Result<()> {
+        sqlx::query("INSERT INTO tables (project, name, kind, next_pos, created) VALUES ($1, $2, $3, 0, $4) ON CONFLICT (project, name) DO UPDATE SET kind = excluded.kind")
+            .bind(&self.project)
+            .bind(name)
+            .bind(kind)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn table(&self, name: &str) -> Result<Option<TableRow>> {
+        let row = sqlx::query("SELECT name, kind, next_pos FROM tables WHERE project = $1 AND name = $2")
+            .bind(&self.project)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.map(|r| Ok(TableRow { name: r.try_get(0).map_err(err)?, kind: r.try_get(1).map_err(err)?, next_pos: r.try_get(2).map_err(err)? })).transpose()
+    }
+
+    pub async fn tables(&self) -> Result<Vec<TableRow>> {
+        let rows = sqlx::query("SELECT name, kind, next_pos FROM tables WHERE project = $1 ORDER BY name")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(|r| Ok(TableRow { name: r.try_get(0).map_err(err)?, kind: r.try_get(1).map_err(err)?, next_pos: r.try_get(2).map_err(err)? })).collect()
+    }
+
+    /// Reserve `n` append positions of an editable table; returns the first.
+    pub async fn reserve_positions(&self, table: &str, n: i64) -> Result<i64> {
+        let row = sqlx::query("UPDATE tables SET next_pos = next_pos + $3 WHERE project = $1 AND name = $2 RETURNING next_pos")
+            .bind(&self.project)
+            .bind(table)
+            .bind(n)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(row.try_get::<i64, _>(0).map_err(err)? - n)
+    }
+
+    /// Record a durable commit; returns its number in the commit sequence.
+    pub async fn record_commit(&self, table: &str, lance_version: u64, job: Option<&str>, rows: u64) -> Result<i64> {
+        let seq = self.next("commit").await?;
+        sqlx::query("INSERT INTO table_versions (project, tbl, seq, lance_version, job, rows, time) VALUES ($1, $2, $3, $4, $5, $6, $7)")
+            .bind(&self.project)
+            .bind(table)
+            .bind(seq)
+            .bind(lance_version as i64)
+            .bind(job)
+            .bind(rows as i64)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(seq)
+    }
+
+    // ── recipes ────────────────────────────────────────────────────────────────
+
+    /// The current recipe of every column of a table.
+    pub async fn current_recipes(&self) -> Result<Vec<RecipeRow>> {
+        let rows = sqlx::query(
+            "SELECT r.table_name, r.column_name, r.op_key, r.version, r.job, r.defined FROM recipes r \
+             WHERE r.project = $1 AND r.defined = (SELECT max(defined) FROM recipes x WHERE x.project = r.project AND x.table_name = r.table_name AND x.column_name = r.column_name)",
+        )
+        .bind(&self.project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter().map(recipe_row).collect()
+    }
+
+    pub async fn all_recipes(&self) -> Result<Vec<RecipeRow>> {
+        let rows = sqlx::query("SELECT table_name, column_name, op_key, version, job, defined FROM recipes WHERE project = $1 ORDER BY defined")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(recipe_row).collect()
+    }
+
+    pub async fn define_recipe(&self, table: &str, column: &str, op_key: &str, version: &str, job: Option<&str>) -> Result<()> {
+        sqlx::query("INSERT INTO recipes (project, table_name, column_name, op_key, version, job, defined) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING")
+            .bind(&self.project)
+            .bind(table)
+            .bind(column)
+            .bind(op_key)
+            .bind(version)
+            .bind(job)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    // ── ops ────────────────────────────────────────────────────────────────────
+
+    pub async fn record_op(&self, op: &OpRow) -> Result<()> {
+        sqlx::query("INSERT INTO ops (project, name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc, defined) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (project, name, op_key) DO NOTHING")
+            .bind(&self.project)
+            .bind(&op.name)
+            .bind(&op.op_key)
+            .bind(&op.code_hash)
+            .bind(&op.packages)
+            .bind(&op.reaches)
+            .bind(&op.init)
+            .bind(&op.args)
+            .bind(&op.defined_in_job)
+            .bind(&op.doc)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn ops(&self) -> Result<Vec<OpRow>> {
+        let rows = sqlx::query("SELECT name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc FROM ops WHERE project = $1 ORDER BY defined")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok(OpRow {
+                    name: r.try_get(0).map_err(err)?,
+                    op_key: r.try_get(1).map_err(err)?,
+                    code_hash: r.try_get(2).map_err(err)?,
+                    packages: r.try_get(3).map_err(err)?,
+                    reaches: r.try_get(4).map_err(err)?,
+                    init: r.try_get(5).map_err(err)?,
+                    args: r.try_get(6).map_err(err)?,
+                    defined_in_job: r.try_get(7).map_err(err)?,
+                    doc: r.try_get(8).map_err(err)?,
+                })
+            })
+            .collect()
+    }
+
+    // ── jobs ───────────────────────────────────────────────────────────────────
+
+    pub async fn insert_job(&self, job: &JobRow) -> Result<()> {
+        sqlx::query("INSERT INTO jobs (project, id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)")
+            .bind(&self.project)
+            .bind(&job.id)
+            .bind(&job.name)
+            .bind(&job.status)
+            .bind(job.submitted)
+            .bind(job.started)
+            .bind(job.finished)
+            .bind(&job.git_commit)
+            .bind(&job.git_dirty_hash)
+            .bind(&job.client_host)
+            .bind(&job.targets)
+            .bind(job.pinned as i64)
+            .bind(&job.inputs)
+            .bind(&job.error)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn set_job_status(&self, id: &str, status: &str, error: Option<&str>) -> Result<()> {
+        let now = now_micros();
+        let (started, finished) = match status {
+            "running" => (Some(now), None),
+            "succeeded" | "failed" | "cancelled" => (None, Some(now)),
+            _ => (None, None),
+        };
+        sqlx::query("UPDATE jobs SET status = $3, started = COALESCE(started, $4), finished = COALESCE($5, finished), error = COALESCE($6, error) WHERE project = $1 AND id = $2")
+            .bind(&self.project)
+            .bind(id)
+            .bind(status)
+            .bind(started)
+            .bind(finished)
+            .bind(error)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn set_job_inputs(&self, id: &str, inputs: &str) -> Result<()> {
+        sqlx::query("UPDATE jobs SET inputs = $3 WHERE project = $1 AND id = $2")
+            .bind(&self.project)
+            .bind(id)
+            .bind(inputs)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn pin_job(&self, id: &str) -> Result<()> {
+        let done = sqlx::query("UPDATE jobs SET pinned = 1 WHERE project = $1 AND id = $2")
+            .bind(&self.project)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        if done.rows_affected() == 0 {
+            return Err(Error::NotFound(format!("job {id}")));
+        }
+        Ok(())
+    }
+
+    pub async fn job(&self, id: &str) -> Result<Option<JobRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{JOB_SELECT} WHERE project = $1 AND id = $2")))
+            .bind(&self.project)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.as_ref().map(job_row).transpose()
+    }
+
+    pub async fn jobs(&self) -> Result<Vec<JobRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{JOB_SELECT} WHERE project = $1 ORDER BY submitted")))
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(job_row).collect()
+    }
+
+    // ── calls (streaming, source and set-based: one record per call) ───────────
+
+    pub async fn upsert_call(&self, c: &CallRow) -> Result<()> {
+        sqlx::query("INSERT INTO calls (project, id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                     ON CONFLICT (project, id) DO UPDATE SET status = excluded.status, rows_out = excluded.rows_out, result_blob = excluded.result_blob, cursor = excluded.cursor, finished = excluded.finished")
+            .bind(&self.project)
+            .bind(&c.id)
+            .bind(&c.job)
+            .bind(&c.op)
+            .bind(&c.call_key)
+            .bind(&c.table)
+            .bind(&c.status)
+            .bind(c.rows_out)
+            .bind(&c.result_blob)
+            .bind(&c.cursor)
+            .bind(c.started)
+            .bind(c.finished)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// The newest call with this key.
+    pub async fn call_by_key(&self, call_key: &str) -> Result<Option<CallRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{CALL_SELECT} WHERE project = $1 AND call_key = $2 ORDER BY started DESC LIMIT 1")))
+            .bind(&self.project)
+            .bind(call_key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.as_ref().map(call_row).transpose()
+    }
+
+    pub async fn call(&self, id: &str) -> Result<Option<CallRow>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{CALL_SELECT} WHERE project = $1 AND id = $2")))
+            .bind(&self.project)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.as_ref().map(call_row).transpose()
+    }
+
+    pub async fn calls(&self) -> Result<Vec<CallRow>> {
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!("{CALL_SELECT} WHERE project = $1 ORDER BY started")))
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(call_row).collect()
+    }
+
+    // ── workers and secrets ────────────────────────────────────────────────────
+
+    pub async fn upsert_worker(&self, w: &WorkerRow) -> Result<()> {
+        sqlx::query("INSERT INTO workers (project, name, process, host, env, cpu, gpu, memory, ops, transport, started, alive) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
+                     ON CONFLICT (project, name, process) DO UPDATE SET alive = excluded.alive, ops = excluded.ops, transport = excluded.transport")
+            .bind(&self.project)
+            .bind(&w.name)
+            .bind(&w.process)
+            .bind(&w.host)
+            .bind(&w.env)
+            .bind(w.cpu)
+            .bind(w.gpu)
+            .bind(&w.memory)
+            .bind(&w.ops)
+            .bind(&w.transport)
+            .bind(w.started)
+            .bind(w.alive as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn workers(&self) -> Result<Vec<WorkerRow>> {
+        let rows = sqlx::query("SELECT name, process, host, env, cpu, gpu, memory, ops, transport, started, alive FROM workers WHERE project = $1 ORDER BY started")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok(WorkerRow {
+                    name: r.try_get(0).map_err(err)?,
+                    process: r.try_get(1).map_err(err)?,
+                    host: r.try_get(2).map_err(err)?,
+                    env: r.try_get(3).map_err(err)?,
+                    cpu: r.try_get(4).map_err(err)?,
+                    gpu: r.try_get(5).map_err(err)?,
+                    memory: r.try_get(6).map_err(err)?,
+                    ops: r.try_get(7).map_err(err)?,
+                    transport: r.try_get(8).map_err(err)?,
+                    started: r.try_get(9).map_err(err)?,
+                    alive: r.try_get::<i64, _>(10).map_err(err)? != 0,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn set_secret(&self, name: &str, value: &str) -> Result<()> {
+        sqlx::query("INSERT INTO secrets (project, name, value) VALUES ($1, $2, $3) ON CONFLICT (project, name) DO UPDATE SET value = excluded.value")
+            .bind(&self.project)
+            .bind(name)
+            .bind(value)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn secret(&self, name: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT value FROM secrets WHERE project = $1 AND name = $2")
+            .bind(&self.project)
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.map(|r| r.try_get(0).map_err(err)).transpose()
+    }
+}
+
+const JOB_SELECT: &str = "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error FROM jobs";
+const CALL_SELECT: &str = "SELECT id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished FROM calls";
+
+fn recipe_row(r: &AnyRow) -> Result<RecipeRow> {
+    Ok(RecipeRow {
+        table_name: r.try_get(0).map_err(err)?,
+        column: r.try_get(1).map_err(err)?,
+        op_key: r.try_get(2).map_err(err)?,
+        version: r.try_get(3).map_err(err)?,
+        job: r.try_get(4).map_err(err)?,
+        defined: r.try_get(5).map_err(err)?,
+    })
+}
+
+fn job_row(r: &AnyRow) -> Result<JobRow> {
+    Ok(JobRow {
+        id: r.try_get(0).map_err(err)?,
+        name: r.try_get(1).map_err(err)?,
+        status: r.try_get(2).map_err(err)?,
+        submitted: r.try_get(3).map_err(err)?,
+        started: r.try_get(4).map_err(err)?,
+        finished: r.try_get(5).map_err(err)?,
+        git_commit: r.try_get(6).map_err(err)?,
+        git_dirty_hash: r.try_get(7).map_err(err)?,
+        client_host: r.try_get(8).map_err(err)?,
+        targets: r.try_get(9).map_err(err)?,
+        pinned: r.try_get::<i64, _>(10).map_err(err)? != 0,
+        inputs: r.try_get(11).map_err(err)?,
+        error: r.try_get(12).map_err(err)?,
+    })
+}
+
+fn call_row(r: &AnyRow) -> Result<CallRow> {
+    Ok(CallRow {
+        id: r.try_get(0).map_err(err)?,
+        job: r.try_get(1).map_err(err)?,
+        op: r.try_get(2).map_err(err)?,
+        call_key: r.try_get(3).map_err(err)?,
+        table: r.try_get(4).map_err(err)?,
+        status: r.try_get(5).map_err(err)?,
+        rows_out: r.try_get(6).map_err(err)?,
+        result_blob: r.try_get(7).map_err(err)?,
+        cursor: r.try_get(8).map_err(err)?,
+        started: r.try_get(9).map_err(err)?,
+        finished: r.try_get(10).map_err(err)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sequence_and_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("c.db").display());
+        let cat = Catalog::open(&url, "p", "/s").await.unwrap();
+        assert_eq!(cat.next("commit").await.unwrap(), 1);
+        assert_eq!(cat.next("commit").await.unwrap(), 2);
+        cat.ensure_table("t", "editable").await.unwrap();
+        assert_eq!(cat.reserve_positions("t", 3).await.unwrap(), 0);
+        assert_eq!(cat.reserve_positions("t", 2).await.unwrap(), 3);
+        let job = JobRow {
+            id: "job-1".into(), name: None, status: "queued".into(), submitted: 1, started: None, finished: None,
+            git_commit: None, git_dirty_hash: None, client_host: None, targets: "[]".into(), pinned: false, inputs: "[]".into(), error: None,
+        };
+        cat.insert_job(&job).await.unwrap();
+        cat.set_job_status("job-1", "running", None).await.unwrap();
+        cat.set_job_status("job-1", "succeeded", None).await.unwrap();
+        let j = cat.job("job-1").await.unwrap().unwrap();
+        assert_eq!(j.status, "succeeded");
+        assert!(j.started.is_some() && j.finished.is_some());
+        let other = Catalog::open(&url, "q", "/s").await.unwrap();
+        assert!(other.job("job-1").await.unwrap().is_none(), "projects are isolated");
+    }
+}

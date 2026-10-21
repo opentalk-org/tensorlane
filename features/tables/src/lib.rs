@@ -1,0 +1,15 @@
+//! Ordered, versioned tables (design §3.3, §8): Lance datasets under `store/tables/`, the
+//! system columns, versions as commit numbers with job/call ids as Lance tags, editable
+//! tables, and the reading contract.
+
+mod columns;
+mod editable;
+mod schema;
+mod tables;
+
+pub use columns::{
+    cursor_type, internal_key_column, internal_recipe_column, is_internal, pos_array, pos_type,
+    system_fields, with_system_columns, SystemColumns, HASH_COLUMN, KEY_COLUMN,
+};
+pub use schema::align_to_schema;
+pub use tables::{CellWrite, Tables};

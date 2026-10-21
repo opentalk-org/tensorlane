@@ -1,0 +1,80 @@
+use fg_core::{Key, Result};
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+
+/// A durable commit reported by a node runtime (`Commit` / `Ack`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CommitRecord {
+    pub job_id: String,
+    pub table: String,
+    pub lance_version: u64,
+    pub rows: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallStatus {
+    Running,
+    Succeeded,
+    Failed,
+    /// Stopped early by `limit=`: not a cache hit for a full run.
+    Partial,
+    Cancelled,
+}
+
+impl CallStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallStatus::Running => "running",
+            CallStatus::Succeeded => "succeeded",
+            CallStatus::Failed => "failed",
+            CallStatus::Partial => "partial",
+            CallStatus::Cancelled => "cancelled",
+        }
+    }
+    pub fn parse(s: &str) -> CallStatus {
+        match s {
+            "succeeded" => CallStatus::Succeeded,
+            "failed" => CallStatus::Failed,
+            "partial" => CallStatus::Partial,
+            "cancelled" => CallStatus::Cancelled,
+            _ => CallStatus::Running,
+        }
+    }
+}
+
+/// One streaming, source or set-based call: the coordinator keeps one record per call (never
+/// per row) so the next run can find it by call key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CallRecord {
+    pub id: String,
+    pub job_id: String,
+    pub op: String,
+    pub call_key: Key,
+    pub table: Option<String>,
+    pub status: CallStatus,
+    pub rows_out: u64,
+    /// Blob hash of the Arrow IPC encoding of the return value (`.result`).
+    pub result_blob: Option<String>,
+    /// JSON of the final read positions.
+    pub cursor: Option<String>,
+}
+
+/// Per-op counters reported while a job runs (`job.progress()`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Progress {
+    pub rows_in: u64,
+    pub done: u64,
+    pub cached: u64,
+    pub failed: u64,
+}
+
+/// The node runtime's view of the coordinator. In test mode it is a direct call; on a
+/// cluster the same calls travel as FGP messages.
+pub trait ControlPlane: Send + Sync {
+    fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>>;
+    fn find_call(&self, call_key: Key) -> BoxFuture<'_, Result<Option<CallRecord>>>;
+    fn record_call(&self, record: CallRecord) -> BoxFuture<'_, Result<()>>;
+    fn progress(&self, job_id: &str, op: &str, delta: Progress);
+    fn is_cancelled(&self, job_id: &str) -> bool;
+}

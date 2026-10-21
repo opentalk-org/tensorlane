@@ -1,0 +1,10 @@
+//! System tables (design §2): `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`,
+//! `fg.workers`, `fg.recipes`. Catalog-backed ones are built from coordinator records;
+//! `fg.calls`, `fg.errors` and `fg.logs` are Lance tables written by node runtimes (they grow
+//! per call and per row, so they never live in the coordinator).
+
+mod catalog_tables;
+mod writer;
+
+pub use catalog_tables::{catalog_table, CATALOG_TABLES};
+pub use writer::{CallEvent, ErrorEvent, LogEvent, SystemWriter, LANCE_TABLES};

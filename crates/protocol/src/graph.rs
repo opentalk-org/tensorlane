@@ -1,0 +1,250 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use fg_core::Key;
+use serde::{Deserialize, Serialize};
+
+/// Everything the client defined that a run may need. Built by `python/fieldgraph/graph`
+/// at `p.run`; defining nodes sends nothing.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GraphSpec {
+    pub ops: Vec<OpSpec>,
+    pub nodes: Vec<NodeSpec>,
+    pub tables: Vec<TableSpec>,
+    #[serde(default)]
+    pub workers: Vec<WorkerSpec>,
+}
+
+impl GraphSpec {
+    pub fn op(&self, name: &str) -> Option<&OpSpec> {
+        self.ops.iter().find(|o| o.name == name)
+    }
+    pub fn node(&self, id: &str) -> Option<&NodeSpec> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+    pub fn table(&self, name: &str) -> Option<&TableSpec> {
+        self.tables.iter().find(|t| t.name == name)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpSpec {
+    pub name: String,
+    /// Op version: the code it reaches, the packages it imports, `init`, result-changing
+    /// options (design §4). Computed by the client; opaque here.
+    pub op_key: Key,
+    pub code_hash: String,
+    pub packages: BTreeMap<String, String>,
+    pub reaches: Vec<String>,
+    /// Readable form of `init` for `fg.ops.init`.
+    pub init: String,
+    pub doc: Option<String>,
+    pub is_class: bool,
+    pub is_async: bool,
+    pub is_generator: bool,
+    pub params: Vec<ParamSpec>,
+    pub options: OpOptions,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ParamSpec {
+    pub name: String,
+    pub stream: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpOptions {
+    pub batch: Option<BatchSpec>,
+    pub by: Option<String>,
+    pub key: Option<String>,
+    pub store: bool,
+    pub concurrency: u32,
+    pub retries: u32,
+    pub timeout: Option<f64>,
+    pub resume: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchSpec {
+    pub max_items: u32,
+    pub max_cost: Option<f64>,
+    /// A column name, or `None` when cost is a callable evaluated on the worker.
+    pub cost_column: Option<String>,
+    pub cost_callable: bool,
+    pub max_wait_ms: u64,
+}
+
+/// The shape of a call site, from the op's signature and the call's arguments (§3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shape {
+    /// 1→1: one row in, one value out; a Column.
+    Row,
+    /// 1→N: one row in, yields rows; a Table with `_parent`.
+    Expand,
+    /// No table input, yields: one call produces the table.
+    Source,
+    /// N→M: a stream in, yields; a Table.
+    Stream,
+    /// N→1: a stream in, returns; a Value.
+    Reduce,
+    /// 1→1 with a stream parameter read in full per row; a Column.
+    RowStream,
+    /// 1→N with a stream parameter read in full per row; a Table.
+    ExpandStream,
+}
+
+impl Shape {
+    pub fn is_per_row(self) -> bool {
+        matches!(self, Shape::Row | Shape::Expand | Shape::RowStream | Shape::ExpandStream)
+    }
+    pub fn yields_rows(self) -> bool {
+        matches!(self, Shape::Expand | Shape::Source | Shape::Stream | Shape::ExpandStream)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeSpec {
+    pub id: String,
+    #[serde(flatten)]
+    pub kind: NodeKind,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NodeKind {
+    /// One op call site. `key_base` = hash(op key, plain args): the part of every cell or
+    /// call key that does not depend on input rows.
+    Call {
+        op: String,
+        shape: Shape,
+        key_base: Key,
+        args: Vec<ArgSpec>,
+        /// The table whose rows a per-row call iterates.
+        row_table: Option<String>,
+    },
+    /// A SQL node (`p.view`).
+    View {
+        sql: String,
+        params: BTreeMap<String, serde_json::Value>,
+        store: bool,
+        inputs: Vec<String>,
+    },
+    /// `t.of(T)`: yields of one type, its fields as columns.
+    Of { table: String, type_name: String },
+    /// An `@fg.graph` call: one node in lineage; listing any output lists every inner node.
+    Graph { name: String, key: Key, inner: Vec<String> },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ArgSpec {
+    pub param: String,
+    #[serde(flatten)]
+    pub value: ArgValue,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "arg", rename_all = "snake_case")]
+pub enum ArgValue {
+    /// A plain value, hashed by value on the client; the worker holds the value itself.
+    Const { hash: Key, repr: String },
+    /// Per-row values of a column (named, or the hidden name of an unnamed computed column),
+    /// with struct field access.
+    Column { table: String, column: String, fields: Vec<String> },
+    /// A table passed to a plain parameter: each row as one record.
+    Rows { table: String },
+    /// A table passed to a stream parameter: its rows in table order.
+    Stream { table: String },
+    /// A single value (an N→1 output or a `.result`).
+    Value { node: String },
+    /// Resolved on the worker; only the name is hashed.
+    Secret { name: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TableSpec {
+    pub name: String,
+    pub source: TableSource,
+    pub columns: Vec<ColumnSpec>,
+    /// Named with `p.table` / `p.view`; anonymous tables get internal names.
+    pub named: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum TableSource {
+    /// Literal rows or `None`: editable with append/update/delete.
+    Editable,
+    /// The output of a node (a yielding call, a view or an `of`).
+    Node { node: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ColumnSpec {
+    pub name: String,
+    pub node: String,
+    /// Named columns (`t["c"] = …`) are recipes stored in the table; unnamed ones live
+    /// only in their op's cache.
+    pub stored: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkerSpec {
+    pub name: String,
+    pub ops: Vec<String>,
+    pub env: Option<String>,
+    pub cpu: f64,
+    pub gpu: f64,
+    pub memory: String,
+    pub count: u32,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "target", rename_all = "snake_case")]
+pub enum Target {
+    Table { table: String },
+    Column { table: String, column: String },
+    Node { node: String },
+}
+
+/// `p.run(...)` as sent to the coordinator.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunRequest {
+    pub graph: GraphSpec,
+    pub targets: Vec<Target>,
+    pub follow: bool,
+    pub refresh: Vec<String>,
+    pub limit: Option<u64>,
+    pub name: Option<String>,
+    pub git_commit: Option<String>,
+    pub git_dirty_hash: Option<String>,
+    pub client_host: String,
+}
+
+/// What a node runtime executes: the coordinator's resolution of a `RunRequest` under the
+/// run rule (design §3.4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct JobPlan {
+    pub job_id: String,
+    pub graph: GraphSpec,
+    /// Node ids that run in this job.
+    pub listed: BTreeSet<String>,
+    /// Editable tables listed in this job: read live.
+    pub live_tables: BTreeSet<String>,
+    /// Unlisted inputs: table name → Lance version committed when the job started.
+    pub fixed: BTreeMap<String, u64>,
+    /// Recipe version per `table.column`, pinned at submit.
+    pub recipes: BTreeMap<String, String>,
+    pub refresh: BTreeSet<String>,
+    pub limit: Option<u64>,
+    pub follow: bool,
+}
+
+impl JobPlan {
+    pub fn is_listed(&self, node: &str) -> bool {
+        self.listed.contains(node)
+    }
+    pub fn recipe(&self, table: &str, column: &str) -> Option<&str> {
+        self.recipes.get(&format!("{table}.{column}")).map(String::as_str)
+    }
+}
