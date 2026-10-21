@@ -1,12 +1,47 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{CallRecord, CommitRecord, JobPlan, RunRequest};
+use crate::{BatchSpec, CallRecord, CommitRecord, JobPlan, Placement};
+
+/// What a batch asks a worker to do with its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchMode {
+    /// 1→1: one value per row.
+    Rows,
+    /// 1→N: the yields of each row's call.
+    Expand,
+    /// Start a source call (no rows); its yields are pulled with `Read`.
+    Source,
+}
+
+/// One failed row (or call) after all its attempts, as reported in `Result` / `Yield`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WireError {
+    pub row: u32,
+    pub attempt: u32,
+    pub error_type: String,
+    pub message: String,
+    pub traceback: String,
+    pub out_of_memory: bool,
+}
+
+/// Process resources announced in `Hello` (a node: what the machine has; a worker: what
+/// it was started with).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Resources {
+    pub cpu: f64,
+    pub gpu: f64,
+    pub memory_bytes: u64,
+}
 
 /// FGP messages (design §6). Row data never travels in the JSON header: messages that carry
-/// rows (`Batch`, `Result`, `Rows`, `Yield`, `Return`, `SqlRows`) have an Arrow IPC body.
+/// rows (`Batch`, `Result`, `Rows`, `Yield`, `Return`, `Blob`, `SqlRows`, `Reply`) carry an
+/// Arrow body in the frame. Requests carry a `seq`; their reply carries the same `seq`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum Message {
+    /// First message on every connection, both ways. The dialing side lists the transports
+    /// it supports; the accepting side answers with the one chosen.
     Hello {
         process: String,
         role: String,
@@ -14,52 +49,84 @@ pub enum Message {
         worker: Option<String>,
         ops: Vec<String>,
         language: String,
+        resources: Resources,
         transports: Vec<String>,
         host: String,
+        labels: Vec<String>,
+        /// Where peers reach this process (a node's data port).
+        listen: Option<String>,
         token: Option<String>,
     },
+    /// node → worker: an op this worker serves in a job. `bundle` is the code bundle hash,
+    /// `entry` the hash of the pickled call sites of the job.
     Assign {
+        job: String,
         op: String,
         op_key: String,
         bundle: Option<String>,
         entry: String,
         init: String,
+        batch: Option<BatchSpec>,
+        /// The client's working directory when the worker runs on the client's machine.
+        workdir: Option<String>,
     },
     /// Body: the input columns of one batch (blobs as hashes).
     Batch {
         seq: u64,
+        job: String,
         op: String,
         node: String,
+        mode: BatchMode,
     },
-    /// Body: outputs, plus per-row errors in `__fg_error*` columns.
+    /// Body: outputs (`Rows`: column `value`; `Expand`: yielded records), per-row errors in
+    /// `errors`.
     Result {
         seq: u64,
+        errors: Vec<WireError>,
+        worker: String,
     },
+    /// node → worker: the next yields of a running call (`max_rows` = 0 closes it). For
+    /// stream parameters: the worker asks for the next rows from a position.
     Read {
-        call: String,
+        seq: u64,
+        call: u64,
         param: String,
         from: u64,
         max_rows: u32,
     },
+    /// Body: the next rows of a stream parameter.
     Rows {
-        call: String,
+        seq: u64,
+        call: u64,
         param: String,
         end: bool,
     },
+    /// Body: yielded records of a call.
     Yield {
-        call: String,
+        seq: u64,
+        call: u64,
+        errors: Vec<WireError>,
     },
+    /// Body: the call's return value (column `value`, one row), if it returned one.
     Return {
-        call: String,
+        seq: u64,
+        call: u64,
+        errors: Vec<WireError>,
     },
+    /// Content-addressed bytes by hash, ranged.
     Fetch {
+        seq: u64,
         hash: String,
         offset: u64,
         len: Option<u64>,
     },
+    /// Body: one row, column `bytes` (Binary). On the same machine `path` names the
+    /// cached file instead and there is no body.
     Blob {
+        seq: u64,
         hash: String,
         offset: u64,
+        path: Option<String>,
     },
     Log {
         job: String,
@@ -67,11 +134,23 @@ pub enum Message {
         stream: String,
         line: String,
     },
-    Commit(CommitRecord),
+    Commit {
+        seq: u64,
+        record: CommitRecord,
+    },
     Ack {
         seq: u64,
     },
+    /// coordinator → node: run a job (`generation` fences stale owners).
+    /// coordinator → node: a job's plan. The `home` node runs it; every node named in
+    /// `placement` starts its share of the worker processes. `generation` fences stale
+    /// owners after a re-lease.
     Lease {
+        project: String,
+        store: String,
+        catalog: String,
+        home: String,
+        placement: Vec<Placement>,
         plan: Box<JobPlan>,
         generation: u64,
     },
@@ -81,21 +160,89 @@ pub enum Message {
     Cancel {
         job: String,
     },
-    Submit(Box<RunRequest>),
-    Submitted {
-        job: String,
+    CallDone {
+        seq: u64,
+        record: CallRecord,
     },
-    Sql {
-        query: String,
-        params: serde_json::Value,
-    },
-    /// Body: one batch of a query result.
+    /// Body: one batch of a query result; `end` closes the stream of `seq`.
     SqlRows {
+        seq: u64,
         end: bool,
     },
-    CallDone(CallRecord),
+    /// A control call between processes (client ↔ coordinator, node ↔ coordinator,
+    /// worker → node): `method` names it, `args` are its JSON arguments, the body an
+    /// optional Arrow batch.
+    Request {
+        seq: u64,
+        method: String,
+        args: serde_json::Value,
+    },
+    Reply {
+        seq: u64,
+        value: serde_json::Value,
+    },
+    /// The request `seq` failed. `kind` maps back to the same error kind.
     Error {
+        seq: u64,
         kind: String,
         message: String,
     },
+}
+
+impl Message {
+    /// The `seq` of a reply, which routes it to its request.
+    pub fn reply_seq(&self) -> Option<u64> {
+        match self {
+            Message::Result { seq, .. }
+            | Message::Yield { seq, .. }
+            | Message::Return { seq, .. }
+            | Message::Blob { seq, .. }
+            | Message::Ack { seq }
+            | Message::Reply { seq, .. }
+            | Message::Rows { seq, .. }
+            | Message::Error { seq, .. }
+            | Message::SqlRows { seq, .. } => Some(*seq),
+            _ => None,
+        }
+    }
+
+    /// The `seq` of a request, if this message is one.
+    pub fn request_seq(&self) -> Option<u64> {
+        match self {
+            Message::Batch { seq, .. }
+            | Message::Read { seq, .. }
+            | Message::Fetch { seq, .. }
+            | Message::Commit { seq, .. }
+            | Message::CallDone { seq, .. }
+            | Message::Request { seq, .. } => Some(*seq),
+            _ => None,
+        }
+    }
+
+    /// Name of the message type, as on the wire.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Message::Hello { .. } => "Hello",
+            Message::Assign { .. } => "Assign",
+            Message::Batch { .. } => "Batch",
+            Message::Result { .. } => "Result",
+            Message::Read { .. } => "Read",
+            Message::Rows { .. } => "Rows",
+            Message::Yield { .. } => "Yield",
+            Message::Return { .. } => "Return",
+            Message::Fetch { .. } => "Fetch",
+            Message::Blob { .. } => "Blob",
+            Message::Log { .. } => "Log",
+            Message::Commit { .. } => "Commit",
+            Message::Ack { .. } => "Ack",
+            Message::Lease { .. } => "Lease",
+            Message::Heartbeat { .. } => "Heartbeat",
+            Message::Cancel { .. } => "Cancel",
+            Message::CallDone { .. } => "CallDone",
+            Message::SqlRows { .. } => "SqlRows",
+            Message::Request { .. } => "Request",
+            Message::Reply { .. } => "Reply",
+            Message::Error { .. } => "Error",
+        }
+    }
 }

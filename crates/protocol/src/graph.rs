@@ -282,6 +282,23 @@ pub struct RunRequest {
     pub git_commit: Option<String>,
     pub git_dirty_hash: Option<String>,
     pub client_host: String,
+    /// The code process workers run (cluster mode; test mode runs the client's objects).
+    #[serde(default)]
+    pub code: Option<CodeRef>,
+}
+
+/// The code of a job, as content-addressed blobs (design §6, "code moves as a blob").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CodeRef {
+    /// The packed project source (its `pyproject.toml` and `uv.lock` included).
+    pub bundle: String,
+    /// The pickled call sites of the job: op functions, options and constant arguments.
+    pub entry: String,
+    /// The client's project root, and the import paths under it.
+    pub root: String,
+    pub paths: Vec<String>,
+    /// The client's host id: workers on that host import from `root` directly.
+    pub host: String,
 }
 
 /// What a node runtime executes: the coordinator's resolution of a `RunRequest` under the
@@ -308,6 +325,8 @@ pub struct JobPlan {
     /// Feedback loops: each runs as one node (design §3.10).
     #[serde(default)]
     pub loops: Vec<LoopPlan>,
+    #[serde(default)]
+    pub code: Option<CodeRef>,
 }
 
 /// How one streaming node runs (design §3.5).

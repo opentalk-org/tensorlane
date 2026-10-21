@@ -8,11 +8,14 @@ mod frame;
 mod graph;
 mod message;
 
-pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Progress};
-pub use frame::{Frame, decode_frame, encode_frame};
-pub use graph::{
-    ArgSpec, ArgValue, BatchSpec, CallPlan, ColumnSpec, GraphSpec, JobPlan, LoopPlan, NodeKind,
-    NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource, TableSpec, Target,
-    WorkerSpec,
+pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Placement, Progress};
+pub use frame::{
+    BodyKind, Frame, FrameSplitter, RawFrame, decode_frame, decode_raw, encode_frame, encode_raw,
+    ipc_bytes, ipc_decode,
 };
-pub use message::Message;
+pub use graph::{
+    ArgSpec, ArgValue, BatchSpec, CallPlan, CodeRef, ColumnSpec, GraphSpec, JobPlan, LoopPlan,
+    NodeKind, NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource, TableSpec,
+    Target, WorkerSpec,
+};
+pub use message::{BatchMode, Message, Resources, WireError};

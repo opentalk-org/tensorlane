@@ -1,0 +1,17 @@
+//! FGP transports (design §6): direct call within a process, a shared-memory Arrow arena
+//! with a Unix socket for handles on one machine (plain Unix socket when shared memory is
+//! unavailable), TCP with TLS between machines. Each connection settles its transport at
+//! `Hello`; messages and semantics are identical on all of them. QUIC and GPU-to-GPU
+//! transports are not implemented.
+
+mod conn;
+mod net;
+mod peer;
+#[allow(unsafe_code)]
+mod shm;
+pub mod tls;
+
+pub use conn::{Conn, Rx, TransportKind, Tx, direct_pair, supported};
+pub use net::{Address, Listener, dial};
+pub use peer::{Peer, Replies, Tap};
+pub use shm::{SHM_MIN_BYTES, shm_dir};

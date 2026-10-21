@@ -1,0 +1,258 @@
+//! Dialing and listening. Every connection starts with a `Hello` each way; the accepting
+//! side picks the fastest transport both support and names it in its reply.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use fg_core::{Error, Result};
+use fg_protocol::Message;
+use rustls::{ClientConfig, ServerConfig};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+use crate::conn::{Conn, TransportKind};
+
+/// Where a process listens: `unix:///path/to.sock` or `fg://host:port` (TCP with TLS).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    Unix(PathBuf),
+    Tcp { host: String, port: u16 },
+}
+
+impl Address {
+    pub fn parse(s: &str) -> Result<Address> {
+        if let Some(p) = s.strip_prefix("unix://") {
+            return Ok(Address::Unix(PathBuf::from(p)));
+        }
+        let rest = s
+            .strip_prefix("fg://")
+            .ok_or_else(|| Error::Protocol(format!("address {s:?} is not fg://host:port")))?;
+        let (host, port) = rest
+            .rsplit_once(':')
+            .ok_or_else(|| Error::Protocol(format!("address {s:?} has no port")))?;
+        let port = port
+            .parse()
+            .map_err(|_| Error::Protocol(format!("bad port in {s:?}")))?;
+        Ok(Address::Tcp {
+            host: host.to_string(),
+            port,
+        })
+    }
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Address::Unix(p) => write!(f, "unix://{}", p.display()),
+            Address::Tcp { host, port } => write!(f, "fg://{host}:{port}"),
+        }
+    }
+}
+
+fn hello_parts(m: &Message) -> Result<(&[String], &str)> {
+    match m {
+        Message::Hello {
+            transports, host, ..
+        } => Ok((transports, host)),
+        other => Err(Error::Protocol(format!(
+            "expected Hello, got {}",
+            other.name()
+        ))),
+    }
+}
+
+fn with_transports(mut m: Message, list: Vec<String>) -> Message {
+    if let Message::Hello { transports, .. } = &mut m {
+        *transports = list;
+    }
+    m
+}
+
+/// Dial `addr`, introduce this process with `hello` and settle the transport. Returns the
+/// connection and the peer's `Hello`.
+pub async fn dial(
+    addr: &Address,
+    hello: Message,
+    tls: Option<Arc<ClientConfig>>,
+) -> Result<(Conn, Message)> {
+    let offered: Vec<String> = crate::conn::supported()
+        .into_iter()
+        .filter(|k| match addr {
+            Address::Unix(_) => matches!(k, TransportKind::Shm | TransportKind::Unix),
+            Address::Tcp { .. } => *k == TransportKind::Tcp,
+        })
+        .map(|k| k.as_str().to_string())
+        .collect();
+    if offered.is_empty() {
+        return Err(Error::Protocol(format!(
+            "no transport allowed for {addr} (FG_TRANSPORTS)"
+        )));
+    }
+    let hello = with_transports(hello, offered);
+    let mut conn = match addr {
+        Address::Unix(path) => {
+            let s = UnixStream::connect(path).await.map_err(|e| {
+                Error::Protocol(format!("connecting to {}: {e}", addr))
+            })?;
+            Conn::over_stream(s, TransportKind::Unix)
+        }
+        Address::Tcp { host, port } => {
+            let tls = tls.ok_or_else(|| {
+                Error::Protocol(format!("{addr} needs TLS: no cluster certificate known"))
+            })?;
+            let tcp = TcpStream::connect((host.as_str(), *port))
+                .await
+                .map_err(|e| Error::Protocol(format!("connecting to {addr}: {e}")))?;
+            tcp.set_nodelay(true)?;
+            let stream = TlsConnector::from(tls)
+                .connect(crate::tls::server_name(host)?, tcp)
+                .await
+                .map_err(|e| Error::Protocol(format!("TLS with {addr}: {e}")))?;
+            Conn::over_stream(stream, TransportKind::Tcp)
+        }
+    };
+    conn.tx.send_message(hello).await?;
+    let reply = conn
+        .rx
+        .recv()
+        .await?
+        .ok_or_else(|| Error::Protocol(format!("{addr} closed during Hello")))?;
+    if let Message::Error { kind, message, .. } = &reply.message {
+        return Err(Error::from_wire(kind, message));
+    }
+    let (chosen, _) = hello_parts(&reply.message)?;
+    let kind = chosen
+        .first()
+        .and_then(|s| TransportKind::parse(s))
+        .ok_or_else(|| Error::Protocol("peer chose no transport".into()))?;
+    conn.settle(kind);
+    tracing::debug!(%addr, transport = kind.as_str(), "FGP connection");
+    Ok((conn, reply.message))
+}
+
+/// A listening socket.
+pub enum Listener {
+    Unix(UnixListener, PathBuf),
+    Tcp(TcpListener, TlsAcceptor),
+}
+
+impl Listener {
+    pub fn unix(path: PathBuf) -> Result<Listener> {
+        let _ = std::fs::remove_file(&path);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        Ok(Listener::Unix(UnixListener::bind(&path)?, path))
+    }
+
+    pub async fn tcp(bind: &str, tls: Arc<ServerConfig>) -> Result<Listener> {
+        let l = TcpListener::bind(bind)
+            .await
+            .map_err(|e| Error::Protocol(format!("listening on {bind}: {e}")))?;
+        Ok(Listener::Tcp(l, TlsAcceptor::from(tls)))
+    }
+
+    /// The address peers dial; `public_host` replaces a wildcard bind address.
+    pub fn address(&self, public_host: &str) -> Result<Address> {
+        Ok(match self {
+            Listener::Unix(_, p) => Address::Unix(p.clone()),
+            Listener::Tcp(l, _) => {
+                let a = l.local_addr()?;
+                let host = if a.ip().is_unspecified() {
+                    public_host.to_string()
+                } else {
+                    a.ip().to_string()
+                };
+                Address::Tcp {
+                    host,
+                    port: a.port(),
+                }
+            }
+        })
+    }
+
+    /// Accept connections forever; each runs `handler(conn, peer_hello)` in its own task
+    /// once its `Hello` exchange is done. `hello` is this process's `Hello`.
+    pub fn serve<F, Fut>(self, hello: Message, handler: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(Conn, Message) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        tokio::spawn(async move {
+            loop {
+                let conn = match &self {
+                    Listener::Unix(l, _) => match l.accept().await {
+                        Ok((s, _)) => Pending::Unix(s),
+                        Err(e) => {
+                            tracing::warn!("accept: {e}");
+                            continue;
+                        }
+                    },
+                    Listener::Tcp(l, acc) => match l.accept().await {
+                        Ok((s, _)) => Pending::Tcp(s, acc.clone()),
+                        Err(e) => {
+                            tracing::warn!("accept: {e}");
+                            continue;
+                        }
+                    },
+                };
+                let (handler, hello) = (handler.clone(), hello.clone());
+                tokio::spawn(async move {
+                    match handshake(conn, hello).await {
+                        Ok((c, peer)) => handler(c, peer).await,
+                        Err(e) => tracing::debug!("rejected connection: {e}"),
+                    }
+                });
+            }
+        })
+    }
+}
+
+enum Pending {
+    Unix(UnixStream),
+    Tcp(TcpStream, TlsAcceptor),
+}
+
+async fn handshake(p: Pending, hello: Message) -> Result<(Conn, Message)> {
+    let mut conn = match p {
+        Pending::Unix(s) => Conn::over_stream(s, TransportKind::Unix),
+        Pending::Tcp(s, acc) => {
+            s.set_nodelay(true)?;
+            let tls = acc
+                .accept(s)
+                .await
+                .map_err(|e| Error::Protocol(format!("TLS: {e}")))?;
+            Conn::over_stream(tls, TransportKind::Tcp)
+        }
+    };
+    let first = conn
+        .rx
+        .recv()
+        .await?
+        .ok_or_else(|| Error::Protocol("closed before Hello".into()))?;
+    let (offered, peer_host) = hello_parts(&first.message)?;
+    let (_, our_host) = hello_parts(&hello)?;
+    let ours = crate::conn::supported();
+    let chosen = if conn.kind == TransportKind::Tcp {
+        TransportKind::Tcp
+    } else if peer_host == our_host
+        && ours.contains(&TransportKind::Shm)
+        && offered.iter().any(|t| t == "shm")
+    {
+        TransportKind::Shm
+    } else {
+        TransportKind::Unix
+    };
+    if !offered.iter().any(|t| t == chosen.as_str()) {
+        return Err(Error::Protocol(format!(
+            "peer offers {offered:?}, none usable here"
+        )));
+    }
+    conn.tx
+        .send_message(with_transports(hello, vec![chosen.as_str().to_string()]))
+        .await?;
+    conn.settle(chosen);
+    tracing::debug!(transport = chosen.as_str(), "FGP connection accepted");
+    Ok((conn, first.message))
+}

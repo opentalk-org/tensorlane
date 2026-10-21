@@ -23,6 +23,8 @@ fg-system = { path = "features/system" }
 fg-batching = { path = "features/batching" }
 fg-secrets = { path = "features/secrets" }
 fg-streaming = { path = "features/streaming" }
+fg-transport = { path = "features/transport" }
+fg-workers = { path = "features/workers" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 async-trait = "0.1"
@@ -31,6 +33,7 @@ arrow = { version = "58", features = ["ffi"] }
 arrow-schema = "58"
 arrow-array = "58"
 arrow-ipc = "58"
+arrow-buffer = "58"
 datafusion = "54"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
 # The object_store DataFusion's file providers take (external Parquet/Delta/Iceberg tables).
@@ -55,6 +58,11 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 url = "2"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rcgen = "0.14"
+memmap2 = "0.9"
+libc = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -86,3 +86,14 @@ pub trait ControlPlane: Send + Sync {
     fn progress(&self, job_id: &str, op: &str, delta: Progress);
     fn is_cancelled(&self, job_id: &str) -> bool;
 }
+
+/// Where the processes of one worker definition run in a job: `count` processes on node
+/// `node`, reachable by peers at `addr`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Placement {
+    pub worker: String,
+    pub node: String,
+    pub host: String,
+    pub addr: Option<String>,
+    pub count: u32,
+}
