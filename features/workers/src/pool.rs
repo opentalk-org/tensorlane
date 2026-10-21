@@ -11,9 +11,10 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use fg_core::{Error, Result};
 use fg_execution::{
-    LogLine, RowError, RowsRequest, RowsResponse, SourceCall, WorkerPool, YieldChunk,
+    LogLine, RowError, RowsRequest, RowsResponse, SourceCall, StreamCall, StreamChunk,
+    StreamFeed, StreamRequest, WorkerPool, YieldChunk,
 };
-use fg_protocol::{BatchMode, Frame, Message, Placement, WireError};
+use fg_protocol::{BatchMode, Frame, Message, Placement, StreamStart, WireError};
 use futures::future::BoxFuture;
 
 use crate::node::{JobState, NodeHost, Proc};
@@ -109,7 +110,10 @@ pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> 
 }
 
 enum Exec {
+    /// A process of this node, held for one batch.
     Local(Arc<Proc>),
+    /// A process of this node running a generator call; it runs other calls alongside.
+    Shared(Arc<Proc>),
     /// `process`: the index of the process on that node a fused batch must run on.
     Remote {
         placement: Placement,
@@ -123,9 +127,11 @@ enum Exec {
 enum Target {
     /// Any serving this op: same machine first, then the least-loaded peer.
     Any,
-    /// Process `slot` (counted over the worker's placements) of a fused worker, so every
-    /// step of a row runs in one process.
+    /// Process `slot` (counted over the worker's placements): every step of a row of a
+    /// fused worker, a DDP rank, a `by=` partition.
     Slot { worker: String, slot: u32 },
+    /// A process on this node (the call reads streams this node serves).
+    Local,
 }
 
 /// One part of a batch split over a fused worker's processes: the original row indices
@@ -226,6 +232,22 @@ impl Inner {
                         return Ok(r);
                     }
                 }
+                Target::Local => {
+                    let names = self.job.workers_of(op);
+                    if !self
+                        .job
+                        .placement
+                        .iter()
+                        .any(|p| p.node == self.node.id && names.contains(&p.worker))
+                    {
+                        return Err(Error::Worker(format!(
+                            "op {op:?} reads streams, so it runs on workers of the job's home node, and none is placed there"
+                        )));
+                    }
+                    if let Some(p) = try_local(&self.node, &self.job, op) {
+                        return Ok(Exec::Local(p));
+                    }
+                }
                 Target::Slot { worker, slot } => {
                     let (i, p, k) = self.slot_of(worker, *slot).ok_or_else(|| {
                         Error::Planning(format!("worker {worker} has no process {slot}"))
@@ -247,9 +269,53 @@ impl Inner {
         }
     }
 
+    /// A process for a generator call: on this node, the one running the fewest calls (or
+    /// the process `target` names). Generator calls do not hold their process: a worker
+    /// runs each call in its own thread.
+    async fn acquire_shared(&self, op: &str, target: &Target) -> Result<Exec> {
+        let names = self.job.workers_of(op);
+        if !self
+            .job
+            .placement
+            .iter()
+            .any(|p| p.node == self.node.id && names.contains(&p.worker))
+        {
+            return Err(Error::Worker(format!(
+                "op {op:?} runs generator calls, which run on workers of the job's home node, and none is placed there"
+            )));
+        }
+        loop {
+            if self.job.cancelled.load(Ordering::SeqCst) {
+                return Err(Error::Cancelled);
+            }
+            let woken = self.node.notify.notified();
+            let procs: Vec<Arc<Proc>> = self.node.procs.lock().unwrap().values().cloned().collect();
+            let pick = procs
+                .into_iter()
+                .filter(|p| serves(&self.job, p, op))
+                .filter(|p| match target {
+                    Target::Slot { worker, slot } => {
+                        self.slot_of(worker, *slot).is_some_and(|(_, pl, k)| {
+                            pl.node == self.node.id && p.id == format!("{}/{worker}/{k}", self.job.project)
+                        })
+                    }
+                    _ => true,
+                })
+                .min_by_key(|p| p.calls.load(Ordering::SeqCst));
+            if let Some(p) = pick {
+                p.calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Exec::Shared(p));
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+        }
+    }
+
     fn release(&self, e: &Exec) {
         match e {
             Exec::Local(p) => p.busy.store(false, Ordering::SeqCst),
+            Exec::Shared(p) => {
+                p.calls.fetch_sub(1, Ordering::SeqCst);
+            }
             Exec::Remote { slot, .. } => {
                 if let Some(n) = self.remote_inflight.lock().unwrap().get_mut(slot) {
                     *n = n.saturating_sub(1);
@@ -260,15 +326,35 @@ impl Inner {
     }
 
     /// Run one request; the reply and the logs the worker wrote meanwhile.
-    async fn run(&self, e: &Exec, msg: Message, body: Option<RecordBatch>) -> Result<(Frame, Vec<LogLine>)> {
+    /// `feed` answers the worker's reads of stream parameters while the batch runs (and,
+    /// for a `Stream` batch, until the call ends).
+    async fn run(
+        &self,
+        e: &Exec,
+        msg: Message,
+        body: Option<RecordBatch>,
+        feed: Option<&Arc<dyn StreamFeed>>,
+    ) -> Result<(Frame, Vec<LogLine>)> {
         match e {
-            Exec::Local(p) => {
+            Exec::Local(p) | Exec::Shared(p) => {
                 let mut msg = msg;
-                set_seq(&mut msg, p.connected().map(|x| x.seq()).unwrap_or(0));
-                let f = exec_on(p, Frame { message: msg, body }).await?;
+                let seq = p.connected().map(|x| x.seq()).unwrap_or(0);
+                set_seq(&mut msg, seq);
+                let keep = matches!(msg, Message::Batch { mode: BatchMode::Stream, .. });
+                if let Some(f) = feed {
+                    p.feeds.lock().unwrap().insert(seq, f.clone());
+                }
+                let r = exec_on(p, Frame { message: msg, body }).await;
+                if feed.is_some() && (!keep || r.is_err()) {
+                    p.feeds.lock().unwrap().remove(&seq);
+                }
+                let f = r?;
                 let logs = std::mem::take(&mut *p.logs.lock().unwrap());
                 Ok((f, logs))
             }
+            Exec::Remote { .. } if feed.is_some() => Err(Error::Worker(
+                "calls that read streams run on workers of the job's home node".into(),
+            )),
             Exec::Remote {
                 placement, process, ..
             } => {
@@ -309,7 +395,7 @@ impl Inner {
         for attempt in 1..=attempts {
             let exec = self.acquire(&req.op, target).await?;
             let worker = match &exec {
-                Exec::Local(p) => p.id.clone(),
+                Exec::Local(p) | Exec::Shared(p) => p.id.clone(),
                 Exec::Remote { placement, .. } => format!("{}@{}", placement.worker, placement.node),
             };
             let msg = Message::Batch {
@@ -319,8 +405,12 @@ impl Inner {
                 node: req.node.clone(),
                 mode,
                 process: None,
+                stream: None,
+                feed: req.streams.is_some(),
             };
-            let r = self.run(&exec, msg, Some(req.input.clone())).await;
+            let r = self
+                .run(&exec, msg, Some(req.input.clone()), req.streams.as_ref())
+                .await;
             let oom = match &exec {
                 Exec::Local(p) if r.is_err() => oom_killed(p),
                 _ => false,
@@ -348,8 +438,16 @@ impl Inner {
     /// which children without a `key` inherit), so every step of a row runs there.
     async fn dispatch(&self, req: RowsRequest, mode: BatchMode) -> Result<Vec<Part>> {
         let n = req.input.num_rows() as u32;
-        let Some((worker, slots)) = self.fused_slots(&req.op) else {
-            let r = self.batch(&req, mode, &Target::Any).await;
+        let target = if req.streams.is_some() {
+            Some(Target::Local)
+        } else {
+            None
+        };
+        let fused = self.fused_slots(&req.op).filter(|_| target.is_none());
+        let Some((worker, slots)) = fused else {
+            let r = self
+                .batch(&req, mode, target.as_ref().unwrap_or(&Target::Any))
+                .await;
             if matches!(r, Err(Error::Cancelled)) {
                 return Err(Error::Cancelled);
             }
@@ -502,7 +600,7 @@ impl WorkerPool for JobPool {
         let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
         let this = self.0.clone();
         Box::pin(async move {
-            let exec = this.acquire(&op, &Target::Any).await?;
+            let exec = this.acquire_shared(&op, &Target::Any).await?;
             let msg = Message::Batch {
                 seq: 0,
                 job: job_id,
@@ -510,8 +608,10 @@ impl WorkerPool for JobPool {
                 node,
                 mode: BatchMode::Source,
                 process: None,
+                stream: None,
+                feed: false,
             };
-            let started = this.run(&exec, msg, None).await;
+            let started = this.run(&exec, msg, None, None).await;
             let (f, _) = match started {
                 Ok(x) => x,
                 Err(e) => {
@@ -537,6 +637,220 @@ impl WorkerPool for JobPool {
                 call,
                 result: None,
             }) as Box<dyn SourceCall>)
+        })
+    }
+
+    fn start_stream(&self, req: StreamRequest) -> BoxFuture<'_, Result<Box<dyn StreamCall>>> {
+        let this = self.0.clone();
+        Box::pin(async move {
+            let target = this.stream_target(&req)?;
+            let exec = this.acquire_shared(&req.op, &target).await?;
+            let msg = Message::Batch {
+                seq: 0,
+                job: req.job_id.clone(),
+                op: req.op.clone(),
+                node: req.node.clone(),
+                mode: BatchMode::Stream,
+                process: None,
+                stream: Some(StreamStart {
+                    call_id: req.call_id.clone(),
+                    starts: req
+                        .starts
+                        .iter()
+                        .map(|s| (s.param.clone(), s.pass, s.offset))
+                        .collect(),
+                    rank: req.rank,
+                    ranks: req.ranks,
+                }),
+                feed: true,
+            };
+            let started = match stream_body(&req) {
+                Ok(body) => this.run(&exec, msg, Some(body), Some(&req.feed)).await,
+                Err(e) => Err(e),
+            };
+            let call = match started.map(|(f, _)| f.message) {
+                Ok(Message::Result { seq, .. }) => seq,
+                Ok(Message::Error { kind, message, .. }) => {
+                    this.release(&exec);
+                    return Err(Error::from_wire(&kind, &message));
+                }
+                Ok(other) => {
+                    this.release(&exec);
+                    return Err(Error::Protocol(format!("expected Result, got {}", other.name())));
+                }
+                Err(e) => {
+                    this.release(&exec);
+                    return Err(e);
+                }
+            };
+            Ok(Box::new(Stream {
+                pool: this,
+                exec: Some(exec),
+                call,
+                result: None,
+            }) as Box<dyn StreamCall>)
+        })
+    }
+}
+
+impl Inner {
+    /// Where a call that reads streams runs: DDP rank `r` and `by=` partition `p` on
+    /// process `r` / `p` of the op's worker, other calls on any process of this node.
+    fn stream_target(&self, req: &StreamRequest) -> Result<Target> {
+        let parts = self.job.plan.calls.get(&req.node).map_or(1, |c| c.partitions);
+        let index = if req.ranks > 1 {
+            req.rank
+        } else if parts > 1 {
+            req.partition
+        } else {
+            return Ok(Target::Local);
+        };
+        let worker = self
+            .job
+            .workers_of(&req.op)
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::Planning(format!("no worker serves op {:?}", req.op)))?;
+        let total: u32 = self
+            .job
+            .placement
+            .iter()
+            .filter(|p| p.worker == worker)
+            .map(|p| p.count)
+            .sum();
+        let need = req.ranks.max(parts);
+        if total < need {
+            return Err(Error::Planning(format!(
+                "op {:?} runs {need} calls at once (ranks or by= partitions), but worker {worker:?} has {total} processes",
+                req.op
+            )));
+        }
+        Ok(Target::Slot {
+            worker,
+            slot: index,
+        })
+    }
+}
+
+/// The one-row body of a `Stream` batch: a struct column per part present.
+fn stream_body(req: &StreamRequest) -> Result<RecordBatch> {
+    let mut fields = Vec::new();
+    let mut cols: Vec<arrow_array::ArrayRef> = Vec::new();
+    for (name, b) in [("row", &req.row), ("values", &req.values), ("resume", &req.resume)] {
+        if let Some(b) = b {
+            let one = b.slice(0, 1.min(b.num_rows()));
+            let st = arrow_array::StructArray::from(one);
+            fields.push(arrow_schema::Field::new(name, arrow_array::Array::data_type(&st).clone(), true));
+            cols.push(Arc::new(st));
+        }
+    }
+    if cols.is_empty() {
+        return RecordBatch::try_new_with_options(
+            Arc::new(arrow_schema::Schema::empty()),
+            vec![],
+            &arrow_array::RecordBatchOptions::new().with_row_count(Some(1)),
+        )
+        .map_err(|e| Error::Protocol(e.to_string()));
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), cols)
+        .map_err(|e| Error::Protocol(e.to_string()))
+}
+
+/// A call that reads streams, running on one process until it ends.
+struct Stream {
+    pool: Arc<Inner>,
+    exec: Option<Exec>,
+    call: u64,
+    result: Option<RecordBatch>,
+}
+
+impl Stream {
+    fn end(&mut self) {
+        if let Some(e) = self.exec.take() {
+            if let Exec::Shared(p) = &e {
+                p.feeds.lock().unwrap().remove(&self.call);
+            }
+            self.pool.release(&e);
+        }
+    }
+}
+
+impl StreamCall for Stream {
+    fn next(&mut self) -> BoxFuture<'_, Result<Option<StreamChunk>>> {
+        Box::pin(async move {
+            let Some(exec) = &self.exec else {
+                return Ok(None);
+            };
+            let msg = Message::Read {
+                seq: 0,
+                call: self.call,
+                param: String::new(),
+                pass: 0,
+                from: 0,
+                max_rows: 256,
+            };
+            let r = self.pool.run(exec, msg, None, None).await;
+            let (f, logs) = match r {
+                Ok(x) => x,
+                Err(e) => {
+                    self.end();
+                    return Err(e);
+                }
+            };
+            match f.message {
+                Message::Yield {
+                    errors, positions, ..
+                } => Ok(Some(StreamChunk {
+                    chunk: YieldChunk {
+                        rows: f.body.unwrap_or_else(empty_yields),
+                        errors: errors.into_iter().map(row_error).collect(),
+                        logs,
+                    },
+                    positions,
+                })),
+                Message::Return { errors, .. } => {
+                    self.result = f.body;
+                    self.end();
+                    if errors.is_empty() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(StreamChunk {
+                            chunk: YieldChunk {
+                                rows: empty_yields(),
+                                errors: errors.into_iter().map(row_error).collect(),
+                                logs,
+                            },
+                            positions: None,
+                        }))
+                    }
+                }
+                Message::Error { kind, message, .. } => {
+                    self.end();
+                    Err(Error::from_wire(&kind, &message))
+                }
+                other => Err(Error::Protocol(format!("expected Yield, got {}", other.name()))),
+            }
+        })
+    }
+
+    fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>> {
+        Box::pin(async move { Ok(self.result.clone()) })
+    }
+
+    fn close(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(exec) = &self.exec {
+                let msg = Message::Read {
+                    seq: 0,
+                    call: self.call,
+                    param: String::new(),
+                    pass: 0,
+                    from: 0,
+                    max_rows: 0,
+                };
+                let _ = self.pool.run(exec, msg, None, None).await;
+            }
+            self.end();
         })
     }
 }
@@ -716,10 +1030,11 @@ impl SourceCall for Source {
                 seq: 0,
                 call: self.call,
                 param: String::new(),
+                pass: 0,
                 from: 0,
                 max_rows: 256,
             };
-            let (f, logs) = self.pool.run(exec, msg, None).await?;
+            let (f, logs) = self.pool.run(exec, msg, None, None).await?;
             match f.message {
                 Message::Yield { errors, .. } => Ok(Some(YieldChunk {
                     rows: f.body.unwrap_or_else(empty_yields),
@@ -759,10 +1074,11 @@ impl SourceCall for Source {
                     seq: 0,
                     call: self.call,
                     param: String::new(),
+                    pass: 0,
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = self.pool.run(&exec, msg, None).await;
+                let _ = self.pool.run(&exec, msg, None, None).await;
                 self.pool.release(&exec);
             }
         })

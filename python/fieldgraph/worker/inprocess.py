@@ -563,7 +563,11 @@ def _one_batch(reader: pa.RecordBatchReader) -> pa.RecordBatch:
 def _stream_params(node: CallNode) -> set[str]:
     from fieldgraph.graph.refs import Column, Table
 
-    return {name for name, v in node.args if isinstance(v, Table | Column) and name in node.op._streams}
+    return {
+        name
+        for name, v in node.args
+        if (isinstance(v, Table | Column) or getattr(v, "_fg_rows", False)) and name in node.op._streams
+    }
 
 
 def _element_type(node: CallNode, param: str) -> Any:
@@ -670,10 +674,12 @@ class _Stream:
     def __init__(self, worker: InProcessWorker, node: CallNode, param: str, feed: Any, positions: _Positions):
         self.worker, self.node, self.param, self.feed, self.positions = worker, node, param, feed, positions
         ref = next((v for name, v in node.args if name == param), None)
-        self.column = type(ref).__name__ == "Column"
+        self.column = getattr(ref, "_fg_column", type(ref).__name__ == "Column")
         # A generator's own output table: its rows are the yielded values.
         producer = getattr(ref, "_node", None)
-        self.yields = getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column
+        self.yields = getattr(
+            ref, "_fg_yields", getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column
+        )
 
     def __iter__(self) -> Iterator[Any]:
         ps, off = self.positions.open_pass(self.param)

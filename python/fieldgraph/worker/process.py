@@ -7,9 +7,11 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import queue
 import socket
 import sys
 import tarfile
+import threading
 import traceback
 from typing import Any
 
@@ -17,7 +19,7 @@ import cloudpickle
 import pyarrow as pa
 
 from fieldgraph import _native
-from fieldgraph.worker.inprocess import InProcessWorker
+from fieldgraph.worker.inprocess import InProcessWorker, _rank_env
 
 
 class _NodeServices:
@@ -26,8 +28,13 @@ class _NodeServices:
 
     def __init__(self, link: Any):
         self.link = link
-        self._nodes: dict[str, Any] = {}
+        self._current = threading.local()
         self._runtime = self
+
+    @property
+    def _nodes(self) -> dict[str, Any]:
+        """Call sites of the job this thread works for."""
+        return getattr(self._current, "nodes", {})
 
     def secret(self, name: str) -> str | None:
         return json.loads(self.link.request("secret", json.dumps({"name": name})))
@@ -54,8 +61,8 @@ class _Code:
         self.paths: set[str] = set()
 
     def use(self, job: str) -> None:
-        """Make the call sites of `job` the ones the worker loop looks up."""
-        self.services._nodes = self.entries.get(self.jobs.get(job, ""), {})
+        """Make the call sites of `job` the ones this thread's worker loop looks up."""
+        self.services._current.nodes = self.entries.get(self.jobs.get(job, ""), {})
 
     def load(self, assign: dict[str, Any]) -> None:
         where = json.loads(assign["workdir"]) if assign.get("workdir") else None
@@ -91,11 +98,85 @@ class _Code:
         self.jobs[assign["job"]] = entry
 
 
+class _LinkFeed:
+    """Stream parameters of a call, read from the node runtime (`Read` / `Rows`)."""
+
+    def __init__(self, link: Any, call: int):
+        self.link, self.call = link, call
+
+    def read(self, param: str, pass_: int, offset: int) -> Any:
+        return self.link.read(self.call, param, pass_, offset)
+
+
+def _part(body: Any, name: str) -> Any:
+    """One part of a `Stream` batch body (a struct column) as a reader, or None."""
+    batch = body.read_all().combine_chunks()
+    if name not in batch.schema.names:
+        return None
+    one = pa.RecordBatch.from_struct_array(batch.column(name).combine_chunks())
+    return pa.RecordBatchReader.from_batches(one.schema, [one])
+
+
 def _errors(errors: list[tuple[int, int, str, str, str, bool]]) -> list[dict[str, Any]]:
     return [
         {"row": r, "attempt": a, "error_type": t, "message": m, "traceback": tb, "out_of_memory": oom}
         for r, a, t, m, tb, oom in errors
     ]
+
+
+class _Calls:
+    """Generator calls of this process, each in its own thread: a call blocked reading a
+    stream another call of this process produces never stops that call."""
+
+    def __init__(self, link: Any, code: _Code, logs_out: Any):
+        self.link, self.code, self.logs_out = link, code, logs_out
+        self.queues: dict[int, queue.Queue] = {}
+        self.lock = threading.Lock()
+
+    def start(self, call: int, job: str, op: str, run: Any) -> None:
+        q: queue.Queue = queue.Queue()
+        with self.lock:
+            self.queues[call] = q
+        threading.Thread(target=self._serve, args=(call, job, op, run, q), daemon=True).start()
+
+    def read(self, call: int, seq: int, max_rows: int) -> None:
+        with self.lock:
+            q = self.queues.get(call)
+        if q is None:
+            raise KeyError(f"no running call {call}")
+        q.put((seq, max_rows))
+
+    def _serve(self, call: int, job: str, op: str, run: Any, q: queue.Queue) -> None:
+        link = self.link
+        while True:
+            seq, max_rows = q.get()
+            try:
+                if max_rows == 0:
+                    run.close()
+                    link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
+                    break
+                self.code.use(job)
+                chunk = run.next_chunk()
+                if chunk is None:
+                    link.send(
+                        json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}), run.result()
+                    )
+                    break
+                rows, errors, logs, *positions = chunk
+                self.logs_out(job, op, logs)
+                header = {"type": "Yield", "seq": seq, "call": call, "errors": _errors(errors)}
+                if positions:
+                    header["positions"] = positions[0]
+                link.send(json.dumps(header), rows)
+            except Exception:  # noqa: BLE001 - reported to the node
+                link.send(
+                    json.dumps(
+                        {"type": "Error", "seq": seq, "kind": "Worker", "message": traceback.format_exc()}
+                    )
+                )
+                break
+        with self.lock:
+            self.queues.pop(call, None)
 
 
 def main() -> None:
@@ -113,11 +194,49 @@ def main() -> None:
     worker = InProcessWorker(services)  # type: ignore[arg-type]
     worker.name = f"{worker_name}@{host}:{os.getpid()}"
     code = _Code(services)
-    calls: dict[int, Any] = {}
 
     def logs_out(job: str, op: str, logs: list[tuple[str, str]]) -> None:
         for stream, line in logs:
             link.send(json.dumps({"type": "Log", "job": job, "op": op, "stream": stream, "line": line}))
+
+    calls = _Calls(link, code, logs_out)
+    batches: queue.Queue = queue.Queue()
+
+    def result(seq: int, errors: list, body: Any = None) -> None:
+        link.send(
+            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}), body
+        )
+
+    def run_batches() -> None:
+        """Per-row batches, one at a time (the node sends the next after this Result)."""
+        while True:
+            m, body = batches.get()
+            seq, job, node, op, mode = m["seq"], m["job"], m["node"], m["op"], m["mode"]
+            try:
+                code.use(job)
+                link.running(job)
+                feed = _LinkFeed(link, seq) if m.get("feed") else None
+                if mode == "rows":
+                    values, errors, logs, _ = worker.call_rows(job, node, op, body, feed)
+                    logs_out(job, op, logs)
+                    result(seq, errors, values)
+                elif mode == "expand":
+                    rows, errors, logs = worker.call_expand(job, node, op, body, feed)
+                    logs_out(job, op, logs)
+                    result(seq, errors, rows)
+                elif mode == "costs":
+                    costs = worker.call_costs(job, node, op, body)
+                    result(seq, [], pa.RecordBatch.from_pydict({"cost": pa.array(costs, pa.float64())}))
+            except Exception:  # noqa: BLE001 - reported to the node, which retries or records it
+                link.send(
+                    json.dumps(
+                        {"type": "Error", "seq": seq, "kind": "Worker", "message": traceback.format_exc()}
+                    )
+                )
+            finally:
+                link.running(None)
+
+    threading.Thread(target=run_batches, daemon=True).start()
 
     while True:
         got = link.recv()
@@ -135,78 +254,28 @@ def main() -> None:
                 for site in services._nodes.values():
                     if site.op.name == m["op"] and site.op._is_class:
                         worker._callable(site)
+            elif kind == "Batch" and m["mode"] in ("rows", "expand", "costs"):
+                batches.put((m, body))
             elif kind == "Batch":
-                job, node, op, mode = m["job"], m["node"], m["op"], m["mode"]
+                job, node, op = m["job"], m["node"], m["op"]
                 code.use(job)
-                link.running(job)
-                try:
-                    if mode == "rows":
-                        values, errors, logs, _ = worker.call_rows(job, node, op, body)
-                        logs_out(job, op, logs)
-                        link.send(
-                            json.dumps(
-                                {
-                                    "type": "Result",
-                                    "seq": seq,
-                                    "errors": _errors(errors),
-                                    "worker": worker.name,
-                                }
-                            ),
-                            values,
-                        )
-                    elif mode == "expand":
-                        rows, errors, logs = worker.call_expand(job, node, op, body)
-                        logs_out(job, op, logs)
-                        link.send(
-                            json.dumps(
-                                {
-                                    "type": "Result",
-                                    "seq": seq,
-                                    "errors": _errors(errors),
-                                    "worker": worker.name,
-                                }
-                            ),
-                            rows,
-                        )
-                    elif mode == "costs":
-                        costs = worker.call_costs(job, node, op, body)
-                        link.send(
-                            json.dumps({"type": "Result", "seq": seq, "errors": [], "worker": worker.name}),
-                            pa.RecordBatch.from_pydict({"cost": pa.array(costs, pa.float64())}),
-                        )
-                    else:
-                        calls[seq] = (job, op, worker.start_source(job, node, op))
-                        link.send(
-                            json.dumps({"type": "Result", "seq": seq, "errors": [], "worker": worker.name})
-                        )
-                finally:
-                    link.running(None)
-            elif kind == "Read":
-                call = m["call"]
-                job, op, run = calls[call]
-                if m["max_rows"] == 0:
-                    run.close()
-                    del calls[call]
-                    link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
-                    continue
-                code.use(job)
-                link.running(job)
-                try:
-                    chunk = run.next_chunk()
-                finally:
-                    link.running(None)
-                if chunk is None:
-                    del calls[call]
-                    link.send(
-                        json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}), run.result()
-                    )
+                if m["mode"] == "stream":
+                    st = m["stream"]
+                    if st["ranks"] > 1:
+                        # torch.distributed reads the real environment.
+                        os.environ.update(_rank_env(st["rank"], st["ranks"], st["call_id"]))
+                    feed = _LinkFeed(link, seq)
+                    run = worker.start_stream(
+                        job, node, op, st["call_id"], _part(body, "row"), _part(body, "values"),
+                        _part(body, "resume"), [tuple(s) for s in st["starts"]], feed,
+                        st["rank"], st["ranks"],
+                    )  # fmt: skip
                 else:
-                    rows, errors, logs = chunk
-                    logs_out(job, op, logs)
-                    link.send(
-                        json.dumps({"type": "Yield", "seq": seq, "call": call, "errors": _errors(errors)}),
-                        rows,
-                    )
+                    run = worker.start_source(job, node, op)
+                calls.start(seq, job, op, run)
+                result(seq, [])
+            elif kind == "Read":
+                calls.read(m["call"], seq, m["max_rows"])
         except Exception as e:  # noqa: BLE001 - reported to the node, which retries or records it
             if kind == "Assign":
                 print(f"fieldgraph worker: cannot load job code: {e}", file=sys.stderr)

@@ -14,6 +14,20 @@ pub enum BatchMode {
     Source,
     /// `Batch(cost=fn)`: the cost of each row (column `cost`).
     Costs,
+    /// Start a call that reads streams (N→M, N→1, a value call, a per-row call with a
+    /// live stream); its yields are pulled with `Read`, its stream rows asked with `Read`.
+    Stream,
+}
+
+/// How a `Stream` batch starts. The body has one row with a struct column for each of
+/// `row`, `values` and `resume` that is present.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StreamStart {
+    pub call_id: String,
+    /// `(param, pass, offset)` where each stream parameter continues.
+    pub starts: Vec<(String, u64, u64)>,
+    pub rank: u32,
+    pub ranks: u32,
 }
 
 /// One failed row (or call) after all its attempts, as reported in `Result` / `Yield`.
@@ -83,6 +97,11 @@ pub enum Message {
         /// run it (every step of a row runs in one process).
         #[serde(default)]
         process: Option<u32>,
+        #[serde(default)]
+        stream: Option<StreamStart>,
+        /// The call reads stream parameters: the worker asks for their rows with `Read`.
+        #[serde(default)]
+        feed: bool,
     },
     /// Body: outputs (`Rows`: column `value`; `Expand`: yielded records), per-row errors in
     /// `errors`.
@@ -97,6 +116,8 @@ pub enum Message {
         seq: u64,
         call: u64,
         param: String,
+        #[serde(default)]
+        pass: u64,
         from: u64,
         max_rows: u32,
     },
@@ -112,6 +133,9 @@ pub enum Message {
         seq: u64,
         call: u64,
         errors: Vec<WireError>,
+        /// Read positions when the chunk ended (JSON), for calls that read streams.
+        #[serde(default)]
+        positions: Option<String>,
     },
     /// Body: the call's return value (column `value`, one row), if it returned one.
     Return {

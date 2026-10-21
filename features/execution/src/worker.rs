@@ -97,6 +97,9 @@ pub struct StreamRequest {
     /// DDP rank and group size (1 without a group).
     pub rank: u32,
     pub ranks: u32,
+    /// The `by=` partition this call owns (0 without `by=`): process workers run partition
+    /// `p` on process `p`.
+    pub partition: u32,
 }
 
 /// A running generator call with no table input (a source).

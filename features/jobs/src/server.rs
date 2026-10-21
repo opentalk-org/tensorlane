@@ -536,6 +536,12 @@ impl Server {
                 Ok(serde_json::to_value(host.coordinator.find_call(key).await?)
                     .map_err(Error::protocol)?)
             }
+            "latest_call" => {
+                let host = self.project(project()?).await?;
+                let base = parse(arg(args, "base")?)?;
+                Ok(serde_json::to_value(host.coordinator.latest_call(base).await?)
+                    .map_err(Error::protocol)?)
+            }
             "record_call" => {
                 let host = self.project(project()?).await?;
                 let record: CallRecord = parse(arg(args, "record")?)?;
@@ -712,6 +718,8 @@ impl Server {
             refresh: Default::default(),
             limit: None,
             follow: false,
+            calls: Default::default(),
+            loops: Default::default(),
             code: None,
         };
         self.plan_placement(&probe)?;

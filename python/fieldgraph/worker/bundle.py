@@ -98,11 +98,32 @@ def code_ref(client: Any, nodes: dict[str, Any]) -> dict[str, Any]:
 
 
 class _Site:
-    """A call site as a worker needs it: the op and its constant arguments."""
+    """A call site as a worker needs it: the op, its constant arguments, and for each ref
+    argument whether it is rows (a Table or Column) and the field access applied to it."""
 
-    def __init__(self, op: Any, consts: dict[str, Any]):
+    def __init__(self, op: Any, consts: dict[str, Any], args: list[tuple[str, Any]]):
         self.op = op
         self.consts = consts
+        self.args = [(name, _Ref(v)) for name, v in args]
+
+
+class _Ref:
+    def __init__(self, ref: Any):
+        from fieldgraph.graph.refs import Column, Table
+
+        self._fg_rows = isinstance(ref, Table | Column)
+        self._fg_column = isinstance(ref, Column)
+        producer = _attr(ref, "_node")
+        self._fg_yields = getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
+        self._fields = tuple(_attr(ref, "_fields") or ())
+
+
+def _attr(ref: Any, name: str) -> Any:
+    """An attribute a ref object has itself (refs turn other attribute access into columns)."""
+    try:
+        return object.__getattribute__(ref, name)
+    except AttributeError:
+        return None
 
 
 def _outside(module: Any, root: pathlib.Path) -> bool:
@@ -126,7 +147,7 @@ def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
     for m in by_value:
         cloudpickle.register_pickle_by_value(m)
     try:
-        return cloudpickle.dumps({nid: _Site(n.op, n.consts) for nid, n in sites.items()})
+        return cloudpickle.dumps({nid: _Site(n.op, n.consts, n.args) for nid, n in sites.items()})
     finally:
         for m in by_value:
             cloudpickle.unregister_pickle_by_value(m)

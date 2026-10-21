@@ -151,6 +151,40 @@ impl WorkerLink {
         .map_err(to_py)
     }
 
+    /// Rows of stream parameter `param` of call `call` from `offset` in `pass`, or None at
+    /// the end of the pass (`Read` / `Rows`).
+    #[pyo3(signature = (call, param, pass_, offset))]
+    fn read(
+        &self,
+        py: Python<'_>,
+        call: u64,
+        param: String,
+        pass_: u64,
+        offset: u64,
+    ) -> PyResult<Option<Py<PyAny>>> {
+        let peer = self.peer.clone();
+        let f = py
+            .detach(|| {
+                self.rt.block_on(async move {
+                    let msg = Message::Read {
+                        seq: peer.seq(),
+                        call,
+                        param,
+                        pass: pass_,
+                        from: offset,
+                        max_rows: 0,
+                    };
+                    peer.request(Frame::new(msg)).await
+                })
+            })
+            .map_err(to_py)?;
+        match f.message {
+            Message::Rows { end: true, .. } => Ok(None),
+            Message::Rows { .. } => f.body.map(|b| batch_to_reader(py, b)).transpose(),
+            other => Err(to_py(Error::Protocol(format!("Read: got {}", other.name())))),
+        }
+    }
+
     /// The job whose batch this process runs now (`None` when idle); a `Cancel` of it
     /// stops the process.
     #[pyo3(signature = (job=None))]

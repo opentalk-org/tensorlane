@@ -1,10 +1,15 @@
 import importlib
+import json
 import os
 import pathlib
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import textwrap
+import threading
+import time
 import uuid
 
 import pytest
@@ -12,9 +17,23 @@ import pytest
 import fieldgraph as fg
 
 
-@pytest.fixture
-def p(tmp_path):
-    """A test-mode project in a temporary store."""
+MODES = os.environ.get("FG_TEST_MODES", "tm,lc").split(",")
+
+
+@pytest.fixture(scope="session")
+def shared_cluster(tmp_path_factory):
+    """One local cluster (`fg server` + one `fg node` on this host) for the whole session."""
+    c = Cluster(tmp_path_factory.mktemp("cluster"))
+    c.node(socket.gethostname())
+    yield c
+    c.close()
+
+
+@pytest.fixture(params=MODES)
+def p(request, tmp_path, monkeypatch):
+    """A project in test mode (in-process, a temporary store) and on a local cluster."""
+    if request.param == "lc":
+        return request.getfixturevalue("shared_cluster").project(monkeypatch)
     return fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(tmp_path / "store"))
 
 
@@ -51,3 +70,106 @@ def fg_cli(p, *args, **env):
     """Run the `fg` binary against a test-mode project's store."""
     full = {**os.environ, "FG_PROJECT": p.name, "FG_STORE": p._runtime.store_uri, **env}
     return subprocess.run([str(FG), *args], env=full, capture_output=True, text=True, check=True)
+
+
+def free_port():
+    import socket as s
+
+    with s.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def wait_for(cond, timeout=60.0, what="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        v = cond()
+        if v:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+class Proc:
+    """A child process whose stdout lines are collected."""
+
+    def __init__(self, argv, env):
+        self.p = subprocess.Popen(
+            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+        )
+        self.lines = []
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for line in self.p.stdout:
+            self.lines.append(line.rstrip("\n"))
+
+    def line(self, prefix, timeout=60.0):
+        return wait_for(
+            lambda: (
+                next((ln for ln in self.lines if ln.startswith(prefix)), None)
+                or (self.p.poll() is not None and pytest.fail("exited:\n" + "\n".join(self.lines)))
+            ),
+            timeout,
+            f"{prefix!r} from {self.p.args[1]}",
+        )
+
+    def kill(self):
+        if self.p.poll() is None:
+            os.killpg(self.p.pid, signal.SIGKILL)
+            self.p.wait()
+
+
+class Cluster:
+    def __init__(self, tmp: pathlib.Path, catalog: str | None = None):
+        assert FG.exists(), f"build the fg binary first: cargo build -p fg ({FG})"
+        self.tmp = tmp
+        self.procs = []
+        self.base = {
+            **os.environ,
+            "FG_STATE_DIR": str(tmp / "state"),
+            "FG_LISTEN": "127.0.0.1:0",
+            "FG_PYTHON": sys.executable,
+            "FG_CACHE_ROOT": str(tmp / "machine-cache"),
+            "FG_COMMIT_INTERVAL_MS": "200",
+            "FG_NODE_LISTEN": "127.0.0.1:0",
+            "RUST_LOG": "warn",
+        }
+        if catalog:
+            self.base["FG_CATALOG"] = catalog
+        server = self._start([str(FG), "server", "--store", str(tmp / "store")], {})
+        line = server.line("fg server on ")
+        self.address = line.split()[3].rstrip(",")
+        self.ca = line.rsplit("CA ", 1)[1]
+        self.base["FG_CA"] = self.ca
+        self.nodes = {}
+
+    def _start(self, argv, env):
+        p = Proc(argv, {**self.base, **env})
+        self.procs.append(p)
+        return p
+
+    def node(self, host, labels=(), **env):
+        n = self._start(
+            [str(FG), "node", "--connect", self.address],
+            {
+                "FG_HOST_ID": host,
+                "FG_HOST_LABELS": ",".join(labels),
+                "FG_NODE_DIR": str(self.tmp / f"node-{host}-{uuid.uuid4().hex[:6]}"),
+                **env,
+            },
+        )
+        line = n.line("fg node ")
+        n.socket = line.split("unix://")[1].split(",")[0]
+        self.nodes[host] = n
+        return n
+
+    def project(self, monkeypatch):
+        monkeypatch.setenv("FG_CA", self.ca)
+        return fg.project(f"c{uuid.uuid4().hex[:8]}", cluster=self.address)
+
+    def close(self):
+        for p in reversed(self.procs):
+            p.kill()
+
+

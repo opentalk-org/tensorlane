@@ -319,6 +319,7 @@ impl LoopRowsStage {
                 feed: feed.clone(),
                 rank: 0,
                 ranks: 1,
+                partition: 0,
             })
             .await?;
         let mut index = 0u64;

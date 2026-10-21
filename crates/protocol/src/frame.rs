@@ -222,6 +222,8 @@ mod tests {
             refresh: Default::default(),
             limit: Some(5),
             follow: false,
+            calls: Default::default(),
+            loops: Default::default(),
             code: None,
         };
         vec![
@@ -264,8 +266,15 @@ mod tests {
                 job: "job-1".into(),
                 op: "f".into(),
                 node: "n1".into(),
-                mode: BatchMode::Rows,
+                mode: BatchMode::Stream,
                 process: Some(1),
+                stream: Some(crate::StreamStart {
+                    call_id: "call-1".into(),
+                    starts: vec![("xs".into(), 1, 5)],
+                    rank: 1,
+                    ranks: 2,
+                }),
+                feed: true,
             },
             Message::Result {
                 seq: 1,
@@ -276,6 +285,7 @@ mod tests {
                 seq: 2,
                 call: 9,
                 param: "xs".into(),
+                pass: 1,
                 from: 10,
                 max_rows: 64,
             },
@@ -289,6 +299,7 @@ mod tests {
                 seq: 3,
                 call: 9,
                 errors: vec![err()],
+                positions: Some("{}".into()),
             },
             Message::Return {
                 seq: 4,
@@ -354,6 +365,7 @@ mod tests {
                     rows_out: 3,
                     result_blob: None,
                     cursor: None,
+                    base: None,
                 },
             },
             Message::SqlRows { seq: 8, end: false },

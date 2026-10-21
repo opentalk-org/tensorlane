@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Config, Error, Result};
-use fg_execution::{LogLine, NodeRuntime};
+use fg_execution::{LogLine, NodeRuntime, StreamFeed};
 use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, worker_specs};
 use fg_protocol::{
     CallRecord, CodeRef, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
@@ -69,6 +69,10 @@ pub(crate) struct Proc {
     pub running: Mutex<Option<String>>,
     /// The process's cgroup (`/sys/fs/cgroup` relative), read when it connects.
     pub cgroup: Mutex<Option<String>>,
+    /// Stream parameters of the calls running here, by call (the `seq` of their `Batch`).
+    pub feeds: Mutex<HashMap<u64, Arc<dyn StreamFeed>>>,
+    /// Generator calls running in this process.
+    pub calls: AtomicU32,
 }
 
 impl Proc {
@@ -462,6 +466,8 @@ impl NodeHost {
                 hand_started: false,
                 running: Mutex::new(None),
                 cgroup: Mutex::new(None),
+                feeds: Mutex::default(),
+                calls: AtomicU32::new(0),
             });
             self.procs.lock().unwrap().insert(id, proc.clone());
             let launch = self.launch_spec(&proc, spec, index, count, &env)?;
@@ -733,6 +739,8 @@ impl NodeHost {
                     hand_started: true,
                     running: Mutex::new(None),
                     cgroup: Mutex::new(None),
+                    feeds: Mutex::default(),
+                    calls: AtomicU32::new(0),
                 });
                 self.procs.lock().unwrap().insert(p.id.clone(), p.clone());
                 p
@@ -770,7 +778,42 @@ impl NodeHost {
         self.notify.notify_waiters();
 
         while let Some(frame) = incoming.recv().await {
-            if let Message::Request { seq, method, args } = &frame.message {
+            if let Message::Read {
+                seq,
+                call,
+                param,
+                pass,
+                from,
+                ..
+            } = &frame.message
+            {
+                let feed = proc.feeds.lock().unwrap().get(call).cloned();
+                let (peer, seq, call, param, pass, from) =
+                    (peer.clone(), *seq, *call, param.clone(), *pass, *from);
+                tokio::spawn(async move {
+                    let reply = match feed {
+                        None => Err(Error::NotFound(format!("stream of call {call}"))),
+                        Some(f) => f.read(&param, pass, from).await,
+                    };
+                    let frame = match reply {
+                        Ok(rows) => Frame {
+                            message: Message::Rows {
+                                seq,
+                                call,
+                                param,
+                                end: rows.is_none(),
+                            },
+                            body: rows,
+                        },
+                        Err(e) => Frame::new(Message::Error {
+                            seq,
+                            kind: e.kind().into(),
+                            message: e.text(),
+                        }),
+                    };
+                    let _ = peer.send(frame).await;
+                });
+            } else if let Message::Request { seq, method, args } = &frame.message {
                 let r = self.worker_request(&proc, method, args).await;
                 let _ = peer.reply(*seq, r).await;
             } else if let Message::Fetch { seq, hash, .. } = &frame.message {
@@ -1009,6 +1052,17 @@ impl ControlPlane for RemoteControl {
                 .node
                 .coord
                 .call("find_call", json!({"project": self.project, "key": call_key}))
+                .await?;
+            serde_json::from_value(v).map_err(Error::protocol)
+        })
+    }
+
+    fn latest_call(&self, base: fg_core::Key) -> BoxFuture<'_, Result<Option<CallRecord>>> {
+        Box::pin(async move {
+            let v = self
+                .node
+                .coord
+                .call("latest_call", json!({"project": self.project, "base": base}))
                 .await?;
             serde_json::from_value(v).map_err(Error::protocol)
         })

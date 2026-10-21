@@ -2,6 +2,8 @@
 //! tables, versions read at job start), and the coordinator tracks status, progress,
 //! cancellation and the history recorded in `fg.jobs`.
 
+#![recursion_limit = "256"]
+
 mod coordinator;
 mod streaming;
 mod host;

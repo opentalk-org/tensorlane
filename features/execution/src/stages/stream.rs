@@ -869,6 +869,7 @@ impl StreamStage {
                     feed: feed.clone(),
                     rank: rank as u32,
                     ranks: feeds.len() as u32,
+                    partition: p,
                 })
                 .await?;
             calls.push(call);
