@@ -24,7 +24,9 @@ use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::reorder::ReorderBuffer;
 use crate::runtime::Ctx;
-use crate::util::{cast_to, common_type, quote, set_column, str_array, strings, take_rows};
+use crate::util::{
+    cast_to, common_type, quote, set_column, str_array, strings, take_rows, take_values,
+};
 
 pub(crate) struct ColumnPlan {
     pub(crate) node: String,
@@ -774,20 +776,10 @@ impl TableStage {
                 )])
                 .map_err(Error::storage)?;
                 if let Some(a) = batch.column_by_name(ROWADDR_COLUMN) {
-                    let a = arrow::compute::take(
-                        a.as_ref(),
-                        &arrow::array::UInt32Array::from(write.clone()),
-                        None,
-                    )
-                    .map_err(Error::storage)?;
+                    let a = take_values(a, &write)?;
                     cells = set_column(&cells, ROWADDR_COLUMN, a, Default::default())?;
                 }
-                let vals = arrow::compute::take(
-                    column.as_ref(),
-                    &arrow::array::UInt32Array::from(write.clone()),
-                    None,
-                )
-                .map_err(Error::storage)?;
+                let vals = take_values(&column, &write)?;
                 let cells = set_column(&cells, &c.name, vals, meta)?;
                 let cells = set_column(
                     &cells,

@@ -96,16 +96,31 @@ fn list(h: &mut Vec<u8>, values: ArrayRef) {
 /// A null-free list of numbers (a tensor's elements: millions per row) as `L` and the digest
 /// of its elements, each widened to 8 bytes (`i64`, or `f64` bits) so an `Int32` and an
 /// `Int64` list of the same numbers hash alike; `u64` elements keep their own tag. The
-/// elements are hashed in one streaming pass, without an encoding buffer per row; a
-/// 64-bit array is hashed straight from its buffer. False for other types.
+/// elements are widened through a buffer of at most 4 MB, and hashed on all cores past
+/// 1 MB; a 64-bit array is hashed straight from its buffer. False for other types.
 fn primitives(h: &mut Vec<u8>, a: &dyn Array) -> bool {
     fn widened<T: Copy>(d: &mut blake3::Hasher, values: &[T], wide: impl Fn(T) -> [u8; 8]) {
-        let mut buf = [0u8; 8 * 1024];
-        for chunk in values.chunks(1024) {
-            for (k, x) in chunk.iter().enumerate() {
-                buf[8 * k..8 * k + 8].copy_from_slice(&wide(*x));
+        let mut small = [0u8; 8 * 1024];
+        let mut large = Vec::new();
+        let buf: &mut [u8] = if values.len() <= 1024 {
+            &mut small
+        } else {
+            large.resize(8 * values.len().min(512 << 10), 0);
+            &mut large
+        };
+        for chunk in values.chunks(buf.len() / 8) {
+            for (o, x) in buf.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                *o = wide(*x);
             }
-            d.update(&buf[..8 * chunk.len()]);
+            update(d, &buf[..8 * chunk.len()]);
+        }
+    }
+    /// Large inputs hash on all cores (the same digest as one thread).
+    fn update(d: &mut blake3::Hasher, bytes: &[u8]) {
+        if bytes.len() >= 1 << 20 {
+            d.update_rayon(bytes);
+        } else {
+            d.update(bytes);
         }
     }
     let (family, raw): (&[u8], Option<&[u8]>) = match a.data_type() {
@@ -135,9 +150,7 @@ fn primitives(h: &mut Vec<u8>, a: &dyn Array) -> bool {
     d.update(&(a.len() as u64).to_le_bytes());
     match raw {
         // The values of a sliced array start at its offset: `values()` is already sliced.
-        Some(bytes) => {
-            d.update(bytes);
-        }
+        Some(bytes) => update(&mut d, bytes),
         None => match a.data_type() {
             DataType::Int8 => widened(&mut d, a.as_primitive::<Int8Type>().values(), |x| {
                 (x as i64).to_le_bytes()
@@ -318,6 +331,16 @@ mod tests {
         ]);
         let one = ListArray::from_iter_primitive::<F64, _, _>([Some(vec![Some(1.5), Some(-2.0)])]);
         assert_eq!(key(Arc::new(two.slice(1, 1))), key(Arc::new(one)));
+        // Long lists widen in several chunks and hash on several threads: the digest stays
+        // the element-by-element one.
+        let n = 1_300_000;
+        let long32 = ListArray::from_iter_primitive::<F32, _, _>([Some(
+            (0..n).map(|i| Some(i as f32)).collect::<Vec<_>>(),
+        )]);
+        let long64 = ListArray::from_iter_primitive::<F64, _, _>([Some(
+            (0..n).map(|i| Some(i as f64)).collect::<Vec<_>>(),
+        )]);
+        assert_eq!(key(Arc::new(long32)), key(Arc::new(long64)));
     }
 
     #[test]

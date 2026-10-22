@@ -20,6 +20,7 @@ Batch. Needs the `fg` binary: `cargo build -p fg`.
 
 import json
 import pathlib
+import shutil
 import sys
 import tempfile
 import textwrap
@@ -129,6 +130,7 @@ def run(variant: str, mb: int, rows: int) -> dict:
         cluster.close()
         for f in pathlib.Path("/dev/shm").glob("fg-bench-*"):
             f.unlink()
+        shutil.rmtree(tmp, ignore_errors=True)
     measured = notes[jobs[1][0] : jobs[2][0]]
     after = notes[jobs[2][0] :]
 

@@ -121,11 +121,8 @@ pub fn set_column(
 }
 
 pub fn take_rows(batch: &RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
-    // Consecutive rows are a slice: no copy (all misses of a batch, the common case).
-    if let Some(&first) = idx.first()
-        && idx.windows(2).all(|w| w[1] == w[0] + 1)
-    {
-        return Ok(batch.slice(first as usize, idx.len()));
+    if let Some(first) = consecutive(idx) {
+        return Ok(batch.slice(first, idx.len()));
     }
     let idx = UInt32Array::from(idx.to_vec());
     let cols = batch
@@ -134,6 +131,22 @@ pub fn take_rows(batch: &RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
         .map(|c| take(c.as_ref(), &idx, None).map_err(Error::storage))
         .collect::<Result<Vec<_>>>()?;
     RecordBatch::try_new(batch.schema(), cols).map_err(Error::storage)
+}
+
+/// The values of `a` at `idx`, like `take_rows` for one array.
+pub fn take_values(a: &ArrayRef, idx: &[u32]) -> Result<ArrayRef> {
+    if let Some(first) = consecutive(idx) {
+        return Ok(a.slice(first, idx.len()));
+    }
+    take(a.as_ref(), &UInt32Array::from(idx.to_vec()), None).map_err(Error::storage)
+}
+
+/// Consecutive rows are a slice: no copy (all misses of a batch, the common case).
+fn consecutive(idx: &[u32]) -> Option<usize> {
+    let &first = idx.first()?;
+    idx.windows(2)
+        .all(|w| w[1] == w[0] + 1)
+        .then_some(first as usize)
 }
 
 /// Cast `a` to `dt` (NULL arrays become typed nulls).

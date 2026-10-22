@@ -158,10 +158,20 @@ probe and the next `Batch`:
 (Load average 5 during this run; one run per row, so differences under ~30% are noise.)
 
 The readers' inputs map the producer's memory (`/dev/shm/fg-bench-…` or the producer's
-arena), so the node copied nothing. The rest of each hop is the node's work on a stored
-tensor column, not the hand-off: cell keys over each tensor, and the stored columns' cache
-and cell commits writing the tensors to Lance in the stage. The cluster runs the `dev`
-build of the extension and the `fg` binary.
+arena), so the node copied nothing. The cluster runs the `dev` build of the extension and
+the `fg` binary. The rest of each hop is the node's work on a stored tensor column in the
+stage, not the hand-off: cell keys over each tensor, and the cells to commit. Commits run
+beside the stage and do not delay the next hop.
+
+The same 3 × 64 MB memmap row with a release `fg` (median of 3 runs each, interleaved, load
+average 3.6). "Before" takes the committed cells with `take` and widens f32 elements 1024 at
+a time on one thread; "after" slices the column when the cells are consecutive rows and
+widens up to 4 MB at a time, hashing it on all cores (same keys):
+
+| Build | make → keep | keep → total | cell keys of 192 MB (`keep`) | rest of `keep`'s stage |
+| --- | --- | --- | --- | --- |
+| before | 395 ms | 419 ms | 226 ms | 165 ms |
+| after | 58 ms | 62 ms | 40 ms | 2 ms |
 
 The design's per-row figure: 55 CPU-hours per 1B rows is 55 × 3600 s / 10⁹ = 198 µs of
 CPU per row (design §7 "Scale check").
