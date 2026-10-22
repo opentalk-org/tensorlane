@@ -357,3 +357,110 @@ def test_rerun_reads_nested_dataclass_columns_back(p, tmp_path):
     got = rows(p, "SELECT rec.clip.frames AS frames FROM raw WHERE label <> '' ORDER BY _pos")
     assert [r["frames"] for r in got] == [100, 101, 102]
     assert [r.clip.frames for r in p.get(raw.rec)] == [100, 101, 102]
+
+
+@dataclasses.dataclass
+class Pt:
+    x: int
+    y: float
+    tag: str | None = None
+
+
+@dataclasses.dataclass
+class Holder:
+    pt: Pt
+    n: int
+
+
+UNIFORM_COLUMNS = {
+    "ints": [1, 2, None, 3],
+    "big ints": [1, 2**70],
+    "bools": [True, None, False],
+    "bools and ints": [True, 2],
+    "floats": [0.5, None, 1.5],
+    "ints and floats": [1, 2.5],
+    "strs": ["a", None, ""],
+    "all None": [None, None],
+    "points": [Pt(1, 0.5), None, Pt(2, 1.5, "t")],
+    "points, a field None in every row": [Pt(1, 0.5), Pt(2, 1.5)],
+    "points, a field of two types": [Pt(1, 0.5), Pt(2, 3)],  # type: ignore[arg-type]
+    "nested dataclasses": [Holder(Pt(1, 0.5), 2)],
+    "dicts": [{"a": 1}, {"b": "x"}],
+    "dicts with the same keys": [{"a": 1, "b": "x"}, {"a": 2, "b": None}],
+    "dicts with keys in another order": [{"a": 1, "b": 2}, {"b": 3, "a": 4}],
+    "lists": [[1, 2], [3]],
+}
+
+
+@pytest.mark.parametrize("name", UNIFORM_COLUMNS)
+def test_uniform_columns_encode_like_the_general_path(name):
+    """The fast path of `codec.encode` gives the same field and the same Arrow bytes as the
+    general path, so cell keys computed from either are equal."""
+    from fieldgraph.tables import codec
+
+    values = UNIFORM_COLUMNS[name]
+    for hint in (codec._NULL, codec._hint(type(next((v for v in values if v is not None), None)))):
+        try:
+            field, general = codec._encode_general("c", values, lambda path: "h", hint)
+        except Exception as e:  # noqa: BLE001 - the fast path must fail the same way
+            with pytest.raises(type(e)):
+                codec.encode("c", values, lambda path: "h", hint)
+            continue
+        fast_field, fast = codec.encode("c", values, lambda path: "h", hint)
+        assert fast_field == field and fast_field.metadata == field.metadata
+        assert _ipc(fast_field, fast) == _ipc(field, general)
+
+
+def _ipc(field, arr):
+    import pyarrow as pa
+
+    sink = pa.BufferOutputStream()
+    batch = pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
+    with pa.ipc.new_stream(sink, batch.schema) as w:
+        w.write_batch(batch)
+    return sink.getvalue().to_pybytes()
+
+
+@pytest.mark.in_process("switches the worker's encoding path in this process")
+def test_cell_keys_do_not_depend_on_the_encoding_path(p, tmp_path, monkeypatch):
+    import lance
+
+    from fieldgraph.tables import codec
+
+    def run(store):
+        q = fg.project("keys", store=str(store))
+        t = q.table("t", [{"id": str(i), "n": i} for i in range(50)])
+        t["pt"] = fg.op(lambda n: Pt(n, n / 2, None if n % 2 else "even"), name="mkpt")(t.n)
+        t["s"] = fg.op(lambda pt: pt.x + pt.y, name="sumpt")(t.pt)
+        assert q.run(t.pt, t.s).wait().status == "succeeded"
+        data = lance.dataset(str(store / "tables" / "t.lance")).to_table().sort_by("_id")
+        return {c: data[c].to_pylist() for c in data.column_names if c.startswith("__fg_key")}
+
+    fast = run(tmp_path / "fast")
+    monkeypatch.setattr(codec, "_encode_uniform", lambda *a: None)
+    general = run(tmp_path / "general")
+    assert fast and fast == general
+
+
+def test_a_worker_reuses_the_hash_of_a_blob_file_it_was_handed_only_while_unchanged(tmp_path):
+    from fieldgraph.worker.inprocess import _BlobPaths
+
+    f = tmp_path / "blob"
+    f.write_bytes(b"one")
+    fetched, stored = [], []
+    blobs = _BlobPaths()
+
+    def fetch(h):
+        fetched.append(h)
+        return str(f)
+
+    def put(p):
+        stored.append(p)
+        return "new-hash"
+
+    assert blobs.path("h1", fetch) == str(f) and blobs.path("h1", fetch) == str(f)
+    assert fetched == ["h1"]
+    assert blobs.hash(str(f), put) == "h1" and stored == []
+    f.write_bytes(b"changed in place")
+    assert blobs.hash(str(f), put) == "new-hash" and stored == [str(f)]
+    assert blobs.path("h1", fetch) == str(f) and fetched == ["h1", "h1"]
