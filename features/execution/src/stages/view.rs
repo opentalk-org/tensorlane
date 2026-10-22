@@ -726,7 +726,11 @@ impl ViewStage {
             .map(|(t, v)| (t.clone(), *v))
             .collect();
         // A lookup whose columns this job computes is read once they are.
-        for t in self.inputs.iter().filter(|t| !streamed.contains(t.as_str())) {
+        for t in self
+            .inputs
+            .iter()
+            .filter(|t| !streamed.contains(t.as_str()))
+        {
             if let Some(v) = fixed.get_mut(t) {
                 ctx.wait_done(t).await?;
                 *v = ctx.finished_version(t).unwrap_or(*v);
