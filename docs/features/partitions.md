@@ -84,6 +84,16 @@ An entry is refused when its job is no longer running, or when its generation is
 the job's lease generation nor that of a partition lease still running. Refused entries are
 never applied, so no row computed after a lease moved appears in any version.
 
+## Rebuilding the catalog
+
+`fg server` opening a project whose catalog has no tables while its store holds commit
+logs rebuilds the records from the store: one table per dataset (an op output when a log
+wrote it, else editable), each Lance version as a commit (with the job whose tag is on
+it), one job per job id in the logs (`succeeded` when it tagged an output, else
+`failed`), and the log index. `FOR VERSION AS OF '<job>'` then reads what it read before.
+Not rebuilt: view definitions, recipes, ops, calls and job inputs, which only the
+coordinator records.
+
 ## Coordinator restarts
 
 `fg server` writes its unfinished jobs and the generation counter to
@@ -94,7 +104,6 @@ dial it again; see `docs/features/workers.md` ("Failures").
 
 - `by=` buckets (4096 movable buckets with per-bucket state): `by=` is hash mod `count`.
 - Blob packs, and fetching blobs from the peer that announced them.
-- Rebuilding the catalog from the logs on an empty catalog.
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
   Rows new to a job's tables are appended, but cells of a column over an existing table
   cost one patch per node per fragment (`benches/README.md`, "Scale-out on one machine").

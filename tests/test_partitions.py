@@ -321,3 +321,31 @@ def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypa
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE z = (x + 1) * 10")[0]["n"] == 200
     finally:
         c.close()
+
+
+def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        c.node("b")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(300)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d).wait(120)
+        assert job.status == "succeeded"
+        t.append([{"id": "late", "x": 1000}])
+        query = f"SELECT _id, d FROM nums FOR VERSION AS OF '{job.id}' ORDER BY _id"
+        before = rows(p, query)
+        assert len(before) == 300
+        c.kill_server()
+        for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
+            f.unlink()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert rows(p2, query) == before
+        assert rows(p2, "SELECT status FROM fg.jobs WHERE id = ?", [job.id]) == [{"status": "succeeded"}]
+        logs = catalog(c, p2).execute("SELECT count(*) FROM logs").fetchone()[0]
+        assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
+    finally:
+        c.close()

@@ -68,7 +68,7 @@ impl ProjectHost {
         let tables = Arc::new(Tables::new(store.clone()));
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone()));
         let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
-        Ok(ProjectHost {
+        let host = ProjectHost {
             name: project.to_string(),
             store,
             catalog,
@@ -77,7 +77,9 @@ impl ProjectHost {
             sql,
             catalog_url,
             ends: Mutex::default(),
-        })
+        };
+        host.rebuild_from_logs().await?;
+        Ok(host)
     }
 
     /// Register a node runtime's commit log and build the Lance versions of its entries
@@ -162,6 +164,92 @@ impl ProjectHost {
         }
         tracing::debug!(%path, entries = footer.entries.len(), ms = started.elapsed().as_millis() as u64, "built a commit log into Lance");
         Ok(out)
+    }
+
+    /// Rebuild the catalog's records from the store when the catalog is empty but the store
+    /// holds commit logs (design §7: logs are self-describing): tables from the datasets
+    /// (op outputs when a log wrote them), their versions from Lance, the jobs that wrote
+    /// them (succeeded when they tagged an output), and the log index.
+    async fn rebuild_from_logs(&self) -> Result<()> {
+        if !self.catalog.tables().await?.is_empty() {
+            return Ok(());
+        }
+        let logs = self.store.list_objects(fg_partitions::LOG_DIR).await?;
+        let logs: Vec<String> = logs.into_iter().filter(|p| p.ends_with(".fglog")).collect();
+        if logs.is_empty() {
+            return Ok(());
+        }
+        let mut written: std::collections::BTreeSet<String> = Default::default();
+        let mut jobs: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+        for path in &logs {
+            let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
+            for e in &footer.entries {
+                written.insert(e.table.clone());
+                let span = jobs
+                    .entry(e.job.clone())
+                    .or_insert((footer.written, footer.written));
+                span.0 = span.0.min(footer.written);
+                span.1 = span.1.max(footer.written);
+            }
+            self.catalog
+                .record_log(path, &footer.node, footer.entries.len(), 0)
+                .await?;
+        }
+        let mut names: std::collections::BTreeSet<String> = Default::default();
+        for p in self.store.list_objects("tables").await? {
+            if let Some(name) = p
+                .strip_prefix("tables/")
+                .and_then(|r| r.split('/').next())
+                .and_then(|d| d.strip_suffix(".lance"))
+            {
+                names.insert(name.to_string());
+            }
+        }
+        let mut tagged: std::collections::BTreeSet<String> = Default::default();
+        for name in &names {
+            let kind = if written.contains(name) {
+                "op_output"
+            } else {
+                "editable"
+            };
+            self.catalog.ensure_table(name, kind).await?;
+            for (version, tags) in self.tables.history(name).await? {
+                let job = tags.iter().find(|t| t.starts_with("job-"));
+                if let Some(j) = job {
+                    tagged.insert(j.clone());
+                }
+                self.catalog
+                    .record_commit(name, version, job.map(String::as_str), 0, None)
+                    .await?;
+            }
+        }
+        for (id, (first, last)) in &jobs {
+            let ok = tagged.contains(id);
+            self.catalog
+                .insert_job(&fg_catalog::JobRow {
+                    id: id.clone(),
+                    name: None,
+                    status: if ok { "succeeded" } else { "failed" }.into(),
+                    submitted: *first,
+                    started: Some(*first),
+                    finished: Some(*last),
+                    git_commit: None,
+                    git_dirty_hash: None,
+                    client_host: None,
+                    targets: "[]".into(),
+                    pinned: false,
+                    inputs: "[]".into(),
+                    error: (!ok).then(|| "rebuilt from commit logs: no output tagged".to_string()),
+                })
+                .await?;
+        }
+        tracing::warn!(
+            logs = logs.len(),
+            tables = names.len(),
+            jobs = jobs.len(),
+            "rebuilt an empty catalog from the store's commit logs"
+        );
+        Ok(())
     }
 
     pub fn control(&self) -> Arc<dyn ControlPlane> {
