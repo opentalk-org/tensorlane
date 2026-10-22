@@ -92,13 +92,14 @@ fn main() {
                 ("spread", Box::new(move |i: u64| spread(i, pct))),
             ] {
                 let view = format!("m{pct}{pattern}");
-                for start in (0..n).step_by(APPEND as usize) {
-                    if let Some(b) = rows(start, (start + APPEND).min(n), &keep) {
-                        tables.append_rows(&view, vec![b]).await.unwrap();
-                    }
-                }
+                // One write, as a view's full computation commits its rows.
+                let batches: Vec<RecordBatch> = (0..n)
+                    .step_by(APPEND as usize)
+                    .filter_map(|start| rows(start, (start + APPEND).min(n), &keep))
+                    .collect();
+                tables.append_rows(&view, batches).await.unwrap();
                 let m = tables.latest(&view).await.unwrap().unwrap();
-                let mut addrs = Vec::new();
+                let (mut addrs, mut xs) = (Vec::new(), Vec::new());
                 let mut scan = tables.scan_addressed(&base, CHUNK).await.unwrap();
                 while let Some(b) = scan.try_next().await.unwrap() {
                     let a = b.column_by_name(ROWADDR_COLUMN).unwrap();
@@ -110,10 +111,21 @@ fn main() {
                     for i in 0..b.num_rows() {
                         if keep(x.value(i) as u64) {
                             addrs.push(a.value(i));
+                            xs.push(x.value(i));
                         }
                     }
                 }
                 let selected = addrs.len() as f64;
+                // Without stable row ids, row ids are row addresses at the version read.
+                let first = base
+                    .take_rows(&addrs[..CHUNK.min(addrs.len())], schema.clone())
+                    .await
+                    .unwrap();
+                let got = first
+                    .column_by_name("x")
+                    .unwrap()
+                    .as_primitive::<arrow::datatypes::Int64Type>();
+                assert_eq!(got.values(), &xs[..got.len()]);
                 let mut mat = Vec::new();
                 let mut refs = Vec::new();
                 let (mut refilter, mut ranged) = (Vec::new(), Vec::new());

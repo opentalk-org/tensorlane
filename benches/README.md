@@ -87,21 +87,28 @@ slow minus fast stays under 96 MB at both sizes. 1M rows was not run (disk). The
 `reorder` bench rows above predate this change; they were not re-run (no release build
 with 11 GB of disk free).
 
-Stored filter views (`benches/benches/views.rs`, release, warm page cache, 1M input rows
-of 256 B). Each reader returns every column of the view's rows; Mrows/s of view rows:
+Stored filter views (`benches/benches/views.rs`, release, warm page cache only, 1M input
+rows of 256 B in 10 appends; each view written in one commit). Each reader returns every
+column of the view's rows. Mrows/s of view rows, and in brackets materialized ÷ reader:
 
 | View rows | Ranges | Materialized | Take by address | Address ranges | Filter at version |
 | --- | --- | --- | --- | --- | --- |
-| 10% contiguous | 2 | 4.06 | 6.24 | 3.63 | 7.39 |
-| 10% spread | 99,994 | 11.80 | 0.68 | 0.60 | 1.12 |
-| 50% contiguous | 10 | 11.05 | 6.56 | 7.70 | 12.97 |
-| 50% spread | 280,312 | 11.68 | 1.46 | 1.44 | 3.44 |
-| 90% contiguous | 18 | 10.50 | 6.90 | 7.44 | 13.24 |
-| 90% spread | 100,028 | 11.18 | 3.93 | 4.64 | 8.14 |
+| 10% contiguous | 2 | 4.85 | 6.02 (0.8) | 2.91 (1.7) | 9.59 (0.5) |
+| 10% spread | 99,994 | 7.40 | 0.54 (13.8) | 0.52 (14.2) | 0.99 (7.5) |
+| 50% contiguous | 10 | 10.00 | 5.92 (1.7) | 7.50 (1.3) | 10.05 (1.0) |
+| 50% spread | 280,312 | 7.91 | 1.22 (6.5) | 1.30 (6.1) | 2.65 (3.0) |
+| 90% contiguous | 18 | 10.35 | 6.13 (1.7) | 7.52 (1.4) | 10.14 (1.0) |
+| 90% spread | 100,028 | 10.09 | 3.68 (2.7) | 4.38 (2.3) | 7.12 (1.4) |
 
-References into the input are within 1.5x of materialized rows only when the view's rows
-form long runs. Spread rows cost one random read each: 2.8–19x slower. Stored views are
-therefore materialized.
+- Address ranges (position ranges, design §8) are within 1.5x of materialized rows when
+  the view's rows form long runs (50% and 90% contiguous); spread rows cost one random
+  read each, 2.3–14x slower.
+- Filter at version (the view's filter over its input at the pinned version, nothing
+  stored per row) matches materialized rows for contiguous rows and is 1.4x slower at 90%
+  spread; it is 3–7.5x slower for sparse spread rows.
+- The 10% contiguous view has 2 fragments, so its materialized scan runs with less
+  parallelism than the larger views.
+- Cold reads were not measured; random reads from disk widen the gap for spread rows.
 
 Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
 process, the receiver decoding every body; same machine as above). "After" ran with other
@@ -268,6 +275,6 @@ gets one column patch per node instead of one. The coordinator still writes ever
 - **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
   the 200k target was met idle before and is not re-measured idle.
 - The coordinator's CPU at 10 commits/s has no bench yet.
-- **Stored views as row references** (design §8) read 2.8–19x slower than materialized
-  rows when the view's rows are spread through its input (`views` bench above), so stored
-  views stay materialized.
+- **Stored views as row references** (design §8) read 2.3–14x slower than materialized
+  rows when the view's rows are spread through its input (`views` bench above). Stored
+  views are materialized; references are not implemented.
