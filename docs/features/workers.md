@@ -197,6 +197,22 @@ Rust serving the per-row op `double`.
   yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
   and its node runtime starts it again.
+- A streaming call whose worker process dies fails that attempt; it resumes like any failed
+  attempt (`resume=`). A `by=` bucket's next attempt runs on the next process.
+
+## Blobs
+
+- A worker's file goes into its node's disk cache, and the node uploads it in the
+  background. Uploads in flight are bounded (`UPLOAD_BYTES`), so a slow store blocks the
+  producer.
+- A node writes a commit log, or replies to a peer's batch, only after its uploads are in
+  the object store: a commit is never durable before the blobs it names (design §7).
+- A node resolves a hash for its worker from its disk cache, then from the peers that sent
+  it batches of that project or answered its batches, then from the object store. A peer
+  serves only its disk cache, and only blobs of the projects the asking node serves.
+- A local-directory store has no upload and no peer fetch: the store file is the path.
+- `fg server --store s3://…` and `gs://…` take credentials and endpoint from the
+  environment (`AWS_*`, `GOOGLE_*`).
 
 ## Tests
 
@@ -209,7 +225,5 @@ workers write.
 
 ## Not implemented
 
-- Host policies (`fg node --policy`), tokens and project isolation on shared clusters.
-- Fetching blobs from peers before they are durable in the store.
 - Workers in other languages for shapes other than 1→1.
 - Generator calls and stream feeds on another machine than the job's home node.

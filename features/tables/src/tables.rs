@@ -181,6 +181,26 @@ impl Tables {
         Ok(ds.tags().get_version(tag).await.ok())
     }
 
+    /// Every version of `table` with the tags (job and call ids) on it, oldest first.
+    pub async fn history(&self, table: &str) -> Result<Vec<(u64, Vec<String>)>> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(Vec::new());
+        };
+        let mut tags: HashMap<u64, Vec<String>> = HashMap::new();
+        for (name, t) in ds.tags().list().await.map_err(lerr)? {
+            tags.entry(t.version).or_default().push(name);
+        }
+        let mut out: Vec<(u64, Vec<String>)> = ds
+            .versions()
+            .await
+            .map_err(lerr)?
+            .into_iter()
+            .map(|v| (v.version, tags.remove(&v.version).unwrap_or_default()))
+            .collect();
+        out.sort_by_key(|(v, _)| *v);
+        Ok(out)
+    }
+
     /// Tag `version` with a job or call id (the reading contract: `lance.dataset(path,
     /// version="<job id>")`). Re-tagging the same id moves it.
     pub async fn tag(&self, table: &str, tag: &str, version: u64) -> Result<()> {

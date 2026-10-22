@@ -803,3 +803,199 @@ def test_a_docker_env_runs_unpacked_in_process_mode(cluster, monkeypatch):
     assert v.startswith("3.13.") and not v.startswith(f"{sys.version_info[0]}.{sys.version_info[1]}.")
     with pytest.raises(ValueError, match="sha256"):
         p.worker("bad", ops=[op], env="docker://python:3.13-slim")
+
+
+def test_a_saturated_local_worker_overflows_to_a_remote_one(cluster, monkeypatch, module, counter):
+    cluster.node("a", ["a"])
+    cluster.node("b", ["b"])
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        import time
+        def slow(x: int) -> int:
+            note("slow", x)
+            time.sleep(0.003)
+            return x
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(3000)])
+    slow = fg.op(m.slow)
+    t["y"] = slow(t.x)
+    p.worker("w", ops=[slow], count=2)  # one process on each node
+    # limit= keeps the job whole on one home node, so rows start on that machine; three
+    # 1024-row batches are in flight at once, more than the local process takes.
+    job = p.run(t.y, limit=3000).wait(180)
+    assert job.status == "succeeded", job._error
+    hosts = [e["host"] for e in counter() if e["op"] == "slow"]
+    assert len(hosts) == 3000
+    first = hosts[0]
+    assert set(hosts) == {"a", "b"}, "the saturated local worker overflowed to the other machine"
+    assert hosts.count(first) >= 1000, "same machine first"
+
+
+DEDUP = """
+import json, os, time
+from dataclasses import dataclass, field
+from typing import Iterable, Iterator
+
+
+@dataclass
+class Seen:
+    keys: list = field(default_factory=list)
+
+
+def note(**kv):
+    with open({ec!r}, "a") as f:
+        f.write(json.dumps(kv) + "\\n")
+
+
+def dedup(rows: Iterable[dict], seen: Seen) -> Iterator[object]:
+    keys = set(seen.keys)
+    note(start=len(keys), pid=os.getpid())
+    for i, r in enumerate(rows):
+        note(row=r["id"], key=r["k"], pid=os.getpid())
+        time.sleep({pause})
+        if r["k"] not in keys:
+            keys.add(r["k"])
+            yield {{"id": r["k"], "first": r["id"]}}
+        if i % 3 == 2:
+            yield Seen(sorted(keys))
+"""
+
+
+def run_dedup(p, m):
+    t = p.table("events", [{"id": f"e{i:03d}", "k": f"k{i % 8}"} for i in range(240)])
+    dedup = fg.op(m.dedup, by="k", resume="seen", retries=5)
+    out = dedup(t, seen=m.Seen())
+    firsts = p.table("firsts", out.of(dict))
+    p.worker("dedup", ops=[dedup], count=3)
+    return p.run(out, firsts)
+
+
+def test_by_buckets_move_with_their_state_when_a_process_dies(cluster, monkeypatch, module, counter):
+    cluster.node("a")
+    m = module(DEDUP.format(ec=str(counter.path), pause=0.03))
+    p = cluster.project(monkeypatch)
+    job = run_dedup(p, m)
+    wait_for(lambda: len({e["pid"] for e in counter() if "row" in e}) == 3, what="three processes")
+    wait_for(lambda: len([e for e in counter() if "row" in e]) > 60, what="a quarter of the rows")
+    victim = [e for e in counter() if "row" in e][-1]["pid"]  # running a bucket right now
+    os.kill(victim, signal.SIGKILL)
+    assert job.wait(240).status == "succeeded", job._error
+    seen = counter()
+    keys_of = {}
+    for e in seen:
+        if "row" in e:
+            keys_of.setdefault(e["key"], set()).add(e["pid"])
+    moved = [k for k, pids in keys_of.items() if victim in pids and len(pids) > 1]
+    assert moved, "the killed process's buckets went on in other processes"
+    restarts = [e for e in seen if "start" in e and e["pid"] != victim and e["start"] > 0]
+    assert restarts, "a moved bucket resumed from its last yielded state"
+    got = sorted((r["_id"], r["first"]) for r in rows(p, "SELECT _id, first FROM firsts"))
+
+    # The same pipeline without a failure, in a fresh store.
+    ref = fg.project("ref", store=str(cluster.tmp / "ref"))
+    assert run_dedup(ref, m).wait(240).status == "succeeded"
+    want = sorted((r["_id"], r["first"]) for r in rows(ref, "SELECT _id, first FROM firsts"))
+    assert got == want and len(got) == 8
+
+
+def test_by_keys_do_not_depend_on_count(p, module, counter):
+    m = module(DEDUP.format(ec=str(counter.path), pause=0))
+    t = p.table("events", [{"id": f"e{i:03d}", "k": f"k{i % 40}"} for i in range(240)])
+    for count in (2, 3):
+        dedup = fg.op(m.dedup, by="k", resume="seen")
+        out = dedup(t, seen=m.Seen())
+        p.table("firsts", out.of(dict))
+        p.worker("dedup", ops=[dedup], count=count)
+        assert p.run(out).wait(120).status == "succeeded"
+    runs = [e for e in counter() if "row" in e]
+    assert len(runs) == 240, "a new count moved buckets but recomputed nothing"
+
+
+@pytest.fixture
+def s3_store(monkeypatch):
+    """A moto S3 server and a bucket; every process of the test reaches it through AWS env."""
+    moto_server = pytest.importorskip("moto.server")
+    import boto3
+
+    server = moto_server.ThreadedMotoServer(port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    env = {
+        "AWS_ACCESS_KEY_ID": "fg",
+        "AWS_SECRET_ACCESS_KEY": "fg",
+        "AWS_ENDPOINT_URL": f"http://{host}:{port}",
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    s3 = boto3.client("s3", endpoint_url=env["AWS_ENDPOINT_URL"], region_name="us-east-1")
+    s3.create_bucket(Bucket="fgblobs")
+    yield s3
+    server.stop()
+
+
+def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
+    tmp_path, monkeypatch, module, counter, s3_store
+):
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        a = c.node("a", ["a"], FG_LOG="fg_workers=info")
+        b = c.node("b", ["b"], FG_LOG="fg_workers=info")
+        m = module(
+            f"""
+            import json, os, pathlib, tempfile
+
+            def note(**kv):
+                with open({str(counter.path)!r}, "a") as f:
+                    f.write(json.dumps(kv) + "\\n")
+
+            def make(x: int) -> pathlib.Path:
+                f = pathlib.Path(tempfile.mkdtemp()) / f"{{x}}.bin"
+                f.write_bytes(bytes([x]) * 4096)
+                return f
+
+            def size(f: pathlib.Path) -> int:
+                note(host=os.environ.get("FG_HOST_ID"), path=str(f))
+                return f.stat().st_size
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
+        make, size = fg.op(m.make), fg.op(m.size)
+        t["f"] = make(t.x)
+        t["n"] = size(t.f)
+        p.worker("wa", ops=[make], hosts="a")
+        p.worker("wb", ops=[size], hosts="b")
+        job = p.run(t.f, t.n).wait(120)
+        assert job.status == "succeeded", job._error
+        assert [r["n"] for r in rows(p, "SELECT n FROM nums ORDER BY _pos")] == [4096] * 6
+        assert {e["host"] for e in counter()} == {"b"}
+        hashes = [r["f"] for r in rows(p, "SELECT f FROM nums")]
+
+        def fetched(lines, source):
+            return {h for h in hashes for ln in lines if source in ln and h in ln}
+
+        assert fetched(b.lines, "blob from the peer that announced it") == set(hashes)
+        assert not fetched(b.lines, "blob from the object store"), "nothing from the store"
+        # Each commit waited for its blobs: all six are in the object store now.
+        keys = s3_store.list_objects_v2(Bucket="fgblobs", Prefix="root/")["Contents"]
+        assert all(any(k["Key"].endswith(f"/blobs/{h}") for k in keys) for h in hashes)
+
+        # Node a is gone (a fresh machine takes its label) and node b's copies are evicted:
+        # b reads them from the store.
+        a.kill()
+        c.node("c", ["a"], FG_LOG="fg_workers=info")
+        for h in hashes:
+            for f in pathlib.Path(tmp_path).glob(f"node-b-*/**/{h}"):
+                f.unlink()
+        before = len(b.lines)
+        job = p.run(t.n, refresh=[size]).wait(120)
+        assert job.status == "succeeded", job._error
+        assert fetched(b.lines[before:], "blob from the object store") == set(hashes)
+    finally:
+        c.close()

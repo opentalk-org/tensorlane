@@ -97,8 +97,7 @@ pub struct StreamRequest {
     /// DDP rank and group size (1 without a group).
     pub rank: u32,
     pub ranks: u32,
-    /// The `by=` partition this call owns (0 without `by=`): process workers run partition
-    /// `p` on process `p`.
+    /// The process of a `by=` op's worker that runs this bucket's call (0 without `by=`).
     pub partition: u32,
 }
 

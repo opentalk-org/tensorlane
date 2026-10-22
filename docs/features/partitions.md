@@ -69,13 +69,35 @@ side).
 - Building a log, cells of rows the same log writes join those rows, and rows upserted into
   a table that had no version when the job was planned are appended when none of the
   job's work was handed out twice (they cannot exist yet).
+- Everything a node runtime commits goes through it: rows and cells of tables, cache
+  entries, set-based views (a `replace` of the whole view), and system records (`fg.calls`,
+  `fg.errors`, `fg.logs`). System records do not wait for their log, except at the end of
+  a run, which waits until they are in Lance.
 - Test mode keeps committing to Lance directly.
+
+## Reads before commits
+
+Rows of one table move through the per-row ops a node runtime runs on it in memory: a
+downstream op takes row r as soon as the op before it returns, before the log holding r
+is written (a commit interval later). Readers on other node runtimes and `p.sql` see rows
+once their log is built into Lance.
 
 ## Fencing
 
-An entry is refused when its job is no longer running, or when its generation is neither
-the job's lease generation nor that of a partition lease still running. Refused entries are
+An entry is refused when its job is no longer running (except the ended job's own system
+records), or when its generation is neither the job's lease generation nor that of a
+partition lease still running. Refused entries are
 never applied, so no row computed after a lease moved appears in any version.
+
+## Rebuilding the catalog
+
+`fg server` opening a project whose catalog has no tables while its store holds commit
+logs rebuilds the records from the store: one table per dataset (an op output when a log
+wrote it, else editable), each Lance version as a commit (with the job whose tag is on
+it), one job per job id in the logs (`succeeded` when it tagged an output, else
+`failed`), and the log index. `FOR VERSION AS OF '<job>'` then reads what it read before.
+Not rebuilt: view definitions, recipes, ops, calls and job inputs, which only the
+coordinator records.
 
 ## Coordinator restarts
 
@@ -85,10 +107,7 @@ dial it again; see `docs/features/workers.md` ("Failures").
 
 ## Not implemented
 
-- `by=` buckets (4096 movable buckets with per-bucket state): `by=` is hash mod `count`.
-- Blob packs, same-machine reads of rows not committed yet, and fetching blobs from the
-  peer that announced them.
-- Rebuilding the catalog from the logs on an empty catalog.
+- Blob packs.
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
   Rows new to a job's tables are appended, but cells of a column over an existing table
   cost one patch per node per fragment (`benches/README.md`, "Scale-out on one machine").

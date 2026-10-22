@@ -413,11 +413,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
             continue;
         }
         let o = index.op(op)?;
-        let partitions = if o.options.by.is_some() {
-            worker_count(index, op)
-        } else {
-            1
-        };
+        let by = o.options.by.is_some().then(|| worker_count(index, op));
         let NodeKind::Call { args, .. } = &node.kind else {
             unreachable!()
         };
@@ -437,7 +433,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
                 call_key: ids.node(id),
                 base: *key_base,
                 ranks: ranks(index, node),
-                partitions,
+                by,
                 streams,
             },
         );

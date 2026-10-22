@@ -259,10 +259,11 @@ class _Calls:
                 break
         with self.lock:
             self.queues.pop(call, None)
+        # Requests queued behind the call's end (a close after its last chunk) still get
+        # their answer: the node waits for it.
         while not q.empty():
-            seq, max_rows = q.get_nowait()
-            if max_rows == 0:
-                self._closed(call, seq)
+            seq, _ = q.get_nowait()
+            self._closed(call, seq)
 
 
 def main() -> None:

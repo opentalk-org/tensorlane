@@ -494,7 +494,8 @@ def test_by_routes_each_key_to_one_call(p):
     job = p.run(run, admitted).wait()
     assert job.status == "succeeded", job._error
     calls = rows(p, "SELECT id FROM fg.calls WHERE op = 'budget' AND status = 'succeeded'")
-    assert len(calls) == 3
+    speakers = {r["speaker"] for r in rows(p, "SELECT DISTINCT speaker FROM utts")}
+    assert 1 < len(calls) <= len(speakers), "one call per bucket that has rows"
     got = rows(p, "SELECT speaker, _call, _pos FROM admitted ORDER BY _pos")
     owner = {}
     for r in got:
@@ -953,3 +954,54 @@ def test_a_slow_first_row_spills_the_reorder_buffer_in_bounded_memory(tmp_path):
                 assert spilled == [True], "the rows waiting for row 0 spilled"
         extra = peak["slow"] - peak["fast"]
         assert extra < 96 << 20, f"{n} rows: holding back {n // 1000} MB cost {extra >> 20} MB more memory"
+
+
+def test_a_call_that_reads_a_few_rows_gets_at_most_one_window_more(p):
+    def first_five(rows: Iterable[dict]) -> int:
+        total = 0
+        for i, r in enumerate(rows):
+            total += r["x"]
+            if i == 4:
+                return total
+
+    t = numbered(p, "t", 50_000)
+    head = fg.op(first_five)(t)
+    job = p.run(head).wait()
+    assert job.status == "succeeded"
+    assert p.get(head) == sum(range(5))
+    sent = rows(p, "SELECT rows_in FROM fg.calls WHERE job = ? AND status = 'succeeded'", [job.id])
+    # The node sends rows a window (8192) at a time, as the function asks for them.
+    assert len(sent) == 1 and 5 <= sent[0]["rows_in"] <= 8192, sent
+
+
+def test_a_follow_job_rewinds_only_the_bucket_whose_row_was_edited(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 40)
+    dedup = fg.op(make_dedup(log), name="dedup", by="key", resume="seen")
+    p.worker("dedup", ops=[dedup], count=2)
+    run = dedup(t)
+    unique = p.table("unique", run.of(dict))
+    job = p.run(t, run, unique, follow=True)
+    try:
+        wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
+        log.unlink()
+        t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        again = reads(log)
+        assert 25 in again and len(again) < 39, "only the edited row's bucket reads again"
+        t.append([{"id": "r040", "x": 40, "key": "k20"}])
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
+        assert job.status == "running", job._error
+        assert not rows(p, "SELECT message FROM fg.errors"), "no process died for the rewind"
+        live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+    p2 = fg.project("fresh", store=str(tmp_path / "fresh"))
+    t2 = keyed(p2, 41)
+    t2.delete("r024")
+    run2 = fg.op(make_dedup(tmp_path / "fresh.txt"), name="dedup", resume="seen")(t2)
+    unique2 = p2.table("unique", run2.of(dict))
+    p2.run(run2, unique2).wait()
+    assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")

@@ -458,6 +458,10 @@ impl Inner {
                 _ => false,
             };
             self.release(&exec);
+            if let (Ok(_), Exec::Remote { placement, .. }) = (&r, &exec) {
+                // Its reply names blobs that peer made: fetch them from it first.
+                self.node.announced(&self.job.project, &placement.host);
+            }
             match r {
                 Ok((f, logs)) => return Ok((f, logs, worker)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -799,18 +803,11 @@ impl Inner {
     /// Where a call that reads streams runs: DDP rank `r` and `by=` partition `p` on
     /// process `r` / `p` of the op's worker, other calls on any process of this node.
     fn stream_target(&self, req: &StreamRequest) -> Result<Target> {
-        let parts = self
-            .job
-            .plan
-            .calls
-            .get(&req.node)
-            .map_or(1, |c| c.partitions);
-        let index = if req.ranks > 1 {
-            req.rank
-        } else if parts > 1 {
-            req.partition
-        } else {
-            return Ok(Target::Local);
+        let by = self.job.plan.calls.get(&req.node).and_then(|c| c.by);
+        let index = match by {
+            _ if req.ranks > 1 => req.rank,
+            Some(processes) if processes > 1 => req.partition,
+            _ => return Ok(Target::Local),
         };
         let worker = self
             .job
@@ -825,7 +822,7 @@ impl Inner {
             .filter(|p| p.worker == worker)
             .map(|p| p.count)
             .sum();
-        let need = req.ranks.max(parts);
+        let need = req.ranks.max(by.unwrap_or(1));
         if total < need {
             return Err(Error::Planning(format!(
                 "op {:?} runs {need} calls at once (ranks or by= partitions), but worker {worker:?} has {total} processes",

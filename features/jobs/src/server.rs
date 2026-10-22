@@ -1325,8 +1325,13 @@ impl Server {
                 let results = host
                     .compact_log(
                         arg_str(args, "path")?,
-                        |job, generation| {
+                        |job, table, generation| {
+                            // An ended job's own system records (its last calls and logs)
+                            // may arrive after its end; its outputs may not.
                             if !self.jobs.lock().unwrap().contains_key(job) {
+                                if table.starts_with("fg.") {
+                                    return Ok(());
+                                }
                                 return Err(Error::PermissionDenied(format!(
                                     "lease generation {generation} of {job}: the job has ended"
                                 )));

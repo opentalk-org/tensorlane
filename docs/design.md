@@ -609,8 +609,10 @@ changes only how v1 is laid out across machines, never what a user sees.
     row as it finishes, so a crash repeats at most the rows in flight.
 - **Cache probe** is a merge of input rows against cache entries in position order; nothing
   is loaded into a hash table.
-- **`by=` routing** is hash(key) mod `count`; state is per process. Changing `count` of a
-  `by=` op recomputes it from scratch (cost, not result).
+- **`by=` routing.** Keys hash to 4096 fixed buckets. Each bucket is one call with its own
+  state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
+  another process with its state from its last yield. Changing `count` moves buckets and
+  recomputes nothing. A single hot key is still one process.
 
 **Deployment modes.** A machine's node runtime launches workers in one of three modes
 (`fg node --runtime …`); a cluster can mix them, and pipeline code never changes:
@@ -644,8 +646,6 @@ changes only how v1 is laid out across machines, never what a user sees.
   stale ones, and readers find logs only through the coordinator.
 - **Blob packs.** Small blobs are packed into one file per commit and partition.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
-- **`by=` buckets.** Keys hash to 4096 fixed buckets with per-bucket state, so a bucket can
-  move to another process. A single hot key is still one process.
 - **Coordinator outage.** Lease clocks pause while it is down; logs are self-describing, so
   it can rebuild its records from them.
 

@@ -55,10 +55,9 @@ pub(crate) struct Param {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Select {
     All,
-    /// `by=`: rows whose key hashes to this process.
+    /// `by=`: rows whose key hashes to this bucket.
     Bucket {
         index: u32,
-        count: u32,
     },
     /// A DDP rank: raw rows `i` with `i % ranks == rank`, in complete groups only.
     Rank {
@@ -67,8 +66,19 @@ pub(crate) enum Select {
     },
 }
 
+/// A bucket's rows of a first pass, handed over by its op's shared reader (`by=`), each
+/// batch with the source rows the reader had read through it.
+pub(crate) type Pushed = tokio::sync::mpsc::Receiver<(u64, RecordBatch)>;
+
+/// The `by=` bucket of a row from the hash of its key.
+pub(crate) fn bucket_of(h: &fg_core::Key) -> u32 {
+    (u64::from_le_bytes(h.0[..8].try_into().unwrap()) % fg_protocol::BY_BUCKETS as u64) as u32
+}
+
 enum Reader {
     Log(Arc<LiveLog>),
+    /// Already this call's rows, shaped.
+    Pushed(Pushed),
     Query(SendableRecordBatchStream),
     Empty,
 }
@@ -82,6 +92,8 @@ struct Pass {
     reader: Option<Reader>,
     /// For DDP over a fixed version: raw rows in complete groups.
     raw_limit: Option<u64>,
+    /// A pushed batch's source position: where `raw` stands after it.
+    pushed_raw: Option<u64>,
 }
 
 /// (parameter, pass number).
@@ -103,6 +115,8 @@ pub(crate) struct CallFeed {
     raw: std::sync::Mutex<HashMap<PassKey, u64>>,
     /// Set when the call is being replaced: every read, waiting or later, ends its pass.
     cancelled: tokio::sync::watch::Sender<bool>,
+    /// The first pass's rows, when a shared reader sends them.
+    pushed: std::sync::Mutex<Option<Pushed>>,
 }
 
 impl CallFeed {
@@ -123,7 +137,14 @@ impl CallFeed {
             info: Default::default(),
             raw: Default::default(),
             cancelled: tokio::sync::watch::Sender::new(false),
+            pushed: Default::default(),
         }
+    }
+
+    /// Read the first pass from a shared reader instead of the source (one stream only).
+    pub fn pushed(self, rows: Pushed) -> CallFeed {
+        *self.pushed.lock().unwrap() = Some(rows);
+        self
     }
 
     fn param(&self, name: &str) -> Result<&Param> {
@@ -194,6 +215,21 @@ impl CallFeed {
         self.cancelled.send_replace(true);
     }
 
+    /// Whether edited rows are this call's: a `by=` bucket sees only rows whose key hashes
+    /// to it (before or after the edit), every other call sees all rows.
+    pub fn touches(&self, rows: &[RecordBatch]) -> bool {
+        let Select::Bucket { index } = self.select else {
+            return true;
+        };
+        let by = self.by.as_deref().unwrap_or_default();
+        rows.iter().any(|b| {
+            let (keys, _) = extract(b, by, &[]);
+            hash_row_values(&[keys], b.num_rows())
+                .iter()
+                .any(|h| bucket_of(h) == index)
+        })
+    }
+
     /// Raw rows the first pass over `param` has read from its source so far.
     pub fn raw_read(&self, param: &str) -> u64 {
         let raw = self.raw.lock().unwrap();
@@ -204,7 +240,7 @@ impl CallFeed {
     /// as it reads now: where a call reading that pass sees an edit at raw offset `raw`.
     pub async fn selected_before(&self, param: &str, raw: u64) -> Result<u64> {
         let p = self.param(param)?.clone();
-        let mut st = self.open(&p, 0).await?;
+        let mut st = self.open(&p, 0, false).await?;
         let mut selected = 0u64;
         while st.raw < raw {
             let start = st.raw;
@@ -213,7 +249,7 @@ impl CallFeed {
             };
             st.raw += b.num_rows() as u64;
             let b = b.slice(0, b.num_rows().min((raw - start) as usize));
-            let mask = self.selection(start, &b)?;
+            let mask = self.selection(start, &b, false)?;
             selected += mask.true_count() as u64;
         }
         Ok(selected)
@@ -227,8 +263,14 @@ impl CallFeed {
             .unwrap_or(0)
     }
 
-    async fn open(&self, p: &Param, pass: u64) -> Result<Pass> {
+    async fn open(&self, p: &Param, pass: u64, take_pushed: bool) -> Result<Pass> {
+        let pushed = if pass == 0 && take_pushed {
+            self.pushed.lock().unwrap().take()
+        } else {
+            None
+        };
         let (version, reader) = match &p.source {
+            _ if let Some(rows) = pushed => (None, Reader::Pushed(rows)),
             Source::Live { log, stored, .. } if pass == 0 || !*stored => {
                 (None, Reader::Log(log.clone()))
             }
@@ -254,6 +296,7 @@ impl CallFeed {
             complete: false,
             reader: Some(reader),
             raw_limit,
+            pushed_raw: None,
         })
     }
 
@@ -299,6 +342,10 @@ impl CallFeed {
             }
             let batch = match pass.reader.as_mut().expect("open pass") {
                 Reader::Empty => None,
+                Reader::Pushed(rows) => rows.recv().await.map(|(raw, b)| {
+                    pass.pushed_raw = Some(raw);
+                    b
+                }),
                 Reader::Log(log) => {
                     if let Select::Rank { ranks, .. } = self.select {
                         // Only complete groups: every rank gets the same number of rows.
@@ -332,7 +379,7 @@ impl CallFeed {
         }
     }
 
-    fn selection(&self, raw_start: u64, b: &RecordBatch) -> Result<BooleanArray> {
+    fn selection(&self, raw_start: u64, b: &RecordBatch, pushed: bool) -> Result<BooleanArray> {
         let n = b.num_rows();
         let ids = strings(b, "_id");
         let mut keep: Vec<bool> = ids
@@ -346,13 +393,13 @@ impl CallFeed {
                     *k &= (raw_start + i as u64) % ranks as u64 == rank as u64;
                 }
             }
-            Select::Bucket { index, count } => {
+            Select::Bucket { .. } if pushed => {}
+            Select::Bucket { index, .. } => {
                 let by = self.by.as_deref().unwrap_or_default();
                 let (keys, _) = extract(b, by, &[]);
                 let hashes = hash_row_values(&[keys], n);
                 for (k, h) in keep.iter_mut().zip(hashes) {
-                    let bucket = u64::from_le_bytes(h.0[..8].try_into().unwrap()) % count as u64;
-                    *k &= bucket == index as u64;
+                    *k &= bucket_of(&h) == index;
                 }
             }
         }
@@ -422,7 +469,7 @@ impl CallFeed {
             .clone();
         let mut slot = slot.lock().await;
         if slot.is_none() {
-            *slot = Some(self.open(&p, pass).await?);
+            *slot = Some(self.open(&p, pass, true).await?);
         }
         let st = slot.as_mut().unwrap();
         let r = self.read_pass(&p, pass, offset, st).await;
@@ -445,7 +492,7 @@ impl CallFeed {
             if offset < st.selected {
                 // A resumed or repeated read: start the pass over and skip.
                 let version = st.version;
-                let mut fresh = self.open(p, pass).await?;
+                let mut fresh = self.open(p, pass, false).await?;
                 if version.is_some() {
                     fresh.version = version;
                 }
@@ -457,8 +504,9 @@ impl CallFeed {
                     st.complete = true;
                     return Ok(None);
                 };
-                st.raw += b.num_rows() as u64;
-                let mask = self.selection(raw_start, &b)?;
+                st.raw = st.pushed_raw.take().unwrap_or(st.raw + b.num_rows() as u64);
+                let pushed = matches!(st.reader, Some(Reader::Pushed(_)));
+                let mask = self.selection(raw_start, &b, pushed)?;
                 let b = filter_record_batch(&b, &mask).map_err(Error::storage)?;
                 if b.num_rows() == 0 {
                     continue;

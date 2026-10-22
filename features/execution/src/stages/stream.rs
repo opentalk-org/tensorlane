@@ -18,10 +18,11 @@ use arrow::array::{
 };
 use arrow::datatypes::{DataType, Schema};
 use arrow_ipc::reader::StreamReader;
+use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
-    ArgValue, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
+    ArgValue, BY_BUCKETS, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
 };
 use fg_sql::{Params, Snapshot};
 use fg_streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
@@ -30,15 +31,15 @@ use fg_tables::{KEY_COLUMN, cursor_type};
 use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
-use super::feed::{CallFeed, Param, Select, Source, prefix};
+use super::feed::{CallFeed, Param, Pushed, Select, Source, bucket_of, prefix};
 use super::source::ipc_bytes;
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Sender};
 use crate::runtime::Ctx;
-use crate::util::{quote, set_column, strings};
-use crate::worker::{StreamCall, StreamChunk, StreamRequest, StreamStart};
+use crate::util::{extract, quote, set_column, strings};
+use crate::worker::{StreamCall, StreamChunk, StreamFeed, StreamRequest, StreamStart};
 
 pub const CURSOR: &str = "__fg_cursor";
 
@@ -163,6 +164,34 @@ fn derive(key: Key, partition: u32, partitions: u32) -> Key {
     h.finish()
 }
 
+/// Rows of a batch grouped by their `by=` bucket, in table order within each bucket.
+fn split_by_bucket(batch: &RecordBatch, by: &str) -> Result<Vec<(u32, RecordBatch)>> {
+    let (keys, _) = extract(batch, by, &[]);
+    let mut groups: std::collections::BTreeMap<u32, Vec<u32>> = Default::default();
+    for (i, h) in hash_row_values(&[keys], batch.num_rows())
+        .into_iter()
+        .enumerate()
+    {
+        groups.entry(bucket_of(&h)).or_default().push(i as u32);
+    }
+    groups
+        .into_iter()
+        .map(|(b, idx)| {
+            let idx = arrow::array::UInt32Array::from(idx);
+            let cols = batch
+                .columns()
+                .iter()
+                .map(|c| arrow::compute::take(c, &idx, None))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Error::storage)?;
+            Ok((
+                b,
+                RecordBatch::try_new(batch.schema(), cols).map_err(Error::storage)?,
+            ))
+        })
+        .collect()
+}
+
 /// Where a call starts.
 enum Start {
     Fresh,
@@ -198,7 +227,8 @@ enum Attempt {
 enum Next {
     Chunk(StreamChunk, bool),
     End,
-    Edited,
+    /// A live input changed where this call read it: where to rewind to.
+    Edited(Vec<(String, u64)>),
 }
 
 /// A live input changed under a running call: the `(parameter, offset)` it must rewind to,
@@ -209,11 +239,12 @@ async fn rewind_limits(
 ) -> Result<Vec<(String, u64)>> {
     let mut limits = Vec::new();
     for (param, log, rx, epoch) in live.iter_mut() {
-        let Some(raw) = log.changed_since(*epoch) else {
+        let Some(changed) = log.changed_since(*epoch) else {
             continue;
         };
         *epoch = *rx.borrow_and_update();
-        if raw < feed.raw_read(param) {
+        let raw = changed.first;
+        if raw < feed.raw_read(param) && feed.touches(&changed.rows) {
             limits.push((param.clone(), feed.selected_before(param, raw).await?));
         }
     }
@@ -300,29 +331,12 @@ impl StreamStage {
         out: Option<Sender>,
     ) -> Result<()> {
         let values = resolve_values(&ctx, &self.node).await?;
-        let parts = self.plan.partitions.max(1);
         let this = Arc::new(self);
-        let mut set: JoinSet<Result<()>> = JoinSet::new();
-        for p in 0..parts {
-            let (this, ctx, logs, values, out) = (
-                this.clone(),
-                ctx.clone(),
-                logs.clone(),
-                values.clone(),
-                out.clone(),
-            );
-            set.spawn(async move { this.partition(&ctx, p, &logs, values, out).await });
+        let first = match this.plan.by {
+            None => this.partition(&ctx, 0, &logs, values, out, None).await,
+            Some(_) => this.buckets(&ctx, &logs, values, out).await,
         }
-        drop(out);
-        let mut first = None;
-        while let Some(r) = set.join_next().await {
-            if let Err(e) = r.map_err(Error::worker).and_then(|r| r)
-                && first.is_none()
-            {
-                first = Some(e);
-                set.abort_all();
-            }
-        }
+        .err();
         if let Some(t) = &this.table {
             if ctx.has_sink(t) {
                 ctx.sink(t).flush().await?;
@@ -338,12 +352,153 @@ impl StreamStage {
         }
     }
 
-    fn select(&self, partition: u32, rank: u32) -> Select {
-        if self.plan.partitions > 1 {
-            Select::Bucket {
-                index: partition,
-                count: self.plan.partitions,
+    /// A `by=` op: one call per bucket that has rows now or output from earlier runs. One
+    /// reader reads the first stream's first pass once and hands each bucket its rows.
+    async fn buckets(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        values: Option<RecordBatch>,
+        out: Option<Sender>,
+    ) -> Result<()> {
+        let by = self.op.options.by.clone().expect("a by= op");
+        let params = self.sources(ctx, logs);
+        let first = params
+            .first()
+            .cloned()
+            .ok_or_else(|| Error::Planning(format!("op {:?}: by= needs a stream", self.op.name)))?;
+        if first.column.is_some() {
+            return Err(Error::Planning(format!(
+                "op {:?}: by= routes whole rows, so its stream takes a Table, not a Column",
+                self.op.name
+            )));
+        }
+        let mut set: JoinSet<Result<()>> = JoinSet::new();
+        let mut senders: HashMap<u32, tokio::sync::mpsc::Sender<(u64, RecordBatch)>> =
+            HashMap::new();
+        let open = |b: u32, set: &mut JoinSet<Result<()>>| {
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (this, ctx, logs, values, out) = (
+                self.clone(),
+                ctx.clone(),
+                logs.clone(),
+                values.clone(),
+                out.clone(),
+            );
+            set.spawn(async move { this.partition(&ctx, b, &logs, values, out, Some(rx)).await });
+            tx
+        };
+        // A bucket with earlier output runs even without rows: they may have been deleted.
+        for b in self.output_buckets(ctx).await? {
+            senders.insert(b, open(b, &mut set));
+        }
+        let reader = CallFeed::new(
+            ctx.clone(),
+            vec![first.clone()],
+            Select::All,
+            None,
+            HashSet::new(),
+        );
+        let mut offset = 0u64;
+        // A live input can be rewritten under the reader (edits during the job): it goes on
+        // after the last row it read, wherever that row is now.
+        let live = match &first.source {
+            Source::Live { log, .. } => Some(log.clone()),
+            Source::Fixed { .. } => None,
+        };
+        let mut epochs = live.as_ref().map(|l| l.epochs());
+        let mut last_pos: Option<Vec<u64>> = None;
+        let read = async {
+            loop {
+                let next = reader.read(&first.name, 0, offset);
+                let batch = match (epochs.as_mut(), &live) {
+                    (Some(rx), Some(log)) => tokio::select! {
+                        b = next => b?,
+                        _ = rx.changed() => {
+                            offset = match &last_pos {
+                                Some(p) => log.rows_through(p)?,
+                                None => 0,
+                            };
+                            continue;
+                        }
+                    },
+                    _ => next.await?,
+                };
+                let Some(batch) = batch else { break };
+                offset += batch.num_rows() as u64;
+                if let Some(log) = &live {
+                    last_pos = log.pos_at(offset - 1)?;
+                }
+                for (b, rows) in split_by_bucket(&batch, &by)? {
+                    let tx = match senders.get(&b) {
+                        Some(tx) => tx.clone(),
+                        None => senders
+                            .entry(b)
+                            .or_insert_with(|| open(b, &mut set))
+                            .clone(),
+                    };
+                    // A bucket whose call is a hit, or was replaced, does not read its rows.
+                    let _ = tx.send((offset, rows)).await;
+                }
+                if let Some(r) = set.try_join_next() {
+                    r.map_err(Error::worker)??;
+                }
             }
+            Ok::<_, Error>(())
+        };
+        let read = read.await;
+        drop(senders);
+        let mut first_err = read.err();
+        while let Some(r) = set.join_next().await {
+            if let Err(e) = r.map_err(Error::worker).and_then(|r| r)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+                set.abort_all();
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Buckets of a `by=` op's output table from earlier runs.
+    async fn output_buckets(&self, ctx: &Ctx) -> Result<Vec<u32>> {
+        let Some(t) = &self.table else {
+            return Ok(Vec::new());
+        };
+        if !self.stored() || ctx.tables.latest(t).await?.is_none() {
+            return Ok(Vec::new());
+        }
+        let sql = format!(
+            "SELECT DISTINCT array_element(_pos, 1) AS b FROM \"{}\"",
+            t.replace('"', "\"\"")
+        );
+        let batches: Vec<RecordBatch> = ctx
+            .sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)?;
+        let mut out = Vec::new();
+        for b in &batches {
+            let col =
+                arrow::compute::cast(b.column(0), &DataType::UInt64).map_err(Error::storage)?;
+            out.extend(
+                col.as_primitive::<arrow::datatypes::UInt64Type>()
+                    .iter()
+                    .flatten()
+                    .map(|v| v as u32),
+            );
+        }
+        Ok(out)
+    }
+
+    fn select(&self, partition: u32, rank: u32) -> Select {
+        if self.plan.by.is_some() {
+            Select::Bucket { index: partition }
         } else if self.plan.ranks > 1 {
             Select::Rank {
                 rank,
@@ -355,7 +510,7 @@ impl StreamStage {
     }
 
     fn prefix_pos(&self, partition: u32) -> Vec<u64> {
-        if self.plan.partitions > 1 {
+        if self.plan.by.is_some() {
             vec![partition as u64]
         } else {
             Vec::new()
@@ -369,8 +524,13 @@ impl StreamStage {
         logs: &HashMap<String, (Arc<LiveLog>, bool)>,
         values: Option<RecordBatch>,
         out: Option<Sender>,
+        pushed: Option<Pushed>,
     ) -> Result<()> {
-        let parts = self.plan.partitions.max(1);
+        let parts = if self.plan.by.is_some() {
+            BY_BUCKETS
+        } else {
+            1
+        };
         let key = derive(self.plan.call_key, p, parts);
         let base = derive(self.plan.base, p, parts);
         let cacheable = !self.in_loop && !ctx.refresh(&self.op.name);
@@ -413,7 +573,7 @@ impl StreamStage {
         {
             start = resume_from(r, Vec::new());
         }
-        self.run_call(ctx, p, key, base, logs, values, start, out)
+        self.run_call(ctx, p, key, base, logs, values, start, out, pushed)
             .await
     }
 
@@ -429,7 +589,7 @@ impl StreamStage {
         if ctx.tables.latest(t).await?.is_none() {
             return Ok(Vec::new());
         }
-        let filter = if self.plan.partitions > 1 {
+        let filter = if self.plan.by.is_some() {
             format!(" WHERE array_element(_pos, 1) = {p}")
         } else {
             String::new()
@@ -492,7 +652,7 @@ impl StreamStage {
             "array_element(_pos, {}) = {index}",
             self.prefix_pos(p).len() + 1
         );
-        if self.plan.partitions > 1 {
+        if self.plan.by.is_some() {
             cond.push_str(&format!(" AND array_element(_pos, 1) = {p}"));
         }
         let sql = format!("SELECT * FROM \"{}\" WHERE {cond}", t.replace('"', "\"\""));
@@ -608,6 +768,7 @@ impl StreamStage {
         values: Option<RecordBatch>,
         mut start: Start,
         out: Option<Sender>,
+        mut pushed: Option<Pushed>,
     ) -> Result<()> {
         let retries = self.op.options.retries;
         let mut skipped: HashSet<String> = match &start {
@@ -655,19 +816,26 @@ impl StreamStage {
             let feed_params = self.sources(ctx, logs);
             let feeds: Vec<Arc<CallFeed>> = (0..self.plan.ranks.max(1))
                 .map(|r| {
-                    Arc::new(CallFeed::new(
+                    let mut feed = CallFeed::new(
                         ctx.clone(),
                         feed_params.clone(),
                         self.select(p, r),
                         self.op.options.by.clone(),
                         skipped.clone(),
-                    ))
+                    );
+                    // Only a first attempt reads the shared reader's rows; a retry reads its
+                    // bucket again from the start.
+                    if let Some(rows) = pushed.take() {
+                        feed = feed.pushed(rows);
+                    }
+                    Arc::new(feed)
                 })
                 .collect();
             let outcome = self
                 .attempt(
                     ctx,
                     p,
+                    attempt,
                     &call_id,
                     &feeds,
                     values.clone(),
@@ -923,6 +1091,7 @@ impl StreamStage {
         &self,
         ctx: &Arc<Ctx>,
         p: u32,
+        attempt: u32,
         call_id: &str,
         feeds: &[Arc<CallFeed>],
         values: Option<RecordBatch>,
@@ -954,7 +1123,8 @@ impl StreamStage {
                     feed: feed.clone(),
                     rank: rank as u32,
                     ranks: feeds.len() as u32,
-                    partition: p,
+                    // A retried bucket moves on to the next process, with its own state.
+                    partition: self.plan.by.map_or(0, |n| (p + attempt - 1) % n.max(1)),
                 })
                 .await;
             let call = match started {
@@ -1025,12 +1195,20 @@ impl StreamStage {
         .collect();
         let outcome = loop {
             ctx.check_cancelled()?;
+            // Resolves only on an edit this call must rewind for: any other edit leaves the
+            // pending `next` running (a dropped `next` would leave the generator mid-step).
             let edited = async {
                 if live.is_empty() {
                     return std::future::pending().await;
                 }
-                let changes = live.iter_mut().map(|(_, _, rx, _)| Box::pin(rx.changed()));
-                let _ = futures::future::select_all(changes).await;
+                loop {
+                    let changes = live.iter_mut().map(|(_, _, rx, _)| Box::pin(rx.changed()));
+                    let _ = futures::future::select_all(changes).await;
+                    let limits = rewind_limits(&feeds[0], &mut live).await?;
+                    if !limits.is_empty() {
+                        return Ok::<_, Error>(limits);
+                    }
+                }
             };
             let next = async {
                 tokio::select! {
@@ -1039,7 +1217,7 @@ impl StreamStage {
                         None => Next::End,
                     }),
                     Some(c) = fail_rx.recv() => Ok(Next::Chunk(c, false)),
-                    () = edited => Ok(Next::Edited),
+                    r = edited => r.map(Next::Edited),
                 }
             };
             let next = match (timeout, feeds.len() > 1) {
@@ -1065,6 +1243,14 @@ impl StreamStage {
                         error: rank_died(&e).chunk.errors.remove(0),
                     };
                 }
+                // The call's process died: a failed attempt, resumed like any other (§3.5).
+                Err(e @ (Error::Protocol(_) | Error::Worker(_))) => {
+                    break Attempt::Failed {
+                        positions: positions.clone(),
+                        row: None,
+                        error: process_died(&e),
+                    };
+                }
                 r => r,
             };
             let (chunk, is_lead) = match next? {
@@ -1077,13 +1263,7 @@ impl StreamStage {
                         yields: next_index,
                     };
                 }
-                Next::Edited => {
-                    let limits = rewind_limits(&feeds[0], &mut live).await?;
-                    if !limits.is_empty() {
-                        break Attempt::Rewound { limits };
-                    }
-                    continue;
-                }
+                Next::Edited(limits) => break Attempt::Rewound { limits },
             };
             if let Some(ps) = &chunk.positions
                 && is_lead
@@ -1224,6 +1404,17 @@ fn resume_from(r: ResumeState, skipped: Vec<String>) -> Start {
 }
 
 /// The failure of a DDP rank whose process went away (killed, crashed).
+fn process_died(e: &Error) -> crate::worker::RowError {
+    crate::worker::RowError {
+        row: 0,
+        attempt: 1,
+        error_type: "WorkerDied".into(),
+        message: format!("the call's worker process died ({e})"),
+        traceback: String::new(),
+        out_of_memory: false,
+    }
+}
+
 fn rank_died(e: &Error) -> StreamChunk {
     StreamChunk {
         chunk: crate::worker::YieldChunk {

@@ -280,3 +280,97 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 300
     finally:
         c.close()
+
+
+def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypatch, module, counter):
+    # Commits wait 60 s; the second op must see each row long before that.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="60000")
+    try:
+        c.node("a")
+        m = module(
+            f"""
+            import json, time
+
+            def note(what, x):
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"op": what, "x": x, "t": time.time()}}) + "\\n")
+
+            def first(x: int) -> int:
+                note("first", x)
+                return x + 1
+
+            def second(y: int) -> int:
+                note("second", y)
+                return y * 10
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["y"] = fg.op(m.first)(t.x)
+        t["z"] = fg.op(m.second)(t.y)
+        start = time.time()
+        assert p.run(t.y, t.z).wait(120).status == "succeeded"
+        ec = counter()
+        done_first = {e["x"]: e["t"] for e in ec if e["op"] == "first"}
+        done_second = {e["x"] - 1: e["t"] for e in ec if e["op"] == "second"}
+        lags = [done_second[x] - done_first[x] for x in done_first]
+        assert max(lags) < 5, max(lags)
+        first_log = catalog(c, p).execute("SELECT min(time) FROM logs").fetchone()[0] / 1e6
+        assert all(t_ < first_log for t_ in done_second.values()), "row r went downstream before any commit"
+        assert first_log - start > 0  # a log was written (at the end of the job)
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE z = (x + 1) * 10")[0]["n"] == 200
+    finally:
+        c.close()
+
+
+def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        c.node("b")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(300)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d).wait(120)
+        assert job.status == "succeeded"
+        t.append([{"id": "late", "x": 1000}])
+        query = f"SELECT _id, d FROM nums FOR VERSION AS OF '{job.id}' ORDER BY _id"
+        before = rows(p, query)
+        assert len(before) == 300
+        c.kill_server()
+        for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
+            f.unlink()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert rows(p2, query) == before
+        assert rows(p2, "SELECT status FROM fg.jobs WHERE id = ?", [job.id]) == [{"status": "succeeded"}]
+        logs = catalog(c, p2).execute("SELECT count(*) FROM logs").fetchone()[0]
+        assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
+    finally:
+        c.close()
+
+
+def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i, "k": f"k{i % 3}"} for i in range(30)])
+        t["d"] = fg.op(m.double)(t.x)
+        per_k = p.view("per_k", "SELECT k AS _id, sum(x) AS s FROM nums GROUP BY k")
+        job = p.run(t.d, per_k).wait(120)
+        assert job.status == "succeeded"
+        # Readable as soon as the job ends: the run waits for its system records' log.
+        assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
+        assert sorted(r["s"] for r in rows(p, "SELECT s FROM per_k")) == [135, 145, 155]
+        kinds = set()
+        for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog"):
+            b = f.read_bytes()
+            n = int.from_bytes(b[-16:-8], "little")
+            kinds |= {(e["table"], e["kind"]) for e in json.loads(b[-16 - n : -16])["entries"]}
+        assert ("per_k", "replace") in kinds
+        assert ("fg.calls", "append") in kinds
+    finally:
+        c.close()

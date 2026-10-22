@@ -14,8 +14,8 @@ pub use frame::{
     ipc_bytes, ipc_decode, worker_body,
 };
 pub use graph::{
-    ArgSpec, ArgValue, BatchSpec, CallPlan, CodeRef, ColumnSpec, GraphSpec, JobPlan, LoopPlan,
-    NodeKind, NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource, TableSpec,
-    Target, WorkerSpec,
+    ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, ColumnSpec, GraphSpec, JobPlan,
+    LoopPlan, NodeKind, NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource,
+    TableSpec, Target, WorkerSpec,
 };
 pub use message::{BatchMode, Message, Resources, StreamStart, WireError};
