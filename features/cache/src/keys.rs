@@ -1,4 +1,4 @@
-use arrow::array::{Array, ArrayRef, AsArray};
+use arrow::array::{Array, ArrayRef, AsArray, PrimitiveArray, StringArray};
 use arrow::datatypes::{
     DataType, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
     UInt8Type, UInt16Type, UInt32Type, UInt64Type,
@@ -8,21 +8,21 @@ use fg_core::Key;
 /// Feed one value's canonical, type-tagged encoding. The encoding depends on the logical
 /// value only (an `Int32` 5 and an `Int64` 5 hash the same), never on which table it came
 /// from, so a cell computed through a view is a hit for the full table.
-fn feed(h: &mut blake3::Hasher, a: &dyn Array, i: usize) {
+fn feed(h: &mut Vec<u8>, a: &dyn Array, i: usize) {
     if a.is_null(i) {
-        h.update(b"n");
+        h.extend_from_slice(b"n");
         return;
     }
     macro_rules! int {
         ($t:ty) => {{
-            h.update(b"i");
-            h.update(&(a.as_primitive::<$t>().value(i) as i128).to_le_bytes());
+            h.extend_from_slice(b"i");
+            h.extend_from_slice(&(a.as_primitive::<$t>().value(i) as i128).to_le_bytes());
         }};
     }
     macro_rules! float {
         ($t:ty) => {{
-            h.update(b"f");
-            h.update(
+            h.extend_from_slice(b"f");
+            h.extend_from_slice(
                 &(f64::from(a.as_primitive::<$t>().value(i)))
                     .to_bits()
                     .to_le_bytes(),
@@ -31,7 +31,7 @@ fn feed(h: &mut blake3::Hasher, a: &dyn Array, i: usize) {
     }
     match a.data_type() {
         DataType::Boolean => {
-            h.update(if a.as_boolean().value(i) { b"T" } else { b"F" });
+            h.extend_from_slice(if a.as_boolean().value(i) { b"T" } else { b"F" });
         }
         DataType::Int8 => int!(Int8Type),
         DataType::Int16 => int!(Int16Type),
@@ -57,8 +57,8 @@ fn feed(h: &mut blake3::Hasher, a: &dyn Array, i: usize) {
             let s = a.as_struct();
             let mut order: Vec<usize> = (0..fields.len()).collect();
             order.sort_by(|x, y| fields[*x].name().cmp(fields[*y].name()));
-            h.update(b"r");
-            h.update(&(order.len() as u64).to_le_bytes());
+            h.extend_from_slice(b"r");
+            h.extend_from_slice(&(order.len() as u64).to_le_bytes());
             for k in order {
                 bytes(h, b"k", fields[k].name().as_bytes());
                 feed(h, s.column(k).as_ref(), i);
@@ -76,17 +76,53 @@ fn feed(h: &mut blake3::Hasher, a: &dyn Array, i: usize) {
     }
 }
 
-fn bytes(h: &mut blake3::Hasher, tag: &[u8], b: &[u8]) {
-    h.update(tag);
-    h.update(&(b.len() as u64).to_le_bytes());
-    h.update(b);
+fn bytes(h: &mut Vec<u8>, tag: &[u8], b: &[u8]) {
+    h.extend_from_slice(tag);
+    h.extend_from_slice(&(b.len() as u64).to_le_bytes());
+    h.extend_from_slice(b);
 }
 
-fn list(h: &mut blake3::Hasher, values: ArrayRef) {
-    h.update(b"l");
-    h.update(&(values.len() as u64).to_le_bytes());
+fn list(h: &mut Vec<u8>, values: ArrayRef) {
+    h.extend_from_slice(b"l");
+    h.extend_from_slice(&(values.len() as u64).to_le_bytes());
     for j in 0..values.len() {
         feed(h, values.as_ref(), j);
+    }
+}
+
+/// An argument column with its type resolved once, so keying a row costs no downcast.
+enum Arg<'a> {
+    Int64(&'a PrimitiveArray<Int64Type>),
+    Float64(&'a PrimitiveArray<Float64Type>),
+    Utf8(&'a StringArray),
+    Other(&'a dyn Array),
+}
+
+impl<'a> Arg<'a> {
+    fn of(a: &'a dyn Array) -> Arg<'a> {
+        match a.data_type() {
+            DataType::Int64 => Arg::Int64(a.as_primitive()),
+            DataType::Float64 => Arg::Float64(a.as_primitive()),
+            DataType::Utf8 => Arg::Utf8(a.as_string()),
+            _ => Arg::Other(a),
+        }
+    }
+
+    /// The same bytes `feed` writes for this value.
+    fn put(&self, h: &mut Vec<u8>, i: usize) {
+        match self {
+            Arg::Int64(a) if a.is_valid(i) => {
+                h.push(b'i');
+                h.extend_from_slice(&(a.value(i) as i128).to_le_bytes());
+            }
+            Arg::Float64(a) if a.is_valid(i) => {
+                h.push(b'f');
+                h.extend_from_slice(&a.value(i).to_bits().to_le_bytes());
+            }
+            Arg::Utf8(a) if a.is_valid(i) => bytes(h, b"s", a.value(i).as_bytes()),
+            Arg::Int64(_) | Arg::Float64(_) | Arg::Utf8(_) => h.push(b'n'),
+            Arg::Other(a) => feed(h, *a, i),
+        }
     }
 }
 
@@ -99,16 +135,19 @@ pub fn cell_keys(key_base: &Key, args: &[ArrayRef], extra: &[Key], rows: usize) 
     for e in extra {
         base.update(&e.0);
     }
-    // Each row is a keyed hash under the digest of the shared prefix: starting a keyed
-    // hasher is cheap, where cloning a hasher holding the prefix copies ~2 KB per row.
+    // Each row is a keyed hash under the digest of the shared prefix, over the row's
+    // encoding built in one reused buffer: a one-shot hash of a short input is a single
+    // compression, where a streaming hasher per row moves ~2 KB of state.
     let base = *base.finalize().as_bytes();
+    let args: Vec<Arg<'_>> = args.iter().map(|a| Arg::of(a.as_ref())).collect();
+    let mut buf = Vec::with_capacity(64);
     (0..rows)
         .map(|i| {
-            let mut h = blake3::Hasher::new_keyed(&base);
-            for a in args {
-                feed(&mut h, a.as_ref(), i);
+            buf.clear();
+            for a in &args {
+                a.put(&mut buf, i);
             }
-            Key(*h.finalize().as_bytes())
+            Key(*blake3::keyed_hash(&base, &buf).as_bytes())
         })
         .collect()
 }
@@ -140,6 +179,38 @@ mod tests {
             1,
         );
         assert_ne!(a[0], other[0]);
+    }
+
+    #[test]
+    fn resolved_columns_hash_like_the_generic_encoding() {
+        use arrow::array::{Float32Array, Float64Array, LargeStringArray};
+        let base = Key::of(b"op");
+        let f64s = cell_keys(
+            &base,
+            &[Arc::new(Float64Array::from(vec![Some(1.5), None]))],
+            &[],
+            2,
+        );
+        let f32s = cell_keys(
+            &base,
+            &[Arc::new(Float32Array::from(vec![Some(1.5), None]))],
+            &[],
+            2,
+        );
+        assert_eq!(f64s, f32s);
+        let utf8 = cell_keys(
+            &base,
+            &[Arc::new(StringArray::from(vec![Some("a"), None]))],
+            &[],
+            2,
+        );
+        let large = cell_keys(
+            &base,
+            &[Arc::new(LargeStringArray::from(vec![Some("a"), None]))],
+            &[],
+            2,
+        );
+        assert_eq!(utf8, large);
     }
 
     #[test]

@@ -406,13 +406,8 @@ impl TableStage {
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
         let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
-        let own_keys = batch.column_by_name(&internal_key_column(&c.name));
-        let own_recipe = batch.column_by_name(&internal_recipe_column(&c.name));
-        if !refresh && let (Some(k), Some(r), Some(cur)) = (own_keys, own_recipe, &recipe) {
-            for (i, hit) in merge_probe(&keys, k.as_ref(), r.as_ref(), cur)
-                .into_iter()
-                .enumerate()
-            {
+        if !refresh && let Some(k) = batch.column_by_name(&internal_key_column(&c.name)) {
+            for (i, hit) in merge_probe(&keys, k.as_ref()).into_iter().enumerate() {
                 if hit && !failed[i] {
                     source[i] = Some((0, i));
                 }

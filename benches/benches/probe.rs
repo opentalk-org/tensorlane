@@ -142,10 +142,9 @@ async fn probe(
     base: &Key,
 ) -> (u64, f64) {
     let kc = internal_key_column("c");
-    let rc = internal_recipe_column("c");
     let mut sc = ds.scan();
     sc.with_fragments(frags);
-    sc.project(&["x", kc.as_str(), rc.as_str()]).unwrap();
+    sc.project(&["x", kc.as_str()]).unwrap();
     sc.batch_size(CHUNK as usize);
     sc.io_buffer_size(64 << 20);
     let mut stream = sc.try_into_stream().await.unwrap();
@@ -154,7 +153,7 @@ async fn probe(
         let t = Instant::now();
         let x: ArrayRef = b.column(0).clone();
         let keys = cell_keys(base, &[x], &[], b.num_rows());
-        let found = merge_probe(&keys, b.column(1).as_ref(), b.column(2).as_ref(), &recipe());
+        let found = merge_probe(&keys, b.column(1).as_ref());
         hits += found.iter().filter(|h| **h).count() as u64;
         busy += t.elapsed().as_secs_f64();
     }
