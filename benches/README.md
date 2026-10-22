@@ -25,6 +25,7 @@ cargo bench -p fg-benches --bench transport # FG_BENCH_MB=1024 per run
 cargo bench -p fg-benches --bench edge      # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench reorder   # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
+cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -85,6 +86,22 @@ client's appends:
 slow minus fast stays under 96 MB at both sizes. 1M rows was not run (disk). The
 `reorder` bench rows above predate this change; they were not re-run (no release build
 with 11 GB of disk free).
+
+Stored filter views (`benches/benches/views.rs`, release, warm page cache, 1M input rows
+of 256 B). Each reader returns every column of the view's rows; Mrows/s of view rows:
+
+| View rows | Ranges | Materialized | Take by address | Address ranges | Filter at version |
+| --- | --- | --- | --- | --- | --- |
+| 10% contiguous | 2 | 4.06 | 6.24 | 3.63 | 7.39 |
+| 10% spread | 99,994 | 11.80 | 0.68 | 0.60 | 1.12 |
+| 50% contiguous | 10 | 11.05 | 6.56 | 7.70 | 12.97 |
+| 50% spread | 280,312 | 11.68 | 1.46 | 1.44 | 3.44 |
+| 90% contiguous | 18 | 10.50 | 6.90 | 7.44 | 13.24 |
+| 90% spread | 100,028 | 11.18 | 3.93 | 4.64 | 8.14 |
+
+References into the input are within 1.5x of materialized rows only when the view's rows
+form long runs. Spread rows cost one random read each: 2.8–19x slower. Stored views are
+therefore materialized.
 
 Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
 process, the receiver decoding every body; same machine as above). "After" ran with other
@@ -251,3 +268,6 @@ gets one column patch per node instead of one. The coordinator still writes ever
 - **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
   the 200k target was met idle before and is not re-measured idle.
 - The coordinator's CPU at 10 commits/s has no bench yet.
+- **Stored views as row references** (design §8) read 2.8–19x slower than materialized
+  rows when the view's rows are spread through its input (`views` bench above), so stored
+  views stay materialized.
