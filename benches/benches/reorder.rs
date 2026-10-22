@@ -36,8 +36,8 @@ fn batch(start: u64) -> RecordBatch {
     .unwrap()
 }
 
-fn check(out: &[Msg], next: &mut u64) {
-    for m in out {
+fn drain(rb: &mut ReorderBuffer, next: &mut u64) {
+    while let Some(m) = rb.pop().unwrap() {
         let ids = m
             .batch
             .column(0)
@@ -68,10 +68,9 @@ fn main() {
             let mut next = 0u64;
             for pair in (0..batches.len()).step_by(2) {
                 for i in [pair + 1, pair] {
-                    let out = rb
-                        .insert(i as u64, Some(Msg::rows(batches[i].clone(), true)))
+                    rb.insert(i as u64, Some(Msg::rows(batches[i].clone(), true)))
                         .unwrap();
-                    check(&out, &mut next);
+                    drain(&mut rb, &mut next);
                 }
             }
             assert_eq!(next, n);
@@ -81,16 +80,12 @@ fn main() {
             let mut rb = ReorderBuffer::new(BOUND);
             let mut next = 0u64;
             for (i, b) in batches.iter().enumerate().skip(1) {
-                assert!(
-                    rb.insert(i as u64, Some(Msg::rows(b.clone(), true)))
-                        .unwrap()
-                        .is_empty()
-                );
+                rb.insert(i as u64, Some(Msg::rows(b.clone(), true)))
+                    .unwrap();
             }
-            let out = rb
-                .insert(0, Some(Msg::rows(batches[0].clone(), true)))
+            rb.insert(0, Some(Msg::rows(batches[0].clone(), true)))
                 .unwrap();
-            check(&out, &mut next);
+            drain(&mut rb, &mut next);
             assert_eq!(next, n);
         });
         spill_rows.push(n as f64 / s / 1e6);

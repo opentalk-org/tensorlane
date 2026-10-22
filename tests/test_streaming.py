@@ -816,3 +816,93 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     p2.run(run2, unique2).wait()
     assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
 
+
+SLOW_FIRST_ROW = """
+import os, sys, threading, time
+from collections.abc import Iterable, Iterator
+import fieldgraph as fg
+
+n, store, gate, slow = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "slow"
+spill_dir = os.environ["TMPDIR"]
+if not slow:
+    open(gate, "w").close()
+saw_spill = []
+
+
+def first_waits(x: int, payload: str) -> int:
+    if x == 0:
+        deadline = time.monotonic() + 300
+        while not os.path.exists(gate):
+            if time.monotonic() > deadline:
+                raise TimeoutError("row 0 waited in vain")
+            time.sleep(0.01)
+    return x
+
+
+def open_gate(y: int, last: int) -> Iterator[dict]:
+    if y == last:
+        saw_spill.append(any(f.startswith("fg-reorder-") for f in os.listdir(spill_dir)))
+        open(gate, "w").close()
+    yield {"y": y}
+
+
+def in_order(rows: Iterable[dict]) -> dict:
+    ys = [r["y"] for r in rows]
+    return {"rows": len(ys), "ordered": ys == sorted(ys)}
+
+
+p = fg.project("exec018", store=store)
+t = p.table("t")
+for lo in range(0, n, 10000):  # the client never holds all rows
+    t.append([{"id": f"r{i:07d}", "x": i, "payload": "p" * 1000} for i in range(lo, min(n, lo + 10000))])
+t["y"] = fg.op(first_waits)(t.x, t.payload)
+u = p.table("u", fg.op(open_gate, key=None)(t.y, last=n - 1))
+order = fg.op(in_order)(t)
+job = p.run(t.y, u, order).wait(600)
+assert job.status == "succeeded", job._error
+hwm = next(int(ln.split()[1]) for ln in open("/proc/self/status") if ln.startswith("VmHWM"))
+print("RESULT", repr((p.get(order), saw_spill, hwm * 1024)))
+"""
+
+
+def test_a_slow_first_row_spills_the_reorder_buffer_in_bounded_memory(tmp_path):
+    # C-EXEC-018: row 0 blocks until every later row of 1 KB is done (the per-row reader
+    # of the last row opens the gate); the ordered reader gets every row in order, and the
+    # finished batches waiting for row 0 spill to disk. Peak memory with row 0 slow stays
+    # within the reorder buffer's 64 MB (plus slack) of the same job with row 0 fast, at
+    # each size. Sizes: FG_EXEC018_ROWS (default 100000,300000; both hold back more than
+    # 64 MB).
+    import os
+    import subprocess
+    import sys
+
+    script = tmp_path / "slow_first.py"
+    script.write_text(SLOW_FIRST_ROW)
+    sizes = [int(s) for s in os.environ.get("FG_EXEC018_ROWS", "100000,300000").split(",")]
+    for n in sizes:
+        peak = {}
+        for kind in ("fast", "slow"):
+            spill = tmp_path / f"spill-{n}-{kind}"
+            spill.mkdir()
+            out = subprocess.run(
+                [
+                    sys.executable,
+                    str(script),
+                    str(n),
+                    str(tmp_path / f"s{n}{kind}"),
+                    str(tmp_path / f"g{n}{kind}"),
+                    kind,
+                ],
+                env={**os.environ, "TMPDIR": str(spill)},
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            assert out.returncode == 0, out.stderr[-3000:]
+            line = next(ln for ln in out.stdout.splitlines() if ln.startswith("RESULT"))
+            result, spilled, peak[kind] = eval(line.removeprefix("RESULT"))  # noqa: S307 - our own output
+            assert result == {"rows": n, "ordered": True}, "every row, in table order"
+            if kind == "slow":
+                assert spilled == [True], "the rows waiting for row 0 spilled"
+        extra = peak["slow"] - peak["fast"]
+        assert extra < 96 << 20, f"{n} rows: holding back {n // 1000} MB cost {extra >> 20} MB more memory"

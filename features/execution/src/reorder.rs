@@ -53,37 +53,14 @@ impl ReorderBuffer {
         self.spill_end > 0
     }
 
-    /// Hand in the result of batch `seq` (`None`: the batch produced no rows). Returns the
-    /// batches that are now deliverable, in order.
-    pub fn insert(&mut self, seq: u64, msg: Option<Msg>) -> Result<Vec<Msg>> {
-        if seq == self.next {
-            let mut out: Vec<Msg> = msg.into_iter().collect();
-            self.next += 1;
-            while let Some(slot) = self.pending.remove(&self.next) {
-                self.next += 1;
-                match slot {
-                    Slot::Empty => {}
-                    Slot::Mem(m) => {
-                        self.mem_bytes -= m.batch.get_array_memory_size();
-                        out.push(m);
-                    }
-                    Slot::Spilled { offset, len, flags } => {
-                        out.push(self.read(offset, len, flags)?)
-                    }
-                }
-            }
-            if self.pending.is_empty() && self.spill.is_some() {
-                // Nothing waits: the spill file starts over.
-                self.spill = None;
-                self.spill_end = 0;
-            }
-            return Ok(out);
-        }
+    /// Hand in the result of batch `seq` (`None`: the batch produced no rows).
+    pub fn insert(&mut self, seq: u64, msg: Option<Msg>) -> Result<()> {
         let slot = match msg {
             None => Slot::Empty,
             Some(m) => {
                 let size = m.batch.get_array_memory_size();
-                if self.mem_bytes + size <= self.max_bytes {
+                // The next batch is delivered right away; later ones wait within the bound.
+                if seq == self.next || self.mem_bytes + size <= self.max_bytes {
                     self.mem_bytes += size;
                     Slot::Mem(m)
                 } else {
@@ -92,7 +69,30 @@ impl ReorderBuffer {
             }
         };
         self.pending.insert(seq, slot);
-        Ok(Vec::new())
+        Ok(())
+    }
+
+    /// The next batch in order, once every batch before it was handed in. Spilled batches
+    /// are read back one at a time, so delivering a long run of them stays bounded.
+    pub fn pop(&mut self) -> Result<Option<Msg>> {
+        while let Some(slot) = self.pending.remove(&self.next) {
+            self.next += 1;
+            let m = match slot {
+                Slot::Empty => continue,
+                Slot::Mem(m) => {
+                    self.mem_bytes -= m.batch.get_array_memory_size();
+                    m
+                }
+                Slot::Spilled { offset, len, flags } => self.read(offset, len, flags)?,
+            };
+            if self.pending.is_empty() && self.spill.is_some() {
+                // Nothing waits: the spill file starts over.
+                self.spill = None;
+                self.spill_end = 0;
+            }
+            return Ok(Some(m));
+        }
+        Ok(None)
     }
 
     /// Batches still waiting; non-zero at the end means a batch never arrived.
@@ -181,15 +181,21 @@ mod tests {
         let mut rb = ReorderBuffer::new(64 << 10);
         // Batch 0 is slow; 1..=200 finish first (about 8 KB each: most must spill).
         for s in 1..=200u64 {
-            assert!(rb.insert(s, Some(msg(s as i64, 1000))).unwrap().is_empty());
+            rb.insert(s, Some(msg(s as i64, 1000))).unwrap();
+            assert!(rb.pop().unwrap().is_none());
             assert!(rb.mem_bytes() <= 64 << 10);
         }
         assert!(rb.spilled());
-        let out = rb.insert(0, Some(msg(0, 1000))).unwrap();
-        assert_eq!(
-            out.iter().map(first).collect::<Vec<_>>(),
-            (0..=200).collect::<Vec<_>>()
-        );
+        rb.insert(0, Some(msg(0, 1000))).unwrap();
+        let mut out = Vec::new();
+        while let Some(m) = rb.pop().unwrap() {
+            assert!(
+                rb.mem_bytes() <= 64 << 10,
+                "delivery reads one batch at a time"
+            );
+            out.push(first(&m));
+        }
+        assert_eq!(out, (0..=200).collect::<Vec<_>>());
         assert_eq!(rb.waiting(), 0);
         assert_eq!(rb.mem_bytes(), 0);
     }
@@ -197,10 +203,13 @@ mod tests {
     #[test]
     fn empty_results_advance_the_order() {
         let mut rb = ReorderBuffer::new(1 << 20);
-        assert!(rb.insert(1, Some(msg(1, 1))).unwrap().is_empty());
-        assert!(rb.insert(2, None).unwrap().is_empty());
-        let out = rb.insert(0, None).unwrap();
-        assert_eq!(out.iter().map(first).collect::<Vec<_>>(), vec![1]);
-        assert_eq!(rb.insert(3, Some(msg(3, 1))).unwrap().len(), 1);
+        rb.insert(1, Some(msg(1, 1))).unwrap();
+        rb.insert(2, None).unwrap();
+        assert!(rb.pop().unwrap().is_none());
+        rb.insert(0, None).unwrap();
+        assert_eq!(rb.pop().unwrap().map(|m| first(&m)), Some(1));
+        assert!(rb.pop().unwrap().is_none());
+        rb.insert(3, Some(msg(3, 1))).unwrap();
+        assert_eq!(rb.pop().unwrap().map(|m| first(&m)), Some(3));
     }
 }

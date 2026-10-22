@@ -285,7 +285,8 @@ impl TableStage {
                     broadcast(&unordered, m.clone()).await?;
                 }
                 if !ordered.is_empty() {
-                    for m in reorder.insert(seq, m)? {
+                    reorder.insert(seq, m)?;
+                    while let Some(m) = reorder.pop()? {
                         broadcast(&ordered, m).await?;
                     }
                 }
