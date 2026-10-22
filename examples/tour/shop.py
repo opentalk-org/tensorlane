@@ -152,9 +152,12 @@ TEXTS = [  # (text, stars)
     ("Poor fit. Slow refund.", 2),
 ]
 PRODUCTS = [
-    {"id": f"p{i}", "title": f"item {i}", "category": CATEGORIES[i % 4], "price": 7.5 * i * i} for i in range(1, 9)
+    {"id": f"p{i}", "title": f"item {i}", "category": CATEGORIES[i % 4], "price": 7.5 * i * i}
+    for i in range(1, 9)
 ]
-CUSTOMERS = [{"id": f"c{i}", "name": f"customer {i}", "country": ["PL", "DE", "US"][i % 3]} for i in range(12)]
+CUSTOMERS = [
+    {"id": f"c{i}", "name": f"customer {i}", "country": ["PL", "DE", "US"][i % 3]} for i in range(12)
+]
 ORDERS = [
     {"id": f"o{i:03d}", "customer": f"c{(i * i) % 12}", "product": f"p{1 + i % 8}", "day": i // 2}
     | {"code": "SAVE10" if i % 7 else "FREE"}
@@ -194,10 +197,14 @@ def build(p: fg.Project) -> SimpleNamespace:
     parts = p.table("sentences", fg.op(sentences, key=None)(cleaned))
     # Per sentence: a column of `reviews` could not wait for a Value computed from `reviews`.
     sentiment = fg.op(
-        Sentiment, init={"lexicon": vocab}, batch=fg.Batch(max_items=16, max_cost=200, cost="chars", max_wait_ms=20)
+        Sentiment,
+        init={"lexicon": vocab},
+        batch=fg.Batch(max_items=16, max_cost=200, cost="chars", max_wait_ms=20),
     )
     parts["sentiment"] = sentiment(parts.text)
-    mood = p.view("mood", "SELECT _parent AS _id, avg(sentiment) AS sentiment FROM sentences GROUP BY _parent")
+    mood = p.view(
+        "mood", "SELECT _parent AS _id, avg(sentiment) AS sentiment FROM sentences GROUP BY _parent"
+    )
 
     facts = p.view(
         "facts",
@@ -211,7 +218,9 @@ def build(p: fg.Project) -> SimpleNamespace:
            FROM facts GROUP BY category""",
     )
     best = p.view(
-        "best", "SELECT _id, stars, sentiment FROM facts WHERE stars >= :min ORDER BY sentiment DESC", params={"min": 4}
+        "best",
+        "SELECT _id, stars, sentiment FROM facts WHERE stars >= :min ORDER BY sentiment DESC",
+        params={"min": 4},
     )
     errors = p.view("errors", "SELECT op AS _id, count(*) AS n FROM fg.errors GROUP BY op", store=False)
 
@@ -247,9 +256,8 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     best = p.sql("SELECT stars, sentiment FROM best").to_pylist()
     check(
         "views: :min param, ORDER BY",
-        all(r["stars"] >= 4 for r in best) and [r["sentiment"] for r in best] == sorted(
-            (r["sentiment"] for r in best), reverse=True
-        ),
+        all(r["stars"] >= 4 for r in best)
+        and [r["sentiment"] for r in best] == sorted((r["sentiment"] for r in best), reverse=True),
     )
     check(
         "1→1 with retries: bad coupons in fg.errors",
@@ -263,7 +271,9 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     check("N→1: a Value", "great" in vocab["positive"] and "awful" in vocab["negative"], vocab)
     s = p.sql("SELECT DISTINCT sentiment FROM sentences WHERE text = 'great book'").to_pylist()
     check("class with init= Value, Batch(cost, max_cost)", s == [{"sentiment": 0.5}], s)
-    longest = p.sql("SELECT customer, max(streak) AS n FROM streaks GROUP BY 1 ORDER BY n DESC LIMIT 1").to_pylist()
+    longest = p.sql(
+        "SELECT customer, max(streak) AS n FROM streaks GROUP BY 1 ORDER BY n DESC LIMIT 1"
+    ).to_pylist()
     check("N→M with by=: one call per key", longest[0]["n"] >= 2, longest)
     epochs = p.sql("SELECT DISTINCT epoch FROM metrics ORDER BY epoch").to_pylist()
     check("@graph stage + N→M trainer, .of(type)", [e["epoch"] for e in epochs] == [0, 1, 2], epochs)
@@ -274,11 +284,15 @@ def run(p: fg.Project, check) -> SimpleNamespace:
 
     j2 = p.run(*g.targets).wait()
     again = done(j2)
-    stored = {op: n for op, n in again.items() if op not in ("clean", "collate")}  # store=False keeps no cache
+    stored = {
+        op: n for op, n in again.items() if op not in ("clean", "collate")
+    }  # store=False keeps no cache
     check("rerun: every stored cell is a hit", all(d == 0 for d, _ in stored.values()), again)
 
     g.R.update("r01", text="Fast delivery. Box was perfect.")  # one review edited, one added
-    g.R.append([{"id": "r40", "product": "p2", "customer": "c3", "text": "Awful. Broken on arrival.", "stars": 1}])
+    g.R.append(
+        [{"id": "r40", "product": "p2", "customer": "c3", "text": "Awful. Broken on arrival.", "stars": 1}]
+    )
     j3 = p.run(*g.targets).wait()
     edit = done(j3)
     check("an edit and an append recompute only their rows", edit["language"] == (2, 39), edit)

@@ -36,9 +36,8 @@ pub async fn diagram(
     live: Option<BTreeMap<String, Progress>>,
 ) -> Result<String> {
     let graphs = catalog.job_graphs().await?;
-    let parse = |g: &str| {
-        serde_json::from_str::<GraphSpec>(g).map_err(|e| Error::Protocol(e.to_string()))
-    };
+    let parse =
+        |g: &str| serde_json::from_str::<GraphSpec>(g).map_err(|e| Error::Protocol(e.to_string()));
     let mut d = match job {
         Some(id) => {
             let Some((_, graph, stored)) = graphs.iter().find(|(j, _, _)| j == id) else {
@@ -59,7 +58,11 @@ pub async fn diagram(
             }
             let mut all = vec![];
             for (_, graph, _) in &graphs {
-                all.push(fg_graph::describe(&parse(graph)?, &set_based, &Counts::new())?);
+                all.push(fg_graph::describe(
+                    &parse(graph)?,
+                    &set_based,
+                    &Counts::new(),
+                )?);
             }
             fg_graph::merge(all)
         }
@@ -78,10 +81,7 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
             _ => continue,
         };
         let query = format!("SELECT * FROM \"{table}\" LIMIT {limit}");
-        let Ok(stream) = sql
-            .query(&query, &Params::None, &Snapshot::default())
-            .await
-        else {
+        let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
             continue;
         };
         let schema = stream.schema();

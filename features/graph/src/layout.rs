@@ -296,13 +296,27 @@ impl Grid {
         if x0 == x1 {
             let (a, b) = (y0.min(y1), y0.max(y1));
             for y in a..=b {
-                let m = if a == b { U | D } else if y == a { D } else if y == b { U } else { U | D };
+                let m = if a == b {
+                    U | D
+                } else if y == a {
+                    D
+                } else if y == b {
+                    U
+                } else {
+                    U | D
+                };
                 self.at(x0, y).1 |= m;
             }
         } else {
             let (a, b) = (x0.min(x1), x0.max(x1));
             for x in a..=b {
-                let m = if x == a { R } else if x == b { L } else { L | R };
+                let m = if x == a {
+                    R
+                } else if x == b {
+                    L
+                } else {
+                    L | R
+                };
                 self.at(x, y0).1 |= m;
             }
         }
@@ -664,7 +678,11 @@ pub fn render(d: &Diagram) -> String {
         let room = (0..len(text) + 1)
             .take_while(|&i| g.free(lx + i, ly) && lx + i < WIDTH)
             .count();
-        let room = if room > len(text) { len(text) } else { room.saturating_sub(1) };
+        let room = if room > len(text) {
+            len(text)
+        } else {
+            room.saturating_sub(1)
+        };
         g.text(lx, ly, &fit(text, room));
     }
     format!("```text\n{}```\n", g.render())
@@ -695,14 +713,21 @@ mod tests {
     fn shapes() -> BTreeMap<&'static str, Diagram> {
         let docs = || {
             let mut d = b("docs", &["_id", "text"]);
-            d.rows = vec![vec!["a".into(), "one two".into()], vec!["b".into(), "three".into()]];
+            d.rows = vec![
+                vec!["a".into(), "one two".into()],
+                vec!["b".into(), "three".into()],
+            ];
             d
         };
         let mut out = BTreeMap::new();
         out.insert(
             "chain",
             Diagram {
-                boxes: vec![docs(), b("words", &["_id", "_parent", "w"]), b("counts", &["_id", "n"])],
+                boxes: vec![
+                    docs(),
+                    b("words", &["_id", "_parent", "w"]),
+                    b("counts", &["_id", "n"]),
+                ],
                 edges: vec![
                     e("docs", "words", &["1→N (yield)", "split(text)"]),
                     e("words", "counts", &["SQL"]),
@@ -723,7 +748,12 @@ mod tests {
         out.insert(
             "diamond",
             Diagram {
-                boxes: vec![docs(), b("left", &["_id"]), b("right", &["_id"]), b("joined", &["_id"])],
+                boxes: vec![
+                    docs(),
+                    b("left", &["_id"]),
+                    b("right", &["_id"]),
+                    b("joined", &["_id"]),
+                ],
                 edges: vec![
                     e("docs", "left", &["SQL"]),
                     e("docs", "right", &["SQL"]),
@@ -735,10 +765,22 @@ mod tests {
         out.insert(
             "loop",
             Diagram {
-                boxes: vec![b("policies", &["_id"]), b("episodes", &["_id"]), b("train", &["_id"])],
+                boxes: vec![
+                    b("policies", &["_id"]),
+                    b("episodes", &["_id"]),
+                    b("train", &["_id"]),
+                ],
                 edges: vec![
-                    e("policies", "episodes", &["1→N, stream read in full", "play(players)"]),
-                    e("episodes", "train", &["N→M (Iterable in, yield)", "learn(episodes)"]),
+                    e(
+                        "policies",
+                        "episodes",
+                        &["1→N, stream read in full", "play(players)"],
+                    ),
+                    e(
+                        "episodes",
+                        "train",
+                        &["N→M (Iterable in, yield)", "learn(episodes)"],
+                    ),
                     e("train", "policies", &[".of(Policy)"]),
                 ],
             },
@@ -754,7 +796,11 @@ mod tests {
             got.push_str(&format!("{name}\n{}", render(&d)));
         }
         if std::env::var_os("FG_BLESS").is_some() {
-            std::fs::write(concat!(env!("CARGO_MANIFEST_DIR"), "/src/layout_golden.txt"), &got).unwrap();
+            std::fs::write(
+                concat!(env!("CARGO_MANIFEST_DIR"), "/src/layout_golden.txt"),
+                &got,
+            )
+            .unwrap();
         }
         assert_eq!(got, golden, "FG_BLESS=1 rewrites src/layout_golden.txt");
     }
@@ -763,7 +809,10 @@ mod tests {
     fn rendering_is_deterministic_and_fits_120_columns() {
         let mut wide = Diagram::default();
         for i in 0..9 {
-            wide.boxes.push(b(&format!("t{i}"), &["_id", "a_long_column_name", "another"]));
+            wide.boxes.push(b(
+                &format!("t{i}"),
+                &["_id", "a_long_column_name", "another"],
+            ));
             if i > 0 {
                 wide.edges.push(e("t0", &format!("t{i}"), &["SQL"]));
             }
@@ -776,7 +825,11 @@ mod tests {
     #[test]
     fn cells_are_cut_to_fit_the_box() {
         let mut docs = b("docs", &["_id", "text", "words"]);
-        docs.rows = vec![vec!["a".into(), "a long sentence that does not fit at all".into(), "8".into()]];
+        docs.rows = vec![vec![
+            "a".into(),
+            "a long sentence that does not fit at all".into(),
+            "8".into(),
+        ]];
         let out = render(&Diagram {
             boxes: vec![docs],
             edges: vec![],
@@ -789,6 +842,9 @@ mod tests {
     fn many_columns_end_in_one_ellipsis_column() {
         let cols: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
         let lines = table_lines(&cols, &[], INNER);
-        assert!(len(&lines[0]) <= INNER && lines[0].ends_with('…'), "{lines:?}");
+        assert!(
+            len(&lines[0]) <= INNER && lines[0].ends_with('…'),
+            "{lines:?}"
+        );
     }
 }

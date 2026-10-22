@@ -55,7 +55,9 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     orders["invoice_size"] = fg.op(invoice_size)(orders.invoice)
     j = p.run(orders.receipt, orders.invoice, orders.invoice_size).wait()
     assert j.status == "succeeded", j._error
-    r = p.sql("SELECT receipt.total AS total, invoice, invoice_size FROM orders WHERE _id = 'o004'").to_pylist()
+    r = p.sql(
+        "SELECT receipt.total AS total, invoice, invoice_size FROM orders WHERE _id = 'o004'"
+    ).to_pylist()
     check("dataclass struct, field access in SQL and on a Column", r[0]["total"] == 12.0, r)
     blob = p.get(r[0]["invoice"])
     check("Path values are blobs; p.get(hash) gives a local file", blob.read_text() == "total 12.00\n", blob)
@@ -81,15 +83,16 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     # External Parquet: a stored view reads it at a snapshot, which is its version.
     d = tmp / "warehouse" / "rates"
     d.mkdir(parents=True)
-    pq.write_table(pa.Table.from_pylist([{"country": "PL", "vat": 0.23}, {"country": "DE", "vat": 0.19}]), d / "0.parquet")
+    pq.write_table(
+        pa.Table.from_pylist([{"country": "PL", "vat": 0.23}, {"country": "DE", "vat": 0.19}]),
+        d / "0.parquet",
+    )
     try:
         p.sql(f'SELECT * FROM parquet."{d}" FOR VERSION AS OF 0').to_arrow()
     except Exception as e:  # the message names the current snapshot
         snapshot = int(str(e).rsplit("current snapshot is ", 1)[1].split()[0].strip(".,)\"'"))
     rates = p.view("rates", f'SELECT country AS _id, vat FROM parquet."{d}" FOR VERSION AS OF {snapshot}')
-    vat = p.view(
-        "vat", "SELECT c._id, c.country, r.vat FROM customers c JOIN rates r ON r._id = c.country"
-    )
+    vat = p.view("vat", "SELECT c._id, c.country, r.vat FROM customers c JOIN rates r ON r._id = c.country")
     j = p.run(rates, vat).wait()
     assert j.status == "succeeded", j._error
     [inputs] = p.sql("SELECT inputs FROM fg.jobs WHERE id = ?", [j.id]).to_pylist()

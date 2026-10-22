@@ -80,15 +80,24 @@ def _dies_with_us():
 class _Proc:
     def __init__(self, argv: list[str], env: dict):
         self.p = subprocess.Popen(
-            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=_dies_with_us
+            argv,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            preexec_fn=_dies_with_us,
         )
         self.lines: list[str] = []
-        threading.Thread(target=lambda: self.lines.extend(ln.rstrip() for ln in self.p.stdout), daemon=True).start()
+        threading.Thread(
+            target=lambda: self.lines.extend(ln.rstrip() for ln in self.p.stdout), daemon=True
+        ).start()
 
     def line(self, prefix: str) -> str:
         return wait_for(
-            lambda: next((ln for ln in self.lines if ln.startswith(prefix)), None)
-            or (self.p.poll() is not None and sys.exit("\n".join(self.lines))),
+            lambda: (
+                next((ln for ln in self.lines if ln.startswith(prefix)), None)
+                or (self.p.poll() is not None and sys.exit("\n".join(self.lines)))
+            ),
             what=f"{prefix!r}",
         )
 
@@ -144,7 +153,12 @@ class LocalCluster:
         return fg.project(name, cluster=self.address)
 
     def env(self, p: fg.Project) -> dict:
-        return {"FG_PROJECT": p.name, "FG_CLUSTER": self.address, "FG_CA": self.ca, "FG_TOKEN": self.token(p.name)}
+        return {
+            "FG_PROJECT": p.name,
+            "FG_CLUSTER": self.address,
+            "FG_CA": self.ca,
+            "FG_TOKEN": self.token(p.name),
+        }
 
     def where(self, p: fg.Project) -> list[str]:
         return ["--cluster", self.address, "--project", p.name]

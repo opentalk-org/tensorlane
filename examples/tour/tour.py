@@ -49,7 +49,7 @@ def main() -> None:
         print("── kinds of values")
         kinds.run(p, check, tmp, g)
         print("── streaming")
-        streams.run(p, check, tmp, shop)
+        streams.run(p, check, tmp, g)
         print("── history and control")
         history.run(p, check, tmp, g, mode)
         print(fg_cli("diagram", *mode.where(p), env=mode.env(p)))

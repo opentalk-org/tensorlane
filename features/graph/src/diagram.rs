@@ -174,7 +174,11 @@ impl<'a> Builder<'a> {
     /// Where an op runs and what changes how: worker, count, `by=`, `store=False`.
     fn placement(&self, op: &str) -> String {
         let mut parts = vec![];
-        let worker = self.spec.workers.iter().find(|w| w.ops.iter().any(|o| o == op));
+        let worker = self
+            .spec
+            .workers
+            .iter()
+            .find(|w| w.ops.iter().any(|o| o == op));
         match worker {
             Some(w) if w.count > 1 => parts.push(format!("on {} ×{}", w.name, w.count)),
             Some(w) => parts.push(format!("on {}", w.name)),
@@ -319,7 +323,11 @@ impl<'a> Builder<'a> {
                 None => return,
             },
         };
-        let label = vec![shape_label(*shape).to_string(), call.clone(), placement.clone()];
+        let label = vec![
+            shape_label(*shape).to_string(),
+            call.clone(),
+            placement.clone(),
+        ];
         let mut sources: Vec<String> = vec![];
         if let Some(t) = row_table {
             sources.push(self.input_box(t));
@@ -358,13 +366,21 @@ impl<'a> Builder<'a> {
             if let ArgValue::Value { node } = &a.value
                 && let Some(from) = self.value_source(node)
             {
-                self.edge(&from, &target, vec![format!("{}= (value)", a.param), call.clone()]);
+                self.edge(
+                    &from,
+                    &target,
+                    vec![format!("{}= (value)", a.param), call.clone()],
+                );
             }
         }
         if let Ok(o) = self.ix.op(op) {
             for iv in &o.init_values {
                 if let Some(from) = self.value_source(&iv.node) {
-                    self.edge(&from, &target, vec![format!("init {}=", iv.param), call.clone()]);
+                    self.edge(
+                        &from,
+                        &target,
+                        vec![format!("init {}=", iv.param), call.clone()],
+                    );
                 }
             }
         }
@@ -417,7 +433,11 @@ impl<'a> Builder<'a> {
             return;
         };
         let from = self.input_box(table);
-        self.edge(&from, &target, vec![format!(".of({})", short_type(type_name))]);
+        self.edge(
+            &from,
+            &target,
+            vec![format!(".of({})", short_type(type_name))],
+        );
     }
 
     fn graph(&mut self, n: &NodeSpec) {
@@ -425,16 +445,12 @@ impl<'a> Builder<'a> {
             return;
         };
         for i in inner {
-            let target = self
-                .value_box
-                .get(i)
-                .cloned()
-                .or_else(|| {
-                    self.ix
-                        .table_of(i)
-                        .or_else(|| self.ix.column_of(i).map(|(t, _)| t))
-                        .and_then(|t| self.table_box.get(t).cloned())
-                });
+            let target = self.value_box.get(i).cloned().or_else(|| {
+                self.ix
+                    .table_of(i)
+                    .or_else(|| self.ix.column_of(i).map(|(t, _)| t))
+                    .and_then(|t| self.table_box.get(t).cloned())
+            });
             if let Some(t) = target {
                 self.note(&t, format!("in @graph `{name}`"));
             }

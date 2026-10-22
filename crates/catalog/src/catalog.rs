@@ -496,7 +496,13 @@ impl Catalog {
             .await
             .map_err(err)?;
         rows.iter()
-            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?, r.try_get(2).map_err(err)?)))
+            .map(|r| {
+                Ok((
+                    r.try_get(0).map_err(err)?,
+                    r.try_get(1).map_err(err)?,
+                    r.try_get(2).map_err(err)?,
+                ))
+            })
             .collect()
     }
 
