@@ -184,7 +184,8 @@ async fn apply(
         ctx.system.flush().await?;
         return Ok(rows);
     }
-    let applied = fg_partitions::apply(&ctx.tables, table, writes).await?;
+    let applied =
+        fg_partitions::apply(&ctx.tables, table, writes, fg_partitions::Rows::MayExist).await?;
     if let Some(v) = applied.version
         && !table.starts_with("cache:")
         && !table.starts_with("fg.")

@@ -82,12 +82,14 @@ impl ProjectHost {
 
     /// Register a node runtime's commit log and build the Lance versions of its entries
     /// (logs of several nodes build at once; each table's writes stay in order).
+    /// `rows_are(job, table)`: whether rows the log upserts can exist already.
     /// `fresh(job, generation)` fences them: an entry under a stale lease is never applied
     /// and its result is the error. Returns each entry's result, in log order.
     pub async fn compact_log(
         &self,
         path: &str,
         fresh: impl Fn(&str, u64) -> Result<()>,
+        rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
     ) -> Result<Vec<std::result::Result<Option<u64>, String>>> {
         let started = std::time::Instant::now();
         let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
@@ -118,23 +120,26 @@ impl ProjectHost {
         }
         // Tables build concurrently; writes to one table are ordered by its lock in `Tables`.
         let built = futures::future::try_join_all(groups.into_iter().map(
-            |((job, table), members, writes)| async move {
-                let applied = fg_partitions::apply(&self.tables, &table, writes).await?;
-                if let Some(v) = applied.version
-                    && !table.starts_with("cache:")
-                    && !table.starts_with("fg.")
-                {
-                    self.coordinator
-                        .committed(fg_protocol::CommitRecord {
-                            job_id: job,
-                            table,
-                            lance_version: v,
-                            rows: applied.rows,
-                            columns: applied.columns,
-                        })
-                        .await?;
+            |((job, table), members, writes)| {
+                let rows = rows_are(&job, &table);
+                async move {
+                    let applied = fg_partitions::apply(&self.tables, &table, writes, rows).await?;
+                    if let Some(v) = applied.version
+                        && !table.starts_with("cache:")
+                        && !table.starts_with("fg.")
+                    {
+                        self.coordinator
+                            .committed(fg_protocol::CommitRecord {
+                                job_id: job,
+                                table,
+                                lance_version: v,
+                                rows: applied.rows,
+                                columns: applied.columns,
+                            })
+                            .await?;
+                    }
+                    Ok::<_, Error>((members, applied.version))
                 }
-                Ok::<_, Error>((members, applied.version))
             },
         ))
         .await?;

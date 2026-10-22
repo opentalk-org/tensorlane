@@ -35,7 +35,7 @@ side).
   committed tables: no streaming, source or value calls, views, loops, live tables,
   `follow=True` or `limit=`. It needs two or more ready node runtimes. Everything else runs
   whole on one node runtime, as before.
-- The coordinator cuts the P partitions into 2 ranges per node runtime and sends every
+- The coordinator cuts the P partitions into one range per node runtime and sends every
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
@@ -66,6 +66,9 @@ side).
   generation, builds the fresh ones into Lance (one commit per job and table in the log,
   tables in parallel), records the commits, and adds the log to the catalog's `logs` table
   (applied and rejected counts). That table is the only index of logs.
+- Building a log, cells of rows the same log writes join those rows, and rows upserted into
+  a table that had no version when the job was planned are appended when none of the
+  job's work was handed out twice (they cannot exist yet).
 - Test mode keeps committing to Lance directly.
 
 ## Fencing
@@ -86,6 +89,7 @@ dial it again; see `docs/features/workers.md` ("Failures").
 - Blob packs, same-machine reads of rows not committed yet, and fetching blobs from the
   peer that announced them.
 - Rebuilding the catalog from the logs on an empty catalog.
-- Building logs anywhere but on the coordinator: with several writers, the coordinator is
-  the bottleneck (`benches/README.md`, "Scale-out on one machine").
+- Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
+  Rows new to a job's tables are appended, but cells of a column over an existing table
+  cost one patch per node per fragment (`benches/README.md`, "Scale-out on one machine").
 - Generator calls and stream feeds on another node than the job's home node.

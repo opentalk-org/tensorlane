@@ -4,7 +4,7 @@ as partition leases; a row-local view and a `by=` dedup follow in a second job. 
 wall time, coordinator and node peak RSS, catalog rows (independent of row count), commit
 logs written per node per second, an all-hit rerun, and recovery after `kill -9` of a node.
 
-    uv run --project python python benches/scale_out.py 1000000
+    uv run --project python python benches/scale_out.py 200000 [nodes, default 3]
 """
 
 import os
@@ -105,14 +105,14 @@ def build(p, m, n):
     return t, parts, view, firsts
 
 
-def main(n: int) -> None:
+def main(n: int, nodes_n: int) -> None:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-scale-"))
     (tmp / "ops_scale.py").write_text(textwrap.dedent(OPS))
     sys.path.insert(0, str(tmp))
     import ops_scale as m
 
-    print(f"machine: {hardware()}; {n} rows, 3 node runtimes")
-    server, nodes, address = cluster(tmp, 3)
+    print(f"machine: {hardware()}; {n} rows, {nodes_n} node runtimes")
+    server, nodes, address = cluster(tmp, nodes_n)
     try:
         p = fg.project(f"scale{uuid.uuid4().hex[:6]}", cluster=address)
         start = time.monotonic()
@@ -138,7 +138,7 @@ def main(n: int) -> None:
         per_node = {d.name: len(list(d.glob("*.fglog"))) for d in (tmp / "store" / p.name / "logs").iterdir()}
         print(f"define + sync literal rows      {defined:8.1f} s")
         print(
-            f"per-row job (3 nodes, leases)   {per_row:8.1f} s  {3 * n / per_row:12,.0f} cells/s (d, parts, p1)"
+            f"per-row job ({nodes_n} node(s))     {per_row:8.1f} s  {3 * n / per_row:12,.0f} cells/s (d, parts, p1)"
         )
         print(f"view + by= dedup (one node)     {streamed:8.1f} s  {n / streamed:12,.0f} rows/s")
         print(f"rerun, all hits                 {rerun:8.1f} s")
@@ -146,28 +146,32 @@ def main(n: int) -> None:
         print("node peak RSS                   " + ", ".join(f"{x.peak_rss_mb():.0f}" for x in nodes) + " MB")
         print(f"catalog rows                    {counts}")
         print(
-            f"commit logs                     {len(logs)} ({per_node}), {len(logs) / (per_row + streamed + rerun) / 3:.2f} per node per second"
+            f"commit logs                     {len(logs)} ({per_node}), {len(logs) / (per_row + streamed + rerun) / nodes_n:.2f} per node per second"
         )
     finally:
         server.p.kill()
         for x in nodes:
             x.p.kill()
 
+    if nodes_n < 2:
+        return
     # Recovery: kill -9 one node in the middle of the per-row job.
     tmp2 = pathlib.Path(tempfile.mkdtemp(prefix="fg-scale-"))
-    server, nodes, address = cluster(tmp2, 3)
+    server, nodes, address = cluster(tmp2, nodes_n)
     try:
         p = fg.project(f"scale{uuid.uuid4().hex[:6]}", cluster=address)
         t, parts, _, _ = build(p, m, n)
         start = time.monotonic()
         job = p.run(t.d, parts, parts.p1)
         time.sleep(per_row / 3)  # a third of the way into the job measured above
-        os.kill(nodes[2].p.pid, signal.SIGKILL)
+        os.kill(nodes[-1].p.pid, signal.SIGKILL)
         assert job.wait(3600).status == "succeeded", job._error
         took = time.monotonic() - start
         got = p.sql("SELECT count(*) AS n, count(DISTINCT _id) AS u FROM nums WHERE d = 2 * x").to_pylist()[0]
         assert got["n"] == got["u"] == n, got
-        print(f"kill -9 of 1 of 3 nodes         {took:8.1f} s (vs {per_row:.1f} s), {n} rows, no duplicates")
+        print(
+            f"kill -9 of 1 of {nodes_n} nodes         {took:8.1f} s (vs {per_row:.1f} s), {n} rows, no duplicates"
+        )
     finally:
         server.p.kill()
         for x in nodes:
@@ -175,4 +179,4 @@ def main(n: int) -> None:
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 100_000)
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 100_000, int(sys.argv[2]) if len(sys.argv) > 2 else 3)

@@ -251,7 +251,7 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
 
 
 def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypatch, module, counter):
-    # Leases take ~1 s, less than the hand-off time; the stop lasts longer than it.
+    # A lease takes ~3 s, less than the hand-off time; the stop lasts longer than it.
     c = Cluster(tmp_path, FG_HANDOFF_MS="4000")
     try:
         c.node("a")
@@ -266,7 +266,7 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
             """
         )
         p = c.project(monkeypatch)
-        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(800)])
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(300)])
         t["d"] = fg.op(m.double)(t.x)
         t["e"] = fg.op(slow.tick)(t.x)
         job = p.run(t.d, t.e)
@@ -277,6 +277,6 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
         assert job.wait(180).status == "succeeded", job._error
         states = [s for (s,) in catalog(c, p).execute("SELECT status FROM leases WHERE job = ?", [job.id])]
         assert states and set(states) == {"done"}, states
-        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 800
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 300
     finally:
         c.close()
