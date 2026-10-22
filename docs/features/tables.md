@@ -5,11 +5,13 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
 
 **Rows and cells.**
 - New rows are appended: each commit adds fragments holding only those rows.
-- A computed column's cells are written per fragment: the `_id` index gives each row's
-  address, and Lance's `update_columns` writes the column as a new data file inside the
-  fragment holding the row. Rows never move, so a table read with its columns is a
-  sequential scan, and recomputing a column writes one new copy of it in each fragment it
-  touches.
+- A computed column's cells are written per fragment: the row's read address, else the
+  `_id` index, gives each row's address. Each fragment touched gets one new data file for
+  the column, written in row order from the new cells, the values it held for the other
+  rows (read only when some rows have no new cell), and NULL for deleted rows; one Lance
+  `DataReplacement` swaps the files in. Nothing is joined. Rows never move, so a table
+  read with its columns is a sequential scan, and recomputing a column writes one new copy
+  of it in each fragment it touches.
 - A fragment holds at most 65 536 rows, so a commit of a few cells rewrites one small file.
 - An edit of an editable table's row (`t.update`) writes its columns the same way. A
   `t.delete` marks the row deleted in its fragment.

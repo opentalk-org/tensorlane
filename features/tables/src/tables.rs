@@ -17,6 +17,9 @@ use lance::dataset::{
     MergeInsertBuilder, ProjectionRequest, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
 };
 use lance::deps::datafusion::common::ScalarValue;
+use lance::deps::datafusion::error::DataFusionError;
+use lance::deps::datafusion::execution::SendableRecordBatchStream;
+use lance::deps::datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance::index::DatasetIndexExt;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
@@ -429,7 +432,8 @@ impl Tables {
                 .collect::<Result<_>>()?;
             let schema = Arc::new(Schema::new(fields));
             let aligned = align_to_schema(&batch, &schema)?;
-            if let Some(v) = Box::pin(patch_columns(&ds, aligned, addrs)).await? {
+            let params = self.create_params().await?;
+            if let Some(v) = Box::pin(patch_columns(&ds, aligned, addrs, params)).await? {
                 version = Some(v);
                 ds = self
                     .latest(table)
@@ -689,18 +693,22 @@ impl Tables {
     }
 }
 
-/// Write `cells` (`_id` plus columns) into the fragments holding their rows: new data files
-/// for these columns in each fragment touched (design §8), so rows never move and a table
-/// read with its computed columns stays a sequential scan. Rows come from the addresses
-/// they were read at (`addrs`), else through the `_id` index, so a commit costs its cells
-/// and the fragments they touch, not the table. Cells of rows the table lacks are dropped.
+/// Write `cells` (`_id` plus columns) into the fragments holding their rows: each fragment
+/// touched gets one new data file for these columns (design §8), written whole in row order
+/// from the new cells, the values it held for the rows without one, and NULL for deleted
+/// rows, and swapped in by one `DataReplacement`. Rows never move, a table read with its
+/// computed columns stays a sequential scan, and nothing is joined. Rows come from the
+/// addresses they were read at (`addrs`), else through the `_id` index. Cells of rows the
+/// table lacks are dropped. `params` carry the store's credentials for the new files.
 /// Returns the new version, if any.
 async fn patch_columns(
     ds: &Dataset,
     cells: RecordBatch,
     addrs: Option<UInt64Array>,
+    params: WriteParams,
 ) -> Result<Option<u64>> {
-    use lance::dataset::transaction::{Operation, UpdateMode, UpdatedFragmentOffsets};
+    use lance::dataset::fragment::write::FragmentCreateBuilder;
+    use lance::dataset::transaction::{DataReplacementGroup, Operation};
 
     let ids = cells.column_by_name("_id").unwrap().as_string::<i32>();
     let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
@@ -727,58 +735,79 @@ async fn patch_columns(
     if by_fragment.is_empty() {
         return Ok(None);
     }
-    let value_cols: Vec<usize> = (0..cells.num_columns())
-        .filter(|i| cells.schema().field(*i).name() != "_id")
+    let cells_schema = cells.schema();
+    let names: Vec<&str> = cells_schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .filter(|n| *n != "_id")
         .collect();
-    let values = cells.project(&value_cols).map_err(Error::storage)?;
-    let mut updated = Vec::new();
-    let mut fields: Vec<u32> = Vec::new();
-    let mut offsets = HashMap::new();
+    let target = ds.schema().project(&names).map_err(lerr)?;
+    let schema = Arc::new(Schema::from(&target));
+    let values: Vec<ArrayRef> = schema
+        .fields()
+        .iter()
+        .map(|f| cells.column_by_name(f.name()).unwrap().clone())
+        .collect();
+    let field_ids: HashSet<i32> = target.field_ids().into_iter().collect();
+    let params = WriteParams {
+        data_storage_version: Some(
+            ds.manifest()
+                .data_storage_format
+                .lance_file_format()
+                .to_selector(),
+        ),
+        session: Some(ds.session()),
+        ..params
+    };
+    let mut replacements = Vec::new();
     for (fid, rows) in by_fragment {
-        let take: Vec<u32> = rows.iter().map(|r| r.0).collect();
-        let part = take_rows(&values, &take)?;
-        let mut cols: Vec<ArrayRef> = vec![Arc::new(arrow::array::UInt64Array::from_iter_values(
-            rows.iter().map(|r| r.1),
-        ))];
-        let mut fs = vec![Field::new(ROW_ADDR, DataType::UInt64, false)];
-        for (f, c) in part.schema().fields().iter().zip(part.columns()) {
-            fs.push(f.as_ref().clone());
-            cols.push(c.clone());
-        }
-        let schema = Arc::new(Schema::new(fs));
-        let batch = RecordBatch::try_new(schema.clone(), cols).map_err(Error::storage)?;
-        let mut fragment = ds
+        let fragment = ds
             .get_fragment(fid as usize)
             .ok_or_else(|| Error::Storage(format!("fragment {fid} is gone")))?;
-        let r = fragment
-            .update_columns_with_offsets(
-                RecordBatchIterator::new([Ok(batch)], schema),
-                ROW_ADDR,
-                ROW_ADDR,
+        let n = fragment.physical_rows().await.map_err(lerr)?;
+        let mut slot: Vec<Option<u32>> = vec![None; n];
+        for (row, addr) in rows {
+            slot[(addr & 0xffff_ffff) as usize] = Some(row);
+        }
+        let stored = fragment
+            .metadata()
+            .files
+            .iter()
+            .any(|f| f.fields.iter().any(|id| field_ids.contains(id)));
+        let slot = Arc::new(slot);
+        let source: SendableRecordBatchStream = if stored && slot.iter().any(Option::is_none) {
+            merged_with_old(
+                ds,
+                fragment.metadata(),
+                &names,
+                schema.clone(),
+                values.clone(),
+                slot,
             )
+            .await?
+        } else {
+            let columns = values
+                .iter()
+                .map(|v| fragment_column(v, None, &slot, 0..slot.len()))
+                .collect::<Result<Vec<_>>>()?;
+            let batch = RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage)?;
+            Box::pin(RecordBatchStreamAdapter::new(
+                schema.clone(),
+                futures::stream::iter([Ok(batch)]),
+            ))
+        };
+        let written = FragmentCreateBuilder::new(ds.uri())
+            .schema(&target)
+            .write_params(&params)
+            .write(source, Some(fid))
             .await
             .map_err(lerr)?;
-        for f in r.fields_modified {
-            if !fields.contains(&f) {
-                fields.push(f);
-            }
-        }
-        offsets.insert(r.fragment.id, r.matched_offsets);
-        updated.push(r.fragment);
+        replacements.push(DataReplacementGroup(fid, written.files[0].clone()));
     }
     let next = Dataset::commit(
         Arc::new(ds.clone()),
-        Operation::Update {
-            removed_fragment_ids: vec![],
-            updated_fragments: updated,
-            new_fragments: vec![],
-            fields_modified: fields,
-            compacted_sstables: Vec::new(),
-            fields_for_preserving_frag_bitmap: vec![],
-            update_mode: Some(UpdateMode::RewriteColumns),
-            inserted_rows_filter: None,
-            updated_fragment_offsets: Some(UpdatedFragmentOffsets(offsets)),
-        },
+        Operation::DataReplacement { replacements },
         Some(ds.version().version),
         None,
         None,
@@ -788,6 +817,108 @@ async fn patch_columns(
     .await
     .map_err(lerr)?;
     Ok(Some(next.version().version))
+}
+
+/// A fragment's new column file as a stream, in row order: the fragment's stored values of
+/// `names` are read batch by batch, each row taking its new cell from `values` (per `slot`)
+/// or else its stored value; deleted rows are NULL. Memory stays one read batch.
+async fn merged_with_old(
+    ds: &Dataset,
+    fragment: &lance::table::format::Fragment,
+    names: &[&str],
+    schema: SchemaRef,
+    values: Vec<ArrayRef>,
+    slot: Arc<Vec<Option<u32>>>,
+) -> Result<SendableRecordBatchStream> {
+    let mut sc = ds.scan();
+    sc.with_fragments(vec![fragment.clone()])
+        .project(names)
+        .map_err(lerr)?
+        .with_row_address();
+    let stored = sc.try_into_stream().await.map_err(lerr)?;
+    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let chunk = {
+        let (schema, values, slot, next) =
+            (schema.clone(), values.clone(), slot.clone(), next.clone());
+        move |old: Option<RecordBatch>| -> Result<RecordBatch> {
+            let from = next.load(std::sync::atomic::Ordering::Relaxed);
+            let (to, at) = match &old {
+                Some(b) => {
+                    let addrs = b
+                        .column_by_name(ROW_ADDR)
+                        .ok_or_else(|| Error::Storage("a scan without row addresses".into()))?
+                        .as_primitive::<arrow::datatypes::UInt64Type>();
+                    let mut at = vec![None; slot.len()];
+                    for (i, a) in addrs.values().iter().enumerate() {
+                        at[(a & 0xffff_ffff) as usize] = Some(i);
+                    }
+                    let last = addrs
+                        .values()
+                        .last()
+                        .map_or(from, |a| (a & 0xffff_ffff) as usize + 1);
+                    (last, at)
+                }
+                None => (slot.len(), vec![None; slot.len()]),
+            };
+            next.store(to, std::sync::atomic::Ordering::Relaxed);
+            let columns = schema
+                .fields()
+                .iter()
+                .zip(&values)
+                .map(|(f, v)| {
+                    let o = old
+                        .as_ref()
+                        .map(|b| (b.column_by_name(f.name()).unwrap(), &at));
+                    fragment_column(v, o, &slot, from..to)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage)
+        }
+    };
+    let tail = chunk.clone();
+    let stream = stored
+        .map(move |b| {
+            b.map_err(lerr)
+                .and_then(|b| chunk(Some(b)))
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        })
+        .chain(futures::stream::once(async move {
+            tail(None).map_err(|e| DataFusionError::External(Box::new(e)))
+        }))
+        .filter(|b| futures::future::ready(!matches!(b, Ok(b) if b.num_rows() == 0)));
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+}
+
+/// Rows `rows` of a fragment's column: the new cell where `slot` names one, else the stored
+/// value of that row (`old`: the values and each row's index in them), else NULL. A whole
+/// fragment of new cells in order is `new` itself (no copy).
+fn fragment_column(
+    new: &ArrayRef,
+    old: Option<(&ArrayRef, &Vec<Option<usize>>)>,
+    slot: &[Option<u32>],
+    rows: std::ops::Range<usize>,
+) -> Result<ArrayRef> {
+    if rows.len() == new.len()
+        && slot[rows.clone()]
+            .iter()
+            .enumerate()
+            .all(|(i, r)| *r == Some(i as u32))
+    {
+        return Ok(new.clone());
+    }
+    let null = arrow::array::new_null_array(new.data_type(), 1);
+    let mut sources: Vec<&dyn Array> = vec![new.as_ref(), null.as_ref()];
+    if let Some((o, _)) = old {
+        sources.push(o.as_ref());
+    }
+    let picks: Vec<(usize, usize)> = rows
+        .map(|i| match (slot[i], old.and_then(|(_, at)| at[i])) {
+            (Some(r), _) => (0, r as usize),
+            (None, Some(j)) => (2, j),
+            (None, None) => (1, 0),
+        })
+        .collect();
+    arrow::compute::interleave(&sources, &picks).map_err(Error::storage)
 }
 
 fn write_params() -> WriteParams {
@@ -1651,6 +1782,53 @@ mod layout_tests {
         assert_eq!(ids.value(12), "r12");
         assert_eq!(ys.value(12), "Yr12");
         assert_eq!(ys.value(29), "Yr29");
+    }
+
+    async fn ys(t: &Tables) -> Vec<Option<String>> {
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let out = t
+            .scan(&ds, Some(&["_id".into(), "y".into()]), None, 100)
+            .await
+            .unwrap();
+        let b = concat_batches(&out[0].schema(), &out).unwrap();
+        let ys = b.column(1).as_string::<i32>();
+        (0..b.num_rows())
+            .map(|i| ys.is_valid(i).then(|| ys.value(i).to_string()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn partial_cell_writes_keep_the_other_rows_values() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.append_rows("t", vec![rows(0..6)]).await.unwrap();
+        let y = |i: usize| Some(format!("Yr{i}"));
+
+        // The column's first cells: rows without one read NULL.
+        t.write_cells("t", vec![cells(&["r1", "r3"])])
+            .await
+            .unwrap();
+        assert_eq!(ys(&t).await, vec![None, y(1), None, y(3), None, None]);
+        // Later cells of other rows keep the earlier ones, out of order too.
+        t.write_cells("t", vec![cells(&["r4", "r0"])])
+            .await
+            .unwrap();
+        assert_eq!(ys(&t).await, vec![y(0), y(1), None, y(3), y(4), None]);
+        // A deleted row keeps its slot in the fragment.
+        t.delete_ids("t", &["r2".into()]).await.unwrap();
+        t.write_cells("t", vec![cells(&["r5"])]).await.unwrap();
+        assert_eq!(ys(&t).await, vec![y(0), y(1), y(3), y(4), y(5)]);
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let l = layout(&ds);
+        assert_eq!((l.len(), l[0].1), (1, 6), "one fragment of 6 physical rows");
+        assert_eq!(
+            l[0].2.len(),
+            2,
+            "the rows' file and one file for the column"
+        );
     }
 }
 
