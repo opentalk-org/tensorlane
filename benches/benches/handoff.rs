@@ -37,6 +37,7 @@ fn hello(role: &str, host: &str) -> Message {
         labels: vec![],
         listen: None,
         token: None,
+        code: Default::default(),
     }
 }
 

@@ -39,6 +39,9 @@ pub struct Arena {
     base: NonNull<u8>,
     len: usize,
     _map: MmapMut,
+    /// Open with a shared lock while the arena lives: `remove_dead_arenas` takes the
+    /// lock of an arena whose process is gone (any pid namespace) and removes its file.
+    _owner: std::fs::File,
     /// Regions in allocation order: `(offset, length, released)`.
     regions: Mutex<VecDeque<(usize, usize, bool)>>,
 }
@@ -52,6 +55,8 @@ unsafe impl Sync for Arena {}
 
 impl Arena {
     pub fn create(dir: &Path) -> Result<Arena> {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(|| remove_dead_arenas(dir));
         let name = format!(
             "fg-arena-{}-{}",
             std::process::id(),
@@ -62,6 +67,7 @@ impl Arena {
             .write(true)
             .create_new(true)
             .open(dir.join(&name))?;
+        f.lock_shared()?;
         f.set_len(ARENA_BYTES as u64)?;
         // SAFETY: the file was just created by this process; only this arena writes it,
         // and only into regions it owns (see `alloc`).
@@ -73,6 +79,7 @@ impl Arena {
             base,
             len: ARENA_BYTES,
             _map: map,
+            _owner: f,
             regions: Mutex::default(),
         })
     }
@@ -168,20 +175,37 @@ struct MappedFile {
     _known: crate::shareable::Registration,
 }
 
+/// Remove the arena files of processes that are gone without removing their own (killed
+/// with -9): an arena whose owner's lock this process can take has no owner.
+pub fn remove_dead_arenas(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if !e.file_name().to_string_lossy().starts_with("fg-arena-") {
+            continue;
+        }
+        if let Ok(f) = std::fs::File::open(e.path())
+            && f.try_lock().is_ok()
+        {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Shared-memory files this connection reads, mapped once each: the peer's arena, and
 /// files its `Ref`s name.
 #[derive(Default)]
 pub struct Mapped {
     maps: HashMap<String, Arc<MappedFile>>,
-    /// The peer's own arenas: their files go when this connection does (the peer has exited
-    /// or is closing; a peer killed with -9 never removes its own).
-    arenas: Vec<std::path::PathBuf>,
+    dir: Option<std::path::PathBuf>,
 }
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        for path in &self.arenas {
-            let _ = std::fs::remove_file(path);
+        // The connection is gone, and its peer may be: its arena goes once nobody owns it.
+        if let Some(dir) = &self.dir {
+            remove_dead_arenas(dir);
         }
     }
 }
@@ -247,11 +271,8 @@ impl Mapped {
         if !name.starts_with("fg-arena-") {
             return Err(Error::Protocol(format!("bad arena name {name:?}")));
         }
-        let first = !self.maps.contains_key(name);
+        self.dir.get_or_insert_with(|| dir.to_path_buf());
         let file = self.file(dir, name)?;
-        if first {
-            self.arenas.push(dir.join(name));
-        }
         let held = Held {
             _map: file.clone(),
             back: Back::Release(offset as u64),
@@ -280,6 +301,17 @@ impl Mapped {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arenas_of_gone_processes_are_removed_live_ones_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = Arena::create(dir.path()).unwrap();
+        // A file no process holds, as a killed process leaves it.
+        std::fs::write(dir.path().join("fg-arena-999999-0"), b"").unwrap();
+        remove_dead_arenas(dir.path());
+        assert!(dir.path().join(&live.name).exists());
+        assert!(!dir.path().join("fg-arena-999999-0").exists());
+    }
 
     #[test]
     fn regions_are_reused_after_release() {
