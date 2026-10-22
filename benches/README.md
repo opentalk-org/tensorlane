@@ -27,6 +27,7 @@ cargo bench -p fg-benches --bench reorder   # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
+cargo bench -p fg-benches --bench blobs     # FG_BENCH_EACH=1000 FG_BENCH_BIG=100
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -333,6 +334,34 @@ from submission, the median run):
   to per-row readers as they finish; ordered readers (streaming calls) get them through a
   buffer that keeps 64 MB (`Config::reorder_bytes`) and spills the rest to a local file.
 
+## Blob packs
+
+`cargo bench -p fg-benches --bench blobs`, release build, local NVMe store dir, one run
+each; other worktrees' builds shared the machine. Before: one file per blob,
+`store/blobs/<hash>` (commit `e2d2474`). After: `store/blobs.lance`, one fragment per
+`settle`.
+
+| | before | after |
+| --- | --- | --- |
+| 1 KB puts, each durable (`put_bytes`) | 32 305 blobs/s (10 000) | 117 blobs/s (1 000) |
+| 10 000 × 1 KB, one commit | 0.46 s, 21 862 blobs/s | 0.52 s, 19 197 blobs/s |
+| store files after those 10 000 | 10 001 | 9 |
+| 100 × 64 MB, one commit | 4.2 s, 1 591 MB/s | 18.5 s, 363 MB/s |
+| read one 1 KB blob into a fresh disk cache | median 0.150 ms, max 0.18 ms | median 2.1 ms, max 49 ms |
+
+What the numbers show:
+- On a local dir, "before" stores a blob as a hard link and reads it in place, so it
+  copies nothing. "After" copies every byte into a Lance data file and reads it back by
+  hash lookup plus a ranged read. Object-store figures (one PUT per blob before, one per
+  commit after) are not measured.
+- A durable put of a single blob is one Lance commit: 8.6 ms each at 1 000 blobs, and it
+  grows with the number of packs: 10 000 one-blob packs took 2 321 s, about 0.4 s each at
+  the end (measured before unindexed packs got a delta index every 32 packs; the 1 000-put
+  row is with it). Call results take this path, once per call.
+- Large blobs pay a copy: 363 MB/s against 1.3 GB/s for the disk.
+- The read row opens a fresh `Store` per read: it measures opening `blobs.lance`, the hash
+  lookup and the ranged read. The 49 ms maximum is a dataset open, not a warm node's read.
+
 ## Scale-out on one machine
 
 `benches/scale_out.py <rows> [nodes]`, dev build: `fg server` and 1 or 3 `fg node`
@@ -380,5 +409,9 @@ gets one column patch per node instead of one. The coordinator still writes ever
 - **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
   the 200k target was met idle before and is not re-measured idle.
 - The coordinator's CPU at 10 commits/s has no bench yet.
+- **Pack count** grows by one per commit of a node and per durable put: about 864 000
+  packs a day at 100 machines committing every 10 s. Each Lance commit of `blobs.lance`
+  writes a manifest that lists every pack, and `fg gc` rewrites only packs at least half
+  deleted, so nothing merges small live packs yet.
 - **Stored views as references** are kept only when their rows form runs of 4096+ input
   rows on average (`views` bench above); every other stored view is materialized.

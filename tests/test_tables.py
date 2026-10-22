@@ -7,7 +7,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import rows
+from conftest import rows, stored_blobs
 
 
 def test_literal_rows_and_edits(p):
@@ -137,7 +137,7 @@ def test_paths_are_blobs(p, tmp_path):
     assert r["text"] == "HELLO"
     blob = p.get(r["made"])
     assert blob.read_text() == "HELLO"
-    assert (pathlib.Path(p._runtime.store_uri) / "blobs" / r["made"]).exists()
+    assert r["made"] in stored_blobs(p._runtime.store_uri)
     [path] = p.get(files.made)
     assert isinstance(path, pathlib.Path) and path.read_text() == "HELLO"
 

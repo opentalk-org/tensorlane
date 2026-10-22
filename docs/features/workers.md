@@ -224,15 +224,27 @@ Rust serving the per-row op `double`.
 
 ## Blobs
 
-- A worker's file goes into its node's disk cache, and the node uploads it in the
-  background. Uploads in flight are bounded (`UPLOAD_BYTES`), so a slow store blocks the
-  producer.
-- A node writes a commit log, or replies to a peer's batch, only after its uploads are in
-  the object store: a commit is never durable before the blobs it names (design §7).
+- A worker's file goes into its node's disk cache and waits for the node's next commit.
+  At most `UPLOAD_BYTES` (256 MB) wait; past it, a put writes them out first, so a slow
+  store blocks the producer.
+- A node writes a commit log, or replies to a peer's batch, only after it has written the
+  waiting blobs as one fragment of `store/blobs.lance` (`BlobStore::settle`): a commit is
+  never durable before the blobs it names (design §7). The coordinator settles before a
+  literal table write and before planning a job (its code bundle); test mode settles
+  before each commit.
+- A blob whose hash `blobs.lance` already holds is not written again. Two nodes settling
+  the same new hash at the same moment can each write it: the lookup and the append are
+  not one transaction. Reads take either row; GC removes both.
+- `fg gc` deletes unreferenced hashes. A pack at least half deleted is rewritten; other
+  packs stay as they are. Versions of `blobs.lance` older than the retention cutoff are
+  removed, which frees the deleted bytes.
+- Every node commits its packs to `blobs.lance` directly. Lance commits a version with a
+  conditional put on `s3://`, `gs://` and local stores, and appends never conflict; a
+  store without conditional puts cannot hold `blobs.lance` safely.
 - A node resolves a hash for its worker from its disk cache, then from the peers that sent
   it batches of that project or answered its batches, then from the object store. A peer
   serves only its disk cache, and only blobs of the projects the asking node serves.
-- A local-directory store has no upload and no peer fetch: the store file is the path.
+- A worker on the same machine gets the path of the blob's file in its node's disk cache.
 - `fg server --store s3://…` and `gs://…` take credentials and endpoint from the
   environment (`AWS_*`, `GOOGLE_*`).
 

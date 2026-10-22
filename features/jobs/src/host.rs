@@ -296,6 +296,7 @@ impl ProjectHost {
         rows: &RecordBatch,
         content_hash: &str,
     ) -> Result<Option<u64>> {
+        self.store.blobs().settle().await?;
         let v = self
             .tables
             .sync_literal(&self.catalog, table, rows, content_hash)
@@ -309,6 +310,7 @@ impl ProjectHost {
     }
 
     pub async fn append(&self, table: &str, rows: &RecordBatch) -> Result<Option<u64>> {
+        self.store.blobs().settle().await?;
         let v = self.tables.append(&self.catalog, table, rows).await?;
         if let Some(v) = v {
             self.catalog
@@ -319,6 +321,7 @@ impl ProjectHost {
     }
 
     pub async fn update(&self, table: &str, values: &RecordBatch) -> Result<Option<u64>> {
+        self.store.blobs().settle().await?;
         let v = self.tables.update_row(table, values).await?;
         if let Some(v) = v {
             self.catalog.record_commit(table, v, None, 1, None).await?;
@@ -337,6 +340,9 @@ impl ProjectHost {
     /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
     /// reports its end with `finish`.
     pub async fn plan(&self, req: RunRequest) -> Result<JobPlan> {
+        // The job's code bundle and every literal's files are in the store before any node
+        // reads them.
+        self.store.blobs().settle().await?;
         let plan = self.coordinator.submit(req).await?;
         self.ends
             .lock()
@@ -523,13 +529,14 @@ impl ProjectHost {
         self.sql.query(query, &params, &Snapshot::default()).await
     }
 
-    /// Store a file as a blob; returns its hash.
+    /// Store a file as a blob; returns its hash. It is durable once the commit or job that
+    /// names it starts (`settle`).
     pub async fn put_blob(&self, path: &Path) -> Result<String> {
-        self.store.blobs().put_file(path).await
+        self.store.blobs().put_file_later(path).await
     }
 
     pub async fn put_blob_bytes(&self, bytes: Vec<u8>) -> Result<String> {
-        self.store.blobs().put_bytes(bytes).await
+        self.store.blobs().put_bytes_later(bytes).await
     }
 
     /// A local path holding a blob.

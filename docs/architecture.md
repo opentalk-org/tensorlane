@@ -77,7 +77,7 @@ coordinator handles control only and never sees row data.
  ┌───────────────────────────────────────────────────────────────────┐
  │ object store (`store`)                                            │
  │ Lance tables: rows, columns, cache entries, yields, read positions│
- │ blobs/<blake3>: audio, checkpoints, large yielded state           │
+ │ blobs.lance: audio, checkpoints, large yielded state, by hash     │
  └───────────────────────────────────────────────────────────────────┘
 ```
 
@@ -219,7 +219,7 @@ store/
 ├── tables/<table>.lance        rows + computed columns as aligned fragments
 │                               (_id, _pos, _job, _parent, _call, _cursor)
 ├── cache/                      cache entries, stored next to the outputs and probed by merge
-├── blobs/<blake3>              content-addressed files, never duplicated
+├── blobs.lance                 content-addressed blobs: one pack (fragment) per commit
 └── system/                     fg.calls, fg.logs, fg.errors (Lance)
 catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases
 ```
@@ -239,7 +239,7 @@ Scale-out never changes what a user sees.
 | Commits | one sequence via the coordinator | per-machine logs, fenced by lease generation |
 | Placement | whole tables per node | 1024 partitions by root `_id`, leased and handed off |
 | `by=` | 4096 buckets, each one call with its own state | same |
-| Small files | one blob per file | blob packs per commit |
+| Small files | one pack per commit in `blobs.lance` | same |
 | Coordinator down | jobs wait | lease clocks pause; records rebuilt from logs |
 
 ## 8. Use cases: every line of code as a box

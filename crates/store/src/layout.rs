@@ -9,7 +9,7 @@ use crate::BlobStore;
 use crate::credentials::{Credentials, S3Credentials, StoreOptions};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 
 /// Where a project's data lives. Paths follow the reading contract and never change.
 #[derive(Clone)]
@@ -97,10 +97,9 @@ impl Store {
             None => uri.trim_end_matches('/').to_string(),
         };
         let blobs = BlobStore::new(
-            objects.clone(),
-            prefix.clone().join("blobs"),
-            local.as_ref().map(|d| d.join("blobs")),
+            format!("{uri}/blobs.lance"),
             cache_dir.join("blobs"),
+            credentials.clone(),
         );
         let store = Store {
             uri,
@@ -217,7 +216,12 @@ impl Store {
             "contract": CONTRACT_VERSION,
             "lance_format": "2.1",
             "tables": "tables/<table>.lance",
-            "blobs": "blobs/<blake3 hex>",
+            "blobs": {
+                "dataset": "blobs.lance",
+                "columns": {"hash": "fixed_size_binary(32), BLAKE3",
+                            "bytes": "large_binary, Lance blob encoding (take_blobs)",
+                            "written": "int64, microseconds since the epoch"}
+            },
             "system_columns": {
                 "_id": "utf8", "_pos": "list<uint64>", "_job": "utf8",
                 "_parent": "utf8", "_call": "utf8",

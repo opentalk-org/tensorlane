@@ -2767,15 +2767,20 @@ dependencies = [
 name = "fg-store"
 version = "0.1.0"
 dependencies = [
+ "arrow",
  "async-trait",
  "blake3",
  "bytes",
+ "chrono",
  "fg-core",
  "futures",
+ "lance",
+ "lance-index",
  "object_store 0.14.2",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
  "url",
 ]
 

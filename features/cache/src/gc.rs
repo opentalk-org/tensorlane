@@ -461,9 +461,8 @@ async fn prune_blobs(
         }
     }
     let gone = missing_from(old, referenced)?;
-    for k in &gone {
-        blobs.remove(&k.to_hex()).await?;
-    }
+    let hashes: Vec<String> = gone.iter().map(Key::to_hex).collect();
+    blobs.remove_many(&hashes, cutoff).await?;
     Ok(gone.len() as u64)
 }
 
