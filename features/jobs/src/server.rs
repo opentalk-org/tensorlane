@@ -129,6 +129,10 @@ struct JobEntry {
     generation: u64,
     #[serde(skip)]
     home: Option<String>,
+    /// Some of its work was handed out twice (a re-lease, a moved or requeued partition
+    /// lease), so rows it writes may be there already.
+    #[serde(default)]
+    redone: bool,
     /// A job run in partition leases (design §7); rebuilt when a restart re-leases it.
     #[serde(skip)]
     chunks: Option<Chunks>,
@@ -189,7 +193,7 @@ impl LeaseClock {
 }
 
 /// Partition leases per node runtime of a partitioned job.
-const LEASES_PER_NODE: u32 = 2;
+const LEASES_PER_NODE: u32 = 1;
 
 /// A lease running this long is handed to an idle node runtime (`FG_HANDOFF_MS`).
 fn handoff_after() -> std::time::Duration {
@@ -807,6 +811,7 @@ impl Server {
                     let (lost, kept): (Vec<_>, Vec<_>) =
                         c.running.drain(..).partition(|l| l.node == node);
                     c.running = kept;
+                    j.redone |= !lost.is_empty();
                     for l in lost.into_iter().rev() {
                         c.queue.push_front(l.range);
                     }
@@ -1026,6 +1031,7 @@ impl Server {
         let credentials = host.store.dataset_options().await?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+            j.redone |= j.generation != 0;
             j.home = Some(home.id.clone());
             j.generation = generation;
         }
@@ -1076,6 +1082,7 @@ impl Server {
         let ranges = PartitionRange::split(count, LEASES_PER_NODE * nodes.len() as u32);
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+            j.redone |= j.generation != 0;
             j.home = Some(nodes[0].id.clone());
             j.generation = generation;
             j.chunks = Some(Chunks {
@@ -1145,6 +1152,7 @@ impl Server {
                         return Ok(Some(None));
                     };
                     let old = c.running.remove(i);
+                    j.redone = true;
                     let r = old.range;
                     moved = Some(old);
                     r
@@ -1314,14 +1322,23 @@ impl Server {
                 let host = self.project(project()?).await?;
                 let project = project()?;
                 let results = host
-                    .compact_log(arg_str(args, "path")?, |job, generation| {
-                        if !self.jobs.lock().unwrap().contains_key(job) {
-                            return Err(Error::PermissionDenied(format!(
-                                "lease generation {generation} of {job}: the job has ended"
-                            )));
-                        }
-                        self.check_generation(project, job, generation)
-                    })
+                    .compact_log(
+                        arg_str(args, "path")?,
+                        |job, generation| {
+                            if !self.jobs.lock().unwrap().contains_key(job) {
+                                return Err(Error::PermissionDenied(format!(
+                                    "lease generation {generation} of {job}: the job has ended"
+                                )));
+                            }
+                            self.check_generation(project, job, generation)
+                        },
+                        |job, table| match self.jobs.lock().unwrap().get(job) {
+                            Some(j) if !j.redone && j.plan.new_tables.contains(table) => {
+                                fg_partitions::Rows::New
+                            }
+                            _ => fg_partitions::Rows::MayExist,
+                        },
+                    )
                     .await?;
                 let entries: Vec<Value> = results
                     .into_iter()
@@ -1671,6 +1688,7 @@ impl Server {
                 plan,
                 generation: 0,
                 home: None,
+                redone: false,
                 chunks: None,
             },
         );

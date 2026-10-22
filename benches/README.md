@@ -27,7 +27,7 @@ cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
-uv run --project python python benches/scale_out.py 20000      # 3 local node runtimes
+uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -114,32 +114,35 @@ CPU per row (design §7 "Scale check").
 
 ## Scale-out on one machine
 
-`benches/scale_out.py 20000` at commit of this section, dev build: `fg server` and 3
-`fg node` processes on this machine over TCP+TLS, one local store. Not a multi-machine
-measurement; 10–100 machines and 100M–1B rows are unmeasured.
+`benches/scale_out.py <rows> [nodes]`, dev build: `fg server` and 1 or 3 `fg node`
+processes on this machine over TCP+TLS, one local store. Not a multi-machine measurement;
+10–100 machines and 100M–1B rows are unmeasured. Other builds shared the machine, and
+repeated runs differ by up to 1.6x (6.1 s and 9.5 s for the same 3-node job).
 
-| Measure | Value |
-| --- | --- |
-| Per-row job (1→1, 1→N, a column on the children), 3 nodes in partition leases | 4.5 s, 13k cells/s |
-| Row-local view + `by=` dedup (one node) | 1.1 s |
-| All-hit rerun of the per-row job | 3.4 s |
-| Coordinator peak RSS / node peak RSS | 149 MB / 210–215 MB |
-| Catalog rows (no per-row state) | 30 table versions, 37 logs, 12 leases, 2 calls, 3 jobs |
-| Commit logs | 37, 1.4 per node per second (the run is short; each lease's end flushes one) |
-| `kill -9` of 1 of 3 nodes a third into the job | 5.1 s instead of 4.5 s, no duplicates |
+200k parents, 400k children (`d` on the parents, the 1→N `parts`, `p1` on the children):
 
-The same per-row job with 1 node against 3 (`p.run(parts, parts.p1)` alone, dev build):
+| Measure | Before (`b1f4830`) | After, 1 node | After, 3 nodes |
+| --- | --- | --- | --- |
+| `p.run(parts, parts.p1)` alone | 7.6 s / 49 s (1 / 3 nodes) | 3.9 s | 3.1–3.3 s |
+| Per-row job: `d`, `parts`, `p1` | not measured | 4.6 s | 6.1–9.5 s |
+| All-hit rerun of the per-row job | not measured | 9.8 s | 8.3–12.7 s |
+| Coordinator / node peak RSS | | 609 MB / 449 MB | 500–512 MB / 267–367 MB |
+| Catalog rows | | 11 versions, 10 logs | 19–22 versions, 20–21 logs, 6 leases |
+| Commit logs per node per second | | 0.64 | 0.30–0.43 |
+| `kill -9` of 1 of 3 nodes a third into the job | | | 10.1 s and 15.6 s, no duplicates |
 
-| Rows | 1 node | 3 nodes |
-| --- | --- | --- |
-| 20k parents | 1.2 s | 2.7–3.4 s |
-| 200k parents | 7.6 s | 49 s |
+What changed the numbers:
+- Rows a job upserts into a table that had no version when the job was planned are
+  appended, unless some of the job's work was handed out twice (a re-lease, a moved or
+  requeued partition lease). Upserts had searched an `_id` index whose newest rows were
+  not folded in yet: 195 µs per row on 3 nodes.
+- Cells of rows written in the same log join those rows before anything is written.
+- One partition lease per node runtime: every lease scans the input table and adds commits.
 
-Scale-out is slower than one node on this machine: the coordinator builds every log into
-Lance, and with three writers that work grows (127 s of log building summed over
-concurrent builds at 200k parents, against 5 s on one node), while the Python work it
-spreads is cheap. Building logs on the node runtimes, or in parallel per partition, is the
-next step; until then partition leases buy failure handling and hand-off, not speed.
+Not reached: 3 nodes are slower than 1 on the full per-row job. Each node writes the cells
+of `d` into every fragment of `nums` (hash partitions cut across fragments), so a fragment
+gets one column patch per node instead of one. The coordinator still writes every row
+(the logs carry rows, not pre-written fragments).
 
 ## Known limits these numbers show
 
