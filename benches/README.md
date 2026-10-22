@@ -30,6 +30,7 @@ cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
+uv run --project python python benches/wide_cluster.py 3 64       # 64 MB cells, one hop, local cluster
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
@@ -241,11 +242,63 @@ What the split shows is left:
   1.6–2.0 µs in test mode, for any column type, unbatched or batched.
 - **Wide outputs cost the runtime most.** With a 1 KB string in and an int out, the runtime
   is 2.9 µs per row (1.6 µs of it is the all-hit probe and keying of the 1 KB input); with
-  the same 1 KB string out, 24–28 µs. The difference is the commit of the output cell into
-  the table and the op cache (Lance FSST string compression and copies dominate a perf
-  profile).
+  the same 1 KB string out, 24–28 µs. The difference was the commit of the output cell into
+  the table and the op cache; "Cell writes and commit logs" below has what that cost
+  after op cache entries became references and cell writes stopped joining.
 - **`Path` values** still cost 9–15 µs of conversion per row for tiny files: each new
   hash is one call into the node runtime and a `stat`.
+
+## Cell writes and commit logs
+
+What a computed cell costs to commit, in test mode and on a local cluster. Two changes:
+- **Op cache entries reference committed cells** instead of holding a second copy of the
+  value. A 20k-row column of 1 KB strings: table 6.9 MB, op cache 1.4 MB.
+- **Cell writes replace each touched fragment's column file whole** (one Lance
+  `DataReplacement`), reading the fragment's stored values only when some of its rows
+  get no new cell. They no longer go through Lance's `update_columns`, a hash join of the
+  cells against every row of the fragment (`HashJoiner` was 8–10% of a perf profile of
+  the int rows). **Built commit logs keep only their footer**, and log entries are read
+  without a copy.
+
+`row_cost.py`, test mode, 50k rows, µs of CPU per row, before → after the second change
+(both with the first). Load average 1.3–3 during both runs:
+
+| column | batch | total | runtime |
+| --- | --- | --- | --- |
+| int | 1 | 2.49 → 2.27 | 1.70 → 1.46 |
+| int | 1024 | 2.03 → 1.66 | 1.83 → 1.47 |
+| str | 1024 | 2.34 → 1.69 | 2.11 → 1.51 |
+| str 1 KB | 1 | 18.7 → 15.3 | 17.1 → 14.1 |
+| str 1 KB | 1024 | 13.4 → 10.5 | 12.5 → 9.98 |
+| struct | 1024 | 3.52 → 2.84 | 2.10 → 1.66 |
+| `Path` (tiny files) | 1024 | 13.5 → 11.8 | 4.11 → 2.50 |
+
+`row_cost_cluster.py`, 200k rows, workers without py-spy, after only: node runtime
+2.60–2.75 µs per row for every column (3.50–3.80 in the table above, measured on an older
+commit). The coordinator spends 1.2–1.5 µs per row: since commits go through per-machine
+commit logs, it builds every log into Lance. This change has no before figure for it.
+
+`wide_cluster.py`, one 1→1 hop over 3 rows of 64 MB on a local cluster (the op returns its
+input), three runs:
+
+| | before | after |
+| --- | --- | --- |
+| hop, job submitted to finished | 3.0–3.6 s | 2.6–3.0 s |
+| coordinator: build the hop's log into Lance | 1.0–1.3 s | 0.59–0.73 s |
+| of it: read the log back | 265 ms | 90 ms |
+| logs left in the store | 384 MB | 0 MB (footers only) |
+| `cache:hop` | 0 MB | 0 MB |
+
+Where the 2.6 s of an "after" hop goes (`FG_BENCH_PHASES=1 FG_LOG=warn,fg_jobs=debug`, ms
+from submission, the median run):
+- 0–650: from submission to the first worker call (planning, lease, reading the 192 MB
+  input, handing it to the worker).
+- 650–1420: the worker call, 3 rows in and out.
+- 1420–1570: the output cells reach the node's commit log, which closes when the stage
+  ends (no commit-interval wait).
+- 1570–1920: the log is encoded and written (one 192 MB PUT) and the coordinator called.
+- 1920–2520: the coordinator builds it, 0.5 s of it writing the 192 MB column file.
+- 2520–2570: the logs of the cache entries and the system records, and the job's end.
 
 ## What changed the numbers
 
