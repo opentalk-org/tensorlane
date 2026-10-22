@@ -209,6 +209,10 @@ What changed the numbers:
   not folded in yet: 195 µs per row on 3 nodes.
 - Cells of rows written in the same log join those rows before anything is written.
 - One partition lease per node runtime: every lease scans the input table and adds commits.
+- All-hit reruns: a 1→N stage passes stored children on with their stored cells, and finds
+  them through the `_id` index. Before, a rerun copied every cell of the children's columns
+  from the op cache again and scanned the child table once per 1000 children. 200k
+  parents on 1 node: rerun 5.1 s against 8.0 s for the first run (14.6 s before).
 
 Not reached: 3 nodes are slower than 1 on the full per-row job. Each node writes the cells
 of `d` into every fragment of `nums` (hash partitions cut across fragments), so a fragment
