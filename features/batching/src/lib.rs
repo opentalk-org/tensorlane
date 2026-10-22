@@ -5,7 +5,7 @@
 //! out of memory is split in half and both halves are sent again; a single row is final.
 //! Batching only decides placement: it never touches keys or values.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -114,6 +114,9 @@ struct Queue<O> {
     pending: Vec<(Row, f64)>,
     oldest: Option<Instant>,
     ready: VecDeque<Vec<Row>>,
+    /// Rows sent again after an out-of-memory split: the first attempt may have opened
+    /// their GPU handles, so they go without them.
+    resent: HashSet<Row>,
 }
 
 impl<O: Outcome> Queue<O> {
@@ -126,6 +129,7 @@ impl<O: Outcome> Queue<O> {
             pending: Vec::new(),
             oldest: None,
             ready: VecDeque::new(),
+            resent: HashSet::new(),
         }
     }
 
@@ -221,7 +225,22 @@ impl<O: Outcome> Queue<O> {
             })
             .collect();
         let inputs: Vec<&RecordBatch> = order.iter().map(|s| &self.subs[s].input).collect();
-        interleave_record_batch(&inputs, &indices).map_err(|e| Error::Worker(e.to_string()))
+        // One submission's consecutive rows: a slice, not a copy.
+        let input = if let [only] = inputs.as_slice()
+            && let Some(&(_, first)) = indices.first()
+            && indices
+                .iter()
+                .enumerate()
+                .all(|(i, (_, r))| *r == first + i)
+        {
+            only.slice(first, indices.len())
+        } else {
+            interleave_record_batch(&inputs, &indices).map_err(|e| Error::Worker(e.to_string()))?
+        };
+        if chunk.iter().any(|r| self.resent.contains(r)) {
+            return Ok(fg_protocol::split_handles(&input).0);
+        }
+        Ok(input)
     }
 
     fn finish(&mut self, chunk: Vec<Row>, outcome: Result<O>) {
@@ -230,11 +249,15 @@ impl<O: Outcome> Queue<O> {
             Err(e) => return self.fail(&chunk, e),
         };
         if outcome.out_of_memory() && chunk.len() > 1 {
+            self.resent.extend(chunk.iter().copied());
             let mut first = chunk;
             let second = first.split_off(first.len() / 2);
             self.ready.push_front(second);
             self.ready.push_front(first);
             return;
+        }
+        for r in &chunk {
+            self.resent.remove(r);
         }
         let outcome = Arc::new(outcome);
         let mut by_sub: HashMap<u64, Vec<(u32, u32)>> = HashMap::new();

@@ -6,7 +6,8 @@
 //! 2. The sender sends the handle `name, offset, length` (`BodyKind::Buffers`).
 //! 3. The receiver maps the arena once (`Mapped::view`); its arrays point into the region.
 //! 4. When the last of them is dropped, the receiver sends `Release { offset }` and the
-//!    sender's `Arena::release` makes the region reusable. Regions are reused in
+//!    sender's `Arena::release` makes the region reusable. (A buffer named as a `Ref` is
+//!    lent instead: the sender holds it until the receiver's `Unref`.) Regions are reused in
 //!    allocation order (a ring), so pages are touched once and steady-state batches cost
 //!    one memory copy and no page faults.
 
@@ -151,65 +152,128 @@ impl Drop for Arena {
     }
 }
 
-/// Arenas of the peer this connection reads from, mapped once each.
+/// What a receiver sends back once arrays no longer point into memory it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// A region of the peer's arena (`Release`).
+    Release(u64),
+    /// A buffer the peer lent as a `Ref` (`Unref`).
+    Unref(u64),
+}
+
+/// A shared-memory file mapped read-only, known to `shareable` while mapped, so buffers
+/// pointing into it can be passed on to another process as `Ref`s.
+struct MappedFile {
+    map: Mmap,
+    _known: crate::shareable::Registration,
+}
+
+/// Shared-memory files this connection reads, mapped once each: the peer's arena, and
+/// files its `Ref`s name.
 #[derive(Default)]
 pub struct Mapped {
-    maps: HashMap<String, Arc<Mmap>>,
+    maps: HashMap<String, Arc<MappedFile>>,
+    /// The peer's own arenas: their files go when this connection does (the peer has exited
+    /// or is closing; a peer killed with -9 never removes its own).
+    arenas: Vec<std::path::PathBuf>,
 }
 
-/// Keeps a region mapped while arrays point into it; tells the peer when they are gone.
-struct Region {
-    _map: Arc<Mmap>,
-    offset: usize,
-    release: mpsc::UnboundedSender<u64>,
-}
-
-impl Drop for Region {
+impl Drop for Mapped {
     fn drop(&mut self) {
-        let _ = self.release.send(self.offset as u64);
+        for path in &self.arenas {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Keeps a region or a lent buffer mapped while arrays point into it; tells the peer
+/// when they are gone.
+struct Held {
+    _map: Arc<MappedFile>,
+    back: Back,
+    to: mpsc::UnboundedSender<Back>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let _ = self.to.send(self.back);
     }
 }
 
 impl Mapped {
+    fn file(&mut self, dir: &Path, name: &str) -> Result<Arc<MappedFile>> {
+        if !crate::shareable::valid_name(name) {
+            return Err(Error::Protocol(format!(
+                "bad shared-memory file name {name:?}"
+            )));
+        }
+        if let Some(m) = self.maps.get(name) {
+            return Ok(m.clone());
+        }
+        let f = std::fs::File::open(dir.join(name))?;
+        // SAFETY: the sender writes an arena region only before sending its handle and does
+        // not reuse it before this side releases it, and a lent buffer is kept unchanged by
+        // its lender until this side returns it, so the bytes read through this read-only
+        // mapping do not change while arrays point at them.
+        let map = unsafe { Mmap::map(&f)? };
+        let known = crate::shareable::register(map.as_ptr() as usize, map.len(), name, 0);
+        let m = Arc::new(MappedFile { map, _known: known });
+        self.maps.insert(name.to_string(), m.clone());
+        Ok(m)
+    }
+
+    fn buffer(file: Arc<MappedFile>, offset: usize, len: usize, held: Held) -> Result<Buffer> {
+        if offset + len > file.map.len() {
+            return Err(Error::Protocol(
+                "shared buffer out of its file's bounds".into(),
+            ));
+        }
+        let ptr = NonNull::new(file.map.as_ptr() as *mut u8)
+            .ok_or_else(|| Error::Protocol("null mapping".into()))?;
+        // SAFETY: `[offset, offset + len)` is inside the mapping (checked above), which
+        // `held` keeps alive; the bytes are not written while mapped here (see `file`).
+        Ok(unsafe { Buffer::from_custom_allocation(ptr.add(offset), len, Arc::new(held)) })
+    }
+
+    /// The region `[offset, offset + len)` of the peer's arena `name`.
     pub fn view(
         &mut self,
         dir: &Path,
         name: &str,
         offset: usize,
         len: usize,
-        release: &mpsc::UnboundedSender<u64>,
+        to: &mpsc::UnboundedSender<Back>,
     ) -> Result<Buffer> {
-        if name.contains('/') || !name.starts_with("fg-arena-") {
+        if !name.starts_with("fg-arena-") {
             return Err(Error::Protocol(format!("bad arena name {name:?}")));
         }
-        let map = match self.maps.get(name) {
-            Some(m) => m.clone(),
-            None => {
-                let path = dir.join(name);
-                let f = std::fs::File::open(&path)?;
-                // SAFETY: the sender only writes regions it has not yet sent and does not
-                // reuse a region before this side releases it, so the bytes read through
-                // this read-only mapping do not change while arrays point at them.
-                let m = Arc::new(unsafe { Mmap::map(&f)? });
-                // Both sides have it mapped; the file goes away with the last mapping.
-                let _ = std::fs::remove_file(&path);
-                self.maps.insert(name.to_string(), m.clone());
-                m
-            }
-        };
-        if offset + len > map.len() {
-            return Err(Error::Protocol("arena region out of bounds".into()));
+        let first = !self.maps.contains_key(name);
+        let file = self.file(dir, name)?;
+        if first {
+            self.arenas.push(dir.join(name));
         }
-        let ptr = NonNull::new(map.as_ptr() as *mut u8)
-            .ok_or_else(|| Error::Protocol("null mapping".into()))?;
-        let owner = Arc::new(Region {
-            _map: map,
-            offset,
-            release: release.clone(),
-        });
-        // SAFETY: `[offset, offset + len)` is inside the mapping (checked above), which
-        // `owner` keeps alive; the region is not written while mapped here (see above).
-        Ok(unsafe { Buffer::from_custom_allocation(ptr.add(offset), len, owner) })
+        let held = Held {
+            _map: file.clone(),
+            back: Back::Release(offset as u64),
+            to: to.clone(),
+        };
+        Self::buffer(file, offset, len, held)
+    }
+
+    /// The buffer a `Ref` names, kept lent until the returned buffer is dropped.
+    pub fn lent(
+        &mut self,
+        dir: &Path,
+        r: &Ref,
+        to: &mpsc::UnboundedSender<Back>,
+    ) -> Result<Buffer> {
+        let file = self.file(dir, &r.file)?;
+        let held = Held {
+            _map: file.clone(),
+            back: Back::Unref(r.lend),
+            to: to.clone(),
+        };
+        Self::buffer(file, r.offset as usize, r.len as usize, held)
     }
 }
 
@@ -245,7 +309,7 @@ mod tests {
         )])
         .unwrap();
         let h = a.write(&b, &|_| None).unwrap().expect("fits");
-        let (rel, _rx) = mpsc::unbounded_channel();
+        let (rel, _rx) = mpsc::unbounded_channel::<Back>();
         let view = Mapped::default()
             .view(
                 dir.path(),

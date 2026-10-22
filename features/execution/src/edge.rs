@@ -316,7 +316,10 @@ impl Receiver {
         }
         let mut parts = vec![first.batch];
         let mut rows = parts[0].num_rows();
-        while rows < max_rows {
+        let mut bytes = parts[0].get_array_memory_size();
+        // Only small batches are joined: joining copies, and large buffers (tensors handed
+        // over in shared memory) go on as they are.
+        while rows < max_rows && bytes < COALESCE_MAX_BYTES {
             let Some(next) = self.try_next()? else { break };
             if next.deleted
                 || next.fresh != first.fresh
@@ -327,6 +330,7 @@ impl Receiver {
                 break;
             }
             rows += next.batch.num_rows();
+            bytes += next.batch.get_array_memory_size();
             parts.push(next.batch);
         }
         if parts.len() == 1 {
@@ -337,6 +341,9 @@ impl Receiver {
         Ok(Some(Msg::rows(batch, first.fresh)))
     }
 }
+
+/// Batches are joined in `recv_batch` until they hold this many bytes.
+const COALESCE_MAX_BYTES: usize = 1 << 20;
 
 /// Deliver one message to every reader of an output.
 pub async fn broadcast(outs: &[Sender], msg: Msg) -> Result<()> {

@@ -2532,6 +2532,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "fg-core",
+ "fg-protocol",
  "futures",
  "tokio",
 ]

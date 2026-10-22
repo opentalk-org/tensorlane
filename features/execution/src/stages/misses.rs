@@ -102,14 +102,40 @@ pub(crate) async fn call(
         })
         .collect();
     let arrays: Vec<&dyn Array> = cast.iter().map(|a| a.as_ref()).collect();
-    let values = interleave(&arrays, &index).map_err(Error::storage)?;
-    let values = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("value", dt, true).with_metadata(meta),
-        ])),
-        vec![values],
-    )
-    .map_err(Error::storage)?;
+    // One batch held every row, in order: its array as it came (no copy), and with it the
+    // GPU handles of its values. Otherwise each row's handle goes back to its producer.
+    let whole = cast.len() == 2
+        && cast[0].len() == n
+        && index.iter().enumerate().all(|(i, s)| *s == (0, i));
+    let values = if whole {
+        cast[0].clone()
+    } else {
+        interleave(&arrays, &index).map_err(Error::storage)?
+    };
+    let mut fields = vec![Field::new("value", dt, true).with_metadata(meta)];
+    let mut columns = vec![values];
+    for p in &parts {
+        for (h, producer) in fg_protocol::split_handles(&p.outcome.values).1 {
+            if whole {
+                fields.push(
+                    Field::new(
+                        format!("{}value", fg_protocol::HANDLES),
+                        DataType::Binary,
+                        true,
+                    )
+                    .with_metadata([(fg_protocol::PRODUCER.to_string(), producer)].into()),
+                );
+                columns.push(h);
+            } else {
+                let mine =
+                    arrow::array::UInt32Array::from_iter_values(p.rows.iter().map(|(c, _)| *c));
+                let h = arrow::compute::take(h.as_ref(), &mine, None).map_err(Error::storage)?;
+                ctx.workers.discard(&producer, h).await;
+            }
+        }
+    }
+    let values =
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(Error::storage)?;
     Ok(RowsResponse {
         values,
         errors,

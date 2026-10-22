@@ -188,3 +188,43 @@ async fn a_dropped_connection_fails_waiting_requests() {
     assert!(peer.call("x", serde_json::Value::Null).await.is_err());
     peer.wait_closed().await;
 }
+
+#[tokio::test]
+async fn buffers_already_in_shared_memory_are_lent_not_copied() {
+    let shm = fg_transport::shm_dir();
+    let name = format!("fg-test-lent-{}", std::process::id());
+    let n = 200_000i64;
+    let values: Vec<i64> = (0..n).collect();
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    if std::fs::write(shm.join(&name), &bytes).is_err() {
+        return; // no shared-memory dir here
+    }
+    // The sender's memory holds what the file holds (as a mapping of it would).
+    let buf = arrow_buffer::Buffer::from_vec(values);
+    let _known = fg_transport::shareable::register(buf.as_ptr() as usize, buf.len(), &name, 0);
+    let x = Int64Array::new(arrow_buffer::ScalarBuffer::new(buf, 0, n as usize), None);
+    let b = RecordBatch::try_from_iter([("x", Arc::new(x) as ArrayRef)]).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sock");
+    echo(Listener::unix(path.clone()).unwrap(), "h1");
+    let addr = Address::Unix(path);
+    for (host, lent) in [("h1", true), ("h2", false)] {
+        let (conn, server_hello) = dial(&addr, hello("client", host), None).await.unwrap();
+        let (peer, _incoming) = Peer::start(conn, server_hello);
+        let (_, named) = fg_transport::body_bytes();
+        let reply = peer
+            .call_frame("echo", serde_json::Value::Null, Some(b.clone()))
+            .await
+            .unwrap();
+        assert_eq!(reply.body.unwrap(), b);
+        let named = fg_transport::body_bytes().1 - named;
+        if lent {
+            // To the server and back (the server passes on what it was lent).
+            assert!(named >= 2 * n as u64 * 8, "named {named} bytes");
+        } else {
+            assert_eq!(named, 0, "another host: always copied");
+        }
+    }
+    let _ = std::fs::remove_file(shm.join(&name));
+}

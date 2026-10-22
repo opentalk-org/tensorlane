@@ -226,6 +226,14 @@ pub enum Message {
     Release {
         offset: u64,
     },
+    /// node → worker: GPU handles this worker exported (body: one binary column) that no
+    /// reader will open; the worker releases them.
+    Discard {},
+    /// The receiver no longer reads the buffer it was lent as `Ref` `lend` (shared-memory
+    /// transport; consumed by the transport, never delivered).
+    Unref {
+        lend: u64,
+    },
     /// The request `seq` failed. `kind` maps back to the same error kind.
     Error {
         seq: u64,
@@ -288,6 +296,8 @@ impl Message {
             Message::Request { .. } => "Request",
             Message::Reply { .. } => "Reply",
             Message::Release { .. } => "Release",
+            Message::Unref { .. } => "Unref",
+            Message::Discard { .. } => "Discard",
             Message::Error { .. } => "Error",
         }
     }

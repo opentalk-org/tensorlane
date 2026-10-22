@@ -23,12 +23,23 @@ use serde::{Deserialize, Serialize};
 
 const ALIGN: usize = 64;
 
+static COPIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Bytes of buffers this process has copied into bodies, and bytes it named as `Ref`s.
+pub fn body_bytes() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (COPIED.load(Relaxed), NAMED.load(Relaxed))
+}
+
 /// A buffer that already lives in a shared-memory file: the receiver maps it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ref {
     pub file: String,
     pub offset: u64,
     pub len: u64,
+    /// The sender keeps the buffer alive until the receiver returns this id (`Unref`).
+    pub lend: u64,
 }
 
 /// Where a body was written: a region of the sender's arena.
@@ -82,11 +93,13 @@ struct Layout<'a> {
     can_ref: &'a dyn Fn(&Buffer) -> Option<Ref>,
     inline: Vec<(usize, Buffer)>,
     end: usize,
+    named: u64,
 }
 
 impl Layout<'_> {
     fn loc(&mut self, b: &Buffer) -> Loc {
         if let Some(r) = (self.can_ref)(b) {
+            self.named += r.len;
             return Loc::Ref(r);
         }
         let at = self.end;
@@ -158,6 +171,7 @@ pub fn encode(
         can_ref,
         inline: Vec::new(),
         end: 0,
+        named: 0,
     };
     let columns: Vec<Node> = batch
         .columns()
@@ -185,6 +199,9 @@ pub fn encode(
         end = at + b.len();
     }
     data[end..].fill(0);
+    let copied: usize = layout.inline.iter().map(|(_, b)| b.len()).sum();
+    COPIED.fetch_add(copied as u64, std::sync::atomic::Ordering::Relaxed);
+    NAMED.fetch_add(layout.named, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(BodyHandle {
         arena: out.arena().to_string(),
         offset: offset as u64,
@@ -414,6 +431,7 @@ mod tests {
         let b = RecordBatch::try_from_iter([("x", Arc::new(x) as ArrayRef)]).unwrap();
         let big = |buf: &Buffer| {
             (buf.len() == 8000).then(|| Ref {
+                lend: 0,
                 file: "elsewhere".into(),
                 offset: 0,
                 len: 8000,

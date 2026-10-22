@@ -163,4 +163,10 @@ pub trait WorkerPool: Send + Sync {
     fn code_version(&self, _op: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    /// GPU handles (`fg_protocol::HANDLES` columns) no reader will open, sent back to the
+    /// worker process that exported them, which releases them. Only process workers export.
+    fn discard(&self, producer: &str, handles: arrow::array::ArrayRef) -> BoxFuture<'_, ()> {
+        let _ = (producer, handles);
+        Box::pin(async {})
+    }
 }

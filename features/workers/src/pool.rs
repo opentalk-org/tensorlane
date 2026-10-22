@@ -44,6 +44,22 @@ pub(crate) async fn exec_on(proc: &Proc, frame: Frame) -> Result<Frame> {
     r
 }
 
+/// Send GPU handles back to the worker process that exported them; it releases them.
+pub(crate) async fn send_discard(proc: &Proc, handles: arrow_array::ArrayRef) {
+    let Some(peer) = proc.connected() else {
+        return; // the process is gone, and its GPU memory with it
+    };
+    let Ok(body) = RecordBatch::try_from_iter([("handle", handles)]) else {
+        return;
+    };
+    let _ = peer
+        .send(Frame {
+            message: Message::Discard {},
+            body: Some(body),
+        })
+        .await;
+}
+
 fn serves(job: &JobState, proc: &Proc, op: &str) -> bool {
     proc.project == job.project
         && job.workers_of(op).contains(&proc.worker)
@@ -405,6 +421,13 @@ impl Inner {
         }
     }
 
+    async fn discard_to(&self, producer: &str, handles: arrow_array::ArrayRef) {
+        let proc = self.node.procs.lock().unwrap().get(producer).cloned();
+        if let Some(p) = proc {
+            send_discard(&p, handles).await;
+        }
+    }
+
     fn attempts(&self, op: &str) -> u32 {
         self.job
             .plan
@@ -451,6 +474,22 @@ impl Inner {
             let body = match self.fused_slots(&req.op) {
                 Some(_) => req.input.clone(),
                 None => fg_protocol::worker_body(&req.input),
+            };
+            // GPU handles reach one process on this machine, once: a costs request, a resend
+            // (the first process may have opened them before it died) and another machine
+            // get the host values alone, and handles never sent go back to their producer.
+            let (host_only, handles) = fg_protocol::split_handles(&body);
+            let body = if handles.is_empty() {
+                body
+            } else if matches!(exec, Exec::Remote { .. }) {
+                for (h, producer) in handles {
+                    self.discard_to(&producer, h).await;
+                }
+                host_only
+            } else if mode == BatchMode::Costs || attempt > 1 {
+                host_only
+            } else {
+                body
             };
             let r = self.run(&exec, msg, Some(body), req.streams.as_ref()).await;
             let oom = match &exec {
@@ -652,8 +691,27 @@ impl WorkerPool for JobPool {
             let attempts = this.attempts(&req.op);
             let n = req.input.num_rows();
             let parts = this.dispatch(req, BatchMode::Rows).await?;
+            if parts.len() > 1 {
+                // Values merged from several processes are copied, so their GPU handles
+                // reach no reader.
+                for (_, r) in &parts {
+                    if let Ok((f, _, worker)) = r
+                        && let Some(body) = &f.body
+                    {
+                        for (h, _) in fg_protocol::split_handles(body).1 {
+                            this.discard_to(worker, h).await;
+                        }
+                    }
+                }
+            }
             merge_rows(n, parts, attempts)
         })
+    }
+
+    fn discard(&self, producer: &str, handles: arrow_array::ArrayRef) -> BoxFuture<'_, ()> {
+        let this = self.0.clone();
+        let producer = producer.to_string();
+        Box::pin(async move { this.discard_to(&producer, handles).await })
     }
 
     fn call_expand(&self, req: RowsRequest) -> BoxFuture<'_, Result<YieldChunk>> {
@@ -1033,6 +1091,35 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
         }
     }
     let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
+    // An unsplit batch: its values as they came (no copy), with the GPU handles of its
+    // values if the worker exported any.
+    if let [(_, Ok((f, _, process)))] = parts.as_slice()
+        && let Some(body) = &f.body
+        && body.num_rows() == n
+    {
+        let (_, handles) = fg_protocol::split_handles(body);
+        let mut fields = vec![field];
+        let mut columns = vec![arrays[0].clone()];
+        for (h, _) in handles {
+            fields.push(
+                arrow_schema::Field::new(
+                    format!("{}value", fg_protocol::HANDLES),
+                    arrow_schema::DataType::Binary,
+                    true,
+                )
+                .with_metadata([(fg_protocol::PRODUCER.to_string(), process.clone())].into()),
+            );
+            columns.push(h);
+        }
+        let values = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        return Ok(RowsResponse {
+            values,
+            errors,
+            logs,
+            worker,
+        });
+    }
     let values =
         arrow::compute::interleave(&refs, &order).map_err(|e| Error::Protocol(e.to_string()))?;
     let values = RecordBatch::try_new(

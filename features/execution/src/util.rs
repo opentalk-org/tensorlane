@@ -121,6 +121,12 @@ pub fn set_column(
 }
 
 pub fn take_rows(batch: &RecordBatch, idx: &[u32]) -> Result<RecordBatch> {
+    // Consecutive rows are a slice: no copy (all misses of a batch, the common case).
+    if let Some(&first) = idx.first()
+        && idx.windows(2).all(|w| w[1] == w[0] + 1)
+    {
+        return Ok(batch.slice(first as usize, idx.len()));
+    }
     let idx = UInt32Array::from(idx.to_vec());
     let cols = batch
         .columns()

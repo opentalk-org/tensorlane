@@ -24,6 +24,20 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   the same job at another `_pos` is a duplicate `_id`, an error, whether the two rows are
   in one commit or in two.
 
+**Arrays and tensors** (`python/fieldgraph/tables/tensors.py`):
+- A NumPy array or a strided torch tensor is a struct `{data: list<T>, shape: list<int64>,
+  dtype: utf8}` (field metadata `fg.tensor`): C-order elements, so other tools read the
+  numbers. `dtype` names the value's own type (`float32`, `torch.bfloat16`); a torch
+  `bfloat16` is stored as its `uint16` bits. A column holds one element type; mixing
+  element types in one column pickles it.
+- `pyarrow` arrays are Arrow lists (`fg.array`); NumPy scalars keep their type
+  (`fg.npscalar`); mixed with Python numbers they are numbers.
+- Decoding gives read-only NumPy views of the column's buffer; torch tensors are views in
+  a worker process (its inputs are read-only mappings) and copies elsewhere.
+- Cell keys hash a list of numbers as one digest of its elements widened to 8 bytes, so
+  layout, device and integer or float width do not change a key, and a tensor costs one
+  streaming pass over its bytes.
+
 **Types across commits.** A column's type is the unification of every value it has stored:
 - NULL adopts any type; integers widen to Int64; an integer meets a float as Float64.
 - Struct fields are the union of both sides, and a field one side lacks is NULL there; list
