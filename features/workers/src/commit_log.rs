@@ -110,6 +110,8 @@ async fn flush(
     seq: u64,
     batch: &mut [Pending],
 ) -> Result<Vec<Result<Option<u64>>>> {
+    // A log is the commit: every blob its rows name is in the object store first (§7).
+    store.blobs().settle().await?;
     let mut writes = Vec::new();
     let mut owner = Vec::new();
     for (i, p) in batch.iter_mut().enumerate() {

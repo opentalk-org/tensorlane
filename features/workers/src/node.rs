@@ -3,7 +3,7 @@
 //! runs the jobs leased to it with `fg-execution`, and relays batches for peers whose
 //! jobs use workers placed here.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -141,6 +141,9 @@ pub struct NodeHost {
     overlay: Vec<PathBuf>,
     /// Calls relayed for peers: (peer, call) → the local process running it and its call.
     relayed: Mutex<HashMap<(String, u64), Relayed>>,
+    /// Per project, the hosts of peer nodes that sent batches here or answered ours: a blob
+    /// those name is fetched from them before the object store (design §6).
+    announcers: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
 type Relayed = (Arc<Proc>, u64);
@@ -331,6 +334,7 @@ impl NodeHost {
             notify: Notify::new(),
             overlay,
             relayed: Mutex::default(),
+            announcers: Mutex::default(),
             opts,
         });
 
@@ -1337,7 +1341,69 @@ impl NodeHost {
 
     async fn fetch_for_worker(&self, proc: &Proc, hash: &str) -> Result<String> {
         let pn = self.project_of(&proc.project).await?;
-        Ok(pn.store.blobs().path(hash).await?.display().to_string())
+        let blobs = pn.store.blobs();
+        if let Some(p) = blobs.cached(hash) {
+            return Ok(p.display().to_string());
+        }
+        for (node, addr) in self.announcer_addrs(&proc.project) {
+            let fetched = async {
+                let peer = self.peer(&node, &addr).await?;
+                let reply = peer
+                    .request(Frame::new(Message::Fetch {
+                        seq: peer.seq(),
+                        hash: hash.to_string(),
+                        offset: 0,
+                        len: None,
+                    }))
+                    .await?;
+                let bytes = fg_jobs::batch_bytes(reply.body.as_ref())?;
+                blobs.cache_bytes(hash, &bytes).await
+            };
+            match fetched.await {
+                Ok(p) => {
+                    tracing::info!(%hash, peer = %node, "blob from the peer that announced it");
+                    return Ok(p.display().to_string());
+                }
+                Err(e) => tracing::debug!(%hash, peer = %node, "peer fetch: {e}"),
+            }
+        }
+        let p = blobs.path(hash).await?;
+        tracing::info!(%hash, "blob from the object store");
+        Ok(p.display().to_string())
+    }
+
+    /// `host`'s node sent or answered a batch of `project`, naming blobs it holds.
+    pub(crate) fn announced(&self, project: &str, host: &str) {
+        self.announcers
+            .lock()
+            .unwrap()
+            .entry(project.to_string())
+            .or_default()
+            .insert(host.to_string());
+    }
+
+    /// Nodes that sent or answered this node's batches of `project` (by host), with their
+    /// node ids and addresses.
+    fn announcer_addrs(&self, project: &str) -> Vec<(String, String)> {
+        let hosts = self
+            .announcers
+            .lock()
+            .unwrap()
+            .get(project)
+            .cloned()
+            .unwrap_or_default();
+        let jobs = self.jobs.lock().unwrap();
+        hosts
+            .into_iter()
+            .filter_map(|host| {
+                let p = jobs
+                    .values()
+                    .filter(|j| j.project == project)
+                    .flat_map(|j| j.placement.iter())
+                    .find(|p| p.host == host && p.addr.is_some())?;
+                Some((p.node.clone(), p.addr.clone()?))
+            })
+            .collect()
     }
 
     async fn worker_request(&self, proc: &Proc, method: &str, args: &Value) -> Result<Value> {
@@ -1347,7 +1413,9 @@ impl NodeHost {
                 let path = args["path"]
                     .as_str()
                     .ok_or_else(|| Error::Protocol("put_blob needs a path".into()))?;
-                Ok(json!(pn.store.blobs().put_file(Path::new(path)).await?))
+                Ok(json!(
+                    pn.store.blobs().put_file_later(Path::new(path)).await?
+                ))
             }
             "value" => {
                 let base = args["key_base"].clone();
@@ -1438,7 +1506,15 @@ impl NodeHost {
                         .is_some_and(|j| j.project == serves),
                     _ => true,
                 };
-                let r = if allowed {
+                if let Message::Batch { job, .. } = &frame.message {
+                    let project = me.jobs.lock().unwrap().get(job).map(|j| j.project.clone());
+                    if let (Some(project), Some((host, _))) = (project, from.rsplit_once(':')) {
+                        me.announced(&project, host);
+                    }
+                }
+                let r = if let Message::Fetch { hash, .. } = &frame.message {
+                    me.serve_blob(seq, hash, &serves).await
+                } else if allowed {
                     me.relay(&from, frame).await
                 } else {
                     Err(Error::PermissionDenied(format!(
@@ -1456,6 +1532,33 @@ impl NodeHost {
                 let _ = peer.send(reply).await;
             });
         }
+    }
+
+    /// A blob this node holds, for a peer it announced it to, from the projects that peer
+    /// serves. Only the disk cache: a peer that misses goes to the object store itself.
+    async fn serve_blob(&self, seq: u64, hash: &str, serves: &str) -> Result<Frame> {
+        let projects: Vec<Arc<ProjectNode>> = self
+            .projects
+            .lock()
+            .await
+            .iter()
+            .filter(|(name, _)| serves == "*" || name.as_str() == serves)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let path = projects
+            .iter()
+            .find_map(|p| p.store.blobs().cached(hash))
+            .ok_or_else(|| Error::NotFound(format!("blob {hash} is not cached here")))?;
+        let bytes = tokio::fs::read(&path).await?;
+        Ok(Frame::with_body(
+            Message::Blob {
+                seq,
+                hash: hash.to_string(),
+                offset: 0,
+                path: None,
+            },
+            fg_jobs::bytes_batch(&bytes),
+        ))
     }
 
     /// Run a peer's `Batch` / `Read` on a local process; the reply keeps the peer's seq.
@@ -1481,7 +1584,7 @@ impl NodeHost {
                 return Err(Error::Protocol(format!("peer sent {}", other.name())));
             }
         };
-        let mut reply = if let Some(call) = read {
+        let (mut reply, project) = if let Some(call) = read {
             let (proc, local_call) = self
                 .relayed
                 .lock()
@@ -1505,7 +1608,7 @@ impl NodeHost {
                 proc.busy.store(false, Ordering::SeqCst);
                 self.notify.notify_waiters();
             }
-            r?
+            (r?, proc.project.clone())
         } else {
             let job = self
                 .jobs
@@ -1542,8 +1645,15 @@ impl NodeHost {
                 proc.busy.store(false, Ordering::SeqCst);
                 self.notify.notify_waiters();
             }
-            r?
+            (r?, proc.project.clone())
         };
+        // The peer commits what this reply names: blobs made here are in the store first.
+        self.project_of(&project)
+            .await?
+            .store
+            .blobs()
+            .settle()
+            .await?;
         set_reply_seq(&mut reply.message, peer_seq);
         Ok(reply)
     }

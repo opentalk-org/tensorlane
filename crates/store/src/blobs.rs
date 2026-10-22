@@ -16,7 +16,8 @@ pub const UPLOAD_BYTES: usize = 256 << 20;
 /// on a local store the blob file itself is the path handed to workers (no copy).
 ///
 /// `put_file` and `put_bytes` return only once the blob is in the object store, so a
-/// commit referencing its hash is never durable before the blob. At most `UPLOAD_BYTES`
+/// commit referencing its hash is never durable before the blob. `put_file_later` returns
+/// once the blob is in this process's disk cache; its committer calls `settle` first. At most `UPLOAD_BYTES`
 /// are in flight; a producer past that waits for the store.
 #[derive(Clone)]
 pub struct BlobStore {
@@ -27,6 +28,8 @@ pub struct BlobStore {
     /// One permit per KiB in flight.
     uploads: Arc<tokio::sync::Semaphore>,
     upload_kib: u32,
+    /// Uploads `put_file_later` started that no `settle` has waited for yet.
+    pending: Arc<tokio::sync::Mutex<tokio::task::JoinSet<Result<()>>>>,
 }
 
 impl BlobStore {
@@ -44,6 +47,7 @@ impl BlobStore {
             cache,
             uploads: Arc::new(tokio::sync::Semaphore::new(upload_kib as usize)),
             upload_kib,
+            pending: Default::default(),
         }
     }
 
@@ -90,6 +94,87 @@ impl BlobStore {
                 .map_err(Error::storage)?;
         }
         Ok(hash)
+    }
+
+    /// Hash a file and keep it in the disk cache, where peers can fetch it, and upload it in
+    /// the background. A commit referencing it is durable only after `settle`. Uploads in
+    /// flight are bounded as for `put_file`: past the bound this waits.
+    pub async fn put_file_later(&self, path: &Path) -> Result<String> {
+        if self.local.is_some() {
+            return self.put_file(path).await;
+        }
+        let src = path.to_path_buf();
+        let hash = tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_mmap(&src)?;
+            Ok(hasher.finalize().to_hex().to_string())
+        })
+        .await
+        .map_err(Error::storage)??;
+        let cached = self.cache.join(&hash);
+        if !cached.exists() {
+            std::fs::create_dir_all(&self.cache)?;
+            let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+            if std::fs::hard_link(path, &tmp).is_err() {
+                std::fs::copy(path, &tmp)?;
+            }
+            std::fs::rename(&tmp, &cached)?;
+        }
+        let kib =
+            (std::fs::metadata(&cached)?.len().div_ceil(1024) as u32).clamp(1, self.upload_kib);
+        let permit = self
+            .uploads
+            .clone()
+            .acquire_many_owned(kib)
+            .await
+            .map_err(Error::storage)?;
+        let (objects, key) = (
+            self.objects.clone(),
+            self.prefix.clone().join(hash.as_str()),
+        );
+        self.pending.lock().await.spawn(async move {
+            let _permit = permit;
+            if objects.head(&key).await.is_err() {
+                let bytes = tokio::fs::read(&cached).await?;
+                objects
+                    .put(&key, bytes.into())
+                    .await
+                    .map_err(Error::storage)?;
+            }
+            Ok(())
+        });
+        Ok(hash)
+    }
+
+    /// Wait until every blob `put_file_later` handed out is in the object store.
+    pub async fn settle(&self) -> Result<()> {
+        let mut uploads = self.pending.lock().await;
+        while let Some(r) = uploads.join_next().await {
+            r.map_err(Error::storage)??;
+        }
+        Ok(())
+    }
+
+    /// The blob's file when this process holds it, without fetching it.
+    pub fn cached(&self, hash: &str) -> Option<PathBuf> {
+        blake3::Hash::from_hex(hash).ok()?;
+        let p = self.local.as_ref().unwrap_or(&self.cache).join(hash);
+        p.exists().then_some(p)
+    }
+
+    /// Keep bytes fetched from a peer in the disk cache, checked against their hash.
+    pub async fn cache_bytes(&self, hash: &str, bytes: &[u8]) -> Result<PathBuf> {
+        if blake3::hash(bytes).to_hex().as_str() != hash {
+            return Err(Error::Storage(format!(
+                "bytes from a peer do not hash to {hash}"
+            )));
+        }
+        std::fs::create_dir_all(&self.cache)?;
+        let dest = self.cache.join(hash);
+        let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+        tokio::fs::write(&tmp, bytes).await?;
+        tokio::fs::rename(&tmp, &dest).await?;
+        Ok(dest)
     }
 
     /// Store bytes (e.g. an encoded return value). Returns the hex hash.
@@ -208,6 +293,40 @@ mod tests {
 
     use super::*;
     use crate::Store;
+
+    #[tokio::test]
+    async fn a_later_put_is_cached_at_once_and_durable_after_settle() {
+        let slow = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_put_per_call: Duration::from_millis(200),
+                ..ThrottleConfig::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::new(
+            Arc::new(slow),
+            ObjectPath::from("blobs"),
+            None,
+            dir.path().join("cache"),
+        );
+        let file = dir.path().join("f.bin");
+        std::fs::write(&file, b"made here").unwrap();
+        let start = Instant::now();
+        let h = blobs.put_file_later(&file).await.unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "no wait for the upload"
+        );
+        assert!(
+            blobs.cached(&h).is_some(),
+            "peers can fetch it from the disk cache"
+        );
+        assert!(!blobs.exists(&h).await.unwrap(), "not in the store yet");
+        blobs.settle().await.unwrap();
+        assert!(blobs.exists(&h).await.unwrap(), "durable after settle");
+        assert!(blobs.cache_bytes(&h, b"not these bytes").await.is_err());
+    }
 
     #[tokio::test]
     async fn a_slow_store_blocks_producers_past_the_upload_bound() {

@@ -458,6 +458,10 @@ impl Inner {
                 _ => false,
             };
             self.release(&exec);
+            if let (Ok(_), Exec::Remote { placement, .. }) = (&r, &exec) {
+                // Its reply names blobs that peer made: fetch them from it first.
+                self.node.announced(&self.job.project, &placement.host);
+            }
             match r {
                 Ok((f, logs)) => return Ok((f, logs, worker)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),

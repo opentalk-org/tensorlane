@@ -62,8 +62,26 @@ impl Store {
             (Arc::new(s3), prefix, None)
         } else if uri.contains("://") {
             let url = url::Url::parse(uri).map_err(Error::storage)?;
-            let (store, path) = object_store::parse_url(&url).map_err(Error::storage)?;
-            (Arc::from(store), path, None)
+            let path =
+                object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
+            // Buckets take this process's credentials and endpoint from its environment
+            // (AWS_*, GOOGLE_*), as the SDKs do.
+            let store: Arc<dyn ObjectStore> = match url.scheme() {
+                "s3" | "s3a" => Arc::new(
+                    object_store::aws::AmazonS3Builder::from_env()
+                        .with_url(uri)
+                        .build()
+                        .map_err(Error::storage)?,
+                ),
+                "gs" => Arc::new(
+                    object_store::gcp::GoogleCloudStorageBuilder::from_env()
+                        .with_url(uri)
+                        .build()
+                        .map_err(Error::storage)?,
+                ),
+                _ => Arc::from(object_store::parse_url(&url).map_err(Error::storage)?.0),
+            };
+            (store, path, None)
         } else {
             let dir = PathBuf::from(uri);
             std::fs::create_dir_all(&dir)?;

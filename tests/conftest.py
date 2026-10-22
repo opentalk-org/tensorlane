@@ -168,9 +168,10 @@ class Proc:
 
 
 class Cluster:
-    def __init__(self, tmp: pathlib.Path, catalog: str | None = None, **env):
+    def __init__(self, tmp: pathlib.Path, catalog: str | None = None, store: str | None = None, **env):
         assert FG.exists(), f"build the fg binary first: cargo build -p fg ({FG})"
         self.tmp = tmp
+        self.store = store or str(tmp / "store")
         self.procs = []
         self.base = {
             **os.environ,
@@ -193,7 +194,7 @@ class Cluster:
 
     def start_server(self):
         """Start `fg server` (again, after `kill_server`: same port, state and catalog)."""
-        self.server = self._start([str(FG), "server", "--store", str(self.tmp / "store")], {})
+        self.server = self._start([str(FG), "server", "--store", self.store], {})
         line = self.server.line("fg server on ")
         self.address = line.split()[3].rstrip(",")
         self.ca = line.rsplit("CA ", 1)[1]

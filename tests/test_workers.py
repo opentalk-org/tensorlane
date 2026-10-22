@@ -908,3 +908,89 @@ def test_by_keys_do_not_depend_on_count(p, module, counter):
         assert p.run(out).wait(120).status == "succeeded"
     runs = [e for e in counter() if "row" in e]
     assert len(runs) == 240, "a new count moved buckets but recomputed nothing"
+
+
+@pytest.fixture
+def s3_store(monkeypatch):
+    """A moto S3 server and a bucket; every process of the test reaches it through AWS env."""
+    moto_server = pytest.importorskip("moto.server")
+    import boto3
+
+    server = moto_server.ThreadedMotoServer(port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    env = {
+        "AWS_ACCESS_KEY_ID": "fg",
+        "AWS_SECRET_ACCESS_KEY": "fg",
+        "AWS_ENDPOINT_URL": f"http://{host}:{port}",
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    s3 = boto3.client("s3", endpoint_url=env["AWS_ENDPOINT_URL"], region_name="us-east-1")
+    s3.create_bucket(Bucket="fgblobs")
+    yield s3
+    server.stop()
+
+
+def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
+    tmp_path, monkeypatch, module, counter, s3_store
+):
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        a = c.node("a", ["a"], FG_LOG="fg_workers=info")
+        b = c.node("b", ["b"], FG_LOG="fg_workers=info")
+        m = module(
+            f"""
+            import json, os, pathlib, tempfile
+
+            def note(**kv):
+                with open({str(counter.path)!r}, "a") as f:
+                    f.write(json.dumps(kv) + "\\n")
+
+            def make(x: int) -> pathlib.Path:
+                f = pathlib.Path(tempfile.mkdtemp()) / f"{{x}}.bin"
+                f.write_bytes(bytes([x]) * 4096)
+                return f
+
+            def size(f: pathlib.Path) -> int:
+                note(host=os.environ.get("FG_HOST_ID"), path=str(f))
+                return f.stat().st_size
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
+        make, size = fg.op(m.make), fg.op(m.size)
+        t["f"] = make(t.x)
+        t["n"] = size(t.f)
+        p.worker("wa", ops=[make], hosts="a")
+        p.worker("wb", ops=[size], hosts="b")
+        job = p.run(t.f, t.n).wait(120)
+        assert job.status == "succeeded", job._error
+        assert [r["n"] for r in rows(p, "SELECT n FROM nums ORDER BY _pos")] == [4096] * 6
+        assert {e["host"] for e in counter()} == {"b"}
+        hashes = [r["f"] for r in rows(p, "SELECT f FROM nums")]
+
+        def fetched(lines, source):
+            return {h for h in hashes for ln in lines if source in ln and h in ln}
+
+        assert fetched(b.lines, "blob from the peer that announced it") == set(hashes)
+        assert not fetched(b.lines, "blob from the object store"), "nothing from the store"
+        # Each commit waited for its blobs: all six are in the object store now.
+        keys = s3_store.list_objects_v2(Bucket="fgblobs", Prefix="root/")["Contents"]
+        assert all(any(k["Key"].endswith(f"/blobs/{h}") for k in keys) for h in hashes)
+
+        # Node a is gone (a fresh machine takes its label) and node b's copies are evicted:
+        # b reads them from the store.
+        a.kill()
+        c.node("c", ["a"], FG_LOG="fg_workers=info")
+        for h in hashes:
+            for f in pathlib.Path(tmp_path).glob(f"node-b-*/**/{h}"):
+                f.unlink()
+        before = len(b.lines)
+        job = p.run(t.n, refresh=[size]).wait(120)
+        assert job.status == "succeeded", job._error
+        assert fetched(b.lines[before:], "blob from the object store") == set(hashes)
+    finally:
+        c.close()
