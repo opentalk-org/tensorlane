@@ -579,6 +579,17 @@ impl Server {
                 };
                 self.jobs.lock().unwrap().remove(job);
                 host.finish(job, outcome).await?;
+                // Nodes that host the job's workers learn it ended.
+                let done = Message::Request {
+                    seq: 0,
+                    method: "job_done".into(),
+                    args: json!({"job": job}),
+                };
+                let nodes: Vec<Arc<NodeEntry>> =
+                    self.nodes.lock().unwrap().values().cloned().collect();
+                for n in nodes {
+                    let _ = n.peer.send_message(done.clone()).await;
+                }
                 Ok(Value::Null)
             }
             "worker" => {

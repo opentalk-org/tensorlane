@@ -1,3 +1,5 @@
+import atexit
+import ctypes
 import importlib
 import os
 import pathlib
@@ -108,13 +110,37 @@ def wait_for(cond, timeout=60.0, what="condition"):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+_LIBC = ctypes.CDLL(None, use_errno=True)
+PR_SET_PDEATHSIG = 1
+_children: list = []
+
+
+def _own_group_dies_with_us():
+    """In the child: its own process group (killed as one), and SIGKILL when the test
+    process dies, however it dies, so an interrupted run leaves nothing behind."""
+    os.setsid()
+    _LIBC.prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+
+
+@atexit.register
+def _kill_children():
+    for proc in _children:
+        proc.kill()
+
+
 class Proc:
     """A child process whose stdout lines are collected."""
 
     def __init__(self, argv, env):
         self.p = subprocess.Popen(
-            argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True
+            argv,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            preexec_fn=_own_group_dies_with_us,
         )
+        _children.append(self)
         self.lines = []
         threading.Thread(target=self._read, daemon=True).start()
 
@@ -134,7 +160,10 @@ class Proc:
 
     def kill(self):
         if self.p.poll() is None:
-            os.killpg(self.p.pid, signal.SIGKILL)
+            try:
+                os.killpg(self.p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             self.p.wait()
 
 
@@ -150,6 +179,7 @@ class Cluster:
             "FG_PYTHON": sys.executable,
             "FG_CACHE_ROOT": str(tmp / "machine-cache"),
             "FG_COMMIT_INTERVAL_MS": "200",
+            "FG_WORKER_IDLE_MS": "1000",
             "FG_NODE_LISTEN": "127.0.0.1:0",
             "RUST_LOG": "warn",
         }

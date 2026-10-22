@@ -52,6 +52,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed | `python3` |
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node` | Commit interval (design §7) | `10000` |
+| `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes stop after it has had no job on the node this long | `300000` |
 | `FG_TRANSPORTS` | any process | Allowed transports (`shm,unix,tcp`); tests use it to force one | all |
 | `FG_SHM_DIR` | any process | Where shared-memory segments live | `/dev/shm` |
 | `FG_NO_CGROUP` | `fg node` | Do not wrap process workers in a cgroup | unset |
@@ -75,6 +76,7 @@ At `p.run` the coordinator places every worker definition before it records the 
 
 - A node runtime starts the processes placed on it when it gets the job's `Lease`. A
   process outlives jobs: the next job of the project sends it `Assign` and reuses it.
+  When a project has had no job on the node for `FG_WORKER_IDLE_MS`, its processes stop.
 - A process that exits while still wanted is started again, after 0.1 s doubling to 5 s.
 - `fg worker NAME --connect unix://<node dir>/node.sock` starts one more process of
   `NAME` by hand. It adds to the `count` processes the node runtime starts; it is not

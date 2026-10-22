@@ -47,6 +47,8 @@ pub struct NodeOptions {
     pub token: Option<String>,
     pub resources: Resources,
     pub config: Config,
+    /// Worker processes of a project with no job here stop after this long.
+    pub worker_idle: Duration,
 }
 
 /// One worker process slot: `index` of worker `worker` of `project` on this machine.
@@ -254,6 +256,13 @@ impl NodeHost {
                     });
                 }
                 Message::Cancel { job } => node.cancel(&job).await,
+                Message::Request { method, args, .. } if method == "job_done" => {
+                    let job = args["job"].as_str().unwrap_or_default().to_string();
+                    let gone = node.jobs.lock().unwrap().remove(&job);
+                    if let Some(j) = gone {
+                        node.clone().reap_later(j.project.clone());
+                    }
+                }
                 Message::Request { method, args, .. } if method == "edit" => {
                     let project = args["project"].as_str().unwrap_or_default();
                     if let Some(pn) = node.projects.lock().await.get(project) {
@@ -384,6 +393,7 @@ impl NodeHost {
             Err(e) => ("failed", Some(e.to_string())),
         };
         self.jobs.lock().unwrap().remove(&job_id);
+        self.clone().reap_later(project.clone());
         self.coord
             .call(
                 "finished",
@@ -397,6 +407,35 @@ impl NodeHost {
             )
             .await?;
         Ok(())
+    }
+
+    /// Stop a project's worker processes once it has had no job here for `worker_idle`.
+    fn reap_later(self: Arc<Self>, project: String) {
+        tokio::spawn(async move {
+            tokio::time::sleep(self.opts.worker_idle).await;
+            if self
+                .jobs
+                .lock()
+                .unwrap()
+                .values()
+                .any(|j| j.project == project)
+            {
+                return;
+            }
+            let procs: Vec<Arc<Proc>> = {
+                let mut all = self.procs.lock().unwrap();
+                let ids: Vec<String> = all
+                    .values()
+                    .filter(|p| p.project == project && !p.hand_started)
+                    .map(|p| p.id.clone())
+                    .collect();
+                ids.iter().filter_map(|id| all.remove(id)).collect()
+            };
+            for p in procs {
+                p.wanted.store(false, Ordering::SeqCst);
+                kill(p.pid.load(Ordering::SeqCst));
+            }
+        });
     }
 
     async fn cancel(&self, job_id: &str) {

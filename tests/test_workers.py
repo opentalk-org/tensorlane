@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, Cluster, free_port, rows, wait_for
+from conftest import FG, Cluster, Proc, free_port, rows, wait_for
 
 
 @pytest.fixture
@@ -24,28 +24,23 @@ def cluster(tmp_path):
 
 @pytest.fixture
 def postgres(tmp_path):
-    """A throwaway Postgres server; its URL."""
+    """A throwaway Postgres server, a child of this process; its URL."""
     data = tmp_path / "pg"
     subprocess.run(["initdb", "-D", str(data), "--auth=trust", "-U", "fg"], check=True, capture_output=True)
     port = free_port()
-    subprocess.run(
-        [
-            "pg_ctl",
-            "-D",
-            str(data),
-            "-w",
-            "-l",
-            str(tmp_path / "pg.log"),
-            "-o",
-            f"-k {tmp_path} -p {port} -h 127.0.0.1",
-            "start",
-        ],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    server = Proc(
+        ["postgres", "-D", str(data), "-k", str(tmp_path), "-p", str(port), "-h", "127.0.0.1"], os.environ
     )
+    wait_for(lambda: _accepts(port), 30, "postgres to accept connections")
     yield f"postgres://fg@127.0.0.1:{port}/postgres"
-    subprocess.run(["pg_ctl", "-D", str(data), "-m", "immediate", "stop"], capture_output=True)
+    server.kill()
+
+
+def _accepts(port: int) -> bool:
+    import socket
+
+    with socket.socket() as s:
+        return s.connect_ex(("127.0.0.1", port)) == 0
 
 
 @pytest.fixture

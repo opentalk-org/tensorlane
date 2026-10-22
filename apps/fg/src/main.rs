@@ -238,6 +238,9 @@ async fn node(
         token: std::env::var("FG_TOKEN").ok(),
         resources: machine_resources(),
         config,
+        worker_idle: std::time::Duration::from_millis(
+            env_or("FG_WORKER_IDLE_MS", "300000").parse()?,
+        ),
     })
     .await?;
     Ok(())
