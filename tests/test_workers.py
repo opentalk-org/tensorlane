@@ -484,6 +484,72 @@ def test_process_workers_get_cgroup_limits(cluster, monkeypatch, module, counter
     assert {"op": "hog", "error_type": "OutOfMemory"} in errors
 
 
+def test_an_oom_killed_batch_is_split_until_it_fits(cluster, monkeypatch, module):
+    node = cluster.node("h1")
+    m = module(
+        """
+        import os, pathlib
+
+        def grab(xs: list[int]) -> list[int]:
+            block = bytearray(len(xs) * (80 << 20))
+            for i in range(0, len(block), 4096):
+                block[i] = 1
+            return [x * 2 for x in xs]
+
+        def probe(x: int) -> str:
+            path = open("/proc/self/cgroup").read().strip().split("::")[1]
+            cg = pathlib.Path(f"/sys/fs/cgroup{path}")
+            adj = open("/proc/self/oom_score_adj").read().strip()
+            return f"{adj} {(cg / 'memory.high').read_text().strip()} {(cg / 'memory.max').read_text().strip()}"
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(16)])
+    grab = fg.op(m.grab, batch=fg.Batch(max_items=8), retries=0)
+    probe = fg.op(m.probe)
+    t["y"], t["probe"] = grab(t.x), probe(t.x)
+    p.worker("small", ops=[grab], memory="512MB")
+    p.worker("probed", ops=[probe], memory="256MB")
+    job = p.run(t.y, t.probe)
+    assert job.wait(300).status == "succeeded", job._error
+    assert rows(p, "SELECT x, y FROM nums ORDER BY x") == [{"x": i, "y": 2 * i} for i in range(16)]
+    assert rows(p, "SELECT * FROM fg.errors WHERE job = ?", [job.id]) == []
+    assert node.p.poll() is None, "the node runtime is never the one killed"
+    lines = [r["line"] for r in rows(p, "SELECT line FROM fg.logs WHERE job = ? AND op = 'grab'", [job.id])]
+    killed = [ln for ln in lines if "OutOfMemory: worker" in ln]
+    assert killed and all("memory=512MB" in ln and "raise memory=" in ln for ln in killed), lines
+    adj, high, mx = rows(p, "SELECT probe FROM nums LIMIT 1")[0]["probe"].split()
+    assert int(adj) == 800
+    assert int(mx) == 256 << 20
+    assert high == "max", "no memory.high: without swap it stalls a worker ~100 s before the kill"
+
+
+def test_a_stream_oom_killed_twice_at_one_point_fails(cluster, monkeypatch, module):
+    cluster.node("h1")
+    m = module(
+        """
+        from typing import Iterable, Iterator
+
+        def eat(rows: Iterable[dict]) -> Iterator[dict]:
+            for r in rows:
+                yield {"id": r["id"]}
+            block = bytearray(1 << 30)
+            for i in range(0, len(block), 4096):
+                block[i] = 1
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i)} for i in range(3)])
+    eat = fg.op(m.eat, retries=5)
+    out = p.table("eaten", eat(t))
+    p.worker("small", ops=[eat], memory="256MB")
+    job = p.run(out)
+    assert job.wait(300).status == "failed"
+    assert "twice at the same read positions" in job._error
+    [err] = {(r["error_type"]) for r in rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [job.id])}
+    assert err == "OutOfMemory"
+
+
 def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeypatch, module, counter):
     cluster.node("h1")
     m = module(

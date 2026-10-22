@@ -28,7 +28,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 
 use crate::commit_log::{JobLog, NodeLog};
-use crate::launch::{Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_pod};
+use crate::launch::{
+    Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_pod, oom_score_wrapper,
+};
 use crate::pool::JobPool;
 use crate::{bundle, env};
 
@@ -74,9 +76,9 @@ pub(crate) struct Proc {
     pub hand_started: bool,
     /// The job whose batch runs now (a `Cancel` of it stops the process).
     pub running: Mutex<Option<String>>,
-    /// How the last process of this slot ended: its pid, and whether its scope was killed
-    /// by the memory limit. Set by the supervisor before the slot restarts.
-    pub exit: tokio::sync::watch::Sender<Option<(u32, bool)>>,
+    /// How the last process of this slot ended: its pid, and its peak memory when its scope
+    /// was killed by the memory limit. Set by the supervisor before the slot restarts.
+    pub exit: tokio::sync::watch::Sender<Option<(u32, Option<u64>)>>,
     /// Stream parameters of the calls running here, by call (the `seq` of their `Batch`).
     pub feeds: Mutex<HashMap<u64, Arc<dyn StreamFeed>>>,
     /// Generator calls running in this process.
@@ -307,9 +309,21 @@ impl CredentialSource for LeasedCredentials {
     }
 }
 
+/// Make this process the kernel's last choice under memory pressure: -800, or as low as an
+/// unprivileged process may set it (its current value).
+fn lower_oom_score() {
+    for score in [-800, 0] {
+        if std::fs::write("/proc/self/oom_score_adj", score.to_string()).is_ok() {
+            tracing::info!(score, "node runtime oom_score_adj");
+            return;
+        }
+    }
+}
+
 impl NodeHost {
     /// Join the coordinator and serve until it goes away.
     pub async fn run(opts: NodeOptions) -> Result<()> {
+        lower_oom_score();
         let overlay = overlay_paths(&opts.python)?;
         std::fs::create_dir_all(&opts.run_dir)?;
         let (coord, mut incoming, joined) = join_coordinator(&opts, None, vec![]).await?;
@@ -1020,8 +1034,10 @@ impl NodeHost {
                         tracing::warn!(worker = %proc.id, ?status, "worker process exited");
                         // Read while the scope still holds its result (`reset_unit` below
                         // clears it; its cgroup and memory.events are already gone).
-                        let oom = self.opts.mode == Mode::Process
-                            && crate::launch::oom_killed(&launch).await;
+                        let oom = match self.opts.mode {
+                            Mode::Process => crate::launch::oom_killed(&launch).await,
+                            _ => None,
+                        };
                         proc.exit.send_replace(Some((pid, oom)));
                     }
                     Ok(None) => return,
@@ -1045,6 +1061,7 @@ impl NodeHost {
         match self.opts.mode {
             Mode::Process => {
                 let mut argv = cgroup_wrapper(l).unwrap_or_default();
+                argv.extend(oom_score_wrapper());
                 match &l.rootfs {
                     Some(root) => argv.extend(crate::image::chroot_argv(root, &l.binds, &l.argv)),
                     None => argv.extend(l.argv.iter().cloned()),

@@ -428,6 +428,14 @@ impl Inner {
         }
     }
 
+    fn batched(&self, op: &str) -> bool {
+        self.job
+            .plan
+            .graph
+            .op(op)
+            .is_some_and(|o| o.options.batch.is_some())
+    }
+
     fn attempts(&self, op: &str) -> u32 {
         self.job
             .plan
@@ -494,7 +502,7 @@ impl Inner {
             let r = self.run(&exec, msg, Some(body), req.streams.as_ref()).await;
             let oom = match &exec {
                 Exec::Local(p) if r.is_err() => died_of_oom(p, pid).await,
-                _ => false,
+                _ => None,
             };
             self.release(&exec);
             if let (Ok(_), Exec::Remote { placement, .. }) = (&r, &exec) {
@@ -506,18 +514,18 @@ impl Inner {
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => {
                     tracing::warn!(op = %req.op, attempt, worker, "batch failed: {e}");
-                    last = Some((e, oom));
+                    match oom {
+                        // The op's `batch=` queue splits it instead of sending it again whole.
+                        Some(oom) if req.input.num_rows() > 1 && self.batched(&req.op) => {
+                            return Err(oom);
+                        }
+                        Some(oom) => last = Some(oom),
+                        None => last = Some(e),
+                    }
                 }
             }
         }
-        let (e, oom) = last.expect("at least one attempt");
-        Err(if oom {
-            Error::Worker(format!(
-                "OutOfMemory: worker was killed by its memory limit ({e})"
-            ))
-        } else {
-            e
-        })
+        Err(last.expect("at least one attempt"))
     }
 
     /// Send a batch: whole, or for a fused worker with several processes, split so each
@@ -621,17 +629,26 @@ const EXIT_REPORT: Duration = Duration::from_secs(10);
 /// Whether the process `pid` that a batch failed on was killed by its memory limit. A
 /// process that is still running did not die; for one that did, the supervisor's report
 /// (written before the slot restarts) decides.
-async fn died_of_oom(p: &Proc, pid: u32) -> bool {
+/// When process `pid` of `p` was killed by its memory limit: the `OutOfMemory` error to
+/// report, naming the worker, its `memory=` and its peak usage.
+async fn died_of_oom(p: &Proc, pid: u32) -> Option<Error> {
     // Processes started by hand have no supervisor to report.
     if pid == 0 || p.hand_started || running(pid) {
-        return false;
+        return None;
     }
     let mut exits = p.exit.subscribe();
     let report = exits.wait_for(|e| e.is_some_and(|(dead, _)| dead == pid));
-    match tokio::time::timeout(EXIT_REPORT, report).await {
-        Ok(Ok(e)) => e.is_some_and(|(_, oom)| oom),
-        _ => false,
-    }
+    let peak = match tokio::time::timeout(EXIT_REPORT, report).await {
+        Ok(Ok(e)) => (*e)?.1?,
+        _ => return None,
+    };
+    let memory = p.spec.lock().unwrap().memory.clone();
+    Some(Error::Worker(format!(
+        "OutOfMemory: worker {} (memory={memory}) was killed by its memory limit at a peak \
+         of {} MiB; raise memory= in p.worker",
+        p.worker,
+        peak >> 20
+    )))
 }
 
 /// Whether `pid` is alive (a zombie, dead but not yet reaped, is not).
@@ -847,9 +864,14 @@ impl WorkerPool for JobPool {
                     return Err(e);
                 }
             };
+            let pid = match &exec {
+                Exec::Local(p) | Exec::Shared(p) => p.pid.load(Ordering::SeqCst),
+                Exec::Remote { .. } => 0,
+            };
             Ok(Box::new(Stream {
                 pool: this,
                 exec: Some(exec),
+                pid,
                 call,
                 result: None,
             }) as Box<dyn StreamCall>)
@@ -930,6 +952,8 @@ fn stream_body(req: &StreamRequest) -> Result<RecordBatch> {
 struct Stream {
     pool: Arc<Inner>,
     exec: Option<Exec>,
+    /// The process the call runs on (0: on another machine).
+    pid: u32,
     call: u64,
     result: Option<RecordBatch>,
 }
@@ -963,8 +987,12 @@ impl StreamCall for Stream {
             let (f, logs) = match r {
                 Ok(x) => x,
                 Err(e) => {
+                    let oom = match exec {
+                        Exec::Local(p) | Exec::Shared(p) => died_of_oom(p, self.pid).await,
+                        Exec::Remote { .. } => None,
+                    };
                     self.end();
-                    return Err(e);
+                    return Err(oom.unwrap_or(e));
                 }
             };
             match f.message {
@@ -1049,6 +1077,15 @@ impl StreamCall for Stream {
     }
 }
 
+/// The `fg.logs` line of a batch whose worker its memory limit killed.
+fn oom_log(e: &Error) -> Option<LogLine> {
+    let line = e.to_string();
+    line.contains("OutOfMemory: worker").then(|| LogLine {
+        stream: "stderr".into(),
+        line,
+    })
+}
+
 /// The values of a split batch, back in the order of its rows.
 fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse> {
     let mut field = None;
@@ -1074,6 +1111,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
                 arrays.push(Some(body.column(0).clone()));
             }
             Err(e) => {
+                logs.extend(oom_log(e));
                 errors.extend(Inner::all_failed(idx.len(), e, attempts).into_iter().map(
                     |mut x| {
                         x.row = idx[x.row as usize];
@@ -1164,12 +1202,15 @@ fn merge_yields(parts: Vec<Part>, attempts: u32) -> Result<YieldChunk> {
                     .ok_or_else(|| Error::Protocol("Result without yields".into()))?;
                 batches.push(remap_rows(rows, &idx)?);
             }
-            Err(e) => errors.extend(Inner::all_failed(idx.len(), &e, attempts).into_iter().map(
-                |mut x| {
-                    x.row = idx[x.row as usize];
-                    x
-                },
-            )),
+            Err(e) => {
+                logs.extend(oom_log(&e));
+                errors.extend(Inner::all_failed(idx.len(), &e, attempts).into_iter().map(
+                    |mut x| {
+                        x.row = idx[x.row as usize];
+                        x
+                    },
+                ))
+            }
         }
     }
     let rows = match batches.len() {

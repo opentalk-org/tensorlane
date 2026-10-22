@@ -204,6 +204,15 @@ Rust serving the per-row op `double`.
   restarted, up to `retries + 1` times (at least twice). After that its rows are recorded
   in `fg.errors` as `WorkerDied`, or `OutOfMemory` when the worker's cgroup recorded an
   OOM kill.
+- A batch of a `batch=` op whose worker is OOM-killed is split by the op's queue instead
+  (`docs/features/batching.md`). Each kill writes an `fg.logs` line naming the worker, its
+  `memory=` and the cgroup's peak usage, with the hint to raise `memory=` in `p.worker`.
+- Process workers start with `oom_score_adj` 800 (`choom`, when the machine has it), and
+  `fg node` lowers its own as far as it may (-800 with `CAP_SYS_RESOURCE`, else it keeps
+  its value), so under memory pressure the kernel kills a worker, not the node runtime.
+- A worker's scope has `MemoryMax` and no swap, and no `MemoryHigh`. Without swap,
+  `MemoryHigh` only throttles: a process allocating 640 MiB under `MemoryMax=512M` and
+  `MemoryHigh` at 90% is killed after 107 s instead of 0.3 s, which delays every split.
 - When a node runtime disconnects, its jobs go back to the queue. The next node to
   connect takes them under a new lease generation. Commits carrying an older generation
   are refused. The rerun skips cells already committed, and commits are idempotent by
@@ -220,7 +229,8 @@ Rust serving the per-row op `double`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
   and its node runtime starts it again.
 - A streaming call whose worker process dies fails that attempt; it resumes like any failed
-  attempt (`resume=`). A `by=` bucket's next attempt runs on the next process.
+  attempt (`resume=`). A `by=` bucket's next attempt runs on the next process. A call
+  OOM-killed twice at the same read positions fails with `OutOfMemory`, naming the call.
 
 ## Blobs
 

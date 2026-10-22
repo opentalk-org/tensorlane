@@ -233,6 +233,24 @@ pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
     Some(w)
 }
 
+/// `oom_score_adj` of worker processes: under memory pressure the kernel kills a worker,
+/// never the node runtime (`fg node` lowers its own score as far as it may).
+pub const WORKER_OOM_SCORE: i32 = 800;
+
+/// The prefix that starts a process worker with `WORKER_OOM_SCORE` (`choom`, util-linux),
+/// when the machine has it.
+pub fn oom_score_wrapper() -> Vec<String> {
+    match which("choom") {
+        Some(c) => vec![
+            c.display().to_string(),
+            "-n".into(),
+            WORKER_OOM_SCORE.to_string(),
+            "--".into(),
+        ],
+        None => Vec::new(),
+    }
+}
+
 /// Whether this machine gives the user transient scopes with resource limits (checked once).
 fn cgroups_delegated() -> bool {
     static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -259,23 +277,31 @@ pub fn cgroup_unit(l: &Launch) -> String {
     format!("fg-{}-{}", l.id, std::process::id())
 }
 
-/// Whether the scope of a process worker that exited was killed by its memory limit. A
-/// failed scope keeps its result until `reset_unit`; its cgroup (with `memory.events`) is
-/// removed as soon as the process is gone, so the result is what tells an OOM kill.
-pub(crate) async fn oom_killed(l: &Launch) -> bool {
-    cgroup_wrapper(l).is_some()
-        && tokio::process::Command::new("systemctl")
-            .args([
-                "--user",
-                "show",
-                "--property=Result",
-                "--value",
-                &format!("{}.scope", cgroup_unit(l)),
-            ])
-            .stderr(std::process::Stdio::null())
-            .output()
-            .await
-            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "oom-kill")
+/// The peak memory of a process worker's scope, when the process exited because its memory
+/// limit killed it. A failed scope keeps its result and peak until `reset_unit`; its cgroup
+/// (with `memory.events`) is removed as soon as the process is gone.
+pub(crate) async fn oom_killed(l: &Launch) -> Option<u64> {
+    cgroup_wrapper(l)?;
+    let out = tokio::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            "--property=Result",
+            "--property=MemoryPeak",
+            &format!("{}.scope", cgroup_unit(l)),
+        ])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let prop = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    (prop("Result") == Some("oom-kill"))
+        .then(|| prop("MemoryPeak").and_then(|p| p.parse().ok()).unwrap_or(0))
 }
 
 /// Forget a finished scope (a failed one stays to keep its `memory.events`), so the slot's

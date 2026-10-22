@@ -18,10 +18,14 @@ calls (design §7). The code is `features/batching` (the queue) and
   of the worker serving the op (1 for the default worker).
 - **Out of memory.** A batch fails as out of memory when the function raises an exception
   whose type is named `OutOfMemoryError` (e.g. `torch.cuda.OutOfMemoryError`) or
-  `MemoryError`, or whose message contains "out of memory" (CUDA errors). The worker reports
-  it without retrying; the queue splits the batch in half and sends both halves again. These
+  `MemoryError`, or whose message contains "out of memory" (CUDA errors), or when its
+  worker process is killed by its cgroup's memory limit (`memory=` in `p.worker`). The
+  batch is not sent again whole: the queue splits it in half and sends both halves. These
   splits do not use up `retries`. A single row that runs out of memory is retried `retries`
-  times like any failure, then recorded in `fg.errors`.
+  times like any failure, then recorded in `fg.errors` as `OutOfMemory`.
+- **In flight after out of memory.** Each out-of-memory outcome halves the batches the
+  queue keeps in flight (at least 1). Every 8 batches that fit add one back, up to
+  `count × concurrency`. This changes placement only.
 - **Results.** Packing changes placement only. Cell keys, values and the order of the table
   do not depend on it. Padding inside a batch may change GPU numerics; that is the
   non-determinism of design §4, and keys ignore it.
