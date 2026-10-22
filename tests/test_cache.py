@@ -269,6 +269,32 @@ def test_gc_drops_removed_columns_and_their_cache(p, module):
     assert progress(j)["score"]["done"] == 5, "after GC the removed column recomputes"
 
 
+def triple(x: int) -> int:
+    return x * 3
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_switching_back_to_a_recipe_after_gc_never_reads_another_recipes_value(p, pinned):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1, 4)])
+    t["y"] = DOUBLE(t.x)
+    p.run(t.y).wait()
+    refreshed = p.run(t.y, refresh=[DOUBLE]).wait()
+    assert progress(refreshed)["double"]["done"] == 3, "refresh= rewrites every cell"
+    if pinned:
+        refreshed.pin()
+    t["y"] = fg.op(triple)(t.x)
+    p.run(t.y).wait()
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY x")] == [3, 6, 9]
+    fg_cli(p, "gc", FG_RETENTION="0")
+    t["y"] = DOUBLE(t.x)
+    back = p.run(t.y).wait()
+    assert back.status == "succeeded"
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY x")] == [2, 4, 6]
+    assert progress(back)["double"]["done"] == (0 if pinned else 3), (
+        "a kept version is a hit; a collected one recomputes"
+    )
+
+
 def test_reruns_do_not_store_copies(p):
     def size():
         return sum(
