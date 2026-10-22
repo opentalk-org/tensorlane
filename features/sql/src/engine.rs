@@ -236,10 +236,9 @@ impl SqlEngine {
             // The system columns each relation has (a view computed when read has none).
             let mut fg_columns: HashMap<String, Vec<String>> = HashMap::new();
             for name in &fg_tables {
-                if let Some(t) = ctx
+                if let Ok(t) = ctx
                     .table_provider(TableReference::bare(name.as_str()))
                     .await
-                    .ok()
                 {
                     let schema = t.schema();
                     let present = SYSTEM_COLUMNS[1..]
@@ -781,7 +780,7 @@ fn hide_in_select(sel: &mut Select, fg: &HashMap<String, Vec<String>>) {
             }
         }
     }
-    let idents = |cols: &[String]| -> Vec<Ident> { cols.iter().map(|c| Ident::new(c)).collect() };
+    let idents = |cols: &[String]| -> Vec<Ident> { cols.iter().map(Ident::new).collect() };
     let mut every: Vec<String> = fg_names.values().flatten().cloned().collect();
     every.sort();
     every.dedup();

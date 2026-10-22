@@ -18,6 +18,9 @@ use fg_tables::{
 use futures::TryStreamExt;
 
 const ROW_BYTES: usize = 256;
+
+/// Which input rows a view keeps, by their `x`.
+type Keep = Box<dyn Fn(u64) -> bool>;
 const APPEND: u64 = 100_000;
 
 fn rows(start: u64, end: u64, keep: &dyn Fn(u64) -> bool) -> Option<RecordBatch> {
@@ -74,7 +77,7 @@ fn main() {
             tables.append_rows("base", vec![b]).await.unwrap();
         }
         let base = tables.latest("base").await.unwrap().unwrap();
-        let mut patterns: Vec<(String, Box<dyn Fn(u64) -> bool>)> = Vec::new();
+        let mut patterns: Vec<(String, Keep)> = Vec::new();
         for pct in [10u64, 50, 90] {
             patterns.push((
                 format!("{pct}% contiguous"),
@@ -138,8 +141,7 @@ fn main() {
                 assert_eq!(got, selected);
                 mat.push(selected as f64 / t.elapsed().as_secs_f64() / 1e6);
                 let t = Instant::now();
-                let (_, mut s) =
-                    read_refs(refs.clone(), base.clone(), target.clone(), None).unwrap();
+                let (_, s) = read_refs(refs.clone(), base.clone(), target.clone(), None).unwrap();
                 let mut s = std::pin::pin!(s);
                 let mut got = 0;
                 let mut last = -1i64;

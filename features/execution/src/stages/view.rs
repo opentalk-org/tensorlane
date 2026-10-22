@@ -989,21 +989,6 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn records_round_trip() {
-        let r = Record {
-            def: "d".into(),
-            inputs: [("t".to_string(), 3)].into_iter().collect(),
-        };
-        let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
-        assert_eq!(back.inputs["t"], 3);
-    }
-}
-
 /// Rows of a reference view version: the sum of its runs.
 async fn ref_rows(ds: &lance::Dataset) -> Result<u64> {
     let mut n = 0;
@@ -1026,4 +1011,19 @@ async fn ref_rows(ds: &lance::Dataset) -> Result<u64> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_round_trip() {
+        let r = Record {
+            def: "d".into(),
+            inputs: [("t".to_string(), 3)].into_iter().collect(),
+        };
+        let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back.inputs["t"], 3);
+    }
 }
