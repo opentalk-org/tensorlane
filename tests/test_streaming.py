@@ -7,7 +7,7 @@ from collections.abc import Generator, Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import rows
+from conftest import progress, rows
 
 
 @dataclasses.dataclass
@@ -98,6 +98,17 @@ def test_trainer_yields_metrics_and_returns(p, fn, kw):
     got = rows(p, "SELECT step, loss FROM metrics ORDER BY _pos")
     assert [r["step"] for r in got] == list(range(100))
     assert p.get(run.result) == {"steps": 100}
+
+
+def test_a_store_false_stream_does_not_run_when_its_reader_hits(p):
+    t = numbered(p, "t", 30)
+    batches = fg.op(collate, store=False)(t, size=3)
+    run = fg.op(train)(batches, steps=5)
+    first = p.run(batches, run).wait()
+    assert first.status == "succeeded", first._error
+    again = progress(p.run(batches, run).wait())
+    assert again["train"]["done"] == 0
+    assert again.get("collate", {"done": 0})["done"] == 0, "it runs only inside a reader that computes"
 
 
 def test_stream_marked_by_name_or_per_row(p):
