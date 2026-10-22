@@ -107,7 +107,6 @@ dial it again; see `docs/features/workers.md` ("Failures").
 
 ## Not implemented
 
-- `by=` buckets (4096 movable buckets with per-bucket state): `by=` is hash mod `count`.
 - Blob packs, and fetching blobs from the peer that announced them.
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
   Rows new to a job's tables are appended, but cells of a column over an existing table

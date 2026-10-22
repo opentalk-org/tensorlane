@@ -21,9 +21,10 @@ and coordinator restarts, and DDP groups restart whole. Shared clusters have tok
 TLS for nodes, the project boundary, host policies and client-owned stores
 (`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
 leases across node runtimes, commits through per-machine commit logs that the coordinator
-fences by lease generation (`docs/features/partitions.md`); `by=` buckets, blob packs,
-same-machine reads of uncommitted rows and rebuilding the catalog from logs are not
-implemented, and it is measured on one machine only. The layout below is
+fences by lease generation, and an empty catalog is rebuilt from those logs
+(`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
+with its state. Blob packs are not implemented, and scale-out is measured on one machine
+only. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

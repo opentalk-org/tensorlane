@@ -828,3 +828,83 @@ def test_a_saturated_local_worker_overflows_to_a_remote_one(cluster, monkeypatch
     first = hosts[0]
     assert set(hosts) == {"a", "b"}, "the saturated local worker overflowed to the other machine"
     assert hosts.count(first) >= 1000, "same machine first"
+
+
+DEDUP = """
+import json, os, time
+from dataclasses import dataclass, field
+from typing import Iterable, Iterator
+
+
+@dataclass
+class Seen:
+    keys: list = field(default_factory=list)
+
+
+def note(**kv):
+    with open({ec!r}, "a") as f:
+        f.write(json.dumps(kv) + "\\n")
+
+
+def dedup(rows: Iterable[dict], seen: Seen) -> Iterator[object]:
+    keys = set(seen.keys)
+    note(start=len(keys), pid=os.getpid())
+    for i, r in enumerate(rows):
+        note(row=r["id"], key=r["k"], pid=os.getpid())
+        time.sleep({pause})
+        if r["k"] not in keys:
+            keys.add(r["k"])
+            yield {{"id": r["k"], "first": r["id"]}}
+        if i % 3 == 2:
+            yield Seen(sorted(keys))
+"""
+
+
+def run_dedup(p, m):
+    t = p.table("events", [{"id": f"e{i:03d}", "k": f"k{i % 8}"} for i in range(240)])
+    dedup = fg.op(m.dedup, by="k", resume="seen", retries=5)
+    out = dedup(t, seen=m.Seen())
+    firsts = p.table("firsts", out.of(dict))
+    p.worker("dedup", ops=[dedup], count=3)
+    return p.run(out, firsts)
+
+
+def test_by_buckets_move_with_their_state_when_a_process_dies(cluster, monkeypatch, module, counter):
+    cluster.node("a")
+    m = module(DEDUP.format(ec=str(counter.path), pause=0.03))
+    p = cluster.project(monkeypatch)
+    job = run_dedup(p, m)
+    wait_for(lambda: len({e["pid"] for e in counter() if "row" in e}) == 3, what="three processes")
+    wait_for(lambda: len([e for e in counter() if "row" in e]) > 60, what="a quarter of the rows")
+    victim = [e for e in counter() if "row" in e][-1]["pid"]  # running a bucket right now
+    os.kill(victim, signal.SIGKILL)
+    assert job.wait(240).status == "succeeded", job._error
+    seen = counter()
+    keys_of = {}
+    for e in seen:
+        if "row" in e:
+            keys_of.setdefault(e["key"], set()).add(e["pid"])
+    moved = [k for k, pids in keys_of.items() if victim in pids and len(pids) > 1]
+    assert moved, "the killed process's buckets went on in other processes"
+    restarts = [e for e in seen if "start" in e and e["pid"] != victim and e["start"] > 0]
+    assert restarts, "a moved bucket resumed from its last yielded state"
+    got = sorted((r["_id"], r["first"]) for r in rows(p, "SELECT _id, first FROM firsts"))
+
+    # The same pipeline without a failure, in a fresh store.
+    ref = fg.project("ref", store=str(cluster.tmp / "ref"))
+    assert run_dedup(ref, m).wait(240).status == "succeeded"
+    want = sorted((r["_id"], r["first"]) for r in rows(ref, "SELECT _id, first FROM firsts"))
+    assert got == want and len(got) == 8
+
+
+def test_by_keys_do_not_depend_on_count(p, module, counter):
+    m = module(DEDUP.format(ec=str(counter.path), pause=0))
+    t = p.table("events", [{"id": f"e{i:03d}", "k": f"k{i % 40}"} for i in range(240)])
+    for count in (2, 3):
+        dedup = fg.op(m.dedup, by="k", resume="seen")
+        out = dedup(t, seen=m.Seen())
+        p.table("firsts", out.of(dict))
+        p.worker("dedup", ops=[dedup], count=count)
+        assert p.run(out).wait(120).status == "succeeded"
+    runs = [e for e in counter() if "row" in e]
+    assert len(runs) == 240, "a new count moved buckets but recomputed nothing"

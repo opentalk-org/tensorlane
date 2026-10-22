@@ -238,7 +238,7 @@ Scale-out never changes what a user sees.
 | --- | --- | --- |
 | Commits | one sequence via the coordinator | per-machine logs, fenced by lease generation |
 | Placement | whole tables per node | 1024 partitions by root `_id`, leased and handed off |
-| `by=` | hash mod `count` | 4096 movable buckets |
+| `by=` | 4096 buckets, each one call with its own state | same |
 | Small files | one blob per file | blob packs per commit |
 | Coordinator down | jobs wait | lease clocks pause; records rebuilt from logs |
 

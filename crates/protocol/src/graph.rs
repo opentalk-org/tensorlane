@@ -339,6 +339,9 @@ pub struct JobPlan {
     pub new_tables: BTreeSet<String>,
 }
 
+/// Fixed number of `by=` buckets: changing `count` moves buckets, never their keys.
+pub const BY_BUCKETS: u32 = 4096;
+
 /// How one streaming node runs (design §3.5).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CallPlan {
@@ -349,8 +352,9 @@ pub struct CallPlan {
     pub base: Key,
     /// `count` of a streaming op without `by=`: one call with this many ranks (DDP).
     pub ranks: u32,
-    /// `count` of a `by=` op: one call per process, each owning `hash(key) mod count`.
-    pub partitions: u32,
+    /// `count` of a `by=` op: its processes. Keys hash to `BY_BUCKETS` buckets, each one
+    /// call with its own state; bucket `b` runs on process `b mod count` (design §7).
+    pub by: Option<u32>,
     /// Identity of each stream parameter's input, in parameter order: part of the cell
     /// keys of a per-row op with a stream parameter.
     #[serde(default)]
