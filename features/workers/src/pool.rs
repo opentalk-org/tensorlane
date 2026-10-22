@@ -410,6 +410,10 @@ impl Inner {
         let mut last = None;
         for attempt in 1..=attempts {
             let exec = self.acquire(&req.op, target).await?;
+            let pid = match &exec {
+                Exec::Local(p) => p.pid.load(Ordering::SeqCst),
+                _ => 0,
+            };
             let worker = match &exec {
                 Exec::Local(p) | Exec::Shared(p) => p.id.clone(),
                 Exec::Remote { placement, .. } => {
@@ -430,7 +434,7 @@ impl Inner {
                 .run(&exec, msg, Some(req.input.clone()), req.streams.as_ref())
                 .await;
             let oom = match &exec {
-                Exec::Local(p) if r.is_err() => oom_killed(p),
+                Exec::Local(p) if r.is_err() => died_of_oom(p, pid).await,
                 _ => false,
             };
             self.release(&exec);
@@ -548,20 +552,34 @@ fn set_seq(m: &mut Message, to: u64) {
     }
 }
 
-/// Whether a process's cgroup recorded an OOM kill.
-fn oom_killed(p: &Proc) -> bool {
-    let Some(path) = p.cgroup.lock().unwrap().clone() else {
+/// How long a failed batch waits for its process's supervisor to say how it ended.
+const EXIT_REPORT: Duration = Duration::from_secs(10);
+
+/// Whether the process `pid` that a batch failed on was killed by its memory limit. A
+/// process that is still running did not die; for one that did, the supervisor's report
+/// (written before the slot restarts) decides.
+async fn died_of_oom(p: &Proc, pid: u32) -> bool {
+    // Processes started by hand have no supervisor to report.
+    if pid == 0 || p.hand_started || running(pid) {
         return false;
-    };
-    std::fs::read_to_string(format!("/sys/fs/cgroup{path}/memory.events"))
+    }
+    let mut exits = p.exit.subscribe();
+    let report = exits.wait_for(|e| e.is_some_and(|(dead, _)| dead == pid));
+    match tokio::time::timeout(EXIT_REPORT, report).await {
+        Ok(Ok(e)) => e.is_some_and(|(_, oom)| oom),
+        _ => false,
+    }
+}
+
+/// Whether `pid` is alive (a zombie, dead but not yet reaped, is not).
+fn running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .ok()
         .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("oom_kill ")
-                    .map(|n| n.trim().parse::<u64>().unwrap_or(0))
-            })
+            s.rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next().map(|st| st != "Z"))
         })
-        .is_some_and(|n| n > 0)
+        .unwrap_or(false)
 }
 
 fn reply_errors(f: &Frame) -> Result<(Vec<RowError>, String)> {

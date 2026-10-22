@@ -255,6 +255,25 @@ pub fn cgroup_unit(l: &Launch) -> String {
     format!("fg-{}-{}", l.id, std::process::id())
 }
 
+/// Whether the scope of a process worker that exited was killed by its memory limit. A
+/// failed scope keeps its result until `reset_unit`; its cgroup (with `memory.events`) is
+/// removed as soon as the process is gone, so the result is what tells an OOM kill.
+pub(crate) async fn oom_killed(l: &Launch) -> bool {
+    cgroup_wrapper(l).is_some()
+        && tokio::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=Result",
+                "--value",
+                &format!("{}.scope", cgroup_unit(l)),
+            ])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .await
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "oom-kill")
+}
+
 /// Forget a finished scope (a failed one stays to keep its `memory.events`), so the slot's
 /// next process can take the same name.
 pub(crate) fn reset_unit(l: &Launch) {

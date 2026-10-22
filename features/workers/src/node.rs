@@ -73,8 +73,9 @@ pub(crate) struct Proc {
     pub hand_started: bool,
     /// The job whose batch runs now (a `Cancel` of it stops the process).
     pub running: Mutex<Option<String>>,
-    /// The process's cgroup (`/sys/fs/cgroup` relative), read when it connects.
-    pub cgroup: Mutex<Option<String>>,
+    /// How the last process of this slot ended: its pid, and whether its scope was killed
+    /// by the memory limit. Set by the supervisor before the slot restarts.
+    pub exit: tokio::sync::watch::Sender<Option<(u32, bool)>>,
     /// Stream parameters of the calls running here, by call (the `seq` of their `Batch`).
     pub feeds: Mutex<HashMap<u64, Arc<dyn StreamFeed>>>,
     /// Generator calls running in this process.
@@ -655,7 +656,7 @@ impl NodeHost {
                 wanted: AtomicBool::new(true),
                 hand_started: false,
                 running: Mutex::new(None),
-                cgroup: Mutex::new(None),
+                exit: tokio::sync::watch::Sender::new(None),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
             });
@@ -732,9 +733,15 @@ impl NodeHost {
                 let started = tokio::time::Instant::now();
                 match self.start_process(&launch).await {
                     Ok(Some(mut child)) => {
-                        proc.pid.store(child.id().unwrap_or(0), Ordering::SeqCst);
+                        let pid = child.id().unwrap_or(0);
+                        proc.pid.store(pid, Ordering::SeqCst);
                         let status = child.wait().await;
                         tracing::warn!(worker = %proc.id, ?status, "worker process exited");
+                        // Read while the scope still holds its result (`reset_unit` below
+                        // clears it; its cgroup and memory.events are already gone).
+                        let oom = self.opts.mode == Mode::Process
+                            && crate::launch::oom_killed(&launch).await;
+                        proc.exit.send_replace(Some((pid, oom)));
                     }
                     Ok(None) => return,
                     Err(e) => tracing::error!(worker = %proc.id, "cannot start worker: {e}"),
@@ -937,7 +944,7 @@ impl NodeHost {
                     wanted: AtomicBool::new(false),
                     hand_started: true,
                     running: Mutex::new(None),
-                    cgroup: Mutex::new(None),
+                    exit: tokio::sync::watch::Sender::new(None),
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                 });
@@ -947,13 +954,6 @@ impl NodeHost {
         };
         if let Ok(pid) = process.parse::<u32>() {
             proc.pid.store(pid, Ordering::SeqCst);
-            *proc.cgroup.lock().unwrap() = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-                .ok()
-                .and_then(|c| {
-                    c.lines()
-                        .find_map(|l| l.strip_prefix("0::"))
-                        .map(str::to_string)
-                });
         }
         let logs = proc.logs.clone();
         let (peer, mut incoming) = Peer::start_with_tap(
