@@ -1,0 +1,29 @@
+```text
+ ┌───────────────────────────────────┐
+ │ editable table `docs`             │
+ │ words = words(text)               │
+ │   1→1 (return) · on default       │
+ │ _id │ id │ text           │ words │
+ │ a   │ a  │ one two. three │ 3     │
+ │ b   │ b  │ four           │ 1     │
+ └─────────────────┬─────────────────┘
+                   │ 1→N (yield)
+                   │ split(text)
+                   │ on default
+                   v
+┌─────────────────────────────────────┐
+│ table `parts`                       │
+│ _id │ _parent │ type │ id │ text    │
+│ a:0 │ a       │ dict │ 0  │ one two │
+│ a:1 │ a       │ dict │ 1  │ three   │
+└──────────────────┬──────────────────┘
+                   │ SQL
+                   v
+     ┌──────────────────────────┐
+     │ view `long`              │
+     │ SQL, row-local (streams) │
+     │ _id │ text               │
+     │ a:0 │ one two            │
+     │ a:1 │ three              │
+     └──────────────────────────┘
+```

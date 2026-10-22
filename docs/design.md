@@ -11,7 +11,7 @@ Status: partly implemented (section 12 step 1, in test mode). [AGENTS.md](../AGE
 what runs and what does not.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
 - [minimal.py](../examples/minimal.py): a minimal program.
-- [shop.py](../examples/shop.py): a larger graph over four tables, in test mode in seconds.
+- [tour/](../examples/tour/tour.py): a shop's graph over four tables plus a section per feature; it asserts every result, in test mode or on a local cluster.
 - [pipeline.py](../examples/speech/pipeline.py): the full speech pipeline.
 - [rl.py](../examples/speech/rl.py): async actor-learner RL, a pipeline with a feedback loop.
 - [architecture.md](architecture.md): diagrams and use cases line by line.
@@ -98,7 +98,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg token create`, `fg store set` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create`, `fg store set` |
 | Errors | `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**

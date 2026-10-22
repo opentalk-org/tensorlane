@@ -1,13 +1,15 @@
 """Op shapes, classes, batching, async, secrets and @fg.graph (design 3.1, 3.2, 3.6)."""
 
 import asyncio
+import os
 import pathlib
+import subprocess
 from collections.abc import Iterable, Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import progress, rows
+from conftest import FG, progress, rows
 
 INITS = []
 
@@ -566,6 +568,44 @@ def test_fusion_is_placement_only(tmp_path):
     assert results[0] == results[1]
 
 
+def batches_of(rows: Iterable[dict], size: int) -> Iterator[list]:
+    batch = []
+    for r in rows:
+        batch.append(r["x"])
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def count_batches(batches: Iterable[list]) -> Iterator[dict]:
+    yield {"id": "n", "n": len(list(batches))}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="a @graph fused into a DDP worker shards the trainer's input twice: the stage "
+    "runs on each rank's shard of its input, then its output is sharded again",
+)
+def test_fusing_a_stage_into_a_ddp_worker_keeps_the_results(tmp_path):
+    results = []
+    for fused in (False, True):
+        p = fg.project("ddpfusion", store=str(tmp_path / f"store{fused}"))
+        t = p.table("t", [{"id": f"r{i:02d}", "x": i} for i in range(40)])
+
+        @fg.graph
+        def stage(rows):
+            return fg.op(batches_of, store=False)(rows, size=8)
+
+        trainer = fg.op(count_batches)
+        p.worker("ddp", ops=[trainer, stage] if fused else [trainer], count=2)
+        out = p.table("out", trainer(stage(t)))
+        assert p.run(out).wait().status == "succeeded"
+        results.append(rows(p, "SELECT n FROM out"))
+    assert results[0] == results[1] == [{"n": 2}], "5 batches dealt to 2 ranks: 2 each"
+
+
 def test_a_fused_op_needs_its_packages_in_the_env(p, tmp_path):
     env = tmp_path / "env"
     env.mkdir()
@@ -595,3 +635,37 @@ def test_printed_secrets_reach_the_logs_as_printed(p, monkeypatch):
     t["y"] = fg.op(prints_secret)(t.x, token=fg.secret("FG_PRINTED"))
     p.run(t.y).wait()
     assert rows(p, "SELECT line FROM fg.logs") == [{"line": "token=printed-value"}]
+
+
+def diagram(p, *args):
+    """`fg diagram` for the project of `p`, in its mode."""
+    where = ["--cluster", p._cluster] if p._cluster else ["--store", p._runtime.store_uri]
+    out = subprocess.run(
+        [str(FG), "diagram", *where, "--project", p.name, *args],
+        env=os.environ,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return out.stdout
+
+
+DIAGRAM = (pathlib.Path(__file__).parent / "diagram_golden.txt").read_text()
+
+
+def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
+    docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
+    docs["words"] = fg.op(words)(docs.text)
+    parts = p.table("parts", fg.op(split, key=None)(docs.text))
+    long = p.view("long", "SELECT _id, text FROM parts WHERE length(text) > 4")
+    j = p.run(docs.words, parts, long).wait()
+    assert j.status == "succeeded", j._error
+    out = diagram(p)
+    if os.environ.get("FG_BLESS"):
+        (pathlib.Path(__file__).parent / "diagram_golden.txt").write_text(out)
+    assert out == DIAGRAM
+    assert diagram(p) == out, "the same project gives the same bytes"
+    ran = diagram(p, j.id, "--rows", "0")
+    assert "done 2 cached 0" in ran and "one two" not in ran, ran
+    del docs["words"]
+    assert "words =" not in diagram(p), "a removed recipe is no longer drawn"

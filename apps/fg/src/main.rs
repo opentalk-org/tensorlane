@@ -55,6 +55,22 @@ enum Command {
     Sql { query: String },
     /// Apply retention now.
     Gc,
+    /// Print the project's pipeline as a box diagram in a markdown ```text fence: the
+    /// definitions its jobs were submitted with, or with JOB what that job ran and its
+    /// per-op done/cached counts. The store, cluster and project default to `FG_STORE`,
+    /// `FG_CLUSTER` and `FG_PROJECT`, as for `fg sql`.
+    Diagram {
+        job: Option<String>,
+        #[arg(long, conflicts_with = "cluster")]
+        store: Option<String>,
+        #[arg(long)]
+        cluster: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        /// First rows of each stored table shown in its box.
+        #[arg(long, default_value_t = 2)]
+        rows: usize,
+    },
     /// Credentials (shared clusters).
     Token {
         #[command(subcommand)]
@@ -104,12 +120,20 @@ enum StoreAction {
     },
 }
 
-/// A local project from `FG_PROJECT` and `FG_STORE` (default `~/.fieldgraph/<project>`).
-async fn local_project() -> Result<(Store, Catalog)> {
-    let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the project name")?;
-    let store = match std::env::var("FG_STORE") {
-        Ok(s) => s,
-        Err(_) => format!(
+/// The project: `project`, else `FG_PROJECT`.
+fn project_name(project: Option<String>) -> Result<String> {
+    project
+        .or_else(|| std::env::var("FG_PROJECT").ok())
+        .context("set FG_PROJECT to the project name")
+}
+
+/// A local project (`project`, else `FG_PROJECT`) in `store`, else `FG_STORE`, else
+/// `~/.fieldgraph/<project>`.
+async fn local_project(project: Option<String>, store: Option<String>) -> Result<(Store, Catalog)> {
+    let project = project_name(project)?;
+    let store = match store.or_else(|| std::env::var("FG_STORE").ok()) {
+        Some(s) => s,
+        None => format!(
             "{}/.fieldgraph/{project}",
             std::env::var("HOME").context("HOME is not set")?
         ),
@@ -139,9 +163,9 @@ fn state_dir() -> PathBuf {
     ))
 }
 
-/// A client connection to the cluster `FG_CLUSTER`, for project `FG_PROJECT`.
-async fn cluster_client(address: &str) -> Result<Arc<fg_transport::Peer>> {
-    let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the project name")?;
+/// A client connection to the cluster at `address`, for `project` (else `FG_PROJECT`).
+async fn cluster_client(address: &str, project: Option<String>) -> Result<Arc<fg_transport::Peer>> {
+    let project = project_name(project)?;
     let token = std::env::var("FG_TOKEN").ok().or_else(|| {
         let creds = std::fs::read(home().join(".fieldgraph/credentials")).ok()?;
         let v: serde_json::Value = serde_json::from_slice(&creds).ok()?;
@@ -171,14 +195,14 @@ async fn cluster_client(address: &str) -> Result<Arc<fg_transport::Peer>> {
 /// Result batches of `fg sql`: from the local store, or streamed from the cluster.
 async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     let Ok(address) = std::env::var("FG_CLUSTER") else {
-        let (store, catalog) = local_project().await?;
+        let (store, catalog) = local_project(None, None).await?;
         let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog);
         let stream = engine
             .query(sql, &Params::None, &Snapshot::default())
             .await?;
         return Ok(stream.try_collect().await?);
     };
-    let peer = cluster_client(&address).await?;
+    let peer = cluster_client(&address, None).await?;
     let msg = fg_protocol::Message::Request {
         seq: peer.seq(),
         method: "sql".into(),
@@ -193,6 +217,32 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
         }
         out.extend(f.body);
     }
+}
+
+/// `fg diagram`: drawn from the local store, or by the cluster's coordinator.
+async fn diagram(
+    job: Option<String>,
+    store: Option<String>,
+    cluster: Option<String>,
+    project: Option<String>,
+    rows: usize,
+) -> Result<String> {
+    let cluster = match store {
+        Some(_) => None,
+        None => cluster.or_else(|| std::env::var("FG_CLUSTER").ok()),
+    };
+    let Some(address) = cluster else {
+        let (store, catalog) = local_project(project, store).await?;
+        let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog.clone());
+        return Ok(fg_jobs::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
+    };
+    let v = cluster_client(&address, project)
+        .await?
+        .call("diagram", serde_json::json!({"job": job, "rows": rows}))
+        .await?;
+    v.as_str()
+        .map(str::to_string)
+        .context("the coordinator sent no diagram")
 }
 
 fn home() -> PathBuf {
@@ -365,8 +415,15 @@ async fn main() -> Result<()> {
                 _ => println!("{}", arrow::util::pretty::pretty_format_batches(&batches)?),
             }
         }
+        Command::Diagram {
+            job,
+            store,
+            cluster,
+            project,
+            rows,
+        } => print!("{}", diagram(job, store, cluster, project, rows).await?),
         Command::Gc => {
-            let (store, catalog) = local_project().await?;
+            let (store, catalog) = local_project(None, None).await?;
             let retention = match std::env::var("FG_RETENTION") {
                 Ok(r) => fg_cache::parse_retention(&r)?,
                 Err(_) => fg_cache::DEFAULT_RETENTION,
@@ -392,7 +449,7 @@ async fn main() -> Result<()> {
             let value = value.trim_end_matches(['\n', '\r']);
             match std::env::var("FG_CLUSTER") {
                 Ok(address) => {
-                    cluster_client(&address)
+                    cluster_client(&address, None)
                         .await?
                         .call(
                             "set_secret",
@@ -401,7 +458,7 @@ async fn main() -> Result<()> {
                         .await?;
                 }
                 Err(_) => {
-                    let (_, catalog) = local_project().await?;
+                    let (_, catalog) = local_project(None, None).await?;
                     fg_secrets::SecretStore::open(catalog)?
                         .set(&name, value)
                         .await?;

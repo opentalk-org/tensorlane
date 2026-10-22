@@ -10,7 +10,7 @@ set-based ones wait; stored views are kept up to date from version diffs), exter
 Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, system tables,
 dynamic batching in the node runtime, async ops, classes with `init` Values, `@fg.graph`
 (fusion is recorded; in test mode every step already runs in one process), `store=False`
-per-row ops, sealed secrets, `fg sql` and `fg gc`, streaming calls (N→M, N→1, value calls,
+per-row ops, sealed secrets, `fg sql`, `fg gc` and `fg diagram`, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
 (ranks are threads in test mode), live editable tables, `follow=True` within one process,
 and feedback loops. A local cluster (`fg server`, `fg node`, `fg worker`;
@@ -39,7 +39,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
 - `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
-- `features/graph/` - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict` (§2, §3.1, §3.6)
+- `features/graph/` - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their box drawing for `fg diagram` (§2, §3.1, §3.6)
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
 - `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
 - `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7)
@@ -52,7 +52,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
-- `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `token`, `store`, `secret`. It composes features; it holds no feature logic
+- `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `token`, `store`, `secret`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
@@ -61,7 +61,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
 - `examples/minimal.py` - The minimal program
-- `examples/shop.py` - A larger graph with no heavy compute: four tables, every op shape, views, a stage, a trainer
+- `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 

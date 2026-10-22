@@ -422,6 +422,12 @@ impl ProjectHost {
         serde_json::to_string(&self.coordinator.progress_of(job_id)).unwrap_or_default()
     }
 
+    /// `fg diagram`: the project's definitions, or what `job` ran.
+    pub async fn diagram(&self, job: Option<&str>, rows: usize) -> Result<String> {
+        let live = job.map(|j| self.coordinator.progress_of(j));
+        crate::diagram(&self.catalog, &self.sql, job, rows, live).await
+    }
+
     /// A read-only query, streamed. `params`: JSON list, object or null.
     pub async fn sql(
         &self,
