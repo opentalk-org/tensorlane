@@ -70,7 +70,7 @@ impl BlobStore {
             let dest = dir.join(&hash);
             if !dest.exists() {
                 std::fs::create_dir_all(dir)?;
-                let tmp = dir.join(format!(".{hash}.{}", std::process::id()));
+                let tmp = temp_name(dir, &hash);
                 if std::fs::hard_link(&path, &tmp).is_err() {
                     std::fs::copy(&path, &tmp)?;
                 }
@@ -99,7 +99,7 @@ impl BlobStore {
             let dest = dir.join(&hash);
             if !dest.exists() {
                 std::fs::create_dir_all(dir)?;
-                let tmp = dir.join(format!(".{hash}.{}", std::process::id()));
+                let tmp = temp_name(dir, &hash);
                 std::fs::write(&tmp, &bytes)?;
                 std::fs::rename(&tmp, &dest)?;
             }
@@ -138,7 +138,7 @@ impl BlobStore {
             .get(&self.prefix.clone().join(hash))
             .await
             .map_err(|e| Error::NotFound(format!("blob {hash}: {e}")))?;
-        let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+        let tmp = temp_name(&self.cache, hash);
         let mut file = tokio::fs::File::create(&tmp).await?;
         let mut stream = got.into_stream();
         while let Some(chunk) = stream.try_next().await.map_err(Error::storage)? {
@@ -197,6 +197,13 @@ impl BlobStore {
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
     }
+}
+
+/// A temp file name no other writer uses, so concurrent puts of one blob never share it.
+fn temp_name(dir: &Path, hash: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!(".{hash}.{}.{n}", std::process::id()))
 }
 
 #[cfg(test)]
