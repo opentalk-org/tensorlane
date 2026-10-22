@@ -686,6 +686,8 @@ frozen and versioned like the API:
   internal columns (cache keys) are named `__fg_*` and are ignored by readers.
 - Dataclasses are Arrow structs; file fields hold a blob hash, the bytes are at
   `store/blobs/<hash>`.
+- NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
+  (C-order elements); `pyarrow` arrays are lists.
 - `store/_fieldgraph.json` names the contract and Lance format versions; changes are
   additive.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see

@@ -24,7 +24,9 @@ use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
 use crate::reorder::ReorderBuffer;
 use crate::runtime::Ctx;
-use crate::util::{cast_to, common_type, quote, set_column, str_array, strings, take_rows};
+use crate::util::{
+    cast_to, common_type, quote, set_column, str_array, strings, take_rows, take_values,
+};
 
 pub(crate) struct ColumnPlan {
     pub(crate) node: String,
@@ -423,6 +425,12 @@ impl TableStage {
             }
             failed_by.insert(c.name.as_str(), skip);
         }
+        // GPU handles no column of this table read go back to their producers; the batch
+        // leaves the stage without them.
+        let (batch, unread) = fg_protocol::split_handles(&batch);
+        for (h, producer) in unread {
+            ctx.workers.discard(&producer, h).await;
+        }
         let keep: Vec<u32> = (0..batch.num_rows() as u32)
             .filter(|i| !failed[*i as usize])
             .collect();
@@ -432,6 +440,44 @@ impl TableStage {
             .collect();
         let batch = batch.project(&visible).map_err(Error::storage)?;
         Ok((batch.num_rows() > 0).then_some(Msg::rows(batch, fresh)))
+    }
+
+    /// Move the GPU handles of the columns `args` read whole from `batch` into the call's
+    /// `input` (as `HANDLES<param>`): each handle reaches one reader. Returns the batch without
+    /// them, the input with them, and the parameters that got handles.
+    fn hand_over_handles(
+        args: &[ArgSpec],
+        mut batch: RecordBatch,
+        mut input: RecordBatch,
+    ) -> Result<(RecordBatch, RecordBatch, Vec<String>)> {
+        let mut handed = Vec::new();
+        for a in args {
+            let ArgValue::Column { column, fields, .. } = &a.value else {
+                continue;
+            };
+            let name = format!("{}{column}", fg_protocol::HANDLES);
+            let (Some(h), true) = (batch.column_by_name(&name).cloned(), fields.is_empty()) else {
+                continue;
+            };
+            let meta = batch
+                .schema()
+                .field_with_name(&name)
+                .map_err(Error::storage)?
+                .metadata()
+                .clone();
+            input = set_column(
+                &input,
+                &format!("{}{}", fg_protocol::HANDLES, a.param),
+                h,
+                meta,
+            )?;
+            let keep: Vec<usize> = (0..batch.num_columns())
+                .filter(|i| batch.schema().field(*i).name() != &name)
+                .collect();
+            batch = batch.project(&keep).map_err(Error::storage)?;
+            handed.push(a.param.clone());
+        }
+        Ok((batch, input, handed))
     }
 
     /// Compute one column for a batch. Returns the batch with the column set and whether
@@ -445,6 +491,7 @@ impl TableStage {
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
         let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed, &c.values)?;
+        let (batch, input, handed) = Self::hand_over_handles(&c.args, batch, input)?;
         // Inside a feedback loop streams are read live, and cells are not cached on their own
         // (the loop is cached as a whole, design §3.10).
         let looped = ctx.plan.loop_of(&c.node).is_some();
@@ -511,10 +558,30 @@ impl TableStage {
             .filter(|i| !failed[*i as usize] && source[*i as usize].is_none())
             .collect();
         let mut computed_values: Option<(ArrayRef, crate::util::Metadata)> = None;
+        let mut computed_handles: Option<(ArrayRef, String)> = None;
         let mut computed_ok = 0u64;
         let mut errors_n = 0u64;
+        if !handed.is_empty() {
+            // GPU handles of rows that do not run (hits, failed rows) reach no reader.
+            let idle: Vec<u32> = (0..n as u32)
+                .filter(|i| failed[*i as usize] || source[*i as usize].is_some())
+                .collect();
+            if !idle.is_empty() {
+                let idle = take_rows(&input, &idle)?;
+                for (h, producer) in fg_protocol::split_handles(&idle).1 {
+                    ctx.workers.discard(&producer, h).await;
+                }
+            }
+        }
         if !misses.is_empty() {
-            let req_input = take_rows(&input, &misses)?;
+            let mut req_input = take_rows(&input, &misses)?;
+            if in_loop.is_some() {
+                let (host_only, handles) = fg_protocol::split_handles(&req_input);
+                for (h, producer) in handles {
+                    ctx.workers.discard(&producer, h).await;
+                }
+                req_input = host_only;
+            }
             let started = Instant::now();
             let call_id = new_call_id();
             let resp = match &in_loop {
@@ -563,6 +630,7 @@ impl TableStage {
                 .map_err(|_| Error::Worker("worker result has no value column".into()))?;
             let values = resp.values.column(vi).clone();
             let meta = resp.values.schema().field(vi).metadata().clone();
+            computed_handles = fg_protocol::split_handles(&resp.values).1.pop();
             ctx.system.call(CallEvent {
                 id: call_id,
                 job: ctx.job_id.clone(),
@@ -669,8 +737,31 @@ impl TableStage {
             nulls.as_ref(),
         ];
         let idx: Vec<(usize, usize)> = source.iter().map(|s| s.unwrap_or((3, 0))).collect();
-        let column = interleave(&refs, &idx).map_err(Error::storage)?;
+        // One source in row order (every row computed now, or every row as stored): the
+        // column is that array, not a copy, so a tensor a worker handed over in shared
+        // memory goes on to the next reader in place.
+        let whole = (0..3)
+            .find(|p| pieces[*p].len() == n && idx.iter().enumerate().all(|(i, s)| *s == (*p, i)));
+        let column = match whole {
+            Some(p) => pieces[p].clone(),
+            None => interleave(&refs, &idx).map_err(Error::storage)?,
+        };
         let mut out = set_column(&batch, &c.name, column.clone(), meta.clone())?;
+        if let Some((h, producer)) = computed_handles {
+            if whole == Some(2) {
+                // The column is the worker's values as they came: its GPU handles go along
+                // to the next reader of the column.
+                let meta = [(fg_protocol::PRODUCER.to_string(), producer)].into();
+                out = set_column(
+                    &out,
+                    &format!("{}{}", fg_protocol::HANDLES, c.name),
+                    h,
+                    meta,
+                )?;
+            } else {
+                ctx.workers.discard(&producer, h).await;
+            }
+        }
 
         // Cells to commit: computed or taken from the cache (the row did not hold them yet).
         if c.stored {
@@ -685,20 +776,10 @@ impl TableStage {
                 )])
                 .map_err(Error::storage)?;
                 if let Some(a) = batch.column_by_name(ROWADDR_COLUMN) {
-                    let a = arrow::compute::take(
-                        a.as_ref(),
-                        &arrow::array::UInt32Array::from(write.clone()),
-                        None,
-                    )
-                    .map_err(Error::storage)?;
+                    let a = take_values(a, &write)?;
                     cells = set_column(&cells, ROWADDR_COLUMN, a, Default::default())?;
                 }
-                let vals = arrow::compute::take(
-                    column.as_ref(),
-                    &arrow::array::UInt32Array::from(write.clone()),
-                    None,
-                )
-                .map_err(Error::storage)?;
+                let vals = take_values(&column, &write)?;
                 let cells = set_column(&cells, &c.name, vals, meta)?;
                 let cells = set_column(
                     &cells,

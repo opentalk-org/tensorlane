@@ -12,7 +12,8 @@ use fg_protocol::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::arena::{Arena, Mapped};
+use crate::arena::{Arena, Back, Mapped};
+use crate::buffers::Ref;
 use crate::shm;
 
 /// How a connection moves bytes, fastest first.
@@ -80,6 +81,35 @@ pub struct Tx {
 /// receiving half applies the peer's `Release`s).
 type ArenaSlot = Arc<std::sync::Mutex<Option<Arc<Arena>>>>;
 
+/// Buffers this side sent as `Ref`s, held until the peer's `Unref`; shared by both halves.
+#[derive(Default)]
+struct Lending {
+    next: std::sync::atomic::AtomicU64,
+    held: std::sync::Mutex<std::collections::HashMap<u64, arrow_buffer::Buffer>>,
+}
+
+impl Lending {
+    /// A `Ref` for `b` when it already lives in shared memory another process can map.
+    fn lend(&self, b: &arrow_buffer::Buffer) -> Option<Ref> {
+        if b.len() < crate::shareable::REF_MIN_BYTES {
+            return None;
+        }
+        let (file, offset) = crate::shareable::lookup(b)?;
+        let lend = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.held.lock().unwrap().insert(lend, b.clone());
+        Some(Ref {
+            file,
+            offset,
+            len: b.len() as u64,
+            lend,
+        })
+    }
+
+    fn take_back(&self, lend: u64) {
+        self.held.lock().unwrap().remove(&lend);
+    }
+}
+
 #[derive(Clone)]
 enum TxInner {
     Direct(mpsc::Sender<Frame>),
@@ -87,6 +117,7 @@ enum TxInner {
         w: Arc<Mutex<Writer>>,
         shm: Option<Arc<PathBuf>>,
         arena: ArenaSlot,
+        lending: Arc<Lending>,
     },
 }
 
@@ -104,8 +135,9 @@ enum RxInner {
         shm: Option<Arc<PathBuf>>,
         arena: ArenaSlot,
         mapped: Mapped,
-        /// Regions of the peer's arena this side is done with, to send back as `Release`.
-        release: Option<mpsc::UnboundedSender<u64>>,
+        lending: Arc<Lending>,
+        /// What this side is done with, to send back as `Release` / `Unref`.
+        release: Option<mpsc::UnboundedSender<Back>>,
     },
 }
 
@@ -116,7 +148,12 @@ impl Tx {
                 .send(frame)
                 .await
                 .map_err(|_| Error::Protocol("peer closed".into())),
-            TxInner::Stream { w, shm, arena } => {
+            TxInner::Stream {
+                w,
+                shm,
+                arena,
+                lending,
+            } => {
                 let bytes = match (&frame.body, shm) {
                     (None, _) => encode_raw(&frame.message, BodyKind::None, &[])?,
                     (Some(b), Some(dir)) if b.get_array_memory_size() >= shm::SHM_MIN_BYTES => {
@@ -131,7 +168,20 @@ impl Tx {
                                 }),
                             }
                         };
-                        match a.map(|a| a.write(b, &|_| None)).transpose()? {
+                        let lent = std::cell::RefCell::new(Vec::new());
+                        let can_ref = |buf: &arrow_buffer::Buffer| {
+                            let r = lending.lend(buf)?;
+                            lent.borrow_mut().push(r.lend);
+                            Some(r)
+                        };
+                        let written = a.map(|a| a.write(b, &can_ref)).transpose()?;
+                        if !matches!(written, Some(Some(_))) {
+                            // Copied after all (no room in the arena): nothing stays lent.
+                            for id in lent.take() {
+                                lending.take_back(id);
+                            }
+                        }
+                        match written {
                             Some(Some(h)) => {
                                 let handle = format!("{}\n{}\n{}", h.arena, h.offset, h.len);
                                 encode_raw(&frame.message, BodyKind::Buffers, handle.as_bytes())?
@@ -178,20 +228,30 @@ impl Rx {
                 shm,
                 arena,
                 mapped,
+                lending,
                 release,
             } => loop {
                 if let Some(bytes) = split.next_frame() {
                     let raw = decode_raw(bytes)?;
-                    if let Message::Release { offset } = raw.message {
-                        if let Some(a) = arena.lock().unwrap().as_ref() {
-                            a.release(offset as usize);
+                    match raw.message {
+                        Message::Release { offset } => {
+                            if let Some(a) = arena.lock().unwrap().as_ref() {
+                                a.release(offset as usize);
+                            }
+                            continue;
                         }
-                        continue;
+                        Message::Unref { lend } => {
+                            lending.take_back(lend);
+                            continue;
+                        }
+                        _ => {}
                     }
                     return decode(raw, shm.as_deref(), mapped, release.as_ref()).map(Some);
                 }
                 let n = r.read(buf).await?;
                 if n == 0 {
+                    // The peer is gone: nothing it was lent will come back.
+                    lending.held.lock().unwrap().clear();
                     return Ok(None);
                 }
                 split.push(&buf[..n]);
@@ -204,7 +264,7 @@ fn decode(
     raw: RawFrame,
     shm_dir: Option<&PathBuf>,
     mapped: &mut Mapped,
-    release: Option<&mpsc::UnboundedSender<u64>>,
+    release: Option<&mpsc::UnboundedSender<Back>>,
 ) -> Result<Frame> {
     let body = match raw.kind {
         BodyKind::None => None,
@@ -233,7 +293,9 @@ fn decode(
             let off: usize = off.parse().map_err(Error::protocol)?;
             let len: usize = len.parse().map_err(Error::protocol)?;
             let region = mapped.view(dir, name, off, len, release)?;
-            Some(crate::buffers::decode(region, &crate::buffers::no_refs)?)
+            let mapped = std::cell::RefCell::new(mapped);
+            let resolve = |r: &Ref| mapped.borrow_mut().lent(dir, r, release);
+            Some(crate::buffers::decode(region, &resolve)?)
         }
     };
     Ok(Frame {
@@ -266,12 +328,14 @@ impl Conn {
     {
         let (r, w) = tokio::io::split(stream);
         let arena: ArenaSlot = Arc::default();
+        let lending: Arc<Lending> = Arc::default();
         let mut c = Conn {
             tx: Tx {
                 inner: TxInner::Stream {
                     w: Arc::new(Mutex::new(Box::new(w))),
                     shm: None,
                     arena: arena.clone(),
+                    lending: lending.clone(),
                 },
             },
             rx: Rx {
@@ -282,6 +346,7 @@ impl Conn {
                     shm: None,
                     arena,
                     mapped: Mapped::default(),
+                    lending,
                     release: None,
                 },
             },
@@ -306,11 +371,15 @@ impl Conn {
         } = &mut self.rx.inner
         {
             if shm.is_some() && release.is_none() {
-                // Regions this side is done with go back to the peer's arena.
-                let (rel_tx, mut rel_rx) = mpsc::unbounded_channel::<u64>();
+                // Regions and lent buffers this side is done with go back to the peer.
+                let (rel_tx, mut rel_rx) = mpsc::unbounded_channel::<Back>();
                 tokio::spawn(async move {
-                    while let Some(offset) = rel_rx.recv().await {
-                        if tx.send_message(Message::Release { offset }).await.is_err() {
+                    while let Some(back) = rel_rx.recv().await {
+                        let m = match back {
+                            Back::Release(offset) => Message::Release { offset },
+                            Back::Unref(lend) => Message::Unref { lend },
+                        };
+                        if tx.send_message(m).await.is_err() {
                             break;
                         }
                     }

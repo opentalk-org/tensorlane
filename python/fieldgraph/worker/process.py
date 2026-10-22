@@ -20,7 +20,7 @@ import cloudpickle
 import pyarrow as pa
 
 from fieldgraph import _native
-from fieldgraph.tables import codec
+from fieldgraph.tables import codec, tensors
 from fieldgraph.worker.inprocess import InProcessWorker, _rank_env
 
 
@@ -249,7 +249,7 @@ class _Calls:
                 header = {"type": "Yield", "seq": seq, "call": call, "errors": _errors(errors)}
                 if positions:
                     header["positions"] = positions[0]
-                link.send(json.dumps(header), rows)
+                link.send(json.dumps(header), rows, tensors.take_shared())
             except Exception:  # noqa: BLE001 - reported to the node
                 link.send(
                     json.dumps(
@@ -267,6 +267,7 @@ class _Calls:
 
 
 def main() -> None:
+    tensors.PROCESS_WORKER = True
     worker_name = os.environ.get("FG_WORKER_NAME", "default")
     host = os.environ.get("FG_HOST_ID") or socket.gethostname()
     link = _native.WorkerLink(
@@ -291,7 +292,9 @@ def main() -> None:
 
     def result(seq: int, errors: list, body: Any = None) -> None:
         link.send(
-            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}), body
+            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}),
+            body,
+            tensors.take_shared(),
         )
 
     def run_batches() -> None:
@@ -364,6 +367,9 @@ def main() -> None:
                 result(seq, [])
             elif kind == "Read":
                 calls.read(m["call"], seq, m["max_rows"])
+            elif kind == "Discard":
+                # GPU handles this process exported that no reader will open.
+                tensors.discard_handles(body.read_all().column(0))
         except Exception as e:  # noqa: BLE001 - reported to the node, which retries or records it
             if kind == "Assign":
                 print(f"fieldgraph worker: cannot load job code: {e}", file=sys.stderr)

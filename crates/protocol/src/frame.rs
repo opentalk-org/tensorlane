@@ -1,4 +1,4 @@
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::Buffer;
 use arrow_ipc::reader::StreamDecoder;
 use arrow_ipc::writer::StreamWriter;
@@ -87,6 +87,38 @@ pub fn worker_body(input: &RecordBatch) -> RecordBatch {
         }
         Err(_) => input.clone(),
     }
+}
+
+/// Prefix of the internal column next to a tensor column `<c>` that holds a CUDA IPC handle
+/// per row whose value a worker produced on a GPU: a reader process on the same machine opens
+/// it in place. Every handle is delivered to exactly one reader or sent back (`Discard`) to
+/// its producer, named by the field's `fg.producer` metadata.
+pub const HANDLES: &str = "__fg_cuda_";
+
+/// `PRODUCER` metadata key of a `HANDLES` column: the worker process that exported it.
+pub const PRODUCER: &str = "fg.producer";
+
+/// `input` without its `HANDLES` columns, and those columns with their producers.
+pub fn split_handles(input: &RecordBatch) -> (RecordBatch, Vec<(ArrayRef, String)>) {
+    let schema = input.schema();
+    let (mut keep, mut out) = (Vec::new(), Vec::new());
+    for (i, f) in schema.fields().iter().enumerate() {
+        if f.name().starts_with(HANDLES) {
+            let producer = f.metadata().get(PRODUCER).cloned().unwrap_or_default();
+            out.push((input.column(i).clone(), producer));
+        } else {
+            keep.push(i);
+        }
+    }
+    if out.is_empty() {
+        return (input.clone(), out);
+    }
+    (
+        input
+            .project(&keep)
+            .expect("projection of existing columns"),
+        out,
+    )
 }
 
 /// Decode an Arrow IPC stream of one batch. The arrays point into `buf` (no copy).

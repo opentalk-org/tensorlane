@@ -1006,6 +1006,7 @@ dependencies = [
  "constant_time_eq",
  "cpufeatures 0.3.1",
  "memmap2",
+ "rayon-core",
 ]
 
 [[package]]
@@ -2532,6 +2533,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "fg-core",
+ "fg-protocol",
  "futures",
  "tokio",
 ]

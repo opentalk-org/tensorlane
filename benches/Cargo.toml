@@ -65,3 +65,7 @@ workspace = true
 [[bench]]
 name = "views"
 harness = false
+
+[[bench]]
+name = "handoff"
+harness = false

@@ -3,7 +3,8 @@
 Dataclasses become structs (field metadata `fg.class` names the class), `Path`s become blob
 hashes (`fg.blob`), dicts become structs over the union of their keys (a dataclass field
 annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg.map`), lists
-become Arrow lists, and anything else is pickled into a binary column (`fg.pickle`). Fields
+become Arrow lists, NumPy arrays, torch tensors and pyarrow arrays are stored natively
+(`tensors.py`), and anything else is pickled into a binary column (`fg.pickle`). Fields
 that are None in every row take their type from the dataclass annotations. Decoding rebuilds the
 values from that metadata, so a worker receives the objects its function returned upstream.
 """
@@ -20,6 +21,8 @@ from typing import Any
 
 import cloudpickle
 import pyarrow as pa
+
+from fieldgraph.tables import tensors
 
 CLASS = b"fg.class"
 BLOB = b"fg.blob"
@@ -84,10 +87,23 @@ def _kind(v: Any) -> _Kind:
         for x in v:
             elem = _merge(elem, _kind(x))
         return _Kind("list", elem=elem)
+    described = tensors.describe(v)
+    if described is not None:
+        return _Kind(described[0], cls=described[1])
     item = getattr(v, "item", None)
     if callable(item) and getattr(v, "shape", None) == ():
         return _kind(item())
     return _PICKLE
+
+
+_ARRAYS = ("tensor", "array", "chunked", "npscalar")
+
+
+def _primitive(k: _Kind) -> _Kind:
+    """A NumPy scalar kind as the Python number kind it merges with."""
+    if k.tag != "npscalar":
+        return k
+    return _Kind("float" if (k.cls or "").startswith("float") else "int")
 
 
 _SIMPLE = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
@@ -165,6 +181,12 @@ def _merge(a: _Kind, b: _Kind) -> _Kind:
         return b
     if b.tag == "null":
         return a
+    if a.tag in _ARRAYS or b.tag in _ARRAYS:
+        if a.tag == b.tag and a.cls == b.cls:
+            return a
+        if "npscalar" in (a.tag, b.tag):
+            return _merge(_primitive(a), _primitive(b))
+        return _PICKLE
     if a.tag == b.tag:
         if a.tag == "struct":
             fields = dict(a.fields or {})
@@ -183,7 +205,9 @@ def _merge(a: _Kind, b: _Kind) -> _Kind:
 
 def _field(name: str, k: _Kind) -> pa.Field:
     meta: dict[bytes, bytes] = {}
-    if k.tag == "null":
+    if k.tag in _ARRAYS:
+        t, meta = tensors.arrow_type(k.tag, k.cls or "")
+    elif k.tag == "null":
         t = pa.null()
     elif k.tag == "bool":
         t = pa.bool_()
@@ -219,6 +243,8 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
     if v is None:
         return None
     tag = k.tag
+    if tag in _ARRAYS:
+        return tensors.to_value(v, tag)
     if tag == "pickle":
         return cloudpickle.dumps(v)
     if tag == "path":
@@ -256,6 +282,10 @@ def _encode_general(
     for v in values:
         k = _merge(k, _hinted(v, hint))
     f = _field(name, k)
+    if k.tag == "tensor":
+        return f, tensors.encode_tensors(values, k.cls or "")
+    if k.tag in ("array", "chunked"):
+        return f, tensors.encode_arrays(values, k.tag, k.cls or "")
     arr = pa.array([_to_arrow_value(v, k, put_blob) for v in values], type=f.type)
     return f, arr
 
@@ -415,7 +445,13 @@ def _load_class(name: str) -> Any:
 
 def _needs_rebuild(f: pa.Field) -> bool:
     if f.metadata and (
-        PICKLE in f.metadata or BLOB in f.metadata or CLASS in f.metadata or MAP in f.metadata
+        tensors.TENSOR in f.metadata
+        or tensors.ARRAY in f.metadata
+        or tensors.NPSCALAR in f.metadata
+        or PICKLE in f.metadata
+        or BLOB in f.metadata
+        or CLASS in f.metadata
+        or MAP in f.metadata
     ):
         return True
     t = f.type
@@ -428,6 +464,13 @@ def _needs_rebuild(f: pa.Field) -> bool:
 
 def decode(arr: pa.Array, f: pa.Field, blob_path: Callable[[str], str]) -> list[Any]:
     """Python values of one column."""
+    meta = f.metadata or {}
+    if tensors.TENSOR in meta:
+        return tensors.decode_tensors(arr)
+    if tensors.ARRAY in meta:
+        return tensors.decode_arrays(arr, meta[tensors.ARRAY].decode())
+    if tensors.NPSCALAR in meta:
+        return tensors.decode_npscalars(arr, meta[tensors.NPSCALAR].decode())
     values = arr.to_pylist()
     if not _needs_rebuild(f):
         return values
@@ -439,6 +482,16 @@ def _rebuilder(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], 
     """How to rebuild the values of one field, with its metadata and class looked up once (not
     per value). The returned function takes a non-None value."""
     meta = f.metadata or {}
+    if tensors.TENSOR in meta:
+        return tensors.rebuild
+    if tensors.ARRAY in meta:
+        value_type = f.type.value_type
+        if meta[tensors.ARRAY] == b"chunked":
+            return lambda v: pa.chunked_array([pa.array(v, type=value_type)])
+        return lambda v: pa.array(v, type=value_type)
+    if tensors.NPSCALAR in meta:
+        dtype = meta[tensors.NPSCALAR].decode()
+        return lambda v: tensors.npscalar(dtype, v)
     if PICKLE in meta:
         return cloudpickle.loads
     if BLOB in meta:
@@ -479,4 +532,15 @@ def _optional(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], A
 
 
 def decode_batch(batch: pa.RecordBatch, blob_path: Callable[[str], str]) -> dict[str, list[Any]]:
-    return {f.name: decode(batch.column(i), f, blob_path) for i, f in enumerate(batch.schema)}
+    """Python values of every column. A tensor column with GPU handles next to it gets the
+    GPU originals this process can open (each handle is used exactly once, here)."""
+    names = set(batch.schema.names)
+    out: dict[str, list[Any]] = {}
+    for i, f in enumerate(batch.schema):
+        if f.name.startswith(tensors.HANDLES):
+            continue
+        values = decode(batch.column(i), f, blob_path)
+        if tensors.HANDLES + f.name in names:
+            tensors.open_handles(values, batch.column(tensors.HANDLES + f.name))
+        out[f.name] = values
+    return out

@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 fg-core.workspace = true
+fg-protocol.workspace = true
 arrow.workspace = true
 futures.workspace = true
 tokio.workspace = true

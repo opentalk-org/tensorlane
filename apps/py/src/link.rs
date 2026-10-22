@@ -111,20 +111,35 @@ impl WorkerLink {
         Ok(Some((header, body)))
     }
 
-    /// Send a message (header JSON) with an optional Arrow body.
-    #[pyo3(signature = (header, body=None))]
+    /// Send a message (header JSON) with an optional Arrow body. `shared` lists memory the
+    /// body's buffers may lie in that another process can map: `(address, length, file
+    /// name under the shared-memory dir, file offset)`; buffers inside it are sent as
+    /// references on a shared-memory connection, not copied.
+    #[pyo3(signature = (header, body=None, shared=Vec::new()))]
     fn send(
         &self,
         py: Python<'_>,
         header: String,
         body: Option<&Bound<'_, PyAny>>,
+        shared: Vec<(usize, usize, String, u64)>,
     ) -> PyResult<()> {
         let message: Message =
             serde_json::from_str(&header).map_err(|e| to_py(Error::protocol(e)))?;
         let body = body.map(|b| batch_from_py(py, b)).transpose()?;
         let peer = self.peer.clone();
+        let _known: Vec<_> = shared
+            .iter()
+            .map(|(at, len, file, off)| fg_transport::shareable::register(*at, *len, file, *off))
+            .collect();
         py.detach(|| self.rt.block_on(peer.send(Frame { message, body })))
             .map_err(to_py)
+    }
+
+    /// Bytes this process has copied into shared-memory frame bodies so far, and bytes it
+    /// sent as references instead (for benchmarks and tests).
+    #[staticmethod]
+    fn body_bytes() -> (u64, u64) {
+        fg_transport::body_bytes()
     }
 
     /// A control call to the node (`put_blob`, `secret`); returns the reply value as JSON.

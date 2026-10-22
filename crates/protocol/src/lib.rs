@@ -10,8 +10,8 @@ mod message;
 
 pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Placement, Progress};
 pub use frame::{
-    BodyKind, Frame, FrameSplitter, RawFrame, decode_frame, decode_raw, encode_frame, encode_raw,
-    ipc_bytes, ipc_decode, worker_body,
+    BodyKind, Frame, FrameSplitter, HANDLES, PRODUCER, RawFrame, decode_frame, decode_raw,
+    encode_frame, encode_raw, ipc_bytes, ipc_decode, split_handles, worker_body,
 };
 pub use graph::{
     ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, ColumnSpec, GraphSpec, JobPlan,

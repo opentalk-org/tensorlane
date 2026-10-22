@@ -28,6 +28,7 @@ from typing import Any
 import cloudpickle
 
 from fieldgraph import _native
+from fieldgraph.tables import tensors
 
 
 def blake3_hex(data: bytes) -> str:
@@ -365,6 +366,9 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
         return blake3_hex(repr((type(v).__name__, v)).encode())
     if isinstance(v, pathlib.PurePath):
         return "path:" + path_hash(pathlib.Path(v))
+    canonical = tensors.canonical_bytes(v)
+    if canonical is not None:
+        return blake3_hex(canonical)
     if isinstance(v, list | tuple):
         return blake3_hex(("seq:" + ",".join(value_hash(x, walker) for x in v)).encode())
     if isinstance(v, set | frozenset):

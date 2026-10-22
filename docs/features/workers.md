@@ -132,11 +132,33 @@ At `p.run` the coordinator places every worker definition before it records the 
 
 - The dialing side lists what it supports in `Hello`; the accepting side answers with the
   one it chose. `fg.workers.transport` records it per worker process.
-- A receiver maps the arena once; its Arrow arrays point into the region, and dropping the
-  last of them sends `Release` so the sender reuses it.
+- A receiver maps the sender's arena once; its Arrow arrays point into the region, and
+  dropping the last of them sends `Release` so the sender reuses it. The arena file stays
+  until the connection closes, so a third process can map a region passed on to it
+  (below); a node removes the arenas of processes that died without removing their own.
 - A per-row `Batch` carries the op's input columns only; rows' `_id`s stay with the node,
   which matches results by position (a fused graph's router still gets them).
-- QUIC and GPU-to-GPU transports are not implemented.
+- QUIC is not implemented.
+
+**Hand-off by reference** (same host id only; across machines bytes are always copied):
+- A body buffer that already lives in memory another process on the machine can map is
+  sent as a `Ref` (file, offset, length) instead of being copied: a region of a peer's
+  arena this process mapped (an input a worker passes on, or a worker's Result the node
+  forwards to the next worker), a NumPy `memmap` of a `/dev/shm` file, or a torch tensor
+  in shared memory under the `file_system` strategy. The rest, and buffers under 64 KiB,
+  are copied once into the sender's arena.
+- The sender holds a lent buffer until the receiver's `Unref`; a forwarding node lends on
+  what it was lent, so memory stays mapped until its last reader is done.
+- Only an array whose rows lie back to back in one buffer can be named in place; a batch
+  of separately allocated tensors is copied like private memory.
+- A tensor on a GPU is copied to the host through a pinned staging buffer (cell keys and
+  commits need its bytes) and exported as a CUDA IPC handle in an internal column
+  `__fg_cuda_<column>`. The node hands the handles to the first per-row op that reads the
+  column, only for the rows it computes; that worker opens each handle in place (no copy
+  back to the GPU) or, without that GPU, releases it. Every other handle (rows that hit,
+  other readers, resends, readers on another machine) goes back to the producing process
+  in a `Discard` message, so each export is released exactly once. The GPU path is tested
+  against a stand-in device layer; it has not run on a GPU.
 
 ## Generator calls and stream parameters
 

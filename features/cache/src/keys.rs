@@ -83,11 +83,105 @@ fn bytes(h: &mut Vec<u8>, tag: &[u8], b: &[u8]) {
 }
 
 fn list(h: &mut Vec<u8>, values: ArrayRef) {
+    if values.null_count() == 0 && primitives(h, values.as_ref()) {
+        return;
+    }
     h.extend_from_slice(b"l");
     h.extend_from_slice(&(values.len() as u64).to_le_bytes());
     for j in 0..values.len() {
         feed(h, values.as_ref(), j);
     }
+}
+
+/// A null-free list of numbers (a tensor's elements: millions per row) as `L` and the digest
+/// of its elements, each widened to 8 bytes (`i64`, or `f64` bits) so an `Int32` and an
+/// `Int64` list of the same numbers hash alike; `u64` elements keep their own tag. The
+/// elements are widened through a buffer of at most 4 MB, and hashed on all cores past
+/// 1 MB; a 64-bit array is hashed straight from its buffer. False for other types.
+fn primitives(h: &mut Vec<u8>, a: &dyn Array) -> bool {
+    fn widened<T: Copy>(d: &mut blake3::Hasher, values: &[T], wide: impl Fn(T) -> [u8; 8]) {
+        let mut small = [0u8; 8 * 1024];
+        let mut large = Vec::new();
+        let buf: &mut [u8] = if values.len() <= 1024 {
+            &mut small
+        } else {
+            large.resize(8 * values.len().min(512 << 10), 0);
+            &mut large
+        };
+        for chunk in values.chunks(buf.len() / 8) {
+            for (o, x) in buf.as_chunks_mut::<8>().0.iter_mut().zip(chunk) {
+                *o = wide(*x);
+            }
+            update(d, &buf[..8 * chunk.len()]);
+        }
+    }
+    /// Large inputs hash on all cores (the same digest as one thread).
+    fn update(d: &mut blake3::Hasher, bytes: &[u8]) {
+        if bytes.len() >= 1 << 20 {
+            d.update_rayon(bytes);
+        } else {
+            d.update(bytes);
+        }
+    }
+    let (family, raw): (&[u8], Option<&[u8]>) = match a.data_type() {
+        DataType::Int64 => (
+            b"i",
+            Some(a.as_primitive::<Int64Type>().values().inner().as_slice()),
+        ),
+        DataType::Float64 => (
+            b"f",
+            Some(a.as_primitive::<Float64Type>().values().inner().as_slice()),
+        ),
+        DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32 => (b"i", None),
+        DataType::Float16 | DataType::Float32 => (b"f", None),
+        DataType::UInt64 => (
+            b"u",
+            Some(a.as_primitive::<UInt64Type>().values().inner().as_slice()),
+        ),
+        _ => return false,
+    };
+    let mut d = blake3::Hasher::new();
+    d.update(family);
+    d.update(&(a.len() as u64).to_le_bytes());
+    match raw {
+        // The values of a sliced array start at its offset: `values()` is already sliced.
+        Some(bytes) => update(&mut d, bytes),
+        None => match a.data_type() {
+            DataType::Int8 => widened(&mut d, a.as_primitive::<Int8Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::Int16 => widened(&mut d, a.as_primitive::<Int16Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::Int32 => widened(&mut d, a.as_primitive::<Int32Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::UInt8 => widened(&mut d, a.as_primitive::<UInt8Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::UInt16 => widened(&mut d, a.as_primitive::<UInt16Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::UInt32 => widened(&mut d, a.as_primitive::<UInt32Type>().values(), |x| {
+                (x as i64).to_le_bytes()
+            }),
+            DataType::Float16 => widened(&mut d, a.as_primitive::<Float16Type>().values(), |x| {
+                f64::from(x).to_bits().to_le_bytes()
+            }),
+            DataType::Float32 => widened(&mut d, a.as_primitive::<Float32Type>().values(), |x| {
+                f64::from(x).to_bits().to_le_bytes()
+            }),
+            _ => unreachable!("matched above"),
+        },
+    }
+    h.extend_from_slice(b"L");
+    h.extend_from_slice(d.finalize().as_bytes());
+    true
 }
 
 /// An argument column with its type resolved once, so keying a row costs no downcast.
@@ -161,7 +255,7 @@ pub fn hash_row_values(columns: &[ArrayRef], rows: usize) -> Vec<Key> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow::array::{Int32Array, Int64Array, StringArray};
+    use arrow::array::{ArrayRef, Int32Array, Int64Array, StringArray};
 
     use super::*;
 
@@ -211,6 +305,42 @@ mod tests {
             2,
         );
         assert_eq!(utf8, large);
+    }
+
+    #[test]
+    fn number_lists_hash_by_value_across_widths() {
+        use arrow::array::ListArray;
+        use arrow::datatypes::{
+            Float32Type as F32, Float64Type as F64, Int32Type as I32, Int64Type as I64,
+        };
+        let base = Key::of(b"op");
+        let key = |a: ArrayRef| cell_keys(&base, &[a], &[], 1)[0];
+        let f32s = ListArray::from_iter_primitive::<F32, _, _>([Some(vec![Some(1.5), Some(-2.0)])]);
+        let f64s = ListArray::from_iter_primitive::<F64, _, _>([Some(vec![Some(1.5), Some(-2.0)])]);
+        let other =
+            ListArray::from_iter_primitive::<F64, _, _>([Some(vec![Some(1.5), Some(-2.5)])]);
+        assert_eq!(key(Arc::new(f32s)), key(Arc::new(f64s.clone())));
+        assert_ne!(key(Arc::new(f64s)), key(Arc::new(other)));
+        let i32s = ListArray::from_iter_primitive::<I32, _, _>([Some(vec![Some(5), Some(6)])]);
+        let i64s = ListArray::from_iter_primitive::<I64, _, _>([Some(vec![Some(5), Some(6)])]);
+        assert_eq!(key(Arc::new(i32s)), key(Arc::new(i64s)));
+        // A sliced list hashes its own elements, not its buffer's.
+        let two = ListArray::from_iter_primitive::<F64, _, _>([
+            Some(vec![Some(9.0)]),
+            Some(vec![Some(1.5), Some(-2.0)]),
+        ]);
+        let one = ListArray::from_iter_primitive::<F64, _, _>([Some(vec![Some(1.5), Some(-2.0)])]);
+        assert_eq!(key(Arc::new(two.slice(1, 1))), key(Arc::new(one)));
+        // Long lists widen in several chunks and hash on several threads: the digest stays
+        // the element-by-element one.
+        let n = 1_300_000;
+        let long32 = ListArray::from_iter_primitive::<F32, _, _>([Some(
+            (0..n).map(|i| Some(i as f32)).collect::<Vec<_>>(),
+        )]);
+        let long64 = ListArray::from_iter_primitive::<F64, _, _>([Some(
+            (0..n).map(|i| Some(i as f64)).collect::<Vec<_>>(),
+        )]);
+        assert_eq!(key(Arc::new(long32)), key(Arc::new(long64)));
     }
 
     #[test]

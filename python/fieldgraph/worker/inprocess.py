@@ -24,7 +24,7 @@ import pyarrow as pa
 
 from fieldgraph.graph.ops import fill
 from fieldgraph.graph.refs import Value
-from fieldgraph.tables import codec
+from fieldgraph.tables import codec, tensors
 
 if TYPE_CHECKING:
     from fieldgraph.graph.refs import CallNode
@@ -329,10 +329,16 @@ class InProcessWorker:
                     except _Failure as f:
                         errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
         bad = {e[0] for e in errors}
-        field, arr = codec.encode(
-            "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
-        )
-        out = pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
+        with tensors.exporting():
+            field, arr = codec.encode(
+                "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
+            )
+            handles = tensors.take_handles()
+        fields, arrays = [field], [arr]
+        if handles is not None:
+            fields.append(pa.field(tensors.HANDLES + "value", pa.binary()))
+            arrays.append(pa.array(handles, pa.binary()))
+        out = pa.RecordBatch.from_arrays(arrays, schema=pa.schema(fields))
         return out, errors, logs, self.name
 
     def call_costs(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader) -> list[float]:

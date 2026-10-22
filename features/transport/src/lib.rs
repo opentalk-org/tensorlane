@@ -10,10 +10,12 @@ pub mod buffers;
 mod conn;
 mod net;
 mod peer;
+pub mod shareable;
 #[allow(unsafe_code)]
 mod shm;
 pub mod tls;
 
+pub use buffers::body_bytes;
 pub use conn::{Conn, Remote, Rx, TransportKind, Tx, direct_pair, supported};
 pub use net::{Address, Listener, dial};
 pub use peer::{Peer, Replies, Tap};

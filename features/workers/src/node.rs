@@ -1635,7 +1635,19 @@ impl NodeHost {
                 *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
             }
             let local_seq = f.message.request_seq().unwrap_or(0);
-            let r = crate::pool::exec_on(&proc, f).await;
+            let mut r = crate::pool::exec_on(&proc, f).await;
+            // The reply crosses machines: GPU handles stay here, released by their producer.
+            if let Ok(reply) = &mut r
+                && let Some(body) = &reply.body
+            {
+                let (host_only, handles) = fg_protocol::split_handles(body);
+                if !handles.is_empty() {
+                    for (h, _) in handles {
+                        crate::pool::send_discard(&proc, h).await;
+                    }
+                    reply.body = Some(host_only);
+                }
+            }
             if mode == Some(fg_protocol::BatchMode::Source) && r.is_ok() {
                 self.relayed
                     .lock()

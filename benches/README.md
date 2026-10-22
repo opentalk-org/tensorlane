@@ -26,12 +26,14 @@ cargo bench -p fg-benches --bench edge      # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench reorder   # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
+cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
+uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -122,6 +124,54 @@ builds on the machine (load average 10–15):
 | shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 168k msg/s (Unix socket: 199k) | 200k msg/s: **missed** in this loaded run; not rerun idle |
 | shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 17 µs, p99 36 µs | p50 ≤ 30 µs: met |
 | wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | 8.13 B/row (1.02x the column) | ≤ 1.2x the column: met |
+
+Tensor hand-off between workers through the node (`benches/benches/handoff.rs`: worker A
+sends a float32 batch to the node, which forwards it to worker B; three connections over
+Unix sockets in one process; `FG_BENCH_MB=512`, other builds running, load 10–13). There was
+no hand-off by reference before: the node re-encoded every body it forwarded, as the
+`unix` row still does (the kernel copies at each hop).
+
+| A's tensor | Rows | Forwarded batch latency, p50 / p99 | Payload | Bytes copied per payload byte |
+| --- | --- | --- | --- | --- |
+| already in shared memory | 1 MB | 0.059 / 0.97 ms | 15 GB/s | 0 |
+| already in shared memory | 64 MB | 0.050 / 0.25 ms | (size-independent: only names move) | 0 |
+| private | 1 MB | 0.081 / 0.53 ms | 10.3 GB/s | 1 (A's copy into its arena) |
+| private | 64 MB | 9.9 / 47 ms | 6.6 GB/s | 1 |
+| Unix socket, no shared memory | 1 MB | 1.2 / 4.3 ms | 0.84 GB/s | kernel copies, every hop |
+| Unix socket, no shared memory | 64 MB | 426 / 471 ms | 0.16 GB/s | kernel copies, every hop |
+
+End to end on a local cluster (`benches/tensor_handoff.py`; `make` → `keep` (returns its
+input) → `total`, stored columns, all rows in one stage batch). Bytes are each process's
+Result bodies, from `WorkerLink.body_bytes`; a hop is from the producer's last return to the
+reader's first entry, so it includes the node's commit hand-off, cell keys over the tensor,
+probe and the next `Batch`:
+
+| Rows | Producer | make → keep | keep → total | `make` copied / named | `keep` copied / named |
+| --- | --- | --- | --- | --- | --- |
+| 64 × 1 MB | memmap of `/dev/shm` | 488 ms | 377 ms | 0 / 1.0 | 0 / 1.0 |
+| 64 × 1 MB | private | 474 ms | 290 ms | 1.0 / 0 | 0 / 1.0 |
+| 64 × 1 MB | private, Unix sockets | 1355 ms | 1504 ms | (socket) | (socket) |
+| 3 × 64 MB | memmap of `/dev/shm` | 998 ms | 1010 ms | 0 / 1.0 | 0 / 1.0 |
+| 3 × 64 MB | private | 3525 ms | 1334 ms | 1.0 / 0 | 0 / 1.0 |
+| 3 × 64 MB | private, Unix sockets | 4105 ms | 4656 ms | (socket) | (socket) |
+
+(Load average 5 during this run; one run per row, so differences under ~30% are noise.)
+
+The readers' inputs map the producer's memory (`/dev/shm/fg-bench-…` or the producer's
+arena), so the node copied nothing. The cluster runs the `dev` build of the extension and
+the `fg` binary. The rest of each hop is the node's work on a stored tensor column in the
+stage, not the hand-off: cell keys over each tensor, and the cells to commit. Commits run
+beside the stage and do not delay the next hop.
+
+The same 3 × 64 MB memmap row with a release `fg` (median of 3 runs each, interleaved, load
+average 3.6). "Before" takes the committed cells with `take` and widens f32 elements 1024 at
+a time on one thread; "after" slices the column when the cells are consecutive rows and
+widens up to 4 MB at a time, hashing it on all cores (same keys):
+
+| Build | make → keep | keep → total | cell keys of 192 MB (`keep`) | rest of `keep`'s stage |
+| --- | --- | --- | --- | --- |
+| before | 395 ms | 419 ms | 226 ms | 165 ms |
+| after | 58 ms | 62 ms | 40 ms | 2 ms |
 
 The design's per-row figure: 55 CPU-hours per 1B rows is 55 × 3600 s / 10⁹ = 198 µs of
 CPU per row (design §7 "Scale check").
