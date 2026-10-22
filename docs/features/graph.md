@@ -21,8 +21,8 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
   view computed (`done`) and took from the cache (`cached`). A running job shows its
   counters only on a cluster; in test mode they are stored when the job ends.
 - `--rows N` (default 2): the first N rows of each stored table, read as committed.
-  Columns are always shown: `_id`, `_parent` when the table has one, and the user
-  columns; `_pos`, `_job`, `_call` and `_cursor` are left out.
+  Columns are always shown: `_id`, `_parent` when a sampled row has one, and the
+  user columns; `_pos`, `_job`, `_call` and `_cursor` are left out.
 - The output is a box drawing in a markdown ```` ```text ```` fence.
 
 ## Where the definitions come from

@@ -127,5 +127,14 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
                     .push(formatters.iter().map(|f| f.value(r).to_string()).collect());
             }
         }
+        // Rows that are no one's children: their empty `_parent` only takes width.
+        if let Some(i) = b.columns.iter().position(|c| c == "_parent")
+            && b.rows.iter().all(|r| r[i].is_empty())
+        {
+            b.columns.remove(i);
+            for r in &mut b.rows {
+                r.remove(i);
+            }
+        }
     }
 }
