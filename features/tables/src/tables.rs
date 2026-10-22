@@ -52,7 +52,7 @@ pub struct Tables {
     pub(crate) changes: crate::changes::ChangeLog,
 }
 
-fn lerr(e: lance::Error) -> Error {
+pub(crate) fn lerr(e: lance::Error) -> Error {
     Error::storage(e)
 }
 
@@ -93,7 +93,7 @@ impl Tables {
 
     /// Parameters for creating a dataset: with the store's own credentials, if it has them
     /// (writes to an opened dataset use the store it was opened with).
-    async fn create_params(&self) -> Result<WriteParams> {
+    pub(crate) async fn create_params(&self) -> Result<WriteParams> {
         let mut params = write_params();
         if let Some(o) = self.store.dataset_options().await? {
             params.store_params = Some(lance::io::ObjectStoreParams {
@@ -116,7 +116,7 @@ impl Tables {
         self.store.table_uri(table)
     }
 
-    fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
             .unwrap()

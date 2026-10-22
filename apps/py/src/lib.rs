@@ -43,11 +43,18 @@ fn referenced_tables(sql: &str) -> PyResult<Vec<String>> {
     fg_sql::referenced_tables(sql).map_err(to_py)
 }
 
+/// Whether a view's query selects `_id` in every arm; `None` when it cannot tell.
+#[pyfunction]
+fn selects_id(sql: &str) -> Option<bool> {
+    fg_sql::selects_id(sql)
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fg_core::init_logging();
     m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(selects_id, m)?)?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<workers::Feed>()?;
     m.add_class::<client::Client>()?;

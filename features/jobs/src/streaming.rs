@@ -268,6 +268,67 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
     }
 }
 
+/// A column's cells wait for its Values (arguments and `init`), and its table sends rows to
+/// readers once their cells are computed: a Value computed in this job from that table
+/// would wait forever.
+fn own_table_values(index: &GraphIndex<'_>, listed: &BTreeSet<String>, id: &str) -> Result<()> {
+    let Some((table, _)) = index.column_of(id) else {
+        return Ok(());
+    };
+    let node = index.node(id)?;
+    let NodeKind::Call { args, .. } = &node.kind else {
+        return Ok(());
+    };
+    let mut values: Vec<(String, &str)> = args
+        .iter()
+        .filter_map(|a| match &a.value {
+            ArgValue::Value { node } => Some((format!("argument {:?}", a.param), node.as_str())),
+            _ => None,
+        })
+        .collect();
+    if let Some(op) = index.op_of(node) {
+        values.extend(
+            op.init_values
+                .iter()
+                .map(|v| (format!("init {:?}", v.param), v.node.as_str())),
+        );
+    }
+    for (what, v) in values {
+        if listed.contains(v) && reads_live(index, listed, v, table, &mut BTreeSet::new()) {
+            let producer = index.node(v)?;
+            return Err(Error::Planning(format!(
+                "{} ({what}) waits for the Value of {}, which is computed from table {table:?} in the same job, while {table:?} waits for that column: run {} in an earlier job, or compute the column on another table",
+                describe(index, node),
+                describe(index, producer),
+                describe(index, producer),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `id` reads `table` in this job, directly or through listed nodes.
+fn reads_live(
+    index: &GraphIndex<'_>,
+    listed: &BTreeSet<String>,
+    id: &str,
+    table: &str,
+    seen: &mut BTreeSet<String>,
+) -> bool {
+    if !seen.insert(id.to_string()) {
+        return false;
+    }
+    let Ok(node) = index.node(id) else {
+        return false;
+    };
+    index.inputs(node).iter().any(|i| {
+        i.table == table
+            || index.producer(&i.table).is_some_and(|p| {
+                listed.contains(&p.id) && reads_live(index, listed, &p.id, table, seen)
+            })
+    })
+}
+
 /// Plans rejected before anything runs: waits inside loops, waits downstream of followed
 /// nodes in a continuous job, and diamonds through an unlisted per-row node.
 pub(crate) fn check(
@@ -320,6 +381,10 @@ pub(crate) fn check(
                 )));
             }
         }
+    }
+
+    for id in listed {
+        own_table_values(index, listed, id)?;
     }
 
     for id in listed {

@@ -251,6 +251,8 @@ class Project:
             raise ValueError("p.view needs a SQL query")
         if store and _uses_now(sql):
             raise ValueError(f"view {name!r} uses now(), which is not reproducible: make it store=False")
+        if _native.selects_id(sql) is False:
+            raise ValueError(f"view {name!r} must select a unique _id (`*` includes it)")
         inputs = _native.referenced_tables(sql)
         if not store:
             self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))

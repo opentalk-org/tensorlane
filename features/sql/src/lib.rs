@@ -6,11 +6,13 @@ mod current;
 mod engine;
 mod external;
 mod provider;
+mod refs;
 mod rewrite;
 
-pub use classify::{Arm, ViewShape, classify};
+pub use classify::{Arm, ViewShape, classify, selects_id};
 pub use engine::{
     DELETED, POS_CARRY, Params, ReadPosition, Snapshot, SqlEngine, bind, cursor_position,
 };
 pub use external::{ExternalKind, ExternalTable, parse_external};
+pub use refs::{RefShape, ref_shape};
 pub use rewrite::{VersionRef, bind_params, referenced_tables, rewrite_versions};

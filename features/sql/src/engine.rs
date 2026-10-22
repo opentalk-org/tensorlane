@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, TableReference};
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
@@ -51,6 +51,8 @@ pub struct Snapshot {
     /// The relation whose `_pos` the result carries as `__fg_pos` (positions of row-local
     /// views are inherited, design §3.3).
     pub driving: Option<String>,
+    /// The relation read with its rows' addresses as `_rowaddr` (a view's references).
+    pub addressed: Option<String>,
 }
 
 /// The column carrying the driving relation's `_pos` through a row-local query.
@@ -174,7 +176,8 @@ impl SqlEngine {
                     }
                     let (ds, rows) = self.resolve_version(table, version).await?;
                     let only = snapshot.only.get(table).map(Vec::as_slice);
-                    register_dataset(&ctx, name, &ds, None, carry, only, rows)?;
+                    let provider = self.stored(ds).await?;
+                    register_dataset(&ctx, name, provider, None, carry, only, rows)?;
                     fg_tables.insert(name.clone());
                     continue;
                 }
@@ -210,7 +213,10 @@ impl SqlEngine {
                     Some(ds) => register_dataset(
                         &ctx,
                         name,
-                        &ds,
+                        match snapshot.addressed.as_deref() == Some(name.as_str()) {
+                            true => crate::provider::addressed_provider(ds),
+                            false => self.stored(ds).await?,
+                        },
                         Some((name, &recipes)),
                         carry,
                         only,
@@ -227,8 +233,24 @@ impl SqlEngine {
                 }
                 fg_tables.insert(name.clone());
             }
+            // The system columns each relation has (a view computed when read has none).
+            let mut fg_columns: HashMap<String, Vec<String>> = HashMap::new();
+            for name in &fg_tables {
+                if let Ok(t) = ctx
+                    .table_provider(TableReference::bare(name.as_str()))
+                    .await
+                {
+                    let schema = t.schema();
+                    let present = SYSTEM_COLUMNS[1..]
+                        .iter()
+                        .filter(|c| schema.field_with_name(c).is_ok())
+                        .map(|c| c.to_string())
+                        .collect();
+                    fg_columns.insert(name.clone(), present);
+                }
+            }
             if let DfStatement::Statement(s) = &mut stmt {
-                hide_system_columns(s, &fg_tables);
+                hide_system_columns(s, &fg_columns);
             }
             let mut plan = state.statement_to_plan(stmt).await.map_err(derr)?;
             if snapshot.driving.is_some() {
@@ -255,6 +277,40 @@ impl SqlEngine {
             .sort(vec![col("_pos").sort(true, false)])
             .map_err(derr)?;
         df.execute_stream().await.map_err(derr)
+    }
+
+    /// Addresses of the rows of `table` at `version` that pass `filter`, in increasing
+    /// order: the rows a reference view keeps.
+    pub async fn addresses(
+        &self,
+        table: &str,
+        version: u64,
+        filter: Option<&str>,
+    ) -> Result<SendableRecordBatchStream> {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        let sql = format!(
+            "SELECT {ROWADDR} FROM {quoted}{filter} ORDER BY {ROWADDR}",
+            ROWADDR = crate::provider::ROWADDR
+        );
+        let snapshot = Snapshot {
+            versions: HashMap::from([(table.to_string(), version)]),
+            addressed: Some(table.to_string()),
+            ..Snapshot::default()
+        };
+        self.query(&sql, &Params::None, &snapshot).await
+    }
+
+    /// How a stored table is read: its Lance dataset, or for a view kept as position
+    /// references, its input at the version they name.
+    async fn stored(&self, ds: Dataset) -> Result<Arc<dyn TableProvider>> {
+        match fg_tables::RefTarget::of(&ds) {
+            Some(target) => {
+                let input = self.tables.at(&target.table, target.version).await?;
+                Ok(crate::provider::ref_provider(ds, input, target)?)
+            }
+            None => Ok(crate::provider::lance_provider(ds)),
+        }
     }
 
     async fn register_system(&self, ctx: &SessionContext, name: &str) -> Result<()> {
@@ -557,15 +613,13 @@ pub const DELETED: &str = "deleted-";
 fn register_dataset(
     ctx: &SessionContext,
     name: &str,
-    ds: &Dataset,
+    provider: Arc<dyn TableProvider>,
     recipes: Option<(&str, &HashMap<String, String>)>,
     carry: bool,
     only: Option<&[String]>,
     rows: Option<u64>,
 ) -> Result<()> {
-    let mut df = ctx
-        .read_table(crate::provider::lance_provider(ds.clone()))
-        .map_err(derr)?;
+    let mut df = ctx.read_table(provider).map_err(derr)?;
     if let Some(ids) = only {
         df = df
             .filter(col("_id").in_list(ids.iter().map(|i| lit(i.as_str())).collect(), false))
@@ -660,13 +714,13 @@ fn relations(stmt: &DfStatement) -> Vec<String> {
 
 /// `*` means `_id` plus user columns (design §3.3): wildcards over project tables exclude
 /// the other system columns.
-fn hide_system_columns(stmt: &mut Statement, fg_tables: &HashSet<String>) {
+fn hide_system_columns(stmt: &mut Statement, fg_tables: &HashMap<String, Vec<String>>) {
     if let Statement::Query(q) = stmt {
         hide_in_query(q, fg_tables);
     }
 }
 
-fn hide_in_query(q: &mut Query, fg: &HashSet<String>) {
+fn hide_in_query(q: &mut Query, fg: &HashMap<String, Vec<String>>) {
     if let Some(with) = &mut q.with {
         for cte in &mut with.cte_tables {
             hide_in_query(&mut cte.query, fg);
@@ -675,7 +729,7 @@ fn hide_in_query(q: &mut Query, fg: &HashSet<String>) {
     hide_in_set(&mut q.body, fg);
 }
 
-fn hide_in_set(s: &mut SetExpr, fg: &HashSet<String>) {
+fn hide_in_set(s: &mut SetExpr, fg: &HashMap<String, Vec<String>>) {
     match s {
         SetExpr::Select(sel) => hide_in_select(sel, fg),
         SetExpr::Query(q) => hide_in_query(q, fg),
@@ -705,9 +759,10 @@ fn factor_name(f: &TableFactor) -> Option<(String, Option<String>)> {
     }
 }
 
-fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
+fn hide_in_select(sel: &mut Select, fg: &HashMap<String, Vec<String>>) {
     let mut all_fg = !sel.from.is_empty();
-    let mut fg_names: HashSet<String> = HashSet::new();
+    // Qualifier → the system columns its relation has.
+    let mut fg_names: HashMap<String, Vec<String>> = HashMap::new();
     for twj in &mut sel.from {
         let mut factors = vec![&mut twj.relation];
         for j in &mut twj.joins {
@@ -715,8 +770,8 @@ fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
         }
         for f in factors {
             match factor_name(f) {
-                Some((n, alias)) if fg.contains(&n) => {
-                    fg_names.insert(alias.unwrap_or(n));
+                Some((n, alias)) if fg.contains_key(&n) => {
+                    fg_names.insert(alias.unwrap_or(n.clone()), fg[&n].clone());
                 }
                 _ => all_fg = false,
             }
@@ -725,17 +780,23 @@ fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
             }
         }
     }
-    let hidden: Vec<Ident> = SYSTEM_COLUMNS[1..].iter().map(|c| Ident::new(*c)).collect();
+    let idents = |cols: &[String]| -> Vec<Ident> { cols.iter().map(Ident::new).collect() };
+    let mut every: Vec<String> = fg_names.values().flatten().cloned().collect();
+    every.sort();
+    every.dedup();
     for item in &mut sel.projection {
         match item {
-            SelectItem::Wildcard(opts) if all_fg => add_exclude(&mut opts.opt_exclude, &hidden),
+            SelectItem::Wildcard(opts) if all_fg && !every.is_empty() => {
+                add_exclude(&mut opts.opt_exclude, &idents(&every))
+            }
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 opts,
             ) => {
-                let q = name.to_string();
-                if fg_names.contains(&q) {
-                    add_exclude(&mut opts.opt_exclude, &hidden);
+                if let Some(cols) = fg_names.get(&name.to_string())
+                    && !cols.is_empty()
+                {
+                    add_exclude(&mut opts.opt_exclude, &idents(cols));
                 }
             }
             _ => {}

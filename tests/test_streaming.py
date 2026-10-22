@@ -865,6 +865,36 @@ def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
     assert job.wait(30).status == "cancelled"
 
 
+def test_a_rewind_does_not_wait_for_a_generator_computing_after_its_input_ends(p, tmp_path):
+    # The replaced call keeps computing after its reads end (it waits on a gate); the
+    # rewound call starts without waiting for it.
+    import time
+
+    gate = tmp_path / "gate"
+    inner = make_dedup(tmp_path / "reads.txt")
+
+    def dedup_then_wait(rows: Iterable[dict], seen: Seen | None = None) -> Iterator:
+        yield from inner(rows, seen)
+        deadline = time.monotonic() + 120
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    t = keyed(p, 40)
+    run = fg.op(dedup_then_wait, name="dedup", resume="seen")(t)
+    unique = p.table("unique", run.of(dict))
+    job = p.run(t, run, unique, follow=True)
+    try:
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 20)
+        t.delete("r024")
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        assert not gate.exists()
+        assert job.status == "running", job._error
+    finally:
+        gate.touch()
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+
 SLOW_FIRST_ROW = """
 import os, sys, threading, time
 from collections.abc import Iterable, Iterator

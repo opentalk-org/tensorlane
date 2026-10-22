@@ -2,7 +2,7 @@
 
 import asyncio
 import pathlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
@@ -359,6 +359,31 @@ def test_init_values_are_resolved_before_the_class_loads(p):
     j3 = p.run(retrained, t.y).wait()
     assert j3.status == "succeeded", j3._error
     assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [0, 4, 8]
+
+
+def count_xs(xs: Iterable[int]) -> dict:
+    return {"factor": sum(1 for _ in xs)}
+
+
+def scale_by(x: int, model: dict) -> int:
+    return x * model["factor"]
+
+
+def test_a_column_waiting_for_a_value_computed_from_its_own_table_is_a_planning_error(p):
+    # A table sends its rows to readers once their cells are computed; a cell waiting for a
+    # Value computed from those rows in the same job would wait forever. Committed first,
+    # the Value is read as committed.
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    counted = fg.op(count_xs)(t.x)
+    t["y"] = fg.op(Model, init={"model": counted}, name="model_n")(t.x)
+    t["z"] = fg.op(scale_by)(t.x, model=counted)
+    for target in (t.y, t.z):
+        with pytest.raises(Exception, match=r"count_xs.*computed from table \"t\""):
+            p.run(counted, target)
+    assert p.run(counted).wait().status == "succeeded"
+    j = p.run(t.y, t.z).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT y, z FROM t ORDER BY _pos") == [{"y": 3 * i, "z": 3 * i} for i in range(3)]
 
 
 # ── arguments ───────────────────────────────────────────────────────────────────

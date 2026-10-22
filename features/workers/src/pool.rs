@@ -1022,20 +1022,29 @@ impl StreamCall for Stream {
         })
     }
 
+    /// Returns at once: a generator still computing answers when it next yields or ends,
+    /// and its process is released then.
     fn close(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(exec) = &self.exec {
+            let Some(exec) = self.exec.take() else {
+                return;
+            };
+            let (pool, call) = (self.pool.clone(), self.call);
+            tokio::spawn(async move {
                 let msg = Message::Read {
                     seq: 0,
-                    call: self.call,
+                    call,
                     param: String::new(),
                     pass: 0,
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = self.pool.run(exec, msg, None, None).await;
-            }
-            self.end();
+                let _ = pool.run(&exec, msg, None, None).await;
+                if let Exec::Shared(p) = &exec {
+                    p.feeds.lock().unwrap().remove(&call);
+                }
+                pool.release(&exec);
+            });
         })
     }
 }
