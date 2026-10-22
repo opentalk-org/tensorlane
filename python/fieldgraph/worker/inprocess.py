@@ -428,7 +428,9 @@ class InProcessWorker:
             if param in _stream_params(node):
                 kwargs[param] = _Stream(self, node, param, feed, positions)
         if resume is not None:
-            kwargs[node.op._resume] = _record_value(_one_batch(resume), self._blob_path)
+            kwargs[node.op._resume] = _record_value(
+                _one_batch(resume), self._blob_path, _element_type(node, node.op._resume)
+            )
         env = _rank_env(rank, ranks, call_id) if ranks > 1 else None
         return _StreamRun(self, node, kwargs, positions, env)
 
@@ -601,13 +603,15 @@ def _as_annotated(node: CallNode, param: str, value: Any) -> Any:
     return value
 
 
-def _record_value(batch: pa.RecordBatch, blob_path: Callable[[str], str]) -> Any:
-    """A yielded value rebuilt from its yield-table row (`type` plus its fields)."""
+def _record_value(batch: pa.RecordBatch, blob_path: Callable[[str], str], annotated: Any = None) -> Any:
+    """A yielded value rebuilt from its yield-table row (`type` plus its fields).
+    `annotated`: the parameter's type, used when the class is not importable by name (it
+    came pickled with the function)."""
     cols = codec.decode_batch(batch, blob_path)
-    return _yielded({k: v[0] for k, v in cols.items()})
+    return _yielded({k: v[0] for k, v in cols.items()}, annotated)
 
 
-def _yielded(row: dict[str, Any]) -> Any:
+def _yielded(row: dict[str, Any], annotated: Any = None) -> Any:
     import dataclasses
 
     row = {k: v for k, v in row.items() if not k.startswith("_")}
@@ -615,6 +619,8 @@ def _yielded(row: dict[str, Any]) -> Any:
     if type_name == "dict" or type_name is None:
         return {k: v for k, v in row.items() if v is not None}
     cls = codec._load_class(type_name)
+    if cls is None and isinstance(annotated, type) and type_name.endswith(":" + annotated.__qualname__):
+        cls = annotated
     if isinstance(cls, type) and dataclasses.is_dataclass(cls):
         names = {f.name for f in dataclasses.fields(cls) if f.init}
         return cls(**{k: v for k, v in row.items() if k in names})

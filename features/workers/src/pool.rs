@@ -910,6 +910,18 @@ impl StreamCall for Stream {
         Box::pin(async move { Ok(self.result.clone()) })
     }
 
+    fn abort(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            match &self.exec {
+                Some(Exec::Local(p) | Exec::Shared(p)) => {
+                    crate::node::kill(p.pid.load(std::sync::atomic::Ordering::SeqCst));
+                    self.end();
+                }
+                _ => self.close().await,
+            }
+        })
+    }
+
     fn close(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
             if let Some(exec) = &self.exec {

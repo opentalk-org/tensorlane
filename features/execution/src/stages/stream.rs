@@ -374,6 +374,16 @@ impl StreamStage {
         {
             start = self.continuation(ctx, p, logs, &cursor).await?;
         }
+        // The same call was running when its node runtime went away (a re-lease): it goes
+        // on from its last committed yield, as after a failed attempt (design §3.4, §5).
+        if matches!(start, Start::Fresh)
+            && cacheable
+            && let Some(prev) = ctx.control.find_call(key).await?
+            && prev.status == CallStatus::Running
+            && let Some(r) = self.last_resume(ctx, p, &Start::Fresh).await?
+        {
+            start = resume_from(r, Vec::new());
+        }
         self.run_call(ctx, p, key, base, logs, values, start, out)
             .await
     }
@@ -737,21 +747,7 @@ impl StreamStage {
                         )));
                     }
                     start = match self.last_resume(ctx, p, &start).await? {
-                        Some(r) => Start::Resume {
-                            keep_until: r.index,
-                            value: Some(r.value),
-                            starts: r
-                                .positions
-                                .iter()
-                                .map(|q| StreamStart {
-                                    param: q.param.clone(),
-                                    pass: q.pass,
-                                    offset: q.offset,
-                                })
-                                .collect(),
-                            skipped: skipped.iter().cloned().collect(),
-                            continues: serde_json::to_string(&r.positions).unwrap_or_default(),
-                        },
+                        Some(r) => resume_from(r, skipped.iter().cloned().collect()),
                         None => Start::Fresh,
                     };
                 }
@@ -855,7 +851,7 @@ impl StreamStage {
         };
         let mut calls: Vec<Box<dyn StreamCall>> = Vec::new();
         for (rank, feed) in feeds.iter().enumerate() {
-            let call = ctx
+            let started = ctx
                 .workers
                 .start_stream(StreamRequest {
                     job_id: ctx.job_id.clone(),
@@ -871,27 +867,52 @@ impl StreamStage {
                     ranks: feeds.len() as u32,
                     partition: p,
                 })
-                .await?;
+                .await;
+            let call = match started {
+                // A rank's process is not back yet: this attempt of the group fails.
+                Err(e) if feeds.len() > 1 && !matches!(e, Error::Cancelled) => {
+                    for mut c in calls {
+                        c.abort().await;
+                    }
+                    return Ok(Attempt::Failed {
+                        positions: Vec::new(),
+                        row: None,
+                        error: rank_died(&e).chunk.errors.remove(0),
+                    });
+                }
+                r => r?,
+            };
             calls.push(call);
         }
         let mut lead = calls.remove(0);
         // Other ranks run alongside; their yields are not the call's (rank 0's are).
         let (fail_tx, mut fail_rx) = tokio::sync::mpsc::channel::<StreamChunk>(1);
+        let (abort_tx, abort_rx) = tokio::sync::watch::channel(false);
         let mut others = JoinSet::new();
         for mut c in calls {
             let fail_tx = fail_tx.clone();
+            let mut abort = abort_rx.clone();
+            // Each rank's call comes back when it ends or the attempt is over, so the attempt
+            // decides how all of them stop.
             others.spawn(async move {
                 loop {
-                    match c.next().await {
-                        Ok(Some(chunk)) if !chunk.chunk.errors.is_empty() => {
-                            let _ = fail_tx.send(chunk).await;
-                            break;
-                        }
-                        Ok(Some(_)) => {}
-                        _ => break,
+                    tokio::select! {
+                        r = c.next() => match r {
+                            Ok(Some(chunk)) if !chunk.chunk.errors.is_empty() => {
+                                let _ = fail_tx.send(chunk).await;
+                                break;
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(e) => {
+                                let _ = fail_tx.send(rank_died(&e)).await;
+                                break;
+                            }
+                        },
+                        Ok(()) = abort.changed() => break,
                     }
                 }
-                c.close().await;
+                c
             });
         }
         drop(fail_tx);
@@ -923,6 +944,17 @@ impl StreamStage {
                     }
                 },
                 _ => next.await,
+            };
+            let next = match next {
+                // A rank's process died: the group restarts from its last yield.
+                Err(e) if feeds.len() > 1 && !matches!(e, Error::Cancelled) => {
+                    break Attempt::Failed {
+                        positions: positions.clone(),
+                        row: None,
+                        error: rank_died(&e).chunk.errors.remove(0),
+                    };
+                }
+                r => r,
             };
             let Some((chunk, is_lead)) = next? else {
                 let result = lead.result().await?;
@@ -963,10 +995,25 @@ impl StreamStage {
                 o.send(Msg::rows(batch, true)).await?;
             }
         };
-        if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {
-            lead.close().await;
+        let _ = abort_tx.send(true);
+        let mut rest = Vec::new();
+        while let Some(c) = others.join_next().await {
+            rest.extend(c.ok());
         }
-        others.abort_all();
+        if feeds.len() > 1 && matches!(outcome, Attempt::Failed { .. }) {
+            // Every rank's process ends, so the next attempt starts the whole group fresh.
+            lead.abort().await;
+            for mut c in rest {
+                c.abort().await;
+            }
+        } else {
+            if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {
+                lead.close().await;
+            }
+            for mut c in rest {
+                c.close().await;
+            }
+        }
         Ok(outcome)
     }
 
@@ -1033,6 +1080,44 @@ pub(crate) async fn cursor_rows(
         positions.push(with_versions);
     }
     cursor_array(&positions)
+}
+
+/// Start again from a committed yield of the resume type and the read positions it carries.
+fn resume_from(r: ResumeState, skipped: Vec<String>) -> Start {
+    Start::Resume {
+        keep_until: r.index,
+        value: Some(r.value),
+        starts: r
+            .positions
+            .iter()
+            .map(|q| StreamStart {
+                param: q.param.clone(),
+                pass: q.pass,
+                offset: q.offset,
+            })
+            .collect(),
+        skipped,
+        continues: serde_json::to_string(&r.positions).unwrap_or_default(),
+    }
+}
+
+/// The failure of a DDP rank whose process went away (killed, crashed).
+fn rank_died(e: &Error) -> StreamChunk {
+    StreamChunk {
+        chunk: crate::worker::YieldChunk {
+            rows: RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
+            errors: vec![crate::worker::RowError {
+                row: 0,
+                attempt: 1,
+                error_type: "WorkerDied".into(),
+                message: format!("a rank of the DDP group died ({e}); restarting the group"),
+                traceback: String::new(),
+                out_of_memory: false,
+            }],
+            logs: vec![],
+        },
+        positions: None,
+    }
 }
 
 fn stall_error(t: std::time::Duration) -> crate::worker::RowError {

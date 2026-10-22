@@ -110,6 +110,11 @@ pub trait SourceCall: Send {
     fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>>;
     /// Stop early (`limit=`, cancel).
     fn close(&mut self) -> BoxFuture<'_, ()>;
+    /// Stop the call by ending the process that runs it (a DDP group restarts as a whole:
+    /// a rank blocked in a collective never returns otherwise). In-process: `close`.
+    fn abort(&mut self) -> BoxFuture<'_, ()> {
+        self.close()
+    }
 }
 
 /// A running call that reads streams. `next` yields chunks whose rows carry `__fg_cursor`
@@ -119,6 +124,11 @@ pub trait StreamCall: Send {
     /// The return value (column `value`, one row) after `next` returned `None`.
     fn result(&mut self) -> BoxFuture<'_, Result<Option<RecordBatch>>>;
     fn close(&mut self) -> BoxFuture<'_, ()>;
+    /// Stop the call by ending the process that runs it (a DDP group restarts as a whole:
+    /// a rank blocked in a collective never returns otherwise). In-process: `close`.
+    fn abort(&mut self) -> BoxFuture<'_, ()> {
+        self.close()
+    }
 }
 
 #[derive(Clone, Debug)]

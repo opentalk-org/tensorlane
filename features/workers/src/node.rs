@@ -1475,7 +1475,7 @@ pub(crate) fn set_reply_seq(m: &mut Message, to: u64) {
     }
 }
 
-fn kill(pid: u32) {
+pub(crate) fn kill(pid: u32) {
     if pid > 0 {
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &pid.to_string()])

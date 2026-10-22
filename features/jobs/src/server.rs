@@ -150,7 +150,42 @@ struct ChunkLease {
     range: PartitionRange,
     node: String,
     generation: u64,
-    started: std::time::Instant,
+    /// `LeaseClock` time when it was issued.
+    started: std::time::Duration,
+}
+
+/// The time lease ages are measured in: it advances only while the coordinator runs, so a
+/// stopped or overloaded coordinator moves no lease when it resumes (design §7, lease
+/// clocks pause during an outage).
+struct LeaseClock {
+    micros: AtomicU64,
+}
+
+impl LeaseClock {
+    const TICK: std::time::Duration = std::time::Duration::from_millis(100);
+
+    fn start() -> Arc<LeaseClock> {
+        let clock = Arc::new(LeaseClock {
+            micros: AtomicU64::new(0),
+        });
+        let c = clock.clone();
+        tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(Self::TICK).await;
+                // A gap longer than two ticks is time the process did not run.
+                let step = last.elapsed().min(2 * Self::TICK);
+                last = std::time::Instant::now();
+                c.micros
+                    .fetch_add(step.as_micros() as u64, Ordering::Relaxed);
+            }
+        });
+        clock
+    }
+
+    fn now(&self) -> std::time::Duration {
+        std::time::Duration::from_micros(self.micros.load(Ordering::Relaxed))
+    }
 }
 
 /// Partition leases per node runtime of a partitioned job.
@@ -213,6 +248,7 @@ pub struct Server {
     /// Jobs reloaded at start wait this long for the node runtimes still running them to
     /// rejoin before they are leased again.
     rejoin_until: std::time::Instant,
+    clock: std::sync::OnceLock<Arc<LeaseClock>>,
 }
 
 /// How long reloaded jobs wait for their node runtimes to rejoin (`FG_REJOIN_GRACE_MS`).
@@ -342,6 +378,7 @@ impl Server {
             generation: AtomicU64::new(durable.generation.max(1)),
             next_node: AtomicU64::new(1),
             rejoin_until: std::time::Instant::now() + rejoin_grace(),
+            clock: std::sync::OnceLock::new(),
         }))
     }
 
@@ -381,6 +418,7 @@ impl Server {
             let me = me.clone();
             async move { me.connection(conn, hello).await }
         });
+        self.clock.get_or_init(LeaseClock::start);
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(me.rejoin_until.into()).await;
@@ -1020,6 +1058,10 @@ impl Server {
         Ok(())
     }
 
+    fn lease_time(&self) -> std::time::Duration {
+        self.clock.get_or_init(LeaseClock::start).now()
+    }
+
     /// Lease a partitionable job to every ready node runtime: each runs the partition
     /// leases it asks for with `next_chunk`, each with workers of its own placement.
     async fn lease_chunked(
@@ -1090,11 +1132,12 @@ impl Server {
                 Some(r) => r,
                 None => {
                     let after = handoff_after();
+                    let now = self.lease_time();
                     let Some(i) = c
                         .running
                         .iter()
                         .enumerate()
-                        .filter(|(_, l)| l.node != node && l.started.elapsed() >= after)
+                        .filter(|(_, l)| l.node != node && now.saturating_sub(l.started) >= after)
                         .min_by_key(|(_, l)| l.started)
                         .map(|(i, _)| i)
                     else {
@@ -1112,7 +1155,7 @@ impl Server {
                 range,
                 node: node.to_string(),
                 generation,
-                started: std::time::Instant::now(),
+                started: self.lease_time(),
             });
             (project, (range, generation), moved)
         };

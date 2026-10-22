@@ -300,6 +300,10 @@ def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counte
         [str(FG), "worker", "w", "--connect", f"unix://{node.socket}"],
         {"FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
+    wait_for(
+        lambda: str(hand.p.pid) in {r["process"] for r in rows(p, "SELECT process FROM fg.workers")},
+        what="the hand-started worker to connect",
+    )
     assert p.run(t.d).wait(180).status == "succeeded"
     pids = {e["pid"] for e in counter() if e["op"] == "double"}
     assert hand.p.pid in pids or len(pids) == 2
@@ -556,6 +560,124 @@ def test_continuous_job_survives_a_node_restart(tmp_path, monkeypatch, module, c
         assert job.status == "running"
         # The row committed before the kill is not computed again.
         assert sorted(e["x"] for e in counter() if e["op"] == "double") == [1, 5]
+        job.cancel()
+        assert job.wait(30).status == "cancelled"
+    finally:
+        c.close()
+
+
+def test_ddp_group_runs_gloo_and_restarts_whole_when_a_rank_dies(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    m = module(
+        f"""
+        import json, os, time
+        from dataclasses import dataclass
+        from typing import Iterable, Iterator
+
+        import torch
+        import torch.distributed as dist
+
+        @dataclass
+        class State:
+            step: int
+
+        def note(**kv):
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps(kv) + "\\n")
+
+        def train(rows: Iterable[dict], state: State) -> Iterator[State]:
+            dist.init_process_group("gloo")
+            rank = dist.get_rank()
+            total = torch.tensor([float(rank)])
+            dist.all_reduce(total)
+            note(rank=rank, pid=os.getpid(), sum=total.item(), start=state.step,
+                 world=int(os.environ["WORLD_SIZE"]), local=int(os.environ["LOCAL_RANK"]))
+            step = state.step
+            for r in rows:
+                step += 1
+                one = torch.tensor([1.0])
+                dist.all_reduce(one)
+                time.sleep(0.05)
+                if step % 5 == 0:
+                    yield State(step)
+            dist.destroy_process_group()
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(120)])
+    train = fg.op(m.train, resume="state", retries=5)
+    run = train(t, state=m.State(0))
+    states = p.table("states", run.of(m.State))
+    p.worker("ddp", ops=[train], count=3)
+    job = p.run(run, states)
+    wait_for(lambda: len([e for e in counter() if "rank" in e]) == 3, what="three ranks")
+    first = {e["rank"]: e for e in counter() if "rank" in e}
+    assert sorted(first) == [0, 1, 2]
+    assert all(e["sum"] == 3.0 and e["world"] == 3 for e in first.values()), "gloo all_reduce of 0+1+2"
+    wait_for(lambda: rows(p, "SELECT count(*) AS n FROM states")[0]["n"] > 0, what="a checkpoint")
+    os.kill(first[2]["pid"], signal.SIGKILL)
+    assert job.wait(240).status == "succeeded", job._error
+    starts = [e for e in counter() if "rank" in e]
+    again = {e["rank"]: e for e in starts[3:]}
+    assert sorted(again) == [0, 1, 2], "the whole group restarted"
+    assert all(again[r]["pid"] != first[r]["pid"] for r in range(3)), "new processes for every rank"
+    assert again[0]["start"] > 0 and again[0]["start"] % 5 == 0, "rank 0 resumed from a checkpoint"
+    # One call covers the group: one cursor, and rank 0's yields are the call's.
+    calls = rows(p, "SELECT status, cursor FROM fg.calls WHERE op = 'train' AND status = 'succeeded'")
+    assert len(calls) == 1 and calls[0]["cursor"]
+    steps = [r["step"] for r in rows(p, "SELECT step FROM states ORDER BY _pos")]
+    assert steps == sorted(set(steps)) and steps[-1] == 40, steps
+
+
+def test_continuous_dedup_resumes_from_its_last_yield_after_a_node_kill(
+    tmp_path, monkeypatch, module, counter
+):
+    c = Cluster(tmp_path)
+    try:
+        first = c.node("h1")
+        m = module(
+            f"""
+            import json, os
+            from dataclasses import dataclass, field
+            from typing import Iterable, Iterator
+
+            @dataclass
+            class Seen:
+                keys: list = field(default_factory=list)
+
+            def note(**kv):
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps(kv) + "\\n")
+
+            def dedup(rows: Iterable[dict], seen: Seen) -> Iterator:
+                keys = set(seen.keys)
+                note(start=sorted(keys), pid=os.getpid())
+                for r in rows:
+                    note(read=r["id"])
+                    if r["k"] not in keys:
+                        keys.add(r["k"])
+                        yield {{"id": r["id"], "k": r["k"]}}
+                        yield Seen(sorted(keys))
+            """
+        )
+        p = c.project(monkeypatch)
+        src = p.table("src")
+        run = fg.op(m.dedup, resume="seen")(src, seen=m.Seen())
+        out = p.table("unique", run.of(dict))
+        job = p.run(src, run, out, follow=True)
+        src.append([{"id": "1", "k": "a"}, {"id": "2", "k": "b"}, {"id": "3", "k": "a"}])
+        wait_for(lambda: rows(p, "SELECT count(*) AS n FROM unique")[0]["n"] == 2, what="first rows")
+        first.kill()
+        c.node("h2")
+        src.append([{"id": "4", "k": "c"}, {"id": "5", "k": "b"}])
+        wait_for(lambda: rows(p, "SELECT count(*) AS n FROM unique")[0]["n"] == 3, what="rows after the kill")
+        got = rows(p, "SELECT _id, k FROM unique ORDER BY _pos")
+        assert [r["k"] for r in got] == ["a", "b", "c"]
+        starts = [e["start"] for e in counter() if "start" in e]
+        assert starts[0] == [] and starts[-1] == ["a", "b"], "resumed with its last yielded state"
+        reads = [e["read"] for e in counter() if "read" in e]
+        assert reads[reads.index("3") + 1 :][:1] == ["4"] or reads.count("1") == 1, reads
+        assert job.status == "running"
         job.cancel()
         assert job.wait(30).status == "cancelled"
     finally:
