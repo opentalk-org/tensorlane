@@ -798,3 +798,33 @@ def test_a_docker_env_runs_unpacked_in_process_mode(cluster, monkeypatch):
     assert v.startswith("3.13.") and not v.startswith(f"{sys.version_info[0]}.{sys.version_info[1]}.")
     with pytest.raises(ValueError, match="sha256"):
         p.worker("bad", ops=[op], env="docker://python:3.13-slim")
+
+
+def test_a_saturated_local_worker_overflows_to_a_remote_one(cluster, monkeypatch, module, counter):
+    cluster.node("a", ["a"])
+    cluster.node("b", ["b"])
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        import time
+        def slow(x: int) -> int:
+            note("slow", x)
+            time.sleep(0.003)
+            return x
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(3000)])
+    slow = fg.op(m.slow)
+    t["y"] = slow(t.x)
+    p.worker("w", ops=[slow], count=2)  # one process on each node
+    # limit= keeps the job whole on one home node, so rows start on that machine; three
+    # 1024-row batches are in flight at once, more than the local process takes.
+    job = p.run(t.y, limit=3000).wait(180)
+    assert job.status == "succeeded", job._error
+    hosts = [e["host"] for e in counter() if e["op"] == "slow"]
+    assert len(hosts) == 3000
+    first = hosts[0]
+    assert set(hosts) == {"a", "b"}, "the saturated local worker overflowed to the other machine"
+    assert hosts.count(first) >= 1000, "same machine first"

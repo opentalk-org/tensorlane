@@ -906,3 +906,21 @@ def test_a_slow_first_row_spills_the_reorder_buffer_in_bounded_memory(tmp_path):
                 assert spilled == [True], "the rows waiting for row 0 spilled"
         extra = peak["slow"] - peak["fast"]
         assert extra < 96 << 20, f"{n} rows: holding back {n // 1000} MB cost {extra >> 20} MB more memory"
+
+
+def test_a_call_that_reads_a_few_rows_gets_at_most_one_window_more(p):
+    def first_five(rows: Iterable[dict]) -> int:
+        total = 0
+        for i, r in enumerate(rows):
+            total += r["x"]
+            if i == 4:
+                return total
+
+    t = numbered(p, "t", 50_000)
+    head = fg.op(first_five)(t)
+    job = p.run(head).wait()
+    assert job.status == "succeeded"
+    assert p.get(head) == sum(range(5))
+    sent = rows(p, "SELECT rows_in FROM fg.calls WHERE job = ? AND status = 'succeeded'", [job.id])
+    # The node sends rows a window (8192) at a time, as the function asks for them.
+    assert len(sent) == 1 and 5 <= sent[0]["rows_in"] <= 8192, sent
