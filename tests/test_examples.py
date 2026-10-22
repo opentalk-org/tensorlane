@@ -108,3 +108,26 @@ def test_rl_example_runs_its_feedback_loop(tmp_path, monkeypatch):
     steps = p.sql("SELECT policy_step, count(*) AS episodes FROM episodes GROUP BY 1 ORDER BY 1").to_pylist()
     assert len(steps) > 1, "players picked up the checkpoints the trainer yielded"
     assert p.sql("SELECT count(*) AS n FROM metrics").to_pylist()[0]["n"] == 300
+
+
+def test_shop_runs_and_an_edit_recomputes_only_its_rows(tmp_path):
+    env = {"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}
+    out = subprocess.run(
+        [sys.executable, str(ROOT / "examples" / "shop.py")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        cwd=tmp_path,
+    )
+    assert out.returncode == 0, out.stderr
+    assert "coupon  9" in out.stdout, "the bad coupons are in fg.errors"
+    import ast
+
+    def progress_after(label):
+        line = next(ln for ln in out.stdout.splitlines() if ln.startswith(label))
+        return ast.literal_eval(line[line.index("{") :])
+
+    rerun, edit = progress_after("rerun:"), progress_after("after an edit:")
+    assert all(rerun[op][0] == 0 for op in ("Sentiment", "language", "fit", "predict", "facts")), rerun
+    assert edit["language"] == (2, 39), "one edited and one new review recompute"

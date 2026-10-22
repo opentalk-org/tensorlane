@@ -61,6 +61,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
 - `examples/minimal.py` - The minimal program
+- `examples/shop.py` - A larger graph with no heavy compute: four tables, every op shape, views, a stage, a trainer
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 

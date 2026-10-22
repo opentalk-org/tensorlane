@@ -35,6 +35,9 @@ pub struct Ctx {
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
     batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
+    /// Tables whose stage ran in this job: the version it left (its rows with this job's
+    /// cells), set before `done`.
+    finished_at: Mutex<HashMap<String, u64>>,
     /// Calls whose Value others take: `Some(succeeded)` once they end.
     calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
@@ -96,6 +99,11 @@ impl Ctx {
                 .map_err(|_| Error::Planning(format!("{table} never completed")))?;
         }
         Ok(())
+    }
+
+    /// After `wait_done`: the version a table's stage in this job left, if one ran.
+    pub fn finished_version(&self, table: &str) -> Option<u64> {
+        self.finished_at.lock().unwrap().get(table).copied()
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -313,6 +321,7 @@ impl NodeRuntime {
             sinks: Mutex::default(),
             batchers: Mutex::default(),
             done: Mutex::default(),
+            finished_at: Mutex::default(),
             calls_done: Mutex::new(
                 plan.listed
                     .iter()
@@ -394,9 +403,14 @@ impl NodeRuntime {
             let input = table_in.remove(t);
             let outs = table_out.remove(t).unwrap_or_default();
             let done = done_tx.remove(t).unwrap();
-            let ctx2 = ctx.clone();
+            let (ctx2, table) = (ctx.clone(), t.clone());
             set.spawn(async move {
-                let r = stage.run(ctx2, input, outs).await;
+                let r = stage.run(ctx2.clone(), input, outs).await;
+                if r.is_ok()
+                    && let Some(v) = ctx2.tables.latest_version(&table).await?
+                {
+                    ctx2.finished_at.lock().unwrap().insert(table, v);
+                }
                 let _ = done.send(r.is_ok());
                 r
             });

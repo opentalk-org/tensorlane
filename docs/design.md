@@ -11,6 +11,7 @@ Status: partly implemented (section 12 step 1, in test mode). [AGENTS.md](../AGE
 what runs and what does not.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
 - [minimal.py](../examples/minimal.py): a minimal program.
+- [shop.py](../examples/shop.py): a larger graph over four tables, in test mode in seconds.
 - [pipeline.py](../examples/speech/pipeline.py): the full speech pipeline.
 - [rl.py](../examples/speech/rl.py): async actor-learner RL, a pipeline with a feedback loop.
 - [architecture.md](architecture.md): diagrams and use cases line by line.

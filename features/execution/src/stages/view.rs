@@ -215,8 +215,9 @@ impl ViewStage {
     async fn input_versions(&self, ctx: &Ctx) -> Result<BTreeMap<String, u64>> {
         let mut v = BTreeMap::new();
         for t in &self.inputs {
+            // A fixed input whose columns this job computed: its rows with those cells.
             let version = match ctx.plan.fixed.get(t) {
-                Some(f) => *f,
+                Some(f) => ctx.finished_version(t).unwrap_or(*f),
                 None => ctx.tables.latest_version(t).await?.unwrap_or(0),
             };
             v.insert(t.clone(), version);
@@ -717,12 +718,20 @@ impl ViewStage {
         out: Option<Sender>,
     ) -> Result<()> {
         let arms = self.arms();
-        let fixed = ctx
+        let streamed: HashSet<&str> = edges.iter().map(|(t, _)| t.as_str()).collect();
+        let mut fixed: BTreeMap<String, u64> = ctx
             .plan
             .fixed
             .iter()
             .map(|(t, v)| (t.clone(), *v))
             .collect();
+        // A lookup whose columns this job computes is read once they are.
+        for t in self.inputs.iter().filter(|t| !streamed.contains(t.as_str())) {
+            if let Some(v) = fixed.get_mut(t) {
+                ctx.wait_done(t).await?;
+                *v = ctx.finished_version(t).unwrap_or(*v);
+            }
+        }
         let base = self.snapshot(ctx, &fixed);
         let changed_def = !self.store
             || ctx.refresh(&self.name)

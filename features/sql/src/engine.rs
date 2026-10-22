@@ -233,8 +233,25 @@ impl SqlEngine {
                 }
                 fg_tables.insert(name.clone());
             }
+            // The system columns each relation has (a view computed when read has none).
+            let mut fg_columns: HashMap<String, Vec<String>> = HashMap::new();
+            for name in &fg_tables {
+                if let Some(t) = ctx
+                    .table_provider(TableReference::bare(name.as_str()))
+                    .await
+                    .ok()
+                {
+                    let schema = t.schema();
+                    let present = SYSTEM_COLUMNS[1..]
+                        .iter()
+                        .filter(|c| schema.field_with_name(c).is_ok())
+                        .map(|c| c.to_string())
+                        .collect();
+                    fg_columns.insert(name.clone(), present);
+                }
+            }
             if let DfStatement::Statement(s) = &mut stmt {
-                hide_system_columns(s, &fg_tables);
+                hide_system_columns(s, &fg_columns);
             }
             let mut plan = state.statement_to_plan(stmt).await.map_err(derr)?;
             if snapshot.driving.is_some() {
@@ -698,13 +715,13 @@ fn relations(stmt: &DfStatement) -> Vec<String> {
 
 /// `*` means `_id` plus user columns (design §3.3): wildcards over project tables exclude
 /// the other system columns.
-fn hide_system_columns(stmt: &mut Statement, fg_tables: &HashSet<String>) {
+fn hide_system_columns(stmt: &mut Statement, fg_tables: &HashMap<String, Vec<String>>) {
     if let Statement::Query(q) = stmt {
         hide_in_query(q, fg_tables);
     }
 }
 
-fn hide_in_query(q: &mut Query, fg: &HashSet<String>) {
+fn hide_in_query(q: &mut Query, fg: &HashMap<String, Vec<String>>) {
     if let Some(with) = &mut q.with {
         for cte in &mut with.cte_tables {
             hide_in_query(&mut cte.query, fg);
@@ -713,7 +730,7 @@ fn hide_in_query(q: &mut Query, fg: &HashSet<String>) {
     hide_in_set(&mut q.body, fg);
 }
 
-fn hide_in_set(s: &mut SetExpr, fg: &HashSet<String>) {
+fn hide_in_set(s: &mut SetExpr, fg: &HashMap<String, Vec<String>>) {
     match s {
         SetExpr::Select(sel) => hide_in_select(sel, fg),
         SetExpr::Query(q) => hide_in_query(q, fg),
@@ -743,9 +760,10 @@ fn factor_name(f: &TableFactor) -> Option<(String, Option<String>)> {
     }
 }
 
-fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
+fn hide_in_select(sel: &mut Select, fg: &HashMap<String, Vec<String>>) {
     let mut all_fg = !sel.from.is_empty();
-    let mut fg_names: HashSet<String> = HashSet::new();
+    // Qualifier → the system columns its relation has.
+    let mut fg_names: HashMap<String, Vec<String>> = HashMap::new();
     for twj in &mut sel.from {
         let mut factors = vec![&mut twj.relation];
         for j in &mut twj.joins {
@@ -753,8 +771,8 @@ fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
         }
         for f in factors {
             match factor_name(f) {
-                Some((n, alias)) if fg.contains(&n) => {
-                    fg_names.insert(alias.unwrap_or(n));
+                Some((n, alias)) if fg.contains_key(&n) => {
+                    fg_names.insert(alias.unwrap_or(n.clone()), fg[&n].clone());
                 }
                 _ => all_fg = false,
             }
@@ -763,17 +781,23 @@ fn hide_in_select(sel: &mut Select, fg: &HashSet<String>) {
             }
         }
     }
-    let hidden: Vec<Ident> = SYSTEM_COLUMNS[1..].iter().map(|c| Ident::new(*c)).collect();
+    let idents = |cols: &[String]| -> Vec<Ident> { cols.iter().map(|c| Ident::new(c)).collect() };
+    let mut every: Vec<String> = fg_names.values().flatten().cloned().collect();
+    every.sort();
+    every.dedup();
     for item in &mut sel.projection {
         match item {
-            SelectItem::Wildcard(opts) if all_fg => add_exclude(&mut opts.opt_exclude, &hidden),
+            SelectItem::Wildcard(opts) if all_fg && !every.is_empty() => {
+                add_exclude(&mut opts.opt_exclude, &idents(&every))
+            }
             SelectItem::QualifiedWildcard(
                 SelectItemQualifiedWildcardKind::ObjectName(name),
                 opts,
             ) => {
-                let q = name.to_string();
-                if fg_names.contains(&q) {
-                    add_exclude(&mut opts.opt_exclude, &hidden);
+                if let Some(cols) = fg_names.get(&name.to_string())
+                    && !cols.is_empty()
+                {
+                    add_exclude(&mut opts.opt_exclude, &idents(cols));
                 }
             }
             _ => {}

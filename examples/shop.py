@@ -1,16 +1,15 @@
 """A shop's reviews and orders as one graph (docs/design.md). Runs in test mode in seconds:
 `python examples/shop.py`. Nothing here is compute heavy; the graph is the point.
 
-    products ──price_band──────────────────────────────┐
-    customers ─────────────────────────────────────────┤
-    orders ──by=customer──> streaks                    ├──> facts (view: joins) ──> by_category,
-      └──coupon (fails on bad codes: fg.errors)        │      best (views: GROUP BY, ORDER BY)
-    reviews ─┬─clean─┬─sentences (1→N) ──> sentences ──┤
-             │       ├─words, language (async, secret) │
-             │       └─sentiment (class, Batch, init=vocabulary)
-             ├─vocabulary (N→1) ───────────────────────┘
-    facts ──@graph stage `prepare` (collate, store=False)──> fit ──> metrics, checkpoints
-    reviews ──> scored (view) ── predicted (1→1, reads fit's .result) <───────┘
+    products ──── band ─────────────────────────────┐
+    customers ──────────────────────────────────────┤
+    reviews ──┬── words, language ──────────────────┼──> facts ──┬──> by_category (GROUP BY)
+              ├── sentences ── sentiment ── mood ───┘    (join)  ├──> best (ORDER BY, :min)
+              └── vocabulary ──────┘ (init=)                     ├──> prepare ──> fit ──┬──> metrics
+                                                                 │    (@graph)          ├──> checkpoints
+                                                                 └──> scored ── predicted <─┘ (.result)
+    orders ───┬── discount (bad codes land in fg.errors)
+              └── streaks (by=customer)
 """
 import asyncio
 import os
@@ -58,7 +57,7 @@ async def language(text: str, key: str) -> str:            # async: `concurrency
 def vocabulary(texts: Iterable[str]) -> dict:              # N→1: a Value
     words: dict[str, int] = {}
     for t in texts:
-        for w in t.split():
+        for w in clean(t).replace(".", " ").split():
             words[w] = words.get(w, 0) + 1
     return {"positive": sorted(POSITIVE & words.keys()), "negative": sorted(NEGATIVE & words.keys())}
 
@@ -134,19 +133,19 @@ def predict(words: int, sentiment: float, model: dict) -> float:   # reads the t
 # ── data ──────────────────────────────────────────────────────────────────────────────
 
 CATEGORIES = ["books", "games", "garden", "kitchen"]
-TEXTS = [
-    "Great book. Loved it!", "Slow delivery. Box was broken.", "Good value. Fast shipping.",
-    "Bad manual. Poor support. Awful", "Perfect gift! Nice colours.", "Dobry produkt. Super",
-    "Arrived late. Still good.", "Nice. Great. Love the design!",
+TEXTS = [  # (text, stars)
+    ("Great book. Loved it!", 5), ("Slow delivery. Box was broken.", 1), ("Good value. Fast shipping.", 4),
+    ("Bad manual. Poor support. Awful", 1), ("Perfect gift! Nice colours.", 5), ("Dobry produkt. Super", 4),
+    ("Arrived late. Still good.", 3), ("Nice. Great. Love the design!", 5), ("Poor fit. Slow refund.", 2),
 ]
 products = [{"id": f"p{i}", "title": f"item {i}", "category": CATEGORIES[i % 4], "price": 7.5 * i * i}
             for i in range(1, 9)]
 customers = [{"id": f"c{i}", "name": f"customer {i}", "country": ["PL", "DE", "US"][i % 3]}
              for i in range(12)]
-orders = [{"id": f"o{i:03d}", "customer": f"c{i % 12}", "product": f"p{1 + i % 8}", "day": i // 3,
+orders = [{"id": f"o{i:03d}", "customer": f"c{(i * i) % 12}", "product": f"p{1 + i % 8}", "day": i // 2,
            "code": "SAVE10" if i % 7 else "FREE"} for i in range(60)]
-reviews = [{"id": f"r{i:02d}", "product": f"p{1 + i % 8}", "customer": f"c{i % 12}",
-            "text": TEXTS[i % len(TEXTS)], "stars": 1 + (i * 7) % 5} for i in range(40)]
+reviews = [{"id": f"r{i:02d}", "product": f"p{1 + (i * 3) % 8}", "customer": f"c{i % 12}",
+            "text": TEXTS[i % len(TEXTS)][0], "stars": TEXTS[i % len(TEXTS)][1]} for i in range(40)]
 
 # ── the graph ─────────────────────────────────────────────────────────────────────────
 
@@ -155,23 +154,26 @@ p = fg.project("shop")
 
 P = p.table("products", products)                          # editable tables
 C = p.table("customers", customers)
-O = p.table("orders", orders)
+ORD = p.table("orders", orders)
 R = p.table("reviews", reviews)
 
 P["band"] = fg.op(price_band)(P.price)
-O["discount"] = fg.op(coupon, retries=1)(O.code)
-streak = p.table("streaks", fg.op(streaks, by="customer")(O))
+ORD["discount"] = fg.op(coupon, retries=1)(ORD.code)
+streak = p.table("streaks", fg.op(streaks, by="customer")(ORD))
 
 cleaned = fg.op(clean, store=False)(R.text)
 R["words"] = fg.op(word_count)(cleaned)
 R["language"] = fg.op(language, concurrency=8)(cleaned, key=fg.secret("SHOP_API_KEY"))
-vocab = fg.op(vocabulary)(cleaned)
-R["sentiment"] = fg.op(Sentiment, init={"lexicon": vocab}, batch=fg.Batch(max_items=16))(cleaned)
+vocab = fg.op(vocabulary)(R.text)
 parts = p.table("sentences", fg.op(sentences, key=None)(cleaned))
+# Per sentence: a column of `reviews` could not wait for a Value computed from `reviews`.
+parts["sentiment"] = fg.op(Sentiment, init={"lexicon": vocab}, batch=fg.Batch(max_items=16))(parts.text)
+mood = p.view("mood", "SELECT _parent AS _id, avg(sentiment) AS sentiment FROM sentences GROUP BY _parent")
 
 facts = p.view("facts", """
-    SELECT r._id, r.stars, r.words, r.sentiment, r.language, p.category, p.band, c.country
-    FROM reviews r JOIN products p ON r.product = p._id JOIN customers c ON r.customer = c._id""")
+    SELECT r._id, r.stars, r.words, m.sentiment, r.language, p.category, p.band, c.country
+    FROM reviews r JOIN mood m ON m._id = r._id
+    JOIN products p ON r.product = p._id JOIN customers c ON r.customer = c._id""")
 by_category = p.view("by_category", """
     SELECT category AS _id, count(*) AS reviews, avg(stars) AS stars, avg(sentiment) AS sentiment
     FROM facts GROUP BY category""")
@@ -192,10 +194,10 @@ run = fg.op(fit)(prepare(facts, size=8), epochs=3)
 metrics = p.table("metrics", run.of(Metric))               # one yields table, one table per type
 checkpoints = p.table("checkpoints", run.of(Checkpoint))
 # Scoring reads the trainer's return; columns on `reviews` would feed back into training.
-scored = p.view("scored", "SELECT _id, words, sentiment, stars FROM reviews")
+scored = p.view("scored", "SELECT _id, words, sentiment, stars FROM facts")
 scored["predicted"] = fg.op(predict)(scored.words, scored.sentiment, model=run.result)
 
-everything = [P.band, O.discount, streak, R.words, R.language, vocab, R.sentiment, parts, facts,
+everything = [P.band, ORD.discount, streak, R.words, R.language, vocab, parts, parts.sentiment, mood, facts,
               by_category, best, long_parts, run, metrics, checkpoints, scored, scored.predicted]
 
 
@@ -227,6 +229,6 @@ R.append([{"id": "r40", "product": "p2", "customer": "c3", "text": "Awful. Broke
 j3 = p.run(*everything).wait()
 print("after an edit:", j3.status, done(j3))
 show("r01 before and after", f"""
-    SELECT 'before' AS v, words, sentiment FROM reviews FOR VERSION AS OF '{j1.id}' WHERE _id = 'r01'
-    UNION ALL SELECT 'after', words, sentiment FROM reviews WHERE _id = 'r01'""")
+    SELECT 'before' AS v, words, sentiment FROM facts FOR VERSION AS OF '{j1.id}' WHERE _id = 'r01'
+    UNION ALL SELECT 'after', words, sentiment FROM facts WHERE _id = 'r01'""")
 show("history", "SELECT id, status, cardinality(targets) AS targets FROM fg.jobs ORDER BY submitted")

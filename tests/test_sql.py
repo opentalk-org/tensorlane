@@ -721,6 +721,7 @@ def test_a_filter_view_over_long_runs_is_kept_as_position_references(p):
     assert meta["fg.ref.table"] == "t"
     want = rows(p, "SELECT _id, x AS y, s FROM t WHERE x >= 5000 AND x < 30000 ORDER BY _id")
     assert rows(p, "SELECT _id, y, s FROM head ORDER BY _id") == want
+    assert rows(p, "SELECT * FROM head ORDER BY _id") == want
     assert rows(p, "SELECT count(*) AS n FROM head WHERE y < 6000") == [{"n": 1000}]
     assert rows(p, "SELECT _pos FROM head WHERE _id = 'r05000'") == rows(
         p, "SELECT _pos FROM t WHERE _id = 'r05000'"
@@ -779,3 +780,20 @@ def test_gc_and_compaction_keep_the_version_references_point_into(p):
     assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
     versions = {v["version"] for v in lance.dataset(path).versions()}
     assert len(versions) <= 4, f"only referenced and latest versions stay: {sorted(versions)}"
+
+
+def test_a_set_based_view_sees_columns_computed_in_the_same_job(p):
+    # Design 3.4: listed nodes stream into each other. The view waits for its input's
+    # column and reads the rows with this job's cells, not the version from the job start.
+    t = p.table("t", [{"id": str(i), "x": i, "k": i % 2} for i in range(4)])
+    t["y"] = fg.op(double, name="double_for_view")(t.x)
+    grouped = p.view("grouped", "SELECT CAST(k AS VARCHAR) AS _id, sum(y) AS s FROM t GROUP BY k")
+    j = p.run(t.y, grouped).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, s FROM grouped ORDER BY _id") == [{"_id": "0", "s": 4}, {"_id": "1", "s": 8}]
+
+
+def test_star_over_a_view_computed_when_read(p):
+    p.table("t", [{"id": "a", "x": 1}])
+    p.view("live", "SELECT _id, x + 1 AS y FROM t", store=False)
+    assert rows(p, "SELECT * FROM live") == [{"_id": "a", "y": 2}]
