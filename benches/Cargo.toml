@@ -52,6 +52,10 @@ name = "edge"
 harness = false
 
 [[bench]]
+name = "reorder"
+harness = false
+
+[[bench]]
 name = "gc"
 harness = false
 

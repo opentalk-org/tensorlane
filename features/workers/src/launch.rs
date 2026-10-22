@@ -55,6 +55,10 @@ pub struct Launch {
     pub socket_dir: PathBuf,
     /// A `docker://` image the worker runs in (container modes), else the base image.
     pub image: Option<String>,
+    /// In `process` mode, the unpacked image the worker runs inside (`image::chroot_argv`),
+    /// with the host paths it sees.
+    pub rootfs: Option<PathBuf>,
+    pub binds: Vec<PathBuf>,
 }
 
 /// The small image container and pod workers start from when their env is a uv lockfile:
@@ -314,6 +318,8 @@ mod tests {
             envs: "/var/cache/fg/envs".into(),
             socket_dir: "/run/fg".into(),
             image: None,
+            rootfs: None,
+            binds: vec![],
         }
     }
 

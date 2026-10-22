@@ -55,6 +55,7 @@ impl WorkerLink {
             labels: vec![],
             listen: None,
             token,
+            code: Default::default(),
         };
         let running: Arc<Mutex<Option<String>>> = Arc::default();
         let (peer, frames) = py

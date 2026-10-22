@@ -40,7 +40,7 @@ edges (`edge.rs`):
 
 ## Edges and bounds
 
-- A stored edge holds `edge_batches` batches in memory and spills the rest to a temporary
+- A stored edge holds `Config::edge` rows and bytes (64k rows, 64 MB) in memory and spills the rest to a temporary
   Arrow IPC file, so a producer never waits for a slow reader.
 - A `store=False` edge blocks its sender when full.
 - Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode) or `commit_bytes`

@@ -445,6 +445,7 @@ impl Server {
             labels: vec![],
             listen: None,
             token: None,
+            code: Default::default(),
         }
     }
 

@@ -39,8 +39,10 @@ pub enum BodyKind {
     /// The payload names a shared-memory segment holding the Arrow IPC stream
     /// (`name\nlen`); only the shared-memory transport produces it.
     Shm = 2,
-    /// The payload names a region of the sender's arena (`name\noffset\nlen`).
-    Arena = 3,
+    /// The payload names a region of the sender's arena (`name\noffset\nlen`) holding the
+    /// batch as buffers (`fg_transport::buffers`); only the shared-memory transport
+    /// produces it.
+    Buffers = 3,
 }
 
 impl BodyKind {
@@ -49,7 +51,7 @@ impl BodyKind {
             0 => Ok(BodyKind::None),
             1 => Ok(BodyKind::Inline),
             2 => Ok(BodyKind::Shm),
-            3 => Ok(BodyKind::Arena),
+            3 => Ok(BodyKind::Buffers),
             _ => Err(Error::Protocol(format!("unknown body kind {b}"))),
         }
     }
@@ -70,6 +72,21 @@ pub fn ipc_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
     w.finish().map_err(Error::protocol)?;
     drop(w);
     Ok(out)
+}
+
+/// The body of a `Batch` to a worker: the op's input columns only (design §6). The rows'
+/// `_id`s stay with the node, which matches results to rows by position; only a fused
+/// graph's router, which places rows by root `_id`, gets them.
+pub fn worker_body(input: &RecordBatch) -> RecordBatch {
+    match input.schema().index_of("_id") {
+        Ok(i) => {
+            let keep: Vec<usize> = (0..input.num_columns()).filter(|c| *c != i).collect();
+            input
+                .project(&keep)
+                .expect("projection of existing columns")
+        }
+        Err(_) => input.clone(),
+    }
 }
 
 /// Decode an Arrow IPC stream of one batch. The arrays point into `buf` (no copy).
@@ -134,7 +151,7 @@ pub fn decode_frame(bytes: Buffer) -> Result<Frame> {
     let body = match raw.kind {
         BodyKind::None => None,
         BodyKind::Inline => Some(ipc_decode(raw.payload)?),
-        BodyKind::Shm | BodyKind::Arena => {
+        BodyKind::Shm | BodyKind::Buffers => {
             return Err(Error::Protocol(
                 "shared-memory body on a transport without shared memory".into(),
             ));
@@ -248,6 +265,7 @@ mod tests {
                 labels: vec!["gpu".into()],
                 listen: Some("127.0.0.1:1".into()),
                 token: Some("tok".into()),
+                code: Default::default(),
             },
             Message::Assign {
                 job: "job-1".into(),

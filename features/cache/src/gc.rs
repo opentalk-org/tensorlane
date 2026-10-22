@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::keyset::{KEYSET_CAP, KeySet, missing_from};
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Field};
 use datafusion::execution::memory_pool::FairSpillPool;
@@ -377,17 +378,17 @@ fn batch_blobs(b: &RecordBatch, out: &mut Vec<Key>) {
     }
 }
 
-/// Erase blobs older than `cutoff` that no kept version and no call result refers to. The
-/// referenced hashes are held in memory, 32 bytes each (benches/README.md, `gc`).
+/// Erase blobs older than `cutoff` that no kept version and no call result refers to.
+/// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
+/// so memory stays bounded however many blobs there are; one merge finds the difference.
 async fn prune_blobs(
     tables: &Tables,
     catalog: &Catalog,
     kept: &[Dataset],
     cutoff: i64,
 ) -> Result<u64> {
-    // Sorted and deduplicated once collected: 32 bytes per hash, where a hash set of them
-    // costs about four times that.
-    let mut referenced: Vec<Key> = Vec::new();
+    let mut referenced = KeySet::new(KEYSET_CAP);
+    let mut found = Vec::new();
     for ds in kept {
         let schema = arrow::datatypes::Schema::from(ds.schema());
         let cols: Vec<String> = schema
@@ -399,10 +400,10 @@ async fn prune_blobs(
         if cols.is_empty() {
             continue;
         }
-        referenced.reserve(ds.count_rows(None).await.map_err(lerr)? * cols.len());
         let mut stream = tables.scan_stream(ds, Some(&cols), None, 8192).await?;
         while let Some(b) = stream.try_next().await.map_err(lerr)? {
-            batch_blobs(&b, &mut referenced);
+            batch_blobs(&b, &mut found);
+            referenced.extend(found.drain(..))?;
         }
     }
     let blobs = tables.store().blobs();
@@ -412,25 +413,28 @@ async fn prune_blobs(
             && let Ok(reader) = arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
         {
             for b in reader.flatten() {
-                batch_blobs(&b, &mut referenced);
+                batch_blobs(&b, &mut found);
+                referenced.extend(found.drain(..))?;
             }
         }
         if let Some(k) = Key::from_hex(&h) {
-            referenced.push(k);
+            referenced.push(k)?;
         }
     }
-    referenced.sort_unstable();
-    referenced.dedup();
-    let mut removed = 0u64;
-    for (hash, modified) in blobs.list().await? {
+    let mut old = KeySet::new(KEYSET_CAP);
+    let mut listing = blobs.list_stream();
+    while let Some((hash, modified)) = listing.try_next().await? {
         if modified < cutoff
-            && Key::from_hex(&hash).is_some_and(|k| referenced.binary_search(&k).is_err())
+            && let Some(k) = Key::from_hex(&hash)
         {
-            blobs.remove(&hash).await?;
-            removed += 1;
+            old.push(k)?;
         }
     }
-    Ok(removed)
+    let gone = missing_from(old, referenced)?;
+    for k in &gone {
+        blobs.remove(&k.to_hex()).await?;
+    }
+    Ok(gone.len() as u64)
 }
 
 #[cfg(test)]

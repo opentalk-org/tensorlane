@@ -72,6 +72,11 @@ pub enum Message {
         /// Where peers reach this process (a node's data port).
         listen: Option<String>,
         token: Option<String>,
+        /// A worker that is not Python: the version of the code serving each of its `ops`
+        /// (a hash of its sources and its dependency lock). It joins the op's key, as the
+        /// reached code and package versions of a Python op do (design §3.8).
+        #[serde(default)]
+        code: std::collections::BTreeMap<String, String>,
     },
     /// node → worker: an op this worker serves in a job. `bundle` is the code bundle hash,
     /// `entry` the hash of the pickled call sites of the job.

@@ -33,6 +33,7 @@ fn hello(role: &str, host: &str) -> Message {
         labels: vec![],
         listen: None,
         token: None,
+        code: Default::default(),
     }
 }
 
@@ -96,14 +97,15 @@ fn wire_bytes() {
             stream: None,
             feed: false,
         },
-        input,
+        fg_protocol::worker_body(&input),
     );
     let wire = encode_frame(&frame).unwrap().len() as f64 / n as f64;
     let column = table.column(1).get_array_memory_size() as f64 / n as f64;
     let id = table.column(0).get_array_memory_size() as f64 / n as f64;
     let whole = ipc_bytes(&table).unwrap().len() as f64 / n as f64;
     println!(
-        "wire       Batch of 1 Float64 column of a 10-column table      {wire:>8.2} B/row   column {column:.2} B/row, _id {id:.2} B/row, whole table {whole:.2} B/row"
+        "wire       Batch of 1 Float64 column of a 10-column table      {wire:>8.2} B/row   column {column:.2} B/row ({:.2}x), _id {id:.2} B/row (stays on the node), whole table {whole:.2} B/row",
+        wire / column
     );
 }
 

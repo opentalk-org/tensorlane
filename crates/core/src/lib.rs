@@ -8,7 +8,7 @@ mod ids;
 mod logging;
 mod partition;
 
-pub use config::Config;
+pub use config::{Config, QueueBound};
 pub use error::{Error, Result};
 pub use hash::{Hasher, Key};
 pub use ids::{SYSTEM_COLUMNS, new_call_id, new_job_id};

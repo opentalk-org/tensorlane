@@ -22,6 +22,8 @@ pub struct Env {
     pub python: PathBuf,
     /// `None` for the node's own Python (no lockfile).
     pub dir: Option<PathBuf>,
+    /// A `docker://` image unpacked in `process` mode: `python` is a path inside it.
+    pub rootfs: Option<PathBuf>,
 }
 
 /// Lockfiles with path, directory, editable or git sources hold private packages: they
@@ -116,14 +118,15 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
     Ok(Env {
         python: dir.join("bin").join("python"),
         dir: Some(dir),
+        rootfs: None,
     })
 }
 
 /// An exclusive advisory lock on a file, released when the file closes.
-struct FileLock(#[allow(dead_code)] std::fs::File);
+pub(crate) struct FileLock(#[allow(dead_code)] std::fs::File);
 
 impl FileLock {
-    fn acquire(path: &Path) -> Result<FileLock> {
+    pub(crate) fn acquire(path: &Path) -> Result<FileLock> {
         let f = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)

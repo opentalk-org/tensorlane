@@ -35,6 +35,7 @@ arrow = { version = "58", features = ["ffi"] }
 arrow-schema = "58"
 arrow-array = "58"
 arrow-ipc = "58"
+arrow-data = "58"
 arrow-buffer = "58"
 datafusion = "54"
 object_store = { version = "0.14", features = ["aws", "gcp"] }
@@ -52,6 +53,8 @@ sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio",
 pyo3 = { version = "0.30", features = ["abi3-py311"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json"] }
+sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
 futures = "0.3"

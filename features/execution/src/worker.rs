@@ -159,4 +159,9 @@ pub trait WorkerPool: Send + Sync {
         op: &str,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
     fn start_stream(&self, req: StreamRequest) -> BoxFuture<'_, Result<Box<dyn StreamCall>>>;
+    /// The code version a worker in another language declared for `op` in its `Hello`;
+    /// it joins the op's key (design §3.8). Python ops have none: their code is in the key.
+    fn code_version(&self, _op: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }

@@ -85,6 +85,7 @@ impl Client {
             labels: vec![],
             listen: None,
             token,
+            code: Default::default(),
         };
         let peer = py
             .detach(|| {

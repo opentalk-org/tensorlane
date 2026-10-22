@@ -100,8 +100,18 @@ At `p.run` the coordinator places every worker definition before it records the 
 - Workers in a uv env append the node's `fieldgraph` and its runtime dependencies to
   `sys.path`, after the env's own packages.
 - `env="docker://<image>@sha256:<digest>"` runs that image in `docker` and `k3s` mode. In
-  `process` mode the node runtime does not unpack images yet; such a worker fails to
-  start with that message.
+  `process` mode (`features/workers/src/image.rs`):
+  - The node pulls the image from its registry by digest, without a Docker daemon (an
+    anonymous token from the registry's `WWW-Authenticate` service), checks every blob
+    against its digest, and unpacks the layers with their whiteouts into
+    `<root>/images/<digest>/rootfs`, once per machine.
+  - It installs the worker's packages (pyarrow, pandas, cloudpickle) for the image's
+    `python3` into `/opt/fieldgraph/env` inside it, with uv and the machine's uv cache.
+  - The worker runs inside the image as a process: a user and mount namespace
+    (`unshare -r`, no root), the host's `/home`, `/tmp`, `/nix`, the node's sockets and
+    caches bind-mounted, then `chroot`. The image's glibc must be at least the one the
+    `fieldgraph` extension was built against (2.39 here, so Debian trixie, not bookworm).
+- A `docker://` env without `@sha256:` is rejected by `p.worker`.
 
 ## Code bundles
 
@@ -116,14 +126,16 @@ At `p.run` the coordinator places every worker definition before it records the 
 | Peers | Transport | How |
 | --- | --- | --- |
 | Same process | `direct` | Frames passed as values (test mode) |
-| Same host id | `shm` | Bodies of 64 KiB and more in a `/dev/shm` segment; the Unix socket carries its name |
+| Same host id | `shm` | Bodies of 64 KiB and more as buffers in the connection's `/dev/shm` arena, each copied once (`features/transport/src/buffers.rs`); the Unix socket carries the region's name |
 | Same host id, no shared memory | `unix` | Arrow IPC inline on the Unix socket |
 | Different host ids | `tcp` | TLS with the cluster CA; node data ports require client certificates |
 
 - The dialing side lists what it supports in `Hello`; the accepting side answers with the
   one it chose. `fg.workers.transport` records it per worker process.
-- A receiver maps a segment and unlinks it at once; its Arrow arrays point into the
-  mapping.
+- A receiver maps the arena once; its Arrow arrays point into the region, and dropping the
+  last of them sends `Release` so the sender reuses it.
+- A per-row `Batch` carries the op's input columns only; rows' `_id`s stay with the node,
+  which matches results by position (a fused graph's router still gets them).
 - QUIC and GPU-to-GPU transports are not implemented.
 
 ## Generator calls and stream parameters
@@ -145,6 +157,23 @@ At `p.run` the coordinator places every worker definition before it records the 
   the worker reads the committed value through the node runtime.
 - Edits of editable tables go from the coordinator to every node runtime, so a job that
   lists the table reads them live.
+
+## Workers in other languages
+
+A worker is any process speaking FGP; `features/workers/examples/rust_worker.rs` is one in
+Rust serving the per-row op `double`.
+- The client defines the op by its signature: a Python function of the same name whose
+  body never runs, in a `p.worker(...)` the process joins.
+- The process is started by hand on the node's machine with `FG_NODE_SOCKET`,
+  `FG_PROJECT` and `FG_WORKER_NAME`. Its `Hello` names the ops it serves (`ops`) and, for
+  each, the version of the code serving it (`code`: here a hash of its source file and the
+  workspace `Cargo.lock`, its reached code and dependency versions).
+- Ops a process names in `Hello` go to such processes only, never to the worker's Python
+  processes.
+- The declared version joins the op key of every cell (`fg.calls.op_key`), so a change of
+  the source or of a dependency recomputes the op's cells. Processes declaring different
+  versions of one op are an error. The process must be connected before `p.run`.
+- Only per-row (1→1) ops are served this way.
 
 ## Failures
 
@@ -182,7 +211,5 @@ workers write.
 
 - Host policies (`fg node --policy`), tokens and project isolation on shared clusters.
 - Fetching blobs from peers before they are durable in the store.
-- Unpacking `docker://` images in `process` mode.
+- Workers in other languages for shapes other than 1→1.
 - Generator calls and stream feeds on another machine than the job's home node.
-- Workers in other languages: the protocol is language-neutral (JSON headers, Arrow IPC
-  bodies), but no non-Python worker exists, and op keys come only from Python code.

@@ -85,6 +85,8 @@ mod tests {
             envs: "/var/cache/fg/envs".into(),
             socket_dir: "/run/fg".into(),
             image: None,
+            rootfs: None,
+            binds: vec![],
         };
         create_pod_at(&base, &k3s_pod(&launch, "box-1", "fieldgraph"))
             .await

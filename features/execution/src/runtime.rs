@@ -300,7 +300,11 @@ impl NodeRuntime {
                 } else {
                     EdgeKind::Bounded
                 };
-                let (tx, rx) = edge(kind, self.config.edge_batches);
+                let (tx, rx) = edge(kind, self.config.edge);
+                let ordered = index
+                    .node(c)
+                    .is_ok_and(|n| stream::stream_args(n).iter().any(|a| &a.table == t));
+                let tx = if ordered { tx.into_ordered() } else { tx };
                 table_out.entry(t.clone()).or_default().push(tx);
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }
@@ -309,7 +313,7 @@ impl NodeRuntime {
         let mut producer_out: HashMap<String, Sender> = HashMap::new();
         for t in &wiring.tables {
             if let Some(p) = wiring.listed_producer.get(t) {
-                let (tx, rx) = edge(EdgeKind::Stored, self.config.edge_batches);
+                let (tx, rx) = edge(EdgeKind::Stored, self.config.edge);
                 producer_out.insert(p.clone(), tx);
                 table_in.insert(t.clone(), rx);
             }
@@ -488,7 +492,7 @@ impl NodeRuntime {
             let Some(mut rx) = consumer_in.remove(&format!("{}<{}", node.id, arg.table)) else {
                 continue;
             };
-            let log = Arc::new(fg_streaming::LiveLog::new(self.config.edge_batches));
+            let log = Arc::new(fg_streaming::LiveLog::new(self.config.edge));
             let stored = index.producer(&arg.table).is_none_or(|p| index.stores(p));
             logs.insert(arg.table.clone(), (log.clone(), stored));
             set.spawn(async move {
@@ -597,6 +601,13 @@ impl Wiring {
             listed_producer: BTreeMap::new(),
             consumers: BTreeMap::new(),
         };
+        // Tables with listed columns flow through their table stage, so a listed reader gets
+        // their rows with those columns as they are computed.
+        let computed_live: BTreeSet<String> = plan
+            .listed
+            .iter()
+            .filter_map(|id| index.column_of(id).map(|(t, _)| t.to_string()))
+            .collect();
         for id in &plan.listed {
             let node = index.node(id)?;
             if let Some(t) = index.table_of(id) {
@@ -632,6 +643,7 @@ impl Wiring {
                 }
                 w.tables.insert(input.table.clone());
                 let live = plan.live_tables.contains(&input.table)
+                    || computed_live.contains(&input.table)
                     || index
                         .producer(&input.table)
                         .is_some_and(|p| plan.listed.contains(&p.id));

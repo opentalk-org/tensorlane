@@ -23,6 +23,7 @@ cargo bench -p fg-benches --bench batching  # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench catalog   # FG_BENCH_POSTGRES=postgres://… adds Postgres
 cargo bench -p fg-benches --bench transport # FG_BENCH_MB=1024 per run
 cargo bench -p fg-benches --bench edge      # FG_BENCH_ROWS=2000000
+cargo bench -p fg-benches --bench reorder   # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
@@ -54,10 +55,12 @@ machine above; 6-thread figures need the machine otherwise idle (load below 1).
 | commit, cells by row address (rows a table stage read) | 1M rows, 640k-row commits | | 1.53M rows/s | 1M rows/s: met |
 | commit, cells by `_id` (rows new to the stage) | 1M rows, 640k-row commits | 0.40M rows/s | 0.62M rows/s | |
 | commit, cells by `_id` | 1M rows, 16k-row commits | 0.29M rows/s | 0.46M rows/s | |
-| edge, in memory | 2M rows of ~88 B, 1024-row batches | | 19.4M rows/s | 2M rows/s (C-PERF-011): met |
-| edge, spilled to the IPC file and read back | same | | 18.2M rows/s, 1.61 GB/s | 200 MB/s: met |
-| gc, referenced-blob set | 10M referenced blobs | 2219 MB, 9.7 s | 433 MB, 2.8 s | |
-| gc, growth of peak RSS | 1M → 10M referenced blobs | 216 B per blob | 37 B per blob | |
+| edge, in memory | 2M rows of ~88 B, 1024-row batches | 19.4M rows/s | 18.3M rows/s (bounded by 64k rows / 64 MB, load 15) | 2M rows/s (C-PERF-011): met |
+| edge, spilled to the IPC file and read back | same | 18.2M rows/s, 1.61 GB/s | 19.1M rows/s, 1.69 GB/s (load 15) | 200 MB/s: met |
+| reorder buffer, batches finishing in swapped pairs | 2M rows of ~88 B | | 234M rows/s | 2M rows/s (C-PERF-011): met |
+| reorder buffer, first batch last (all others wait, spill past 64 MB) | same | | 17.8M rows/s, 1.57 GB/s | 200 MB/s: met |
+| gc, referenced-blob set | 10M referenced blobs | 433 MB, 2.8 s | 247 MB, 2.9 s | |
+| gc, growth of peak RSS | 1M → 10M referenced blobs | 37 B per blob | 15 B per blob, bounded (below) | |
 | scan, cold (`dd iflag=nocache` eviction) | 1M rows × 1 KB, 2 computed columns | 2.7 GB/s | | 1 GB/s (C-PERF-007): met |
 | scan, warm | same | 3.3 GB/s | | |
 | batching queue | 2M rows, max_items 32 / 256 | 13.9 / 23.7M rows/s | | 1M rows/s (C-PERF-010): met |
@@ -68,28 +71,17 @@ machine above; 6-thread figures need the machine otherwise idle (load below 1).
 | first run of the same pipeline | 100k / 300k / 1M rows, 5 ops | 12.3 s / 50.5 s / 409 s | 7.4 s / 21.8 s / 70.3 s | none: linear after, 14–15 µs per cell |
 
 Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
-process, the receiver decoding every body; same machine as above):
+process, the receiver decoding every body; same machine as above). "After" ran with other
+builds on the machine (load average 10–15):
 
-| Bench | Input | Median | Target (checklist) |
-| --- | --- | --- | --- |
-| shared-memory arena | 8 MB batches | 16.0 GB/s | 5 GB/s (C-PERF-003): met |
-| shared-memory arena | 64 MB batches | 1.85 GB/s | 5 GB/s: **missed** |
-| Unix socket | 8 MB / 64 MB batches | 0.91 / 0.34 GB/s | shared memory ≥ 5x: met (17x / 5.4x) |
-| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 200k msg/s: met |
-| shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 ≤ 30 µs: met |
-| wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | ≤ 1.2x the column (8 B/row): **missed**; the `_id` the node sends with every row is 14.5 B/row, and column + `_id` is 22.5 B/row, so nothing else travels |
-
-Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
-process, the receiver decoding every body; same machine as above):
-
-| Bench | Input | Median | Target (checklist) |
-| --- | --- | --- | --- |
-| shared-memory arena | 8 MB batches | 16.0 GB/s | 5 GB/s (C-PERF-003): met |
-| shared-memory arena | 64 MB batches | 1.85 GB/s | 5 GB/s: **missed** |
-| Unix socket | 8 MB / 64 MB batches | 0.91 / 0.34 GB/s | shared memory ≥ 5x: met (17x / 5.4x) |
-| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 200k msg/s: met |
-| shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 ≤ 30 µs: met |
-| wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | ≤ 1.2x the column (8 B/row): **missed**; the `_id` the node sends with every row is 14.5 B/row, and column + `_id` is 22.5 B/row, so nothing else travels |
+| Bench | Input | Before | After | Target (checklist) |
+| --- | --- | --- | --- | --- |
+| shared-memory arena | 8 MB batches | 16.0 GB/s | 41.7 GB/s | 5 GB/s (C-PERF-003): met |
+| shared-memory arena | 64 MB batches | 1.85 GB/s | 7.41 GB/s (p99 low 5.15) | 5 GB/s: met |
+| Unix socket | 8 MB / 64 MB batches | 0.91 / 0.34 GB/s | 0.82 / 0.33 GB/s | shared memory ≥ 5x: met (51x / 22x) |
+| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 168k msg/s (Unix socket: 199k) | 200k msg/s: **missed** in this loaded run; not rerun idle |
+| shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 17 µs, p99 36 µs | p50 ≤ 30 µs: met |
+| wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | 8.13 B/row (1.02x the column) | ≤ 1.2x the column: met |
 
 The design's per-row figure: 55 CPU-hours per 1B rows is 55 × 3600 s / 10⁹ = 198 µs of
 CPU per row (design §7 "Scale check").
@@ -181,7 +173,20 @@ What the split shows is left:
   written with no lookup at all.
 - **GC** compacted with Lance's 1M-row fragment target, which rewrote whole tables in memory
   and merged the 64k-row fragments cell writes rely on. It now compacts to the table's own
-  fragment size, and holds referenced blob hashes as sorted 32-byte keys.
+  fragment size. Referenced and erasable blob hashes go to external sorted key sets
+  (`fg_cache::KeySet`): 2M keys (64 MB) each in memory, sorted runs on disk past that,
+  one merge to find what to erase, and the blob listing is streamed. Peak memory measured
+  118 MB at 1M blobs and 247 MB at 10M (15 B per blob); the two in-memory sets are capped
+  at 64 MB each, so growth past 10M should come only from merge buffers (unmeasured).
+- **Shared-memory bodies** were Arrow IPC streams, which Arrow's writer first builds in a
+  growing `Vec` (a second copy and fresh pages per 64 MB batch). A body is now the
+  batch's ArrayData tree with each buffer copied once straight into the arena region
+  (`features/transport/src/buffers.rs`).
+- **Wire bytes.** A per-row `Batch` no longer carries the rows' `_id`s: the node matches
+  results by position (a fused graph's router still gets them).
+- **Reorder buffer.** Table stages run `inflight_batches` batches at once and hand them
+  to per-row readers as they finish; ordered readers (streaming calls) get them through a
+  buffer that keeps 64 MB (`Config::reorder_bytes`) and spills the rest to a local file.
 
 ## Scale-out on one machine
 
@@ -223,15 +228,10 @@ gets one column patch per node instead of one. The coordinator still writes ever
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
   still found through the `_id` index, at 0.5–0.6M rows/s.
-- **GC's referenced-blob set** is in memory, 37 bytes per referenced blob: about 37 GB for
-  1B referenced blobs on one machine.
-- **Ordered delivery** inside a table stage is a window of `inflight_batches` batches
-  released in input order; there is no separate reorder buffer that spills. A slow batch
-  holds back the batches after it, up to the window.
-- **Shared-memory transport, large batches.** A batch body is one copy into the arena, but
-  Arrow's IPC writer first copies every buffer into a growing `Vec`, so a 64 MB batch
-  costs two copies and fresh pages for that `Vec`; 8 MB batches stay in cache and reach
-  16 GB/s. Writing buffers straight into the arena needs an IPC encoder of our own.
-- **Wire bytes.** Only the op's columns travel, but every row also carries its `_id`
-  (here 14.5 B/row, a string), which dominates for narrow numeric columns.
+- **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
+  sorted runs to local disk.
+- **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;
+  the other slots keep running, so 4 slow batches at once stall the stage.
+- **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
+  the 200k target was met idle before and is not re-measured idle.
 - The coordinator's CPU at 10 commits/s has no bench yet.
