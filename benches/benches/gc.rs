@@ -1,7 +1,8 @@
 //! Retention's referenced-blob set (`fg gc`, design §8): a table of N rows, each holding a
 //! distinct blob hash, and a collection that keeps the latest version. The hashes the kept
-//! versions reference are held in memory, 32 bytes each, so peak memory grows with them;
-//! the bench reports that growth per referenced blob. Each size is collected in its own
+//! versions reference go to an external sorted set (`fg_cache::KeySet`, 64 MB in memory,
+//! runs on disk past it), so peak memory should stop growing with them; the bench reports
+//! the growth per referenced blob. Each size is collected in its own
 //! child process, so each figure is that collection's own peak.
 //!
 //! `cargo bench -p fg-benches --bench gc` (sizes: `FG_BENCH_ROWS=1000000,10000000`).

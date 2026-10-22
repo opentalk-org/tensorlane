@@ -74,6 +74,21 @@ pub fn ipc_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The body of a `Batch` to a worker: the op's input columns only (design §6). The rows'
+/// `_id`s stay with the node, which matches results to rows by position; only a fused
+/// graph's router, which places rows by root `_id`, gets them.
+pub fn worker_body(input: &RecordBatch) -> RecordBatch {
+    match input.schema().index_of("_id") {
+        Ok(i) => {
+            let keep: Vec<usize> = (0..input.num_columns()).filter(|c| *c != i).collect();
+            input
+                .project(&keep)
+                .expect("projection of existing columns")
+        }
+        Err(_) => input.clone(),
+    }
+}
+
 /// Decode an Arrow IPC stream of one batch. The arrays point into `buf` (no copy).
 pub fn ipc_decode(mut buf: Buffer) -> Result<RecordBatch> {
     let mut decoder = StreamDecoder::new();

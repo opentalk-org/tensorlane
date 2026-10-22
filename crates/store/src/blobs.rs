@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fg_core::{Error, Result};
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use tokio::io::AsyncWriteExt;
@@ -148,23 +149,21 @@ impl BlobStore {
         Ok(dest)
     }
 
-    /// Every stored blob with its last-modified time (microseconds since the epoch).
-    pub async fn list(&self) -> Result<Vec<(String, i64)>> {
-        let metas: Vec<object_store::ObjectMeta> = self
-            .objects
+    /// Every stored blob with its last-modified time (microseconds since the epoch), as
+    /// the store lists them, without holding the listing in memory.
+    pub fn list_stream(&self) -> BoxStream<'static, Result<(String, i64)>> {
+        self.objects
             .list(Some(&self.prefix))
-            .try_collect()
-            .await
-            .map_err(Error::storage)?;
-        Ok(metas
-            .into_iter()
-            .filter_map(|m| {
-                let name = m.location.filename()?.to_string();
-                blake3::Hash::from_hex(&name)
+            .map_err(Error::storage)
+            .try_filter_map(|m| async move {
+                let Some(name) = m.location.filename().map(str::to_string) else {
+                    return Ok(None);
+                };
+                Ok(blake3::Hash::from_hex(&name)
                     .is_ok()
-                    .then(|| (name, m.last_modified.timestamp_micros()))
+                    .then(|| (name, m.last_modified.timestamp_micros())))
             })
-            .collect())
+            .boxed()
     }
 
     /// Erase a blob from the store and from this machine's disk cache.

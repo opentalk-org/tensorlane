@@ -11,7 +11,7 @@ mod message;
 pub use control::{CallRecord, CallStatus, CommitRecord, ControlPlane, Placement, Progress};
 pub use frame::{
     BodyKind, Frame, FrameSplitter, RawFrame, decode_frame, decode_raw, encode_frame, encode_raw,
-    ipc_bytes, ipc_decode,
+    ipc_bytes, ipc_decode, worker_body,
 };
 pub use graph::{
     ArgSpec, ArgValue, BatchSpec, CallPlan, CodeRef, ColumnSpec, GraphSpec, JobPlan, LoopPlan,

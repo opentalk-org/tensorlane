@@ -2576,6 +2576,7 @@ dependencies = [
  "lance",
  "lance-index",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

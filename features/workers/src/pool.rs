@@ -430,9 +430,13 @@ impl Inner {
                 stream: None,
                 feed: req.streams.is_some(),
             };
-            let r = self
-                .run(&exec, msg, Some(req.input.clone()), req.streams.as_ref())
-                .await;
+            // A fused graph's router places rows by root `_id`; any other worker gets the
+            // op's columns alone.
+            let body = match self.fused_slots(&req.op) {
+                Some(_) => req.input.clone(),
+                None => fg_protocol::worker_body(&req.input),
+            };
+            let r = self.run(&exec, msg, Some(body), req.streams.as_ref()).await;
             let oom = match &exec {
                 Exec::Local(p) if r.is_err() => died_of_oom(p, pid).await,
                 _ => false,
