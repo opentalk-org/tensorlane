@@ -133,6 +133,65 @@ impl Store {
         format!("{}/system/{name}.lance", self.uri)
     }
 
+    /// Write an object at `rel` (a path under the store root) in one PUT.
+    pub async fn put_object(&self, rel: &str, bytes: Vec<u8>) -> Result<()> {
+        let path = self.object_path(rel)?;
+        self.objects
+            .put(&path, bytes.into())
+            .await
+            .map_err(Error::storage)?;
+        Ok(())
+    }
+
+    /// The bytes `range` of the object at `rel` (one ranged GET).
+    pub async fn get_range(&self, rel: &str, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+        let path = self.object_path(rel)?;
+        let b = self
+            .objects
+            .get_range(&path, range)
+            .await
+            .map_err(Error::storage)?;
+        Ok(b.to_vec())
+    }
+
+    /// The size of the object at `rel`.
+    pub async fn object_size(&self, rel: &str) -> Result<u64> {
+        let path = self.object_path(rel)?;
+        Ok(self.objects.head(&path).await.map_err(Error::storage)?.size)
+    }
+
+    /// Paths (relative to the store root) of the objects under `rel`, sorted.
+    pub async fn list_objects(&self, rel: &str) -> Result<Vec<String>> {
+        use futures::TryStreamExt;
+        let prefix = self.object_path(rel)?;
+        let mut out: Vec<String> = self
+            .objects
+            .list(Some(&prefix))
+            .map_ok(|m| m.location.to_string())
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        let root = format!("{}/", self.prefix);
+        for p in &mut out {
+            if let Some(r) = p.strip_prefix(&root) {
+                *p = r.to_string();
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    fn object_path(&self, rel: &str) -> Result<object_store::path::Path> {
+        let mut path = self.prefix.clone();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            if part == ".." {
+                return Err(Error::PermissionDenied(format!("bad store path {rel:?}")));
+            }
+            path = path.join(part);
+        }
+        Ok(path)
+    }
+
     async fn write_contract(&self) -> Result<()> {
         let path = self.prefix.clone().join("_fieldgraph.json");
         if self.objects.head(&path).await.is_ok() {

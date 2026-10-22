@@ -2613,6 +2613,7 @@ dependencies = [
  "fg-cache",
  "fg-core",
  "fg-graph",
+ "fg-partitions",
  "fg-protocol",
  "fg-sql",
  "fg-store",
@@ -2648,6 +2649,7 @@ dependencies = [
  "fg-catalog",
  "fg-core",
  "fg-graph",
+ "fg-partitions",
  "fg-protocol",
  "fg-secrets",
  "fg-sql",
@@ -2657,6 +2659,22 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "fg-partitions"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "fg-core",
+ "fg-store",
+ "fg-tables",
+ "fg-testing",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -2837,10 +2855,12 @@ dependencies = [
  "arrow-schema",
  "blake3",
  "fg-auth",
+ "fg-cache",
  "fg-catalog",
  "fg-core",
  "fg-execution",
  "fg-jobs",
+ "fg-partitions",
  "fg-protocol",
  "fg-sql",
  "fg-store",

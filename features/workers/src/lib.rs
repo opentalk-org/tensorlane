@@ -6,6 +6,7 @@
 #![recursion_limit = "256"]
 
 mod bundle;
+mod commit_log;
 mod docker;
 mod env;
 mod http;

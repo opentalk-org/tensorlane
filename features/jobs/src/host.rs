@@ -31,6 +31,8 @@ pub struct ProjectHost {
     pub catalog_url: String,
     /// Final status of jobs started by this host, for `wait`.
     ends: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    /// Commit logs are built into Lance one at a time: one commit sequence (design §7).
+    compacting: tokio::sync::Mutex<()>,
 }
 
 /// The catalog URL of a project: `catalog` if given (e.g. Postgres), else SQLite next to a
@@ -73,7 +75,79 @@ impl ProjectHost {
             sql,
             catalog_url,
             ends: Mutex::default(),
+            compacting: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Register a node runtime's commit log and build the Lance versions of its entries.
+    /// `fresh(job, generation)` fences them: an entry under a stale lease is never applied
+    /// and its result is the error. Returns each entry's result, in log order.
+    pub async fn compact_log(
+        &self,
+        path: &str,
+        fresh: impl Fn(&str, u64) -> Result<()>,
+    ) -> Result<Vec<std::result::Result<Option<u64>, String>>> {
+        let _one = self.compacting.lock().await;
+        let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
+        let verdicts: Vec<std::result::Result<(), String>> = footer
+            .entries
+            .iter()
+            .map(|e| fresh(&e.job, e.generation).map_err(|err| err.to_string()))
+            .collect();
+        let fresh =
+            fg_partitions::read_entries(&self.store, path, &footer, |i, _| verdicts[i].is_ok());
+        let mut writes = fresh.await?.into_iter().peekable();
+        let mut out: Vec<std::result::Result<Option<u64>, String>> =
+            verdicts.iter().map(|v| v.clone().map(|()| None)).collect();
+        let fresh_index: Vec<usize> = (0..verdicts.len())
+            .filter(|&i| verdicts[i].is_ok())
+            .collect();
+        let mut k = 0;
+        while let Some((first, w)) = writes.next() {
+            // Consecutive writes of one job to one table become one commit.
+            let mut group = vec![w];
+            let mut members = vec![fresh_index[k]];
+            k += 1;
+            while let Some((e, _)) = writes.peek() {
+                if e.job != first.job || e.table != first.table {
+                    break;
+                }
+                group.push(writes.next().unwrap().1);
+                members.push(fresh_index[k]);
+                k += 1;
+            }
+            let applied = fg_partitions::apply(&self.tables, &first.table, group).await?;
+            if let Some(v) = applied.version
+                && !first.table.starts_with("cache:")
+                && !first.table.starts_with("fg.")
+            {
+                self.coordinator
+                    .committed(fg_protocol::CommitRecord {
+                        job_id: first.job.clone(),
+                        table: first.table.clone(),
+                        lance_version: v,
+                        rows: applied.rows,
+                        columns: applied.columns,
+                    })
+                    .await?;
+            }
+            for m in members {
+                out[m] = Ok(applied.version);
+            }
+        }
+        let rejected = out.iter().filter(|r| r.is_err()).count();
+        self.catalog
+            .record_log(
+                path,
+                &footer.node,
+                footer.entries.len() - rejected,
+                rejected,
+            )
+            .await?;
+        if rejected > 0 {
+            tracing::warn!(%path, rejected, "refused log entries under stale leases");
+        }
+        Ok(out)
     }
 
     pub fn control(&self) -> Arc<dyn ControlPlane> {

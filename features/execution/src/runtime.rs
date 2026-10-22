@@ -14,7 +14,7 @@ use fg_tables::Tables;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::commit::CommitSink;
+use crate::commit::{CommitLog, CommitSink};
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
 use crate::stages::{expand, loop_rows, of, source, stream, table, view};
 use crate::worker::{RowsResponse, WorkerPool};
@@ -30,6 +30,8 @@ pub struct Ctx {
     pub system: Arc<SystemWriter>,
     pub workers: Arc<dyn WorkerPool>,
     pub config: Config,
+    /// The commit log on a cluster; `None` commits straight into Lance (test mode).
+    pub log: Option<Arc<dyn CommitLog>>,
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
     batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
@@ -184,6 +186,7 @@ pub struct NodeRuntime {
     pub sql: Arc<SqlEngine>,
     pub workers: Arc<dyn WorkerPool>,
     pub config: Config,
+    pub log: Option<Arc<dyn CommitLog>>,
 }
 
 impl NodeRuntime {
@@ -266,6 +269,7 @@ impl NodeRuntime {
             system: Arc::new(SystemWriter::new(self.tables.clone())),
             workers: self.workers.clone(),
             config: self.config.clone(),
+            log: self.log.clone(),
             sinks: Mutex::default(),
             batchers: Mutex::default(),
             done: Mutex::default(),

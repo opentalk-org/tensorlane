@@ -66,7 +66,45 @@ fn target_name(t: &Target) -> String {
     }
 }
 
+/// Recipes of every named column a graph defines: `table.column` → recipe key.
+fn defined_recipes(
+    index: &GraphIndex,
+    graph: &fg_protocol::GraphSpec,
+) -> Result<BTreeMap<String, String>> {
+    let mut recipes = BTreeMap::new();
+    for t in &graph.tables {
+        for c in t.columns.iter().filter(|c| c.stored) {
+            if let NodeKind::Call { key_base, .. } = &index.node(&c.node)?.kind {
+                recipes.insert(format!("{}.{}", t.name, c.name), key_base.to_hex());
+            }
+        }
+    }
+    Ok(recipes)
+}
+
 impl Coordinator {
+    /// Take back a job an earlier coordinator process planned and that still runs (a
+    /// restart): its recipes count for conflicts again, and its outputs get tagged when it
+    /// ends.
+    pub async fn adopt(&self, plan: &JobPlan) -> Result<()> {
+        if self.running.lock().unwrap().contains_key(&plan.job_id) {
+            return Ok(());
+        }
+        let index = GraphIndex::new(&plan.graph)?;
+        let recipes = defined_recipes(&index, &plan.graph)?;
+        let outputs = self.catalog.tables_committed_by(&plan.job_id).await?;
+        self.running.lock().unwrap().insert(
+            plan.job_id.clone(),
+            Arc::new(Running {
+                cancelled: AtomicBool::new(false),
+                progress: Mutex::default(),
+                recipes,
+                outputs: Mutex::new(outputs.into_iter().collect()),
+            }),
+        );
+        Ok(())
+    }
+
     pub fn new(catalog: Catalog, tables: Arc<Tables>) -> Coordinator {
         Coordinator {
             catalog,
@@ -96,16 +134,8 @@ impl Coordinator {
             }
         }
 
-        // Recipes of every named column this run defines; two running jobs may not define
-        // different recipes for one column.
-        let mut recipes = BTreeMap::new();
-        for t in &req.graph.tables {
-            for c in t.columns.iter().filter(|c| c.stored) {
-                if let NodeKind::Call { key_base, .. } = &index.node(&c.node)?.kind {
-                    recipes.insert(format!("{}.{}", t.name, c.name), key_base.to_hex());
-                }
-            }
-        }
+        // Two running jobs may not define different recipes for one column.
+        let recipes = defined_recipes(&index, &req.graph)?;
         {
             let running = self.running.lock().unwrap();
             for (id, r) in running.iter() {
@@ -391,6 +421,7 @@ impl Coordinator {
             calls: streaming.calls,
             loops: streaming.loops,
             code: req.code,
+            partition: None,
         })
     }
 

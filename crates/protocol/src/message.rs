@@ -185,6 +185,9 @@ pub enum Message {
         generation: u64,
         #[serde(default)]
         credentials: Option<std::collections::BTreeMap<String, String>>,
+        /// The job runs in partition leases the node asks for (`next_chunk`), not whole.
+        #[serde(default)]
+        chunked: bool,
     },
     Heartbeat {
         generation: u64,

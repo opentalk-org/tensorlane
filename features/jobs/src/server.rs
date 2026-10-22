@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{BinaryArray, RecordBatch};
 use fg_auth::{Access, Grant, Policy, Registry};
 use fg_catalog::WorkerRow;
-use fg_core::{Error, Result};
+use fg_core::{Error, PartitionRange, Result};
 use fg_protocol::{
     CallRecord, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
     Resources, RunRequest, WorkerSpec,
@@ -122,11 +122,83 @@ impl CredentialSource for AssumedRole {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
 struct JobEntry {
     project: String,
     plan: JobPlan,
     generation: u64,
+    #[serde(skip)]
     home: Option<String>,
+    /// A job run in partition leases (design §7); rebuilt when a restart re-leases it.
+    #[serde(skip)]
+    chunks: Option<Chunks>,
+}
+
+/// The partition leases of a job: handed to node runtimes as they ask, moved off slow nodes
+/// and back to the queue when a node goes away.
+#[derive(Clone, Default)]
+struct Chunks {
+    queue: std::collections::VecDeque<PartitionRange>,
+    running: Vec<ChunkLease>,
+    left: usize,
+    failed: Option<String>,
+    cancelled: bool,
+}
+
+#[derive(Clone)]
+struct ChunkLease {
+    range: PartitionRange,
+    node: String,
+    generation: u64,
+    started: std::time::Instant,
+}
+
+/// Partition leases per node runtime of a partitioned job.
+const LEASES_PER_NODE: u32 = 4;
+
+/// A lease running this long is handed to an idle node runtime (`FG_HANDOFF_MS`).
+fn handoff_after() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("FG_HANDOFF_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30_000),
+    )
+}
+
+/// Whether a job's work splits by partition: only per-row ops over committed tables (no
+/// streaming, source or value calls, views, loops, live tables or `limit`). Everything
+/// else runs whole on one node runtime.
+fn partitionable(plan: &JobPlan) -> bool {
+    use fg_protocol::{NodeKind, Shape};
+    if plan.follow
+        || !plan.calls.is_empty()
+        || !plan.loops.is_empty()
+        || !plan.live_tables.is_empty()
+        || plan.limit.is_some()
+    {
+        return false;
+    }
+    let Ok(index) = fg_graph::GraphIndex::new(&plan.graph) else {
+        return false;
+    };
+    plan.listed.iter().all(|id| {
+        matches!(
+            index.node(id).map(|n| &n.kind),
+            Ok(NodeKind::Call {
+                shape: Shape::Row | Shape::Expand,
+                ..
+            }) | Ok(NodeKind::Graph { .. })
+        )
+    })
+}
+
+/// What survives a coordinator restart: the jobs not finished yet and the lease generation
+/// counter (`<state dir>/jobs.json`). Everything else lives in the catalogs.
+#[derive(Default, Serialize, Deserialize)]
+struct Durable {
+    generation: u64,
+    jobs: HashMap<String, JobEntry>,
 }
 
 pub struct Server {
@@ -138,6 +210,19 @@ pub struct Server {
     jobs: Mutex<HashMap<String, JobEntry>>,
     generation: AtomicU64,
     next_node: AtomicU64,
+    /// Jobs reloaded at start wait this long for the node runtimes still running them to
+    /// rejoin before they are leased again.
+    rejoin_until: std::time::Instant,
+}
+
+/// How long reloaded jobs wait for their node runtimes to rejoin (`FG_REJOIN_GRACE_MS`).
+fn rejoin_grace() -> std::time::Duration {
+    std::time::Duration::from_millis(
+        std::env::var("FG_REJOIN_GRACE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000),
+    )
 }
 
 #[derive(Serialize, Deserialize)]
@@ -239,16 +324,38 @@ pub fn parse_memory(s: &str) -> Result<u64> {
 impl Server {
     pub fn new(opts: ServerOptions) -> Result<Arc<Server>> {
         let authority = Authority::load_or_create(&opts.state_dir.join("tls"))?;
+        let durable: Durable = match std::fs::read(opts.state_dir.join("jobs.json")) {
+            Ok(b) => serde_json::from_slice(&b).map_err(Error::protocol)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Durable::default(),
+            Err(e) => return Err(e.into()),
+        };
+        if !durable.jobs.is_empty() {
+            tracing::info!(jobs = durable.jobs.len(), "reloaded unfinished jobs");
+        }
         Ok(Arc::new(Server {
             registry: Registry::at(&opts.state_dir),
             opts,
             authority,
             projects: Default::default(),
             nodes: Mutex::default(),
-            jobs: Mutex::default(),
-            generation: AtomicU64::new(1),
+            jobs: Mutex::new(durable.jobs),
+            generation: AtomicU64::new(durable.generation.max(1)),
             next_node: AtomicU64::new(1),
+            rejoin_until: std::time::Instant::now() + rejoin_grace(),
         }))
+    }
+
+    /// Write the unfinished jobs and the generation counter (atomic rename).
+    fn save(&self) -> Result<()> {
+        let durable = Durable {
+            generation: self.generation.load(Ordering::SeqCst),
+            jobs: self.jobs.lock().unwrap().clone(),
+        };
+        let path = self.opts.state_dir.join("jobs.json");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&durable).map_err(Error::protocol)?)?;
+        std::fs::rename(tmp, path)?;
+        Ok(())
     }
 
     /// The PEM of the cluster authority (clients and nodes trust it).
@@ -273,6 +380,11 @@ impl Server {
         listener.serve(self.hello(), move |conn, hello| {
             let me = me.clone();
             async move { me.connection(conn, hello).await }
+        });
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until(me.rejoin_until.into()).await;
+            me.lease_waiting().await;
         });
         Ok(addr)
     }
@@ -342,6 +454,14 @@ impl Server {
             )
             .await?,
         );
+        let requested =
+            match std::env::var("FG_PARTITIONS") {
+                Ok(v) => Some(v.parse().map_err(|_| {
+                    Error::Definition(format!("FG_PARTITIONS={v:?} is not a number"))
+                })?),
+                Err(_) => None,
+            };
+        host.catalog.partitions(requested).await?;
         projects.insert(name.to_string(), host.clone());
         Ok(host)
     }
@@ -500,11 +620,44 @@ impl Server {
             ),
             _ => (j.labels, j.policy),
         };
-        let id = format!(
-            "node-{}-{}",
-            j.host,
-            self.next_node.fetch_add(1, Ordering::Relaxed)
-        );
+        // A node runtime rejoining after a coordinator restart keeps its id, and the jobs it
+        // still runs stay its own under their generation (lease clocks paused meanwhile).
+        let previous = args["node"]
+            .as_str()
+            .filter(|id| !self.nodes.lock().unwrap().contains_key(*id))
+            .map(str::to_string);
+        let id = previous.clone().unwrap_or_else(|| {
+            format!(
+                "node-{}-{}",
+                j.host,
+                self.next_node.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+        if previous.is_some() {
+            let running: Vec<(String, u64)> =
+                serde_json::from_value(args["jobs"].clone()).unwrap_or_default();
+            let mut adopted = Vec::new();
+            {
+                let mut jobs = self.jobs.lock().unwrap();
+                for (job, generation) in running {
+                    if let Some(e) = jobs.get_mut(&job)
+                        && e.generation == generation
+                        && e.home.is_none()
+                    {
+                        tracing::info!(%job, node = %id, generation, "adopted after rejoin");
+                        e.home = Some(id.clone());
+                        adopted.push((e.project.clone(), e.plan.clone()));
+                    }
+                }
+            }
+            for (project, plan) in adopted {
+                self.project(&project)
+                    .await?
+                    .coordinator
+                    .adopt(&plan)
+                    .await?;
+            }
+        }
         let identity = self
             .authority
             .issue(&id, &local_names(std::slice::from_ref(&j.host)))?;
@@ -550,23 +703,85 @@ impl Server {
             nodes.insert(node.to_string(), Arc::new(updated));
         }
         self.lease_waiting().await;
+        // A node runtime that joins takes part in the partitioned jobs under way.
+        let chunked: Vec<String> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, j)| {
+                j.chunks
+                    .as_ref()
+                    .is_some_and(|c| c.failed.is_none() && !c.cancelled)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for job in chunked {
+            if let Err(e) = self.join_chunked(&job, node).await {
+                tracing::warn!(%job, %node, "cannot add node to partitioned job: {e}");
+            }
+        }
         Ok(())
+    }
+
+    /// Send one node runtime the lease of a partitioned job.
+    async fn join_chunked(&self, job: &str, node: &str) -> Result<()> {
+        let Some((project, plan, generation)) = self
+            .jobs
+            .lock()
+            .unwrap()
+            .get(job)
+            .map(|j| (j.project.clone(), j.plan.clone(), j.generation))
+        else {
+            return Ok(());
+        };
+        let host = self.project(&project).await?;
+        let nodes = self.ready_nodes(&project);
+        let Some(n) = nodes.iter().find(|n| n.id == node) else {
+            return Ok(());
+        };
+        let placement = self.place(&plan, n, &nodes)?;
+        let credentials = host.store.dataset_options().await?;
+        n.peer
+            .send_message(Message::Lease {
+                project,
+                credentials,
+                store: host.store.uri().to_string(),
+                catalog: host.catalog_url.clone(),
+                home: n.id.clone(),
+                placement,
+                plan: Box::new(plan),
+                generation,
+                chunked: true,
+            })
+            .await
     }
 
     async fn node_left(&self, node: &str) {
         self.nodes.lock().unwrap().remove(node);
         tracing::warn!(%node, "node left; re-leasing its jobs");
-        let affected: Vec<String> = self
-            .jobs
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .filter(|(_, j)| j.home.as_deref() == Some(node))
-            .map(|(id, j)| {
-                j.home = None;
-                id.clone()
-            })
-            .collect();
+        let affected: Vec<String> = {
+            let mut jobs = self.jobs.lock().unwrap();
+            // Partition leases of the lost node go back to the queue, under new generations
+            // when they are handed out again.
+            for j in jobs.values_mut() {
+                if let Some(c) = j.chunks.as_mut() {
+                    let (lost, kept): (Vec<_>, Vec<_>) =
+                        c.running.drain(..).partition(|l| l.node == node);
+                    c.running = kept;
+                    for l in lost.into_iter().rev() {
+                        c.queue.push_front(l.range);
+                    }
+                }
+            }
+            jobs.iter_mut()
+                .filter(|(_, j)| j.chunks.is_none() && j.home.as_deref() == Some(node))
+                .map(|(id, j)| {
+                    j.home = None;
+                    id.clone()
+                })
+                .collect()
+        };
         if !affected.is_empty() {
             self.lease_waiting().await;
         }
@@ -580,6 +795,7 @@ impl Server {
             .unwrap()
             .iter()
             .filter(|(_, j)| j.home.is_none())
+            .filter(|(_, j)| j.generation == 0 || std::time::Instant::now() >= self.rejoin_until)
             .map(|(id, _)| id.clone())
             .collect();
         for id in waiting {
@@ -761,6 +977,13 @@ impl Server {
             (j.project.clone(), j.plan.clone())
         };
         let host = self.project(&project).await?;
+        host.coordinator.adopt(&plan).await?;
+        let nodes = self.ready_nodes(&project);
+        if nodes.len() > 1 && partitionable(&plan) {
+            return self
+                .lease_chunked(job_id, &project, &host, plan, nodes)
+                .await;
+        }
         let (home, placement) = self.plan_placement(&project, &plan)?;
         let credentials = host.store.dataset_options().await?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
@@ -768,6 +991,7 @@ impl Server {
             j.home = Some(home.id.clone());
             j.generation = generation;
         }
+        self.save()?;
         let lease = Message::Lease {
             project: project.clone(),
             store: host.store.uri().to_string(),
@@ -777,6 +1001,7 @@ impl Server {
             plan: Box::new(plan),
             generation,
             credentials,
+            chunked: false,
         };
         let mut targets: Vec<String> = placement.iter().map(|p| p.node.clone()).collect();
         targets.push(home.id.clone());
@@ -795,15 +1020,224 @@ impl Server {
         Ok(())
     }
 
+    /// Lease a partitionable job to every ready node runtime: each runs the partition
+    /// leases it asks for with `next_chunk`, each with workers of its own placement.
+    async fn lease_chunked(
+        &self,
+        job_id: &str,
+        project: &str,
+        host: &ProjectHost,
+        plan: JobPlan,
+        nodes: Vec<Arc<NodeEntry>>,
+    ) -> Result<()> {
+        let count = host.catalog.partitions(None).await?;
+        let ranges = PartitionRange::split(count, LEASES_PER_NODE * nodes.len() as u32);
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+            j.home = Some(nodes[0].id.clone());
+            j.generation = generation;
+            j.chunks = Some(Chunks {
+                left: ranges.len(),
+                queue: ranges.into(),
+                ..Default::default()
+            });
+        }
+        self.save()?;
+        let credentials = host.store.dataset_options().await?;
+        for n in &nodes {
+            let placement = self.place(&plan, n, &nodes)?;
+            n.peer
+                .send_message(Message::Lease {
+                    project: project.to_string(),
+                    credentials: credentials.clone(),
+                    store: host.store.uri().to_string(),
+                    catalog: host.catalog_url.clone(),
+                    home: n.id.clone(),
+                    placement,
+                    plan: Box::new(plan.clone()),
+                    generation,
+                    chunked: true,
+                })
+                .await?;
+        }
+        tracing::info!(job = %job_id, nodes = nodes.len(), generation, "leased by partition");
+        Ok(())
+    }
+
+    /// The next partition lease for `node`: from the queue, else the oldest lease running
+    /// longer than the hand-off time on another node, under a new generation (its old
+    /// holder's commits are refused from then on). `Some(None)`: none now, ask again;
+    /// `None`: the job is over for this node.
+    async fn next_chunk(
+        &self,
+        job: &str,
+        node: &str,
+    ) -> Result<Option<Option<(PartitionRange, u64)>>> {
+        let (project, issued, moved) = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let Some(j) = jobs.get_mut(job) else {
+                return Ok(None);
+            };
+            let project = j.project.clone();
+            let Some(c) = j.chunks.as_mut() else {
+                return Ok(None);
+            };
+            if c.failed.is_some() || c.cancelled {
+                return Ok(None);
+            }
+            let mut moved = None;
+            let range = match c.queue.pop_front() {
+                Some(r) => r,
+                None => {
+                    let after = handoff_after();
+                    let Some(i) = c
+                        .running
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| l.node != node && l.started.elapsed() >= after)
+                        .min_by_key(|(_, l)| l.started)
+                        .map(|(i, _)| i)
+                    else {
+                        // Leases still run elsewhere: ask again later, one may come back.
+                        return Ok(Some(None));
+                    };
+                    let old = c.running.remove(i);
+                    let r = old.range;
+                    moved = Some(old);
+                    r
+                }
+            };
+            let generation = self.generation.fetch_add(1, Ordering::SeqCst);
+            c.running.push(ChunkLease {
+                range,
+                node: node.to_string(),
+                generation,
+                started: std::time::Instant::now(),
+            });
+            (project, (range, generation), moved)
+        };
+        let host = self.project(&project).await?;
+        if let Some(old) = moved {
+            tracing::info!(%job, from = %old.node, to = %node, lo = old.range.lo, "partition lease handed off");
+            host.catalog
+                .record_lease(
+                    job,
+                    old.generation,
+                    old.range.lo,
+                    old.range.hi,
+                    &old.node,
+                    "moved",
+                )
+                .await?;
+        }
+        let (r, g) = issued;
+        host.catalog
+            .record_lease(job, g, r.lo, r.hi, node, "running")
+            .await?;
+        self.save()?;
+        Ok(Some(Some(issued)))
+    }
+
+    /// A node runtime finished a partition lease. The job ends when every lease is done,
+    /// one failed, or it was cancelled and nothing runs any more.
+    async fn chunk_done(
+        &self,
+        job: &str,
+        generation: u64,
+        status: &str,
+        error: Option<String>,
+    ) -> Result<()> {
+        let (project, lease, outcome) = {
+            let mut jobs = self.jobs.lock().unwrap();
+            let Some(j) = jobs.get_mut(job) else {
+                return Ok(());
+            };
+            let project = j.project.clone();
+            let Some(c) = j.chunks.as_mut() else {
+                return Ok(());
+            };
+            let Some(i) = c.running.iter().position(|l| l.generation == generation) else {
+                // A lease that moved meanwhile: its holder's result does not count.
+                return Ok(());
+            };
+            let lease = c.running.remove(i);
+            match status {
+                "succeeded" => c.left -= 1,
+                "cancelled" => c.cancelled = true,
+                _ => {
+                    c.failed
+                        .get_or_insert_with(|| error.clone().unwrap_or_default());
+                }
+            }
+            let over = c.left == 0 || ((c.failed.is_some() || c.cancelled) && c.running.is_empty());
+            let outcome = over.then(|| {
+                if let Some(e) = &c.failed {
+                    JobOutcome::Failed(e.clone())
+                } else if c.cancelled {
+                    JobOutcome::Cancelled
+                } else {
+                    JobOutcome::Succeeded
+                }
+            });
+            if outcome.is_some() {
+                jobs.remove(job);
+            }
+            (project, lease, outcome)
+        };
+        let host = self.project(&project).await?;
+        let state = if status == "succeeded" {
+            "done"
+        } else {
+            status
+        };
+        host.catalog
+            .record_lease(
+                job,
+                generation,
+                lease.range.lo,
+                lease.range.hi,
+                &lease.node,
+                state,
+            )
+            .await?;
+        if let Some(outcome) = outcome {
+            self.save()?;
+            host.finish(job, outcome).await?;
+            self.job_done(job).await;
+        }
+        Ok(())
+    }
+
+    /// Tell every node runtime a job ended.
+    async fn job_done(&self, job: &str) {
+        let done = Message::Request {
+            seq: 0,
+            method: "job_done".into(),
+            args: json!({"job": job}),
+        };
+        let nodes: Vec<Arc<NodeEntry>> = self.nodes.lock().unwrap().values().cloned().collect();
+        for n in nodes {
+            let _ = n.peer.send_message(done.clone()).await;
+        }
+    }
+
     fn check_generation(&self, project: &str, job: &str, generation: u64) -> Result<()> {
         match self.jobs.lock().unwrap().get(job) {
             Some(j) if j.project != project => Err(Error::PermissionDenied(format!(
                 "job {job} is not in project {project:?}"
             ))),
-            Some(j) if j.generation != generation => Err(Error::PermissionDenied(format!(
-                "stale lease generation {generation} for {job} (current {})",
-                j.generation
-            ))),
+            Some(j)
+                if j.generation != generation
+                    && !j
+                        .chunks
+                        .as_ref()
+                        .is_some_and(|c| c.running.iter().any(|l| l.generation == generation)) =>
+            {
+                Err(Error::PermissionDenied(format!(
+                    "stale lease generation {generation} for {job} (current {})",
+                    j.generation
+                )))
+            }
             _ => Ok(()),
         }
     }
@@ -832,6 +1266,48 @@ impl Server {
                 )?;
                 let host = self.project(project()?).await?;
                 Ok(json!(host.coordinator.committed(record).await?))
+            }
+            "log" => {
+                let host = self.project(project()?).await?;
+                let project = project()?;
+                let results = host
+                    .compact_log(arg_str(args, "path")?, |job, generation| {
+                        if !self.jobs.lock().unwrap().contains_key(job) {
+                            return Err(Error::PermissionDenied(format!(
+                                "lease generation {generation} of {job}: the job has ended"
+                            )));
+                        }
+                        self.check_generation(project, job, generation)
+                    })
+                    .await?;
+                let entries: Vec<Value> = results
+                    .into_iter()
+                    .map(|r| match r {
+                        Ok(v) => json!({"version": v}),
+                        Err(e) => json!({"error": e}),
+                    })
+                    .collect();
+                Ok(json!({"entries": entries}))
+            }
+            "next_chunk" => {
+                let next = self
+                    .next_chunk(arg_str(args, "job")?, arg_str(args, "node")?)
+                    .await?;
+                Ok(match next {
+                    Some(Some((r, g))) => json!({"range": r, "generation": g}),
+                    Some(None) => json!({"wait": true}),
+                    None => Value::Null,
+                })
+            }
+            "chunk_done" => {
+                self.chunk_done(
+                    arg_str(args, "job")?,
+                    args["generation"].as_u64().unwrap_or(0),
+                    arg_str(args, "status")?,
+                    args["error"].as_str().map(str::to_string),
+                )
+                .await?;
+                Ok(Value::Null)
             }
             "find_call" => {
                 let host = self.project(project()?).await?;
@@ -870,16 +1346,9 @@ impl Server {
                     _ => JobOutcome::Failed(args["error"].as_str().unwrap_or("").to_string()),
                 };
                 self.jobs.lock().unwrap().remove(job);
+                self.save()?;
                 host.finish(job, outcome).await?;
-                // Nodes that host the job's workers learn it ended.
-                let done = Message::Request {
-                    seq: 0,
-                    method: "job_done".into(),
-                    args: json!({"job": job}),
-                };
-                for n in self.project_nodes(project()?) {
-                    let _ = n.peer.send_message(done.clone()).await;
-                }
+                self.job_done(job).await;
                 Ok(Value::Null)
             }
             "worker" => {
@@ -992,6 +1461,18 @@ impl Server {
                 let job = arg_str(&args, "job")?;
                 host.own_job(job).await?;
                 host.cancel(job);
+                // A partitioned job with no lease running ends now; else when they stop.
+                let idle = self.jobs.lock().unwrap().get_mut(job).and_then(|j| {
+                    let c = j.chunks.as_mut()?;
+                    c.cancelled = true;
+                    Some(c.running.is_empty())
+                });
+                if idle == Some(true) {
+                    self.jobs.lock().unwrap().remove(job);
+                    self.save()?;
+                    host.finish(job, JobOutcome::Cancelled).await?;
+                    self.job_done(job).await;
+                }
                 for n in self.project_nodes(project) {
                     let _ = n
                         .peer
@@ -1134,6 +1615,7 @@ impl Server {
             calls: Default::default(),
             loops: Default::default(),
             code: None,
+            partition: None,
         };
         self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;
@@ -1145,10 +1627,12 @@ impl Server {
                 plan,
                 generation: 0,
                 home: None,
+                chunks: None,
             },
         );
         if let Err(e) = self.lease(&id).await {
             self.jobs.lock().unwrap().remove(&id);
+            self.save()?;
             host.finish(&id, JobOutcome::Failed(e.to_string())).await?;
             return Err(e);
         }

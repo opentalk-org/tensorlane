@@ -1,0 +1,250 @@
+"""Scale-out on a local cluster (design §7): several `fg node` processes with distinct host
+ids share one store; per-row work is split by partition, commits go through per-machine
+commit logs, and the coordinator fences stale lease holders."""
+
+import json
+import os
+import signal
+import sqlite3
+import time
+
+import pytest
+
+import fieldgraph as fg
+from conftest import Cluster, rows, wait_for
+from fieldgraph import _native
+
+
+def partition_of(root: str, count: int = 1024) -> int:
+    h = bytes.fromhex(_native.hash_bytes(root.encode()))
+    return int.from_bytes(h[:8], "little") % 65536 % count
+
+
+def catalog(c, p):
+    return sqlite3.connect(c.tmp / "store" / p.name / "_catalog.sqlite")
+
+
+@pytest.fixture
+def counter(tmp_path):
+    path = tmp_path / "ec.jsonl"
+    path.touch()
+
+    def read():
+        return [json.loads(ln) for ln in path.read_text().splitlines()]
+
+    read.path = str(path)
+    return read
+
+
+def ops(module, ec, slow_host="", delay=0.0):
+    return module(
+        f"""
+        import json, os, time
+        from typing import Iterator
+
+        def note(what, x):
+            with open({ec!r}, "a") as f:
+                f.write(json.dumps({{"op": what, "x": x, "host": os.environ.get("FG_HOST_ID"),
+                                    "t": time.time()}}) + "\\n")
+
+        def double(x: int) -> int:
+            note("double", x)
+            if os.environ.get("FG_HOST_ID") == {slow_host!r}:
+                time.sleep({delay})
+            return 2 * x
+
+        def parts(text: str) -> Iterator[dict]:
+            note("parts", text)
+            for i, w in enumerate(text.split()):
+                yield {{"w": w, "n": i}}
+
+        def length(w: str) -> int:
+            return len(w)
+        """
+    )
+
+
+def pipeline(p, m, n):
+    t = p.table("nums", [{"id": f"r{i}", "x": i, "text": f"a{i} bb{i}"} for i in range(n)])
+    t["d"] = fg.op(m.double)(t.x)
+    words = p.table("words", fg.op(m.parts, key=None)(t.text))
+    words["len"] = fg.op(m.length)(words.w)
+    return t, words
+
+
+def test_per_row_work_splits_by_partition_across_nodes(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h)
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t, words = pipeline(p, m, 600)
+        job = p.run(t.d, words, words.len).wait(180)
+        assert job.status == "succeeded", job._error
+        ec = counter()
+        doubled = [e for e in ec if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(600)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b", "c"}
+        leases = (
+            catalog(c, p)
+            .execute("SELECT lo, hi, node, status FROM leases WHERE job = ? AND status = 'done'", [job.id])
+            .fetchall()
+        )
+        assert sorted((lo, hi) for lo, hi, _, _ in leases)[0][0] == 0
+        assert sum(hi - lo for lo, hi, _, _ in leases) == 1024
+        host_of = {node: node.split("-")[1] for _, _, node, _ in leases}
+        for e in doubled:
+            part = partition_of(f"r{e['x']}")
+            (node,) = [n for lo, hi, n, _ in leases if lo <= part < hi]
+            assert host_of[node] == e["host"], "a row runs on the node leasing its partition"
+        # 1→N children follow their parent: the split ran where its parent row was leased.
+        for e in (e for e in ec if e["op"] == "parts"):
+            i = int(e["x"].split()[0][1:])
+            assert e["host"] == next(x["host"] for x in doubled if x["x"] == i)
+        got = rows(p, "SELECT _id, d FROM nums")
+        assert len(got) == 600 and all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
+        assert rows(p, "SELECT count(*) AS n FROM words WHERE len > 0")[0]["n"] == 1200
+    finally:
+        c.close()
+
+
+def test_scale_out_gives_what_one_node_gives(tmp_path, monkeypatch, module, counter):
+    results = []
+    for n_nodes in (1, 3):
+        c = Cluster(tmp_path / f"n{n_nodes}")
+        try:
+            for i in range(n_nodes):
+                c.node(f"h{i}")
+            m = ops(module, counter.path)
+            p = c.project(monkeypatch)
+            t, words = pipeline(p, m, 300)
+            assert p.run(t.d, words, words.len).wait(180).status == "succeeded"
+            results.append(
+                (
+                    rows(p, "SELECT _id, _pos, x, d FROM nums ORDER BY _id"),
+                    rows(p, "SELECT _id, _pos, _parent, w, len FROM words ORDER BY _id"),
+                    sorted((r["name"], r["op_key"]) for r in rows(p, "SELECT name, op_key FROM fg.ops")),
+                )
+            )
+        finally:
+            c.close()
+    assert results[0] == results[1]
+
+
+def test_partition_count_is_fixed_per_project(tmp_path, monkeypatch):
+    c = Cluster(tmp_path, FG_PARTITIONS="256")
+    try:
+        c.node("a")
+        p = c.project(monkeypatch)
+        p.table("t", [{"id": "a", "x": 1}])
+        conn = catalog(c, p)
+        assert conn.execute("SELECT value FROM counters WHERE name = 'partitions'").fetchone() == (256,)
+        c.kill_server()
+        c.base["FG_PARTITIONS"] = "512"
+        c.start_server()
+        with pytest.raises(Exception, match="partition count is fixed"):
+            fg.project(p.name, cluster=c.address).table("t", [{"id": "a", "x": 1}])
+    finally:
+        c.close()
+
+
+def test_a_slow_node_hands_off_its_partitions(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_HANDOFF_MS="1500")
+    try:
+        for h in ("fast1", "fast2", "slow"):
+            c.node(h)
+        m = ops(module, counter.path, slow_host="slow", delay=0.05)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(1200)])
+        t["d"] = fg.op(m.double)(t.x)
+        start = time.monotonic()
+        job = p.run(t.d).wait(300)
+        took = time.monotonic() - start
+        assert job.status == "succeeded", job._error
+        moved = (
+            catalog(c, p)
+            .execute("SELECT node FROM leases WHERE job = ? AND status = 'moved'", [job.id])
+            .fetchall()
+        )
+        assert moved and all("slow" in n for (n,) in moved)
+        got = rows(p, "SELECT _id, d FROM nums")
+        assert len(got) == 1200 and all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
+        # Without hand-off the slow node's share (~100 rows per lease at 50 ms) would take
+        # at least 4 leases x 5 s.
+        assert took < 20, took
+    finally:
+        c.close()
+
+
+def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_HANDOFF_MS="1500", FG_COMMIT_INTERVAL_MS="200")
+    try:
+        c.node("a")
+        # b holds what it computed until its lease ends, so it has commits to make late.
+        stopped = c.node("b", FG_COMMIT_INTERVAL_MS="600000", FG_WORKER_IDLE_MS="600000")
+        m = ops(module, counter.path, slow_host="b", delay=0.02)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(800)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d)
+        wait_for(lambda: any(e["host"] == "b" for e in counter()), what="node b to start a lease")
+        os.killpg(stopped.p.pid, signal.SIGSTOP)
+        try:
+            assert job.wait(120).status == "succeeded", job._error
+        finally:
+            os.killpg(stopped.p.pid, signal.SIGCONT)
+        conn = catalog(c, p)
+        wait_for(
+            lambda: (
+                conn.execute(
+                    "SELECT count(*) FROM logs WHERE node LIKE 'node-b-%' AND rejected > 0"
+                ).fetchone()[0]
+                > 0
+            ),
+            what="node b's late log to be refused",
+        )
+        got = rows(p, "SELECT _id, d FROM nums")
+        assert len(got) == 800 and len({r["_id"] for r in got}) == 800
+        assert all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
+        registered = {path for (path,) in conn.execute("SELECT path FROM logs")}
+        on_disk = {
+            str(f.relative_to(c.tmp / "store" / p.name))
+            for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog")
+        }
+        assert registered <= on_disk
+    finally:
+        c.close()
+
+
+def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="1000")
+    try:
+        c.node("a")
+        c.node("b")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        slow = module(
+            """
+            import time
+            def tick(x: int) -> int:
+                time.sleep(0.01)
+                return x
+            """
+        )
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(600)])
+        t["d"] = fg.op(m.double)(t.x)
+        t["e"] = fg.op(slow.tick)(t.x)
+        start = time.monotonic()
+        assert p.run(t.d, t.e).wait(180).status == "succeeded"
+        seconds = time.monotonic() - start
+        logs = c.tmp / "store" / p.name / "logs"
+        per_node = {d.name: len(list(d.glob("*.fglog"))) for d in logs.iterdir()}
+        assert set(per_node) and all(n >= 1 for n in per_node.values())
+        # One log per interval while committing, plus the logs ending each partition lease.
+        leases = catalog(c, p).execute("SELECT count(*) FROM leases WHERE status = 'done'").fetchone()[0]
+        for node, n in per_node.items():
+            assert n <= seconds / 1.0 + 2 * leases + 2, (node, n, seconds, leases)
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 600
+    finally:
+        c.close()

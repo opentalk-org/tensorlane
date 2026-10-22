@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use fg_auth::Policy;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
-use fg_core::{Config, Error, Result};
+use fg_core::{Config, Error, PartitionRange, Result};
 use fg_execution::{LogLine, NodeRuntime, StreamFeed};
 use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, policy_rejects, worker_specs};
 use fg_protocol::{
@@ -27,6 +27,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
+use crate::commit_log::{JobLog, NodeLog};
 use crate::launch::{Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_pod};
 use crate::pool::JobPool;
 use crate::{bundle, env};
@@ -113,13 +114,14 @@ struct ProjectNode {
     tables: Arc<Tables>,
     sql: Arc<SqlEngine>,
     store: Store,
+    log: Arc<NodeLog>,
 }
 
 pub struct NodeHost {
     pub(crate) opts: NodeOptions,
     pub(crate) id: String,
     identity: Identity,
-    pub(crate) coord: Arc<Peer>,
+    pub(crate) coord: Arc<CoordLink>,
     socket: PathBuf,
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
     pub(crate) procs: Mutex<BTreeMap<String, Arc<Proc>>>,
@@ -133,6 +135,47 @@ pub struct NodeHost {
 }
 
 type Relayed = (Arc<Proc>, u64);
+
+/// The connection to the coordinator. While the coordinator is down, calls wait for the
+/// node runtime to reconnect instead of failing: leased work goes on, and lease clocks
+/// pause (design §7, coordinator outage).
+pub(crate) struct CoordLink {
+    peer: Mutex<Arc<Peer>>,
+    replaced: Notify,
+}
+
+impl CoordLink {
+    fn current(&self) -> Arc<Peer> {
+        self.peer.lock().unwrap().clone()
+    }
+
+    fn replace(&self, peer: Arc<Peer>) {
+        *self.peer.lock().unwrap() = peer;
+        self.replaced.notify_waiters();
+    }
+
+    async fn reconnected(&self, old: &Arc<Peer>) {
+        loop {
+            let wake = self.replaced.notified();
+            if !Arc::ptr_eq(&self.current(), old) {
+                return;
+            }
+            wake.await;
+        }
+    }
+
+    /// A request to the coordinator; retried on the next connection when this one drops.
+    /// Every coordinator call is idempotent (records are upserts, commits keyed by version).
+    pub(crate) async fn call(&self, method: &str, args: Value) -> Result<Value> {
+        loop {
+            let peer = self.current();
+            match peer.call(method, args.clone()).await {
+                Err(_) if peer.is_closed() => self.reconnected(&peer).await,
+                r => return r,
+            }
+        }
+    }
+}
 
 fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
     Message::Hello {
@@ -153,6 +196,31 @@ fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
 
 /// Paths a worker in a uv env appends to `sys.path` to find the `fieldgraph` package and
 /// its runtime dependencies from the node's own Python (the env's packages come first).
+/// Dial the coordinator and join; a rejoin names the node's id and the jobs it runs.
+async fn join_coordinator(
+    opts: &NodeOptions,
+    node: Option<&str>,
+    jobs: Vec<(String, u64)>,
+) -> Result<(Arc<Peer>, tokio::sync::mpsc::Receiver<Frame>, Value)> {
+    let tls = client_config(&opts.ca_pem, saved_identity(&opts.run_dir).as_ref())?;
+    let (conn, coord_hello) = dial(&opts.coordinator, hello(opts, "node", None), Some(tls)).await?;
+    let (coord, incoming) = Peer::start(conn, coord_hello);
+    let joined = coord
+        .call(
+            "join",
+            json!({
+                "host": opts.host,
+                "labels": opts.labels,
+                "resources": opts.resources,
+                "policy": opts.policy,
+                "node": node,
+                "jobs": jobs,
+            }),
+        )
+        .await?;
+    Ok((coord, incoming, joined))
+}
+
 fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
     let out = std::process::Command::new(python)
         .args([
@@ -200,7 +268,7 @@ fn save_identity(run_dir: &Path, id: &Identity) -> Result<()> {
 /// Credentials of a client-owned store on a node: first the lease's, then fresh ones from
 /// the coordinator (`store_credentials`) shortly before they expire.
 struct LeasedCredentials {
-    coord: Arc<Peer>,
+    coord: Arc<CoordLink>,
     project: String,
     first: Mutex<Option<StoreOptions>>,
 }
@@ -231,21 +299,7 @@ impl NodeHost {
     pub async fn run(opts: NodeOptions) -> Result<()> {
         let overlay = overlay_paths(&opts.python)?;
         std::fs::create_dir_all(&opts.run_dir)?;
-        let tls = client_config(&opts.ca_pem, saved_identity(&opts.run_dir).as_ref())?;
-        let (conn, coord_hello) =
-            dial(&opts.coordinator, hello(&opts, "node", None), Some(tls)).await?;
-        let (coord, mut incoming) = Peer::start(conn, coord_hello);
-        let joined = coord
-            .call(
-                "join",
-                json!({
-                    "host": opts.host,
-                    "labels": opts.labels,
-                    "resources": opts.resources,
-                    "policy": opts.policy,
-                }),
-            )
-            .await?;
+        let (coord, mut incoming, joined) = join_coordinator(&opts, None, vec![]).await?;
         let id = joined["node"].as_str().unwrap_or_default().to_string();
         let identity = identity_from(&joined)?;
         save_identity(&opts.run_dir, &identity)?;
@@ -255,7 +309,10 @@ impl NodeHost {
         let node = Arc::new(NodeHost {
             id,
             identity,
-            coord,
+            coord: Arc::new(CoordLink {
+                peer: Mutex::new(coord),
+                replaced: Notify::new(),
+            }),
             socket: socket.clone(),
             projects: Default::default(),
             procs: Mutex::default(),
@@ -299,7 +356,90 @@ impl NodeHost {
             labels.join(",")
         );
 
-        while let Some(frame) = incoming.recv().await {
+        loop {
+            while let Some(frame) = incoming.recv().await {
+                node.clone().handle_coordinator(frame).await;
+            }
+            // The coordinator went away: keep running leased work and rejoin when it is back.
+            tracing::warn!("coordinator connection lost; reconnecting");
+            incoming = node.rejoin(&addr).await;
+        }
+    }
+
+    /// Dial the coordinator until it answers, rejoin under this node's id with the jobs it
+    /// runs, and swap the connection in.
+    async fn rejoin(&self, addr: &str) -> tokio::sync::mpsc::Receiver<Frame> {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let jobs: Vec<(String, u64)> = self
+                .jobs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(id, j)| (id.clone(), j.generation.load(Ordering::SeqCst)))
+                .collect();
+            match join_coordinator(&self.opts, Some(&self.id), jobs).await {
+                Ok((peer, incoming, _)) => {
+                    match peer
+                        .call("ready", json!({"node": self.id, "listen": addr}))
+                        .await
+                    {
+                        Ok(_) => {
+                            self.coord.replace(peer);
+                            tracing::info!(node = %self.id, "rejoined the coordinator");
+                            if let Err(e) = self.catch_up_edits().await {
+                                tracing::warn!("catching up live tables after rejoin: {e}");
+                            }
+                            return incoming;
+                        }
+                        Err(e) => tracing::warn!("rejoining: {e}"),
+                    }
+                }
+                Err(e) => tracing::debug!("coordinator not back yet: {e}"),
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(2));
+        }
+    }
+
+    /// Edits of live tables made while the coordinator could not forward them: the
+    /// difference between the version each running job last saw and the store's latest.
+    async fn catch_up_edits(&self) -> Result<()> {
+        let live: Vec<(String, String)> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .flat_map(|j| {
+                j.plan
+                    .live_tables
+                    .iter()
+                    .map(|t| (j.project.clone(), t.clone()))
+            })
+            .collect();
+        for (project, table) in live {
+            let Some(pn) = self.projects.lock().await.get(&project).cloned() else {
+                continue;
+            };
+            let seen = *pn.tables.subscribe(&table).borrow();
+            let Some(latest) = pn.tables.latest_version(&table).await? else {
+                continue;
+            };
+            if latest <= seen || seen == 0 {
+                continue;
+            }
+            let old = pn.tables.at(&table, seen).await?;
+            let new = pn.tables.at(&table, latest).await?;
+            let diff = fg_tables::diff_versions(&old, &new, fg_cache::hash_row_values).await?;
+            pn.tables
+                .record_edit(&table, latest, diff.changed, diff.deleted);
+        }
+        Ok(())
+    }
+
+    async fn handle_coordinator(self: Arc<Self>, frame: Frame) {
+        let node = self;
+        {
             match frame.message {
                 Message::Lease {
                     project,
@@ -310,22 +450,21 @@ impl NodeHost {
                     plan,
                     generation,
                     credentials,
+                    chunked,
                 } => {
                     let me = node.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = me
-                            .clone()
-                            .lease(
-                                project,
-                                (store, credentials),
-                                catalog,
-                                home,
-                                placement,
-                                *plan,
-                                generation,
-                            )
-                            .await
-                        {
+                        let lease = Leased {
+                            project,
+                            store,
+                            credentials,
+                            catalog,
+                            home,
+                            placement,
+                            generation,
+                            chunked,
+                        };
+                        if let Err(e) = me.clone().lease(lease, *plan).await {
                             tracing::error!("lease failed: {e}");
                         }
                     });
@@ -355,8 +494,6 @@ impl NodeHost {
                 _ => {}
             }
         }
-        node.stop_all();
-        Err(Error::Protocol("the coordinator went away".into()))
     }
 
     async fn project(
@@ -381,22 +518,36 @@ impl NodeHost {
         let cat = Catalog::open(catalog, name, store.uri()).await?;
         let tables = Arc::new(Tables::new(store.clone()));
         let sql = Arc::new(SqlEngine::new(tables.clone(), cat));
-        let p = Arc::new(ProjectNode { tables, sql, store });
+        let log = NodeLog::start(
+            name.to_string(),
+            self.id.clone(),
+            store.clone(),
+            self.coord.clone(),
+            self.opts.config.commit_interval,
+            self.opts.config.commit_bytes,
+        );
+        let p = Arc::new(ProjectNode {
+            tables,
+            sql,
+            store,
+            log,
+        });
         projects.insert(name.to_string(), p.clone());
         Ok(p)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn lease(
-        self: Arc<Self>,
-        project: String,
-        store: (String, Option<StoreOptions>),
-        catalog: String,
-        home: String,
-        placement: Vec<Placement>,
-        plan: JobPlan,
-        generation: u64,
-    ) -> Result<()> {
+    async fn lease(self: Arc<Self>, lease: Leased, plan: JobPlan) -> Result<()> {
+        let Leased {
+            project,
+            store,
+            credentials,
+            catalog,
+            home,
+            placement,
+            generation,
+            chunked,
+        } = lease;
+        let store = (store, credentials);
         let job_id = plan.job_id.clone();
         if let Some(j) = self.jobs.lock().unwrap().get(&job_id) {
             j.generation.store(generation, Ordering::SeqCst);
@@ -475,22 +626,69 @@ impl NodeHost {
             job: job.clone(),
             progress,
         });
-        let runtime = NodeRuntime {
+        let runtime = |partitions: Option<PartitionRange>, lease: Option<u64>| NodeRuntime {
             tables: pn.tables.clone(),
             sql: pn.sql.clone(),
             workers: Arc::new(JobPool::new(self.clone(), job.clone())),
             config: self.opts.config.clone(),
+            log: Some(Arc::new(JobLog {
+                log: pn.log.clone(),
+                job: job.clone(),
+                partitions,
+                generation: lease,
+            })),
         };
-        let r = runtime.run(plan, control).await;
+        if chunked {
+            // Partition leases, one at a time, until the coordinator has none left for us.
+            loop {
+                let next = self
+                    .coord
+                    .call(
+                        "next_chunk",
+                        json!({"project": project, "job": job_id, "node": self.id}),
+                    )
+                    .await?;
+                if next.is_null() || job.cancelled.load(Ordering::SeqCst) {
+                    break;
+                }
+                if next["wait"].as_bool() == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                let range: PartitionRange =
+                    serde_json::from_value(next["range"].clone()).map_err(Error::protocol)?;
+                let lease = next["generation"].as_u64().unwrap_or(0);
+                let mut part = plan.clone();
+                part.partition = Some(range);
+                let r = runtime(Some(range), Some(lease))
+                    .run(part, control.clone())
+                    .await;
+                let (status, error) = outcome(&r);
+                self.coord
+                    .call(
+                        "chunk_done",
+                        json!({
+                            "project": project,
+                            "job": job_id,
+                            "generation": lease,
+                            "status": status,
+                            "error": error,
+                        }),
+                    )
+                    .await?;
+            }
+            let (done, flushed) = tokio::sync::oneshot::channel();
+            if flush.send(Report::Flush(done)).is_ok() {
+                let _ = flushed.await;
+            }
+            return Ok(());
+        }
+        let r = runtime(None, None).run(plan, control).await;
         let (done, flushed) = tokio::sync::oneshot::channel();
         if flush.send(Report::Flush(done)).is_ok() {
             let _ = flushed.await;
         }
-        let (status, error) = match &r {
-            Ok(()) => ("succeeded", None),
-            Err(Error::Cancelled) => ("cancelled", None),
-            Err(e) => ("failed", Some(e.to_string())),
-        };
+        let (status, error) = outcome(&r);
         self.jobs.lock().unwrap().remove(&job_id);
         self.clone().reap_later(project.clone());
         self.coord
@@ -784,13 +982,6 @@ impl NodeHost {
                 crate::kube::create_pod(&k3s_pod(l, &node, "fieldgraph")).await?;
                 Ok(None)
             }
-        }
-    }
-
-    fn stop_all(&self) {
-        for p in self.procs.lock().unwrap().values() {
-            p.wanted.store(false, Ordering::SeqCst);
-            kill(p.pid.load(Ordering::SeqCst));
         }
     }
 
@@ -1289,6 +1480,27 @@ fn kill(pid: u32) {
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &pid.to_string()])
             .status();
+    }
+}
+
+/// A job's lease as the coordinator sent it.
+struct Leased {
+    project: String,
+    store: String,
+    credentials: Option<StoreOptions>,
+    catalog: String,
+    home: String,
+    placement: Vec<Placement>,
+    generation: u64,
+    chunked: bool,
+}
+
+/// How a run ended, as the coordinator records it.
+fn outcome(r: &Result<()>) -> (&'static str, Option<String>) {
+    match r {
+        Ok(()) => ("succeeded", None),
+        Err(Error::Cancelled) => ("cancelled", None),
+        Err(e) => ("failed", Some(e.to_string())),
     }
 }
 

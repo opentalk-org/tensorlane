@@ -10,7 +10,7 @@ mod stages;
 mod util;
 mod worker;
 
-pub use commit::{CommitSink, Write};
+pub use commit::{CommitLog, CommitSink, Write};
 pub use edge::{EdgeKind, Msg, Receiver, Sender, edge};
 pub use runtime::{Ctx, NodeRuntime};
 pub use stages::source::ipc_bytes;

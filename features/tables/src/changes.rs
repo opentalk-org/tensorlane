@@ -47,6 +47,10 @@ impl ChangeLog {
         deleted: Vec<String>,
     ) {
         self.with(table, |j| {
+            // The same edit can arrive twice (forwarded, and found when catching up).
+            if !j.edits.is_empty() && version <= *j.latest.borrow() {
+                return;
+            }
             j.edits.push_back((version, written, deleted));
             while j.edits.len() > JOURNAL {
                 j.edits.pop_front();

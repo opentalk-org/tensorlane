@@ -1,0 +1,195 @@
+//! The node runtime's per-machine commit log (design §7): every commit of every job of a
+//! project on this machine goes into one log per commit interval, written with one PUT.
+//! The coordinator registers the log under the lease generations its entries carry and
+//! builds their Lance versions; a commit resolves once that is done.
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use fg_core::{Error, PartitionRange, Result};
+use fg_execution::{CommitLog, Write};
+use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
+use fg_store::Store;
+use serde_json::json;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::node::{CoordLink, JobState};
+
+/// How long an urgent commit waits for others to share its log.
+const URGENT_WINDOW: Duration = Duration::from_millis(20);
+
+struct Pending {
+    job: String,
+    generation: u64,
+    partitions: Option<PartitionRange>,
+    table: String,
+    writes: Vec<Write>,
+    urgent: bool,
+    done: oneshot::Sender<Result<Option<u64>>>,
+}
+
+/// The commit log of one project on this machine.
+pub(crate) struct NodeLog {
+    tx: mpsc::UnboundedSender<Pending>,
+}
+
+impl NodeLog {
+    pub fn start(
+        project: String,
+        node: String,
+        store: Store,
+        coord: Arc<CoordLink>,
+        interval: Duration,
+        max_bytes: usize,
+    ) -> Arc<NodeLog> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(run(project, node, store, coord, interval, max_bytes, rx));
+        Arc::new(NodeLog { tx })
+    }
+}
+
+async fn run(
+    project: String,
+    node: String,
+    store: Store,
+    coord: Arc<CoordLink>,
+    interval: Duration,
+    max_bytes: usize,
+    mut rx: mpsc::UnboundedReceiver<Pending>,
+) {
+    let mut seq = fg_catalog::now_micros() as u64;
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        let mut bytes: usize = batch[0].writes.iter().map(Write::bytes).sum();
+        let mut deadline = tokio::time::Instant::now()
+            + if batch[0].urgent {
+                URGENT_WINDOW
+            } else {
+                interval
+            };
+        while bytes < max_bytes {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(p)) => {
+                    bytes += p.writes.iter().map(Write::bytes).sum::<usize>();
+                    if p.urgent {
+                        deadline = deadline.min(tokio::time::Instant::now() + URGENT_WINDOW);
+                    }
+                    batch.push(p);
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        seq = seq.max(fg_catalog::now_micros() as u64);
+        let path = format!("{LOG_DIR}/{node}/{seq:020}.fglog");
+        seq += 1;
+        let results = flush(&project, &node, &store, &coord, &path, seq, &mut batch).await;
+        match results {
+            Ok(per_pending) => {
+                for (p, r) in batch.into_iter().zip(per_pending) {
+                    let _ = p.done.send(r);
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for p in batch {
+                    let _ = p.done.send(Err(Error::Storage(msg.clone())));
+                }
+            }
+        }
+    }
+}
+
+/// Write one log and register it; the result of each pending commit, in order.
+async fn flush(
+    project: &str,
+    node: &str,
+    store: &Store,
+    coord: &CoordLink,
+    path: &str,
+    seq: u64,
+    batch: &mut [Pending],
+) -> Result<Vec<Result<Option<u64>>>> {
+    let mut writes = Vec::new();
+    let mut owner = Vec::new();
+    for (i, p) in batch.iter_mut().enumerate() {
+        for w in std::mem::take(&mut p.writes) {
+            writes.push((
+                LogEntry {
+                    job: p.job.clone(),
+                    generation: p.generation,
+                    table: p.table.clone(),
+                    kind: String::new(),
+                    partitions: p.partitions,
+                    rows: 0,
+                    offset: 0,
+                    len: 0,
+                    predicate: None,
+                },
+                w,
+            ));
+            owner.push(i);
+        }
+    }
+    let footer = LogFooter {
+        format: 1,
+        project: project.to_string(),
+        node: node.to_string(),
+        seq,
+        written: fg_catalog::now_micros(),
+        entries: vec![],
+    };
+    write_log(store, path, footer, writes).await?;
+    let reply = coord
+        .call("log", json!({"project": project, "path": path}))
+        .await?;
+    let entries = reply["entries"]
+        .as_array()
+        .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
+    for (e, &i) in entries.iter().zip(&owner) {
+        if let Some(err) = e["error"].as_str() {
+            out[i] = Err(Error::PermissionDenied(err.to_string()));
+        } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
+            out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
+        }
+    }
+    Ok(out)
+}
+
+/// A job's (or a partition lease's) view of the machine's commit log.
+pub(crate) struct JobLog {
+    pub log: Arc<NodeLog>,
+    pub job: Arc<JobState>,
+    pub partitions: Option<PartitionRange>,
+    /// The lease generation of a partition lease; `None`: the job's.
+    pub generation: Option<u64>,
+}
+
+impl CommitLog for JobLog {
+    fn submit(
+        &self,
+        table: &str,
+        writes: Vec<Write>,
+        urgent: bool,
+    ) -> oneshot::Receiver<Result<Option<u64>>> {
+        let (done, rx) = oneshot::channel();
+        let p = Pending {
+            job: self.job.plan.job_id.clone(),
+            generation: self
+                .generation
+                .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst)),
+            partitions: self.partitions,
+            table: table.to_string(),
+            writes,
+            urgent,
+            done,
+        };
+        if let Err(mpsc::error::SendError(p)) = self.log.tx.send(p) {
+            let _ = p
+                .done
+                .send(Err(Error::Storage("the commit log stopped".into())));
+        }
+        rx
+    }
+}

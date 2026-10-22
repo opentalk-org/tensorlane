@@ -75,6 +75,14 @@ impl OpCache {
 
 /// Bring the key index of `cache:<op>` up to date (a job that ended normally already did).
 pub async fn index(tables: &Tables, table: &str) -> Result<()> {
+    match index_now(tables, table).await {
+        // Another process (a node runtime on another partition) maintained it first.
+        Err(e) if fg_tables::is_commit_conflict(&e) => Ok(()),
+        r => r,
+    }
+}
+
+async fn index_now(tables: &Tables, table: &str) -> Result<()> {
     let Some(mut ds) = tables.latest(table).await? else {
         return Ok(());
     };

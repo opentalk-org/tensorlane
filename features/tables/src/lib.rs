@@ -17,4 +17,4 @@ pub use columns::{
 };
 pub use diff::{RowHasher, VersionDiff, diff_versions};
 pub use schema::{align_to_schema, cast_unified, unify, unify_schemas};
-pub use tables::{CellWrite, FRAGMENT_ROWS, Tables};
+pub use tables::{CellWrite, FRAGMENT_ROWS, Tables, is_commit_conflict};

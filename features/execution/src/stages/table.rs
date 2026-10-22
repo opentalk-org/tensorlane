@@ -210,6 +210,9 @@ impl TableStage {
                             let (this, ctx) = (this.clone(), ctx.clone());
                             async move {
                                 let mut b = b?;
+                                if let Some(r) = ctx.plan.partition {
+                                    b = in_partitions(&b, r)?;
+                                }
                                 if let Some(l) = limit {
                                     b = b.slice(0, b.num_rows().min(l as usize));
                                 }
@@ -664,4 +667,27 @@ impl TableStage {
         );
         Ok((out, computed_ok > 0 || cache_hits > 0))
     }
+}
+
+/// The rows of `b` in partitions `r`: a row's partition follows its root `_id` (its
+/// `_parent` for a 1→N child).
+fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBatch> {
+    use arrow::array::{BooleanArray, StringArray};
+    let ids = b
+        .column_by_name("_id")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| Error::Storage("a scanned batch has no _id".into()))?;
+    let parents = b
+        .column_by_name("_parent")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>());
+    let keep: BooleanArray = (0..b.num_rows())
+        .map(|i| {
+            let root = match parents {
+                Some(p) if p.is_valid(i) => p.value(i),
+                _ => ids.value(i),
+            };
+            Some(r.contains_hash(fg_core::partition_hash(root)))
+        })
+        .collect();
+    arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
 }

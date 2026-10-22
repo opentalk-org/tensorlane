@@ -26,6 +26,7 @@ fg-streaming = { path = "features/streaming" }
 fg-transport = { path = "features/transport" }
 fg-workers = { path = "features/workers" }
 fg-auth = { path = "features/auth" }
+fg-partitions = { path = "features/partitions" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 async-trait = "0.1"

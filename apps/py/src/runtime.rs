@@ -69,6 +69,7 @@ impl Runtime {
             sql: host.sql.clone(),
             workers: Arc::new(PyWorkerPool::new(worker)),
             config: Config::test_mode(),
+            log: None,
         });
         Ok(Runtime { rt, host, node })
     }

@@ -178,6 +178,128 @@ impl Catalog {
         Ok(seq)
     }
 
+    /// The project's partition count, fixed when the project is created (design §7):
+    /// `requested` (default 1024) the first time; a different one later is refused.
+    pub async fn partitions(&self, requested: Option<u32>) -> Result<u32> {
+        let row =
+            sqlx::query("SELECT value FROM counters WHERE project = $1 AND name = 'partitions'")
+                .bind(&self.project)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(err)?;
+        if let Some(r) = row {
+            let have = r.try_get::<i64, _>(0).map_err(err)? as u32;
+            if let Some(want) = requested
+                && want != have
+            {
+                return Err(Error::Definition(format!(
+                    "project {:?} has {have} partitions; the partition count is fixed when a project is created (asked for {want})",
+                    self.project
+                )));
+            }
+            return Ok(have);
+        }
+        let want = requested.unwrap_or(1024);
+        if !want.is_power_of_two() || want > fg_core::PART_SPACE {
+            return Err(Error::Definition(format!(
+                "partition count {want} must be a power of two up to {}",
+                fg_core::PART_SPACE
+            )));
+        }
+        sqlx::query("INSERT INTO counters (project, name, value) VALUES ($1, 'partitions', $2) ON CONFLICT (project, name) DO NOTHING")
+            .bind(&self.project)
+            .bind(want as i64)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Box::pin(self.partitions(Some(want))).await
+    }
+
+    /// Record a partition lease (`status`: running, done, failed, moved, requeued).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_lease(
+        &self,
+        job: &str,
+        generation: u64,
+        lo: u32,
+        hi: u32,
+        node: &str,
+        status: &str,
+    ) -> Result<()> {
+        let finished = (status != "running").then(now_micros);
+        sqlx::query("INSERT INTO leases (project, job, generation, lo, hi, node, status, started, finished) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (project, generation) DO UPDATE SET status = excluded.status, finished = excluded.finished")
+            .bind(&self.project)
+            .bind(job)
+            .bind(generation as i64)
+            .bind(lo as i64)
+            .bind(hi as i64)
+            .bind(node)
+            .bind(status)
+            .bind(now_micros())
+            .bind(finished)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Record a registered commit log: the coordinator's log index, the only way readers
+    /// find logs (a stale node's log is never in it).
+    pub async fn record_log(
+        &self,
+        path: &str,
+        node: &str,
+        applied: usize,
+        rejected: usize,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO logs (project, path, node, applied, rejected, time) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (project, path) DO NOTHING")
+            .bind(&self.project)
+            .bind(path)
+            .bind(node)
+            .bind(applied as i64)
+            .bind(rejected as i64)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Registered commit logs: `(path, node, applied entries, rejected entries)`.
+    pub async fn logs(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let rows = sqlx::query(
+            "SELECT path, node, applied, rejected FROM logs WHERE project = $1 ORDER BY time",
+        )
+        .bind(&self.project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get(0).map_err(err)?,
+                    r.try_get(1).map_err(err)?,
+                    r.try_get(2).map_err(err)?,
+                    r.try_get(3).map_err(err)?,
+                ))
+            })
+            .collect()
+    }
+
+    /// The tables a job has committed to so far.
+    pub async fn tables_committed_by(&self, job: &str) -> Result<Vec<String>> {
+        let rows =
+            sqlx::query("SELECT DISTINCT tbl FROM table_versions WHERE project = $1 AND job = $2")
+                .bind(&self.project)
+                .bind(job)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(err)?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).map_err(err))
+            .collect()
+    }
+
     /// The newest version at or before `lance_version` whose commit changed rows or a column
     /// outside `except`: what a reader that gets `except` from elsewhere actually reads.
     pub async fn content_version(

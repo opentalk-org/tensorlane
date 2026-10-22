@@ -330,6 +330,9 @@ pub struct JobPlan {
     pub loops: Vec<LoopPlan>,
     #[serde(default)]
     pub code: Option<CodeRef>,
+    /// The partitions this run covers (a partition lease, design §7); `None`: every row.
+    #[serde(default)]
+    pub partition: Option<fg_core::PartitionRange>,
 }
 
 /// How one streaming node runs (design §3.5).

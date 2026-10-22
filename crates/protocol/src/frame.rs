@@ -227,6 +227,7 @@ mod tests {
             calls: Default::default(),
             loops: Default::default(),
             code: None,
+            partition: None,
         };
         vec![
             Message::Hello {
@@ -352,6 +353,7 @@ mod tests {
                 plan: Box::new(plan),
                 generation: 2,
                 credentials: None,
+                chunked: true,
             },
             Message::Heartbeat { generation: 2 },
             Message::Cancel {

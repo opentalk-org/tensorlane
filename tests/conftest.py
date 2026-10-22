@@ -168,14 +168,15 @@ class Proc:
 
 
 class Cluster:
-    def __init__(self, tmp: pathlib.Path, catalog: str | None = None):
+    def __init__(self, tmp: pathlib.Path, catalog: str | None = None, **env):
         assert FG.exists(), f"build the fg binary first: cargo build -p fg ({FG})"
         self.tmp = tmp
         self.procs = []
         self.base = {
             **os.environ,
             "FG_STATE_DIR": str(tmp / "state"),
-            "FG_LISTEN": "127.0.0.1:0",
+            # A fixed port, so a restarted server is where its nodes and clients left it.
+            "FG_LISTEN": f"127.0.0.1:{free_port()}",
             "FG_PYTHON": sys.executable,
             "FG_CACHE_ROOT": str(tmp / "machine-cache"),
             "FG_COMMIT_INTERVAL_MS": "200",
@@ -185,12 +186,20 @@ class Cluster:
         }
         if catalog:
             self.base["FG_CATALOG"] = catalog
-        server = self._start([str(FG), "server", "--store", str(tmp / "store")], {})
-        line = server.line("fg server on ")
-        self.address = line.split()[3].rstrip(",")
-        self.ca = line.rsplit("CA ", 1)[1]
+        self.base.update(env)
+        self.start_server()
         self.base["FG_CA"] = self.ca
         self.nodes = {}
+
+    def start_server(self):
+        """Start `fg server` (again, after `kill_server`: same port, state and catalog)."""
+        self.server = self._start([str(FG), "server", "--store", str(self.tmp / "store")], {})
+        line = self.server.line("fg server on ")
+        self.address = line.split()[3].rstrip(",")
+        self.ca = line.rsplit("CA ", 1)[1]
+
+    def kill_server(self):
+        self.server.kill()
 
     def _start(self, argv, env):
         p = Proc(argv, {**self.base, **env})

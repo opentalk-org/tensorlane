@@ -506,3 +506,57 @@ def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeyp
         int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2' AND alive")
     }
     assert lead[0]["pid"] in ddp_pids and len(ddp_pids) == 2
+
+
+def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="3000")
+    try:
+        c.node("h1")
+        m = counted_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        src = p.table("src")
+        src["d"] = fg.op(m.double)(src.x)
+        job = p.run(src, src["d"], follow=True)
+        src.append([{"id": "a", "x": 1}])
+        wait_for(lambda: rows(p, "SELECT d FROM src") == [{"d": 2}], what="the first row")
+        c.kill_server()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert p2.job(job.id).status == "running"
+        p2.table("src").append([{"id": "b", "x": 5}])
+        wait_for(
+            lambda: sorted(r["d"] or 0 for r in rows(p2, "SELECT d FROM src")) == [2, 10],
+            what="a row appended after the restart",
+        )
+        assert sorted(e["x"] for e in counter() if e["op"] == "double") == [1, 5]
+        p2.job(job.id).cancel()
+        assert p2.job(job.id).wait(30).status == "cancelled"
+    finally:
+        c.close()
+
+
+def test_continuous_job_survives_a_node_restart(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        first = c.node("h1")
+        m = counted_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        src = p.table("src")
+        src["d"] = fg.op(m.double)(src.x)
+        job = p.run(src, src["d"], follow=True)
+        src.append([{"id": "a", "x": 1}])
+        wait_for(lambda: rows(p, "SELECT d FROM src") == [{"d": 2}], what="the first row")
+        first.kill()
+        c.node("h2")
+        src.append([{"id": "b", "x": 5}])
+        wait_for(
+            lambda: sorted(r["d"] or 0 for r in rows(p, "SELECT d FROM src")) == [2, 10],
+            what="a row appended after the node restart",
+        )
+        assert job.status == "running"
+        # The row committed before the kill is not computed again.
+        assert sorted(e["x"] for e in counter() if e["op"] == "double") == [1, 5]
+        job.cancel()
+        assert job.wait(30).status == "cancelled"
+    finally:
+        c.close()

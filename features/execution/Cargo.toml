@@ -9,6 +9,7 @@ fg-core.workspace = true
 fg-protocol.workspace = true
 fg-store.workspace = true
 fg-tables.workspace = true
+fg-partitions.workspace = true
 fg-graph.workspace = true
 fg-cache.workspace = true
 fg-batching.workspace = true

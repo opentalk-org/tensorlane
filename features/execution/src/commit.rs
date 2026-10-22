@@ -6,8 +6,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::RecordBatch;
-use arrow::compute::concat_batches;
 use fg_core::{Error, Result};
 use fg_protocol::CommitRecord;
 use tokio::sync::{mpsc, oneshot};
@@ -15,37 +13,20 @@ use tokio::task::JoinHandle;
 
 use crate::runtime::Ctx;
 
-#[derive(Debug)]
-pub enum Write {
-    /// Rows with system columns, replacing rows with the same `_id`.
-    Upsert(RecordBatch),
-    /// Rows known to be new (cache entries, system records).
-    Append(RecordBatch),
-    /// Rows replacing rows with the same `_id` only where `__fg_hash` differs (views).
-    Sync(RecordBatch),
-    /// Computed cells of existing rows: `_id` plus column(s).
-    Cells(RecordBatch),
-    /// Rows to delete (a Lance predicate).
-    Delete(String),
-}
+pub use fg_partitions::Write;
 
-impl Write {
-    fn bytes(&self) -> usize {
-        match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
-                b.get_array_memory_size()
-            }
-            Write::Delete(p) => p.len(),
-        }
-    }
-    fn rows(&self) -> u64 {
-        match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
-                b.num_rows() as u64
-            }
-            Write::Delete(_) => 0,
-        }
-    }
+/// Where a node runtime's commits go on a cluster: its per-machine commit log, from which
+/// the coordinator builds the Lance versions (design §7). One per job (or partition lease).
+pub trait CommitLog: Send + Sync {
+    /// Queue a table's writes for the next log. Resolves once their Lance version exists
+    /// (`None`: nothing changed); a stale lease generation resolves to an error. `urgent`:
+    /// someone waits for it (a flush), so the log is written now, not at the interval.
+    fn submit(
+        &self,
+        table: &str,
+        writes: Vec<Write>,
+        urgent: bool,
+    ) -> oneshot::Receiver<Result<Option<u64>>>;
 }
 
 enum Cmd {
@@ -118,6 +99,8 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
     let mut buf: Vec<Write> = Vec::new();
     let mut bytes = 0usize;
     let mut total = 0u64;
+    // Log mode: commits queued in the node's log, not yet built into Lance versions.
+    let mut pending: Vec<oneshot::Receiver<Result<Option<u64>>>> = Vec::new();
     let mut last = Instant::now();
     let interval = ctx.config.commit_interval;
     loop {
@@ -125,7 +108,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
         let cmd = tokio::select! {
             c = rx.recv() => c,
             _ = tokio::time::sleep(wait), if !buf.is_empty() => {
-                total += apply(&table, &ctx, std::mem::take(&mut buf)).await?;
+                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
                 bytes = 0;
                 last = Instant::now();
                 continue;
@@ -133,7 +116,8 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
         };
         match cmd {
             None => {
-                total += apply(&table, &ctx, std::mem::take(&mut buf)).await?;
+                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await?;
+                settle(&mut pending).await?;
                 return Ok(total);
             }
             Some(Cmd::Write(w)) => {
@@ -143,13 +127,18 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 bytes += w.bytes();
                 buf.push(w);
                 if bytes >= ctx.config.commit_bytes {
-                    total += apply(&table, &ctx, std::mem::take(&mut buf)).await?;
+                    total +=
+                        apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
                     bytes = 0;
                     last = Instant::now();
                 }
             }
             Some(Cmd::Flush(done)) => {
-                let r = apply(&table, &ctx, std::mem::take(&mut buf)).await;
+                let r =
+                    match apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await {
+                        Ok(n) => settle(&mut pending).await.map(|()| n),
+                        Err(e) => Err(e),
+                    };
                 bytes = 0;
                 last = Instant::now();
                 match r {
@@ -168,64 +157,35 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
     }
 }
 
-/// Coalesce consecutive writes of one kind and schema into one Lance write each.
-async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
+/// Wait until every queued log commit has its Lance version.
+async fn settle(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Result<()> {
+    for rx in pending.drain(..) {
+        rx.await
+            .map_err(|_| Error::Storage("the commit log stopped".into()))??;
+    }
+    Ok(())
+}
+
+/// Commit buffered writes: into the node's commit log on a cluster (the coordinator builds
+/// the version and records the commit), else straight into Lance.
+async fn apply(
+    table: &str,
+    ctx: &Ctx,
+    writes: Vec<Write>,
+    pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>,
+    urgent: bool,
+) -> Result<u64> {
     if writes.is_empty() {
         return Ok(0);
     }
-    let rows: u64 = writes.iter().map(Write::rows).sum();
-    // What the commit changed, for input identities (a job writing a listed column's cells
-    // does not change what readers of the table's other columns read).
-    let mut columns: Option<Vec<String>> = Some(Vec::new());
-    for w in &writes {
-        match (w, columns.as_mut()) {
-            (Write::Cells(b), Some(cs)) => {
-                for f in b.schema().fields() {
-                    let n = f.name();
-                    if !n.starts_with('_') && !cs.contains(n) {
-                        cs.push(n.clone());
-                    }
-                }
-            }
-            _ => columns = None,
-        }
+    if let Some(log) = &ctx.log {
+        let rows = writes.iter().map(Write::rows).sum();
+        pending.push(log.submit(table, writes, urgent));
+        ctx.system.flush().await?;
+        return Ok(rows);
     }
-    let mut version = None;
-    let mut groups: Vec<Write> = Vec::new();
-    for w in writes {
-        match (groups.last_mut(), w) {
-            (Some(Write::Upsert(a)), Write::Upsert(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (Some(Write::Append(a)), Write::Append(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (Some(Write::Sync(a)), Write::Sync(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (Some(Write::Cells(a)), Write::Cells(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (_, w) => groups.push(w),
-        }
-    }
-    for g in groups {
-        let v = match g {
-            Write::Upsert(b) => ctx.tables.upsert_rows(table, vec![b]).await?,
-            Write::Append(b) => ctx.tables.append_rows(table, vec![b]).await?,
-            Write::Sync(b) => ctx.tables.sync_rows(table, vec![b]).await?,
-            Write::Cells(b) => {
-                ctx.tables
-                    .write_cells(table, vec![fg_tables::CellWrite { batch: b }])
-                    .await?
-            }
-            Write::Delete(p) => ctx.tables.delete(table, &p).await?,
-        };
-        if v.is_some() {
-            version = v;
-        }
-    }
-    if let Some(v) = version
+    let applied = fg_partitions::apply(&ctx.tables, table, writes).await?;
+    if let Some(v) = applied.version
         && !table.starts_with("cache:")
         && !table.starts_with("fg.")
     {
@@ -234,11 +194,11 @@ async fn apply(table: &str, ctx: &Ctx, writes: Vec<Write>) -> Result<u64> {
                 job_id: ctx.job_id.clone(),
                 table: table.to_string(),
                 lance_version: v,
-                rows,
-                columns,
+                rows: applied.rows,
+                columns: applied.columns,
             })
             .await?;
     }
     ctx.system.flush().await?;
-    Ok(rows)
+    Ok(applied.rows)
 }

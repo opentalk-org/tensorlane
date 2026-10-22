@@ -298,6 +298,14 @@ impl Tables {
     /// Index `_id` once a table is large enough for scans to cost more than the index, and
     /// fold rows appended since into it; lookups and upsert probes then read the index.
     async fn maintain_id_index(&self, table: &str) -> Result<()> {
+        match self.maintain_id_index_now(table).await {
+            // Another process maintained it first.
+            Err(e) if is_commit_conflict(&e) => Ok(()),
+            r => r,
+        }
+    }
+
+    async fn maintain_id_index_now(&self, table: &str) -> Result<()> {
         let Some(mut ds) = self.latest(table).await? else {
             return Ok(());
         };
@@ -1900,4 +1908,10 @@ mod index_tests {
         let ds = t.latest("cache:op").await.unwrap().unwrap();
         assert!(ds.load_indices().await.unwrap().is_empty());
     }
+}
+
+/// A Lance commit lost to a concurrent one (another process wrote the same dataset).
+pub fn is_commit_conflict(e: &Error) -> bool {
+    let m = e.to_string();
+    m.contains("commit conflict") || m.contains("preempted by concurrent transaction")
 }
