@@ -349,3 +349,28 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
     finally:
         c.close()
+
+
+def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i, "k": f"k{i % 3}"} for i in range(30)])
+        t["d"] = fg.op(m.double)(t.x)
+        per_k = p.view("per_k", "SELECT k AS _id, sum(x) AS s FROM nums GROUP BY k")
+        job = p.run(t.d, per_k).wait(120)
+        assert job.status == "succeeded"
+        # Readable as soon as the job ends: the run waits for its system records' log.
+        assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
+        assert sorted(r["s"] for r in rows(p, "SELECT s FROM per_k")) == [135, 145, 155]
+        kinds = set()
+        for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog"):
+            b = f.read_bytes()
+            n = int.from_bytes(b[-16:-8], "little")
+            kinds |= {(e["table"], e["kind"]) for e in json.loads(b[-16 - n : -16])["entries"]}
+        assert ("per_k", "replace") in kinds
+        assert ("fg.calls", "append") in kinds
+    finally:
+        c.close()

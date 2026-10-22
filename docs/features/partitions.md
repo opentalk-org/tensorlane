@@ -69,6 +69,10 @@ side).
 - Building a log, cells of rows the same log writes join those rows, and rows upserted into
   a table that had no version when the job was planned are appended when none of the
   job's work was handed out twice (they cannot exist yet).
+- Everything a node runtime commits goes through it: rows and cells of tables, cache
+  entries, set-based views (a `replace` of the whole view), and system records (`fg.calls`,
+  `fg.errors`, `fg.logs`). System records do not wait for their log, except at the end of
+  a run, which waits until they are in Lance.
 - Test mode keeps committing to Lance directly.
 
 ## Reads before commits
@@ -80,8 +84,9 @@ once their log is built into Lance.
 
 ## Fencing
 
-An entry is refused when its job is no longer running, or when its generation is neither
-the job's lease generation nor that of a partition lease still running. Refused entries are
+An entry is refused when its job is no longer running (except the ended job's own system
+records), or when its generation is neither the job's lease generation nor that of a
+partition lease still running. Refused entries are
 never applied, so no row computed after a lease moved appears in any version.
 
 ## Rebuilding the catalog

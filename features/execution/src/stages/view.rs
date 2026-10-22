@@ -467,18 +467,14 @@ impl ViewStage {
             return Ok(());
         }
         let before = ctx.tables.latest(&self.name).await?;
-        ctx.sink(&self.name).flush().await?;
-        if let Some(v) = ctx.tables.replace_rows(&self.name, rows).await? {
-            ctx.control
-                .committed(fg_protocol::CommitRecord {
-                    job_id: ctx.job_id.clone(),
-                    table: self.name.clone(),
-                    lance_version: v,
-                    rows: total,
-                    columns: None,
-                })
-                .await?;
-        }
+        let sink = ctx.sink(&self.name);
+        sink.flush().await?;
+        let all = match rows.first() {
+            Some(first) => concat_batches(&first.schema(), &rows).map_err(Error::storage)?,
+            None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
+        };
+        sink.write(Write::Replace(all)).await?;
+        sink.flush().await?;
         let changed = match (before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
                 let d = diff_versions(&old, &new, hash_row_values).await?;

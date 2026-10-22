@@ -19,23 +19,29 @@ pub enum Write {
     Cells(RecordBatch),
     /// Rows to delete (a Lance predicate).
     Delete(String),
+    /// The table's whole contents (a set-based view recomputed in full).
+    Replace(RecordBatch),
 }
 
 impl Write {
     pub fn bytes(&self) -> usize {
         match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
-                b.get_array_memory_size()
-            }
+            Write::Upsert(b)
+            | Write::Append(b)
+            | Write::Sync(b)
+            | Write::Cells(b)
+            | Write::Replace(b) => b.get_array_memory_size(),
             Write::Delete(p) => p.len(),
         }
     }
 
     pub fn rows(&self) -> u64 {
         match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
-                b.num_rows() as u64
-            }
+            Write::Upsert(b)
+            | Write::Append(b)
+            | Write::Sync(b)
+            | Write::Cells(b)
+            | Write::Replace(b) => b.num_rows() as u64,
             Write::Delete(_) => 0,
         }
     }
@@ -47,12 +53,17 @@ impl Write {
             Write::Sync(_) => "sync",
             Write::Cells(_) => "cells",
             Write::Delete(_) => "delete",
+            Write::Replace(_) => "replace",
         }
     }
 
     pub fn batch(&self) -> Option<&RecordBatch> {
         match self {
-            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => Some(b),
+            Write::Upsert(b)
+            | Write::Append(b)
+            | Write::Sync(b)
+            | Write::Cells(b)
+            | Write::Replace(b) => Some(b),
             Write::Delete(_) => None,
         }
     }
@@ -71,6 +82,7 @@ impl Write {
             "append" => Write::Append(need(batch)?),
             "sync" => Write::Sync(need(batch)?),
             "cells" => Write::Cells(need(batch)?),
+            "replace" => Write::Replace(need(batch)?),
             "delete" => Write::Delete(
                 predicate.ok_or_else(|| Error::Protocol("a delete needs a predicate".into()))?,
             ),
@@ -160,6 +172,7 @@ pub async fn apply(
                     .await?
             }
             Write::Delete(p) => tables.delete(table, &p).await?,
+            Write::Replace(b) => tables.replace_rows(table, vec![b]).await?,
         };
         if v.is_some() {
             version = v;

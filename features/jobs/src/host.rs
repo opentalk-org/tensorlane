@@ -85,12 +85,12 @@ impl ProjectHost {
     /// Register a node runtime's commit log and build the Lance versions of its entries
     /// (logs of several nodes build at once; each table's writes stay in order).
     /// `rows_are(job, table)`: whether rows the log upserts can exist already.
-    /// `fresh(job, generation)` fences them: an entry under a stale lease is never applied
+    /// `fresh(job, table, generation)` fences them: an entry under a stale lease is never applied
     /// and its result is the error. Returns each entry's result, in log order.
     pub async fn compact_log(
         &self,
         path: &str,
-        fresh: impl Fn(&str, u64) -> Result<()>,
+        fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
     ) -> Result<Vec<std::result::Result<Option<u64>, String>>> {
         let started = std::time::Instant::now();
@@ -98,7 +98,7 @@ impl ProjectHost {
         let verdicts: Vec<std::result::Result<(), String>> = footer
             .entries
             .iter()
-            .map(|e| fresh(&e.job, e.generation).map_err(|err| err.to_string()))
+            .map(|e| fresh(&e.job, &e.table, e.generation).map_err(|err| err.to_string()))
             .collect();
         let fresh =
             fg_partitions::read_entries(&self.store, path, &footer, |i, _| verdicts[i].is_ok());

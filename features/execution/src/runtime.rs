@@ -180,6 +180,38 @@ impl Ctx {
     }
 }
 
+/// System records into the commit log, fenced like the outputs they describe. They do not
+/// wait for their log to be built, except when a run ends (`settle`).
+struct SystemLog {
+    log: Arc<dyn CommitLog>,
+    pending: Mutex<Vec<tokio::sync::oneshot::Receiver<Result<Option<u64>>>>>,
+}
+
+impl fg_system::SystemSink for SystemLog {
+    fn write(&self, table: &str, rows: RecordBatch, upsert: bool) {
+        let w = if upsert {
+            crate::Write::Upsert(rows)
+        } else {
+            crate::Write::Append(rows)
+        };
+        let done = self.log.submit(table, vec![w], false);
+        self.pending.lock().unwrap().push(done);
+    }
+
+    fn settle(&self) -> futures::future::BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            // An urgent empty commit writes the log now, with everything queued before it.
+            let now = self.log.submit("fg.calls", Vec::new(), true);
+            let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+            for rx in pending.into_iter().chain([now]) {
+                rx.await
+                    .map_err(|_| Error::Storage("the commit log stopped".into()))??;
+            }
+            Ok(())
+        })
+    }
+}
+
 /// One machine's runtime. Holds no per-job state between jobs.
 pub struct NodeRuntime {
     pub tables: Arc<Tables>,
@@ -266,7 +298,15 @@ impl NodeRuntime {
             tables: self.tables.clone(),
             sql: self.sql.clone(),
             control,
-            system: Arc::new(SystemWriter::new(self.tables.clone())),
+            system: Arc::new(SystemWriter::new(
+                self.tables.clone(),
+                self.log.clone().map(|log| {
+                    Arc::new(SystemLog {
+                        log,
+                        pending: Mutex::default(),
+                    }) as Arc<dyn fg_system::SystemSink>
+                }),
+            )),
             workers: self.workers.clone(),
             config: self.config.clone(),
             log: self.log.clone(),
@@ -468,7 +508,7 @@ impl NodeRuntime {
                 tracing::warn!("cache index for {op}: {e}");
             }
         }
-        if let Err(e) = ctx.system.flush().await {
+        if let Err(e) = ctx.system.settle().await {
             first_err.get_or_insert(e);
         }
         match first_err {

@@ -67,8 +67,18 @@ struct Buffers {
 /// the commit loop, so they are durable with the outputs they describe).
 pub struct SystemWriter {
     tables: Arc<Tables>,
+    /// On a cluster: records go into the node's commit log.
+    via: Option<Arc<dyn SystemSink>>,
     buf: Mutex<Buffers>,
     tracebacks: Mutex<HashSet<Key>>,
+}
+
+/// Where a node runtime's system records go instead of Lance (its commit log).
+pub trait SystemSink: Send + Sync {
+    /// Queue rows for `table` (`upsert`: replace rows with the same `_id`).
+    fn write(&self, table: &str, rows: RecordBatch, upsert: bool);
+    /// Resolves once everything queued so far is in Lance.
+    fn settle(&self) -> futures::future::BoxFuture<'_, Result<()>>;
 }
 
 fn ts() -> DataType {
@@ -84,11 +94,23 @@ fn t(v: Vec<Option<i64>>) -> ArrayRef {
 }
 
 impl SystemWriter {
-    pub fn new(tables: Arc<Tables>) -> SystemWriter {
+    pub fn new(tables: Arc<Tables>, via: Option<Arc<dyn SystemSink>>) -> SystemWriter {
         SystemWriter {
             tables,
+            via,
             buf: Mutex::default(),
             tracebacks: Mutex::default(),
+        }
+    }
+
+    async fn write(&self, table: &str, b: RecordBatch, upsert: bool) -> Result<()> {
+        match (&self.via, upsert) {
+            (Some(via), _) => {
+                via.write(table, b, upsert);
+                Ok(())
+            }
+            (None, true) => self.tables.upsert_rows(table, vec![b]).await.map(|_| ()),
+            (None, false) => self.tables.append_rows(table, vec![b]).await.map(|_| ()),
         }
     }
 
@@ -107,6 +129,15 @@ impl SystemWriter {
         !(b.calls.is_empty() && b.errors.is_empty() && b.logs.is_empty())
     }
 
+    /// Flush, and wait until the records are in Lance (a job's end).
+    pub async fn settle(&self) -> Result<()> {
+        self.flush().await?;
+        match &self.via {
+            Some(via) => via.settle().await,
+            None => Ok(()),
+        }
+    }
+
     pub async fn flush(&self) -> Result<()> {
         let Buffers {
             calls,
@@ -114,9 +145,7 @@ impl SystemWriter {
             logs,
         } = std::mem::take(&mut *self.buf.lock().unwrap());
         if !calls.is_empty() {
-            self.tables
-                .append_rows("fg.calls", vec![calls_batch(&calls)?])
-                .await?;
+            self.write("fg.calls", calls_batch(&calls)?, false).await?;
         }
         if !errors.is_empty() {
             let mut new_tb = Vec::new();
@@ -140,16 +169,13 @@ impl SystemWriter {
                     ),
                 ])
                 .map_err(Error::storage)?;
-                self.tables.upsert_rows("fg.tracebacks", vec![b]).await?;
+                self.write("fg.tracebacks", b, true).await?;
             }
-            self.tables
-                .append_rows("fg.errors", vec![errors_batch(&errors, hashes)?])
+            self.write("fg.errors", errors_batch(&errors, hashes)?, false)
                 .await?;
         }
         if !logs.is_empty() {
-            self.tables
-                .append_rows("fg.logs", vec![logs_batch(&logs)?])
-                .await?;
+            self.write("fg.logs", logs_batch(&logs)?, false).await?;
         }
         Ok(())
     }
@@ -287,7 +313,7 @@ mod tests {
             .await
             .unwrap();
         let tables = Arc::new(Tables::new(store));
-        let w = SystemWriter::new(tables.clone());
+        let w = SystemWriter::new(tables.clone(), None);
         for i in 0..3 {
             w.error(ErrorEvent {
                 job: "j".into(),
