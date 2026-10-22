@@ -107,6 +107,12 @@ impl Client {
         de(self.call(py, "store_uri", json!({}))?)
     }
 
+    /// Use the client-owned store `store` for this project (`fg store set`).
+    fn use_store(&self, py: Python<'_>, store: String) -> PyResult<()> {
+        self.call(py, "use_store", json!({"store": store}))?;
+        Ok(())
+    }
+
     fn declare(&self, py: Python<'_>, table: String) -> PyResult<()> {
         self.call(py, "declare", json!({"table": table}))?;
         Ok(())
@@ -263,8 +269,18 @@ impl Client {
         }
         let dest = self.cache.join("blobs").join(&hash);
         if !dest.exists() {
-            let (_, body) = self.call_body(py, "read_blob", json!({"hash": hash}), None)?;
-            let bytes = batch_bytes(body.as_ref()).map_err(to_py)?;
+            let peer = self.peer.clone();
+            let frame = py
+                .detach(|| {
+                    self.rt.block_on(peer.request(Frame::new(Message::Fetch {
+                        seq: peer.seq(),
+                        hash: hash.clone(),
+                        offset: 0,
+                        len: None,
+                    })))
+                })
+                .map_err(to_py)?;
+            let bytes = batch_bytes(frame.body.as_ref()).map_err(to_py)?;
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| to_py(Error::Io(e)))?;
             let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
             std::fs::write(&tmp, &bytes).map_err(|e| to_py(Error::Io(e)))?;

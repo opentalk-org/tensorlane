@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import pickle
 import queue
 import socket
 import sys
@@ -64,6 +65,66 @@ def _cache_dir() -> pathlib.Path:
     return base / "fieldgraph" / "bundles"
 
 
+class _NodeEnvUnpickler(pickle.Unpickler):
+    """Call sites on a host with a policy (design §6): every function and class they name is
+    imported from the node's own env. Code shipped by value and modules that run commands
+    or reach other objects' globals are refused."""
+
+    DENIED = (
+        "cloudpickle",
+        "os",
+        "posix",
+        "nt",
+        "subprocess",
+        "sys",
+        "importlib",
+        "shutil",
+        "socket",
+        "ctypes",
+        "pickle",
+        "_pickle",
+        "marshal",
+        "types",
+        "code",
+        "codeop",
+        "runpy",
+        "pty",
+        "multiprocessing",
+        "io",
+        "_io",
+        "builtins",
+        "operator",
+        "functools",
+    )
+    BUILTINS = {
+        "set",
+        "frozenset",
+        "object",
+        "list",
+        "dict",
+        "tuple",
+        "bytearray",
+        "bytes",
+        "complex",
+        "slice",
+        "range",
+        "bool",
+        "int",
+        "float",
+        "str",
+    }
+
+    def find_class(self, module: str, name: str) -> Any:
+        if module == "builtins" and name in self.BUILTINS:
+            return super().find_class(module, name)
+        if module.split(".")[0] in self.DENIED:
+            raise pickle.UnpicklingError(
+                f"this host's policy runs code from its own env only: {module}.{name} is refused "
+                "(define the op in a package installed on the host, not in the client script)"
+            )
+        return super().find_class(module, name)
+
+
 class _Code:
     """Import paths and call sites of the jobs this process serves."""
 
@@ -107,7 +168,9 @@ class _Code:
         entry = assign["entry"]
         if entry and entry not in self.entries:
             with open(self.services.blob_path(entry), "rb") as f:
-                self.entries[entry] = cloudpickle.load(f)
+                self.entries[entry] = (
+                    _NodeEnvUnpickler(f).load() if os.environ.get("FG_HOST_POLICY") else cloudpickle.load(f)
+                )
         self.jobs[assign["job"]] = entry
 
 

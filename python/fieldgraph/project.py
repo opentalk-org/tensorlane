@@ -31,12 +31,7 @@ def project(name: str, *, store: str | None = None, cluster: str | None = None) 
     if not isinstance(name, str) or not name or "/" in name:
         raise ValueError("a project name is a non-empty string without '/'")
     if cluster is not None:
-        if store is not None:
-            raise NotImplementedError(
-                "fg.project(store=..., cluster=...): a cluster project uses the cluster's store "
-                "(a client-owned bucket is registered with `fg store set`, not implemented yet)"
-            )
-        p = Project(name, None, cluster=cluster)
+        p = Project(name, store, cluster=cluster)
     else:
         p = Project(name, store if store is not None else str(pathlib.Path.home() / ".fieldgraph" / name))
     _ops._projects.append(p)
@@ -164,6 +159,8 @@ class Project:
         if cluster is not None:
             token, ca = _credentials()
             self._runtime = _native.Client(name, cluster, ca, token, str(cache))
+            if store is not None:  # a client-owned bucket (`fg store set`)
+                self._runtime.use_store(store)
         else:
             self._worker = InProcessWorker(self)
             self._runtime = _native.Runtime(name, store, str(cache), self._worker)

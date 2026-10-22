@@ -13,7 +13,7 @@ mod peer;
 mod shm;
 pub mod tls;
 
-pub use conn::{Conn, Rx, TransportKind, Tx, direct_pair, supported};
+pub use conn::{Conn, Remote, Rx, TransportKind, Tx, direct_pair, supported};
 pub use net::{Address, Listener, dial};
 pub use peer::{Peer, Replies, Tap};
 pub use shm::{SHM_MIN_BYTES, shm_dir};

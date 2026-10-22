@@ -8,15 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{BinaryArray, RecordBatch};
+use fg_auth::{Access, Grant, Policy, Registry};
 use fg_catalog::WorkerRow;
 use fg_core::{Error, Result};
 use fg_protocol::{
     CallRecord, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
     Resources, RunRequest, WorkerSpec,
 };
-use fg_transport::tls::{Authority, Identity, local_names, server_config};
-use fg_transport::{Conn, Listener, Peer};
+use fg_store::{CredentialSource, Credentials, StoreOptions};
+use fg_transport::tls::{Authority, ClientAuth, Identity, cert_der, local_names, server_config};
+use fg_transport::{Conn, Listener, Peer, Remote};
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -38,6 +41,7 @@ pub struct ServerOptions {
 }
 
 /// A node runtime that joined.
+#[derive(Clone)]
 struct NodeEntry {
     id: String,
     host: String,
@@ -45,6 +49,77 @@ struct NodeEntry {
     resources: Resources,
     addr: Option<String>,
     peer: Arc<Peer>,
+    /// Which projects it serves (its token).
+    access: Access,
+    /// What its host accepts (`fg node --policy`, or its token's policy).
+    policy: Option<Policy>,
+}
+
+/// Why a node's host policy rejects a worker of `plan`, if it does.
+pub fn policy_rejects(
+    policy: &Option<Policy>,
+    spec: &WorkerSpec,
+    plan: &JobPlan,
+) -> Option<String> {
+    let p = policy.as_ref()?;
+    if let Some(r) = p.rejects_env(spec.env.as_deref()) {
+        return Some(r);
+    }
+    spec.ops.iter().find_map(|op| {
+        let key = plan
+            .graph
+            .op(op)
+            .map(|o| o.op_key.to_hex())
+            .unwrap_or_default();
+        p.rejects_op(op, &key)
+    })
+}
+
+/// The planning error for a worker no host accepts, with each host's reason.
+fn no_host_accepts(spec: &WorkerSpec, plan: &JobPlan, nodes: &[&Arc<NodeEntry>]) -> Error {
+    let reasons: Vec<String> = nodes
+        .iter()
+        .filter_map(|n| policy_rejects(&n.policy, spec, plan).map(|r| format!("{}: {r}", n.host)))
+        .collect();
+    Error::Planning(format!(
+        "p.worker({:?}): no host accepts it ({})",
+        spec.name,
+        if reasons.is_empty() {
+            "no host".into()
+        } else {
+            reasons.join("; ")
+        }
+    ))
+}
+
+/// Short-lived credentials for a client-owned store, from the coordinator's role
+/// assumption (STS `AssumeRole`).
+#[derive(Debug)]
+struct AssumedRole {
+    role: String,
+    session: String,
+}
+
+/// How long assumed-role credentials last: `FG_STORE_SESSION_SECONDS` (default an hour).
+fn session_length() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("FG_STORE_SESSION_SECONDS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3600),
+    )
+}
+
+impl CredentialSource for AssumedRole {
+    fn fetch(&self) -> BoxFuture<'_, Result<StoreOptions>> {
+        Box::pin(async move {
+            Ok(
+                fg_auth::assume_role(&self.role, &self.session, session_length())
+                    .await?
+                    .options,
+            )
+        })
+    }
 }
 
 struct JobEntry {
@@ -57,6 +132,7 @@ struct JobEntry {
 pub struct Server {
     opts: ServerOptions,
     authority: Authority,
+    registry: Registry,
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectHost>>>,
     nodes: Mutex<BTreeMap<String, Arc<NodeEntry>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
@@ -69,6 +145,8 @@ struct Join {
     host: String,
     labels: Vec<String>,
     resources: Resources,
+    #[serde(default)]
+    policy: Option<Policy>,
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a Value> {
@@ -162,6 +240,7 @@ impl Server {
     pub fn new(opts: ServerOptions) -> Result<Arc<Server>> {
         let authority = Authority::load_or_create(&opts.state_dir.join("tls"))?;
         Ok(Arc::new(Server {
+            registry: Registry::at(&opts.state_dir),
             opts,
             authority,
             projects: Default::default(),
@@ -182,7 +261,13 @@ impl Server {
         let id = self
             .authority
             .issue("fieldgraph coordinator", &local_names(&[]))?;
-        let listener = Listener::tcp(&self.opts.listen, server_config(&id, None)?).await?;
+        // Nodes that joined before present their certificate; it must be the one issued to
+        // their token.
+        let listener = Listener::tcp(
+            &self.opts.listen,
+            server_config(&id, ClientAuth::Optional(&self.authority.cert_pem))?,
+        )
+        .await?;
         let addr = listener.address("127.0.0.1")?.to_string();
         let me = self.clone();
         listener.serve(self.hello(), move |conn, hello| {
@@ -210,22 +295,50 @@ impl Server {
     }
 
     async fn project(&self, name: &str) -> Result<Arc<ProjectHost>> {
+        self.project_in(name, None).await
+    }
+
+    /// A project, opened on first use: in the client-owned store registered with
+    /// `fg store set` (named by the client in `client_store`), else under the cluster's
+    /// store root.
+    async fn project_in(&self, name: &str, client_store: Option<&str>) -> Result<Arc<ProjectHost>> {
         if name.is_empty() || name.contains('/') {
             return Err(Error::PermissionDenied(format!(
                 "bad project name {name:?}"
             )));
         }
+        if let Some(uri) = client_store {
+            self.registry.set_store_uri(name, uri)?;
+        }
         let mut projects = self.projects.lock().await;
         if let Some(p) = projects.get(name) {
             return Ok(p.clone());
         }
-        let store = format!("{}/{name}", self.opts.store_root.trim_end_matches('/'));
+        let (store, credentials) = match self.registry.client_store(name)? {
+            Some(c) => {
+                let uri = c.uri.ok_or_else(|| {
+                    Error::PermissionDenied(format!(
+                        "project {name:?} has a client-owned store whose bucket no client named yet (fg.project({name:?}, store=..., cluster=...))"
+                    ))
+                })?;
+                let source = AssumedRole {
+                    role: c.role,
+                    session: format!("fieldgraph-{name}"),
+                };
+                (uri, Some(Arc::new(Credentials::new(Arc::new(source)))))
+            }
+            None => (
+                format!("{}/{name}", self.opts.store_root.trim_end_matches('/')),
+                None,
+            ),
+        };
         let host = Arc::new(
             ProjectHost::open(
                 name,
                 &store,
                 &self.opts.cache_dir.join(name),
                 self.opts.catalog.as_deref(),
+                credentials,
             )
             .await?,
         );
@@ -233,14 +346,96 @@ impl Server {
         Ok(host)
     }
 
+    /// Who a connection is (design §6): a token holder, or, while the cluster has no token,
+    /// a process on this machine.
+    fn authenticate(
+        &self,
+        remote: &Remote,
+        role: &str,
+        project: &str,
+        token: Option<&str>,
+    ) -> Result<Access> {
+        let access = match token {
+            Some(t) => self.registry.verify(t)?,
+            None if self.registry.is_open()?
+                && remote.addr.is_none_or(|a| a.ip().is_loopback()) =>
+            {
+                Access::Local
+            }
+            None => {
+                return Err(Error::PermissionDenied(
+                    "this cluster needs a token (FG_TOKEN or ~/.fieldgraph/credentials)".into(),
+                ));
+            }
+        };
+        access.check_role(role)?;
+        if role == "client" {
+            access.check(project)?;
+        }
+        if let (Some(cert), Some(id)) = (&remote.cert, access.token_id())
+            && self.registry.cert_token(cert)?.as_deref() != Some(id)
+        {
+            return Err(Error::PermissionDenied(
+                "the node certificate was not issued to this token".into(),
+            ));
+        }
+        Ok(access)
+    }
+
     async fn connection(self: Arc<Self>, conn: Conn, hello: Message) {
-        let Message::Hello { role, project, .. } = &hello else {
+        let Message::Hello {
+            role,
+            project,
+            token,
+            ..
+        } = &hello
+        else {
             return;
         };
         let (role, project) = (role.clone(), project.clone());
+        let auth = self.authenticate(&conn.remote, &role, &project, token.as_deref());
         let (peer, mut incoming) = Peer::start(conn, hello);
+        let access = match auth {
+            Ok(a) => a,
+            Err(e) => {
+                // The peer learns why on its first request; then the connection closes.
+                tracing::warn!(%role, %project, "rejected: {e}");
+                if let Some(seq) = incoming.recv().await.and_then(|f| f.message.request_seq()) {
+                    let _ = peer.reply(seq, Err(e)).await;
+                }
+                peer.close().await;
+                return;
+            }
+        };
         let mut node_id = None;
         while let Some(frame) = incoming.recv().await {
+            if let Message::Fetch {
+                seq,
+                hash,
+                offset,
+                len,
+            } = &frame.message
+            {
+                let r = self.fetch(&role, &project, hash, *offset, *len).await;
+                let reply = match r {
+                    Ok(bytes) => Frame::with_body(
+                        Message::Blob {
+                            seq: *seq,
+                            hash: hash.clone(),
+                            offset: *offset,
+                            path: None,
+                        },
+                        bytes_batch(&bytes),
+                    ),
+                    Err(e) => Frame::new(Message::Error {
+                        seq: *seq,
+                        kind: e.kind().into(),
+                        message: e.text(),
+                    }),
+                };
+                let _ = peer.send(reply).await;
+                continue;
+            }
             let Message::Request { seq, method, args } = &frame.message else {
                 continue;
             };
@@ -248,7 +443,7 @@ impl Server {
             let me = self.clone();
             let peer2 = peer.clone();
             if role == "node" && method == "join" {
-                let r = self.join(&peer, args).await;
+                let r = self.join(&peer, args, &access).await;
                 if let Ok(v) = &r {
                     node_id = v["node"].as_str().map(str::to_string);
                 }
@@ -257,11 +452,12 @@ impl Server {
             }
             let project = project.clone();
             let role = role.clone();
+            let access = access.clone();
             tokio::spawn(async move {
                 let r = match role.as_str() {
                     "client" => me.client_call(&peer2, seq, &project, &method, &frame).await,
                     "node" => me
-                        .node_call(&method, &frame.message_args())
+                        .node_call(&access, &method, &frame.message_args())
                         .await
                         .map(|v| Some((v, None))),
                     other => Err(Error::PermissionDenied(format!(
@@ -286,8 +482,24 @@ impl Server {
 
     // ── nodes ───────────────────────────────────────────────────────────────
 
-    async fn join(&self, peer: &Arc<Peer>, args: &Value) -> Result<Value> {
+    async fn join(&self, peer: &Arc<Peer>, args: &Value, access: &Access) -> Result<Value> {
         let j: Join = parse(args)?;
+        // A node token decides the host labels and the policy; the node's own policy file
+        // applies when its token has none.
+        let (labels, policy) = match access {
+            Access::Token {
+                grant: Grant::Node { hosts, policy, .. },
+                ..
+            } => (
+                if hosts.is_empty() {
+                    j.labels
+                } else {
+                    hosts.clone()
+                },
+                policy.clone().or(j.policy),
+            ),
+            _ => (j.labels, j.policy),
+        };
         let id = format!(
             "node-{}-{}",
             j.host,
@@ -296,17 +508,23 @@ impl Server {
         let identity = self
             .authority
             .issue(&id, &local_names(std::slice::from_ref(&j.host)))?;
+        if let Some(token) = access.token_id() {
+            self.registry
+                .bind_cert(&cert_der(&identity.cert_pem)?, token)?;
+        }
         let addr = args["listen"].as_str().map(str::to_string);
-        tracing::info!(node = %id, host = %j.host, labels = ?j.labels, "node joined");
+        tracing::info!(node = %id, host = %j.host, ?labels, policy = policy.is_some(), "node joined");
         self.nodes.lock().unwrap().insert(
             id.clone(),
             Arc::new(NodeEntry {
                 id: id.clone(),
                 host: j.host,
-                labels: j.labels,
+                labels: labels.clone(),
                 resources: j.resources,
                 addr,
                 peer: peer.clone(),
+                access: access.clone(),
+                policy,
             }),
         );
         Ok(json!({
@@ -314,6 +532,7 @@ impl Server {
             "cert": identity.cert_pem,
             "key": identity.key_pem,
             "ca": self.authority.cert_pem,
+            "labels": labels,
         }))
     }
 
@@ -325,12 +544,8 @@ impl Server {
                 .get(node)
                 .ok_or_else(|| Error::NotFound(format!("node {node}")))?;
             let updated = NodeEntry {
-                id: e.id.clone(),
-                host: e.host.clone(),
-                labels: e.labels.clone(),
-                resources: e.resources.clone(),
                 addr: listen,
-                peer: e.peer.clone(),
+                ..NodeEntry::clone(e)
             };
             nodes.insert(node.to_string(), Arc::new(updated));
         }
@@ -374,12 +589,24 @@ impl Server {
         }
     }
 
-    fn ready_nodes(&self) -> Vec<Arc<NodeEntry>> {
+    /// Nodes that are up and serve `project`.
+    fn ready_nodes(&self, project: &str) -> Vec<Arc<NodeEntry>> {
         self.nodes
             .lock()
             .unwrap()
             .values()
-            .filter(|n| n.addr.is_some() && !n.peer.is_closed())
+            .filter(|n| n.addr.is_some() && !n.peer.is_closed() && n.access.allows(project))
+            .cloned()
+            .collect()
+    }
+
+    /// Nodes that serve `project`, up or not (they learn about its edits and jobs).
+    fn project_nodes(&self, project: &str) -> Vec<Arc<NodeEntry>> {
+        self.nodes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|n| n.access.allows(project))
             .cloned()
             .collect()
     }
@@ -393,26 +620,49 @@ impl Server {
     ) -> Result<Vec<Placement>> {
         let mut out = Vec::new();
         for spec in worker_specs(plan) {
+            // Each step runs only on a host whose policy accepts it (design §6).
+            let accepting: Vec<&Arc<NodeEntry>> = nodes
+                .iter()
+                .filter(|n| policy_rejects(&n.policy, &spec, plan).is_none())
+                .collect();
             if spec.name == DEFAULT_WORKER {
+                if spec.ops.is_empty() {
+                    continue;
+                }
+                let n = accepting
+                    .iter()
+                    .find(|n| n.id == home.id)
+                    .or(accepting.first())
+                    .ok_or_else(|| {
+                        no_host_accepts(&spec, plan, &nodes.iter().collect::<Vec<_>>())
+                    })?;
                 out.push(Placement {
                     worker: spec.name.clone(),
-                    node: home.id.clone(),
-                    host: home.host.clone(),
-                    addr: home.addr.clone(),
+                    node: n.id.clone(),
+                    host: n.host.clone(),
+                    addr: n.addr.clone(),
                     count: 1,
                 });
                 continue;
             }
             let memory = parse_memory(&spec.memory)?;
-            let mut fits: Vec<&Arc<NodeEntry>> = nodes
+            let labelled: Vec<&Arc<NodeEntry>> = nodes
                 .iter()
                 .filter(|n| host_matches(&spec.hosts, &n.labels))
                 .collect();
-            if fits.is_empty() {
+            if labelled.is_empty() {
                 return Err(Error::Planning(format!(
                     "p.worker({:?}): no host labelled {:?}",
                     spec.name, spec.hosts
                 )));
+            }
+            let mut fits: Vec<&Arc<NodeEntry>> = labelled
+                .iter()
+                .copied()
+                .filter(|n| accepting.iter().any(|a| a.id == n.id))
+                .collect();
+            if fits.is_empty() {
+                return Err(no_host_accepts(&spec, plan, &labelled));
             }
             fits.retain(|n| n.resources.gpu >= spec.gpu);
             if fits.is_empty() {
@@ -451,8 +701,12 @@ impl Server {
     }
 
     /// Pick a home node for a job and check its workers fit the cluster.
-    fn plan_placement(&self, plan: &JobPlan) -> Result<(Arc<NodeEntry>, Vec<Placement>)> {
-        let nodes = self.ready_nodes();
+    fn plan_placement(
+        &self,
+        project: &str,
+        plan: &JobPlan,
+    ) -> Result<(Arc<NodeEntry>, Vec<Placement>)> {
+        let nodes = self.ready_nodes(project);
         let busy: HashMap<String, usize> = {
             let jobs = self.jobs.lock().unwrap();
             let mut m = HashMap::new();
@@ -463,14 +717,39 @@ impl Server {
             }
             m
         };
-        let home = nodes
+        let mut homes: Vec<&Arc<NodeEntry>> = nodes.iter().collect();
+        if homes.is_empty() {
+            return Err(Error::Planning(format!(
+                "no node runtime serving project {project:?} is connected (start `fg node`)"
+            )));
+        }
+        homes.sort_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()));
+        // Generator calls run on workers of the home node: the least busy node that holds
+        // a worker of every generator op is home (with host policies, often the only one).
+        let generators: Vec<&str> = plan
+            .graph
+            .ops
             .iter()
-            .min_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()))
-            .ok_or_else(|| {
-                Error::Planning("no node runtime is connected (start `fg node`)".into())
-            })?;
-        let placement = self.place(plan, home, &nodes)?;
-        Ok((home.clone(), placement))
+            .filter(|o| o.is_generator)
+            .map(|o| o.name.as_str())
+            .collect();
+        let mut first = None;
+        for home in homes {
+            let placement = self.place(plan, home, &nodes)?;
+            let holds = |op: &str| {
+                placement.iter().any(|p| {
+                    p.node == home.id
+                        && worker_specs(plan)
+                            .iter()
+                            .any(|w| w.name == p.worker && w.ops.iter().any(|o| o == op))
+                })
+            };
+            if generators.iter().all(|g| holds(g)) {
+                return Ok((home.clone(), placement));
+            }
+            first.get_or_insert((home.clone(), placement));
+        }
+        Ok(first.expect("at least one node"))
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
@@ -482,7 +761,8 @@ impl Server {
             (j.project.clone(), j.plan.clone())
         };
         let host = self.project(&project).await?;
-        let (home, placement) = self.plan_placement(&plan)?;
+        let (home, placement) = self.plan_placement(&project, &plan)?;
+        let credentials = host.store.dataset_options().await?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
             j.home = Some(home.id.clone());
@@ -496,6 +776,7 @@ impl Server {
             placement: placement.clone(),
             plan: Box::new(plan),
             generation,
+            credentials,
         };
         let mut targets: Vec<String> = placement.iter().map(|p| p.node.clone()).collect();
         targets.push(home.id.clone());
@@ -514,8 +795,11 @@ impl Server {
         Ok(())
     }
 
-    fn check_generation(&self, job: &str, generation: u64) -> Result<()> {
+    fn check_generation(&self, project: &str, job: &str, generation: u64) -> Result<()> {
         match self.jobs.lock().unwrap().get(job) {
+            Some(j) if j.project != project => Err(Error::PermissionDenied(format!(
+                "job {job} is not in project {project:?}"
+            ))),
             Some(j) if j.generation != generation => Err(Error::PermissionDenied(format!(
                 "stale lease generation {generation} for {job} (current {})",
                 j.generation
@@ -524,7 +808,11 @@ impl Server {
         }
     }
 
-    async fn node_call(&self, method: &str, args: &Value) -> Result<Value> {
+    async fn node_call(&self, access: &Access, method: &str, args: &Value) -> Result<Value> {
+        // Every message carries its project; a node acts only for the projects it serves.
+        if let Some(p) = args.get("project").and_then(Value::as_str) {
+            access.check(p)?;
+        }
         let project = || arg_str(args, "project");
         match method {
             "ready" => {
@@ -537,7 +825,11 @@ impl Server {
             }
             "committed" => {
                 let record: CommitRecord = parse(arg(args, "record")?)?;
-                self.check_generation(&record.job_id, args["generation"].as_u64().unwrap_or(0))?;
+                self.check_generation(
+                    project()?,
+                    &record.job_id,
+                    args["generation"].as_u64().unwrap_or(0),
+                )?;
                 let host = self.project(project()?).await?;
                 Ok(json!(host.coordinator.committed(record).await?))
             }
@@ -570,7 +862,7 @@ impl Server {
             }
             "finished" => {
                 let job = arg_str(args, "job")?;
-                self.check_generation(job, args["generation"].as_u64().unwrap_or(0))?;
+                self.check_generation(project()?, job, args["generation"].as_u64().unwrap_or(0))?;
                 let host = self.project(project()?).await?;
                 let outcome = match arg_str(args, "status")? {
                     "succeeded" => JobOutcome::Succeeded,
@@ -585,9 +877,7 @@ impl Server {
                     method: "job_done".into(),
                     args: json!({"job": job}),
                 };
-                let nodes: Vec<Arc<NodeEntry>> =
-                    self.nodes.lock().unwrap().values().cloned().collect();
-                for n in nodes {
+                for n in self.project_nodes(project()?) {
                     let _ = n.peer.send_message(done.clone()).await;
                 }
                 Ok(Value::Null)
@@ -601,6 +891,39 @@ impl Server {
             "secret" => {
                 let host = self.project(project()?).await?;
                 Ok(json!(host.secret(arg_str(args, "name")?).await?))
+            }
+            "store_credentials" => {
+                let host = self.project(project()?).await?;
+                Ok(json!(host.store.dataset_options().await?))
+            }
+            "check_peer" => {
+                // A node's data port asks which projects the node behind a certificate
+                // serves (`"*"`: every project).
+                let der = arg_str(args, "cert")?;
+                let der: Vec<u8> = (0..der.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(der.get(i..i + 2).unwrap_or("zz"), 16))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(Error::protocol)?;
+                let open = self.registry.is_open()?;
+                Ok(match self.registry.cert_token(&der)? {
+                    _ if open => json!({"projects": "*"}),
+                    None => json!({"projects": null}),
+                    Some(token) => {
+                        let nodes = self.nodes.lock().unwrap();
+                        let grant = nodes
+                            .values()
+                            .find(|n| n.access.token_id() == Some(token.as_str()))
+                            .map(|n| n.access.clone());
+                        match grant {
+                            Some(Access::Token {
+                                grant: Grant::Node { project, .. },
+                                ..
+                            }) => json!({"projects": project.unwrap_or_else(|| "*".into())}),
+                            _ => json!({"projects": null}),
+                        }
+                    }
+                })
             }
             other => Err(Error::Protocol(format!("unknown node call {other:?}"))),
         }
@@ -617,8 +940,13 @@ impl Server {
         method: &str,
         frame: &Frame,
     ) -> Result<Option<(Value, Option<RecordBatch>)>> {
-        let host = self.project(project).await?;
         let args = frame.message_args();
+        if method == "use_store" {
+            self.project_in(project, Some(arg_str(&args, "store")?))
+                .await?;
+            return Ok(Some((Value::Null, None)));
+        }
+        let host = self.project(project).await?;
         let body = frame.body.as_ref();
         let need_body = || body.ok_or_else(|| Error::Protocol(format!("{method} needs a body")));
         let v: Value = match method {
@@ -662,10 +990,9 @@ impl Server {
             ),
             "cancel" => {
                 let job = arg_str(&args, "job")?;
+                host.own_job(job).await?;
                 host.cancel(job);
-                let nodes: Vec<Arc<NodeEntry>> =
-                    self.nodes.lock().unwrap().values().cloned().collect();
-                for n in nodes {
+                for n in self.project_nodes(project) {
                     let _ = n
                         .peer
                         .send_message(Message::Cancel {
@@ -676,10 +1003,14 @@ impl Server {
                 Value::Null
             }
             "pin" => {
+                host.own_job(arg_str(&args, "job")?).await?;
                 host.pin(arg_str(&args, "job")?).await?;
                 Value::Null
             }
-            "progress" => json!(host.progress(arg_str(&args, "job")?)),
+            "progress" => {
+                host.own_job(arg_str(&args, "job")?).await?;
+                json!(host.progress(arg_str(&args, "job")?))
+            }
             "sql" => {
                 let mut stream = host
                     .sql(arg_str(&args, "query")?, args["params"].as_str())
@@ -752,10 +1083,30 @@ impl Server {
                 "deleted": c.deleted,
             }),
         };
-        let nodes: Vec<Arc<NodeEntry>> = self.nodes.lock().unwrap().values().cloned().collect();
-        for n in nodes {
+        for n in self.project_nodes(project) {
             let _ = n.peer.send_message(msg.clone()).await;
         }
+    }
+
+    /// A raw FGP `Fetch` (design §6): blobs of the caller's project only, and the same
+    /// error for a blob of another project as for one that exists nowhere.
+    async fn fetch(
+        &self,
+        role: &str,
+        project: &str,
+        hash: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        if role != "client" {
+            return Err(Error::PermissionDenied(format!(
+                "a {role} fetches blobs from its node runtime"
+            )));
+        }
+        let bytes = self.project(project).await?.read_blob(hash).await?;
+        let start = (offset as usize).min(bytes.len());
+        let end = len.map_or(bytes.len(), |l| (start + l as usize).min(bytes.len()));
+        Ok(bytes[start..end].to_vec())
     }
 
     async fn submit(
@@ -784,7 +1135,7 @@ impl Server {
             loops: Default::default(),
             code: None,
         };
-        self.plan_placement(&probe)?;
+        self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;
         let id = plan.job_id.clone();
         self.jobs.lock().unwrap().insert(

@@ -61,7 +61,7 @@ impl Runtime {
     ) -> PyResult<Runtime> {
         let rt = new_tokio()?;
         let host = block(py, &rt, async {
-            ProjectHost::open(&project, &store, &PathBuf::from(&cache_dir), None).await
+            ProjectHost::open(&project, &store, &PathBuf::from(&cache_dir), None, None).await
         })?;
         let host = Arc::new(host);
         let node = Arc::new(NodeRuntime {

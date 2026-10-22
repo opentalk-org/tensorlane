@@ -14,7 +14,7 @@ use fg_catalog::{Catalog, WorkerRow};
 use fg_core::{Error, Key, Result};
 use fg_protocol::{ControlPlane, JobPlan, RunRequest};
 use fg_sql::{Params, Snapshot, SqlEngine};
-use fg_store::Store;
+use fg_store::{Credentials, Store};
 use fg_tables::Tables;
 use tokio::sync::watch;
 
@@ -54,8 +54,10 @@ impl ProjectHost {
         store_uri: &str,
         cache_dir: &Path,
         catalog: Option<&str>,
+        credentials: Option<Arc<Credentials>>,
     ) -> Result<ProjectHost> {
-        let store = Store::open(store_uri, cache_dir).await?;
+        let store = Store::open_with(store_uri, cache_dir, credentials).await?;
+        std::fs::create_dir_all(cache_dir)?;
         let url = catalog_url(project, &store, cache_dir, catalog);
         let catalog = Catalog::open(&url, project, store.uri()).await?;
         let catalog_url = url;
@@ -176,8 +178,19 @@ impl ProjectHost {
             .catalog
             .job(job_id)
             .await?
-            .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
+            .ok_or_else(|| self.not_ours(&format!("job {job_id}")))?;
         Ok((j.status, j.error))
+    }
+
+    /// What `p.job`, `p.get` and the blob fetches of a project see of anything that is not
+    /// in it, whether it exists in another project or nowhere (design §6).
+    fn not_ours(&self, what: &str) -> Error {
+        Error::PermissionDenied(format!("{what} is not in project {:?}", self.name))
+    }
+
+    /// `PermissionDenied` unless `job_id` is a job of this project.
+    pub async fn own_job(&self, job_id: &str) -> Result<()> {
+        self.status(job_id).await.map(|_| ())
     }
 
     /// Wait for a job to end (or `timeout` seconds); returns its status.
@@ -254,11 +267,21 @@ impl ProjectHost {
 
     /// A local path holding a blob.
     pub async fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        self.own_blob(hash).await?;
         self.store.blobs().path(hash).await
     }
 
     pub async fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
+        self.own_blob(hash).await?;
         self.store.blobs().read(hash).await
+    }
+
+    async fn own_blob(&self, hash: &str) -> Result<()> {
+        if self.store.blobs().exists(hash).await? {
+            Ok(())
+        } else {
+            Err(self.not_ours(&format!("blob {hash}")))
+        }
     }
 
     /// The Arrow IPC bytes of the return value of the call with this key base (`.result`).

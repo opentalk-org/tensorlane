@@ -171,10 +171,10 @@ pub enum Message {
     Ack {
         seq: u64,
     },
-    /// coordinator → node: run a job (`generation` fences stale owners).
     /// coordinator → node: a job's plan. The `home` node runs it; every node named in
     /// `placement` starts its share of the worker processes. `generation` fences stale
-    /// owners after a re-lease.
+    /// owners after a re-lease. `credentials`: short-lived options for a client-owned
+    /// store (`fg store set`); later ones come from the coordinator's `store_credentials`.
     Lease {
         project: String,
         store: String,
@@ -183,6 +183,8 @@ pub enum Message {
         placement: Vec<Placement>,
         plan: Box<JobPlan>,
         generation: u64,
+        #[serde(default)]
+        credentials: Option<std::collections::BTreeMap<String, String>>,
     },
     Heartbeat {
         generation: u64,

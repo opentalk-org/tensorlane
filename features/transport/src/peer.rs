@@ -74,7 +74,9 @@ impl Peer {
         hello: Message,
         tap: Option<Tap>,
     ) -> (Arc<Peer>, mpsc::Receiver<Frame>) {
-        let Conn { tx, mut rx, kind } = conn;
+        let Conn {
+            tx, mut rx, kind, ..
+        } = conn;
         let waiting: Waiters = Arc::default();
         let (in_tx, in_rx) = mpsc::channel(INCOMING);
         let (closed_tx, closed) = watch::channel(false);

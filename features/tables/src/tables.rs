@@ -91,6 +91,21 @@ impl Tables {
         &self.store
     }
 
+    /// Parameters for creating a dataset: with the store's own credentials, if it has them
+    /// (writes to an opened dataset use the store it was opened with).
+    async fn create_params(&self) -> Result<WriteParams> {
+        let mut params = write_params();
+        if let Some(o) = self.store.dataset_options().await? {
+            params.store_params = Some(lance::io::ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    lance::io::StorageOptionsAccessor::with_static_options(o.into_iter().collect()),
+                )),
+                ..Default::default()
+            });
+        }
+        Ok(params)
+    }
+
     pub fn uri(&self, table: &str) -> String {
         if let Some(sys) = table.strip_prefix("fg.") {
             return self.store.system_uri(sys);
@@ -112,7 +127,11 @@ impl Tables {
 
     /// The latest version, or `None` if the table has never been written.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
-        match Dataset::open(&self.uri(table)).await {
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table));
+        if let Some(o) = self.store.dataset_options().await? {
+            open = open.with_storage_options(o.into_iter().collect());
+        }
+        match open.load().await {
             Ok(ds) => Ok(Some(ds)),
             Err(lance::Error::DatasetNotFound { .. }) | Err(lance::Error::NotFound { .. }) => {
                 Ok(None)
@@ -214,7 +233,7 @@ impl Tables {
                 let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
                 let params = WriteParams {
                     mode: WriteMode::Create,
-                    ..write_params()
+                    ..self.create_params().await?
                 };
                 let ds = Dataset::write(reader, self.uri(table).as_str(), Some(params))
                     .await
@@ -331,7 +350,7 @@ impl Tables {
         let reader = RecordBatchIterator::new(std::iter::empty(), schema);
         let params = WriteParams {
             mode: WriteMode::Create,
-            ..write_params()
+            ..self.create_params().await?
         };
         Dataset::write(reader, self.uri(table).as_str(), Some(params))
             .await

@@ -2495,6 +2495,7 @@ dependencies = [
  "arrow",
  "clap",
  "datafusion",
+ "fg-auth",
  "fg-cache",
  "fg-catalog",
  "fg-core",
@@ -2507,6 +2508,21 @@ dependencies = [
  "fg-transport",
  "fg-workers",
  "futures",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "fg-auth"
+version = "0.1.0"
+dependencies = [
+ "aws-config",
+ "aws-credential-types",
+ "blake3",
+ "fg-core",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -2628,6 +2644,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "datafusion",
+ "fg-auth",
  "fg-catalog",
  "fg-core",
  "fg-graph",
@@ -2726,6 +2743,7 @@ dependencies = [
 name = "fg-store"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "fg-core",
  "futures",
@@ -2818,6 +2836,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "blake3",
+ "fg-auth",
  "fg-catalog",
  "fg-core",
  "fg-execution",

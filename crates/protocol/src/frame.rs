@@ -351,6 +351,7 @@ mod tests {
                 }],
                 plan: Box::new(plan),
                 generation: 2,
+                credentials: None,
             },
             Message::Heartbeat { generation: 2 },
             Message::Cancel {

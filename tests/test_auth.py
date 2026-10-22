@@ -1,0 +1,434 @@
+"""Shared clusters (design §6): tokens and the project boundary, mutual TLS bound to node
+tokens, host policies, per-project secrets and processes, client-owned stores, and hosted
+training. Each test starts its own `fg server` and `fg node` processes on this machine."""
+
+import json
+import os
+import pathlib
+import socket
+import ssl
+import subprocess
+import sys
+import textwrap
+import uuid
+
+import pytest
+
+import fieldgraph as fg
+from conftest import FG, Cluster, Proc, rows, wait_for
+
+
+@pytest.fixture
+def cluster(tmp_path):
+    c = Cluster(tmp_path / "cluster")
+    yield c
+    c.close()
+
+
+def token(cluster, *args):
+    """`fg token create ...` on the coordinator's machine; the printed token."""
+    out = subprocess.run(
+        [str(FG), "token", "create", *args], env=cluster.base, capture_output=True, text=True
+    )
+    assert out.returncode == 0, out.stderr
+    return out.stdout.strip()
+
+
+def client(cluster, monkeypatch, name, tok, **kw):
+    monkeypatch.setenv("FG_CA", cluster.ca)
+    if tok is None:
+        monkeypatch.delenv("FG_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("FG_TOKEN", tok)
+    return fg.project(name, cluster=cluster.address, **kw)
+
+
+def write(path: pathlib.Path, source: str) -> pathlib.Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(textwrap.dedent(source))
+    return path
+
+
+def fresh_module(monkeypatch, directory: pathlib.Path, name: str):
+    """Import `name` from `directory` (dropping an earlier import of it)."""
+    monkeypatch.syspath_prepend(str(directory))
+    sys.modules.pop(name, None)
+    import importlib
+
+    importlib.invalidate_caches()
+    return importlib.import_module(name)
+
+
+OPS = """
+    import os
+    from pathlib import Path
+
+    def where(x: int) -> str:
+        return os.environ.get("FG_HOST_ID", "") + ":" + str(os.getpid())
+
+    def blob(x: int) -> Path:
+        p = Path(os.environ.get("TMPDIR", "/tmp")) / f"fg-auth-{os.getpid()}-{x}.txt"
+        p.write_text(f"payload {x}")
+        return p
+
+    def secret_of(x: int, value: str) -> str:
+        return value
+"""
+
+
+def test_project_tokens_keep_projects_apart(cluster, monkeypatch, tmp_path):
+    node_tok = token(cluster, "--node", "--hosts", "cpu")
+    cluster.node("h1", ["ignored"], FG_TOKEN=node_tok)
+    tp, tq = token(cluster, "--project", "pp"), token(cluster, "--project", "qq")
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+    blob = fg.op(m.blob)
+
+    p = client(cluster, monkeypatch, "pp", tp)
+    t = p.table("files", [{"id": "a", "x": 1}])
+    t["f"] = blob(t.x)
+    job = p.run(t.f).wait(120)
+    assert job.status == "succeeded"
+    h = rows(p, "SELECT f FROM files")[0]["f"]
+    assert pathlib.Path(p.get(h)).read_text() == "payload 1"
+
+    # Q's token: P's project, tables, jobs and blobs are out of reach.
+    q = client(cluster, monkeypatch, "qq", tq)
+    with pytest.raises(fg.PermissionDenied):
+        client(cluster, monkeypatch, "pp", tq).sql("SELECT 1 AS one").to_pylist()
+    with pytest.raises(Exception, match="files"):
+        q.sql("SELECT * FROM files").to_pylist()
+    qt = q.table("nums", [{"id": "b", "x": 2}])
+    qt["w"] = fg.op(m.where)(qt.x)
+    qjob = q.run(qt.w).wait(120)
+    assert {r["id"] for r in rows(q, "SELECT id FROM fg.jobs")} == {qjob.id}
+    with pytest.raises(fg.PermissionDenied) as foreign:
+        q.get(h)
+    with pytest.raises(fg.PermissionDenied) as nowhere:
+        q.get("0" * 64)
+    # The same answer for P's blob as for one that exists nowhere.
+    assert str(foreign.value).replace(h, "<h>") == str(nowhere.value).replace("0" * 64, "<h>")
+    with pytest.raises(fg.PermissionDenied):
+        q.job(job.id)
+
+    # Without a token, a cluster that has tokens refuses even its own machine.
+    with pytest.raises(fg.PermissionDenied):
+        client(cluster, monkeypatch, "pp", None).sql("SELECT 1 AS one").to_pylist()
+    with pytest.raises(fg.PermissionDenied):
+        client(cluster, monkeypatch, "pp", node_tok).sql("SELECT 1 AS one").to_pylist()
+
+
+def test_a_node_token_serves_one_project_with_its_labels(cluster, monkeypatch, tmp_path):
+    n = cluster.node(
+        "box", ["from-env"], FG_TOKEN=token(cluster, "--node", "--project", "pp", "--hosts", "gpu")
+    )
+    assert n.line("fg node ").endswith("labels gpu")
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+    where = fg.op(m.where)
+
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
+    t = p.table("nums", [{"id": "a", "x": 1}])
+    t["w"] = where(t.x)
+    p.worker("g", ops=[where], hosts="gpu")
+    assert p.run(t.w).wait(120).status == "succeeded"
+    assert rows(p, "SELECT w FROM nums")[0]["w"].startswith("box:")
+
+    q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
+    qt = q.table("nums", [{"id": "a", "x": 1}])
+    qt["w"] = fg.op(m.where)(qt.x)
+    with pytest.raises(Exception, match="no node runtime serving project"):
+        q.run(qt.w)
+
+
+def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkeypatch, tmp_path):
+    cluster.node("shared", ["cpu"], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+    tp, tq = token(cluster, "--project", "pp"), token(cluster, "--project", "qq")
+
+    # P's secret, set over stdin under P's token.
+    env = {
+        **cluster.base,
+        "FG_CLUSTER": cluster.address,
+        "FG_TOKEN": tp,
+        "FG_PROJECT": "pp",
+        "FG_CA": cluster.ca,
+    }
+    subprocess.run([str(FG), "secret", "set", "NAME"], input="s3cr3t\n", env=env, check=True, text=True)
+
+    out = {}
+    for name, tok in (("pp", tp), ("qq", tq)):
+        p = client(cluster, monkeypatch, name, tok)
+        t = p.table("nums", [{"id": "a", "x": 1}])
+        t["w"] = fg.op(m.where)(t.x)
+        t["s"] = fg.op(m.secret_of)(t.x, value=fg.secret("NAME"))
+        job = p.run(t.w, t.s).wait(120)
+        out[name] = (rows(p, "SELECT w, s FROM nums")[0], job)
+        out[name + "_workers"] = {r["process"] for r in rows(p, "SELECT process FROM fg.workers")}
+    assert out["pp"][0]["s"] == "s3cr3t"
+    assert out["pp"][0]["w"].split(":")[1] != out["qq"][0]["w"].split(":")[1], (
+        "a process served both projects"
+    )
+    assert not out["pp_workers"] & out["qq_workers"]
+    # Q cannot resolve P's secret.
+    q = client(cluster, monkeypatch, "qq", tq)
+    assert out["qq"][0]["s"] is None
+    assert any("NAME" in r["message"] for r in rows(q, "SELECT message FROM fg.errors"))
+
+
+def test_node_certificates_are_bound_to_their_token(cluster, monkeypatch, tmp_path):
+    ta, tb = token(cluster, "--node", "--hosts", "a"), token(cluster, "--node", "--hosts", "b")
+    a = cluster.node("a", [], FG_TOKEN=ta)
+    peers = a.line("fg node ").split("peers to ")[1].split(",")[0]
+    a.kill()
+    stolen = next(pathlib.Path(cluster.tmp).glob("node-a-*"))
+    assert (stolen / "identity.json").exists()
+
+    # Node B presents A's certificate with its own token: refused.
+    b = Proc(
+        [str(FG), "node", "--connect", cluster.address],
+        {**cluster.base, "FG_TOKEN": tb, "FG_HOST_ID": "b", "FG_NODE_DIR": str(stolen)},
+    )
+    wait_for(lambda: b.p.poll() is not None, 60, "the node with a foreign certificate to exit")
+    assert any("not issued to this token" in ln for ln in b.lines), b.lines
+
+    # A node's data port takes no connection without a cluster certificate.
+    a2 = cluster.node("a", [], FG_TOKEN=ta)
+    host, port = a2.line("fg node ").split("peers to fg://")[1].split(",")[0].rsplit(":", 1)
+    ctx = ssl.create_default_context(cafile=cluster.ca)
+    ctx.check_hostname = False
+    with socket.create_connection((host, int(port))) as raw:
+        with pytest.raises((ssl.SSLError, ConnectionResetError, BrokenPipeError)):
+            with ctx.wrap_socket(raw, server_hostname=host) as tls:
+                tls.sendall(b"x")
+                tls.recv(1)
+    assert peers
+
+
+LIB = """
+    import os
+    import pathlib
+    import sys
+
+    def train(x: int) -> str:
+        # Where this copy of the library lives, looked up at run time (a module constant
+        # like __file__ would be part of the op key).
+        here = pathlib.Path(sys.modules[__name__].__file__).parent.name
+        return here + ":" + os.environ.get("FG_HOST_ID", "")
+
+    def decode(x: int) -> str:
+        return os.environ.get("FG_HOST_ID", "")
+
+    def fetch(x: int) -> int:
+        return x * 10
+"""
+
+
+def policy_cluster(cluster, tmp_path, monkeypatch, train_source=LIB):
+    """Node `trainer` accepts only `train` at the client's current op key and runs its own
+    copy of the library (`hostlib`); node `cpu` takes anything. The client's copy of the
+    library is in its project directory, so it travels by reference."""
+    client_dir = tmp_path / "client"
+    write(client_dir / "pyproject.toml", "[project]\nname = 'client'\nversion = '0'\n")
+    write(client_dir / "hosted_lib.py", train_source)
+    write(tmp_path / "hostlib" / "hosted_lib.py", LIB)
+    monkeypatch.chdir(client_dir)
+    original = fresh_module(monkeypatch, tmp_path / "hostlib", "hosted_lib")
+    key = fg.op(original.train, name="train")._op_key
+    lib = fresh_module(monkeypatch, client_dir, "hosted_lib")
+    policy = write(tmp_path / "policy.json", json.dumps({"ops": {"train": [key]}, "envs": [None]}))
+    return lib, policy
+
+
+def start_policy_nodes(cluster, tmp_path, policy):
+    trainer = cluster._start(
+        [str(FG), "node", "--connect", cluster.address, "--policy", str(policy)],
+        {
+            "FG_HOST_ID": "trainer",
+            "FG_HOST_LABELS": "trainer",
+            "FG_NODE_DIR": str(tmp_path / f"node-trainer-{uuid.uuid4().hex[:6]}"),
+            "PYTHONPATH": str(tmp_path / "hostlib"),
+        },
+    )
+    trainer.line("fg node ")
+    cluster.node("cpu", ["cpu"])
+
+
+def test_host_policies_decide_where_steps_run(cluster, monkeypatch, tmp_path):
+    lib, policy = policy_cluster(cluster, tmp_path, monkeypatch)
+    start_policy_nodes(cluster, tmp_path, policy)
+    p = client(cluster, monkeypatch, "pp", None)
+    train, decode = fg.op(lib.train, name="train"), fg.op(lib.decode)
+    fetch = fg.op(lib.fetch, store=False)
+    t = p.table("rows", [{"id": str(i), "x": i} for i in range(100)])
+
+    # The policy host rejects decode: placing it there fails at plan time.
+    t["d"] = decode(t.x)
+    p.worker("bad", ops=[decode], hosts="trainer")
+    with pytest.raises(Exception, match="no host accepts"):
+        p.run(t.d)
+
+    # Unplaced, decode goes to the host that accepts it; train runs on the policy host
+    # with the host's own copy of the library; fetch (store=False) is read by train from
+    # the other host.
+    p = client(cluster, monkeypatch, "pp", None)
+    train, decode = fg.op(lib.train, name="train"), fg.op(lib.decode)
+    t = p.table("rows", [{"id": str(i), "x": i} for i in range(100)])
+    t["d"] = decode(t.x)
+    t["tr"] = train(fetch(t.x))
+    p.worker("trainers", ops=[train], hosts="trainer")
+    assert p.run(t.d, t.tr).wait(180).status == "succeeded"
+    got = rows(p, "SELECT d, tr FROM rows")
+    assert {r["d"] for r in got} == {"cpu"}
+    assert {r["tr"] for r in got} == {"hostlib:trainer"}, "train ran the client's code, not the host's"
+
+
+def test_a_policy_host_rejects_other_versions_of_an_accepted_op(cluster, monkeypatch, tmp_path):
+    changed = LIB.replace('+ ":" +', '+ "|" +')
+    lib, policy = policy_cluster(cluster, tmp_path, monkeypatch, train_source=changed)
+    start_policy_nodes(cluster, tmp_path, policy)
+    p = client(cluster, monkeypatch, "pp", None)
+    train = fg.op(lib.train, name="train")
+    t = p.table("rows", [{"id": "a", "x": 1}])
+    t["tr"] = train(t.x)
+    p.worker("trainers", ops=[train], hosts="trainer")
+    with pytest.raises(Exception, match="not a version the host policy accepts"):
+        p.run(t.tr)
+
+    # A store=False step that only the policy host could run, and it rejects: plan error.
+    fetch = fg.op(lib.fetch, store=False)
+    t["f"] = fg.op(lib.decode)(fetch(t.x))
+    p.worker("fetchers", ops=[fetch], hosts="trainer")
+    with pytest.raises(Exception, match="no host accepts"):
+        p.run(t.f)
+
+
+def test_hosted_training_for_a_client(cluster, monkeypatch, tmp_path):
+    """The owner's GPU host accepts only the owner's library ops; a client with its own
+    token calls the library's trainer from its own code and gets the checkpoint back."""
+    trainer_src = """
+        import pathlib
+        from dataclasses import dataclass
+        from typing import Iterable, Iterator
+
+        @dataclass
+        class Metric:
+            step: int
+            loss: float
+
+        def train_tts(examples: Iterable[dict], steps: int):
+            n = 0
+            for row in examples:
+                n += 1
+                yield Metric(n, 1.0 / n)
+                if n == steps:
+                    break
+            out = pathlib.Path("/tmp") / f"fg-ckpt-{steps}.bin"
+            out.write_bytes(b"weights:" + str(n).encode())
+            return {"steps": n, "weights": out}
+    """
+    client_dir = tmp_path / "client"
+    write(client_dir / "pyproject.toml", "[project]\nname = 'client'\nversion = '0'\n")
+    write(client_dir / "tts_lib.py", trainer_src)
+    write(tmp_path / "hostlib" / "tts_lib.py", trainer_src)
+    monkeypatch.chdir(client_dir)
+    lib = fresh_module(monkeypatch, client_dir, "tts_lib")
+    key = fg.op(lib.train_tts, name="train_tts")._op_key
+    policy = write(tmp_path / "policy.json", json.dumps({"ops": {"train_tts": [key]}, "envs": [None]}))
+    owner_node = token(cluster, "--node", "--hosts", "gpu", "--policy", str(policy))
+    cluster._start(
+        [str(FG), "node", "--connect", cluster.address, "--policy", str(policy)],
+        {
+            "FG_TOKEN": owner_node,
+            "FG_HOST_ID": "owner-gpu",
+            "FG_NODE_DIR": str(tmp_path / "node-owner-gpu"),
+            "PYTHONPATH": str(tmp_path / "hostlib"),
+        },
+    ).line("fg node ")
+    cluster.node("owner-cpu", ["cpu"], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
+
+    p = client(cluster, monkeypatch, "client-a", token(cluster, "--project", "client-a"))
+    train_tts = fg.op(lib.train_tts, name="train_tts", stream=["examples"])
+    data = p.table("tts_train", [{"id": str(i), "text": f"t{i}"} for i in range(20)])
+    run = train_tts(data, steps=5)
+    p.table("metrics", run.of(lib.Metric))
+    p.worker("tts", ops=[train_tts], hosts="gpu")
+    job = p.run(run).wait(180)
+    assert job.status == "succeeded", (job._error, rows(p, "SELECT message, traceback FROM fg.errors"))
+    result = p.get(run.result)
+    assert result["steps"] == 5 and pathlib.Path(result["weights"]).read_bytes() == b"weights:5"
+    assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY step")] == [1, 2, 3, 4, 5]
+    workers = rows(p, "SELECT host, process FROM fg.workers")
+    assert workers and {w["host"] for w in workers} <= {"owner-gpu", "owner-cpu"}
+    assert str(os.getpid()) not in {w["process"] for w in workers}
+
+
+@pytest.fixture
+def s3(monkeypatch):
+    """A moto S3 + STS server; the coordinator's own AWS settings point at it."""
+    moto_server = pytest.importorskip("moto.server")
+    import boto3
+
+    server = moto_server.ThreadedMotoServer(port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    endpoint = f"http://{host}:{port}"
+    boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id="owner",
+        aws_secret_access_key="owner",
+        region_name="us-east-1",
+    ).create_bucket(Bucket="client-bucket")
+    yield endpoint
+    server.stop()
+
+
+def test_a_client_owned_store_holds_the_project(tmp_path, monkeypatch, s3):
+    import boto3
+
+    owner = {
+        "AWS_ACCESS_KEY_ID": "owner",
+        "AWS_SECRET_ACCESS_KEY": "owner",
+        "AWS_ENDPOINT_URL": s3,
+        "AWS_REGION": "us-east-1",
+        "FG_STORE_SESSION_SECONDS": "900",
+    }
+    for k, v in owner.items():
+        monkeypatch.setenv(k, v)
+    cluster = Cluster(tmp_path / "cluster")
+    try:
+        node_env = {k: "" for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}
+        cluster.node("n", ["cpu"], **node_env)
+        subprocess.run(
+            [str(FG), "store", "set", "pp", "--role", "arn:aws:iam::123456789012:role/fieldgraph"],
+            env=cluster.base,
+            check=True,
+        )
+        m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+        out = {}
+        for name, store in (("pp", "s3://client-bucket/pp"), ("qq", None)):
+            p = client(cluster, monkeypatch, name, None, **({"store": store} if store else {}))
+            t = p.table("nums", [{"id": str(i), "x": i} for i in range(10)])
+            t["f"] = fg.op(m.secret_of)(t.x, value="v")
+            assert p.run(t.f).wait(120).status == "succeeded"
+            out[name] = rows(p, "SELECT _id, x, f FROM nums ORDER BY _pos")
+        assert out["pp"] == out["qq"]
+        keys = [
+            o["Key"]
+            for o in boto3.client(
+                "s3",
+                endpoint_url=s3,
+                aws_access_key_id="x",
+                aws_secret_access_key="x",
+                region_name="us-east-1",
+            ).list_objects_v2(Bucket="client-bucket", Prefix="pp/")["Contents"]
+        ]
+        assert any(k.startswith("pp/tables/nums.lance/") for k in keys)
+        assert "pp/_fieldgraph.json" in keys
+        # Naming a different bucket for the project later is refused.
+        with pytest.raises(fg.PermissionDenied):
+            client(cluster, monkeypatch, "pp", None, store="s3://elsewhere/pp")
+        # A project with no `fg store set` cannot point the cluster at a bucket.
+        with pytest.raises(fg.PermissionDenied):
+            client(cluster, monkeypatch, "rr", None, store="s3://client-bucket/rr")
+    finally:
+        cluster.close()

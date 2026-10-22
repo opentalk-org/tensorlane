@@ -105,6 +105,15 @@ fn restrict(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The DER bytes of the first certificate in `pem`.
+pub fn cert_der(pem: &str) -> Result<Vec<u8>> {
+    certs(pem)?
+        .into_iter()
+        .next()
+        .map(|c| c.to_vec())
+        .ok_or_else(|| tls_err("no certificate in PEM"))
+}
+
 fn certs(pem: &str) -> Result<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -123,21 +132,38 @@ fn roots(ca_pem: &str) -> Result<RootCertStore> {
     Ok(roots)
 }
 
-/// A listener's TLS config. With `client_ca`, peers must present a certificate issued by
-/// that authority (mutual TLS).
-pub fn server_config(id: &Identity, client_ca: Option<&str>) -> Result<Arc<ServerConfig>> {
+/// Which client certificates a listener asks for.
+pub enum ClientAuth<'a> {
+    None,
+    /// Peers may present a certificate issued by this authority (PEM); one that is not
+    /// fails the handshake.
+    Optional(&'a str),
+    /// Peers must present a certificate issued by this authority (mutual TLS).
+    Required(&'a str),
+}
+
+/// A listener's TLS config.
+pub fn server_config(id: &Identity, client_auth: ClientAuth) -> Result<Arc<ServerConfig>> {
     let builder = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
         .map_err(tls_err)?;
-    let builder = match client_ca {
-        Some(ca) => {
-            let verifier =
-                WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca)?), provider())
-                    .build()
-                    .map_err(tls_err)?;
-            builder.with_client_cert_verifier(verifier)
+    let verifier = |ca: &str| -> Result<_> {
+        Ok(WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots(ca)?),
+            provider(),
+        ))
+    };
+    let builder = match client_auth {
+        ClientAuth::None => builder.with_no_client_auth(),
+        ClientAuth::Optional(ca) => builder.with_client_cert_verifier(
+            verifier(ca)?
+                .allow_unauthenticated()
+                .build()
+                .map_err(tls_err)?,
+        ),
+        ClientAuth::Required(ca) => {
+            builder.with_client_cert_verifier(verifier(ca)?.build().map_err(tls_err)?)
         }
-        None => builder.with_no_client_auth(),
     };
     let config = builder
         .with_single_cert(certs(&id.cert_pem)?, key(&id.key_pem)?)

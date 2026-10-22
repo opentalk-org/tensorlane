@@ -6,6 +6,7 @@ use object_store::local::LocalFileSystem;
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::BlobStore;
+use crate::credentials::{Credentials, S3Credentials, StoreOptions};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
 pub const CONTRACT_VERSION: u32 = 1;
@@ -18,13 +19,48 @@ pub struct Store {
     objects: Arc<dyn ObjectStore>,
     prefix: object_store::path::Path,
     blobs: BlobStore,
+    /// Set for a store opened with credentials that are not the process environment's.
+    credentials: Option<Arc<Credentials>>,
 }
+
+/// Options of an S3 store that are settings, not credentials.
+const LOCATION_OPTIONS: [&str; 3] = ["aws_endpoint", "aws_region", "allow_http"];
 
 impl Store {
     /// Open (and initialise) a store at a local directory or an object-store URL.
     /// `cache_dir` holds downloaded blobs for remote stores.
     pub async fn open(uri: &str, cache_dir: &Path) -> Result<Store> {
-        let (objects, prefix, local): (Arc<dyn ObjectStore>, _, _) = if uri.contains("://") {
+        Store::open_with(uri, cache_dir, None).await
+    }
+
+    /// Open an `s3://` store with `credentials` instead of the process environment's.
+    pub async fn open_with(
+        uri: &str,
+        cache_dir: &Path,
+        credentials: Option<Arc<Credentials>>,
+    ) -> Result<Store> {
+        let (objects, prefix, local): (Arc<dyn ObjectStore>, _, _) = if let Some(c) = &credentials {
+            let url = url::Url::parse(uri).map_err(Error::storage)?;
+            if url.scheme() != "s3" {
+                return Err(Error::Storage(format!(
+                    "{uri}: stores with their own credentials are s3:// buckets"
+                )));
+            }
+            let first = c.options().await?;
+            let mut b = object_store::aws::AmazonS3Builder::new().with_url(uri);
+            for k in LOCATION_OPTIONS {
+                if let Some(v) = first.get(k) {
+                    b = b.with_config(k.parse().map_err(Error::storage)?, v);
+                }
+            }
+            let s3 = b
+                .with_credentials(Arc::new(S3Credentials(c.clone())))
+                .build()
+                .map_err(Error::storage)?;
+            let prefix =
+                object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
+            (Arc::new(s3), prefix, None)
+        } else if uri.contains("://") {
             let url = url::Url::parse(uri).map_err(Error::storage)?;
             let (store, path) = object_store::parse_url(&url).map_err(Error::storage)?;
             (Arc::from(store), path, None)
@@ -54,6 +90,7 @@ impl Store {
             objects,
             prefix,
             blobs,
+            credentials,
         };
         store.write_contract().await?;
         Ok(store)
@@ -66,6 +103,15 @@ impl Store {
     /// The local directory of a test-mode / single-machine store.
     pub fn local_dir(&self) -> Option<&Path> {
         self.local.as_deref()
+    }
+
+    /// Options for Lance to open this store's datasets with, when the store has its own
+    /// credentials (they are refreshed before they expire).
+    pub async fn dataset_options(&self) -> Result<Option<StoreOptions>> {
+        match &self.credentials {
+            Some(c) => Ok(Some(c.options().await?)),
+            None => Ok(None),
+        }
     }
 
     pub fn blobs(&self) -> &BlobStore {

@@ -9,18 +9,19 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use fg_auth::Policy;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Config, Error, Result};
 use fg_execution::{LogLine, NodeRuntime, StreamFeed};
-use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, worker_specs};
+use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, policy_rejects, worker_specs};
 use fg_protocol::{
     CallRecord, CodeRef, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
     Resources, WorkerSpec,
 };
 use fg_sql::SqlEngine;
-use fg_store::Store;
+use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
 use fg_tables::Tables;
-use fg_transport::tls::{Identity, client_config, server_config};
+use fg_transport::tls::{ClientAuth, Identity, client_config, server_config};
 use fg_transport::{Address, Conn, Listener, Peer, dial};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -45,6 +46,9 @@ pub struct NodeOptions {
     pub python: PathBuf,
     pub ca_pem: String,
     pub token: Option<String>,
+    /// What this host accepts (`fg node --policy`): its workers then run code from the
+    /// node's own env only, never from a client's bundle.
+    pub policy: Option<Policy>,
     pub resources: Resources,
     pub config: Config,
     /// Worker processes of a project with no job here stop after this long.
@@ -169,23 +173,83 @@ fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// The certificate a node got when it last joined, kept in its run directory: it presents
+/// it to the coordinator again, which checks it was issued to the node's token.
+fn saved_identity(run_dir: &Path) -> Option<Identity> {
+    let v: Value =
+        serde_json::from_slice(&std::fs::read(run_dir.join("identity.json")).ok()?).ok()?;
+    identity_from(&v).ok()
+}
+
+fn save_identity(run_dir: &Path, id: &Identity) -> Result<()> {
+    let path = run_dir.join("identity.json");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    std::io::Write::write_all(
+        &mut opts.open(&path)?,
+        json!({"cert": id.cert_pem, "key": id.key_pem})
+            .to_string()
+            .as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Credentials of a client-owned store on a node: first the lease's, then fresh ones from
+/// the coordinator (`store_credentials`) shortly before they expire.
+struct LeasedCredentials {
+    coord: Arc<Peer>,
+    project: String,
+    first: Mutex<Option<StoreOptions>>,
+}
+
+impl std::fmt::Debug for LeasedCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LeasedCredentials({})", self.project)
+    }
+}
+
+impl CredentialSource for LeasedCredentials {
+    fn fetch(&self) -> BoxFuture<'_, Result<StoreOptions>> {
+        Box::pin(async move {
+            if let Some(o) = self.first.lock().unwrap().take() {
+                return Ok(o);
+            }
+            let v = self
+                .coord
+                .call("store_credentials", json!({"project": self.project}))
+                .await?;
+            serde_json::from_value(v).map_err(Error::protocol)
+        })
+    }
+}
+
 impl NodeHost {
     /// Join the coordinator and serve until it goes away.
     pub async fn run(opts: NodeOptions) -> Result<()> {
         let overlay = overlay_paths(&opts.python)?;
-        let tls = client_config(&opts.ca_pem, None)?;
+        std::fs::create_dir_all(&opts.run_dir)?;
+        let tls = client_config(&opts.ca_pem, saved_identity(&opts.run_dir).as_ref())?;
         let (conn, coord_hello) =
             dial(&opts.coordinator, hello(&opts, "node", None), Some(tls)).await?;
         let (coord, mut incoming) = Peer::start(conn, coord_hello);
         let joined = coord
             .call(
                 "join",
-                json!({"host": opts.host, "labels": opts.labels, "resources": opts.resources}),
+                json!({
+                    "host": opts.host,
+                    "labels": opts.labels,
+                    "resources": opts.resources,
+                    "policy": opts.policy,
+                }),
             )
             .await?;
         let id = joined["node"].as_str().unwrap_or_default().to_string();
         let identity = identity_from(&joined)?;
-        std::fs::create_dir_all(&opts.run_dir)?;
+        save_identity(&opts.run_dir, &identity)?;
+        let labels: Vec<String> =
+            serde_json::from_value(joined["labels"].clone()).unwrap_or_default();
         let socket = opts.run_dir.join("node.sock");
         let node = Arc::new(NodeHost {
             id,
@@ -210,7 +274,7 @@ impl NodeHost {
         });
         let data = Listener::tcp(
             &node.opts.listen,
-            server_config(&node.identity, Some(&node.opts.ca_pem))?,
+            server_config(&node.identity, ClientAuth::Required(&node.opts.ca_pem))?,
         )
         .await?;
         let addr = data.address("127.0.0.1")?.to_string();
@@ -226,11 +290,12 @@ impl NodeHost {
             .call("ready", json!({"node": node.id, "listen": addr}))
             .await?;
         println!(
-            "fg node {} on {} ({}): workers connect to unix://{}, peers to {addr}",
+            "fg node {} on {} ({}): workers connect to unix://{}, peers to {addr}, labels {}",
             node.id,
             node.opts.host,
             node.opts.mode.as_str(),
-            node.socket.display()
+            node.socket.display(),
+            labels.join(",")
         );
 
         while let Some(frame) = incoming.recv().await {
@@ -243,12 +308,21 @@ impl NodeHost {
                     placement,
                     plan,
                     generation,
+                    credentials,
                 } => {
                     let me = node.clone();
                     tokio::spawn(async move {
                         if let Err(e) = me
                             .clone()
-                            .lease(project, store, catalog, home, placement, *plan, generation)
+                            .lease(
+                                project,
+                                (store, credentials),
+                                catalog,
+                                home,
+                                placement,
+                                *plan,
+                                generation,
+                            )
                             .await
                         {
                             tracing::error!("lease failed: {e}");
@@ -284,13 +358,25 @@ impl NodeHost {
         Err(Error::Protocol("the coordinator went away".into()))
     }
 
-    async fn project(&self, name: &str, store: &str, catalog: &str) -> Result<Arc<ProjectNode>> {
+    async fn project(
+        &self,
+        name: &str,
+        (store, credentials): (String, Option<StoreOptions>),
+        catalog: &str,
+    ) -> Result<Arc<ProjectNode>> {
         let mut projects = self.projects.lock().await;
         if let Some(p) = projects.get(name) {
             return Ok(p.clone());
         }
         let cache = self.opts.run_dir.join("cache").join(name);
-        let store = Store::open(store, &cache).await?;
+        let credentials = credentials.map(|first| {
+            Arc::new(Credentials::new(Arc::new(LeasedCredentials {
+                coord: self.coord.clone(),
+                project: name.to_string(),
+                first: Mutex::new(Some(first)),
+            })))
+        });
+        let store = Store::open_with(&store, &cache, credentials).await?;
         let cat = Catalog::open(catalog, name, store.uri()).await?;
         let tables = Arc::new(Tables::new(store.clone()));
         let sql = Arc::new(SqlEngine::new(tables.clone(), cat));
@@ -303,7 +389,7 @@ impl NodeHost {
     async fn lease(
         self: Arc<Self>,
         project: String,
-        store: String,
+        store: (String, Option<StoreOptions>),
         catalog: String,
         home: String,
         placement: Vec<Placement>,
@@ -315,7 +401,20 @@ impl NodeHost {
             j.generation.store(generation, Ordering::SeqCst);
             return Ok(());
         }
-        let pn = self.project(&project, &store, &catalog).await?;
+        let specs = worker_specs(&plan);
+        if let Some(policy) = &self.opts.policy {
+            for p in placement.iter().filter(|p| p.node == self.id) {
+                if let Some(spec) = specs.iter().find(|s| s.name == p.worker)
+                    && let Some(why) = policy_rejects(&Some(policy.clone()), spec, &plan)
+                {
+                    return Err(Error::PermissionDenied(format!(
+                        "host policy rejects worker {:?} of {job_id}: {why}",
+                        spec.name
+                    )));
+                }
+            }
+        }
+        let pn = self.project(&project, store, &catalog).await?;
         // Edits of live tables reach this node from the coordinator from now on; the
         // journal starts at the version the table has now.
         for t in &plan.live_tables {
@@ -323,7 +422,6 @@ impl NodeHost {
                 pn.tables.record_edit(t, v, vec![], vec![]);
             }
         }
-        let specs = worker_specs(&plan);
         let job = Arc::new(JobState {
             project: project.clone(),
             plan: plan.clone(),
@@ -480,7 +578,8 @@ impl NodeHost {
             python: self.opts.python.clone(),
             dir: None,
         };
-        let Some(code) = code else {
+        // On a policy host, code and packages come from the node's own env.
+        let Some(code) = code.filter(|_| self.opts.policy.is_none()) else {
             return Ok(own);
         };
         let dir = self.code_dir(code);
@@ -594,9 +693,13 @@ impl NodeHost {
         vars.insert("FG_HOST_ID".into(), self.opts.host.clone());
         vars.insert("FG_WORKER_ENV".into(), spec.env.clone().unwrap_or_default());
         vars.insert("PYTHONUNBUFFERED".into(), "1".into());
+        if self.opts.policy.is_some() {
+            vars.insert("FG_HOST_POLICY".into(), "1".into());
+        }
         for k in [
             "FG_TRANSPORTS",
             "FG_SHM_DIR",
+            "PYTHONPATH",
             "PATH",
             "HOME",
             "XDG_CACHE_HOME",
@@ -712,14 +815,19 @@ impl NodeHost {
         if p.assigned.lock().unwrap().contains(&job.plan.job_id) {
             return Ok(());
         }
-        let workdir = job.plan.code.as_ref().map(|c| {
-            json!({
-                "root": c.root,
-                "paths": c.paths,
-                "local": c.host == self.opts.host && Path::new(&c.root).is_dir(),
-            })
-            .to_string()
-        });
+        let workdir = job
+            .plan
+            .code
+            .as_ref()
+            .filter(|_| self.opts.policy.is_none())
+            .map(|c| {
+                json!({
+                    "root": c.root,
+                    "paths": c.paths,
+                    "local": c.host == self.opts.host && Path::new(&c.root).is_dir(),
+                })
+                .to_string()
+            });
         for op in &spec.ops {
             let Some(o) = job.plan.graph.op(op) else {
                 continue;
@@ -1013,14 +1121,51 @@ impl NodeHost {
             Message::Hello { host, process, .. } => format!("{host}:{process}"),
             _ => return,
         };
+        // Mutual TLS: the coordinator says which projects the node behind this certificate
+        // serves; batches of other projects' jobs are refused.
+        let hex: String = conn
+            .remote
+            .cert
+            .iter()
+            .flatten()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let serves = match self.coord.call("check_peer", json!({"cert": hex})).await {
+            Ok(v) => v["projects"].as_str().map(str::to_string),
+            Err(e) => {
+                tracing::warn!("peer {from}: {e}");
+                None
+            }
+        };
+        let Some(serves) = serves else {
+            tracing::warn!("peer {from}: its certificate belongs to no node token; closing");
+            return;
+        };
         let (peer, mut incoming) = Peer::start(conn, h);
         while let Some(frame) = incoming.recv().await {
             let me = self.clone();
             let peer = peer.clone();
             let from = from.clone();
+            let serves = serves.clone();
             tokio::spawn(async move {
                 let seq = frame.message.request_seq().unwrap_or(0);
-                let reply = match me.relay(&from, frame).await {
+                let allowed = match &frame.message {
+                    Message::Batch { job, .. } if serves != "*" => me
+                        .jobs
+                        .lock()
+                        .unwrap()
+                        .get(job)
+                        .is_some_and(|j| j.project == serves),
+                    _ => true,
+                };
+                let r = if allowed {
+                    me.relay(&from, frame).await
+                } else {
+                    Err(Error::PermissionDenied(format!(
+                        "peer {from} does not serve this job's project"
+                    )))
+                };
+                let reply = match r {
                     Ok(f) => f,
                     Err(e) => Frame::new(Message::Error {
                         seq,

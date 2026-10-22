@@ -17,8 +17,9 @@ and feedback loops. A local cluster (`fg server`, `fg node`, `fg worker`;
 `fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
 over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
 restarts and re-leases (`docs/features/workers.md`). A continuous job does not yet survive a
-process restart. Scale-out, auth and host policies are not implemented; the API raises
-`NotImplementedError` for them. The layout below is
+process restart. Shared clusters have tokens, mutual TLS for nodes, the project boundary,
+host policies and client-owned stores (`docs/features/auth.md`). Scale-out is not
+implemented; the API raises `NotImplementedError` for it. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

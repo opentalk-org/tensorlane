@@ -10,7 +10,7 @@ use rustls::{ClientConfig, ServerConfig};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::conn::{Conn, TransportKind};
+use crate::conn::{Conn, Remote, TransportKind};
 
 /// Where a process listens: `unix:///path/to.sock` or `fg://host:port` (TCP with TLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -219,11 +219,20 @@ async fn handshake(p: Pending, hello: Message) -> Result<(Conn, Message)> {
         Pending::Unix(s) => Conn::over_stream(s, TransportKind::Unix),
         Pending::Tcp(s, acc) => {
             s.set_nodelay(true)?;
+            let addr = s.peer_addr().ok();
             let tls = acc
                 .accept(s)
                 .await
                 .map_err(|e| Error::Protocol(format!("TLS: {e}")))?;
-            Conn::over_stream(tls, TransportKind::Tcp)
+            let cert = tls
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .map(|c| c.to_vec());
+            let mut c = Conn::over_stream(tls, TransportKind::Tcp);
+            c.remote = Remote { addr, cert };
+            c
         }
     };
     let first = conn

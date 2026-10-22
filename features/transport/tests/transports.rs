@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use fg_protocol::{Frame, Message, Resources};
-use fg_transport::tls::{Authority, client_config, local_names, server_config};
+use fg_transport::tls::{Authority, ClientAuth, client_config, local_names, server_config};
 use fg_transport::{Address, Listener, Peer, TransportKind, dial};
 
 fn hello(role: &str, host: &str) -> Message {
@@ -86,7 +86,7 @@ async fn tcp_uses_tls_and_refuses_plaintext() {
     let dir = tempfile::tempdir().unwrap();
     let ca = Authority::load_or_create(dir.path()).unwrap();
     let id = ca.issue("server", &local_names(&[])).unwrap();
-    let l = Listener::tcp("127.0.0.1:0", server_config(&id, None).unwrap())
+    let l = Listener::tcp("127.0.0.1:0", server_config(&id, ClientAuth::None).unwrap())
         .await
         .unwrap();
     let addr = l.address("127.0.0.1").unwrap();
@@ -128,7 +128,7 @@ async fn mutual_tls_requires_a_cluster_certificate() {
     let server = ca.issue("node:a", &local_names(&[])).unwrap();
     let l = Listener::tcp(
         "127.0.0.1:0",
-        server_config(&server, Some(&ca.cert_pem)).unwrap(),
+        server_config(&server, ClientAuth::Required(&ca.cert_pem)).unwrap(),
     )
     .await
     .unwrap();

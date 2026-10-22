@@ -246,6 +246,15 @@ pub struct Conn {
     pub tx: Tx,
     pub rx: Rx,
     pub kind: TransportKind,
+    /// The dialing peer of an accepted TCP connection.
+    pub remote: Remote,
+}
+
+/// Who dialed in over TCP: its address and the certificate it presented (mutual TLS).
+#[derive(Clone, Debug, Default)]
+pub struct Remote {
+    pub addr: Option<std::net::SocketAddr>,
+    pub cert: Option<Vec<u8>>,
 }
 
 impl Conn {
@@ -276,6 +285,7 @@ impl Conn {
                 },
             },
             kind,
+            remote: Remote::default(),
         };
         c.settle(kind);
         c
@@ -323,6 +333,7 @@ pub fn direct_pair(capacity: usize) -> (Conn, Conn) {
             inner: RxInner::Direct(rx),
         },
         kind: TransportKind::Direct,
+        remote: Remote::default(),
     };
     (end(a_tx, a_rx), end(b_tx, b_rx))
 }

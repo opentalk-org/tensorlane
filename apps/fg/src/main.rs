@@ -50,7 +50,8 @@ enum Command {
         #[command(subcommand)]
         action: SecretAction,
     },
-    /// Query from a shell.
+    /// Query from a shell: a local project (`FG_PROJECT`, `FG_STORE`), or one on the
+    /// cluster `FG_CLUSTER=fg://host:port` (with `FG_TOKEN`, `FG_CA`).
     Sql { query: String },
     /// Apply retention now.
     Gc,
@@ -68,11 +69,17 @@ enum Command {
 
 #[derive(Subcommand)]
 enum SecretAction {
+    /// The value is read from stdin (never an argument, so `ps` cannot see it). With
+    /// `FG_CLUSTER`, it goes to that cluster's secret store for `FG_PROJECT`.
     Set { name: String },
 }
 
 #[derive(Subcommand)]
 enum TokenAction {
+    /// Print a new token. `--project P`: a project token (define, run, query P).
+    /// `--node --hosts H`: an operator node token (any project, host labels H, within
+    /// `--policy F`); with `--project P` too, a node token for P only. Run it where
+    /// `fg server` runs (it writes `FG_STATE_DIR`).
     Create {
         #[arg(long)]
         project: Option<String>,
@@ -87,6 +94,9 @@ enum TokenAction {
 
 #[derive(Subcommand)]
 enum StoreAction {
+    /// The project's store becomes the bucket its first client names
+    /// (`fg.project(P, store="s3://...", cluster=...)`), opened with short-lived
+    /// credentials of `--role`, assumed with the coordinator's own AWS credentials.
     Set {
         project: String,
         #[arg(long)]
@@ -121,6 +131,69 @@ async fn local_project() -> Result<(Store, Catalog)> {
     Ok((store, catalog))
 }
 
+/// The coordinator's state directory (CA, tokens): `FG_STATE_DIR`.
+fn state_dir() -> PathBuf {
+    PathBuf::from(env_or(
+        "FG_STATE_DIR",
+        home().join(".fieldgraph/server").display().to_string(),
+    ))
+}
+
+/// A client connection to the cluster `FG_CLUSTER`, for project `FG_PROJECT`.
+async fn cluster_client(address: &str) -> Result<Arc<fg_transport::Peer>> {
+    let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the project name")?;
+    let token = std::env::var("FG_TOKEN").ok().or_else(|| {
+        let creds = std::fs::read(home().join(".fieldgraph/credentials")).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&creds).ok()?;
+        v["token"].as_str().map(str::to_string)
+    });
+    let hello = fg_protocol::Message::Hello {
+        process: std::process::id().to_string(),
+        role: "client".into(),
+        project,
+        worker: None,
+        ops: vec![],
+        language: "rust".into(),
+        resources: fg_protocol::Resources::default(),
+        transports: vec![],
+        host: fg_transport::tls::hostname().unwrap_or_default(),
+        labels: vec![],
+        listen: None,
+        token,
+    };
+    let tls = fg_transport::tls::client_config(&cluster_ca()?, None)?;
+    let (conn, h) =
+        fg_transport::dial(&fg_transport::Address::parse(address)?, hello, Some(tls)).await?;
+    Ok(fg_transport::Peer::start(conn, h).0)
+}
+
+/// Result batches of `fg sql`: from the local store, or streamed from the cluster.
+async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
+    let Ok(address) = std::env::var("FG_CLUSTER") else {
+        let (store, catalog) = local_project().await?;
+        let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog);
+        let stream = engine
+            .query(sql, &Params::None, &Snapshot::default())
+            .await?;
+        return Ok(stream.try_collect().await?);
+    };
+    let peer = cluster_client(&address).await?;
+    let msg = fg_protocol::Message::Request {
+        seq: peer.seq(),
+        method: "sql".into(),
+        args: serde_json::json!({"query": sql, "params": null}),
+    };
+    let mut replies = peer.request_stream(fg_protocol::Frame::new(msg)).await?;
+    let mut out = Vec::new();
+    loop {
+        let f = replies.next().await?;
+        if let fg_protocol::Message::SqlRows { end: true, .. } = f.message {
+            return Ok(out);
+        }
+        out.extend(f.body);
+    }
+}
+
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
@@ -134,10 +207,7 @@ fn env_or(name: &str, default: impl Into<String>) -> String {
 /// `FG_STATE_DIR` holds the cluster's certificate authority.
 async fn server(store: Option<String>) -> Result<()> {
     let store = store.unwrap_or_else(|| home().join(".fieldgraph/cluster").display().to_string());
-    let state = PathBuf::from(env_or(
-        "FG_STATE_DIR",
-        home().join(".fieldgraph/server").display().to_string(),
-    ));
+    let state = state_dir();
     let server = fg_jobs::Server::new(fg_jobs::ServerOptions {
         store_root: store.clone(),
         catalog: std::env::var("FG_CATALOG").ok(),
@@ -199,9 +269,7 @@ async fn node(
     runtime: Option<String>,
     policy: Option<PathBuf>,
 ) -> Result<()> {
-    if policy.is_some() {
-        bail!("fg node --policy: host policies are not implemented yet");
-    }
+    let policy = policy.map(|p| fg_auth::Policy::load(&p)).transpose()?;
     let connect = connect.context("fg node needs --connect fg://host:port")?;
     let mode = fg_workers::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
     let host = env_or(
@@ -236,6 +304,7 @@ async fn node(
         python: PathBuf::from(env_or("FG_PYTHON", "python3")),
         ca_pem: cluster_ca()?,
         token: std::env::var("FG_TOKEN").ok(),
+        policy,
         resources: machine_resources(),
         config,
         worker_idle: std::time::Duration::from_millis(
@@ -269,35 +338,30 @@ fn worker(name: String, connect: String) -> Result<()> {
 async fn main() -> Result<()> {
     fg_core::init_logging();
     match Cli::parse().command {
-        Command::Sql { query } => {
-            let (store, catalog) = local_project().await?;
-            let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog);
-            let mut stream = engine
-                .query(&query, &Params::None, &Snapshot::default())
-                .await?;
+        Command::Sql { query: sql } => {
             let format = std::env::var("FG_SQL_FORMAT").unwrap_or_else(|_| "table".into());
+            if !matches!(format.as_str(), "table" | "csv" | "json") {
+                bail!("FG_SQL_FORMAT={format}: use table, csv or json");
+            }
+            let batches = query(&sql).await?;
             let out = std::io::stdout().lock();
             match format.as_str() {
                 "csv" => {
                     let mut w = arrow::csv::WriterBuilder::new()
                         .with_header(true)
                         .build(out);
-                    while let Some(b) = stream.try_next().await? {
-                        w.write(&b)?;
+                    for b in &batches {
+                        w.write(b)?;
                     }
                 }
                 "json" => {
                     let mut w = arrow::json::LineDelimitedWriter::new(out);
-                    while let Some(b) = stream.try_next().await? {
-                        w.write(&b)?;
+                    for b in &batches {
+                        w.write(b)?;
                     }
                     w.finish()?;
                 }
-                "table" => {
-                    let batches: Vec<_> = stream.try_collect().await?;
-                    println!("{}", arrow::util::pretty::pretty_format_batches(&batches)?);
-                }
-                other => bail!("FG_SQL_FORMAT={other}: use table, csv or json"),
+                _ => println!("{}", arrow::util::pretty::pretty_format_batches(&batches)?),
             }
         }
         Command::Gc => {
@@ -322,12 +386,26 @@ async fn main() -> Result<()> {
         Command::Secret {
             action: SecretAction::Set { name },
         } => {
-            let (_, catalog) = local_project().await?;
             let mut value = String::new();
             std::io::stdin().read_line(&mut value)?;
-            fg_secrets::SecretStore::open(catalog)?
-                .set(&name, value.trim_end_matches(['\n', '\r']))
-                .await?;
+            let value = value.trim_end_matches(['\n', '\r']);
+            match std::env::var("FG_CLUSTER") {
+                Ok(address) => {
+                    cluster_client(&address)
+                        .await?
+                        .call(
+                            "set_secret",
+                            serde_json::json!({"name": name, "value": value}),
+                        )
+                        .await?;
+                }
+                Err(_) => {
+                    let (_, catalog) = local_project().await?;
+                    fg_secrets::SecretStore::open(catalog)?
+                        .set(&name, value)
+                        .await?;
+                }
+            }
         }
         Command::Server { store } => server(store).await?,
         Command::Node {
@@ -336,8 +414,49 @@ async fn main() -> Result<()> {
             policy,
         } => node(connect, runtime, policy).await?,
         Command::Worker { name, connect } => worker(name, connect)?,
-        Command::Token { .. } => bail!("fg token is not implemented yet"),
-        Command::Store { .. } => bail!("fg store is not implemented yet"),
+        Command::Token {
+            action:
+                TokenAction::Create {
+                    project,
+                    node,
+                    hosts,
+                    policy,
+                },
+        } => {
+            let hosts: Vec<String> = hosts
+                .iter()
+                .flat_map(|h| h.split(','))
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+                .map(str::to_string)
+                .collect();
+            let grant = match (project, node) {
+                (Some(project), false) => {
+                    if !hosts.is_empty() || policy.is_some() {
+                        bail!("--hosts and --policy are for node tokens (--node)");
+                    }
+                    fg_auth::Grant::Project { project }
+                }
+                (project, true) => {
+                    if hosts.is_empty() {
+                        bail!("a node token needs --hosts H (its host labels)");
+                    }
+                    fg_auth::Grant::Node {
+                        project,
+                        hosts,
+                        policy: policy.map(|p| fg_auth::Policy::load(&p)).transpose()?,
+                    }
+                }
+                (None, false) => bail!("fg token create needs --project P or --node --hosts H"),
+            };
+            println!(
+                "{}",
+                fg_auth::Registry::at(&state_dir()).create_token(grant)?
+            );
+        }
+        Command::Store {
+            action: StoreAction::Set { project, role },
+        } => fg_auth::Registry::at(&state_dir()).set_store_role(&project, &role)?,
     }
     Ok(())
 }
