@@ -771,9 +771,23 @@ def python_version(x: int) -> str:
     return sys.version
 
 
+def registry_reachable():
+    import urllib.request
+
+    try:
+        urllib.request.urlopen("https://registry-1.docker.io/v2/", timeout=5)
+    except urllib.error.HTTPError:
+        return True  # 401: reachable, wants a token
+    except OSError:
+        return False
+    return True
+
+
 def test_a_docker_env_runs_unpacked_in_process_mode(cluster, monkeypatch):
     # Design 3.8 and 7: without a Docker daemon, the node pulls the image by digest,
     # unpacks it, and runs the worker inside it as a process.
+    if not registry_reachable():
+        pytest.skip("Docker Hub is not reachable from this machine")
     cluster.node("h1")
     p = cluster.project(monkeypatch)
     t = p.table("one", [{"id": "a", "x": 1}])

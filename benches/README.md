@@ -175,8 +175,9 @@ What the split shows is left:
   and merged the 64k-row fragments cell writes rely on. It now compacts to the table's own
   fragment size. Referenced and erasable blob hashes go to external sorted key sets
   (`fg_cache::KeySet`): 2M keys (64 MB) each in memory, sorted runs on disk past that,
-  one merge to find what to erase, and the blob listing is streamed. Peak memory at 10M
-  blobs is 247 MB and stops growing once both sets spill.
+  one merge to find what to erase, and the blob listing is streamed. Peak memory measured
+  118 MB at 1M blobs and 247 MB at 10M (15 B per blob); the two in-memory sets are capped
+  at 64 MB each, so growth past 10M should come only from merge buffers (unmeasured).
 - **Shared-memory bodies** were Arrow IPC streams, which Arrow's writer first builds in a
   growing `Vec` (a second copy and fresh pages per 64 MB batch). A body is now the
   batch's ArrayData tree with each buffer copied once straight into the arena region
