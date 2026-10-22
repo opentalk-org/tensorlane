@@ -772,12 +772,10 @@ def python_version(x: int) -> str:
 
 
 def registry_reachable():
-    import urllib.request
+    import socket
 
     try:
-        urllib.request.urlopen("https://registry-1.docker.io/v2/", timeout=5)
-    except urllib.error.HTTPError:
-        return True  # 401: reachable, wants a token
+        socket.create_connection(("registry-1.docker.io", 443), timeout=5).close()
     except OSError:
         return False
     return True
