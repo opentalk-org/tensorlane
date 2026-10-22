@@ -71,6 +71,13 @@ side).
   job's work was handed out twice (they cannot exist yet).
 - Test mode keeps committing to Lance directly.
 
+## Reads before commits
+
+Rows of one table move through the per-row ops a node runtime runs on it in memory: a
+downstream op takes row r as soon as the op before it returns, before the log holding r
+is written (a commit interval later). Readers on other node runtimes and `p.sql` see rows
+once their log is built into Lance.
+
 ## Fencing
 
 An entry is refused when its job is no longer running, or when its generation is neither
@@ -86,8 +93,7 @@ dial it again; see `docs/features/workers.md` ("Failures").
 ## Not implemented
 
 - `by=` buckets (4096 movable buckets with per-bucket state): `by=` is hash mod `count`.
-- Blob packs, same-machine reads of rows not committed yet, and fetching blobs from the
-  peer that announced them.
+- Blob packs, and fetching blobs from the peer that announced them.
 - Rebuilding the catalog from the logs on an empty catalog.
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
   Rows new to a job's tables are appended, but cells of a column over an existing table

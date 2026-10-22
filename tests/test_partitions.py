@@ -280,3 +280,44 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 300
     finally:
         c.close()
+
+
+def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypatch, module, counter):
+    # Commits wait 60 s; the second op must see each row long before that.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="60000")
+    try:
+        c.node("a")
+        m = module(
+            f"""
+            import json, time
+
+            def note(what, x):
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"op": what, "x": x, "t": time.time()}}) + "\\n")
+
+            def first(x: int) -> int:
+                note("first", x)
+                return x + 1
+
+            def second(y: int) -> int:
+                note("second", y)
+                return y * 10
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["y"] = fg.op(m.first)(t.x)
+        t["z"] = fg.op(m.second)(t.y)
+        start = time.time()
+        assert p.run(t.y, t.z).wait(120).status == "succeeded"
+        ec = counter()
+        done_first = {e["x"]: e["t"] for e in ec if e["op"] == "first"}
+        done_second = {e["x"] - 1: e["t"] for e in ec if e["op"] == "second"}
+        lags = [done_second[x] - done_first[x] for x in done_first]
+        assert max(lags) < 5, max(lags)
+        first_log = catalog(c, p).execute("SELECT min(time) FROM logs").fetchone()[0] / 1e6
+        assert all(t_ < first_log for t_ in done_second.values()), "row r went downstream before any commit"
+        assert first_log - start > 0  # a log was written (at the end of the job)
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE z = (x + 1) * 10")[0]["n"] == 200
+    finally:
+        c.close()
