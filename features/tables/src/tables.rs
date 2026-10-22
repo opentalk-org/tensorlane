@@ -420,6 +420,22 @@ impl Tables {
         Ok(version)
     }
 
+    /// The cells of `column` in `ds` (a version of a table), for the rows whose `_id` is in
+    /// `ids`: a batch of `_id`, the cells' keys (`__fg_key_<column>`) and `column`. `None`
+    /// when that version has no such column.
+    pub async fn cells(ds: &Dataset, column: &str, ids: &[&str]) -> Result<Option<RecordBatch>> {
+        let key = crate::columns::internal_key_column(column);
+        if ds.schema().field(column).is_none() || ds.schema().field(&key).is_none() {
+            return Ok(None);
+        }
+        let mut addrs: Vec<u64> = id_addresses(ds, ids).await?.into_values().collect();
+        addrs.sort_unstable();
+        let projection =
+            ProjectionRequest::from_columns(["_id", key.as_str(), column], ds.schema());
+        let b = ds.take_rows(&addrs, projection).await.map_err(lerr)?;
+        Ok(Some(b))
+    }
+
     /// Make the table hold exactly `batches`: rows whose `__fg_hash` is unchanged are left
     /// alone (they keep their `_job`), changed rows are replaced, missing rows deleted.
     pub async fn replace_rows(

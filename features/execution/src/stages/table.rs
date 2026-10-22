@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
-use arrow::compute::{concat_batches, interleave};
-use fg_cache::{CACHE_KEY, cell_keys, entry_keys, merge_probe};
+use arrow::compute::interleave;
+use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
@@ -480,9 +480,12 @@ impl TableStage {
             .collect();
         let mut cached_batch: Option<RecordBatch> = None;
         if !refresh && c.op.options.store && !want.is_empty() {
-            let found = ctx.op_cache(&c.op.name).await?.lookup(&want).await?;
-            if !found.is_empty() {
-                let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
+            let found = ctx
+                .op_cache(&c.op.name)
+                .await?
+                .cells(&ctx.tables, &want)
+                .await?;
+            if let Some(cb) = found {
                 let mut at: HashMap<Key, usize> = HashMap::new();
                 for (j, k) in entry_keys(&cb).into_iter().enumerate() {
                     if let Some(k) = k {
@@ -587,21 +590,27 @@ impl TableStage {
                 .filter(|j| !bad[*j as usize])
                 .collect();
             if c.op.options.store && !looped && !ok.is_empty() {
-                let ok_keys: Vec<Key> = ok
-                    .iter()
-                    .map(|j| keys[misses[*j as usize] as usize])
-                    .collect();
-                let v = take_rows(
-                    &RecordBatch::try_new(resp.values.schema(), resp.values.columns().to_vec())
-                        .map_err(Error::storage)?,
-                    &ok,
-                )?;
-                let entry = RecordBatch::try_from_iter([(
-                    CACHE_KEY,
-                    key_array(ok_keys.iter().copied().map(Some)),
-                )])
-                .map_err(Error::storage)?;
-                let entry = set_column(&entry, "value", v.column(vi).clone(), meta.clone())?;
+                let entry = if c.stored {
+                    let (ok_keys, ok_ids): (Vec<Key>, Vec<&str>) = ok
+                        .iter()
+                        .filter_map(|j| {
+                            let row = misses[*j as usize] as usize;
+                            ids[row].as_deref().map(|id| (keys[row], id))
+                        })
+                        .unzip();
+                    cell_entries(&ok_keys, &self.table, &c.name, &ok_ids, &ctx.job_id)?
+                } else {
+                    let ok_keys = ok.iter().map(|j| keys[misses[*j as usize] as usize]);
+                    let v = take_rows(
+                        &RecordBatch::try_new(resp.values.schema(), resp.values.columns().to_vec())
+                            .map_err(Error::storage)?,
+                        &ok,
+                    )?;
+                    let entry =
+                        RecordBatch::try_from_iter([(CACHE_KEY, key_array(ok_keys.map(Some)))])
+                            .map_err(Error::storage)?;
+                    set_column(&entry, "value", v.column(vi).clone(), meta.clone())?
+                };
                 ctx.sink(&format!("cache:{}", c.op.name))
                     .write(Write::Append(entry))
                     .await?;
