@@ -66,6 +66,9 @@ side).
   generation, builds the fresh ones into Lance (one commit per job and table in the log,
   tables in parallel), records the commits, and adds the log to the catalog's `logs` table
   (applied and rejected counts). That table is the only index of logs.
+- A built log is replaced by its footer and each entry's result (the version it made, or
+  why it was refused): its rows are in Lance, and a node retrying the log after a
+  coordinator restart gets the same results without the log being built twice.
 - Building a log, cells of rows the same log writes join those rows, and rows upserted into
   a table that had no version when the job was planned are appended when none of the
   job's work was handed out twice (they cannot exist yet).
@@ -92,7 +95,7 @@ never applied, so no row computed after a lease moved appears in any version.
 ## Rebuilding the catalog
 
 `fg server` opening a project whose catalog has no tables while its store holds commit
-logs rebuilds the records from the store: one table per dataset (an op output when a log
+logs rebuilds the records from the store (the logs' footers and the Lance datasets): one table per dataset (an op output when a log
 wrote it, else editable), each Lance version as a commit (with the job whose tag is on
 it), one job per job id in the logs (`succeeded` when it tagged an output, else
 `failed`), and the log index. `FOR VERSION AS OF '<job>'` then reads what it read before.

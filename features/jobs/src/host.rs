@@ -86,15 +86,23 @@ impl ProjectHost {
     /// (logs of several nodes build at once; each table's writes stay in order).
     /// `rows_are(job, table)`: whether rows the log upserts can exist already.
     /// `fresh(job, table, generation)` fences them: an entry under a stale lease is never applied
-    /// and its result is the error. Returns each entry's result, in log order.
+    /// and its result is the error. Returns each entry's result, in log order. A built log
+    /// keeps only its footer and these results, so a node retrying it gets them again.
     pub async fn compact_log(
         &self,
         path: &str,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
-    ) -> Result<Vec<std::result::Result<Option<u64>, String>>> {
+    ) -> Result<Vec<fg_partitions::Built>> {
         let started = std::time::Instant::now();
         let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
+        if let Some(built) = footer.built {
+            let rejected = built.iter().filter(|r| r.is_err()).count();
+            self.catalog
+                .record_log(path, &footer.node, built.len() - rejected, rejected)
+                .await?;
+            return Ok(built);
+        }
         let verdicts: Vec<std::result::Result<(), String>> = footer
             .entries
             .iter()
@@ -105,7 +113,7 @@ impl ProjectHost {
         let fresh_index: Vec<usize> = (0..verdicts.len())
             .filter(|&i| verdicts[i].is_ok())
             .collect();
-        let mut out: Vec<std::result::Result<Option<u64>, String>> =
+        let mut out: Vec<fg_partitions::Built> =
             verdicts.iter().map(|v| v.clone().map(|()| None)).collect();
         // Every write of one job to one table becomes one commit, in log order; tables are
         // independent of each other.
@@ -151,18 +159,16 @@ impl ProjectHost {
             }
         }
         let rejected = out.iter().filter(|r| r.is_err()).count();
+        let entries = footer.entries.len();
+        let node = footer.node.clone();
+        fg_partitions::seal_log(&self.store, path, footer, out.clone()).await?;
         self.catalog
-            .record_log(
-                path,
-                &footer.node,
-                footer.entries.len() - rejected,
-                rejected,
-            )
+            .record_log(path, &node, entries - rejected, rejected)
             .await?;
         if rejected > 0 {
             tracing::warn!(%path, rejected, "refused log entries under stale leases");
         }
-        tracing::debug!(%path, entries = footer.entries.len(), ms = started.elapsed().as_millis() as u64, "built a commit log into Lance");
+        tracing::debug!(%path, entries, ms = started.elapsed().as_millis() as u64, "built a commit log into Lance");
         Ok(out)
     }
 

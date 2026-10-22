@@ -12,10 +12,9 @@
 //! The footer indexes every entry (job, lease generation, table, partitions, byte range),
 //! so a reader fetches only the entries it wants with ranged reads.
 
-use std::io::Cursor;
-
 use arrow::array::RecordBatch;
-use arrow::ipc::reader::StreamReader;
+use arrow::buffer::Buffer;
+use arrow::ipc::reader::StreamDecoder;
 use arrow::ipc::writer::StreamWriter;
 use fg_core::{Error, Result};
 use fg_store::Store;
@@ -54,21 +53,40 @@ pub struct LogFooter {
     /// Microseconds since the epoch.
     pub written: i64,
     pub entries: Vec<LogEntry>,
+    /// Set when the coordinator has built the log into Lance: each entry's result. The
+    /// entry bodies are gone then; the footer stays for the catalog rebuild.
+    pub built: Option<Vec<Built>>,
 }
 
-fn encode(batch: &RecordBatch) -> Result<Vec<u8>> {
-    let mut w = StreamWriter::try_new(Vec::new(), &batch.schema()).map_err(Error::storage)?;
+/// What building one entry gave: the version it made, or why it was refused.
+pub type Built = std::result::Result<Option<u64>, String>;
+
+fn encode_into(body: &mut Vec<u8>, batch: &RecordBatch) -> Result<()> {
+    let mut w = StreamWriter::try_new(body, &batch.schema()).map_err(Error::storage)?;
     w.write(batch).map_err(Error::storage)?;
-    w.into_inner().map_err(Error::storage)
+    w.finish().map_err(Error::storage)
 }
 
-fn decode(bytes: Vec<u8>) -> Result<RecordBatch> {
-    let reader = StreamReader::try_new(Cursor::new(bytes), None).map_err(Error::storage)?;
-    let schema = reader.schema();
-    let batches: Vec<RecordBatch> = reader
-        .collect::<std::result::Result<_, _>>()
-        .map_err(Error::storage)?;
-    arrow::compute::concat_batches(&schema, &batches).map_err(Error::storage)
+/// The batch in an entry's bytes; its arrays point into `bytes` (no copy).
+fn decode(bytes: bytes::Bytes) -> Result<RecordBatch> {
+    let mut buf = Buffer::from(bytes);
+    let mut decoder = StreamDecoder::new();
+    let mut batches = Vec::new();
+    while !buf.is_empty() {
+        if let Some(b) = decoder.decode(&mut buf).map_err(Error::storage)? {
+            batches.push(b);
+        }
+    }
+    decoder.finish().map_err(Error::storage)?;
+    match batches.len() {
+        1 => Ok(batches.pop().unwrap()),
+        _ => {
+            let schema = decoder
+                .schema()
+                .ok_or_else(|| Error::Storage("a log entry without a schema".into()))?;
+            arrow::compute::concat_batches(&schema, &batches).map_err(Error::storage)
+        }
+    }
 }
 
 /// Write one log at `path` (relative to the store root) with one PUT. `entries` give each
@@ -87,7 +105,7 @@ pub async fn write_log(
         e.offset = body.len() as u64;
         match &w {
             Write::Delete(p) => e.predicate = Some(p.clone()),
-            _ => body.extend(encode(w.batch().expect("rows"))?),
+            _ => encode_into(&mut body, w.batch().expect("rows"))?,
         }
         e.len = body.len() as u64 - e.offset;
         footer.entries.push(e);
@@ -98,6 +116,25 @@ pub async fn write_log(
     body.extend(MAGIC);
     store.put_object(path, body).await?;
     Ok(footer)
+}
+
+/// Replace a built log with its footer and the entries' results, dropping their bodies:
+/// the rows are in Lance, and a node retrying the log gets the same results back.
+pub async fn seal_log(
+    store: &Store,
+    path: &str,
+    mut footer: LogFooter,
+    built: Vec<Built>,
+) -> Result<()> {
+    for e in &mut footer.entries {
+        e.offset = 0;
+        e.len = 0;
+    }
+    footer.built = Some(built);
+    let mut body = serde_json::to_vec(&footer).map_err(Error::protocol)?;
+    body.extend((body.len() as u64).to_le_bytes());
+    body.extend(MAGIC);
+    store.put_object(path, body).await
 }
 
 /// Read a log's footer: two ranged reads (trailer, then footer).
@@ -205,6 +242,7 @@ mod tests {
             seq: 7,
             written: 0,
             entries: vec![],
+            built: None,
         };
         let writes = vec![
             (entry("a", 0), Write::Upsert(rows(&["x", "y"]))),
@@ -228,5 +266,14 @@ mod tests {
             .unwrap();
         assert!(matches!(&all[1].1, Write::Delete(p) if p == "_id = 'z'"));
         assert_eq!(all[0].0.rows, 2);
+
+        let built = vec![Ok(Some(4)), Err("stale".to_string()), Ok(None)];
+        seal_log(&store, "logs/n1/7.fglog", f, built.clone())
+            .await
+            .unwrap();
+        let (sealed, start) = read_footer(&store, "logs/n1/7.fglog").await.unwrap();
+        assert_eq!(start, 0, "only the footer is left");
+        assert_eq!(sealed.built, Some(built));
+        assert_eq!(sealed.entries.len(), 3);
     }
 }

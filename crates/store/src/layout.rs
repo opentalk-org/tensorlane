@@ -162,14 +162,12 @@ impl Store {
     }
 
     /// The bytes `range` of the object at `rel` (one ranged GET).
-    pub async fn get_range(&self, rel: &str, range: std::ops::Range<u64>) -> Result<Vec<u8>> {
+    pub async fn get_range(&self, rel: &str, range: std::ops::Range<u64>) -> Result<bytes::Bytes> {
         let path = self.object_path(rel)?;
-        let b = self
-            .objects
+        self.objects
             .get_range(&path, range)
             .await
-            .map_err(Error::storage)?;
-        Ok(b.to_vec())
+            .map_err(Error::storage)
     }
 
     /// The size of the object at `rel`.

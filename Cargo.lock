@@ -2671,6 +2671,7 @@ name = "fg-partitions"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "bytes",
  "fg-core",
  "fg-store",
  "fg-tables",
@@ -2766,6 +2767,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "blake3",
+ "bytes",
  "fg-core",
  "futures",
  "object_store 0.14.2",

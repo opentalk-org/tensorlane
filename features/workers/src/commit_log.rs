@@ -140,6 +140,7 @@ async fn flush(
         seq,
         written: fg_catalog::now_micros(),
         entries: vec![],
+        built: None,
     };
     write_log(store, path, footer, writes).await?;
     let reply = coord

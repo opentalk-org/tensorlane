@@ -338,6 +338,9 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         query = f"SELECT _id, d FROM nums FOR VERSION AS OF '{job.id}' ORDER BY _id"
         before = rows(p, query)
         assert len(before) == 300
+        for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog"):
+            b = f.read_bytes()
+            assert int.from_bytes(b[-16:-8], "little") + 16 == len(b), "a built log keeps its footer only"
         c.kill_server()
         for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
             f.unlink()

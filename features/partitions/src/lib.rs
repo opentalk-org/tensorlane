@@ -5,5 +5,7 @@
 mod log;
 mod write;
 
-pub use log::{LOG_DIR, LogEntry, LogFooter, read_entries, read_footer, write_log};
+pub use log::{
+    Built, LOG_DIR, LogEntry, LogFooter, read_entries, read_footer, seal_log, write_log,
+};
 pub use write::{Applied, Rows, Write, apply};
