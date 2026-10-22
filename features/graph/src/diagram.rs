@@ -85,10 +85,7 @@ impl<'a> Builder<'a> {
     }
 
     fn note(&mut self, key: &str, note: String) {
-        let b = &mut self.boxes[self.by_key[key]];
-        if !b.notes.contains(&note) {
-            b.notes.push(note);
-        }
+        self.boxes[self.by_key[key]].notes.push(note);
     }
 
     fn edge(&mut self, from: &str, to: &str, label: Vec<String>) {
@@ -192,10 +189,14 @@ impl<'a> Builder<'a> {
                 parts.push("store=False".into());
             }
         }
-        if let Some((done, cached)) = self.counts.get(op) {
-            parts.push(format!("done {done} cached {cached}"));
-        }
         parts.join(" · ")
+    }
+
+    /// `done N cached M` of a job's op or view, if any.
+    fn counted(&self, name: &str) -> Option<String> {
+        self.counts
+            .get(name)
+            .map(|(done, cached)| format!("done {done} cached {cached}"))
     }
 
     fn tables(&mut self) {
@@ -323,11 +324,13 @@ impl<'a> Builder<'a> {
                 None => return,
             },
         };
-        let label = vec![
+        let counted = self.counted(op);
+        let mut label = vec![
             shape_label(*shape).to_string(),
             call.clone(),
             placement.clone(),
         ];
+        label.extend(counted.clone());
         let mut sources: Vec<String> = vec![];
         if let Some(t) = row_table {
             sources.push(self.input_box(t));
@@ -354,11 +357,17 @@ impl<'a> Builder<'a> {
                 self.note(&target, format!("{c} = {call}"));
                 if !drawn {
                     self.note(&target, format!("  {} · {placement}", shape_label(*shape)));
+                    if let Some(c) = counted {
+                        self.note(&target, format!("  {c}"));
+                    }
                 }
             }
             None if !drawn => {
                 self.note(&target, call.clone());
                 self.note(&target, format!("{} · {placement}", shape_label(*shape)));
+                if let Some(c) = counted {
+                    self.note(&target, c);
+                }
             }
             None => {}
         }
@@ -407,11 +416,10 @@ impl<'a> Builder<'a> {
             false => "SQL, row-local (streams)",
         };
         let name = self.ix.table_of(&n.id).unwrap_or_default().to_string();
-        let mut note = kind.to_string();
-        if let Some((done, cached)) = self.counts.get(&name) {
-            note = format!("{note} · done {done} cached {cached}");
+        self.note(&target, kind.to_string());
+        if let Some(c) = self.counted(&name) {
+            self.note(&target, c);
         }
-        self.note(&target, note);
         for t in inputs {
             let from = self.input_box(t);
             self.edge(&from, &target, vec!["SQL".into()]);
@@ -451,8 +459,11 @@ impl<'a> Builder<'a> {
                     .or_else(|| self.ix.column_of(i).map(|(t, _)| t))
                     .and_then(|t| self.table_box.get(t).cloned())
             });
-            if let Some(t) = target {
-                self.note(&t, format!("in @graph `{name}`"));
+            let note = format!("in @graph `{name}`");
+            if let Some(t) = target
+                && !self.boxes[self.by_key[&t]].notes.contains(&note)
+            {
+                self.note(&t, note);
             }
         }
     }
