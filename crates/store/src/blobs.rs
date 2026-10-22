@@ -265,4 +265,35 @@ mod tests {
         assert_eq!(store.blobs().read(&h1).await.unwrap(), b"hello");
         assert!(dir.path().join("s/_fieldgraph.json").exists());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_puts_of_one_content_all_succeed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path().join("s").to_str().unwrap(),
+            &dir.path().join("c"),
+        )
+        .await
+        .unwrap();
+        for round in 0..20 {
+            let f = dir.path().join(format!("{round}.bin"));
+            std::fs::write(&f, format!("content {round}")).unwrap();
+            let puts = (0..32).map(|i| {
+                let (blobs, f) = (store.blobs().clone(), f.clone());
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        blobs.put_file(&f).await
+                    } else {
+                        blobs.put_bytes(std::fs::read(&f).unwrap()).await
+                    }
+                })
+            });
+            let hashes: Vec<String> = futures::future::join_all(puts)
+                .await
+                .into_iter()
+                .map(|r| r.unwrap().unwrap())
+                .collect();
+            assert!(hashes.iter().all(|h| h == &hashes[0]));
+        }
+    }
 }

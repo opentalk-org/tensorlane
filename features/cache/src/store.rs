@@ -1,6 +1,11 @@
-use arrow::array::{Array, RecordBatch};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
+use arrow::compute::interleave;
+use arrow::datatypes::{Field, Schema};
 use fg_core::{Error, Key, Result};
-use fg_tables::{Tables, key_at};
+use fg_tables::{Tables, cast_unified, internal_key_column, key_array, key_at, unify};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::deps::datafusion::common::ScalarValue;
@@ -14,11 +19,22 @@ use lance_index::scalar::ScalarIndexParams;
 pub const CACHE_KEY: &str = "__fg_key";
 /// Name of the scalar index over `__fg_key`.
 pub const CACHE_INDEX: &str = "__fg_key_idx";
+/// Columns of a per-row op's entry: the table, column and `_id` of the cell it refers to.
+const ENTRY_TABLE: &str = "__fg_table";
+const ENTRY_COLUMN: &str = "__fg_column";
+const ENTRY_ROW: &str = "_id";
+/// The job that computed the cell; its outputs are tagged with its id at the version it
+/// finished, which holds the cell even after a later job rewrote the row.
+const ENTRY_JOB: &str = "_job";
 
 const LOOKUP_CHUNK: usize = 2048;
 
 /// One op's cache entries (`store/cache/<op>.lance`). Entries are independent of the table a
-/// cell was computed for, so any table's rows can hit them.
+/// cell was computed for, so any table's rows can hit them. A per-row op's entry for a cell
+/// stored in a table holds no value: it names that cell ([`cell_entries`]), and is a hit
+/// while the cell holds its key ([`OpCache::cells`]). A cell of an unnamed column is stored
+/// nowhere else, so its entry holds the value (`value`). A 1→N op's entries are its child
+/// rows.
 ///
 /// A job probes the entries as they were when it opened the cache, with the key index
 /// brought up to date then: entries the job writes itself are never probed, so the probe
@@ -71,6 +87,240 @@ impl OpCache {
         }
         Ok(out)
     }
+}
+
+/// Entries for the cells `job` just computed into `column` of `table` (one per key and `_id`).
+pub fn cell_entries(
+    keys: &[Key],
+    table: &str,
+    column: &str,
+    ids: &[&str],
+    job: &str,
+) -> Result<RecordBatch> {
+    let n = keys.len();
+    RecordBatch::try_from_iter([
+        (CACHE_KEY, key_array(keys.iter().copied().map(Some))),
+        (
+            ENTRY_TABLE,
+            Arc::new(StringArray::from(vec![table; n])) as ArrayRef,
+        ),
+        (
+            ENTRY_COLUMN,
+            Arc::new(StringArray::from(vec![column; n])) as ArrayRef,
+        ),
+        (
+            ENTRY_ROW,
+            Arc::new(StringArray::from(ids.to_vec())) as ArrayRef,
+        ),
+        (
+            ENTRY_JOB,
+            Arc::new(StringArray::from(vec![job; n])) as ArrayRef,
+        ),
+    ])
+    .map_err(Error::storage)
+}
+
+/// An entry: the cell it names (table, column, `_id`) and the job that computed it.
+struct Entry {
+    key: Key,
+    table: String,
+    column: String,
+    id: String,
+    job: String,
+}
+
+impl OpCache {
+    /// The cached cells of `keys`, read from the cells their entries name: a batch of
+    /// `__fg_key` and `value` (with the column's field metadata), one row per key found.
+    /// Each cell is read from the table's latest version, else from the version its job
+    /// finished at; a cell that holds another key in both (or whose version GC removed) is
+    /// a miss.
+    pub async fn cells(&self, tables: &Tables, keys: &[Key]) -> Result<Option<RecordBatch>> {
+        let mut pending = Vec::new();
+        let mut found = Found::default();
+        for b in &self.lookup(keys).await? {
+            let (refs, values) = entries(b);
+            pending.extend(refs);
+            if !values.is_empty() {
+                found.values(b, &values)?;
+            }
+        }
+        // First the latest version of each table, then the versions their jobs finished at.
+        let mut latest: HashMap<(String, String), Vec<Entry>> = HashMap::new();
+        for e in pending {
+            latest
+                .entry((e.table.clone(), e.column.clone()))
+                .or_default()
+                .push(e);
+        }
+        let mut older: HashMap<(String, String, String), Vec<Entry>> = HashMap::new();
+        for ((table, column), want) in latest {
+            let Some(ds) = tables.latest(&table).await? else {
+                continue;
+            };
+            for e in found.take(&ds, &column, want).await? {
+                older
+                    .entry((e.table.clone(), e.column.clone(), e.job.clone()))
+                    .or_default()
+                    .push(e);
+            }
+        }
+        for ((table, column, job), want) in older {
+            let ds = match tables.at_tag(&table, &job).await {
+                Ok(ds) => ds,
+                Err(Error::VersionGone(_) | Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            found.take(&ds, &column, want).await?;
+        }
+        found.batch(&self.op)
+    }
+}
+
+/// Cells found so far for a lookup.
+#[derive(Default)]
+struct Found {
+    keys: Vec<Key>,
+    seen: HashSet<Key>,
+    parts: Vec<ArrayRef>,
+    at: Vec<(usize, usize)>,
+    field: Option<Field>,
+}
+
+impl Found {
+    /// Take the cells of `want` that `ds` holds under their keys; returns the entries it
+    /// does not hold that way.
+    async fn take(&mut self, ds: &Dataset, column: &str, want: Vec<Entry>) -> Result<Vec<Entry>> {
+        let want: Vec<Entry> = want
+            .into_iter()
+            .filter(|e| !self.seen.contains(&e.key))
+            .collect();
+        let ids: Vec<&str> = want.iter().map(|e| e.id.as_str()).collect();
+        let Some(b) = Tables::cells(ds, column, &ids).await? else {
+            return Ok(want);
+        };
+        let key_col = b.column_by_name(&internal_key_column(column)).unwrap();
+        let row_of: HashMap<&str, usize> = b
+            .column_by_name("_id")
+            .unwrap()
+            .as_string::<i32>()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, id)| id.map(|id| (id, i)))
+            .collect();
+        let part = self.parts.len();
+        let mut rest = Vec::new();
+        for e in want {
+            match row_of.get(e.id.as_str()) {
+                Some(&i) if key_at(key_col.as_ref(), i) == Some(e.key) => {
+                    if self.seen.insert(e.key) {
+                        self.keys.push(e.key);
+                        self.at.push((part, i));
+                    }
+                }
+                _ => rest.push(e),
+            }
+        }
+        let f = b
+            .schema()
+            .field_with_name(column)
+            .map_err(Error::storage)?
+            .clone();
+        self.part(f, b.column_by_name(column).unwrap().clone())?;
+        Ok(rest)
+    }
+
+    /// Take the values that entries hold themselves (rows `rows` of `b`).
+    fn values(&mut self, b: &RecordBatch, rows: &[(usize, Key)]) -> Result<()> {
+        let f = b
+            .schema()
+            .field_with_name("value")
+            .map_err(Error::storage)?
+            .clone();
+        let part = self.parts.len();
+        for (i, k) in rows {
+            if self.seen.insert(*k) {
+                self.keys.push(*k);
+                self.at.push((part, *i));
+            }
+        }
+        self.part(f, b.column_by_name("value").unwrap().clone())
+    }
+
+    fn part(&mut self, f: Field, values: ArrayRef) -> Result<()> {
+        self.field = Some(match self.field.take() {
+            None => f,
+            Some(prev) => {
+                let t = unify(prev.data_type(), f.data_type()).ok_or_else(|| {
+                    Error::Storage(format!("cached cells of {} disagree in type", f.name()))
+                })?;
+                prev.with_data_type(t)
+            }
+        });
+        self.parts.push(values);
+        Ok(())
+    }
+
+    fn batch(self, op: &str) -> Result<Option<RecordBatch>> {
+        let Some(field) = self.field else {
+            return Ok(None);
+        };
+        if self.keys.is_empty() {
+            return Ok(None);
+        }
+        let parts: Vec<ArrayRef> = self
+            .parts
+            .iter()
+            .map(|a| cast_unified(a, field.data_type()))
+            .collect::<Result<_>>()
+            .map_err(|e| Error::Storage(format!("cached cells of {op}: {e}")))?;
+        let refs: Vec<&dyn Array> = parts.iter().map(|a| a.as_ref()).collect();
+        let values = interleave(&refs, &self.at).map_err(Error::storage)?;
+        let schema = Schema::new(vec![
+            Field::new(CACHE_KEY, fg_tables::key_type(), true),
+            Field::new("value", field.data_type().clone(), true)
+                .with_metadata(field.metadata().clone()),
+        ]);
+        RecordBatch::try_new(
+            Arc::new(schema),
+            vec![key_array(self.keys.iter().copied().map(Some)), values],
+        )
+        .map(Some)
+        .map_err(Error::storage)
+    }
+}
+
+/// The entries of a lookup batch: those that name a cell, and (row, key) of those that hold
+/// their value. Rows of a 1→N op's entries are neither.
+fn entries(b: &RecordBatch) -> (Vec<Entry>, Vec<(usize, Key)>) {
+    let keys = entry_keys(b);
+    let value = b.column_by_name("value");
+    let cols = [ENTRY_TABLE, ENTRY_COLUMN, ENTRY_ROW, ENTRY_JOB].map(|c| b.column_by_name(c));
+    let names = match cols {
+        [Some(t), Some(c), Some(r), Some(j)] => Some((
+            t.as_string::<i32>(),
+            c.as_string::<i32>(),
+            r.as_string::<i32>(),
+            j.as_string::<i32>(),
+        )),
+        _ => None,
+    };
+    let (mut refs, mut values) = (Vec::new(), Vec::new());
+    for (i, k) in keys.into_iter().enumerate() {
+        let Some(key) = k else { continue };
+        match &names {
+            Some((t, c, r, j)) if t.is_valid(i) => refs.push(Entry {
+                key,
+                table: t.value(i).to_string(),
+                column: c.value(i).to_string(),
+                id: r.value(i).to_string(),
+                job: j.value(i).to_string(),
+            }),
+            _ if value.is_some() => values.push((i, key)),
+            _ => {}
+        }
+    }
+    (refs, values)
 }
 
 /// Bring the key index of `cache:<op>` up to date (a job that ended normally already did).
@@ -166,5 +416,86 @@ mod tests {
         assert_eq!(n, 2);
         let k = entry_keys(&got[0]);
         assert!(k.iter().all(|k| k.is_some()));
+        // Entries holding their values (cells of unnamed columns) are cells too.
+        let cells = cache.cells(&tables, &[keys[3]]).await.unwrap().unwrap();
+        assert_eq!(entry_keys(&cells), vec![Some(keys[3])]);
+        let v = cells.column_by_name("value").unwrap();
+        assert_eq!(v.as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
+    }
+
+    #[tokio::test]
+    async fn entries_hit_while_their_cell_holds_the_key() {
+        use arrow::array::StringArray;
+        use fg_tables::{SystemColumns, with_system_columns};
+
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let tables = Tables::new(store);
+        let (k1, k2, other) = (Key::of(b"a"), Key::of(b"b"), Key::of(b"recomputed"));
+        let rows = |keys: [Key; 2], values: [&str; 2]| {
+            let user = RecordBatch::try_from_iter([
+                ("__fg_key_c", key_array(keys.map(Some))),
+                (
+                    "c",
+                    Arc::new(StringArray::from(values.to_vec())) as ArrayRef,
+                ),
+            ])
+            .unwrap();
+            with_system_columns(
+                SystemColumns {
+                    ids: vec!["x".into(), "y".into()],
+                    positions: vec![vec![0], vec![1]],
+                    job: Some("job-1".into()),
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        let v1 = tables
+            .upsert_rows("t", vec![rows([k1, k2], ["one", "two"])])
+            .await
+            .unwrap()
+            .unwrap();
+        let entries = cell_entries(&[k1, k2], "t", "c", &["x", "y"], "job-1").unwrap();
+        tables.append_rows("cache:op", vec![entries]).await.unwrap();
+
+        let cache = OpCache::open(&tables, "op").await.unwrap();
+        let got = cache
+            .cells(&tables, &[k2, Key::of(b"missing")])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry_keys(&got), vec![Some(k2)]);
+        let v = got.column_by_name("value").unwrap().as_string::<i32>();
+        assert_eq!(v.value(0), "two");
+
+        // The cell of `y` is recomputed under another key: its entry hits only through the
+        // version its job finished at.
+        tables
+            .upsert_rows("t", vec![rows([k1, other], ["one", "new"])])
+            .await
+            .unwrap();
+        assert!(cache.cells(&tables, &[k2]).await.unwrap().is_none());
+        tables.tag("t", "job-1", v1).await.unwrap();
+        let got = cache.cells(&tables, &[k2]).await.unwrap().unwrap();
+        assert_eq!(
+            got.column_by_name("value")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "two"
+        );
+        let got = cache.cells(&tables, &[k1]).await.unwrap().unwrap();
+        assert_eq!(
+            got.column_by_name("value")
+                .unwrap()
+                .as_string::<i32>()
+                .value(0),
+            "one"
+        );
     }
 }
