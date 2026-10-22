@@ -1039,7 +1039,7 @@ impl StreamStage {
             return Ok(());
         }
         let mut conds = Vec::new();
-        if self.plan.partitions > 1 {
+        if self.plan.by.is_some() {
             conds.push(format!("array_element(_pos, 1) = {p}"));
         }
         if let Some(k) = keep_until {
