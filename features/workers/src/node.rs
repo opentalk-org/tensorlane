@@ -464,6 +464,7 @@ impl NodeHost {
                 } => {
                     let me = node.clone();
                     tokio::spawn(async move {
+                        let (p, job) = (project.clone(), plan.job_id.clone());
                         let lease = Leased {
                             project,
                             store,
@@ -475,7 +476,23 @@ impl NodeHost {
                             chunked,
                         };
                         if let Err(e) = me.clone().lease(lease, *plan).await {
-                            tracing::error!("lease failed: {e}");
+                            // A job this node cannot take (its workers' env does not build,
+                            // its policy rejects a step) fails instead of waiting.
+                            tracing::error!("lease of {job} failed: {e}");
+                            me.jobs.lock().unwrap().remove(&job);
+                            let _ = me
+                                .coord
+                                .call(
+                                    "finished",
+                                    json!({
+                                        "project": p,
+                                        "job": job,
+                                        "generation": generation,
+                                        "status": "failed",
+                                        "error": e.to_string(),
+                                    }),
+                                )
+                                .await;
                         }
                     });
                 }
@@ -786,7 +803,13 @@ impl NodeHost {
         let own = env::Env {
             python: self.opts.python.clone(),
             dir: None,
+            rootfs: None,
         };
+        if self.opts.mode == Mode::Process
+            && let Some(image) = spec.env.as_deref().map(docker_image).transpose()?.flatten()
+        {
+            return self.image_env(&image).await;
+        }
         // On a policy host, code and packages come from the node's own env.
         let Some(code) = code.filter(|_| self.opts.policy.is_none()) else {
             return Ok(own);
@@ -800,15 +823,7 @@ impl NodeHost {
                 .map_err(Error::worker)??;
         }
         let project_dir = match &spec.env {
-            Some(e) if docker_image(e)?.is_some() => {
-                if self.opts.mode == Mode::Process {
-                    return Err(Error::Worker(format!(
-                        "worker {:?}: running env {e:?} in process mode needs the image unpacked, which this node runtime does not do yet",
-                        spec.name
-                    )));
-                }
-                return Ok(own);
-            }
+            Some(e) if docker_image(e)?.is_some() => return Ok(own),
             Some(e) => dir.join(e),
             None if dir.join("uv.lock").exists() => dir.clone(),
             None => return Ok(own),
@@ -821,6 +836,32 @@ impl NodeHost {
         tokio::task::spawn_blocking(move || env::build(&root, &project, &project_dir, &python))
             .await
             .map_err(Error::worker)?
+    }
+
+    /// A `docker://` env in `process` mode: the image unpacked on this machine, with the
+    /// worker's packages installed for its Python.
+    async fn image_env(&self, image: &str) -> Result<env::Env> {
+        let (root, config) = crate::image::unpack(&self.opts.cache_root, image).await?;
+        let python = crate::image::python_in(&root, &config)?;
+        let uv = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|d| d.join("uv"))
+                    .find(|u| u.exists())
+            })
+            .ok_or_else(|| Error::Worker("unpacking a docker:// env needs uv on PATH".into()))?;
+        let uv = uv.canonicalize()?;
+        let cache = self.opts.cache_root.join("uv");
+        let r = root.clone();
+        let py =
+            tokio::task::spawn_blocking(move || crate::image::worker_env(&r, &python, &uv, &cache))
+                .await
+                .map_err(Error::worker)??;
+        Ok(env::Env {
+            python: PathBuf::from(py),
+            dir: None,
+            rootfs: Some(root),
+        })
     }
 
     async fn ensure_workers(
@@ -931,7 +972,34 @@ impl NodeHost {
             envs: self.opts.cache_root.join("envs"),
             socket_dir: self.opts.run_dir.clone(),
             image: spec.env.as_deref().map(docker_image).transpose()?.flatten(),
+            rootfs: env.rootfs.clone(),
+            binds: self.image_binds(&overlay),
         })
+    }
+
+    /// Host paths a worker inside an unpacked image sees: in `process` mode it runs on this
+    /// machine's files with the image's userland, so the fieldgraph package and the project
+    /// code it imports (under `/home`, `/tmp` or `PYTHONPATH`), this node's sockets and
+    /// caches, and `/nix` (uv and the extension's libraries).
+    fn image_binds(&self, overlay: &[String]) -> Vec<PathBuf> {
+        let mut b: Vec<PathBuf> = overlay.iter().map(PathBuf::from).collect();
+        b.extend(["/home", "/tmp"].map(PathBuf::from));
+        if let Some(pp) = std::env::var_os("PYTHONPATH") {
+            b.extend(std::env::split_paths(&pp));
+        }
+        b.push(self.opts.run_dir.clone());
+        b.push(self.opts.cache_root.clone());
+        if let Some(dir) = self.socket.parent() {
+            b.push(dir.to_path_buf());
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            b.push(PathBuf::from(home).join(".cache"));
+        }
+        b.push(PathBuf::from("/nix"));
+        b.retain(|p| p.exists());
+        b.sort();
+        b.dedup();
+        b
     }
 
     /// Start a worker process and restart it whenever it exits while still wanted.
@@ -973,7 +1041,10 @@ impl NodeHost {
         match self.opts.mode {
             Mode::Process => {
                 let mut argv = cgroup_wrapper(l).unwrap_or_default();
-                argv.extend(l.argv.iter().cloned());
+                match &l.rootfs {
+                    Some(root) => argv.extend(crate::image::chroot_argv(root, &l.binds, &l.argv)),
+                    None => argv.extend(l.argv.iter().cloned()),
+                }
                 let mut cmd = tokio::process::Command::new(&argv[0]);
                 cmd.args(&argv[1..])
                     .env_clear()

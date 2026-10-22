@@ -10,6 +10,7 @@ mod commit_log;
 mod docker;
 mod env;
 mod http;
+mod image;
 mod kube;
 mod launch;
 mod node;

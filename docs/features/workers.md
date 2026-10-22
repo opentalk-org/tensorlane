@@ -100,8 +100,18 @@ At `p.run` the coordinator places every worker definition before it records the 
 - Workers in a uv env append the node's `fieldgraph` and its runtime dependencies to
   `sys.path`, after the env's own packages.
 - `env="docker://<image>@sha256:<digest>"` runs that image in `docker` and `k3s` mode. In
-  `process` mode the node runtime does not unpack images yet; such a worker fails to
-  start with that message.
+  `process` mode (`features/workers/src/image.rs`):
+  - The node pulls the image from its registry by digest, without a Docker daemon (an
+    anonymous token from the registry's `WWW-Authenticate` service), checks every blob
+    against its digest, and unpacks the layers with their whiteouts into
+    `<root>/images/<digest>/rootfs`, once per machine.
+  - It installs the worker's packages (pyarrow, pandas, cloudpickle) for the image's
+    `python3` into `/opt/fieldgraph/env` inside it, with uv and the machine's uv cache.
+  - The worker runs inside the image as a process: a user and mount namespace
+    (`unshare -r`, no root), the host's `/home`, `/tmp`, `/nix`, the node's sockets and
+    caches bind-mounted, then `chroot`. The image's glibc must be at least the one the
+    `fieldgraph` extension was built against (2.39 here, so Debian trixie, not bookworm).
+- A `docker://` env without `@sha256:` is rejected by `p.worker`.
 
 ## Code bundles
 
@@ -201,6 +211,5 @@ workers write.
 
 - Host policies (`fg node --policy`), tokens and project isolation on shared clusters.
 - Fetching blobs from peers before they are durable in the store.
-- Unpacking `docker://` images in `process` mode.
 - Workers in other languages for shapes other than 1→1.
 - Generator calls and stream feeds on another machine than the job's home node.

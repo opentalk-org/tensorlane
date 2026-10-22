@@ -759,3 +759,30 @@ def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch):
     assert progress(edited)["double"]["done"] == 500, "new code: every cell recomputes"
     second = rows(p, "SELECT DISTINCT op_key FROM fg.calls WHERE job = ? AND op = 'double'", [edited.id])
     assert second[0]["op_key"] != first[0]["op_key"]
+
+
+# Debian trixie: its glibc is new enough for the extension built here.
+IMAGE = "python:3.13-slim-trixie@sha256:27b7c9d4f13ca20bb1170148f02095d50a5dfce1f7f2dabf5ca273727e43b7ea"
+
+
+def python_version(x: int) -> str:
+    import sys
+
+    return sys.version
+
+
+def test_a_docker_env_runs_unpacked_in_process_mode(cluster, monkeypatch):
+    # Design 3.8 and 7: without a Docker daemon, the node pulls the image by digest,
+    # unpacks it, and runs the worker inside it as a process.
+    cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    t = p.table("one", [{"id": "a", "x": 1}])
+    op = fg.op(python_version)
+    t["v"] = op(t.x)
+    p.worker("img", ops=[op], env=f"docker://{IMAGE}")
+    job = p.run(t.v).wait(900)
+    assert job.status == "succeeded", job._error
+    v = rows(p, "SELECT v FROM one")[0]["v"]
+    assert v.startswith("3.13.") and not v.startswith(f"{sys.version_info[0]}.{sys.version_info[1]}.")
+    with pytest.raises(ValueError, match="sha256"):
+        p.worker("bad", ops=[op], env="docker://python:3.13-slim")

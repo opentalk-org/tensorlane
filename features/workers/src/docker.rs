@@ -140,6 +140,8 @@ pub(crate) mod tests {
             envs: "/var/cache/fg/envs".into(),
             socket_dir: "/run/fg".into(),
             image: None,
+            rootfs: None,
+            binds: vec![],
         };
         let id = run_at(sock.to_str().unwrap(), &docker_create(&launch))
             .await

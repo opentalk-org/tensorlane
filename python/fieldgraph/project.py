@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import socket
 import time
 import tomllib
@@ -272,6 +273,14 @@ class Project:
         """Define a kind of worker process."""
         if count < 1 or cpu < 0 or gpu < 0:
             raise ValueError("count >= 1, cpu >= 0 and gpu >= 0 are required")
+        if (
+            env is not None
+            and env.startswith("docker://")
+            and not re.fullmatch(r"docker://[^@\s]+@sha256:[0-9a-f]{64}", env)
+        ):
+            raise ValueError(
+                f"env={env!r}: a docker env names its image by digest, docker://<image>@sha256:<64 hex>"
+            )
         names = []
         for o in ops:
             if isinstance(o, Op):
