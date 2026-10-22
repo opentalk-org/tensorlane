@@ -1,9 +1,14 @@
 //! The per-connection shared-memory arena: one file under `/dev/shm` that the sender maps
-//! writable and the receiver maps read-only. The sender encodes a batch's Arrow IPC stream
-//! straight into a free region (the one copy) and sends `name, offset, length`; the
-//! receiver's arrays point into the region, and when the last of them is dropped the
-//! receiver sends `Release` and the sender reuses the region. Pages are touched once, so
-//! steady-state batches cost one memory copy and no page faults.
+//! writable and the receiver maps read-only. The protocol, for any user of a region:
+//!
+//! 1. `Arena::write` allocates a free region (`RegionWriter::alloc`) and encodes the batch
+//!    into it (`buffers::encode`), each buffer copied once or named where it already is.
+//! 2. The sender sends the handle `name, offset, length` (`BodyKind::Buffers`).
+//! 3. The receiver maps the arena once (`Mapped::view`); its arrays point into the region.
+//! 4. When the last of them is dropped, the receiver sends `Release { offset }` and the
+//!    sender's `Arena::release` makes the region reusable. Regions are reused in
+//!    allocation order (a ring), so pages are touched once and steady-state batches cost
+//!    one memory copy and no page faults.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -14,8 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
-use arrow_ipc::writer::StreamWriter;
 use fg_core::{Error, Result};
+
+use crate::buffers::{BodyHandle, Ref, RegionWriter};
 use memmap2::{Mmap, MmapMut};
 use tokio::sync::mpsc;
 
@@ -70,7 +76,7 @@ impl Arena {
         })
     }
 
-    fn alloc(&self, want: usize) -> Option<usize> {
+    fn reserve(&self, want: usize) -> Option<usize> {
         let want = want.div_ceil(ALIGN) * ALIGN;
         let mut r = self.regions.lock().unwrap();
         let off = match (r.front(), r.back()) {
@@ -107,38 +113,34 @@ impl Arena {
         }
     }
 
-    /// Encode `batch` into a free region; `(offset, length)`, or `None` when the arena has
+    /// Encode `batch` into a free region (`buffers::encode`): buffers `can_ref` names stay
+    /// where they are, the rest are copied once into the region. `None` when the arena has
     /// no room (the caller falls back to a one-off segment).
-    pub fn write(&self, batch: &RecordBatch) -> Result<Option<(usize, usize)>> {
-        // The IPC stream is the buffers plus metadata and padding; Arrow's writer pads more
-        // than the buffers' own sizes suggest (8.39 MB of int64 encode to 8.52 MB).
-        let mem = batch.get_array_memory_size();
-        let bound = mem + mem / 16 + (1 << 20);
-        if bound > self.len / 2 {
-            return Ok(None);
+    pub fn write(
+        &self,
+        batch: &RecordBatch,
+        can_ref: &dyn Fn(&Buffer) -> Option<Ref>,
+    ) -> Result<Option<BodyHandle>> {
+        crate::buffers::encode(batch, self, can_ref)
+    }
+}
+
+impl RegionWriter for Arena {
+    fn arena(&self) -> &str {
+        &self.name
+    }
+
+    fn alloc(&self, len: usize) -> Option<(usize, &mut [u8])> {
+        if len > self.len / 2 {
+            return None;
         }
-        let Some(off) = self.alloc(bound) else {
-            return Ok(None);
-        };
-        // SAFETY: `[off, off + bound)` lies inside the mapping (checked by `alloc`) and was
-        // just allocated to this call, so nothing else reads or writes it until its handle
-        // is sent.
-        let region = unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(off), bound) };
-        let mut cursor = std::io::Cursor::new(region);
-        let written = (|| -> std::result::Result<usize, arrow_schema::ArrowError> {
-            let mut w = StreamWriter::try_new(&mut cursor, &batch.schema())?;
-            w.write(batch)?;
-            w.finish()?;
-            drop(w);
-            Ok(cursor.position() as usize)
-        })();
-        match written {
-            Ok(n) => Ok(Some((off, n))),
-            Err(_) => {
-                self.release(off);
-                Ok(None)
-            }
-        }
+        let off = self.reserve(len)?;
+        // SAFETY: `[off, off + len)` lies inside the mapping (checked by `reserve`) and was
+        // just reserved for this caller, so nothing else reads or writes it until its handle
+        // is sent and released.
+        Some((off, unsafe {
+            std::slice::from_raw_parts_mut(self.base.as_ptr().add(off), len)
+        }))
     }
 }
 
@@ -218,14 +220,14 @@ mod tests {
     fn regions_are_reused_after_release() {
         let dir = tempfile::tempdir().unwrap();
         let a = Arena::create(dir.path()).unwrap();
-        let x = a.alloc(ARENA_BYTES / 2).unwrap();
-        let y = a.alloc(ARENA_BYTES / 4).unwrap();
-        assert!(a.alloc(ARENA_BYTES / 2).is_none(), "full");
+        let x = a.reserve(ARENA_BYTES / 2).unwrap();
+        let y = a.reserve(ARENA_BYTES / 4).unwrap();
+        assert!(a.reserve(ARENA_BYTES / 2).is_none(), "full");
         a.release(y);
-        assert!(a.alloc(ARENA_BYTES / 2).is_none(), "x is still read");
+        assert!(a.reserve(ARENA_BYTES / 2).is_none(), "x is still read");
         a.release(x);
         assert_eq!(
-            a.alloc(ARENA_BYTES / 2),
+            a.reserve(ARENA_BYTES / 2),
             Some(0),
             "both released: from the start"
         );
@@ -241,12 +243,18 @@ mod tests {
                 as arrow_array::ArrayRef,
         )])
         .unwrap();
-        let (off, len) = a.write(&b).unwrap().expect("fits");
-        assert_eq!(len, fg_protocol::ipc_bytes(&b).unwrap().len());
+        let h = a.write(&b, &|_| None).unwrap().expect("fits");
         let (rel, _rx) = mpsc::unbounded_channel();
         let view = Mapped::default()
-            .view(dir.path(), &a.name, off, len, &rel)
+            .view(
+                dir.path(),
+                &h.arena,
+                h.offset as usize,
+                h.len as usize,
+                &rel,
+            )
             .unwrap();
-        assert_eq!(fg_protocol::ipc_decode(view).unwrap(), b);
+        let back = crate::buffers::decode(view, &crate::buffers::no_refs).unwrap();
+        assert_eq!(back, b);
     }
 }

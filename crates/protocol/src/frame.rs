@@ -39,8 +39,10 @@ pub enum BodyKind {
     /// The payload names a shared-memory segment holding the Arrow IPC stream
     /// (`name\nlen`); only the shared-memory transport produces it.
     Shm = 2,
-    /// The payload names a region of the sender's arena (`name\noffset\nlen`).
-    Arena = 3,
+    /// The payload names a region of the sender's arena (`name\noffset\nlen`) holding the
+    /// batch as buffers (`fg_transport::buffers`); only the shared-memory transport
+    /// produces it.
+    Buffers = 3,
 }
 
 impl BodyKind {
@@ -49,7 +51,7 @@ impl BodyKind {
             0 => Ok(BodyKind::None),
             1 => Ok(BodyKind::Inline),
             2 => Ok(BodyKind::Shm),
-            3 => Ok(BodyKind::Arena),
+            3 => Ok(BodyKind::Buffers),
             _ => Err(Error::Protocol(format!("unknown body kind {b}"))),
         }
     }
@@ -134,7 +136,7 @@ pub fn decode_frame(bytes: Buffer) -> Result<Frame> {
     let body = match raw.kind {
         BodyKind::None => None,
         BodyKind::Inline => Some(ipc_decode(raw.payload)?),
-        BodyKind::Shm | BodyKind::Arena => {
+        BodyKind::Shm | BodyKind::Buffers => {
             return Err(Error::Protocol(
                 "shared-memory body on a transport without shared memory".into(),
             ));

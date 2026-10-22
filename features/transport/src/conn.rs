@@ -131,10 +131,10 @@ impl Tx {
                                 }),
                             }
                         };
-                        match a.map(|a| a.write(b).map(|r| (a, r))).transpose()? {
-                            Some((a, Some((off, n)))) => {
-                                let handle = format!("{}\n{off}\n{n}", a.name);
-                                encode_raw(&frame.message, BodyKind::Arena, handle.as_bytes())?
+                        match a.map(|a| a.write(b, &|_| None)).transpose()? {
+                            Some(Some(h)) => {
+                                let handle = format!("{}\n{}\n{}", h.arena, h.offset, h.len);
+                                encode_raw(&frame.message, BodyKind::Buffers, handle.as_bytes())?
                             }
                             _ => {
                                 let ipc = ipc_bytes(b)?;
@@ -220,7 +220,7 @@ fn decode(
             let len: usize = len.parse().map_err(Error::protocol)?;
             Some(ipc_decode(shm::read_segment(dir, name, len)?)?)
         }
-        BodyKind::Arena => {
+        BodyKind::Buffers => {
             let (dir, release) = shm_dir.zip(release).ok_or_else(|| {
                 Error::Protocol("arena body on a connection without shared memory".into())
             })?;
@@ -232,7 +232,8 @@ fn decode(
             };
             let off: usize = off.parse().map_err(Error::protocol)?;
             let len: usize = len.parse().map_err(Error::protocol)?;
-            Some(ipc_decode(mapped.view(dir, name, off, len, release)?)?)
+            let region = mapped.view(dir, name, off, len, release)?;
+            Some(crate::buffers::decode(region, &crate::buffers::no_refs)?)
         }
     };
     Ok(Frame {
