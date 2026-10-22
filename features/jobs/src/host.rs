@@ -601,3 +601,125 @@ impl ProjectHost {
         self.tables.uri(table)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{ArrayRef, Int64Array, UInt64Array};
+    use fg_tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stale_lease_writes_no_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let user = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(0..10)) as ArrayRef,
+        )])
+        .unwrap();
+        let rows = with_system_columns(
+            SystemColumns {
+                ids: (0..10).map(|i| format!("r{i}")).collect(),
+                positions: (0..10).map(|i| vec![i]).collect(),
+                job: Some("job-0".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap();
+        let version = host
+            .tables
+            .append_rows("t", vec![rows])
+            .await
+            .unwrap()
+            .unwrap();
+        let runs = RecordBatch::try_from_iter([
+            ("fragment", Arc::new(UInt64Array::from(vec![0])) as ArrayRef),
+            ("offset", Arc::new(UInt64Array::from(vec![2])) as ArrayRef),
+            ("rows", Arc::new(UInt64Array::from(vec![5])) as ArrayRef),
+        ])
+        .unwrap();
+        let target = RefTarget {
+            table: "t".into(),
+            version,
+            columns: vec![("x".into(), "x".into())],
+            job: "job-1".into(),
+        };
+        let entry = |table: &str, generation: u64| fg_partitions::LogEntry {
+            job: "job-1".into(),
+            generation,
+            table: table.into(),
+            kind: String::new(),
+            partitions: None,
+            rows: 0,
+            offset: 0,
+            len: 0,
+            predicate: None,
+        };
+        let refs = || fg_partitions::Write::Refs {
+            runs: runs.clone(),
+            target: target.clone(),
+        };
+        let footer = fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq: 1,
+            written: 0,
+            entries: vec![],
+            built: None,
+        };
+        let path = "logs/n/1.fglog";
+        fg_partitions::write_log(
+            &host.store,
+            path,
+            footer,
+            vec![(entry("stale", 1), refs()), (entry("fresh", 2), refs())],
+        )
+        .await
+        .unwrap();
+        let built = host
+            .compact_log(
+                path,
+                |_, _, generation| match generation {
+                    2 => Ok(()),
+                    _ => Err(Error::Planning("stale lease".into())),
+                },
+                |_, _| fg_partitions::Rows::MayExist,
+            )
+            .await
+            .unwrap();
+        assert!(
+            built[0].is_err() && matches!(built[1], Ok(Some(_))),
+            "{built:?}"
+        );
+        assert!(host.tables.latest("stale").await.unwrap().is_none());
+        let fresh = host.tables.latest("fresh").await.unwrap().unwrap();
+        assert_eq!(RefTarget::of(&fresh), Some(target));
+        let tags: Vec<String> = host
+            .tables
+            .latest("t")
+            .await
+            .unwrap()
+            .unwrap()
+            .tags()
+            .list()
+            .await
+            .unwrap()
+            .into_keys()
+            .collect();
+        assert_eq!(tags, vec![ref_tag("fresh", fresh.version().version)]);
+    }
+}

@@ -2663,6 +2663,7 @@ dependencies = [
  "futures",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -2819,6 +2820,7 @@ dependencies = [
  "futures",
  "lance",
  "lance-index",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

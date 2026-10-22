@@ -105,6 +105,10 @@ pub async fn write_log(
         e.offset = body.len() as u64;
         match &w {
             Write::Delete(p) => e.predicate = Some(p.clone()),
+            Write::Refs { runs, target } => {
+                e.predicate = Some(serde_json::to_string(target).map_err(Error::protocol)?);
+                encode_into(&mut body, runs)?;
+            }
             _ => encode_into(&mut body, w.batch().expect("rows"))?,
         }
         e.len = body.len() as u64 - e.offset;

@@ -471,8 +471,14 @@ impl Tables {
         if batches.is_empty() {
             return self.delete(table, "true").await;
         }
-        if self.latest(table).await?.is_none() {
-            return self.append_rows(table, batches).await;
+        match self.latest(table).await? {
+            None => return self.append_rows(table, batches).await,
+            // Rows replacing a view's references: a new version with the rows' schema.
+            Some(ds) if crate::RefTarget::of(&ds).is_some() => {
+                let schema = batches[0].schema();
+                return Ok(Some(self.overwrite(table, batches, schema).await?));
+            }
+            Some(_) => {}
         }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
@@ -509,8 +515,14 @@ impl Tables {
         if batches.is_empty() {
             return Ok(None);
         }
-        if self.latest(table).await?.is_none() {
-            return self.append_rows(table, batches).await;
+        match self.latest(table).await? {
+            None => return self.append_rows(table, batches).await,
+            // Rows replacing a view's references: a new version with the rows' schema.
+            Some(ds) if crate::RefTarget::of(&ds).is_some() => {
+                let schema = batches[0].schema();
+                return Ok(Some(self.overwrite(table, batches, schema).await?));
+            }
+            Some(_) => {}
         }
         let lock = self.lock(table);
         let _guard = lock.lock().await;

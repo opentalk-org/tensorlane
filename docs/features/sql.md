@@ -66,7 +66,8 @@ listed producer or a listed editable table):
     columns (`fg_sql::ref_shape`), and no node of the graph reads it.
   - At write time the view's filter runs over the input with row addresses
     (`SqlEngine::addresses`). Runs of consecutive rows, at least 4096 rows on average,
-    become references (`fg_tables::RunBuilder`, `Tables::write_refs`); anything else,
+    become references (`fg_tables::RunBuilder`), written through the commit sink as
+    `Write::Refs`, so a stale lease's references are refused like its rows; anything else,
     and projected columns that have a recipe, is materialized.
   - References are recomputed in full when an input changes, not maintained from diffs.
   - `SqlEngine::stored` reads every stored table: a reference view reads its input at the

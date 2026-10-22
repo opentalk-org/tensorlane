@@ -32,7 +32,7 @@ const READ_ROWS: u64 = 8192;
 const READS_IN_FLIGHT: usize = 8;
 
 /// Where a reference view's rows are.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RefTarget {
     pub table: String,
     pub version: u64,

@@ -520,32 +520,13 @@ impl ViewStage {
         let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
         sink.flush().await?;
-        match (as_refs, rows.first()) {
-            // The rows replace references: a new version with the rows' schema.
-            (true, Some(first)) => {
-                let schema = first.schema();
-                let v = ctx.tables.overwrite(&self.name, rows, schema).await?;
-                ctx.control
-                    .committed(fg_protocol::CommitRecord {
-                        job_id: ctx.job_id.clone(),
-                        table: self.name.clone(),
-                        lance_version: v,
-                        rows: total,
-                        columns: None,
-                    })
-                    .await?;
-            }
-            _ => {
-                let all = match rows.first() {
-                    Some(first) => {
-                        concat_batches(&first.schema(), &rows).map_err(Error::storage)?
-                    }
-                    None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
-                };
-                sink.write(Write::Replace(all)).await?;
-                sink.flush().await?;
-            }
-        }
+        // Rows that replace references overwrite them (`Tables::replace_rows`).
+        let all = match rows.first() {
+            Some(first) => concat_batches(&first.schema(), &rows).map_err(Error::storage)?,
+            None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
+        };
+        sink.write(Write::Replace(all)).await?;
+        sink.flush().await?;
         let changed = match (before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
                 let d = diff_versions(&old, &new, hash_row_values).await?;
@@ -616,20 +597,15 @@ impl ViewStage {
             columns,
             job: ctx.job_id.clone(),
         };
-        ctx.sink(&self.name).flush().await?;
-        let v = ctx
-            .tables
-            .write_refs(&self.name, runs.finish()?, &target)
-            .await?;
-        ctx.control
-            .committed(fg_protocol::CommitRecord {
-                job_id: ctx.job_id.clone(),
-                table: self.name.clone(),
-                lance_version: v,
-                rows,
-                columns: None,
-            })
-            .await?;
+        // Through the commit sink, fenced like every write: a stale lease writes no refs.
+        let sink = ctx.sink(&self.name);
+        sink.flush().await?;
+        sink.write(Write::Refs {
+            runs: runs.finish()?,
+            target,
+        })
+        .await?;
+        sink.flush().await?;
         Ok(Some(rows))
     }
 
