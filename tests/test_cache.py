@@ -2,6 +2,7 @@
 
 import pathlib
 import warnings
+from collections.abc import Iterator
 
 import pytest
 
@@ -354,3 +355,21 @@ def test_a_rerun_of_a_column_on_children_writes_nothing(p):
     assert job.status == "succeeded"
     assert lance.dataset(path).version == before, "the rerun committed to parts"
     assert progress(job)["plus_one"]["cached"] == 100
+
+
+def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
+    # A store=False column is computed on every run; its values are the same, so the
+    # children made from it and a join view over them are hits on an unchanged rerun.
+    def words(text: str) -> Iterator[dict]:
+        for w in text.split():
+            yield {"w": w}
+
+    docs = p.table("docs", [{"id": str(i), "text": f"A b {i}", "x": i} for i in range(5)])
+    cleaned = fg.op(lambda text: text.lower(), name="lower", store=False)(docs.text)
+    parts = p.table("parts", fg.op(words, key=None)(cleaned))
+    joined = p.view("joined", "SELECT c._id, c.w, d.x FROM parts c JOIN docs d ON c._parent = d._id")
+    assert p.run(parts, joined).wait().status == "succeeded"
+    j = p.run(parts, joined).wait()
+    assert j.status == "succeeded", j._error
+    assert progress(j)["joined"]["done"] == 0
+    assert progress(j)["joined"]["cached"] == 15

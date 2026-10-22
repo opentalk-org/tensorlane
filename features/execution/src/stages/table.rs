@@ -731,7 +731,10 @@ impl TableStage {
                 failed: errors_n,
             },
         );
-        Ok((out, computed_ok > 0 || cache_hits > 0))
+        // Cells a reader has not seen: written now. A store=False column's values follow
+        // from its inputs, so they alone do not make the rows fresh.
+        let written = (computed_ok > 0 && c.op.options.store) || cache_hits > 0;
+        Ok((out, written))
     }
 }
 
