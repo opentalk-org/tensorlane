@@ -464,6 +464,42 @@ impl Catalog {
         Ok(())
     }
 
+    /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg diagram`.
+    pub async fn set_job_graph(&self, id: &str, graph: &str) -> Result<()> {
+        sqlx::query("INSERT INTO job_graphs (project, job, graph) VALUES ($1, $2, $3) ON CONFLICT (project, job) DO UPDATE SET graph = excluded.graph")
+            .bind(&self.project)
+            .bind(id)
+            .bind(graph)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// A finished job's per-op counters (JSON).
+    pub async fn set_job_progress(&self, id: &str, progress: &str) -> Result<()> {
+        sqlx::query("UPDATE job_graphs SET progress = $3 WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(id)
+            .bind(progress)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// `(job, graph, progress)` of every job, in submit order.
+    pub async fn job_graphs(&self) -> Result<Vec<(String, String, Option<String>)>> {
+        let rows = sqlx::query("SELECT g.job, g.graph, g.progress FROM job_graphs g JOIN jobs j ON j.project = g.project AND j.id = g.job WHERE g.project = $1 ORDER BY j.submitted, g.job")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?, r.try_get(2).map_err(err)?)))
+            .collect()
+    }
+
     pub async fn set_job_inputs(&self, id: &str, inputs: &str) -> Result<()> {
         sqlx::query("UPDATE jobs SET inputs = $3 WHERE project = $1 AND id = $2")
             .bind(&self.project)

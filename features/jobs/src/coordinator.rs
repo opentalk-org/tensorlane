@@ -171,6 +171,9 @@ impl Coordinator {
             error: None,
         };
         self.catalog.insert_job(&row).await?;
+        self.catalog
+            .set_job_graph(&job_id, &serde_json::to_string(&req.graph).unwrap_or_default())
+            .await?;
 
         let current: HashMap<String, String> = self
             .catalog
@@ -444,6 +447,9 @@ impl Coordinator {
                 }
             }
             let progress = r.progress.lock().unwrap().clone();
+            self.catalog
+                .set_job_progress(job_id, &serde_json::to_string(&progress).unwrap_or_default())
+                .await?;
             self.finished_progress
                 .lock()
                 .unwrap()

@@ -252,6 +252,9 @@ class Result:
 # fg secret set NAME                      store a secret for fg.secret(NAME)
 # fg sql "SELECT ..."                     query from a shell
 # fg gc                                   apply retention now
+# fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
+#                                         the pipeline as a box diagram (markdown); with JOB,
+#                                         what that job ran, with done/cached counts per op
 # fg token create (--project P | --node --hosts H [--policy F])   credentials (shared clusters)
 # fg node --policy FILE                   ops and envs this host accepts
 # fg store set PROJECT --role ARN         use a client-owned bucket as the project store

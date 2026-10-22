@@ -1558,6 +1558,14 @@ impl Server {
                 host.own_job(arg_str(&args, "job")?).await?;
                 json!(host.progress(arg_str(&args, "job")?))
             }
+            "diagram" => {
+                let job = args["job"].as_str();
+                if let Some(j) = job {
+                    host.own_job(j).await?;
+                }
+                let rows = args["rows"].as_u64().unwrap_or(2) as usize;
+                json!(host.diagram(job, rows).await?)
+            }
             "sql" => {
                 let mut stream = host
                     .sql(arg_str(&args, "query")?, args["params"].as_str())

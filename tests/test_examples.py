@@ -1,7 +1,8 @@
-"""The examples run as written in test mode: examples/minimal.py with a stand-in for
-`transformers`, and examples/speech/rl.py with toy versions of the helpers it leaves to the
-user (its fieldgraph calls unchanged)."""
+"""The examples run as written: examples/minimal.py with a stand-in for `transformers`,
+examples/speech/rl.py with toy versions of the helpers it leaves to the user (its
+fieldgraph calls unchanged), and the tour in each mode."""
 
+import os
 import pathlib
 import runpy
 import subprocess
@@ -9,7 +10,10 @@ import sys
 import textwrap
 import time
 
+import pytest
+
 import fieldgraph as fg
+from conftest import FG, MODES
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -110,24 +114,17 @@ def test_rl_example_runs_its_feedback_loop(tmp_path, monkeypatch):
     assert p.sql("SELECT count(*) AS n FROM metrics").to_pylist()[0]["n"] == 300
 
 
-def test_shop_runs_and_an_edit_recomputes_only_its_rows(tmp_path):
-    env = {"HOME": str(tmp_path / "home"), "PATH": "/usr/bin:/bin"}
+@pytest.mark.parametrize("mode", [{"tm": "test", "lc": "cluster"}[m] for m in MODES])
+def test_the_tour_checks_every_feature(tmp_path, mode):
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "FG_BIN": str(FG)}
     out = subprocess.run(
-        [sys.executable, str(ROOT / "examples" / "shop.py")],
+        [sys.executable, str(ROOT / "examples" / "tour" / "tour.py"), mode],
         env=env,
         capture_output=True,
         text=True,
-        timeout=300,
+        timeout=900,
         cwd=tmp_path,
     )
-    assert out.returncode == 0, out.stderr
-    assert "coupon  9" in out.stdout, "the bad coupons are in fg.errors"
-    import ast
-
-    def progress_after(label):
-        line = next(ln for ln in out.stdout.splitlines() if ln.startswith(label))
-        return ast.literal_eval(line[line.index("{") :])
-
-    rerun, edit = progress_after("rerun:"), progress_after("after an edit:")
-    assert all(rerun[op][0] == 0 for op in ("Sentiment", "language", "fit", "predict", "facts")), rerun
-    assert edit["language"] == (2, 39), "one edited and one new review recompute"
+    assert out.returncode == 0, out.stdout[-4000:] + out.stderr[-4000:]
+    assert f"({mode} mode)" in out.stdout.splitlines()[-1]
+    assert out.stdout.count("```text") == 3, "fg diagram after the first section and twice at the end"
