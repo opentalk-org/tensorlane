@@ -99,6 +99,8 @@ pub(crate) struct CallFeed {
     passes: std::sync::Mutex<HashMap<PassKey, Arc<tokio::sync::Mutex<Option<Pass>>>>>,
     /// Per pass, readable while the pass waits for rows.
     info: std::sync::Mutex<HashMap<PassKey, PassInfo>>,
+    /// Raw rows each pass has read from its source.
+    raw: std::sync::Mutex<HashMap<PassKey, u64>>,
 }
 
 impl CallFeed {
@@ -117,6 +119,7 @@ impl CallFeed {
             skipped,
             passes: Default::default(),
             info: Default::default(),
+            raw: Default::default(),
         }
     }
 
@@ -170,6 +173,42 @@ impl CallFeed {
             });
         }
         Ok(out)
+    }
+
+    /// Stream parameters whose first pass reads a live log of this job.
+    pub fn live_logs(&self) -> Vec<(String, Arc<LiveLog>)> {
+        self.params
+            .iter()
+            .filter_map(|p| match &p.source {
+                Source::Live { log, .. } => Some((p.name.clone(), log.clone())),
+                Source::Fixed { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Raw rows the first pass over `param` has read from its source so far.
+    pub fn raw_read(&self, param: &str) -> u64 {
+        let raw = self.raw.lock().unwrap();
+        raw.get(&(param.to_string(), 0)).copied().unwrap_or(0)
+    }
+
+    /// Rows this call's selection takes from the first `raw` rows of `param`'s first pass,
+    /// as it reads now: where a call reading that pass sees an edit at raw offset `raw`.
+    pub async fn selected_before(&self, param: &str, raw: u64) -> Result<u64> {
+        let p = self.param(param)?.clone();
+        let mut st = self.open(&p, 0).await?;
+        let mut selected = 0u64;
+        while st.raw < raw {
+            let start = st.raw;
+            let Some(b) = self.next_raw(&mut st).await? else {
+                break;
+            };
+            st.raw += b.num_rows() as u64;
+            let b = b.slice(0, b.num_rows().min((raw - start) as usize));
+            let mask = self.selection(start, &b)?;
+            selected += mask.true_count() as u64;
+        }
+        Ok(selected)
     }
 
     /// The version each pass read, for the `_cursor` of yields.
@@ -367,6 +406,7 @@ impl StreamFeed for CallFeed {
             }
             let st = slot.as_mut().unwrap();
             let r = self.read_pass(&p, pass, offset, st).await;
+            self.raw.lock().unwrap().insert(key.clone(), st.raw);
             self.info
                 .lock()
                 .unwrap()

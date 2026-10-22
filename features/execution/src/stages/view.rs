@@ -627,6 +627,25 @@ impl ViewStage {
         while let Some(item) = merged.next().await {
             let (input, msg) = item?;
             ctx.check_cancelled()?;
+            if msg.deleted {
+                // Rows of an in-job rewind's replaced yields: a view row with the same `_id`
+                // goes now; one with another `_id` goes when the job reconciles its view.
+                let ids: Vec<String> = strings(&msg.batch, "_id")
+                    .into_iter()
+                    .flatten()
+                    .map(|s| quote(&s))
+                    .collect();
+                if let Some(s) = &sink {
+                    for chunk in ids.chunks(1000) {
+                        s.write(Write::Delete(format!("_id IN ({})", chunk.join(", "))))
+                            .await?;
+                    }
+                }
+                if let Some(o) = &out {
+                    o.send(msg).await?;
+                }
+                continue;
+            }
             rows_in += msg.batch.num_rows() as u64;
             for arm in arms
                 .iter()

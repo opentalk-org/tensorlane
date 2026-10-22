@@ -780,3 +780,39 @@ def test_a_slow_row_holds_back_ordered_readers_only(p, tmp_path):
     assert p.run(t.y, u, order).wait(180).status == "succeeded"
     assert p.get(order) == list(range(n))
     assert rows(p, "SELECT count(*) AS n FROM u")[0]["n"] == n
+
+
+def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
+    # Design 3.5 and 9 (dedup while streaming): an edit of a row a running call has read
+    # rewinds it to its last state before that row, so its output matches a fresh run.
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 40)
+    run = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
+    unique = p.table("unique", run.of(dict))
+    job = p.run(t, run, unique, follow=True)
+    try:
+        wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
+        assert rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 24}]
+        log.unlink()
+        t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        assert reads(log)[0] == 20, "rows from the last state before row 24 are read again"
+        t.update("r031", x=131)  # an update rewinds too; k15 keeps its first row
+        wait_for(lambda: 131 in reads(log))
+        t.append([{"id": "r040", "x": 40, "key": "k20"}])
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
+        assert job.status == "running", job._error
+        live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+    p2 = fg.project("fresh", store=str(tmp_path / "fresh"))
+    t2 = keyed(p2, 41)
+    t2.delete("r024")
+    t2.update("r031", x=131)
+    run2 = fg.op(make_dedup(tmp_path / "fresh.txt"), name="dedup", resume="seen")(t2)
+    unique2 = p2.table("unique", run2.of(dict))
+    p2.run(run2, unique2).wait()
+    assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
+

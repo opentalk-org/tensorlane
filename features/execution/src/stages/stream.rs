@@ -189,6 +189,35 @@ enum Attempt {
         row: Option<String>,
         error: crate::worker::RowError,
     },
+    /// A live input row the call had read was edited: it starts again from the last yield
+    /// of the `resume=` type before the edit, `(parameter, offset)` (design §3.5 rewind).
+    Rewound { limits: Vec<(String, u64)> },
+}
+
+/// What an attempt waits for next.
+enum Next {
+    Chunk(StreamChunk, bool),
+    End,
+    Edited,
+}
+
+/// A live input changed under a running call: the `(parameter, offset)` it must rewind to,
+/// for each input edited at or before what the call has read. Edits further on need none.
+async fn rewind_limits(
+    feed: &CallFeed,
+    live: &mut [(String, Arc<LiveLog>, tokio::sync::watch::Receiver<u64>, u64)],
+) -> Result<Vec<(String, u64)>> {
+    let mut limits = Vec::new();
+    for (param, log, rx, epoch) in live.iter_mut() {
+        let Some(raw) = log.changed_since(*epoch) else {
+            continue;
+        };
+        *epoch = *rx.borrow_and_update();
+        if raw < feed.raw_read(param) {
+            limits.push((param.clone(), feed.selected_before(param, raw).await?));
+        }
+    }
+    Ok(limits)
 }
 
 /// The last yield of the `resume=` type, kept to restart a failed attempt from it.
@@ -539,6 +568,17 @@ impl StreamStage {
         let Some(point) = resume_point(&yields, &limits) else {
             return Ok(Start::Fresh);
         };
+        self.resume_at(ctx, p, point, cursor.skipped.clone()).await
+    }
+
+    /// Start from yield `point`: its value and the read positions it was yielded at.
+    async fn resume_at(
+        &self,
+        ctx: &Ctx,
+        p: u32,
+        point: &YieldPoint,
+        skipped: Vec<String>,
+    ) -> Result<Start> {
         let value = self.yield_value(ctx, p, point.index).await?;
         Ok(Start::Resume {
             keep_until: point.index,
@@ -552,7 +592,7 @@ impl StreamStage {
                     offset: q.offset,
                 })
                 .collect(),
-            skipped: cursor.skipped.clone(),
+            skipped,
             continues: serde_json::to_string(&point.positions).unwrap_or_default(),
         })
     }
@@ -577,6 +617,8 @@ impl StreamStage {
         let mut fails: HashMap<Option<String>, u32> = HashMap::new();
         let mut run_calls: Vec<String>;
         let mut attempt = 0u32;
+        // Readers in this job saw the yields an in-job rewind replaces; they get deletes.
+        let mut rewound = false;
         loop {
             attempt += 1;
             ctx.check_cancelled()?;
@@ -588,7 +630,9 @@ impl StreamStage {
                 Start::Fresh => None,
             };
             if self.stored() {
-                self.drop_after(ctx, p, keep_until, &run_calls).await?;
+                let readers = out.as_ref().filter(|_| rewound);
+                self.drop_after(ctx, p, keep_until, &run_calls, readers)
+                    .await?;
             }
             let record = |status, rows_out, result_blob: Option<String>, cursor: Option<String>| {
                 CallRecord {
@@ -650,7 +694,8 @@ impl StreamStage {
                     {
                         let sink = ctx.sink(t);
                         sink.flush().await?;
-                        self.drop_after(ctx, p, keep_until, &run_calls).await?;
+                        self.drop_after(ctx, p, keep_until, &run_calls, None)
+                            .await?;
                         sink.flush().await?;
                     }
                     // `FOR VERSION AS OF '<call id>'`: the rows this call read.
@@ -751,6 +796,20 @@ impl StreamStage {
                         None => Start::Fresh,
                     };
                 }
+                Attempt::Rewound { limits } => {
+                    rewound = true;
+                    if let Some(t) = &self.table {
+                        ctx.sink(t).flush().await?;
+                    }
+                    let yields = self.yield_points(ctx, p).await?;
+                    start = match resume_point(&yields, &limits) {
+                        Some(point) => {
+                            self.resume_at(ctx, p, point, skipped.iter().cloned().collect())
+                                .await?
+                        }
+                        None => Start::Fresh,
+                    };
+                }
             }
         }
     }
@@ -803,12 +862,14 @@ impl StreamStage {
         p: u32,
         keep_until: Option<u64>,
         run_calls: &[String],
+        out: Option<&Sender>,
     ) -> Result<()> {
         let Some(t) = &self.table else { return Ok(()) };
         let sink = ctx.sink(t);
         sink.flush().await?;
         let depth = self.prefix_pos(p).len() + 1;
         let mut gone = Vec::new();
+        let mut gone_ids = Vec::new();
         for b in self.partition_rows(ctx, p, "_id, _pos, _call").await? {
             let ids = strings(&b, "_id");
             let calls = strings(&b, "_call");
@@ -819,6 +880,7 @@ impl StreamStage {
                     || calls[i].as_ref().is_some_and(|c| run_calls.contains(c));
                 if !kept && let Some(id) = &ids[i] {
                     gone.push(quote(id));
+                    gone_ids.push(id.clone());
                 }
             }
         }
@@ -826,7 +888,13 @@ impl StreamStage {
             sink.write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
                 .await?;
         }
-        sink.flush().await
+        sink.flush().await?;
+        if let Some(o) = out
+            && !gone_ids.is_empty()
+        {
+            o.send(Msg::deleted(gone_ids)).await?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -923,12 +991,34 @@ impl StreamStage {
             .options
             .timeout
             .map(std::time::Duration::from_secs_f64);
+        // Edits of live inputs the call reads: (parameter, log, epoch when it started).
+        let mut live: Vec<(String, Arc<LiveLog>, tokio::sync::watch::Receiver<u64>, u64)> = feeds
+            [0]
+        .live_logs()
+        .into_iter()
+        .map(|(param, log)| {
+            let rx = log.epochs();
+            let epoch = *rx.borrow();
+            (param, log, rx, epoch)
+        })
+        .collect();
         let outcome = loop {
             ctx.check_cancelled()?;
+            let edited = async {
+                if live.is_empty() {
+                    return std::future::pending().await;
+                }
+                let changes = live.iter_mut().map(|(_, _, rx, _)| Box::pin(rx.changed()));
+                let _ = futures::future::select_all(changes).await;
+            };
             let next = async {
                 tokio::select! {
-                    c = lead.next() => c.map(|c| c.map(|c| (c, true))),
-                    Some(c) = fail_rx.recv() => Ok(Some((c, false))),
+                    c = lead.next() => c.map(|c| match c {
+                        Some(c) => Next::Chunk(c, true),
+                        None => Next::End,
+                    }),
+                    Some(c) = fail_rx.recv() => Ok(Next::Chunk(c, false)),
+                    () = edited => Ok(Next::Edited),
                 }
             };
             let next = match (timeout, feeds.len() > 1) {
@@ -956,13 +1046,23 @@ impl StreamStage {
                 }
                 r => r,
             };
-            let Some((chunk, is_lead)) = next? else {
-                let result = lead.result().await?;
-                break Attempt::Done {
-                    result,
-                    positions,
-                    yields: next_index,
-                };
+            let (chunk, is_lead) = match next? {
+                Next::Chunk(c, lead) => (c, lead),
+                Next::End => {
+                    let result = lead.result().await?;
+                    break Attempt::Done {
+                        result,
+                        positions,
+                        yields: next_index,
+                    };
+                }
+                Next::Edited => {
+                    let limits = rewind_limits(&feeds[0], &mut live).await?;
+                    if !limits.is_empty() {
+                        break Attempt::Rewound { limits };
+                    }
+                    continue;
+                }
             };
             if let Some(ps) = &chunk.positions
                 && is_lead
@@ -995,7 +1095,7 @@ impl StreamStage {
                 o.send(Msg::rows(batch, true)).await?;
             }
         };
-        if feeds.len() > 1 && matches!(outcome, Attempt::Failed { .. }) {
+        if feeds.len() > 1 && matches!(outcome, Attempt::Failed { .. } | Attempt::Rewound { .. }) {
             // Every rank's process ends, so the next attempt starts the whole group fresh.
             let _ = abort_tx.send(true);
             lead.abort().await;
@@ -1004,6 +1104,10 @@ impl StreamStage {
                     c.abort().await;
                 }
             }
+        } else if matches!(outcome, Attempt::Rewound { .. }) {
+            // The call may be blocked reading the live input: its process ends.
+            lead.abort().await;
+            others.abort_all();
         } else {
             if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {
                 lead.close().await;

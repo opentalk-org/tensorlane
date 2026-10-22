@@ -498,9 +498,12 @@ impl NodeRuntime {
             set.spawn(async move {
                 let r = async {
                     while let Some(m) = rx.recv().await? {
-                        // A running call keeps what it read; an edited input is compared
-                        // again by the next run (rewind).
-                        if !m.deleted {
+                        // An edit of a row already in the log rewrites it, and a running
+                        // call that read past the edit rewinds (`StreamStage::attempt`).
+                        if m.deleted {
+                            let ids = crate::util::strings(&m.batch, "_id");
+                            log.delete(&ids.into_iter().flatten().collect())?;
+                        } else {
                             log.push(m.batch)?;
                         }
                     }

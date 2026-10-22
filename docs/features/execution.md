@@ -46,6 +46,17 @@ edges (`edge.rs`):
 - Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode) or `commit_bytes`
   (64 MB), and at the end of the job.
 
+## Live logs and rewinds
+
+- A streaming call reads an input produced in the same job from its live log
+  (`fg_streaming::LiveLog`), bounded in memory by `Config::edge` and spilled past it.
+- An edit of a row already in the log rewrites the log: a deleted row goes, an updated row
+  returns at its `_pos`. The rewrite records the first offset it changed.
+- A running call that has read past that offset stops and starts again from its last
+  yield of the `resume=` type before the edit (from the start without `resume=`). Its
+  yields after that point are deleted, and readers in the job get the deletes.
+- A rewrite copies the whole log, so each edit costs one pass over the rows read so far.
+
 ## Workers
 
 `WorkerPool` (`worker.rs`) is the only way the runtime reaches user code. Test mode uses
