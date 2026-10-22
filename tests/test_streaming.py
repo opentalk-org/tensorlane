@@ -1035,3 +1035,18 @@ def test_a_follow_job_rewinds_only_the_bucket_whose_row_was_edited(p, tmp_path):
     unique2 = p2.table("unique", run2.of(dict))
     p2.run(run2, unique2).wait()
     assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
+
+
+def test_a_stream_of_a_store_false_column_carries_its_values(p):
+    # A store=False column runs inside whoever reads it, a stream parameter included.
+    def joined(words: Iterable[str]) -> str:
+        first = " ".join(words)
+        assert " ".join(words) == first, "each pass sees the same values"
+        return first
+
+    t = p.table("t", [{"id": f"r{i}", "text": f"W{i}"} for i in range(3)])
+    lower = fg.op(lambda text: text.lower(), name="lower", store=False)(t.text)
+    v = fg.op(joined)(lower)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert p.get(v) == "w0 w1 w2"

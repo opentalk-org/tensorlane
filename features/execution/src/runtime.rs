@@ -547,7 +547,15 @@ impl NodeRuntime {
                 continue;
             };
             let log = Arc::new(fg_streaming::LiveLog::new(self.config.edge));
-            let stored = index.producer(&arg.table).is_none_or(|p| index.stores(p));
+            // Later passes read the committed version, unless the rows or the column are
+            // not stored: then every pass reads the log.
+            let column_stored = arg
+                .column
+                .as_ref()
+                .and_then(|(c, _)| index.column_node(&arg.table, c))
+                .is_none_or(|n| index.stores(n));
+            let stored =
+                column_stored && index.producer(&arg.table).is_none_or(|p| index.stores(p));
             logs.insert(arg.table.clone(), (log.clone(), stored));
             set.spawn(async move {
                 let r = async {

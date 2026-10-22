@@ -24,7 +24,7 @@ pub enum InputKind {
 pub struct Input {
     pub table: String,
     pub kind: InputKind,
-    /// Columns read (per-row inputs only).
+    /// Columns read (per-row inputs, and streams of one column).
     pub columns: Vec<String>,
 }
 
@@ -234,7 +234,9 @@ impl<'a> GraphIndex<'a> {
                             push(table, InputKind::Rows, Some(column))
                         }
                         ArgValue::Rows { table } => push(table, InputKind::Rows, None),
-                        ArgValue::Stream { table, .. } => push(table, InputKind::Stream, None),
+                        ArgValue::Stream { table, column, .. } => {
+                            push(table, InputKind::Stream, column.as_deref())
+                        }
                         ArgValue::Value { node } => {
                             if let Some(t) = self.table_of(node) {
                                 push(t, InputKind::Value, None);
