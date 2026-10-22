@@ -1,10 +1,11 @@
 //! Retention and `fg gc` (design §4 "Controlling what is stored", §8 "Retention").
 //!
 //! A job is kept while it runs, when it is pinned, or when it finished within the retention
-//! window. GC keeps the latest version of every table and the versions kept jobs read or
-//! wrote (their Lance tags), removes every other version, compacts, drops the data of
-//! removed recipes, and erases cache entries and blobs nothing kept refers to. Job, call,
-//! error and log records are never removed; reading a removed version is `VersionGone`.
+//! window. GC keeps the latest version of every table, the versions kept jobs read or wrote
+//! (their Lance tags), and the input versions that kept versions of reference views name.
+//! It removes every other version, compacts, drops the data of removed recipes, and erases
+//! cache entries and blobs nothing kept refers to. Job, call, error and log records are
+//! never removed; reading a removed version is `VersionGone`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -19,7 +20,10 @@ use datafusion::logical_expr::col;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use fg_catalog::{Catalog, now_micros};
 use fg_core::{Error, Key, Result};
-use fg_tables::{FRAGMENT_ROWS, KEY_COLUMN, Tables, internal_key_column, internal_recipe_column};
+use fg_tables::{
+    FRAGMENT_ROWS, KEY_COLUMN, RefTarget, Tables, internal_key_column, internal_recipe_column,
+    parse_ref_tag,
+};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
@@ -141,6 +145,20 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .map(|o| format!("cache:{}", o.name))
             .collect::<BTreeSet<_>>(),
     );
+    // Views kept as position references go first: the input versions their kept versions
+    // name stay (their `fgref.` tags).
+    let mut refs_first = Vec::new();
+    for name in names {
+        let is_refs = match tables.latest(&name).await? {
+            Some(ds) => RefTarget::of(&ds).is_some(),
+            None => false,
+        };
+        refs_first.push((!is_refs, name));
+    }
+    refs_first.sort_by_key(|(rows, _)| *rows);
+    let names: Vec<String> = refs_first.into_iter().map(|(_, n)| n).collect();
+    // (input, version) that kept reference views name.
+    let mut kept_ref_versions: HashSet<(String, u64)> = HashSet::new();
     // Each kept version (project tables and caches), for the reference scans below.
     let mut kept_versions: Vec<Dataset> = Vec::new();
     let mut kept_tables: Vec<Dataset> = Vec::new();
@@ -166,6 +184,13 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         let latest = ds.version().version;
         let mut kept_tags = Vec::new();
         for (tag, contents) in tags {
+            if parse_ref_tag(&tag).is_some() {
+                match kept_ref_versions.contains(&(name.clone(), contents.version)) {
+                    true => kept_tags.push(contents.version),
+                    false => ds.tags().delete(&tag).await.map_err(lerr)?,
+                }
+                continue;
+            }
             match tag_job(catalog, &tag).await? {
                 // The latest version stays, and so does every job's name for it.
                 Some(job) if jobs.dropped.contains(&job) && contents.version != latest => {
@@ -211,6 +236,11 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 && let Ok(old) = ds.checkout_version(v).await
             {
                 versions.push(old);
+            }
+        }
+        for v in &versions {
+            if let Some(t) = RefTarget::of(v) {
+                kept_ref_versions.insert((t.table, t.version));
             }
         }
         if !name.starts_with("cache:") {

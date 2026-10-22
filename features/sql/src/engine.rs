@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, TableReference};
-use datafusion::datasource::MemTable;
+use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
@@ -51,6 +51,8 @@ pub struct Snapshot {
     /// The relation whose `_pos` the result carries as `__fg_pos` (positions of row-local
     /// views are inherited, design §3.3).
     pub driving: Option<String>,
+    /// The relation read with its rows' addresses as `_rowaddr` (a view's references).
+    pub addressed: Option<String>,
 }
 
 /// The column carrying the driving relation's `_pos` through a row-local query.
@@ -174,7 +176,8 @@ impl SqlEngine {
                     }
                     let (ds, rows) = self.resolve_version(table, version).await?;
                     let only = snapshot.only.get(table).map(Vec::as_slice);
-                    register_dataset(&ctx, name, &ds, None, carry, only, rows)?;
+                    let provider = self.stored(ds).await?;
+                    register_dataset(&ctx, name, provider, None, carry, only, rows)?;
                     fg_tables.insert(name.clone());
                     continue;
                 }
@@ -210,7 +213,10 @@ impl SqlEngine {
                     Some(ds) => register_dataset(
                         &ctx,
                         name,
-                        &ds,
+                        match snapshot.addressed.as_deref() == Some(name.as_str()) {
+                            true => crate::provider::addressed_provider(ds),
+                            false => self.stored(ds).await?,
+                        },
                         Some((name, &recipes)),
                         carry,
                         only,
@@ -255,6 +261,40 @@ impl SqlEngine {
             .sort(vec![col("_pos").sort(true, false)])
             .map_err(derr)?;
         df.execute_stream().await.map_err(derr)
+    }
+
+    /// Addresses of the rows of `table` at `version` that pass `filter`, in increasing
+    /// order: the rows a reference view keeps.
+    pub async fn addresses(
+        &self,
+        table: &str,
+        version: u64,
+        filter: Option<&str>,
+    ) -> Result<SendableRecordBatchStream> {
+        let quoted = format!("\"{}\"", table.replace('"', "\"\""));
+        let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
+        let sql = format!(
+            "SELECT {ROWADDR} FROM {quoted}{filter} ORDER BY {ROWADDR}",
+            ROWADDR = crate::provider::ROWADDR
+        );
+        let snapshot = Snapshot {
+            versions: HashMap::from([(table.to_string(), version)]),
+            addressed: Some(table.to_string()),
+            ..Snapshot::default()
+        };
+        self.query(&sql, &Params::None, &snapshot).await
+    }
+
+    /// How a stored table is read: its Lance dataset, or for a view kept as position
+    /// references, its input at the version they name.
+    async fn stored(&self, ds: Dataset) -> Result<Arc<dyn TableProvider>> {
+        match fg_tables::RefTarget::of(&ds) {
+            Some(target) => {
+                let input = self.tables.at(&target.table, target.version).await?;
+                Ok(crate::provider::ref_provider(ds, input, target)?)
+            }
+            None => Ok(crate::provider::lance_provider(ds)),
+        }
     }
 
     async fn register_system(&self, ctx: &SessionContext, name: &str) -> Result<()> {
@@ -557,15 +597,13 @@ pub const DELETED: &str = "deleted-";
 fn register_dataset(
     ctx: &SessionContext,
     name: &str,
-    ds: &Dataset,
+    provider: Arc<dyn TableProvider>,
     recipes: Option<(&str, &HashMap<String, String>)>,
     carry: bool,
     only: Option<&[String]>,
     rows: Option<u64>,
 ) -> Result<()> {
-    let mut df = ctx
-        .read_table(crate::provider::lance_provider(ds.clone()))
-        .map_err(derr)?;
+    let mut df = ctx.read_table(provider).map_err(derr)?;
     if let Some(ids) = only {
         df = df
             .filter(col("_id").in_list(ids.iter().map(|i| lit(i.as_str())).collect(), false))

@@ -6,6 +6,7 @@ mod changes;
 mod columns;
 mod diff;
 mod editable;
+mod refs;
 mod schema;
 mod tables;
 
@@ -16,5 +17,6 @@ pub use columns::{
     system_fields, with_system_columns,
 };
 pub use diff::{RowHasher, VersionDiff, diff_versions};
+pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 pub use schema::{align_to_schema, cast_unified, unify, unify_schemas};
 pub use tables::{CellWrite, FRAGMENT_ROWS, Tables, is_commit_conflict};

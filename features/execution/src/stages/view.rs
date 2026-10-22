@@ -20,10 +20,14 @@ use fg_cache::hash_row_values;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, JobPlan, NodeKind, NodeSpec, Progress};
-use fg_sql::{Arm, POS_CARRY, Params, Snapshot, ViewShape, bind, classify, rewrite_versions};
+use fg_sql::{
+    Arm, POS_CARRY, Params, RefShape, Snapshot, ViewShape, bind, classify, ref_shape,
+    rewrite_versions,
+};
 use fg_system::ErrorEvent;
 use fg_tables::{
-    HASH_COLUMN, SystemColumns, diff_versions, key_array, pos_array, with_system_columns,
+    HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, diff_versions, internal_recipe_column,
+    key_array, pos_array, with_system_columns,
 };
 use futures::{StreamExt, TryStreamExt};
 
@@ -35,6 +39,11 @@ use crate::util::{is_user_column, positions, quote, set_column, strings};
 
 /// Memory a replay sort may use before it spills to disk.
 const SORT_MEMORY: usize = 256 << 20;
+
+/// A stored filter view is kept as position references when its rows form runs of at least
+/// this many input rows on average; shorter runs read too slowly and are materialized
+/// (`benches/benches/views.rs`).
+const MIN_RUN_ROWS: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Positions {
@@ -60,6 +69,10 @@ pub struct ViewStage {
     shape: ViewShape,
     positions: Positions,
     reads_system: bool,
+    /// Set when the view may be kept as position references (design §8): stored, every input
+    /// fixed in the job, one input filtered with plain columns, and nothing in the graph reads
+    /// it. Whether its rows form long enough runs is decided when it is written.
+    refs: Option<RefShape>,
 }
 
 /// Inputs of a view that are live in this job (listed producers, listed editable tables).
@@ -126,7 +139,29 @@ impl ViewStage {
         };
         let mut def = Hasher::new("fg-view-def");
         def.field(sql.as_bytes());
+        let read_in_graph = index
+            .spec
+            .nodes
+            .iter()
+            .any(|n| n.id != node.id && index.inputs(n).iter().any(|i| i.table == name));
+        let live = live_inputs(index, &ctx.plan, &inputs);
+        let refs = match (&shape, store && live.is_empty() && !read_in_graph) {
+            (
+                ViewShape::RowLocal {
+                    arms, union: false, ..
+                },
+                true,
+            ) if arms.len() == 1 && arms[0].parents.is_empty() && inputs.len() == 1 => {
+                ref_shape(&rewritten).filter(|r| {
+                    r.table == inputs[0]
+                        && !r.table.starts_with("fg.")
+                        && fg_sql::parse_external(&r.table).is_none()
+                })
+            }
+            _ => None,
+        };
         Ok(ViewStage {
+            refs,
             name: name.to_string(),
             def: def.finish(),
             sql,
@@ -363,6 +398,10 @@ impl ViewStage {
         let Some(ds) = ctx.tables.latest(&self.name).await? else {
             return Ok(0);
         };
+        if RefTarget::of(&ds).is_some() {
+            // Nothing in the graph reads a reference view: only its rows are counted.
+            return ref_rows(&ds).await;
+        }
         let mut n = 0u64;
         let mut s = ctx.sql.ordered(&ds, SORT_MEMORY).await?;
         while let Some(b) = s.next().await {
@@ -414,7 +453,18 @@ impl ViewStage {
             return Ok(());
         }
         let snap = self.snapshot(ctx, &versions);
-        let previous = if refresh {
+        if let Some(shape) = &self.refs
+            && let Some(n) = self.write_refs(ctx, shape, &versions).await?
+        {
+            self.progress(ctx, n, n, 0);
+            return self.record(ctx, versions, n).await;
+        }
+        let as_refs = match ctx.tables.latest(&self.name).await? {
+            Some(ds) => RefTarget::of(&ds).is_some(),
+            None => false,
+        };
+        // References are recomputed in full, never maintained from diffs.
+        let previous = if refresh || as_refs {
             None
         } else {
             self.previous(ctx).await?
@@ -466,15 +516,35 @@ impl ViewStage {
             self.progress(ctx, total, total, 0);
             return Ok(());
         }
-        let before = ctx.tables.latest(&self.name).await?;
+        let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
         sink.flush().await?;
-        let all = match rows.first() {
-            Some(first) => concat_batches(&first.schema(), &rows).map_err(Error::storage)?,
-            None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
-        };
-        sink.write(Write::Replace(all)).await?;
-        sink.flush().await?;
+        match (as_refs, rows.first()) {
+            // The rows replace references: a new version with the rows' schema.
+            (true, Some(first)) => {
+                let schema = first.schema();
+                let v = ctx.tables.overwrite(&self.name, rows, schema).await?;
+                ctx.control
+                    .committed(fg_protocol::CommitRecord {
+                        job_id: ctx.job_id.clone(),
+                        table: self.name.clone(),
+                        lance_version: v,
+                        rows: total,
+                        columns: None,
+                    })
+                    .await?;
+            }
+            _ => {
+                let all = match rows.first() {
+                    Some(first) => {
+                        concat_batches(&first.schema(), &rows).map_err(Error::storage)?
+                    }
+                    None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
+                };
+                sink.write(Write::Replace(all)).await?;
+                sink.flush().await?;
+            }
+        }
         let changed = match (before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
                 let d = diff_versions(&old, &new, hash_row_values).await?;
@@ -486,6 +556,80 @@ impl ViewStage {
         self.emit_committed(ctx, &out, changed.as_ref()).await?;
         self.progress(ctx, total, n_changed, total.saturating_sub(n_changed));
         self.record(ctx, versions, total).await
+    }
+
+    /// Keep the view as references into its input when the rows it selects form runs of at
+    /// least `MIN_RUN_ROWS` on average; `None` when it must be materialized.
+    async fn write_refs(
+        &self,
+        ctx: &Arc<Ctx>,
+        shape: &RefShape,
+        versions: &BTreeMap<String, u64>,
+    ) -> Result<Option<u64>> {
+        let Some(&version) = versions.get(&shape.table).filter(|v| **v > 0) else {
+            return Ok(None);
+        };
+        let input = ctx.tables.at(&shape.table, version).await?;
+        if RefTarget::of(&input).is_some() {
+            return Ok(None);
+        }
+        let columns: Vec<(String, String)> = match &shape.columns {
+            Some(c) => c.clone(),
+            None => input
+                .schema()
+                .fields
+                .iter()
+                .filter(|f| is_user_column(&f.name) && !fg_tables::is_internal(&f.name))
+                .map(|f| (f.name.clone(), f.name.clone()))
+                .collect(),
+        };
+        // Computed cells read as NULL under another recipe: those columns are materialized.
+        if columns.iter().any(|(c, _)| {
+            input.schema().field(c).is_none()
+                || input.schema().field(&internal_recipe_column(c)).is_some()
+        }) {
+            return Ok(None);
+        }
+        let mut runs = RunBuilder::new(input.clone());
+        let mut addrs = ctx
+            .sql
+            .addresses(&shape.table, version, shape.filter.as_deref())
+            .await?;
+        while let Some(b) = addrs.next().await {
+            let b = b.map_err(Error::sql)?;
+            let a = b.column(0).as_primitive::<arrow::datatypes::UInt64Type>();
+            for addr in a.values() {
+                runs.push(*addr).await?;
+            }
+            if runs.runs() > 1024 && runs.runs() as u64 * MIN_RUN_ROWS > 2 * runs.rows() {
+                return Ok(None);
+            }
+        }
+        if runs.runs() > 0 && runs.rows() / (runs.runs() as u64) < MIN_RUN_ROWS {
+            return Ok(None);
+        }
+        let rows = runs.rows();
+        let target = RefTarget {
+            table: shape.table.clone(),
+            version,
+            columns,
+            job: ctx.job_id.clone(),
+        };
+        ctx.sink(&self.name).flush().await?;
+        let v = ctx
+            .tables
+            .write_refs(&self.name, runs.finish()?, &target)
+            .await?;
+        ctx.control
+            .committed(fg_protocol::CommitRecord {
+                job_id: ctx.job_id.clone(),
+                table: self.name.clone(),
+                lance_version: v,
+                rows,
+                columns: None,
+            })
+            .await?;
+        Ok(Some(rows))
     }
 
     /// Bring a stored view up to date from the diffs of its inputs since the last run.
@@ -845,4 +989,28 @@ mod tests {
         let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.inputs["t"], 3);
     }
+}
+
+/// Rows of a reference view version: the sum of its runs.
+async fn ref_rows(ds: &lance::Dataset) -> Result<u64> {
+    let mut n = 0;
+    let mut s = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?;
+    while let Some(b) = s
+        .try_next()
+        .await
+        .map_err(|e| Error::Storage(e.to_string()))?
+    {
+        if let Some(r) = b.column_by_name("rows") {
+            n += r
+                .as_primitive::<arrow::datatypes::UInt64Type>()
+                .values()
+                .iter()
+                .sum::<u64>();
+        }
+    }
+    Ok(n)
 }

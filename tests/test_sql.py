@@ -1,6 +1,7 @@
 """SQL over everything (design section 3.7) and time travel (3.3)."""
 
 import dataclasses
+import json
 import pathlib
 import time
 from collections.abc import Iterator
@@ -685,3 +686,90 @@ def test_external_tables_in_an_object_store(p, tmp_path, monkeypatch):
     finally:
         server.terminate()
         server.wait()
+
+
+def ref_target(p, view):
+    """The reference metadata of a stored view, or None when it holds rows."""
+    import lance
+
+    ds = lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "tables" / f"{view}.lance"))
+    meta = {k.decode(): v.decode() for k, v in (ds.schema.metadata or {}).items()}
+    return (ds, meta) if "fg.ref.table" in meta else None
+
+
+@pytest.mark.in_process("reads the store's datasets directly")
+def test_a_filter_view_over_long_runs_is_kept_as_position_references(p):
+    # Design 8: a stored filter view whose rows form long runs of its input stores
+    # references; one whose rows are spread is materialized. Both read the same through SQL.
+    import lance
+
+    t = p.table("t")
+    for lo in range(0, 40_000, 10_000):
+        t.append([{"id": f"r{i:05d}", "x": i, "s": f"s{i}"} for i in range(lo, lo + 10_000)])
+    t.delete("r00100")
+    head = p.view("head", "SELECT _id, x AS y, s FROM t WHERE x >= 5000 AND x < 30000")
+    evens = p.view("evens", "SELECT _id, x AS y, s FROM t WHERE x % 2 = 0")
+    assert p.run(head, evens).wait().status == "succeeded"
+    assert ref_target(p, "evens") is None, "spread rows are materialized"
+    refs, meta = ref_target(p, "head")
+    assert meta["fg.ref.table"] == "t"
+    want = rows(p, "SELECT _id, x AS y, s FROM t WHERE x >= 5000 AND x < 30000 ORDER BY _id")
+    assert rows(p, "SELECT _id, y, s FROM head ORDER BY _id") == want
+    assert rows(p, "SELECT count(*) AS n FROM head WHERE y < 6000") == [{"n": 1000}]
+    assert rows(p, "SELECT _pos FROM head WHERE _id = 'r05000'") == rows(
+        p, "SELECT _pos FROM t WHERE _id = 'r05000'"
+    )
+
+    # Outside readers: the referenced version of the input, fragment by fragment.
+    base = lance.dataset(
+        str(pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance"), version=int(meta["fg.ref.version"])
+    )
+    names = [tuple(c) for c in json.loads(meta["fg.ref.columns"])]
+    outside = []
+    for run in refs.to_table().to_pylist():
+        part = base.get_fragment(run["fragment"]).to_table(
+            columns=["_id"] + [c for c, _ in names], offset=run["offset"], limit=run["rows"]
+        )
+        outside.extend(part.to_pylist())
+    assert (
+        sorted(({"_id": r["_id"], **{v: r[c] for c, v in names}} for r in outside), key=lambda r: r["_id"])
+        == want
+    )
+
+    # Edits of the input after the view ran do not change it until it runs again.
+    t.delete("r05000")
+    assert len(rows(p, "SELECT _id FROM head")) == len(want)
+    assert p.run(head).wait().status == "succeeded"
+    assert len(rows(p, "SELECT _id FROM head")) == len(want) - 1
+
+
+@pytest.mark.in_process("compacts the store's datasets directly")
+def test_gc_and_compaction_keep_the_version_references_point_into(p):
+    # Design 8: GC keeps the input version a kept reference view version names; compaction
+    # of the input changes neither what the view reads nor an older pinned version of it.
+    import lance
+
+    t = p.table("t")
+    for lo in range(0, 30_000, 10_000):
+        t.append([{"id": f"r{i:05d}", "x": i} for i in range(lo, lo + 10_000)])
+    head = p.view("head", "SELECT _id, x FROM t WHERE x < 20000")
+    j1 = p.run(head).wait()
+    assert j1.status == "succeeded" and ref_target(p, "head")
+    j1.pin()
+    first = rows(p, "SELECT _id, x FROM head ORDER BY _id")
+    t.delete("r00007")
+    t.append([{"id": "r99999", "x": 1}])
+    j2 = p.run(head).wait()
+    assert j2.status == "succeeded"
+    second = rows(p, "SELECT _id, x FROM head ORDER BY _id")
+    assert len(second) == len(first), "one row deleted, one added"
+    t.append([{"id": "r99998", "x": 2}])  # the input moves on; the view does not run
+    path = str(pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance")
+    lance.dataset(path).optimize.compact_files()
+    fg_cli(p, "gc", FG_RETENTION="0")
+    lance.dataset(path).optimize.compact_files()
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert rows(p, "SELECT _id, x FROM head ORDER BY _id") == second
+    assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
+    versions = {v["version"] for v in lance.dataset(path).versions()}
+    assert len(versions) <= 4, f"only referenced and latest versions stay: {sorted(versions)}"
