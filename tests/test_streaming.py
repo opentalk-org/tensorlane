@@ -836,7 +836,15 @@ def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
                 f.write(f"{r['x']}\n")
             yield {"x": r["x"], "pid": os.getpid()}
 
-    dedup = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
+    pid_log = tmp_path / "dedup_pid.txt"
+    inner = make_dedup(log)
+
+    def dedup_here(rows: Iterable[dict], seen: Seen | None = None) -> Iterator:
+        with open(pid_log, "a") as f:
+            f.write(f"{os.getpid()}\n")
+        yield from inner(rows, seen)
+
+    dedup = fg.op(dedup_here, name="dedup", resume="seen")(t)
     unique = p.table("unique", dedup.of(dict))
     counted = p.table("counted", fg.op(tally, key="x")(other))
     job = p.run(t, other, dedup, unique, counted, follow=True)
@@ -849,6 +857,7 @@ def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
         assert reads(tally_log) == [0, 1, 2, 3, 4, 5], "tally was not restarted"
         pids = {r["pid"] for r in rows(p, "SELECT pid FROM counted")}
         assert len(pids) == 1, "tally's process did not end"
+        assert set(map(int, pid_log.read_text().split())) == pids, "both calls ran in one process"
         assert job.status == "running", job._error
     finally:
         job.cancel()

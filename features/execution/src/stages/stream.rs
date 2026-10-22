@@ -867,45 +867,55 @@ impl StreamStage {
         let Some(t) = &self.table else { return Ok(()) };
         let sink = ctx.sink(t);
         sink.flush().await?;
-        let depth = self.prefix_pos(p).len() + 1;
-        // Readers get the rows they go with, in full.
+        if ctx.tables.latest(t).await?.is_none() {
+            return Ok(());
+        }
+        let mut conds = Vec::new();
+        if self.plan.partitions > 1 {
+            conds.push(format!("array_element(_pos, 1) = {p}"));
+        }
+        if let Some(k) = keep_until {
+            let depth = self.prefix_pos(p).len() + 1;
+            conds.push(format!("array_element(_pos, {depth}) > {k}"));
+        }
+        let calls: Vec<String> = run_calls.iter().map(|c| quote(c)).collect();
+        conds.push(format!(
+            "(_call IS NULL OR _call NOT IN ({}))",
+            calls.join(",")
+        ));
+        // Readers get the rows that go, in full.
         let columns = match out {
             Some(_) => "*, _pos, _job, _parent, _call, _cursor",
-            None => "_id, _pos, _call",
+            None => "_id",
         };
+        let sql = format!(
+            "SELECT {columns} FROM \"{}\" WHERE {}",
+            t.replace('"', "\"\""),
+            conds.join(" AND ")
+        );
+        let mut rows = ctx
+            .sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?;
         let mut gone = Vec::new();
-        let mut gone_rows = Vec::new();
-        for b in self.partition_rows(ctx, p, columns).await? {
-            let ids = strings(&b, "_id");
-            let calls = strings(&b, "_call");
-            let pos = crate::util::positions(&b);
-            let mut mask = Vec::with_capacity(b.num_rows());
-            for i in 0..b.num_rows() {
-                let index = pos[i].get(depth - 1).copied().unwrap_or(0);
-                let kept = keep_until.is_some_and(|k| index <= k)
-                    || calls[i].as_ref().is_some_and(|c| run_calls.contains(c));
-                if !kept && let Some(id) = &ids[i] {
-                    gone.push(quote(id));
-                }
-                mask.push(!kept);
-            }
-            if out.is_some() && mask.contains(&true) {
-                let mask = arrow::array::BooleanArray::from(mask);
-                gone_rows
-                    .push(arrow::compute::filter_record_batch(&b, &mask).map_err(Error::storage)?);
+        while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
+            gone.extend(
+                strings(&b, "_id")
+                    .into_iter()
+                    .flatten()
+                    .map(|id| quote(&id)),
+            );
+            if let Some(o) = out
+                && b.num_rows() > 0
+            {
+                o.send(Msg::deleted_rows(b)).await?;
             }
         }
         for chunk in gone.chunks(1000) {
             sink.write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
                 .await?;
         }
-        sink.flush().await?;
-        if let Some(o) = out {
-            for b in gone_rows {
-                o.send(Msg::deleted_rows(b)).await?;
-            }
-        }
-        Ok(())
+        sink.flush().await
     }
 
     #[allow(clippy::too_many_arguments)]
