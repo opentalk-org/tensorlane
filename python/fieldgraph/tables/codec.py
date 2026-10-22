@@ -245,12 +245,114 @@ def encode(
     name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str], hint: _Kind = _NULL
 ) -> tuple[pa.Field, pa.Array]:
     """One column from Python values (`hint`: the kind annotations promise)."""
+    fast = _encode_uniform(name, values, hint)
+    return fast if fast is not None else _encode_general(name, values, put_blob, hint)
+
+
+def _encode_general(
+    name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str], hint: _Kind
+) -> tuple[pa.Field, pa.Array]:
     k = hint
     for v in values:
         k = _merge(k, _hinted(v, hint))
     f = _field(name, k)
     arr = pa.array([_to_arrow_value(v, k, put_blob) for v in values], type=f.type)
     return f, arr
+
+
+_EXACT = {bool: "bool", int: "int", float: "float", str: "str"}
+
+
+def _uniform_tag(values: list[Any], hint: _Kind) -> str | None:
+    """The kind tag of a column whose non-None values all have one exact primitive type (in
+    int64 range for ints) that `hint` agrees with; `None` when the general path decides."""
+    types_ = set(map(type, values))
+    types_.discard(type(None))
+    if len(types_) != 1:
+        return None
+    tag = _EXACT.get(types_.pop())
+    if tag is None or hint.tag not in ("null", tag):
+        return None
+    if tag == "int":
+        present = [v for v in values if v is not None] if None in values else values
+        if min(present) < _INT64[0] or max(present) > _INT64[1]:
+            return None
+    return tag
+
+
+def _encode_uniform(name: str, values: list[Any], hint: _Kind) -> tuple[pa.Field, pa.Array] | None:
+    """`encode` for columns of one primitive type, or of one dataclass whose fields are each of
+    one primitive type: the same field and array, without per-value kind objects."""
+    if not values:
+        return None
+    tag = _uniform_tag(values, hint)
+    if tag is not None:
+        f = _field(name, _Kind(tag))
+        return f, pa.array(values, type=f.type)
+    k = _uniform_dicts(values, hint)
+    if k is not None:
+        f = _field(name, k)
+        return f, pa.array(values, type=f.type)
+    k = _uniform_struct(values, hint)
+    if k is None:
+        return None
+    f = _field(name, k)
+    names = list(k.fields or {})
+    rows = [
+        None if v is None else dict(zip(names, (getattr(v, n) for n in names), strict=True)) for v in values
+    ]
+    return f, pa.array(rows, type=f.type)
+
+
+def _uniform_dicts(values: list[Any], hint: _Kind) -> _Kind | None:
+    """The struct kind of a column of plain dicts that all have the same str keys, each key
+    holding one primitive type."""
+    if hint.tag != "null" or type(values[0]) is not dict or not values[0]:
+        return None
+    keys = tuple(values[0])
+    if not all(type(v) is dict and tuple(v) == keys for v in values):
+        return None
+    if not all(type(k) is str for k in keys):
+        return None
+    fields: dict[str, _Kind] = {}
+    for k in keys:
+        tag = _uniform_tag([v[k] for v in values], _NULL)
+        if tag is None:
+            return None
+        fields[k] = _Kind(tag)
+    return _Kind("struct", fields)
+
+
+def _uniform_struct(values: list[Any], hint: _Kind) -> _Kind | None:
+    types_ = set(map(type, values))
+    types_.discard(type(None))
+    if len(types_) != 1:
+        return None
+    cls = types_.pop()
+    if not (dataclasses.is_dataclass(cls) and isinstance(cls, type)):
+        return None
+    if hint.tag != "null" and (hint.tag != "struct" or hint.cls != class_name(cls)):
+        return None
+    hints = _class_hints(cls)
+    present = [v for v in values if v is not None]
+    fields: dict[str, _Kind] = {}
+    for fd in dataclasses.fields(cls):
+        field_hint = hints.get(fd.name, _NULL)
+        if hint.tag == "struct":
+            outer = (hint.fields or {}).get(fd.name, _NULL)
+            if outer.tag not in ("null", field_hint.tag):
+                return None
+        col = [getattr(v, fd.name) for v in present]
+        tag = _uniform_tag(col, field_hint)
+        if tag is None:
+            if any(x is not None for x in col) or field_hint.tag in ("struct", "list", "map"):
+                return None
+            fields[fd.name] = field_hint
+        else:
+            fields[fd.name] = _Kind(tag)
+    if hint.tag == "struct" and list(hint.fields or {}) != list(fields):
+        return None
+    return _Kind("struct", fields, cls=class_name(cls))
 
 
 def encode_records(
@@ -311,42 +413,6 @@ def _load_class(name: str) -> Any:
     return _classes[name]
 
 
-def _rebuild(v: Any, f: pa.Field, blob_path: Callable[[str], str]) -> Any:
-    if v is None:
-        return None
-    meta = f.metadata or {}
-    if PICKLE in meta:
-        return cloudpickle.loads(v)
-    if BLOB in meta:
-        return pathlib.Path(blob_path(v))
-    t = f.type
-    if MAP in meta:
-        value = t.value_type.field("value")
-        return {e["key"]: _rebuild(e["value"], value, blob_path) for e in v}
-    if pa.types.is_struct(t):
-        d = {
-            t.field(i).name: _rebuild(v.get(t.field(i).name), t.field(i), blob_path)
-            for i in range(t.num_fields)
-        }
-        cls = _load_class(meta[CLASS].decode()) if CLASS in meta else None
-        if cls is not None and dataclasses.is_dataclass(cls):
-            fs = [x for x in dataclasses.fields(cls) if x.init]
-            # Storage drops fields that were None in every row of a commit: they read as None.
-            missing = {
-                x.name: None
-                for x in fs
-                if x.name not in d
-                and x.default is dataclasses.MISSING
-                and x.default_factory is dataclasses.MISSING
-            }
-            obj = cls(**{k: x for k, x in d.items() if k in {x.name for x in fs}}, **missing)
-            return obj
-        return d
-    if pa.types.is_list(t) or pa.types.is_large_list(t):
-        return [_rebuild(x, t.value_field, blob_path) for x in v]
-    return v
-
-
 def _needs_rebuild(f: pa.Field) -> bool:
     if f.metadata and (
         PICKLE in f.metadata or BLOB in f.metadata or CLASS in f.metadata or MAP in f.metadata
@@ -365,7 +431,51 @@ def decode(arr: pa.Array, f: pa.Field, blob_path: Callable[[str], str]) -> list[
     values = arr.to_pylist()
     if not _needs_rebuild(f):
         return values
-    return [_rebuild(v, f, blob_path) for v in values]
+    rebuild = _rebuilder(f, blob_path)
+    return [None if v is None else rebuild(v) for v in values]
+
+
+def _rebuilder(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], Any]:
+    """How to rebuild the values of one field, with its metadata and class looked up once (not
+    per value). The returned function takes a non-None value."""
+    meta = f.metadata or {}
+    if PICKLE in meta:
+        return cloudpickle.loads
+    if BLOB in meta:
+        return lambda v: pathlib.Path(blob_path(v))
+    t = f.type
+    if MAP in meta:
+        sub = _optional(t.value_type.field("value"), blob_path)
+        return lambda v: {e["key"]: sub(e["value"]) for e in v}
+    if pa.types.is_struct(t):
+        subs = [(t.field(i).name, _optional(t.field(i), blob_path)) for i in range(t.num_fields)]
+        cls = _load_class(meta[CLASS].decode()) if CLASS in meta else None
+        if cls is None or not dataclasses.is_dataclass(cls):
+            return lambda v: {n: sub(v.get(n)) for n, sub in subs}
+        init = {x.name for x in dataclasses.fields(cls) if x.init}
+        kept = [(n, sub) for n, sub in subs if n in init]
+        present = {n for n, _ in subs}
+        # Storage drops fields that were None in every row of a commit: they read as None.
+        missing = {
+            x.name: None
+            for x in dataclasses.fields(cls)
+            if x.init
+            and x.name not in present
+            and x.default is dataclasses.MISSING
+            and x.default_factory is dataclasses.MISSING
+        }
+        return lambda v: cls(**{n: sub(v.get(n)) for n, sub in kept}, **missing)
+    if pa.types.is_list(t) or pa.types.is_large_list(t):
+        sub = _optional(t.value_field, blob_path)
+        return lambda v: [sub(x) for x in v]
+    return lambda v: v
+
+
+def _optional(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], Any]:
+    if not _needs_rebuild(f):
+        return lambda v: v
+    rebuild = _rebuilder(f, blob_path)
+    return lambda v: None if v is None else rebuild(v)
 
 
 def decode_batch(batch: pa.RecordBatch, blob_path: Callable[[str], str]) -> dict[str, list[Any]]:
