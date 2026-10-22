@@ -25,6 +25,8 @@ cargo bench -p fg-benches --bench transport # FG_BENCH_MB=1024 per run
 cargo bench -p fg-benches --bench edge      # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 uv run --project python python benches/worker_overhead.py 100000
+uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
+uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
 uv run --project python python benches/scale_out.py 20000      # 3 local node runtimes
@@ -91,6 +93,75 @@ process, the receiver decoding every body; same machine as above):
 
 The design's per-row figure: 55 CPU-hours per 1B rows is 55 × 3600 s / 10⁹ = 198 µs of
 CPU per row (design §7 "Scale check").
+
+## Per-row cost of a Python op
+
+`row_cost.py` (test mode) and `row_cost_cluster.py` (`fg server` + `fg node`, the op on a
+process worker over shared memory) run an identity 1→1 op over one column and split the
+process CPU per row. Both ran with a release build of the extension (`maturin develop
+--release`) and of `fg`; a first run of another column commits the source table, so its
+write is not counted. Figures are µs of CPU per row, "before → after" for commit `514a586`
+→ the commit that added this section.
+
+Test mode, 50k rows. *conversion* is `decode_batch` + `encode`; *bookkeeping* is the rest
+of the worker's `call_rows` (argument dicts, retry wrapper, log capture); *runtime* is
+everything outside `call_rows`: Rust stages, cell keys, probe, commits and the hand-off
+into Python. The user function itself costs 0.03 µs per row unbatched, 0.01 batched.
+
+| column | batch | total | conversion | bookkeeping | runtime |
+| --- | --- | --- | --- | --- | --- |
+| int | 1 | 3.71 → 2.56 | 0.50 → 0.11 | 1.39 → 0.69 | 1.80 → 1.73 |
+| int | 1024 | 2.20 → 1.94 | 0.42 → 0.11 | 0.08 → 0.08 | 1.71 → 1.74 |
+| str | 1 | 3.82 → 2.74 | 0.50 → 0.12 | 1.31 → 0.72 | 1.99 → 1.87 |
+| str 1 KB | 1024 | 26.8 → 26.2 | 1.32 → 1.25 | 0.14 → 0.14 | 25.4 → 24.8 |
+| dataclass (int, float) | 1 | 12.2 → 3.94 | 7.58 → 1.22 | 1.65 → 0.78 | 2.91 → 1.91 |
+| dataclass (int, float) | 1024 | 10.3 → 3.33 | 7.49 → 1.20 | 0.17 → 0.12 | 2.62 → 2.01 |
+| `Path` (tiny files) | 1 | 36.6 → 20.4 | 19.0 → 15.3 | 1.68 → 0.95 | 15.9 → 4.04 |
+| `Path` (tiny files) | 1024 | 53.3 → 13.3 | 20.2 → 9.01 | 0.25 → 0.23 | 32.9 → 4.04 |
+
+The 1 KB string and `Path` rows vary by up to ±30% between runs on this machine (other
+builds ran meanwhile); the other rows by under ±10%.
+
+Local cluster, 200k rows, workers without py-spy. The client and the coordinator spend
+under 0.1 µs per row. The split of the worker's CPU comes from a second run with workers
+under `py-spy record` (500 Hz), in the "after" code: for ints unbatched, 0.91 of the worker's
+1.05 µs is bookkeeping and the FGP link; batched, 0.25 of 0.45 is encoding.
+
+| column | batch | node runtime | worker |
+| --- | --- | --- | --- |
+| int | 1 | 3.95 → 3.50 | 1.90 → 0.95 |
+| int | 1024 | 3.55 → 3.50 | 0.65 → 0.35 |
+| str | 1 | 3.70 → 3.70 | 1.85 → 0.90 |
+| str | 1024 | 3.75 → 3.80 | 0.70 → 0.35 |
+| record (int, float) | 1 | 3.80 → 3.75 | 6.60 → 1.35 |
+| record (int, float) | 1024 | 4.00 → 3.75 | 5.40 → 0.90 |
+
+The bench's dataclass is defined in `__main__`, which a process worker cannot import, so on
+the cluster the worker receives and returns dicts: that row measures dict records.
+
+What changed the worker's share:
+- **Encoding** skips per-value kind inference for columns whose values all have one exact
+  primitive type, for dataclass columns whose fields each do, and for dicts that all have
+  the same keys; anything else (NumPy values, mixed types, nested values) takes the general
+  path. The Arrow bytes are the same either way (`tests/test_tables.py`).
+- **Decoding** rebuilds dataclasses with their field metadata and class looked up once per
+  column, not once per value.
+- **Unbatched calls** build each row's arguments by zipping the columns into the constants,
+  and make the first attempt directly; retries and `timeout=` keep the general wrapper.
+- **Blob files** a worker was handed are remembered: reading the hash again skips the node
+  runtime, and a returned file that is unchanged (same size and mtime) keeps its hash
+  without being hashed and stored again. That is the `Path` runtime drop above.
+
+What the split shows is left:
+- **The node runtime is the largest share**: about 3.5 µs per row on the cluster and
+  1.6–2.0 µs in test mode, for any column type, unbatched or batched.
+- **Wide outputs cost the runtime most.** With a 1 KB string in and an int out, the runtime
+  is 2.9 µs per row (1.6 µs of it is the all-hit probe and keying of the 1 KB input); with
+  the same 1 KB string out, 24–28 µs. The difference is the commit of the output cell into
+  the table and the op cache (Lance FSST string compression and copies dominate a perf
+  profile).
+- **`Path` values** still cost 9–15 µs of conversion per row for tiny files: each new
+  hash is one call into the node runtime and a `stat`.
 
 ## What changed the numbers
 
