@@ -73,7 +73,9 @@ fn table_lines(columns: &[String], rows: &[Vec<String>], max: usize) -> Vec<Stri
     }
     let more = n < all;
     let budget = max - if more { SEP + 1 } else { 0 };
-    let cell = |r: &Vec<String>, i: usize| r.get(i).map(String::as_str).unwrap_or("");
+    fn cell(r: &[String], i: usize) -> &str {
+        r.get(i).map(String::as_str).unwrap_or("")
+    }
     let mut w: Vec<usize> = (0..n)
         .map(|i| {
             rows.iter()
@@ -448,8 +450,8 @@ pub fn render(d: &Diagram) -> String {
     set_pos(&rows, &mut pos);
 
     // Widths: a box is wide enough to give each edge its own port.
-    let mut outs = vec![0; nodes.len()];
-    let mut ins = vec![0; nodes.len()];
+    let mut outs = vec![0usize; nodes.len()];
+    let mut ins = vec![0usize; nodes.len()];
     for s in &segs {
         outs[s.from] += 1;
         ins[s.to] += 1;
@@ -461,8 +463,16 @@ pub fn render(d: &Diagram) -> String {
         Node::Box(i) => len(&drawn[i][0]),
         Node::Dummy => 1,
     };
+    // Labels start right of a box's middle; the gap after a box leaves them room.
+    let mut overhang = vec![0usize; nodes.len()];
+    for s in &segs {
+        let w = width(s.from);
+        let longest = s.label.iter().map(|l| len(l)).max().unwrap_or(0);
+        overhang[s.from] = overhang[s.from].max((w / 2 + 3 + longest).saturating_sub(w));
+    }
     let gap = |a: usize, b: usize| match (nodes[a], nodes[b]) {
-        (Node::Box(_), Node::Box(_)) => GAP,
+        (Node::Box(_), Node::Box(_)) => GAP.max(overhang[a]),
+        (Node::Box(_), Node::Dummy) => 2.max(overhang[a]),
         _ => 2,
     };
 
@@ -550,7 +560,7 @@ pub fn render(d: &Diagram) -> String {
     }
 
     // Rows: a layer is as tall as its tallest box; below it, a channel where each edge
-    // gets its label rows and one row to turn, the rightmost edge first.
+    // gets its label rows and one row to turn: labelled edges first, rightmost first.
     let height = |v: usize| match nodes[v] {
         Node::Box(i) => drawn[i].len(),
         Node::Dummy => 1,
@@ -566,7 +576,7 @@ pub fn render(d: &Diagram) -> String {
         let mine: Vec<usize> = (0..segs.len())
             .filter(|&s| layer[segs[s].from] == l)
             .collect();
-        // A edge turning at x must turn after any edge that arrives at x leaves it.
+        // An edge turning at x turns after any edge arriving at x has left it.
         let mut before: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         for &a in &mine {
             for &b in &mine {
@@ -582,11 +592,11 @@ pub fn render(d: &Diagram) -> String {
                 .iter()
                 .filter(|s| !done.contains(*s))
                 .filter(|s| before.get(s).is_none_or(|b| b.is_subset(&done)))
-                .max_by_key(|&&s| (src_x[s], usize::MAX - s))
+                .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
                 .or_else(|| {
                     mine.iter()
                         .filter(|s| !done.contains(*s))
-                        .max_by_key(|&&s| (src_x[s], usize::MAX - s))
+                        .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
                 })
                 .copied()
                 .unwrap();
