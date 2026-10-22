@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use arrow::array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Error, Result};
+use fg_core::{Error, QueueBound, Result};
 use tokio::sync::Notify;
 
 enum Place {
@@ -21,6 +21,7 @@ enum Place {
 struct Segment {
     start: u64,
     rows: u64,
+    bytes: usize,
     place: Place,
 }
 
@@ -28,26 +29,30 @@ struct State {
     segments: Vec<Segment>,
     rows: u64,
     in_memory: usize,
+    mem_rows: usize,
+    mem_bytes: usize,
     file: Option<File>,
     file_len: u64,
     closed: bool,
 }
 
 pub struct LiveLog {
-    capacity: usize,
+    bound: QueueBound,
     state: Mutex<State>,
     grew: Notify,
 }
 
 impl LiveLog {
-    /// A log keeping at most `capacity` batches in memory.
-    pub fn new(capacity: usize) -> LiveLog {
+    /// A log keeping at most `bound` rows and bytes in memory (the newest batch always).
+    pub fn new(bound: QueueBound) -> LiveLog {
         LiveLog {
-            capacity: capacity.max(1),
+            bound,
             state: Mutex::new(State {
                 segments: Vec::new(),
                 rows: 0,
                 in_memory: 0,
+                mem_rows: 0,
+                mem_bytes: 0,
                 file: None,
                 file_len: 0,
                 closed: false,
@@ -62,15 +67,20 @@ impl LiveLog {
         }
         let mut st = self.state.lock().unwrap();
         let rows = batch.num_rows() as u64;
+        let bytes = batch.get_array_memory_size();
         let start = st.rows;
         st.segments.push(Segment {
             start,
             rows,
+            bytes,
             place: Place::Memory(batch),
         });
         st.rows += rows;
         st.in_memory += 1;
-        while st.in_memory > self.capacity {
+        st.mem_rows += rows as usize;
+        st.mem_bytes += bytes;
+        while st.in_memory > 1 && (st.mem_rows > self.bound.rows || st.mem_bytes > self.bound.bytes)
+        {
             spill_oldest(&mut st)?;
         }
         drop(st);
@@ -155,6 +165,8 @@ fn spill_oldest(st: &mut State) -> Result<()> {
         len: bytes.len() as u64,
     };
     st.in_memory -= 1;
+    st.mem_rows -= st.segments[i].rows as usize;
+    st.mem_bytes -= st.segments[i].bytes;
     Ok(())
 }
 
@@ -207,7 +219,10 @@ mod tests {
 
     #[tokio::test]
     async fn readers_read_any_offset_after_spilling() {
-        let log = LiveLog::new(2);
+        let log = LiveLog::new(QueueBound {
+            rows: 6,
+            bytes: usize::MAX,
+        });
         for i in 0..10 {
             log.push(batch(i * 3, 3)).unwrap();
         }
@@ -224,7 +239,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_waits_for_rows() {
-        let log = Arc::new(LiveLog::new(4));
+        let log = Arc::new(LiveLog::new(QueueBound {
+            rows: 12,
+            bytes: usize::MAX,
+        }));
         let reader = {
             let log = log.clone();
             tokio::spawn(async move { log.read(0).await.unwrap().map(|b| values(&b)) })

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use arrow::array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Error, Result};
+use fg_core::{Error, QueueBound, Result};
 use tokio::sync::Notify;
 
 /// One message: a batch of rows in table order. `fresh` is false when the rows were
@@ -64,13 +64,24 @@ struct Spill {
 
 struct State {
     mem: VecDeque<Msg>,
+    mem_rows: usize,
+    mem_bytes: usize,
     spill: Option<Spill>,
     senders: usize,
 }
 
+impl State {
+    fn pop(&mut self) -> Option<Msg> {
+        let m = self.mem.pop_front()?;
+        self.mem_rows -= m.batch.num_rows();
+        self.mem_bytes -= m.batch.get_array_memory_size();
+        Some(m)
+    }
+}
+
 struct Inner {
     kind: EdgeKind,
-    capacity: usize,
+    bound: QueueBound,
     state: Mutex<State>,
     readable: Notify,
     writable: Notify,
@@ -78,6 +89,9 @@ struct Inner {
 
 pub struct Sender {
     inner: Arc<Inner>,
+    /// The reader needs rows in table order (a streaming call); a per-row reader takes them
+    /// as they finish.
+    ordered: bool,
 }
 
 pub struct Receiver {
@@ -86,12 +100,14 @@ pub struct Receiver {
     held: Option<Msg>,
 }
 
-pub fn edge(kind: EdgeKind, capacity: usize) -> (Sender, Receiver) {
+pub fn edge(kind: EdgeKind, bound: QueueBound) -> (Sender, Receiver) {
     let inner = Arc::new(Inner {
         kind,
-        capacity: capacity.max(1),
+        bound,
         state: Mutex::new(State {
             mem: VecDeque::new(),
+            mem_rows: 0,
+            mem_bytes: 0,
             spill: None,
             senders: 1,
         }),
@@ -101,6 +117,7 @@ pub fn edge(kind: EdgeKind, capacity: usize) -> (Sender, Receiver) {
     (
         Sender {
             inner: inner.clone(),
+            ordered: false,
         },
         Receiver { inner, held: None },
     )
@@ -111,6 +128,7 @@ impl Clone for Sender {
         self.inner.state.lock().unwrap().senders += 1;
         Sender {
             inner: self.inner.clone(),
+            ordered: self.ordered,
         }
     }
 }
@@ -163,12 +181,29 @@ fn read_spilled(sp: &mut Spill) -> Result<Msg> {
 }
 
 impl Sender {
+    pub fn into_ordered(mut self) -> Sender {
+        self.ordered = true;
+        self
+    }
+
+    pub fn is_ordered(&self) -> bool {
+        self.ordered
+    }
+
     pub async fn send(&self, msg: Msg) -> Result<()> {
         loop {
             {
                 let mut st = self.inner.state.lock().unwrap();
                 let spilling = st.spill.as_ref().is_some_and(|s| s.count > 0);
-                if !spilling && st.mem.len() < self.inner.capacity {
+                let (rows, bytes) = (msg.batch.num_rows(), msg.batch.get_array_memory_size());
+                if !spilling
+                    && self
+                        .inner
+                        .bound
+                        .admits(st.mem_rows, st.mem_bytes, rows, bytes)
+                {
+                    st.mem_rows += rows;
+                    st.mem_bytes += bytes;
                     st.mem.push_back(msg);
                     drop(st);
                     self.inner.readable.notify_one();
@@ -212,7 +247,7 @@ impl Receiver {
             let notified = self.inner.readable.notified();
             {
                 let mut st = self.inner.state.lock().unwrap();
-                if let Some(m) = st.mem.pop_front() {
+                if let Some(m) = st.pop() {
                     drop(st);
                     self.inner.writable.notify_one();
                     return Ok(Some(m));
@@ -242,7 +277,7 @@ impl Receiver {
             return Ok(Some(m));
         }
         let mut st = self.inner.state.lock().unwrap();
-        if let Some(m) = st.mem.pop_front() {
+        if let Some(m) = st.pop() {
             drop(st);
             self.inner.writable.notify_one();
             return Ok(Some(m));
@@ -309,6 +344,57 @@ mod tests {
 
     use super::*;
 
+    fn rows(n: usize) -> QueueBound {
+        QueueBound {
+            rows: n,
+            bytes: usize::MAX,
+        }
+    }
+
+    fn big(mb: usize) -> Msg {
+        Msg::rows(
+            RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from(vec![7i64; mb << 17])) as ArrayRef,
+            )])
+            .unwrap(),
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn bytes_bound_memory_whatever_the_row_count() {
+        let bound = QueueBound {
+            rows: 1 << 30,
+            bytes: 8 << 20,
+        };
+        // Stored: 16 batches of 4 MB; what exceeds 8 MB spills.
+        let (tx, mut rx) = edge(EdgeKind::Stored, bound);
+        for _ in 0..16 {
+            tx.send(big(4)).await.unwrap();
+        }
+        {
+            let st = tx.inner.state.lock().unwrap();
+            assert!(st.mem_bytes <= 8 << 20, "{} bytes in memory", st.mem_bytes);
+            assert_eq!(st.mem.len() + st.spill.as_ref().unwrap().count, 16);
+            assert!(st.spill.as_ref().unwrap().count >= 14);
+        }
+        drop(tx);
+        let mut n = 0;
+        while rx.recv().await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 16);
+        // store=False: a batch over the bound alone still moves; a second one waits.
+        let (tx, mut rx) = edge(EdgeKind::Bounded, bound);
+        tx.send(big(16)).await.unwrap();
+        let blocked =
+            tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(big(1))).await;
+        assert!(blocked.is_err(), "over the byte bound: the sender waits");
+        assert!(rx.recv().await.unwrap().is_some());
+        tx.send(big(1)).await.unwrap();
+    }
+
     fn msg(v: i64) -> Msg {
         Msg::rows(
             RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![v])) as ArrayRef)])
@@ -319,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn recv_batch_joins_queued_rows_in_order_and_stops_at_deletes() {
-        let (tx, mut rx) = edge(EdgeKind::Stored, 16);
+        let (tx, mut rx) = edge(EdgeKind::Stored, rows(16));
         for i in 0..3 {
             tx.send(msg(i)).await.unwrap();
         }
@@ -342,7 +428,7 @@ mod tests {
         assert!(rx.recv_batch(100).await.unwrap().is_none());
 
         // Messages that spilled to disk join too.
-        let (tx, mut rx) = edge(EdgeKind::Stored, 2);
+        let (tx, mut rx) = edge(EdgeKind::Stored, rows(2));
         for i in 0..10 {
             tx.send(msg(i)).await.unwrap();
         }
@@ -355,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn stored_edge_spills_in_order_without_blocking() {
-        let (tx, mut rx) = edge(EdgeKind::Stored, 2);
+        let (tx, mut rx) = edge(EdgeKind::Stored, rows(2));
         for i in 0..10 {
             tx.send(msg(i)).await.unwrap();
         }
@@ -376,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_edge_blocks_until_read() {
-        let (tx, mut rx) = edge(EdgeKind::Bounded, 1);
+        let (tx, mut rx) = edge(EdgeKind::Bounded, rows(1));
         tx.send(msg(1)).await.unwrap();
         let blocked =
             tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(msg(2))).await;

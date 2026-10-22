@@ -22,6 +22,7 @@ use futures::StreamExt;
 use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender, broadcast};
+use crate::reorder::ReorderBuffer;
 use crate::runtime::Ctx;
 use crate::util::{cast_to, common_type, quote, set_column, str_array, strings, take_rows};
 
@@ -153,32 +154,68 @@ impl TableStage {
         let inflight = ctx.config.inflight_batches.max(1);
         match input {
             Some(mut rx) => {
-                let (tx, mut results) = tokio::sync::mpsc::channel::<
-                    tokio::task::JoinHandle<Result<Option<Msg>>>,
-                >(inflight);
+                // Batches run `inflight` at a time and finish out of order. Per-row readers
+                // take each as it finishes; ordered readers get them through the reorder
+                // buffer. A delete waits for the batches before it, so an updated row's
+                // delete never overtakes its new version.
+                let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
+                let (tx, mut done) =
+                    tokio::sync::mpsc::unbounded_channel::<(u64, Result<Option<Msg>>)>();
                 let feeder = {
                     let this = this.clone();
                     let ctx = ctx.clone();
+                    let permits = permits.clone();
                     async move {
+                        let mut seq = 0u64;
                         while let Some(msg) = rx.recv_batch(ctx.config.batch_rows).await? {
                             ctx.check_cancelled()?;
-                            let (this, ctx) = (this.clone(), ctx.clone());
-                            if tx
-                                .send(tokio::spawn(async move { this.process(&ctx, msg).await }))
-                                .await
-                                .is_err()
-                            {
-                                break;
+                            if msg.deleted {
+                                let all = permits
+                                    .clone()
+                                    .acquire_many_owned(inflight as u32)
+                                    .await
+                                    .map_err(Error::worker)?;
+                                let _ = tx.send((seq, Ok(Some(msg))));
+                                drop(all);
+                            } else {
+                                let permit = permits
+                                    .clone()
+                                    .acquire_owned()
+                                    .await
+                                    .map_err(Error::worker)?;
+                                let (this, ctx, tx) = (this.clone(), ctx.clone(), tx.clone());
+                                tokio::spawn(async move {
+                                    let r = this.process(&ctx, msg).await;
+                                    let _ = tx.send((seq, r));
+                                    drop(permit);
+                                });
                             }
+                            seq += 1;
                         }
                         Ok::<_, Error>(())
                     }
                 };
+                let (ordered, unordered): (Vec<Sender>, Vec<Sender>) =
+                    outs.iter().cloned().partition(|o| o.is_ordered());
                 let drain = async {
-                    while let Some(h) = results.recv().await {
-                        if let Some(m) = h.await.map_err(Error::worker)?? {
-                            broadcast(&outs, m).await?;
+                    let mut reorder = ReorderBuffer::new(ctx.config.reorder_bytes);
+                    while let Some((seq, r)) = done.recv().await {
+                        let m = r?;
+                        if let Some(m) = &m {
+                            broadcast(&unordered, m.clone()).await?;
                         }
+                        if !ordered.is_empty() {
+                            for m in reorder.insert(seq, m)? {
+                                broadcast(&ordered, m).await?;
+                            }
+                        }
+                    }
+                    if reorder.waiting() > 0 {
+                        return Err(Error::Worker(format!(
+                            "{}: {} batches never finished",
+                            this.table,
+                            reorder.waiting()
+                        )));
                     }
                     Ok::<_, Error>(())
                 };

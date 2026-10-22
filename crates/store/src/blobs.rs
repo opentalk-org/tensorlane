@@ -7,14 +7,25 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use tokio::io::AsyncWriteExt;
 
+/// Bytes of blobs being uploaded at once per process (design §7: "blobs waiting for upload
+/// are bounded, so a slow object store blocks the producer").
+pub const UPLOAD_BYTES: usize = 256 << 20;
+
 /// Content-addressed files at `store/blobs/<blake3 hex>`. A blob is never written twice;
 /// on a local store the blob file itself is the path handed to workers (no copy).
+///
+/// `put_file` and `put_bytes` return only once the blob is in the object store, so a
+/// commit referencing its hash is never durable before the blob. At most `UPLOAD_BYTES`
+/// are in flight; a producer past that waits for the store.
 #[derive(Clone)]
 pub struct BlobStore {
     objects: Arc<dyn ObjectStore>,
     prefix: ObjectPath,
     local: Option<PathBuf>,
     cache: PathBuf,
+    /// One permit per KiB in flight.
+    uploads: Arc<tokio::sync::Semaphore>,
+    upload_kib: u32,
 }
 
 impl BlobStore {
@@ -24,12 +35,22 @@ impl BlobStore {
         local: Option<PathBuf>,
         cache: PathBuf,
     ) -> Self {
+        let upload_kib = (UPLOAD_BYTES >> 10) as u32;
         BlobStore {
             objects,
             prefix,
             local,
             cache,
+            uploads: Arc::new(tokio::sync::Semaphore::new(upload_kib as usize)),
+            upload_kib,
         }
+    }
+
+    /// Wait until `bytes` more may be in flight; a blob larger than the bound waits for
+    /// all others and then goes alone.
+    async fn upload_permit(&self, bytes: usize) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        let kib = (bytes.div_ceil(1024) as u32).clamp(1, self.upload_kib);
+        self.uploads.acquire_many(kib).await.map_err(Error::storage)
     }
 
     /// Hash a file by content and store it. Returns the hex hash. The blob is durable when
@@ -58,6 +79,9 @@ impl BlobStore {
         }
         let key = self.prefix.clone().join(hash.as_str());
         if self.objects.head(&key).await.is_err() {
+            let _permit = self
+                .upload_permit(std::fs::metadata(&path)?.len() as usize)
+                .await?;
             let bytes = tokio::fs::read(&path).await?;
             self.objects
                 .put(&key, bytes.into())
@@ -81,6 +105,7 @@ impl BlobStore {
             return Ok(hash);
         }
         let key = self.prefix.clone().join(hash.as_str());
+        let _permit = self.upload_permit(bytes.len()).await?;
         self.objects
             .put(&key, bytes.into())
             .await
@@ -177,7 +202,52 @@ impl BlobStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use object_store::memory::InMemory;
+    use object_store::throttle::{ThrottleConfig, ThrottledStore};
+
+    use super::*;
     use crate::Store;
+
+    #[tokio::test]
+    async fn a_slow_store_blocks_producers_past_the_upload_bound() {
+        let slow = ThrottledStore::new(
+            InMemory::new(),
+            ThrottleConfig {
+                wait_put_per_call: Duration::from_millis(100),
+                ..ThrottleConfig::default()
+            },
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let mut blobs = BlobStore::new(
+            Arc::new(slow),
+            ObjectPath::from("blobs"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        // A 1 MiB bound: two 512 KiB blobs in flight at a time.
+        blobs.upload_kib = 1024;
+        blobs.uploads = Arc::new(tokio::sync::Semaphore::new(1024));
+        let start = Instant::now();
+        let puts = (0..8u8).map(|i| {
+            let b = blobs.clone();
+            tokio::spawn(async move { b.put_bytes(vec![i; 512 << 10]).await.unwrap() })
+        });
+        let hashes = futures::future::join_all(puts).await;
+        // Unbounded, all 8 would finish in one 100 ms put; bounded, in four rounds.
+        assert!(
+            start.elapsed() >= Duration::from_millis(390),
+            "{:?}",
+            start.elapsed()
+        );
+        for h in hashes {
+            assert!(
+                blobs.exists(&h.unwrap()).await.unwrap(),
+                "durable once returned"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn put_twice_is_one_blob() {
