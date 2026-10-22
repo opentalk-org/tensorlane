@@ -61,7 +61,10 @@ impl Runtime {
     ) -> PyResult<Runtime> {
         let rt = new_tokio()?;
         let host = block(py, &rt, async {
-            ProjectHost::open(&project, &store, &PathBuf::from(&cache_dir), None, None).await
+            let host =
+                ProjectHost::open(&project, &store, &PathBuf::from(&cache_dir), None, None).await?;
+            host.fail_orphans().await?;
+            Ok(host)
         })?;
         let host = Arc::new(host);
         let node = Arc::new(NodeRuntime {
@@ -149,6 +152,7 @@ impl Runtime {
         let h = self.host.clone();
         let plan = block(py, &self.rt, async move { h.plan(req).await })?;
         let job_id = plan.job_id.clone();
+        self.host.own(&job_id).map_err(to_py)?;
         let (node, host) = (self.node.clone(), self.host.clone());
         self.rt.spawn(async move {
             let id = plan.job_id.clone();
@@ -187,8 +191,9 @@ impl Runtime {
     }
 
     /// Per-op counters as JSON.
-    fn progress(&self, job_id: String) -> String {
-        self.host.progress(&job_id)
+    fn progress(&self, py: Python<'_>, job_id: String) -> PyResult<String> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.progress(&job_id).await })
     }
 
     /// Run a read-only query; returns a streaming `pyarrow.RecordBatchReader`.

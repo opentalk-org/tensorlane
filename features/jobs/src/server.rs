@@ -1556,7 +1556,7 @@ impl Server {
             }
             "progress" => {
                 host.own_job(arg_str(&args, "job")?).await?;
-                json!(host.progress(arg_str(&args, "job")?))
+                json!(host.progress(arg_str(&args, "job")?).await?)
             }
             "diagram" => {
                 let job = args["job"].as_str();

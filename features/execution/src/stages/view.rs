@@ -743,7 +743,8 @@ impl ViewStage {
             || ctx.tables.latest(&self.name).await?.is_none();
         let sink = self.store.then(|| ctx.sink(&self.name));
         let mut next = 0u64;
-        let (mut rows_in, mut written, mut total) = (0u64, 0u64, 0u64);
+        // Progress counts input rows of streamed arms and output rows of fixed ones.
+        let (mut rows_in, mut done, mut total) = (0u64, 0u64, 0u64);
 
         // Arms over fixed inputs only run once.
         for arm in arms.iter().filter(|a| a.stream.is_none()) {
@@ -754,10 +755,13 @@ impl ViewStage {
             let out_rows = self.query(ctx, &arm.sql, &snap).await?;
             for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                 total += r.num_rows() as u64;
+                rows_in += r.num_rows() as u64;
+                if changed_def {
+                    done += r.num_rows() as u64;
+                }
                 if let Some(s) = &sink
                     && changed_def
                 {
-                    written += r.num_rows() as u64;
                     s.write(Write::Sync(r.clone())).await?;
                 }
                 if let Some(o) = &out {
@@ -799,6 +803,9 @@ impl ViewStage {
                 continue;
             }
             rows_in += msg.batch.num_rows() as u64;
+            if msg.fresh || changed_def {
+                done += msg.batch.num_rows() as u64;
+            }
             for arm in arms
                 .iter()
                 .filter(|a| a.stream.as_deref() == Some(input.as_str()))
@@ -822,7 +829,6 @@ impl ViewStage {
                     total += r.num_rows() as u64;
                     let r = match &sink {
                         Some(s) if fresh => {
-                            written += r.num_rows() as u64;
                             s.write(Write::Sync(r.clone())).await?;
                             r
                         }
@@ -841,7 +847,7 @@ impl ViewStage {
             s.flush().await?;
             self.reconcile(ctx).await?;
         }
-        self.progress(ctx, rows_in, written, total.saturating_sub(written));
+        self.progress(ctx, rows_in, done, rows_in - done);
         let versions = self.input_versions(ctx).await?;
         self.record(ctx, versions, total).await
     }

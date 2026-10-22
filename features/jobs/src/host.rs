@@ -4,17 +4,19 @@
 //! code path except how the plan reaches a node runtime.
 
 use std::collections::HashMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
-use fg_catalog::{Catalog, WorkerRow};
+use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, Result};
 use fg_protocol::{ControlPlane, JobPlan, RunRequest};
 use fg_sql::{Params, Snapshot, SqlEngine};
 use fg_store::{Credentials, Store};
+use fg_system::{ErrorEvent, SystemWriter};
 use fg_tables::Tables;
 use tokio::sync::watch;
 
@@ -35,6 +37,8 @@ pub struct ProjectHost {
     pub catalog_url: String,
     /// Final status of jobs started by this host, for `wait`.
     ends: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
+    /// Locks held on the jobs this process runs itself (`own`), released when it exits.
+    owned: Mutex<HashMap<String, File>>,
 }
 
 /// The catalog URL of a project: `catalog` if given (e.g. Postgres), else SQLite next to a
@@ -77,6 +81,7 @@ impl ProjectHost {
             sql,
             catalog_url,
             ends: Mutex::default(),
+            owned: Mutex::default(),
         };
         host.rebuild_from_logs().await?;
         Ok(host)
@@ -340,6 +345,72 @@ impl ProjectHost {
         Ok(plan)
     }
 
+    /// Where the processes that run jobs themselves (test mode) lock one file per job: next
+    /// to a SQLite catalog, the only kind such processes share.
+    fn owners_dir(&self) -> Option<PathBuf> {
+        let path = Path::new(self.catalog_url.strip_prefix("sqlite://")?);
+        Some(path.parent()?.join("_running"))
+    }
+
+    /// Mark `job_id` as run by this process until it finishes or the process exits, so that
+    /// `fail_orphans` in another process can tell.
+    pub fn own(&self, job_id: &str) -> Result<()> {
+        let Some(dir) = self.owners_dir() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(&dir)?;
+        let f = File::create(dir.join(job_id))?;
+        f.try_lock().map_err(|e| Error::Io(e.into()))?;
+        self.owned.lock().unwrap().insert(job_id.to_string(), f);
+        Ok(())
+    }
+
+    /// Fail the queued and running jobs whose process exited without finishing them.
+    pub async fn fail_orphans(&self) -> Result<()> {
+        let Some(dir) = self.owners_dir() else {
+            return Ok(());
+        };
+        const WHY: &str = "the process that ran this job exited before the job ended";
+        let system = SystemWriter::new(self.tables.clone(), None);
+        for job in self.catalog.jobs().await? {
+            if !matches!(job.status.as_str(), "queued" | "running") {
+                continue;
+            }
+            let path = dir.join(&job.id);
+            let Ok(f) = File::open(&path) else { continue };
+            match f.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => return Err(Error::Io(e)),
+            }
+            // Another process may have failed it between the listing and the lock.
+            if !self
+                .catalog
+                .job(&job.id)
+                .await?
+                .is_some_and(|j| matches!(j.status.as_str(), "queued" | "running"))
+            {
+                continue;
+            }
+            self.catalog
+                .set_job_status(&job.id, "failed", Some(WHY))
+                .await?;
+            system.error(ErrorEvent {
+                job: job.id.clone(),
+                op: String::new(),
+                call: None,
+                row_id: None,
+                attempt: 1,
+                error_type: "ClientDied".into(),
+                message: WHY.into(),
+                traceback: String::new(),
+                time: now_micros(),
+            });
+            std::fs::remove_file(&path)?;
+        }
+        system.settle().await
+    }
+
     /// Record the end of a job and wake its waiters.
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
         let status = match &outcome {
@@ -348,6 +419,11 @@ impl ProjectHost {
             JobOutcome::Cancelled => "cancelled",
         };
         let r = self.coordinator.finish(job_id, outcome).await;
+        if self.owned.lock().unwrap().remove(job_id).is_some()
+            && let Some(dir) = self.owners_dir()
+        {
+            let _ = std::fs::remove_file(dir.join(job_id));
+        }
         if let Some(tx) = self.ends.lock().unwrap().get(job_id) {
             let _ = tx.send(Some(status.to_string()));
         }
@@ -418,13 +494,16 @@ impl ProjectHost {
     }
 
     /// Per-op counters as JSON.
-    pub fn progress(&self, job_id: &str) -> String {
-        serde_json::to_string(&self.coordinator.progress_of(job_id)).unwrap_or_default()
+    pub async fn progress(&self, job_id: &str) -> Result<String> {
+        serde_json::to_string(&self.coordinator.progress_of(job_id).await?).map_err(Error::storage)
     }
 
     /// `fg diagram`: the project's definitions, or what `job` ran.
     pub async fn diagram(&self, job: Option<&str>, rows: usize) -> Result<String> {
-        let live = job.map(|j| self.coordinator.progress_of(j));
+        let live = match job {
+            Some(j) => Some(self.coordinator.progress_of(j).await?),
+            None => None,
+        };
         crate::diagram(&self.catalog, &self.sql, job, rows, live).await
     }
 

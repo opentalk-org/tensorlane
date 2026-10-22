@@ -115,7 +115,7 @@ impl SourceStage {
             &ctx.job_id,
             &self.op.name,
             Progress {
-                rows_in: 1,
+                rows_in: n,
                 done: 0,
                 cached: n,
                 failed: 0,
@@ -232,7 +232,7 @@ impl SourceStage {
             &ctx.job_id,
             &self.op.name,
             Progress {
-                rows_in: 1,
+                rows_in: produced,
                 done: produced,
                 cached: 0,
                 failed: 0,

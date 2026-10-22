@@ -539,14 +539,14 @@ impl StreamStage {
             && let Some(prev) = ctx.control.find_call(key).await?
             && prev.status == CallStatus::Succeeded
         {
-            let n = self.replay(ctx, p, out.as_ref()).await?;
+            self.replay(ctx, p, out.as_ref()).await?;
             ctx.control.progress(
                 &ctx.job_id,
                 &self.op.name,
                 Progress {
-                    rows_in: 1,
+                    rows_in: prev.rows_out,
                     done: 0,
-                    cached: n.max(1),
+                    cached: prev.rows_out,
                     failed: 0,
                 },
             );
@@ -606,17 +606,15 @@ impl StreamStage {
             .map_err(Error::sql)
     }
 
-    async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<u64> {
-        let Some(out) = out else { return Ok(0) };
-        let mut n = 0;
+    async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<()> {
+        let Some(out) = out else { return Ok(()) };
         for b in self
             .partition_rows(ctx, p, "*, _pos, _job, _parent, _call, _cursor")
             .await?
         {
-            n += b.num_rows() as u64;
             out.send(Msg::rows(b, false)).await?;
         }
-        Ok(n)
+        Ok(())
     }
 
     /// The yields of this partition with their read positions.
@@ -910,8 +908,8 @@ impl StreamStage {
                         &ctx.job_id,
                         &self.op.name,
                         Progress {
-                            rows_in: 1,
-                            done: 1,
+                            rows_in: yields,
+                            done: yields,
                             cached: 0,
                             failed: 0,
                         },

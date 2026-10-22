@@ -617,6 +617,21 @@ impl Catalog {
         row.as_ref().map(job_row).transpose()
     }
 
+    /// A finished job's per-op counters (JSON), as `set_job_progress` recorded them.
+    pub async fn job_progress(&self, job: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT progress FROM job_graphs WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(job)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(row
+            .map(|r| r.try_get::<Option<String>, _>(0))
+            .transpose()
+            .map_err(err)?
+            .flatten())
+    }
+
     pub async fn jobs(&self) -> Result<Vec<JobRow>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "{JOB_SELECT} WHERE project = $1 ORDER BY submitted"

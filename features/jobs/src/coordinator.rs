@@ -34,7 +34,6 @@ pub struct Coordinator {
     catalog: Catalog,
     tables: Arc<Tables>,
     running: Mutex<HashMap<String, Arc<Running>>>,
-    finished_progress: Mutex<HashMap<String, BTreeMap<String, Progress>>>,
 }
 
 /// External tables a view's SQL reads, with the snapshot it names (if any).
@@ -110,7 +109,6 @@ impl Coordinator {
             catalog,
             tables,
             running: Mutex::default(),
-            finished_progress: Mutex::default(),
         }
     }
 
@@ -449,17 +447,9 @@ impl Coordinator {
                     self.tables.tag(&t, job_id, v).await?;
                 }
             }
-            let progress = r.progress.lock().unwrap().clone();
-            self.catalog
-                .set_job_progress(
-                    job_id,
-                    &serde_json::to_string(&progress).unwrap_or_default(),
-                )
-                .await?;
-            self.finished_progress
-                .lock()
-                .unwrap()
-                .insert(job_id.to_string(), progress);
+            let progress =
+                serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
+            self.catalog.set_job_progress(job_id, &progress).await?;
         }
         let (status, err) = match &outcome {
             JobOutcome::Succeeded => ("succeeded", None),
@@ -475,18 +465,16 @@ impl Coordinator {
         }
     }
 
-    /// Per-op counters of a running or finished job (finished jobs: kept in memory while
-    /// this coordinator runs; the durable record is `fg.calls`).
-    pub fn progress_of(&self, job_id: &str) -> BTreeMap<String, Progress> {
+    /// Per-op counters of a job: live while this coordinator runs it, else as recorded when
+    /// it ended.
+    pub async fn progress_of(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
         if let Some(r) = self.running.lock().unwrap().get(job_id) {
-            return r.progress.lock().unwrap().clone();
+            return Ok(r.progress.lock().unwrap().clone());
         }
-        self.finished_progress
-            .lock()
-            .unwrap()
-            .get(job_id)
-            .cloned()
-            .unwrap_or_default()
+        match self.catalog.job_progress(job_id).await? {
+            Some(json) => serde_json::from_str(&json).map_err(Error::storage),
+            None => Ok(BTreeMap::new()),
+        }
     }
 
     pub async fn pin(&self, job_id: &str) -> Result<()> {

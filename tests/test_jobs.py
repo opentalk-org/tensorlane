@@ -1,6 +1,12 @@
 """What a run computes (design section 3.4), job records, errors and retries."""
 
 import json
+import os
+import signal
+import subprocess
+import sys
+import textwrap
+import time
 from collections.abc import Iterable, Iterator
 
 import pytest
@@ -264,13 +270,91 @@ def six_rows(rows: Iterable[dict]) -> Iterator[dict]:
         yield {"id": str(i)}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a streaming call's progress counts done in calls (1) but cached in rows (6)",
-)
 def test_progress_of_a_streaming_call_counts_rows_done_and_cached_alike(p):
     t = p.table("t", [{"id": "a"}])
     out = p.table("out", fg.op(six_rows)(t))
     first = progress(p.run(out).wait())["six_rows"]
     again = progress(p.run(out).wait())["six_rows"]
     assert (first["done"], first["cached"]) == (again["cached"], again["done"]) == (6, 0)
+
+
+def total(xs: Iterable[dict]) -> Iterator[int]:
+    s = 0
+    for row in xs:
+        s += row["d"]
+        yield s
+
+
+def counts_add_up(job):
+    pr = progress(job)
+    for op, r in pr.items():
+        assert r["pending"] == 0, (op, r)
+        assert r["rows_in"] == r["done"] + r["cached"] + r["failed"], (op, r)
+    return pr
+
+
+def test_progress_counts_add_up_for_views_and_calls(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    t["d"] = fg.op(double)(t.x)
+    big = p.view("big", "SELECT _id, d FROM t WHERE x > 1")
+    run = fg.op(total)(big)
+    targets = (t, t.d, big, run)
+    counts_add_up(p.run(*targets).wait())
+    pr = counts_add_up(p.run(*targets).wait())
+    assert (pr["big"]["rows_in"], pr["big"]["cached"]) == (5, 5)
+    t.append([{"id": "5", "x": 10}, {"id": "6", "x": 11}])
+    pr = counts_add_up(p.run(*targets).wait())
+    assert (pr["double"]["done"], pr["double"]["cached"]) == (2, 5)
+    assert (pr["big"]["rows_in"], pr["big"]["done"], pr["big"]["cached"]) == (7, 2, 5)
+
+
+def test_jobs_of_a_killed_test_mode_client_end_failed(tmp_path):
+    store, started = tmp_path / "store", tmp_path / "started"
+    client = textwrap.dedent(f"""
+        import pathlib, time
+        import fieldgraph as fg
+
+        def hang(x: int) -> int:
+            pathlib.Path({str(started)!r}).write_text("1")
+            time.sleep(600)
+            return x
+
+        p = fg.project("killed", store={str(store)!r})
+        t = p.table("t", [{{"id": "a", "x": 1}}])
+        t["y"] = fg.op(hang)(t.x)
+        p.run(t.y).wait()
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", client])
+    deadline = time.monotonic() + 120
+    while not started.exists():
+        assert proc.poll() is None and time.monotonic() < deadline, "the job never started"
+        time.sleep(0.05)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    p = fg.project("killed", store=str(store))
+    [job] = rows(p, "SELECT id, status FROM fg.jobs")
+    assert job["status"] == "failed"
+    [err] = rows(p, "SELECT error_type, message FROM fg.errors WHERE job = ?", [job["id"]])
+    assert err["error_type"] == "ClientDied"
+    assert "exited" in err["message"]
+
+
+def test_progress_of_a_job_reads_the_same_from_another_process(tmp_path):
+    store = tmp_path / "store"
+    client = textwrap.dedent(f"""
+        import json
+        import fieldgraph as fg
+
+        def double(x: int) -> int:
+            return 2 * x
+
+        p = fg.project("other", store={str(store)!r})
+        t = p.table("t", [{{"id": str(i), "x": i}} for i in range(4)])
+        t["y"] = fg.op(double)(t.x)
+        j = p.run(t.y).wait()
+        print(json.dumps([j.id, j.progress().to_pylist()]))
+    """)
+    out = subprocess.run([sys.executable, "-c", client], capture_output=True, text=True, check=True)
+    job_id, there = json.loads(out.stdout.strip().splitlines()[-1])
+    p = fg.project("other", store=str(store))
+    assert there and p.job(job_id).progress().to_pylist() == there

@@ -16,6 +16,7 @@ fg-store.workspace = true
 fg-transport.workspace = true
 fg-secrets.workspace = true
 fg-auth.workspace = true
+fg-system.workspace = true
 serde.workspace = true
 arrow-array.workspace = true
 datafusion.workspace = true
