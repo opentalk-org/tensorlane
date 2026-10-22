@@ -48,7 +48,7 @@ pub async fn diagram(
                 (_, Some(s)) => serde_json::from_str(s).unwrap_or_default(),
                 _ => BTreeMap::new(),
             };
-            fg_graph::describe(&parse(graph)?, &set_based, &counts(&progress))?
+            fg_graph::describe(&parse(graph)?, &set_based, &counts(&progress), None)?
         }
         None => {
             if graphs.is_empty() {
@@ -56,12 +56,21 @@ pub async fn diagram(
                     "no definitions yet: they reach the catalog when p.run submits them".into(),
                 ));
             }
+            let current: BTreeSet<String> = catalog
+                .current_recipes()
+                .await?
+                .into_iter()
+                .filter(|r| !r.version.starts_with(fg_sql::DELETED))
+                .map(|r| format!("{}.{}", r.table_name, r.column))
+                .collect();
             let mut all = vec![];
             for (_, graph, _) in &graphs {
+                let spec = parse(graph)?;
                 all.push(fg_graph::describe(
-                    &parse(graph)?,
+                    &spec,
                     &set_based,
                     &Counts::new(),
+                    Some(&current),
                 )?);
             }
             fg_graph::merge(all)
@@ -80,8 +89,16 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
             Some(Sample::Columns(t)) => (t, 0),
             _ => continue,
         };
-        let query = format!("SELECT * FROM \"{table}\" LIMIT {limit}");
-        let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
+        // `*` leaves out `_parent`; tables without one take the plain query.
+        let mut stream = None;
+        for columns in ["_id, _parent, * EXCLUDE (_id)", "*"] {
+            let query = format!("SELECT {columns} FROM \"{table}\" LIMIT {limit}");
+            if let Ok(s) = sql.query(&query, &Params::None, &Snapshot::default()).await {
+                stream = Some(s);
+                break;
+            }
+        }
+        let Some(stream) = stream else {
             continue;
         };
         let schema = stream.schema();

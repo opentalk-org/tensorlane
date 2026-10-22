@@ -52,6 +52,7 @@ struct Builder<'a> {
     ix: GraphIndex<'a>,
     spec: &'a GraphSpec,
     counts: &'a Counts,
+    current: Option<&'a BTreeSet<String>>,
     boxes: Vec<NodeBox>,
     by_key: BTreeMap<String, usize>,
     edges: Vec<Edge>,
@@ -255,6 +256,10 @@ impl<'a> Builder<'a> {
                     t.columns
                         .iter()
                         .filter(|c| c.stored)
+                        .filter(|c| {
+                            self.current
+                                .is_none_or(|r| r.contains(&format!("{}.{}", t.name, c.name)))
+                        })
                         .map(|c| c.name.clone()),
                 )
                 .collect();
@@ -316,6 +321,13 @@ impl<'a> Builder<'a> {
                 let Some((t, c)) = self.ix.column_of(&n.id) else {
                     return;
                 };
+                if !c.starts_with('~')
+                    && self
+                        .current
+                        .is_some_and(|r| !r.contains(&format!("{t}.{c}")))
+                {
+                    return;
+                }
                 (self.table_box[t].clone(), Some(self.column(c)))
             }
             Shape::Reduce | Shape::Value => (self.value_box[&n.id].clone(), None),
@@ -470,16 +482,19 @@ impl<'a> Builder<'a> {
 }
 
 /// The diagram of one job's definitions. `set_based(sql, live inputs)` says whether a view
-/// waits for complete inputs; `counts` adds per-op progress.
+/// waits for complete inputs; `counts` adds per-op progress; `current` (`table.column`),
+/// if given, keeps only the named columns whose recipes are current.
 pub fn describe(
     spec: &GraphSpec,
     set_based: &dyn Fn(&str, &BTreeSet<String>) -> bool,
     counts: &Counts,
+    current: Option<&BTreeSet<String>>,
 ) -> Result<Described> {
     let mut b = Builder {
         ix: GraphIndex::new(spec)?,
         spec,
         counts,
+        current,
         boxes: vec![],
         by_key: BTreeMap::new(),
         edges: vec![],
@@ -530,4 +545,48 @@ pub fn merge(jobs: Vec<Described>) -> Described {
         out.samples.extend(d.samples);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn described(boxes: &[(&str, &str)], edges: &[(&str, &str)]) -> Described {
+        Described {
+            diagram: Diagram {
+                boxes: boxes
+                    .iter()
+                    .map(|(key, title)| NodeBox {
+                        key: key.to_string(),
+                        title: title.to_string(),
+                        ..NodeBox::default()
+                    })
+                    .collect(),
+                edges: edges
+                    .iter()
+                    .map(|(from, to)| Edge {
+                        from: from.to_string(),
+                        to: to.to_string(),
+                        label: vec![],
+                    })
+                    .collect(),
+            },
+            samples: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_later_job_replaces_a_box_and_the_edges_into_it() {
+        let older = described(&[("a", "old a"), ("b", "old b")], &[("a", "b")]);
+        let newer = described(&[("c", "c"), ("b", "new b")], &[("c", "b")]);
+        let merged = merge(vec![older, newer]).diagram;
+        let titles: Vec<&str> = merged.boxes.iter().map(|b| b.title.as_str()).collect();
+        assert_eq!(titles, ["old a", "new b", "c"]);
+        let edges: Vec<(&str, &str)> = merged
+            .edges
+            .iter()
+            .map(|e| (e.from.as_str(), e.to.as_str()))
+            .collect();
+        assert_eq!(edges, [("c", "b")]);
+    }
 }

@@ -184,7 +184,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     assert job.status == "succeeded", job._error
     steps = p.sql("SELECT DISTINCT policy_step FROM episodes").to_pylist()
     check(
-        "feedback loop: ends when the trainer returns",
-        p.get(trainer.result) == Policy(40) and len(steps) >= 1,
+        "feedback loop: players read newer policies; it ends when the trainer returns",
+        p.get(trainer.result) == Policy(40) and len(steps) > 1,
         steps,
     )

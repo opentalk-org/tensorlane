@@ -140,7 +140,7 @@ class LocalCluster:
                 "FG_NODE_DIR": str(tmp / "node"),
             },
         )
-        self.node.line("fg node ")
+        self.socket = self.node.line("fg node ").split("unix://")[1].split(",")[0]
         self.tokens: dict[str, str] = {}
 
     def token(self, project: str) -> str:
@@ -151,6 +151,13 @@ class LocalCluster:
     def project(self, name: str, token: str | None = None) -> fg.Project:
         os.environ["FG_TOKEN"] = token or self.token(name)
         return fg.project(name, cluster=self.address)
+
+    def hand_worker(self, p: fg.Project, worker: str) -> _Proc:
+        """`fg worker NAME`: one more process of a defined worker, started by hand."""
+        return _Proc(
+            [FG, "worker", worker, "--connect", f"unix://{self.socket}"],
+            {**self.base, "FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
+        )
 
     def env(self, p: fg.Project) -> dict:
         return {

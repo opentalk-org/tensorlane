@@ -1,7 +1,7 @@
 """What a run computes (design section 3.4), job records, errors and retries."""
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
@@ -257,3 +257,20 @@ def test_progress_reports_per_op(p):
     pr = progress(j)["double"]
     assert (pr["rows_in"], pr["done"], pr["cached"], pr["pending"], pr["failed"]) == (4, 4, 0, 0, 0)
     assert json.loads(p._runtime.progress(j.id))
+
+
+def six_rows(rows: Iterable[dict]) -> Iterator[dict]:
+    for i in range(6):
+        yield {"id": str(i)}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="a streaming call's progress counts done in calls (1) but cached in rows (6)",
+)
+def test_progress_of_a_streaming_call_counts_rows_done_and_cached_alike(p):
+    t = p.table("t", [{"id": "a"}])
+    out = p.table("out", fg.op(six_rows)(t))
+    first = progress(p.run(out).wait())["six_rows"]
+    again = progress(p.run(out).wait())["six_rows"]
+    assert (first["done"], first["cached"]) == (again["cached"], again["done"]) == (6, 0)

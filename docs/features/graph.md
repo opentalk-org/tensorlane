@@ -15,12 +15,14 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
   `FG_PROJECT`, the variables `fg sql` reads. With `--cluster`, the coordinator draws the
   diagram (`FG_CA` and `FG_TOKEN` as for `fg sql`).
 - Without `JOB_ID`: the definitions of every job of the project. A later job's definition
-  of a table replaces an earlier one, with the edges into it.
+  of a table replaces an earlier one, with the edges into it. A column whose recipe was
+  removed (`del t["c"]`) is not drawn.
 - With `JOB_ID`: the definitions that job was submitted with, and the rows each op and
   view computed (`done`) and took from the cache (`cached`). A running job shows its
   counters only on a cluster; in test mode they are stored when the job ends.
 - `--rows N` (default 2): the first N rows of each stored table, read as committed.
-  Columns are always shown, except `_pos`, `_job`, `_call` and `_cursor`.
+  Columns are always shown: `_id`, `_parent` when the table has one, and the user
+  columns; `_pos`, `_job`, `_call` and `_cursor` are left out.
 - The output is a box drawing in a markdown ```` ```text ```` fence.
 
 ## Where the definitions come from

@@ -6,7 +6,7 @@ import pathlib
 import time
 from collections.abc import Iterable, Iterator
 
-from modes import fg_cli, raises
+from modes import fg_cli, raises, wait_for
 
 import fieldgraph as fg
 
@@ -188,3 +188,12 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
             mode.project(p.name, token=mode.token(other.name)).sql("SELECT 1 AS one").to_pylist()
         mode.project(p.name)
         check("PermissionDenied: a token of another project", True)
+        hand = mode.hand_worker(p, "scorer")
+        joined = wait_for(
+            lambda: (
+                str(hand.p.pid) in {r["process"] for r in p.sql("SELECT process FROM fg.workers").to_pylist()}
+            ),
+            what="the hand-started worker",
+        )
+        hand.kill()
+        check("fg worker: a process started by hand joins its worker", joined)

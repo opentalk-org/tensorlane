@@ -3,12 +3,12 @@ an external Parquet dataset read at a snapshot (docs/design.md 3.3, 3.7, 8)."""
 
 import os
 import pathlib
-import tempfile
 from dataclasses import dataclass
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from deltalake import write_deltalake
 
 import fieldgraph as fg
 
@@ -23,8 +23,8 @@ def receipt(order: dict) -> Receipt:  # a dataclass: a struct column
     return Receipt(total=round(10.0 + int(order["id"][1:]) * 0.5, 2), items=1 + int(order["id"][1:]) % 3)
 
 
-def invoice(total: float) -> pathlib.Path:  # a Path: the file is stored as a blob
-    path = pathlib.Path(tempfile.mkdtemp()) / "invoice.txt"
+def invoice(total: float, folder: str) -> pathlib.Path:  # a Path: the file is stored as a blob
+    path = pathlib.Path(folder) / f"invoice-{total:.2f}.txt"
     path.write_text(f"total {total:.2f}\n")
     return path
 
@@ -51,7 +51,10 @@ def trace(m: np.ndarray) -> float:
 def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     orders = shop.ORD
     orders["receipt"] = fg.op(receipt)(orders)
-    orders["invoice"] = fg.op(invoice)(orders.receipt.total)  # .field selects a struct field
+    (tmp / "invoices").mkdir()
+    orders["invoice"] = fg.op(invoice)(
+        orders.receipt.total, folder=str(tmp / "invoices")
+    )  # .field: a struct field
     orders["invoice_size"] = fg.op(invoice_size)(orders.invoice)
     j = p.run(orders.receipt, orders.invoice, orders.invoice_size).wait()
     assert j.status == "succeeded", j._error
@@ -100,4 +103,17 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
         "external Parquet at a snapshot, recorded in fg.jobs.inputs",
         p.sql("SELECT count(*) AS n FROM vat").to_pylist() == [{"n": 8}]
         and any(i["version"] == snapshot for i in inputs["inputs"]),
+    )
+
+    # External Delta: the table version is the snapshot.
+    lake = str(tmp / "warehouse" / "holidays")
+    write_deltalake(lake, pa.Table.from_pylist([{"day": 3, "name": "spring"}]))
+    write_deltalake(lake, pa.Table.from_pylist([{"day": 9, "name": "summer"}]), mode="append")
+    first = p.view("holidays_v0", f'SELECT name AS _id, day FROM delta."{lake}" FOR VERSION AS OF 0')
+    both = p.view("holidays", f'SELECT name AS _id, day FROM delta."{lake}" FOR VERSION AS OF 1')
+    assert p.run(first, both).wait().status == "succeeded"
+    check(
+        "external Delta at two versions",
+        p.sql("SELECT count(*) AS n FROM holidays_v0").to_pylist() == [{"n": 1}]
+        and p.sql("SELECT count(*) AS n FROM holidays").to_pylist() == [{"n": 2}],
     )

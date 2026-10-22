@@ -667,3 +667,5 @@ def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     assert diagram(p) == out, "the same project gives the same bytes"
     ran = diagram(p, j.id, "--rows", "0")
     assert "done 2 cached 0" in ran and "one two" not in ran, ran
+    del docs["words"]
+    assert "words =" not in diagram(p), "a removed recipe is no longer drawn"
