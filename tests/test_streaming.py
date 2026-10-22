@@ -789,7 +789,8 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     t = keyed(p, 40)
     run = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
     unique = p.table("unique", run.of(dict))
-    job = p.run(t, run, unique, follow=True)
+    by_x = p.view("by_x", "SELECT 'x' || CAST(x AS VARCHAR) AS _id, x FROM unique")
+    job = p.run(t, run, unique, by_x, follow=True)
     try:
         wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
         assert rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 24}]
@@ -797,12 +798,15 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
         t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
         wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
         assert reads(log)[0] == 20, "rows from the last state before row 24 are read again"
+        # The view derives its `_id` from the replaced yields: their rows go too.
+        wait_for(lambda: rows(p, "SELECT _id FROM by_x WHERE x IN (24, 25) ORDER BY _id") == [{"_id": "x25"}])
         t.update("r031", x=131)  # an update rewinds too; k15 keeps its first row
         wait_for(lambda: 131 in reads(log))
         t.append([{"id": "r040", "x": 40, "key": "k20"}])
         wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
         assert job.status == "running", job._error
         live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+        assert rows(p, "SELECT x FROM by_x ORDER BY x") == rows(p, "SELECT x FROM unique ORDER BY x")
     finally:
         job.cancel()
     assert job.wait(30).status == "cancelled"
@@ -815,6 +819,49 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     unique2 = p2.table("unique", run2.of(dict))
     p2.run(run2, unique2).wait()
     assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
+
+
+def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
+    # Two generator calls in one worker process: `dedup` rewinds on an edit of a row it read;
+    # `tally` over another live table keeps its call and process (no re-read, same pid).
+    import os
+
+    log, tally_log = tmp_path / "reads.txt", tmp_path / "tally.txt"
+    t = keyed(p, 40)
+    other = p.table("other", [{"id": f"o{i:02d}", "x": i} for i in range(5)])
+
+    def tally(rows: Iterable[dict]) -> Iterator[dict]:
+        for r in rows:
+            with open(tally_log, "a") as f:
+                f.write(f"{r['x']}\n")
+            yield {"x": r["x"], "pid": os.getpid()}
+
+    pid_log = tmp_path / "dedup_pid.txt"
+    inner = make_dedup(log)
+
+    def dedup_here(rows: Iterable[dict], seen: Seen | None = None) -> Iterator:
+        with open(pid_log, "a") as f:
+            f.write(f"{os.getpid()}\n")
+        yield from inner(rows, seen)
+
+    dedup = fg.op(dedup_here, name="dedup", resume="seen")(t)
+    unique = p.table("unique", dedup.of(dict))
+    counted = p.table("counted", fg.op(tally, key="x")(other))
+    job = p.run(t, other, dedup, unique, counted, follow=True)
+    try:
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 20 and len(reads(tally_log)) == 5)
+        t.delete("r024")
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        other.append([{"id": "o05", "x": 5}])
+        wait_for(lambda: len(rows(p, "SELECT x FROM counted")) == 6)
+        assert reads(tally_log) == [0, 1, 2, 3, 4, 5], "tally was not restarted"
+        pids = {r["pid"] for r in rows(p, "SELECT pid FROM counted")}
+        assert len(pids) == 1, "tally's process did not end"
+        assert set(map(int, pid_log.read_text().split())) == pids, "both calls ran in one process"
+        assert job.status == "running", job._error
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
 
 
 SLOW_FIRST_ROW = """

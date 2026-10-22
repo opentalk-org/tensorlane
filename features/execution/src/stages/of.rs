@@ -58,7 +58,11 @@ impl OfStage {
                         .await?;
                 }
                 if let Some(o) = &out {
-                    o.send(msg).await?;
+                    let rows = match msg.batch.column_by_name("type") {
+                        Some(_) => Msg::deleted_rows(self.select(&msg.batch)?),
+                        None => msg,
+                    };
+                    o.send(rows).await?;
                 }
                 continue;
             }

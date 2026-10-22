@@ -217,9 +217,16 @@ class _Calls:
     def read(self, call: int, seq: int, max_rows: int) -> None:
         with self.lock:
             q = self.queues.get(call)
-        if q is None:
+            if q is not None:
+                q.put((seq, max_rows))
+                return
+        if max_rows != 0:
             raise KeyError(f"no running call {call}")
-        q.put((seq, max_rows))
+        # Closing a call that already ended (its stream reads were ended to replace it).
+        self._closed(call, seq)
+
+    def _closed(self, call: int, seq: int) -> None:
+        self.link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
 
     def _serve(self, call: int, job: str, op: str, run: Any, q: queue.Queue) -> None:
         link = self.link
@@ -228,7 +235,7 @@ class _Calls:
             try:
                 if max_rows == 0:
                     run.close()
-                    link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
+                    self._closed(call, seq)
                     break
                 self.code.use(job)
                 chunk = run.next_chunk()
@@ -252,6 +259,10 @@ class _Calls:
                 break
         with self.lock:
             self.queues.pop(call, None)
+        while not q.empty():
+            seq, max_rows = q.get_nowait()
+            if max_rows == 0:
+                self._closed(call, seq)
 
 
 def main() -> None:

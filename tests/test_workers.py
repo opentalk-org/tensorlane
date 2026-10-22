@@ -718,10 +718,15 @@ def build_rust_worker():
     )
 
 
-def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch):
+@pytest.fixture(scope="module")
+def rust_worker():
+    build_rust_worker()
+    return RUST_WORKER
+
+
+def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch, rust_worker):
     # Design 3.8 and 6: a worker is any process speaking FGP; the code version it declares
     # joins the op key, so a change to its source recomputes the op's cells.
-    assert RUST_WORKER.exists(), "build it first: cargo build -p fg-workers --example rust_worker"
     node = cluster.node("h1")
     p = cluster.project(monkeypatch)
     t = p.table("nums", [{"id": str(i), "x": i} for i in range(500)])
@@ -731,7 +736,7 @@ def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch):
     env = {"FG_NODE_SOCKET": node.socket, "FG_PROJECT": p.name, "FG_WORKER_NAME": "rust"}
 
     def run_with_worker():
-        worker = cluster._start([str(RUST_WORKER)], env)
+        worker = cluster._start([str(rust_worker)], env)
         try:
             job = p.run(t.d)
             assert job.wait(180).status == "succeeded"

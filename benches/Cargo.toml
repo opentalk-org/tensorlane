@@ -61,3 +61,7 @@ harness = false
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "views"
+harness = false
