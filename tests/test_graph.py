@@ -388,6 +388,19 @@ def test_a_column_waiting_for_a_value_computed_from_its_own_table_is_a_planning_
     assert rows(p, "SELECT y, z FROM t ORDER BY _pos") == [{"y": 3 * i, "z": 3 * i} for i in range(3)]
 
 
+def test_one_definition_in_two_projects_is_not_a_name_clash(tmp_path):
+    # Op names are unique per project; the same definition in another project, with an
+    # init Value from that project's data, is not a second op of that name.
+    for n in (3, 4):
+        p = fg.project(f"names{n}", store=str(tmp_path / str(n)))
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(n)])
+        counted = fg.op(count_xs)(t.x)
+        t["y"] = fg.op(Model, init={"model": counted}, name="model_per_project")(t.x)
+        assert p.run(counted).wait().status == "succeeded"
+        assert p.run(t.y).wait().status == "succeeded"
+        assert rows(p, "SELECT y FROM t WHERE _id = '1'") == [{"y": n}]
+
+
 # ── arguments ───────────────────────────────────────────────────────────────────
 
 

@@ -197,10 +197,14 @@ class Op:
             sort_keys=True,
         )
         self._op_key = blake3_hex(f"{self._code_hash}|{sorted(self._packages.items())}|{shape_bits}".encode())
+        # The same definition in another project takes Values of that project's data: the
+        # clash check compares definitions with init Values as placeholders.
+        defined = {k: "<value>" if k in self._init_values else v for k, v in self._init.items()}
+        definition = shape_bits.replace(init_hash, value_hash(defined))
         prev = _registry.get(self.name)
-        if prev is not None and prev[0] is fn and prev[1] != self._op_key:
+        if prev is not None and prev[0] is fn and prev[1] != definition:
             raise ValueError(f"two different ops are named {self.name!r}; give one a distinct name=")
-        _registry[self.name] = (fn, self._op_key)
+        _registry[self.name] = (fn, definition)
         self._doc = inspect.getdoc(fn)
 
     def __repr__(self) -> str:
