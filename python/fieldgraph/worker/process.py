@@ -217,9 +217,9 @@ class _Calls:
     def read(self, call: int, seq: int, max_rows: int) -> None:
         with self.lock:
             q = self.queues.get(call)
-        if q is None:
-            raise KeyError(f"no running call {call}")
-        q.put((seq, max_rows))
+            if q is None:
+                raise KeyError(f"no running call {call}")
+            q.put((seq, max_rows))
 
     def _serve(self, call: int, job: str, op: str, run: Any, q: queue.Queue) -> None:
         link = self.link
@@ -252,6 +252,11 @@ class _Calls:
                 break
         with self.lock:
             self.queues.pop(call, None)
+            # Requests queued behind the call's end (a close after its last chunk) still
+            # get their answer: the node waits for it.
+            while not q.empty():
+                seq, _ = q.get_nowait()
+                link.send(json.dumps({"type": "Return", "seq": seq, "call": call, "errors": []}))
 
 
 def main() -> None:

@@ -42,8 +42,21 @@ struct State {
     closed: bool,
     /// Rows deleted from the log: one pushed again is an update and returns at its `_pos`.
     deleted: HashSet<String>,
-    /// `(epoch, first offset changed)` of every rewrite.
-    edits: Vec<(u64, u64)>,
+    /// Every rewrite: its epoch, the first offset it changed and the rows it touched
+    /// (deleted, or written back by an update).
+    edits: Vec<Edit>,
+}
+
+struct Edit {
+    epoch: u64,
+    first: u64,
+    rows: RecordBatch,
+}
+
+/// What rewrites after an epoch changed: the first offset, and the rows they touched.
+pub struct Changed {
+    pub first: u64,
+    pub rows: Vec<RecordBatch>,
 }
 
 pub struct LiveLog {
@@ -124,8 +137,11 @@ impl LiveLog {
             return Ok(());
         };
         let mut removed = HashSet::new();
+        let mut touched = Vec::new();
         self.rebuild(&mut st, |b, _| {
             let g = gone(&b);
+            let hit = arrow::array::BooleanArray::from(g.clone());
+            touched.push(arrow::compute::filter_record_batch(&b, &hit).map_err(Error::storage)?);
             let c = b
                 .column_by_name("_id")
                 .map(|c| c.as_string::<i32>().clone());
@@ -140,7 +156,9 @@ impl LiveLog {
             ])
         })?;
         st.deleted = removed;
-        self.edited(&mut st, first);
+        let touched = arrow::compute::concat_batches(&touched[0].schema(), &touched)
+            .map_err(Error::storage)?;
+        self.edited(&mut st, first, touched);
         drop(st);
         self.grew.notify_waiters();
         Ok(())
@@ -177,7 +195,7 @@ impl LiveLog {
             self.append(st, rest)?;
         }
         if let Some(f) = first {
-            self.edited(st, f);
+            self.edited(st, f, batch);
         }
         Ok(())
     }
@@ -218,9 +236,9 @@ impl LiveLog {
         Ok(())
     }
 
-    fn edited(&self, st: &mut State, first: u64) {
+    fn edited(&self, st: &mut State, first: u64, rows: RecordBatch) {
         let epoch = *self.epoch.borrow() + 1;
-        st.edits.push((epoch, first));
+        st.edits.push(Edit { epoch, first, rows });
         self.epoch.send_replace(epoch);
     }
 
@@ -229,14 +247,41 @@ impl LiveLog {
         self.epoch.subscribe()
     }
 
-    /// The first offset any rewrite after `epoch` changed.
-    pub fn changed_since(&self, epoch: u64) -> Option<u64> {
+    /// What the rewrites after `epoch` changed, if any.
+    pub fn changed_since(&self, epoch: u64) -> Option<Changed> {
         let st = self.state.lock().unwrap();
-        st.edits
-            .iter()
-            .filter(|(e, _)| *e > epoch)
-            .map(|(_, o)| *o)
-            .min()
+        let after: Vec<&Edit> = st.edits.iter().filter(|e| e.epoch > epoch).collect();
+        Some(Changed {
+            first: after.iter().map(|e| e.first).min()?,
+            rows: after.iter().map(|e| e.rows.clone()).collect(),
+        })
+    }
+
+    /// The `_pos` of the row at `offset`.
+    pub fn pos_at(&self, offset: u64) -> Result<Option<Vec<u64>>> {
+        let mut st = self.state.lock().unwrap();
+        if offset >= st.rows {
+            return Ok(None);
+        }
+        Ok(positions(&read_at(&mut st, offset)?).into_iter().next())
+    }
+
+    /// Rows whose `_pos` is at most `pos`: where a reader that had read through `pos`
+    /// goes on after a rewrite.
+    pub fn rows_through(&self, pos: &[u64]) -> Result<u64> {
+        let mut st = self.state.lock().unwrap();
+        let starts: Vec<u64> = st.segments.iter().map(|s| s.start).collect();
+        let mut n = 0u64;
+        for start in starts {
+            let b = read_at(&mut st, start)?;
+            let ps = positions(&b);
+            let k = ps.partition_point(|p| p.as_slice() <= pos);
+            n += k as u64;
+            if k < ps.len() {
+                break;
+            }
+        }
+        Ok(n)
     }
 
     fn append(&self, st: &mut State, batch: RecordBatch) -> Result<()> {
@@ -466,20 +511,46 @@ mod tests {
         log.push(rows_at(&[("c", 2), ("d", 3)])).unwrap();
         let epoch = *log.epochs().borrow();
         log.delete(&HashSet::from(["x".to_string()])).unwrap();
-        assert_eq!(
-            log.changed_since(epoch),
-            None,
+        assert!(
+            log.changed_since(epoch).is_none(),
             "a row never read changes nothing"
         );
         log.delete(&HashSet::from(["b".to_string()])).unwrap();
-        assert_eq!(log.changed_since(epoch), Some(1));
+        let c = log.changed_since(epoch).unwrap();
+        assert_eq!(c.first, 1);
+        assert_eq!(
+            c.rows.iter().map(|b| b.num_rows()).sum::<usize>(),
+            1,
+            "the deleted row"
+        );
         let e2 = *log.epochs().borrow();
         // An updated row comes back at its position.
         log.push(rows_at(&[("b", 1)])).unwrap();
-        assert_eq!(log.changed_since(e2), Some(1));
+        let c = log.changed_since(e2).unwrap();
+        assert_eq!(
+            (c.first, c.rows[0].num_rows()),
+            (1, 1),
+            "the row written back"
+        );
         log.push(rows_at(&[("e", 4)])).unwrap();
         log.close();
         assert_eq!(ids(&log).await, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn a_reader_finds_its_place_again_after_a_rewrite() {
+        let log = LiveLog::new(QueueBound {
+            rows: 2,
+            bytes: usize::MAX,
+        });
+        log.push(rows_at(&[("a", 0), ("b", 1)])).unwrap();
+        log.push(rows_at(&[("c", 2), ("d", 3)])).unwrap();
+        let last = log.pos_at(2).unwrap().unwrap(); // read through "c"
+        log.delete(&HashSet::from(["a".to_string()])).unwrap();
+        log.push(rows_at(&[("e", 4)])).unwrap();
+        let at = log.rows_through(&last).unwrap();
+        assert_eq!(at, 2, "b and c are before it now");
+        assert_eq!(log.pos_at(at).unwrap(), Some(vec![3]));
     }
 
     #[tokio::test]

@@ -227,7 +227,8 @@ enum Attempt {
 enum Next {
     Chunk(StreamChunk, bool),
     End,
-    Edited,
+    /// A live input changed where this call read it: where to rewind to.
+    Edited(Vec<(String, u64)>),
 }
 
 /// A live input changed under a running call: the `(parameter, offset)` it must rewind to,
@@ -238,11 +239,12 @@ async fn rewind_limits(
 ) -> Result<Vec<(String, u64)>> {
     let mut limits = Vec::new();
     for (param, log, rx, epoch) in live.iter_mut() {
-        let Some(raw) = log.changed_since(*epoch) else {
+        let Some(changed) = log.changed_since(*epoch) else {
             continue;
         };
         *epoch = *rx.borrow_and_update();
-        if raw < feed.raw_read(param) {
+        let raw = changed.first;
+        if raw < feed.raw_read(param) && feed.touches(&changed.rows) {
             limits.push((param.clone(), feed.selected_before(param, raw).await?));
         }
     }
@@ -372,7 +374,8 @@ impl StreamStage {
             )));
         }
         let mut set: JoinSet<Result<()>> = JoinSet::new();
-        let mut senders: HashMap<u32, tokio::sync::mpsc::Sender<RecordBatch>> = HashMap::new();
+        let mut senders: HashMap<u32, tokio::sync::mpsc::Sender<(u64, RecordBatch)>> =
+            HashMap::new();
         let open = |b: u32, set: &mut JoinSet<Result<()>>| {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let (this, ctx, logs, values, out) = (
@@ -397,9 +400,35 @@ impl StreamStage {
             HashSet::new(),
         );
         let mut offset = 0u64;
+        // A live input can be rewritten under the reader (edits during the job): it goes on
+        // after the last row it read, wherever that row is now.
+        let live = match &first.source {
+            Source::Live { log, .. } => Some(log.clone()),
+            Source::Fixed { .. } => None,
+        };
+        let mut epochs = live.as_ref().map(|l| l.epochs());
+        let mut last_pos: Option<Vec<u64>> = None;
         let read = async {
-            while let Some(batch) = reader.read(&first.name, 0, offset).await? {
+            loop {
+                let next = reader.read(&first.name, 0, offset);
+                let batch = match (epochs.as_mut(), &live) {
+                    (Some(rx), Some(log)) => tokio::select! {
+                        b = next => b?,
+                        _ = rx.changed() => {
+                            offset = match &last_pos {
+                                Some(p) => log.rows_through(p)?,
+                                None => 0,
+                            };
+                            continue;
+                        }
+                    },
+                    _ => next.await?,
+                };
+                let Some(batch) = batch else { break };
                 offset += batch.num_rows() as u64;
+                if let Some(log) = &live {
+                    last_pos = log.pos_at(offset - 1)?;
+                }
                 for (b, rows) in split_by_bucket(&batch, &by)? {
                     let tx = match senders.get(&b) {
                         Some(tx) => tx.clone(),
@@ -408,8 +437,8 @@ impl StreamStage {
                             .or_insert_with(|| open(b, &mut set))
                             .clone(),
                     };
-                    // A bucket whose call is a hit does not read its rows.
-                    let _ = tx.send(rows).await;
+                    // A bucket whose call is a hit, or was replaced, does not read its rows.
+                    let _ = tx.send((offset, rows)).await;
                 }
                 if let Some(r) = set.try_join_next() {
                     r.map_err(Error::worker)??;
@@ -1145,12 +1174,20 @@ impl StreamStage {
         .collect();
         let outcome = loop {
             ctx.check_cancelled()?;
+            // Resolves only on an edit this call must rewind for: any other edit leaves the
+            // pending `next` running (a dropped `next` would leave the generator mid-step).
             let edited = async {
                 if live.is_empty() {
                     return std::future::pending().await;
                 }
-                let changes = live.iter_mut().map(|(_, _, rx, _)| Box::pin(rx.changed()));
-                let _ = futures::future::select_all(changes).await;
+                loop {
+                    let changes = live.iter_mut().map(|(_, _, rx, _)| Box::pin(rx.changed()));
+                    let _ = futures::future::select_all(changes).await;
+                    let limits = rewind_limits(&feeds[0], &mut live).await?;
+                    if !limits.is_empty() {
+                        return Ok::<_, Error>(limits);
+                    }
+                }
             };
             let next = async {
                 tokio::select! {
@@ -1159,7 +1196,7 @@ impl StreamStage {
                         None => Next::End,
                     }),
                     Some(c) = fail_rx.recv() => Ok(Next::Chunk(c, false)),
-                    () = edited => Ok(Next::Edited),
+                    r = edited => r.map(Next::Edited),
                 }
             };
             let next = match (timeout, feeds.len() > 1) {
@@ -1205,13 +1242,7 @@ impl StreamStage {
                         yields: next_index,
                     };
                 }
-                Next::Edited => {
-                    let limits = rewind_limits(&feeds[0], &mut live).await?;
-                    if !limits.is_empty() {
-                        break Attempt::Rewound { limits };
-                    }
-                    continue;
-                }
+                Next::Edited(limits) => break Attempt::Rewound { limits },
             };
             if let Some(ps) = &chunk.positions
                 && is_lead

@@ -925,3 +925,36 @@ def test_a_call_that_reads_a_few_rows_gets_at_most_one_window_more(p):
     sent = rows(p, "SELECT rows_in FROM fg.calls WHERE job = ? AND status = 'succeeded'", [job.id])
     # The node sends rows a window (8192) at a time, as the function asks for them.
     assert len(sent) == 1 and 5 <= sent[0]["rows_in"] <= 8192, sent
+
+
+def test_a_follow_job_rewinds_only_the_bucket_whose_row_was_edited(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    t = keyed(p, 40)
+    dedup = fg.op(make_dedup(log), name="dedup", by="key", resume="seen")
+    p.worker("dedup", ops=[dedup], count=2)
+    run = dedup(t)
+    unique = p.table("unique", run.of(dict))
+    job = p.run(t, run, unique, follow=True)
+    try:
+        wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
+        log.unlink()
+        t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        again = reads(log)
+        assert 25 in again and len(again) < 39, "only the edited row's bucket reads again"
+        t.append([{"id": "r040", "x": 40, "key": "k20"}])
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
+        assert job.status == "running", job._error
+        assert not rows(p, "SELECT message FROM fg.errors"), "no process died for the rewind"
+        live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+    p2 = fg.project("fresh", store=str(tmp_path / "fresh"))
+    t2 = keyed(p2, 41)
+    t2.delete("r024")
+    run2 = fg.op(make_dedup(tmp_path / "fresh.txt"), name="dedup", resume="seen")(t2)
+    unique2 = p2.table("unique", run2.of(dict))
+    p2.run(run2, unique2).wait()
+    assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")

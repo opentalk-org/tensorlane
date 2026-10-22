@@ -66,8 +66,9 @@ pub(crate) enum Select {
     },
 }
 
-/// A bucket's rows of a first pass, handed over by its op's shared reader (`by=`).
-pub(crate) type Pushed = tokio::sync::mpsc::Receiver<RecordBatch>;
+/// A bucket's rows of a first pass, handed over by its op's shared reader (`by=`), each
+/// batch with the source rows the reader had read through it.
+pub(crate) type Pushed = tokio::sync::mpsc::Receiver<(u64, RecordBatch)>;
 
 /// The `by=` bucket of a row from the hash of its key.
 pub(crate) fn bucket_of(h: &fg_core::Key) -> u32 {
@@ -91,6 +92,8 @@ struct Pass {
     reader: Option<Reader>,
     /// For DDP over a fixed version: raw rows in complete groups.
     raw_limit: Option<u64>,
+    /// A pushed batch's source position: where `raw` stands after it.
+    pushed_raw: Option<u64>,
 }
 
 /// (parameter, pass number).
@@ -212,6 +215,21 @@ impl CallFeed {
         self.cancelled.send_replace(true);
     }
 
+    /// Whether edited rows are this call's: a `by=` bucket sees only rows whose key hashes
+    /// to it (before or after the edit), every other call sees all rows.
+    pub fn touches(&self, rows: &[RecordBatch]) -> bool {
+        let Select::Bucket { index } = self.select else {
+            return true;
+        };
+        let by = self.by.as_deref().unwrap_or_default();
+        rows.iter().any(|b| {
+            let (keys, _) = extract(b, by, &[]);
+            hash_row_values(&[keys], b.num_rows())
+                .iter()
+                .any(|h| bucket_of(h) == index)
+        })
+    }
+
     /// Raw rows the first pass over `param` has read from its source so far.
     pub fn raw_read(&self, param: &str) -> u64 {
         let raw = self.raw.lock().unwrap();
@@ -222,7 +240,7 @@ impl CallFeed {
     /// as it reads now: where a call reading that pass sees an edit at raw offset `raw`.
     pub async fn selected_before(&self, param: &str, raw: u64) -> Result<u64> {
         let p = self.param(param)?.clone();
-        let mut st = self.open(&p, 0).await?;
+        let mut st = self.open(&p, 0, false).await?;
         let mut selected = 0u64;
         while st.raw < raw {
             let start = st.raw;
@@ -231,7 +249,7 @@ impl CallFeed {
             };
             st.raw += b.num_rows() as u64;
             let b = b.slice(0, b.num_rows().min((raw - start) as usize));
-            let mask = self.selection(start, &b)?;
+            let mask = self.selection(start, &b, false)?;
             selected += mask.true_count() as u64;
         }
         Ok(selected)
@@ -245,8 +263,8 @@ impl CallFeed {
             .unwrap_or(0)
     }
 
-    async fn open(&self, p: &Param, pass: u64) -> Result<Pass> {
-        let pushed = if pass == 0 {
+    async fn open(&self, p: &Param, pass: u64, take_pushed: bool) -> Result<Pass> {
+        let pushed = if pass == 0 && take_pushed {
             self.pushed.lock().unwrap().take()
         } else {
             None
@@ -278,6 +296,7 @@ impl CallFeed {
             complete: false,
             reader: Some(reader),
             raw_limit,
+            pushed_raw: None,
         })
     }
 
@@ -323,7 +342,10 @@ impl CallFeed {
             }
             let batch = match pass.reader.as_mut().expect("open pass") {
                 Reader::Empty => None,
-                Reader::Pushed(rows) => rows.recv().await,
+                Reader::Pushed(rows) => rows.recv().await.map(|(raw, b)| {
+                    pass.pushed_raw = Some(raw);
+                    b
+                }),
                 Reader::Log(log) => {
                     if let Select::Rank { ranks, .. } = self.select {
                         // Only complete groups: every rank gets the same number of rows.
@@ -447,7 +469,7 @@ impl CallFeed {
             .clone();
         let mut slot = slot.lock().await;
         if slot.is_none() {
-            *slot = Some(self.open(&p, pass).await?);
+            *slot = Some(self.open(&p, pass, true).await?);
         }
         let st = slot.as_mut().unwrap();
         let r = self.read_pass(&p, pass, offset, st).await;
@@ -470,7 +492,7 @@ impl CallFeed {
             if offset < st.selected {
                 // A resumed or repeated read: start the pass over and skip.
                 let version = st.version;
-                let mut fresh = self.open(p, pass).await?;
+                let mut fresh = self.open(p, pass, false).await?;
                 if version.is_some() {
                     fresh.version = version;
                 }
@@ -482,7 +504,7 @@ impl CallFeed {
                     st.complete = true;
                     return Ok(None);
                 };
-                st.raw += b.num_rows() as u64;
+                st.raw = st.pushed_raw.take().unwrap_or(st.raw + b.num_rows() as u64);
                 let pushed = matches!(st.reader, Some(Reader::Pushed(_)));
                 let mask = self.selection(raw_start, &b, pushed)?;
                 let b = filter_record_batch(&b, &mask).map_err(Error::storage)?;
