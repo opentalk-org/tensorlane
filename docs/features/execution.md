@@ -57,9 +57,9 @@ edges (`edge.rs`):
   yields after that point are deleted, and readers in the job get the deletes.
 - A rewrite goes segment by segment into a fresh log (memory stays within the bound), so
   each edit costs one pass over the rows the log holds.
-- The replaced call's reads end, then it is closed. On a cluster the close does not
-  complete yet: after 5 s its worker process is ended, which also ends other generator
-  calls running in that process.
+- The replaced call's reads end (`CallFeed::cancel`), so a generator blocked reading the
+  live input returns; then the call is closed. Its worker process and the other calls in
+  it keep running.
 
 ## Workers
 

@@ -817,6 +817,40 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     assert live == rows(p2, "SELECT _id, x FROM unique ORDER BY _id")
 
 
+def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
+    # Two generator calls in one worker process: `dedup` rewinds on an edit of a row it read;
+    # `tally` over another live table keeps its call and process (no re-read, same pid).
+    import os
+
+    log, tally_log = tmp_path / "reads.txt", tmp_path / "tally.txt"
+    t = keyed(p, 40)
+    other = p.table("other", [{"id": f"o{i:02d}", "x": i} for i in range(5)])
+
+    def tally(rows: Iterable[dict]) -> Iterator[dict]:
+        for r in rows:
+            with open(tally_log, "a") as f:
+                f.write(f"{r['x']}\n")
+            yield {"x": r["x"], "pid": os.getpid()}
+
+    dedup = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
+    unique = p.table("unique", dedup.of(dict))
+    counted = p.table("counted", fg.op(tally, key="x")(other))
+    job = p.run(t, other, dedup, unique, counted, follow=True)
+    try:
+        wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 20 and len(reads(tally_log)) == 5)
+        t.delete("r024")
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        other.append([{"id": "o05", "x": 5}])
+        wait_for(lambda: len(rows(p, "SELECT x FROM counted")) == 6)
+        assert reads(tally_log) == [0, 1, 2, 3, 4, 5], "tally was not restarted"
+        pids = {r["pid"] for r in rows(p, "SELECT pid FROM counted")}
+        assert len(pids) == 1, "tally's process did not end"
+        assert job.status == "running", job._error
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+
 SLOW_FIRST_ROW = """
 import os, sys, threading, time
 from collections.abc import Iterable, Iterator
