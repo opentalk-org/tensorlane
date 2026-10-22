@@ -313,10 +313,27 @@ def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counte
 
 def test_class_loads_once_per_process(cluster, monkeypatch, module, counter):
     cluster.node("h1")
-    m = counted_ops(module, counter.path)
+    # Each call waits (with a deadline) until both processes have loaded, so the second
+    # process gets rows however fast the first one is.
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        class BothLoaded(Scale):
+            def __call__(self, x: int) -> int:
+                import time
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    with open(EC) as f:
+                        if sum('"init"' in line for line in f) >= 2:
+                            break
+                    time.sleep(0.01)
+                return self.factor * x
+        """,
+    )
     p = cluster.project(monkeypatch)
     t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(1000)])
-    scale = fg.op(m.Scale, init={"factor": 3})
+    scale = fg.op(m.BothLoaded, init={"factor": 3})
     t["s"] = scale(t.x)
     p.worker("two", ops=[scale], count=2)
     assert p.run(t.s).wait(120).status == "succeeded"
