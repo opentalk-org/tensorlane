@@ -94,6 +94,50 @@ class _Logged:
         _capture.lines = None
 
 
+class _BlobPaths:
+    """Blob files this worker was handed, both ways: a hash read again skips the node runtime
+    while its file is there, and a handed-out file returned unchanged (same size and mtime)
+    keeps its hash without being hashed and stored again. Bounded: cleared when full."""
+
+    LIMIT = 65536
+
+    def __init__(self) -> None:
+        self.paths: dict[str, str] = {}
+        self.hashes: dict[str, tuple[str, int, int]] = {}
+        self.lock = threading.Lock()
+
+    def path(self, h: str, fetch: Callable[[str], str]) -> str:
+        p = self.paths.get(h)
+        if p is not None:
+            st = _stat(p)
+            if st is not None and self.hashes.get(p, ("", -1, -1))[1:] == st:
+                return p
+        p = fetch(h)
+        st = _stat(p)
+        if st is not None:
+            with self.lock:
+                if len(self.paths) >= self.LIMIT:
+                    self.paths.clear()
+                    self.hashes.clear()
+                self.paths[h] = p
+                self.hashes[p] = (h, *st)
+        return p
+
+    def hash(self, p: str, put: Callable[[str], str]) -> str:
+        known = self.hashes.get(p)
+        if known is not None and _stat(p) == known[1:]:
+            return known[0]
+        return put(p)
+
+
+def _stat(p: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(p)
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
 class SecretNotSet(LookupError):
     pass
 
@@ -117,6 +161,7 @@ class InProcessWorker:
         self.lock = threading.Lock()
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fg-timeout")
         self.name = f"default@{socket.gethostname()}:{os.getpid()}"
+        self.blobs = _BlobPaths()
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -174,16 +219,25 @@ class InProcessWorker:
             return [(i, 1, f.error_type, f.message, f.tb, f.oom) for i in range(n)]
 
     def _blob_path(self, h: str) -> str:
-        return self.project._runtime.blob_path(h)
+        return self.blobs.path(h, self.project._runtime.blob_path)
 
     def _put_blob(self, p: Any) -> str:
-        return self.project._runtime.put_blob(str(p))
+        return self.blobs.hash(str(p), self.project._runtime.put_blob)
 
-    def _attempts(self, node: CallNode, fn: Callable[[], Any], split_on_oom: bool = False) -> Any:
+    def _attempts(
+        self,
+        node: CallNode,
+        fn: Callable[[], Any],
+        split_on_oom: bool = False,
+        failed: _Failure | None = None,
+    ) -> Any:
         """Run `fn` up to retries+1 times; raise the last failure. With `split_on_oom`, an
-        out-of-memory failure is raised at once: the node runtime splits the batch instead."""
-        last: _Failure | None = None
-        for attempt in range(1, node.op._retries + 2):
+        out-of-memory failure is raised at once: the node runtime splits the batch instead.
+        `failed`: the failure of an attempt 1 the caller already made."""
+        last: _Failure | None = failed
+        if failed is not None:
+            failed.attempt = 1  # type: ignore[attr-defined]
+        for attempt in range(2 if failed is not None else 1, node.op._retries + 2):
             try:
                 return attempt, self._timed(node, fn)
             except _Failure as f:
@@ -256,10 +310,22 @@ class InProcessWorker:
                 values, errors = self._async_rows(node, fn, cols, consts, n)
             else:
                 consts, fn = setup
-                for i in range(n):
-                    kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
+                for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
+                    if node.op._timeout is None:
+                        try:
+                            out = fn(**kwargs)
+                            values[i] = asyncio.run(out) if asyncio.iscoroutine(out) else out
+                            continue
+                        except BaseException as e:  # noqa: BLE001 - user code may raise anything
+                            if isinstance(e, KeyboardInterrupt | SystemExit):
+                                raise
+                            first = _failure(e)
+                    else:
+                        first = None
                     try:
-                        _, values[i] = self._attempts(node, lambda kw=kwargs: self._call(fn, kw))
+                        _, values[i] = self._attempts(
+                            node, lambda kw=kwargs: self._call(fn, kw), failed=first
+                        )
                     except _Failure as f:
                         errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
         bad = {e[0] for e in errors}
@@ -543,6 +609,32 @@ def _row_kwargs(consts: dict[str, Any], cols: dict[str, list[Any]], i: int) -> d
     for base, values in slots.items():
         out[base] = fill(consts[base], values)
     return out
+
+
+def _rows_kwargs(
+    node: CallNode, consts: dict[str, Any], cols: dict[str, list[Any]], streams: dict[str, Any], n: int
+) -> Iterator[dict[str, Any]]:
+    """The arguments of each row of a per-row call. Plain columns (no list/dict slots, no
+    parameter annotated with a dataclass) zip straight into the constants."""
+    plain = not any("#" in k for k in cols) and not any(_dataclass_param(node, k) for k in cols)
+    if not plain:
+        for i in range(n):
+            yield {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
+        return
+    names = list(cols)
+    for row in zip(*cols.values(), strict=True) if names else ((),) * n:
+        kwargs = consts.copy()
+        kwargs.update(zip(names, row, strict=True))
+        if streams:
+            kwargs.update(streams)
+        yield kwargs
+
+
+def _dataclass_param(node: CallNode, param: str) -> bool:
+    import dataclasses
+
+    t = _element_type(node, param)
+    return isinstance(t, type) and dataclasses.is_dataclass(t)
 
 
 def _annotated(node: CallNode, kwargs: dict[str, Any], cols: dict[str, list[Any]]) -> dict[str, Any]:
