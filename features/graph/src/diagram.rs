@@ -152,10 +152,11 @@ impl<'a> Builder<'a> {
 
     fn arg(&self, a: &ArgSpec) -> String {
         match &a.value {
-            ArgValue::Const { repr, .. } => {
-                let repr: String = repr.chars().take(12).collect();
-                format!("{}={repr}", a.param)
+            ArgValue::Const { repr, .. } if repr.chars().count() > 12 => {
+                let repr: String = repr.chars().take(11).collect();
+                format!("{}={repr}…", a.param)
             }
+            ArgValue::Const { repr, .. } => format!("{}={repr}", a.param),
             ArgValue::Column { column, fields, .. } => std::iter::once(self.column(column))
                 .chain(fields.iter().cloned())
                 .collect::<Vec<_>>()

@@ -52,9 +52,9 @@ def main() -> None:
         streams.run(p, check, tmp, shop)
         print("── history and control")
         history.run(p, check, tmp, g, mode)
-        last = p.sql("SELECT id FROM fg.jobs ORDER BY submitted DESC LIMIT 1").to_pylist()[0]["id"]
         print(fg_cli("diagram", *mode.where(p), env=mode.env(p)))
-        print(fg_cli("diagram", *mode.where(p), last, env=mode.env(p)))
+        edit = g.jobs[-1]  # the shop run after an edit: done and cached counts per op
+        print(fg_cli("diagram", *mode.where(p), edit.id, "--rows", "0", env=mode.env(p)))
     finally:
         mode.close()
         shutil.rmtree(tmp, ignore_errors=True)

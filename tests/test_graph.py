@@ -568,6 +568,44 @@ def test_fusion_is_placement_only(tmp_path):
     assert results[0] == results[1]
 
 
+def batches_of(rows: Iterable[dict], size: int) -> Iterator[list]:
+    batch = []
+    for r in rows:
+        batch.append(r["x"])
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def count_batches(batches: Iterable[list]) -> Iterator[dict]:
+    yield {"id": "n", "n": len(list(batches))}
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="a @graph fused into a DDP worker shards the trainer's input twice: the stage "
+    "runs on each rank's shard of its input, then its output is sharded again",
+)
+def test_fusing_a_stage_into_a_ddp_worker_keeps_the_results(tmp_path):
+    results = []
+    for fused in (False, True):
+        p = fg.project("ddpfusion", store=str(tmp_path / f"store{fused}"))
+        t = p.table("t", [{"id": f"r{i:02d}", "x": i} for i in range(40)])
+
+        @fg.graph
+        def stage(rows):
+            return fg.op(batches_of, store=False)(rows, size=8)
+
+        trainer = fg.op(count_batches)
+        p.worker("ddp", ops=[trainer, stage] if fused else [trainer], count=2)
+        out = p.table("out", trainer(stage(t)))
+        assert p.run(out).wait().status == "succeeded"
+        results.append(rows(p, "SELECT n FROM out"))
+    assert results[0] == results[1] == [{"n": 2}], "5 batches dealt to 2 ranks: 2 each"
+
+
 def test_a_fused_op_needs_its_packages_in_the_env(p, tmp_path):
     env = tmp_path / "env"
     env.mkdir()

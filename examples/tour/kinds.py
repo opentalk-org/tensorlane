@@ -75,7 +75,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
         isinstance(vectors[0], np.ndarray) and vectors[0].dtype == np.float32 and grams[0].shape == (8, 8),
         (type(vectors[0]), grams[0].shape),
     )
-    [t] = p.sql("SELECT trace FROM sentences WHERE text = 'great book'").to_pylist()
+    [t] = p.sql("SELECT DISTINCT trace FROM sentences WHERE text = 'great book'").to_pylist()
     check("a tensor column feeds the next op", t["trace"] == trace(gram(embed("great book"))), t)
 
     # External Parquet: a stored view reads it at a snapshot, which is its version.

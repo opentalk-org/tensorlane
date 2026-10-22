@@ -126,7 +126,11 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     assert p.run(out).wait().status == "succeeded"
     got = p.sql("SELECT rank, world, n FROM ranks").to_pylist()
     calls = p.sql("SELECT id FROM fg.calls WHERE op = 'shard'").to_pylist()
-    check("DDP: one call, rank 0 of world 2 yields", got == [{"rank": 0, "world": 2, "n": 20}] and len(calls) == 1)
+    check(
+        "DDP: one call; ranks get equal shares, rank 0's yields are kept",
+        got == [{"rank": 0, "world": 2, "n": 39 // 2}] and len(calls) == 1,
+        (got, calls),
+    )
 
     # A feedback loop: players read the policies the trainer downstream of them yields.
     policies = p.table("policies")  # declared: filled below, which closes the loop

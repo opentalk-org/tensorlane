@@ -52,7 +52,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     errs = p.sql("SELECT DISTINCT error_type, message FROM fg.errors WHERE op = 'coupon'").to_pylist()
     check("fg.errors: type and message", errs == [{"error_type": "ValueError", "message": "not a coupon: 'FREE'"}], errs)
     workers = {r["name"] for r in p.sql("SELECT name FROM fg.workers").to_pylist()}
-    check("fg.workers: defined workers", {"cpu", "ddp"} <= workers, workers)
+    check("fg.workers: defined workers", {"scorer", "trainer", "ddp"} <= workers, workers)
     recipes = p.sql('SELECT table_name, "column" FROM fg.recipes WHERE table_name = \'products\'').to_pylist()
     check("fg.recipes: named columns", recipes == [{"table_name": "products", "column": "band"}], recipes)
 
@@ -110,7 +110,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     env = mode.env(p)
     out = fg_cli("sql", "SELECT _id, band FROM products ORDER BY _id LIMIT 2", env={**env, "FG_SQL_FORMAT": "json"})
     check("fg sql", [json.loads(ln) for ln in out.splitlines()] == [
-        {"_id": "p1", "band": "budget"}, {"_id": "p2", "band": "budget"}
+        {"_id": "p1", "band": "budget"}, {"_id": "p2", "band": "mid"}
     ], out)
     if mode.name == "test":
         out = fg_cli("gc", env={**env, "FG_RETENTION": "0"})
