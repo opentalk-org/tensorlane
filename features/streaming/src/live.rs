@@ -80,31 +80,17 @@ impl LiveLog {
             return Ok(());
         }
         let mut st = self.state.lock().unwrap();
-        let updated = !st.deleted.is_empty()
+        // The table stage sends an update as a delete, then the row again.
+        let deleted = std::mem::take(&mut st.deleted);
+        let updated = !deleted.is_empty()
             && batch.column_by_name("_id").is_some_and(|c| {
                 let c = c.as_string::<i32>();
-                (0..c.len()).any(|i| !c.is_null(i) && st.deleted.contains(c.value(i)))
+                (0..c.len()).any(|i| !c.is_null(i) && deleted.contains(c.value(i)))
             });
-        if !updated {
-            self.append(&mut st, batch)?;
+        if updated {
+            self.insert_at_positions(&mut st, batch)?;
         } else {
-            let c = batch.column_by_name("_id").unwrap().as_string::<i32>();
-            for i in 0..c.len() {
-                if !c.is_null(i) {
-                    st.deleted.remove(c.value(i));
-                }
-            }
-            let mut rows = all_rows(&mut st)?;
-            let old: Vec<Vec<u64>> = rows.iter().flat_map(positions).collect();
-            rows.push(batch);
-            let merged = sort_by_pos(&rows)?;
-            let changed = merged
-                .iter()
-                .flat_map(positions)
-                .zip(old.iter())
-                .position(|(a, b)| &a != b)
-                .unwrap_or(old.len()) as u64;
-            self.rewrite(&mut st, merged, changed)?;
+            self.append(&mut st, batch)?;
         }
         drop(st);
         self.grew.notify_waiters();
@@ -113,47 +99,129 @@ impl LiveLog {
 
     /// Drop the rows with these `_id`s (deleted from a live input).
     pub fn delete(&self, ids: &HashSet<String>) -> Result<()> {
-        let mut st = self.state.lock().unwrap();
-        let rows = all_rows(&mut st)?;
-        let mut first = None;
-        let mut kept = Vec::new();
-        let mut offset = 0u64;
-        for b in rows {
-            let keep: Vec<u32> = match b.column_by_name("_id") {
+        let gone = |b: &RecordBatch| -> Vec<bool> {
+            match b.column_by_name("_id") {
                 Some(c) => {
                     let c = c.as_string::<i32>();
-                    (0..b.num_rows() as u32)
-                        .filter(|i| c.is_null(*i as usize) || !ids.contains(c.value(*i as usize)))
+                    (0..b.num_rows())
+                        .map(|i| !c.is_null(i) && ids.contains(c.value(i)))
                         .collect()
                 }
-                None => (0..b.num_rows() as u32).collect(),
-            };
-            if keep.len() < b.num_rows()
-                && let Some(c) = b.column_by_name("_id")
-            {
-                let c = c.as_string::<i32>();
-                for i in (0..b.num_rows() as u32).filter(|i| !keep.contains(i)) {
-                    st.deleted.insert(c.value(i as usize).to_string());
-                }
+                None => vec![false; b.num_rows()],
             }
-            if keep.len() < b.num_rows() && first.is_none() {
-                let gone = (0..b.num_rows() as u32)
-                    .find(|i| !keep.contains(i))
-                    .unwrap_or(0);
-                first = Some(offset + gone as u64);
+        };
+        let mut st = self.state.lock().unwrap();
+        let mut first = None;
+        let starts: Vec<u64> = st.segments.iter().map(|s| s.start).collect();
+        for start in starts {
+            let b = read_at(&mut st, start)?;
+            if let Some(i) = gone(&b).iter().position(|g| *g) {
+                first = Some(start + i as u64);
+                break;
             }
-            offset += b.num_rows() as u64;
-            let taken = arrow::compute::take_record_batch(&b, &UInt32Array::from(keep))
-                .map_err(Error::storage)?;
-            kept.push(taken);
         }
         let Some(first) = first else {
             return Ok(());
         };
-        self.rewrite(&mut st, kept, first)?;
+        let mut removed = HashSet::new();
+        self.rebuild(&mut st, |b, _| {
+            let g = gone(&b);
+            let c = b
+                .column_by_name("_id")
+                .map(|c| c.as_string::<i32>().clone());
+            if let Some(c) = &c {
+                for (i, _) in g.iter().enumerate().filter(|(_, g)| **g) {
+                    removed.insert(c.value(i).to_string());
+                }
+            }
+            let keep = arrow::array::BooleanArray::from(g.iter().map(|g| !g).collect::<Vec<_>>());
+            Ok(vec![
+                arrow::compute::filter_record_batch(&b, &keep).map_err(Error::storage)?,
+            ])
+        })?;
+        st.deleted = removed;
+        self.edited(&mut st, first);
         drop(st);
         self.grew.notify_waiters();
         Ok(())
+    }
+
+    /// Updated rows go back before the first row whose `_pos` is greater.
+    fn insert_at_positions(&self, st: &mut State, batch: RecordBatch) -> Result<()> {
+        let pos = positions(&batch);
+        let mut order: Vec<usize> = (0..batch.num_rows()).collect();
+        order.sort_by(|a, b| pos[*a].cmp(&pos[*b]));
+        let mut next = 0usize;
+        let mut first: Option<u64> = None;
+        self.rebuild(st, |b, start| {
+            let old = positions(&b);
+            let mut idx: Vec<(usize, usize)> = Vec::with_capacity(b.num_rows());
+            for (i, p) in old.iter().enumerate() {
+                while next < order.len() && pos[order[next]] < *p {
+                    first.get_or_insert(start + idx.len() as u64);
+                    idx.push((1, order[next]));
+                    next += 1;
+                }
+                idx.push((0, i));
+            }
+            Ok(vec![
+                arrow::compute::interleave_record_batch(&[&b, &batch], &idx)
+                    .map_err(Error::storage)?,
+            ])
+        })?;
+        if next < order.len() {
+            first.get_or_insert(st.rows);
+            let rest: Vec<u32> = order[next..].iter().map(|i| *i as u32).collect();
+            let rest = arrow::compute::take_record_batch(&batch, &UInt32Array::from(rest))
+                .map_err(Error::storage)?;
+            self.append(st, rest)?;
+        }
+        if let Some(f) = first {
+            self.edited(st, f);
+        }
+        Ok(())
+    }
+
+    /// Rewrite the log segment by segment through `f` (a batch and its offset), into fresh
+    /// segments and a fresh spill file: memory stays within the bound.
+    fn rebuild(
+        &self,
+        st: &mut State,
+        mut f: impl FnMut(RecordBatch, u64) -> Result<Vec<RecordBatch>>,
+    ) -> Result<()> {
+        let mut old = std::mem::replace(
+            st,
+            State {
+                segments: Vec::new(),
+                rows: 0,
+                in_memory: 0,
+                mem_rows: 0,
+                mem_bytes: 0,
+                file: None,
+                file_len: 0,
+                closed: false,
+                deleted: HashSet::new(),
+                edits: Vec::new(),
+            },
+        );
+        st.closed = old.closed;
+        st.edits = std::mem::take(&mut old.edits);
+        let starts: Vec<u64> = old.segments.iter().map(|s| s.start).collect();
+        for start in starts {
+            let b = read_at(&mut old, start)?;
+            for out in f(b, start)? {
+                if out.num_rows() > 0 {
+                    self.append(st, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn edited(&self, st: &mut State, first: u64) {
+        let epoch = *self.epoch.borrow() + 1;
+        st.edits.push((epoch, first));
+        self.epoch.send_replace(epoch);
     }
 
     /// The epoch, which changes on every rewrite.
@@ -169,30 +237,6 @@ impl LiveLog {
             .filter(|(e, _)| *e > epoch)
             .map(|(_, o)| *o)
             .min()
-    }
-
-    fn rewrite(&self, st: &mut State, rows: Vec<RecordBatch>, changed: u64) -> Result<()> {
-        self.rewrite_quiet(st, rows)?;
-        let epoch = *self.epoch.borrow() + 1;
-        st.edits.push((epoch, changed));
-        self.epoch.send_replace(epoch);
-        Ok(())
-    }
-
-    fn rewrite_quiet(&self, st: &mut State, rows: Vec<RecordBatch>) -> Result<()> {
-        st.segments.clear();
-        st.rows = 0;
-        st.in_memory = 0;
-        st.mem_rows = 0;
-        st.mem_bytes = 0;
-        st.file = None;
-        st.file_len = 0;
-        for b in rows {
-            if b.num_rows() > 0 {
-                self.append(st, b)?;
-            }
-        }
-        Ok(())
     }
 
     fn append(&self, st: &mut State, batch: RecordBatch) -> Result<()> {
@@ -263,12 +307,6 @@ impl LiveLog {
     }
 }
 
-/// Every row of the log, batch by batch.
-fn all_rows(st: &mut State) -> Result<Vec<RecordBatch>> {
-    let starts: Vec<u64> = st.segments.iter().map(|s| s.start).collect();
-    starts.into_iter().map(|s| read_at(st, s)).collect()
-}
-
 /// `_pos` of each row (empty when the batch has none).
 fn positions(b: &RecordBatch) -> Vec<Vec<u64>> {
     let Some(c) = b.column_by_name("_pos") else {
@@ -283,17 +321,6 @@ fn positions(b: &RecordBatch) -> Vec<Vec<u64>> {
                 .to_vec()
         })
         .collect()
-}
-
-fn sort_by_pos(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
-    let schema = batches[0].schema();
-    let all = arrow::compute::concat_batches(&schema, batches).map_err(Error::storage)?;
-    let pos = positions(&all);
-    let mut order: Vec<u32> = (0..all.num_rows() as u32).collect();
-    order.sort_by(|a, b| pos[*a as usize].cmp(&pos[*b as usize]));
-    let sorted = arrow::compute::take_record_batch(&all, &UInt32Array::from(order))
-        .map_err(Error::storage)?;
-    Ok(vec![sorted])
 }
 
 fn spill_oldest(st: &mut State) -> Result<()> {
@@ -453,6 +480,25 @@ mod tests {
         log.push(rows_at(&[("e", 4)])).unwrap();
         log.close();
         assert_eq!(ids(&log).await, ["a", "b", "c", "d", "e"]);
+    }
+
+    #[tokio::test]
+    async fn rewriting_a_spilled_log_stays_within_the_bound() {
+        let log = LiveLog::new(QueueBound {
+            rows: 4,
+            bytes: usize::MAX,
+        });
+        for i in 0..50u64 {
+            let id = format!("r{i:02}");
+            log.push(rows_at(&[(id.as_str(), i)])).unwrap();
+        }
+        log.delete(&HashSet::from(["r10".to_string()])).unwrap();
+        assert!(log.state.lock().unwrap().mem_rows <= 4);
+        log.push(rows_at(&[("r10", 10)])).unwrap();
+        assert!(log.state.lock().unwrap().mem_rows <= 4);
+        log.close();
+        let want: Vec<String> = (0..50).map(|i| format!("r{i:02}")).collect();
+        assert_eq!(ids(&log).await, want);
     }
 
     #[tokio::test]

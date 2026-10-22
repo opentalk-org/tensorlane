@@ -1105,8 +1105,14 @@ impl StreamStage {
                 }
             }
         } else if matches!(outcome, Attempt::Rewound { .. }) {
-            // The call may be blocked reading the live input: its process ends.
-            lead.abort().await;
+            // The call may be blocked reading the live input: its reads end, then it closes.
+            // A worker process that does not let it close in time ends.
+            feeds[0].cancel();
+            let closed =
+                tokio::time::timeout(std::time::Duration::from_secs(5), lead.close()).await;
+            if closed.is_err() {
+                lead.abort().await;
+            }
             others.abort_all();
         } else {
             if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {

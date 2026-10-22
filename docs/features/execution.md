@@ -55,7 +55,11 @@ edges (`edge.rs`):
 - A running call that has read past that offset stops and starts again from its last
   yield of the `resume=` type before the edit (from the start without `resume=`). Its
   yields after that point are deleted, and readers in the job get the deletes.
-- A rewrite copies the whole log, so each edit costs one pass over the rows read so far.
+- A rewrite goes segment by segment into a fresh log (memory stays within the bound), so
+  each edit costs one pass over the rows the log holds.
+- The replaced call's reads end, then it is closed. On a cluster the close does not
+  complete yet: after 5 s its worker process is ended, which also ends other generator
+  calls running in that process.
 
 ## Workers
 

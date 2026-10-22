@@ -55,6 +55,10 @@ listed producer or a listed editable table):
 - **Deletes.** After a streaming run, a view whose row count exceeds its query's distinct
   `_id` count drops the rows whose source is gone. A query with duplicate `_id`s fails the
   job, with the error recorded in `fg.errors`.
+- **In-job rewinds.** When a streaming call rewinds inside a running job, a streaming view
+  over its yields drops the rows with the replaced yields' `_id`s. A view that selects
+  another `_id` keeps those rows until the job ends and reconciles; a `follow=True` job
+  keeps them until the next run.
 - **Storage.** Stored views are materialized as Lance datasets under `store/tables/`. They
   are not stored as position references (design section 8). The reason: a view's rows carry
   computed columns, and their keys must sit in the same fragments as the rows.

@@ -70,6 +70,22 @@ machine above; 6-thread figures need the machine otherwise idle (load below 1).
 | all-hit rerun, test mode | 1M rows, 5 batched ops | 2.1 s | 1.8 s | 10 s (C-PERF-009, asks local cluster): met in test mode |
 | first run of the same pipeline | 100k / 300k / 1M rows, 5 ops | 12.3 s / 50.5 s / 409 s | 7.4 s / 21.8 s / 70.3 s | none: linear after, 14–15 µs per cell |
 
+Slow first row (`tests/test_streaming.py::test_a_slow_first_row_spills_the_reorder_buffer_in_bounded_memory`,
+test mode, dev build; C-EXEC-018). Row 0 blocks until every later row of 1 KB is done; the
+same job with row 0 fast is the baseline. Peak RSS (VmHWM) of the process, after the
+client's appends:
+
+| Rows held back behind row 0 | Peak, row 0 fast | Peak, row 0 slow, before | Peak, row 0 slow, after |
+| --- | --- | --- | --- |
+| 100k (100 MB) | 443 MB | 478 MB | 465 MB |
+| 300k (300 MB) | 581 MB | 800 MB | 598 MB |
+
+"Before" delivered every spilled batch at once when row 0 finished (read back into one
+`Vec`); "after" reads them back one at a time (`ReorderBuffer::pop`). The test asserts
+slow minus fast stays under 96 MB at both sizes. 1M rows was not run (disk). The
+`reorder` bench rows above predate this change; they were not re-run (no release build
+with 11 GB of disk free).
+
 Transport bench (`benches/benches/transport.rs`, two ends of one Unix socket in one
 process, the receiver decoding every body; same machine as above). "After" ran with other
 builds on the machine (load average 10–15):

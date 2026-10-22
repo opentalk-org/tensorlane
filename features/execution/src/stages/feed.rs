@@ -101,6 +101,8 @@ pub(crate) struct CallFeed {
     info: std::sync::Mutex<HashMap<PassKey, PassInfo>>,
     /// Raw rows each pass has read from its source.
     raw: std::sync::Mutex<HashMap<PassKey, u64>>,
+    /// Set when the call is being replaced: every read, waiting or later, ends its pass.
+    cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 impl CallFeed {
@@ -120,6 +122,7 @@ impl CallFeed {
             passes: Default::default(),
             info: Default::default(),
             raw: Default::default(),
+            cancelled: tokio::sync::watch::Sender::new(false),
         }
     }
 
@@ -184,6 +187,11 @@ impl CallFeed {
                 Source::Fixed { .. } => None,
             })
             .collect()
+    }
+
+    /// End every pass: a call blocked reading a live input returns, so it can be closed.
+    pub fn cancel(&self) {
+        self.cancelled.send_replace(true);
     }
 
     /// Raw rows the first pass over `param` has read from its source so far.
@@ -391,32 +399,41 @@ impl StreamFeed for CallFeed {
     ) -> BoxFuture<'_, Result<Option<RecordBatch>>> {
         let param = param.to_string();
         Box::pin(async move {
-            let p = self.param(&param)?.clone();
-            let key = (param.clone(), pass);
-            let slot = self
-                .passes
-                .lock()
-                .unwrap()
-                .entry(key.clone())
-                .or_default()
-                .clone();
-            let mut slot = slot.lock().await;
-            if slot.is_none() {
-                *slot = Some(self.open(&p, pass).await?);
+            let mut cancelled = self.cancelled.subscribe();
+            tokio::select! {
+                r = self.read_inner(&param, pass, offset) => r,
+                _ = cancelled.wait_for(|c| *c) => Ok(None),
             }
-            let st = slot.as_mut().unwrap();
-            let r = self.read_pass(&p, pass, offset, st).await;
-            self.raw.lock().unwrap().insert(key.clone(), st.raw);
-            self.info
-                .lock()
-                .unwrap()
-                .insert(key, (st.version, st.selected, st.complete));
-            r
         })
     }
 }
 
 impl CallFeed {
+    async fn read_inner(&self, param: &str, pass: u64, offset: u64) -> Result<Option<RecordBatch>> {
+        let param = param.to_string();
+        let p = self.param(&param)?.clone();
+        let key = (param.clone(), pass);
+        let slot = self
+            .passes
+            .lock()
+            .unwrap()
+            .entry(key.clone())
+            .or_default()
+            .clone();
+        let mut slot = slot.lock().await;
+        if slot.is_none() {
+            *slot = Some(self.open(&p, pass).await?);
+        }
+        let st = slot.as_mut().unwrap();
+        let r = self.read_pass(&p, pass, offset, st).await;
+        self.raw.lock().unwrap().insert(key.clone(), st.raw);
+        self.info
+            .lock()
+            .unwrap()
+            .insert(key, (st.version, st.selected, st.complete));
+        r
+    }
+
     async fn read_pass(
         &self,
         p: &Param,
