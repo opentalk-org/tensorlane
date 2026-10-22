@@ -281,6 +281,23 @@ def test_host_policies_decide_where_steps_run(cluster, monkeypatch, tmp_path):
     assert {r["tr"] for r in got} == {"hostlib:trainer"}, "train ran the client's code, not the host's"
 
 
+def test_a_policy_host_says_why_it_refuses_an_op_shipped_by_value(cluster, monkeypatch, tmp_path):
+    lib, policy = policy_cluster(cluster, tmp_path, monkeypatch)
+    start_policy_nodes(cluster, tmp_path, policy)
+    # The client's copy of the library outside its project: the op travels by value.
+    outside = fresh_module(
+        monkeypatch, write(tmp_path / "outside" / "hosted_lib.py", LIB).parent, "hosted_lib"
+    )
+    p = client(cluster, monkeypatch, "pp", None)
+    train = fg.op(outside.train, name="train")
+    t = p.table("rows", [{"id": "a", "x": 1}])
+    t["tr"] = train(t.x)
+    p.worker("trainers", ops=[train], hosts="trainer")
+    p.run(t.tr).wait(120)
+    [err] = rows(p, "SELECT DISTINCT message FROM fg.errors WHERE op = 'train'")
+    assert "runs code from its own env only" in err["message"], err["message"]
+
+
 def test_a_policy_host_rejects_other_versions_of_an_accepted_op(cluster, monkeypatch, tmp_path):
     changed = LIB.replace('+ ":" +', '+ "|" +')
     lib, policy = policy_cluster(cluster, tmp_path, monkeypatch, train_source=changed)

@@ -133,9 +133,12 @@ class _Code:
         self.entries: dict[str, dict[str, Any]] = {}
         self.jobs: dict[str, str] = {}
         self.paths: set[str] = set()
+        self.refused: dict[str, str] = {}
 
     def use(self, job: str) -> None:
         """Make the call sites of `job` the ones this thread's worker loop looks up."""
+        if job in self.refused:
+            raise RuntimeError(f"cannot load the code of job {job}: {self.refused[job]}")
         self.services._current.nodes = self.entries.get(self.jobs.get(job, ""), {})
 
     def load(self, assign: dict[str, Any]) -> None:
@@ -168,9 +171,15 @@ class _Code:
         entry = assign["entry"]
         if entry and entry not in self.entries:
             with open(self.services.blob_path(entry), "rb") as f:
-                self.entries[entry] = (
-                    _NodeEnvUnpickler(f).load() if os.environ.get("FG_HOST_POLICY") else cloudpickle.load(f)
-                )
+                try:
+                    self.entries[entry] = (
+                        _NodeEnvUnpickler(f).load()
+                        if os.environ.get("FG_HOST_POLICY")
+                        else cloudpickle.load(f)
+                    )
+                except Exception as e:  # every batch of the job reports it
+                    self.refused[assign["job"]] = str(e)
+                    raise
         self.jobs[assign["job"]] = entry
 
 

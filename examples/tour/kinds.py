@@ -9,6 +9,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 from deltalake import write_deltalake
+from pyiceberg.catalog.sql import SqlCatalog
 
 import fieldgraph as fg
 
@@ -117,3 +118,17 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
         p.sql("SELECT count(*) AS n FROM holidays_v0").to_pylist() == [{"n": 1}]
         and p.sql("SELECT count(*) AS n FROM holidays").to_pylist() == [{"n": 2}],
     )
+
+    # External Iceberg, named by its location: the snapshot id is the version.
+    catalog = SqlCatalog(
+        "tour", uri=f"sqlite:///{tmp / 'iceberg.db'}", warehouse=f"file://{tmp / 'warehouse'}"
+    )
+    catalog.create_namespace("shop")
+    first = pa.Table.from_pylist([{"sku": "p1", "stock": 3}])
+    stock = catalog.create_table("shop.stock", schema=first.schema)
+    stock.append(first)
+    s1 = stock.current_snapshot().snapshot_id
+    stock.append(pa.Table.from_pylist([{"sku": "p2", "stock": 0}]))
+    v = p.view("stock", f'SELECT sku AS _id, stock FROM iceberg."{stock.location()}" FOR VERSION AS OF {s1}')
+    assert p.run(v).wait().status == "succeeded"
+    check("external Iceberg at a snapshot", p.sql("SELECT _id FROM stock").to_pylist() == [{"_id": "p1"}])

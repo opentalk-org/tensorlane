@@ -110,10 +110,12 @@ class _Proc:
 class LocalCluster:
     name = "cluster"
 
-    def __init__(self, tmp: pathlib.Path):
+    def __init__(self, tmp: pathlib.Path, **env: str):
+        """`env`: more settings of the coordinator (e.g. its own AWS credentials)."""
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
+        self.tmp = tmp
         self.base = {
             **os.environ,
             "FG_STATE_DIR": str(tmp / "state"),
@@ -123,25 +125,37 @@ class LocalCluster:
             "FG_COMMIT_INTERVAL_MS": "200",
             "FG_NODE_LISTEN": "127.0.0.1:0",
             "RUST_LOG": "warn",
+            **env,
         }
-        self.server = _Proc([FG, "server", "--store", str(tmp / "store")], self.base)
-        line = self.server.line("fg server on ")
+        self.procs: list[_Proc] = []
+        server = self._start([FG, "server", "--store", str(tmp / "store")], {})
+        line = server.line("fg server on ")
         self.address = line.split()[3].rstrip(",")
         self.ca = line.rsplit("CA ", 1)[1]
         os.environ["FG_CA"] = self.ca
-        node_token = fg_cli("token", "create", "--node", "--hosts", "local", env=self.base).strip()
-        self.node = _Proc(
-            [FG, "node", "--connect", self.address],
+        self.socket = self.node("local")
+        self.tokens: dict[str, str] = {}
+
+    def _start(self, argv: list[str], env: dict) -> _Proc:
+        self.procs.append(_Proc(argv, {**self.base, **env}))
+        return self.procs[-1]
+
+    def node(self, label: str, *args: str, **env: str) -> str:
+        """Start `fg node` with host label `label` (and `args`, e.g. `--policy FILE`);
+        its Unix socket. Nodes other than the first get the host id `label`."""
+        token = fg_cli("token", "create", "--node", "--hosts", label, *args, env=self.base).strip()
+        node = self._start(
+            [FG, "node", "--connect", self.address, *args],
             {
-                **self.base,
                 "FG_CA": self.ca,
-                "FG_TOKEN": node_token,
-                "FG_HOST_LABELS": "local",
-                "FG_NODE_DIR": str(tmp / "node"),
+                "FG_TOKEN": token,
+                "FG_HOST_LABELS": label,
+                **({"FG_HOST_ID": label} if self.procs[1:] else {}),
+                "FG_NODE_DIR": str(self.tmp / f"node-{label}"),
+                **env,
             },
         )
-        self.socket = self.node.line("fg node ").split("unix://")[1].split(",")[0]
-        self.tokens: dict[str, str] = {}
+        return node.line("fg node ").split("unix://")[1].split(",")[0]
 
     def token(self, project: str) -> str:
         if project not in self.tokens:
@@ -154,9 +168,9 @@ class LocalCluster:
 
     def hand_worker(self, p: fg.Project, worker: str) -> _Proc:
         """`fg worker NAME`: one more process of a defined worker, started by hand."""
-        return _Proc(
+        return self._start(
             [FG, "worker", worker, "--connect", f"unix://{self.socket}"],
-            {**self.base, "FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
+            {"FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
         )
 
     def env(self, p: fg.Project) -> dict:
@@ -171,5 +185,5 @@ class LocalCluster:
         return ["--cluster", self.address, "--project", p.name]
 
     def close(self):
-        self.node.kill()
-        self.server.kill()
+        for proc in reversed(self.procs):
+            proc.kill()
