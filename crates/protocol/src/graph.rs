@@ -333,6 +333,10 @@ pub struct JobPlan {
     /// The partitions this run covers (a partition lease, design §7); `None`: every row.
     #[serde(default)]
     pub partition: Option<fg_core::PartitionRange>,
+    /// Tables of the graph with no version when the job was planned: nothing of an earlier
+    /// run can be stale in them (no orphan sweeps, no replaced children).
+    #[serde(default)]
+    pub new_tables: BTreeSet<String>,
 }
 
 /// How one streaming node runs (design §3.5).

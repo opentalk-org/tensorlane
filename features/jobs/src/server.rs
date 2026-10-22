@@ -189,7 +189,7 @@ impl LeaseClock {
 }
 
 /// Partition leases per node runtime of a partitioned job.
-const LEASES_PER_NODE: u32 = 4;
+const LEASES_PER_NODE: u32 = 2;
 
 /// A lease running this long is handed to an idle node runtime (`FG_HANDOFF_MS`).
 fn handoff_after() -> std::time::Duration {
@@ -1659,6 +1659,7 @@ impl Server {
             loops: Default::default(),
             code: None,
             partition: None,
+            new_tables: Default::default(),
         };
         self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;

@@ -27,6 +27,7 @@ cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
+uv run --project python python benches/scale_out.py 20000      # 3 local node runtimes
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -110,6 +111,35 @@ CPU per row (design §7 "Scale check").
 - **GC** compacted with Lance's 1M-row fragment target, which rewrote whole tables in memory
   and merged the 64k-row fragments cell writes rely on. It now compacts to the table's own
   fragment size, and holds referenced blob hashes as sorted 32-byte keys.
+
+## Scale-out on one machine
+
+`benches/scale_out.py 20000` at commit of this section, dev build: `fg server` and 3
+`fg node` processes on this machine over TCP+TLS, one local store. Not a multi-machine
+measurement; 10–100 machines and 100M–1B rows are unmeasured.
+
+| Measure | Value |
+| --- | --- |
+| Per-row job (1→1, 1→N, a column on the children), 3 nodes in partition leases | 4.5 s, 13k cells/s |
+| Row-local view + `by=` dedup (one node) | 1.1 s |
+| All-hit rerun of the per-row job | 3.4 s |
+| Coordinator peak RSS / node peak RSS | 149 MB / 210–215 MB |
+| Catalog rows (no per-row state) | 30 table versions, 37 logs, 12 leases, 2 calls, 3 jobs |
+| Commit logs | 37, 1.4 per node per second (the run is short; each lease's end flushes one) |
+| `kill -9` of 1 of 3 nodes a third into the job | 5.1 s instead of 4.5 s, no duplicates |
+
+The same per-row job with 1 node against 3 (`p.run(parts, parts.p1)` alone, dev build):
+
+| Rows | 1 node | 3 nodes |
+| --- | --- | --- |
+| 20k parents | 1.2 s | 2.7–3.4 s |
+| 200k parents | 7.6 s | 49 s |
+
+Scale-out is slower than one node on this machine: the coordinator builds every log into
+Lance, and with three writers that work grows (127 s of log building summed over
+concurrent builds at 200k parents, against 5 s on one node), while the Python work it
+spreads is cheap. Building logs on the node runtimes, or in parallel per partition, is the
+next step; until then partition leases buy failure handling and hand-off, not speed.
 
 ## Known limits these numbers show
 

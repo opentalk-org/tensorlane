@@ -228,6 +228,7 @@ mod tests {
             loops: Default::default(),
             code: None,
             partition: None,
+            new_tables: Default::default(),
         };
         vec![
             Message::Hello {

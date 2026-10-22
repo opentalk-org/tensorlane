@@ -235,10 +235,15 @@ impl Tables {
                     mode: WriteMode::Create,
                     ..self.create_params().await?
                 };
-                let ds = Dataset::write(reader, self.uri(table).as_str(), Some(params))
-                    .await
-                    .map_err(lerr)?;
-                Ok(Some(ds.version().version))
+                match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
+                    Ok(ds) => Ok(Some(ds.version().version)),
+                    // Another process (a node runtime) created it first: write into it.
+                    Err(e) if e.to_string().contains("already exists") => {
+                        drop(_guard);
+                        Box::pin(self.write_rows(table, batches, merge)).await
+                    }
+                    Err(e) => Err(lerr(e)),
+                }
             }
             Some(mut ds) => {
                 for b in &batches {
@@ -360,10 +365,10 @@ impl Tables {
             mode: WriteMode::Create,
             ..self.create_params().await?
         };
-        Dataset::write(reader, self.uri(table).as_str(), Some(params))
-            .await
-            .map_err(lerr)?;
-        Ok(())
+        match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
+            Err(e) if !e.to_string().contains("already exists") => Err(lerr(e)),
+            _ => Ok(()),
+        }
     }
 
     /// Write computed cells of existing rows (a partial-schema update by `_id`, or by the

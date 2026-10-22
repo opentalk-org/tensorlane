@@ -1,0 +1,91 @@
+# Partitions, commit logs and fencing
+
+This page covers scale-out on a cluster (design §7): how rows map to partitions, how a job
+runs as partition leases across node runtimes, the per-machine commit logs node runtimes
+write instead of committing to Lance, and how the coordinator fences stale lease holders.
+The code is in `features/partitions` (writes and the log format), `crates/core`
+(`partition_hash`, `PartitionRange`), `features/jobs/src/server.rs` (leases, fencing) and
+`features/jobs/src/host.rs` (building logs into Lance), and `features/workers` (the node
+side).
+
+## Partitions
+
+- A row belongs to partition `hash(root _id) mod P`: BLAKE3 of the root `_id`, its first 8
+  bytes as a little-endian integer, modulo 65536, modulo P. A 1→N child's root is its
+  `_parent` (one level).
+- P is fixed when a project is created: `FG_PARTITIONS` of the `fg server` that creates it
+  (default 1024, a power of two up to 65536). A server started later with a different
+  `FG_PARTITIONS` refuses the project ("the partition count is fixed").
+
+## Partition leases
+
+```
+┌──────────────────────────┐  next_chunk  ┌──────────────────┐  next_chunk  ┌──────────────────┐
+│ coordinator              │<─────────────┤ node a           │              │ node b           │
+│ queue: [0,170) [170,341) │─────────────>│ runs the plan    │              │ runs the plan    │
+│ running: lo, node, gen   │  range, gen  │ over its range   │              │ over its range   │
+│ (LeaseClock ages)        │<─────────────┼──────────────────┼──────────────┤                  │
+└────────────┬─────────────┘  chunk_done  └────────┬─────────┘              └────────┬─────────┘
+             │ catalog `leases`                    │ commit logs, one PUT             │
+             v                                     v per interval                     v
+        running / done / moved / failed      store/logs/<node>/<seq>.fglog
+```
+
+- A job splits by partition when every listed node is a per-row op (1→1, 1→N) over
+  committed tables: no streaming, source or value calls, views, loops, live tables,
+  `follow=True` or `limit=`. It needs two or more ready node runtimes. Everything else runs
+  whole on one node runtime, as before.
+- The coordinator cuts the P partitions into 2 ranges per node runtime and sends every
+  ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
+  `JobPlan.partition` set (its table scans keep only rows of the range), reports
+  `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
+  back; nothing means the job is over for that node.
+- **Hand-off.** When the queue is empty, an idle node gets the oldest lease that has run
+  longer than `FG_HANDOFF_MS` (default 30 s) on another node, under a new generation. The
+  old holder's commits are refused from then on; its `chunk_done` does not count.
+- **Lost node.** Its running leases go back to the front of the queue.
+- **Lease clock.** Lease ages advance only while the coordinator runs (a 100 ms tick that
+  adds at most two ticks per step), so a stopped coordinator hands no lease off when it
+  resumes.
+- The job ends when every lease is done, when one failed and none still runs, or when it
+  was cancelled. Every lease is a row of the catalog's `leases` table.
+- `fg.calls.partition` of a per-row batch is not a row's partition: a batch can hold rows
+  of every partition of its lease.
+
+## Commit logs
+
+- On a cluster, a node runtime's commit sinks hand their writes to the node's commit log
+  of the project instead of writing Lance (`CommitLog` in `fg-execution`). The log is
+  written every `FG_COMMIT_INTERVAL_MS` or at 64 MB, in one PUT, or within 20 ms when a
+  sink flushes (a stage ends, a reader needs the rows).
+- A log is self-describing (`features/partitions/src/log.rs`): Arrow IPC entries, then a
+  JSON footer naming the project, node, sequence and, per entry, the job, lease
+  generation, table, partitions and byte range, then the footer length and a magic.
+  Readers fetch the footer and the entries they want with ranged reads.
+- The node then calls `log` on the coordinator. The coordinator checks every entry's
+  generation, builds the fresh ones into Lance (one commit per job and table in the log,
+  tables in parallel), records the commits, and adds the log to the catalog's `logs` table
+  (applied and rejected counts). That table is the only index of logs.
+- Test mode keeps committing to Lance directly.
+
+## Fencing
+
+An entry is refused when its job is no longer running, or when its generation is neither
+the job's lease generation nor that of a partition lease still running. Refused entries are
+never applied, so no row computed after a lease moved appears in any version.
+
+## Coordinator restarts
+
+`fg server` writes its unfinished jobs and the generation counter to
+`<FG_STATE_DIR>/jobs.json`. Node runtimes keep running when the coordinator goes away and
+dial it again; see `docs/features/workers.md` ("Failures").
+
+## Not implemented
+
+- `by=` buckets (4096 movable buckets with per-bucket state): `by=` is hash mod `count`.
+- Blob packs, same-machine reads of rows not committed yet, and fetching blobs from the
+  peer that announced them.
+- Rebuilding the catalog from the logs on an empty catalog.
+- Building logs anywhere but on the coordinator: with several writers, the coordinator is
+  the bottleneck (`benches/README.md`, "Scale-out on one machine").
+- Generator calls and stream feeds on another node than the job's home node.

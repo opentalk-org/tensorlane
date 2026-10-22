@@ -16,10 +16,14 @@ per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` a
 and feedback loops. A local cluster (`fg server`, `fg node`, `fg worker`;
 `fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
 over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
-restarts and re-leases (`docs/features/workers.md`). A continuous job does not yet survive a
-process restart. Shared clusters have tokens, mutual TLS for nodes, the project boundary,
-host policies and client-owned stores (`docs/features/auth.md`). Scale-out is not
-implemented; the API raises `NotImplementedError` for it. The layout below is
+restarts and re-leases (`docs/features/workers.md`); continuous jobs survive node runtime
+and coordinator restarts, and DDP groups restart whole. Shared clusters have tokens, mutual
+TLS for nodes, the project boundary, host policies and client-owned stores
+(`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
+leases across node runtimes, commits through per-machine commit logs that the coordinator
+fences by lease generation (`docs/features/partitions.md`); `by=` buckets, blob packs,
+same-machine reads of uncommitted rows and rebuilding the catalog from logs are not
+implemented, and it is measured on one machine only. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

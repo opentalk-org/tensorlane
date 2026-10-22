@@ -156,7 +156,16 @@ At `p.run` the coordinator places every worker definition before it records the 
 - When a node runtime disconnects, its jobs go back to the queue. The next node to
   connect takes them under a new lease generation. Commits carrying an older generation
   are refused. The rerun skips cells already committed, and commits are idempotent by
-  row key.
+  row key. A streaming call the lost node was running resumes from its last committed
+  yield of the `resume=` type.
+- When the coordinator goes away, node runtimes keep running their jobs (calls to it wait)
+  and dial it again. `fg server` keeps unfinished jobs and the lease generation in
+  `<FG_STATE_DIR>/jobs.json`; a node that rejoins under its id keeps the jobs it reports,
+  under their generation, and catches up edits of live tables from the store. Jobs no
+  node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again.
+- A DDP rank that dies or fails ends the group's attempt: every rank's process is killed
+  and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
+  yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
   and its node runtime starts it again.
 
@@ -174,8 +183,6 @@ workers write.
 - Host policies (`fg node --policy`), tokens and project isolation on shared clusters.
 - Fetching blobs from peers before they are durable in the store.
 - Unpacking `docker://` images in `process` mode.
-- Re-leasing jobs after a coordinator restart; continuous jobs survive a node runtime's
-  restart (re-lease), not the coordinator's.
 - Generator calls and stream feeds on another machine than the job's home node.
 - Workers in other languages: the protocol is language-neutral (JSON headers, Arrow IPC
   bodies), but no non-Python worker exists, and op keys come only from Python code.

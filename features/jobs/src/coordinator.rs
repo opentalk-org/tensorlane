@@ -408,8 +408,15 @@ impl Coordinator {
                 outputs: Mutex::default(),
             }),
         );
+        let mut new_tables = BTreeSet::new();
+        for t in &req.graph.tables {
+            if self.tables.latest_version(&t.name).await?.is_none() {
+                new_tables.insert(t.name.clone());
+            }
+        }
         Ok(JobPlan {
             job_id,
+            new_tables,
             graph: req.graph,
             listed,
             live_tables,

@@ -995,24 +995,20 @@ impl StreamStage {
                 o.send(Msg::rows(batch, true)).await?;
             }
         };
-        let _ = abort_tx.send(true);
-        let mut rest = Vec::new();
-        while let Some(c) = others.join_next().await {
-            rest.extend(c.ok());
-        }
         if feeds.len() > 1 && matches!(outcome, Attempt::Failed { .. }) {
             // Every rank's process ends, so the next attempt starts the whole group fresh.
+            let _ = abort_tx.send(true);
             lead.abort().await;
-            for mut c in rest {
-                c.abort().await;
+            while let Some(c) = others.join_next().await {
+                if let Ok(mut c) = c {
+                    c.abort().await;
+                }
             }
         } else {
             if matches!(outcome, Attempt::Failed { .. }) || feeds.len() > 1 {
                 lead.close().await;
             }
-            for mut c in rest {
-                c.close().await;
-            }
+            others.abort_all();
         }
         Ok(outcome)
     }

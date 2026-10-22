@@ -34,6 +34,9 @@ pub struct ExpandStage {
     computed: Vec<String>,
     /// `Value` arguments, resolved when the stage starts.
     values: Vec<ResolvedValue>,
+    /// The output table had rows of an earlier job: only then can a recomputed parent leave
+    /// stale children behind.
+    had_rows: bool,
 }
 
 impl ExpandStage {
@@ -63,6 +66,7 @@ impl ExpandStage {
                 .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default(),
             values: Vec::new(),
+            had_rows: false,
         })
     }
 
@@ -77,6 +81,8 @@ impl ExpandStage {
             .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", self.op.name)))?;
         self.values = values;
         self.key_base = key;
+        self.had_rows = !ctx.plan.new_tables.contains(&self.table)
+            && ctx.tables.latest(&self.table).await?.is_some();
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.deleted {
@@ -148,7 +154,9 @@ impl ExpandStage {
     /// Children whose parent is gone from the version this job read (design §4, validity
     /// rule 3).
     async fn delete_orphans(&self, ctx: &Arc<Ctx>) -> Result<()> {
-        if ctx.tables.latest(&self.table).await?.is_none() {
+        if ctx.plan.new_tables.contains(&self.table)
+            || ctx.tables.latest(&self.table).await?.is_none()
+        {
             return Ok(());
         }
         let mut snap = Snapshot::default();
@@ -389,7 +397,7 @@ impl ExpandStage {
             .copied()
             .chain((0..n).filter(|i| failed[*i]))
             .collect();
-        if !rewrite.is_empty() && ctx.tables.latest(&self.table).await?.is_some() {
+        if !rewrite.is_empty() && self.had_rows {
             let pred = rewrite
                 .iter()
                 .map(|i| {
