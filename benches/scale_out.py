@@ -77,7 +77,7 @@ def cluster(tmp: pathlib.Path, nodes: int):
         "FG_PYTHON": sys.executable,
         "FG_CACHE_ROOT": str(tmp / "machine"),
         "FG_NODE_LISTEN": "127.0.0.1:0",
-        "FG_COMMIT_INTERVAL_MS": "2000",
+        "FG_COMMIT_INTERVAL_MS": os.environ.get("FG_COMMIT_INTERVAL_MS", "2000"),
         "FG_LOG": os.environ.get("FG_LOG", "warn"),
     }
     server = Proc([str(FG), "server", "--store", str(tmp / "store")], env)

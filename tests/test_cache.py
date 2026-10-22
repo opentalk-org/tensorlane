@@ -333,3 +333,24 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
 
 def file_size(f: pathlib.Path) -> int:
     return f.stat().st_size
+
+
+def test_a_rerun_of_a_column_on_children_writes_nothing(p):
+    from typing import Iterator
+
+    import lance
+
+    def halves(x: int) -> Iterator[dict]:
+        yield {"half": x // 2}
+        yield {"half": x - x // 2}
+
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(50)])
+    parts = p.table("parts", fg.op(halves, key=None)(t.x))
+    parts["p1"] = fg.op(lambda half: half + 1, name="plus_one")(parts.half)
+    assert p.run(parts, parts.p1).wait().status == "succeeded"
+    path = str(pathlib.Path(p._runtime.store_uri) / "tables" / "parts.lance")
+    before = lance.dataset(path).version
+    job = p.run(parts, parts.p1).wait()
+    assert job.status == "succeeded"
+    assert lance.dataset(path).version == before, "the rerun committed to parts"
+    assert progress(job)["plus_one"]["cached"] == 100

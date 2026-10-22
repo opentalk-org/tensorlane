@@ -549,6 +549,25 @@ impl Tables {
         Ok((after != before).then_some(after))
     }
 
+    /// The rows of `ds` whose `_id` is in `ids`, with `columns`: found through the `_id`
+    /// index and taken by row address (no scan of indexed fragments).
+    pub async fn lookup_ids(
+        &self,
+        ds: &Dataset,
+        ids: &[&str],
+        columns: &[String],
+    ) -> Result<Option<RecordBatch>> {
+        let addresses = id_addresses(ds, ids).await?;
+        if addresses.is_empty() {
+            return Ok(None);
+        }
+        let mut rows: Vec<u64> = addresses.into_values().collect();
+        rows.sort_unstable();
+        let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let projection = ds.schema().project(&cols).map_err(lerr)?;
+        Ok(Some(ds.take_rows(&rows, projection).await.map_err(lerr)?))
+    }
+
     /// Read a version (or the latest) with optional projection and filter.
     pub async fn scan(
         &self,

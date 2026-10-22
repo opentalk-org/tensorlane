@@ -321,7 +321,7 @@ impl ExpandStage {
             }
         }
         let empty_ids: Vec<String> = pids.iter().map(|p| p.clone().unwrap_or_default()).collect();
-        let children = if order.is_empty() || sources.is_empty() {
+        let mut children = if order.is_empty() || sources.is_empty() {
             None
         } else {
             let unified = unify(&sources)?;
@@ -375,21 +375,32 @@ impl ExpandStage {
 
         // Write children to the output table unless it already holds them under these keys.
         let mut wrote = false;
-        if let Some(ch) = &children {
-            let present = self.present_keys(ctx, ch).await?;
+        if let Some(ch) = &children.clone() {
+            let (present, stored) = self.present(ctx, ch).await?;
             let ids = strings(ch, "_id");
             let ks = ch.column_by_name(KEY_COLUMN).unwrap();
-            let need: Vec<u32> = (0..ch.num_rows() as u32)
-                .filter(|j| {
-                    present.get(ids[*j as usize].as_deref().unwrap_or(""))
-                        != key_at(ks.as_ref(), *j as usize).as_ref()
+            // For each child, the stored row holding it under the same key.
+            let same: Vec<Option<usize>> = (0..ch.num_rows())
+                .map(|j| {
+                    present
+                        .get(ids[j].as_deref().unwrap_or(""))
+                        .filter(|(k, _)| Some(*k) == key_at(ks.as_ref(), j))
+                        .map(|(_, r)| *r)
                 })
+                .collect();
+            let need: Vec<u32> = (0..ch.num_rows() as u32)
+                .filter(|j| same[*j as usize].is_none())
                 .collect();
             if !need.is_empty() {
                 ctx.sink(&self.table)
                     .write(Write::Upsert(take_rows(ch, &need)?))
                     .await?;
                 wrote = true;
+            }
+            if let Some(stored) = stored
+                && same.iter().any(Option::is_some)
+            {
+                children = Some(with_stored_cells(ch, &stored, &same)?);
             }
         }
         let rewrite: Vec<usize> = fresh_parents
@@ -430,49 +441,73 @@ impl ExpandStage {
             .map(|batch| Msg::rows(batch, wrote || msg.fresh)))
     }
 
-    /// `_id → key` of these children already in the output table.
-    async fn present_keys(
+    /// These children as the output table already holds them: `_id → (key, row)` and the
+    /// rows' stored computed columns with their cell keys, so a rerun's table stage finds
+    /// its cells in place instead of copying them from the op cache again.
+    async fn present(
         &self,
         ctx: &Arc<Ctx>,
         children: &RecordBatch,
-    ) -> Result<HashMap<String, Key>> {
+    ) -> Result<(HashMap<String, (Key, usize)>, Option<RecordBatch>)> {
         let Some(ds) = ctx.tables.latest(&self.table).await? else {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), None));
         };
         if ds.schema().field(KEY_COLUMN).is_none() {
-            return Ok(HashMap::new());
+            return Ok((HashMap::new(), None));
+        }
+        let mut columns = vec!["_id".to_string(), KEY_COLUMN.to_string()];
+        for f in ds.schema().fields.iter() {
+            if let Some(c) = f.name.strip_prefix("__fg_key_")
+                && ds.schema().field(c).is_some()
+            {
+                columns.push(c.to_string());
+                columns.push(f.name.clone());
+            }
         }
         let ids = strings(children, "_id");
+        let ids: Vec<&str> = ids.iter().flatten().map(String::as_str).collect();
+        let Some(stored) = ctx.tables.lookup_ids(&ds, &ids, &columns).await? else {
+            return Ok((HashMap::new(), None));
+        };
+        let i = stored
+            .column_by_name("_id")
+            .unwrap()
+            .as_string::<i32>()
+            .clone();
+        let k = stored.column_by_name(KEY_COLUMN).unwrap().clone();
         let mut out = HashMap::new();
-        for chunk in ids.chunks(1000) {
-            let list = chunk
-                .iter()
-                .flatten()
-                .map(|s| quote(s))
-                .collect::<Vec<_>>()
-                .join(",");
-            if list.is_empty() {
-                continue;
-            }
-            let got = ctx
-                .tables
-                .scan(
-                    &ds,
-                    Some(&["_id".to_string(), KEY_COLUMN.to_string()]),
-                    Some(&format!("_id IN ({list})")),
-                    8192,
-                )
-                .await?;
-            for b in got {
-                let i = b.column_by_name("_id").unwrap().as_string::<i32>().clone();
-                let k = b.column_by_name(KEY_COLUMN).unwrap();
-                for r in 0..b.num_rows() {
-                    if let Some(k) = key_at(k.as_ref(), r) {
-                        out.insert(i.value(r).to_string(), k);
-                    }
-                }
+        for r in 0..stored.num_rows() {
+            if let Some(key) = key_at(k.as_ref(), r) {
+                out.insert(i.value(r).to_string(), (key, r));
             }
         }
-        Ok(out)
+        Ok((out, Some(stored)))
     }
+}
+
+/// `children` with the computed columns (and cell keys) of the stored rows `same` points
+/// at; children without a stored row get nulls there.
+fn with_stored_cells(
+    children: &RecordBatch,
+    stored: &RecordBatch,
+    same: &[Option<usize>],
+) -> Result<RecordBatch> {
+    let mut fields: Vec<arrow::datatypes::FieldRef> =
+        children.schema().fields().iter().cloned().collect();
+    let mut columns: Vec<arrow::array::ArrayRef> = children.columns().to_vec();
+    let picks: Vec<(usize, usize)> = same.iter().map(|s| s.map_or((1, 0), |r| (0, r))).collect();
+    for (f, col) in stored.schema().fields().iter().zip(stored.columns()) {
+        if f.name() == "_id"
+            || f.name() == KEY_COLUMN
+            || children.column_by_name(f.name()).is_some()
+        {
+            continue;
+        }
+        let nulls = arrow::array::new_null_array(col.data_type(), 1);
+        let sources: [&dyn arrow::array::Array; 2] = [col.as_ref(), nulls.as_ref()];
+        columns.push(arrow::compute::interleave(&sources, &picks).map_err(Error::storage)?);
+        fields.push(Arc::new(f.as_ref().clone().with_nullable(true)));
+    }
+    RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
+        .map_err(Error::storage)
 }
