@@ -61,24 +61,24 @@ impl Access {
 
     /// Whether it may connect in `role` ("client" or "node").
     pub fn check_role(&self, role: &str) -> Result<()> {
-        let ok = match (self, role) {
-            (Access::Local, _) => true,
-            (
-                Access::Token {
-                    grant: Grant::Project { .. },
-                    ..
-                },
-                "client",
-            ) => true,
-            (
-                Access::Token {
-                    grant: Grant::Node { .. },
-                    ..
-                },
-                "node",
-            ) => true,
-            _ => false,
-        };
+        let ok = matches!(
+            (self, role),
+            (Access::Local, _)
+                | (
+                    Access::Token {
+                        grant: Grant::Project { .. },
+                        ..
+                    },
+                    "client"
+                )
+                | (
+                    Access::Token {
+                        grant: Grant::Node { .. },
+                        ..
+                    },
+                    "node"
+                )
+        );
         if ok {
             Ok(())
         } else {
