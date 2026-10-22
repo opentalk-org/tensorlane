@@ -468,3 +468,31 @@ mod tests {
         assert!(!monotone);
     }
 }
+
+/// Whether every arm of a view's query selects an `_id` column (`*` includes it). `None`
+/// when the text does not parse here: the view's first run reports it.
+pub fn selects_id(sql: &str) -> Option<bool> {
+    use datafusion::sql::sqlparser::ast::SelectItem;
+    fn arms(body: &SetExpr) -> Option<bool> {
+        match body {
+            SetExpr::Select(sel) => Some(sel.projection.iter().any(|item| match item {
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => true,
+                SelectItem::ExprWithAlias { alias, .. } => alias.value == "_id",
+                SelectItem::UnnamedExpr(Expr::Identifier(i)) => i.value == "_id",
+                SelectItem::UnnamedExpr(Expr::CompoundIdentifier(p)) => {
+                    p.last().is_some_and(|i| i.value == "_id")
+                }
+                _ => false,
+            })),
+            SetExpr::SetOperation { left, right, .. } => Some(arms(left)? && arms(right)?),
+            SetExpr::Query(q) => arms(&q.body),
+            _ => None,
+        }
+    }
+    let (rewritten, _) = crate::rewrite_versions(sql).ok()?;
+    let stmts = Parser::parse_sql(&GenericDialect {}, &rewritten).ok()?;
+    let [Statement::Query(q)] = stmts.as_slice() else {
+        return None;
+    };
+    arms(&q.body)
+}

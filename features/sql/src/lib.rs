@@ -9,7 +9,7 @@ mod provider;
 mod refs;
 mod rewrite;
 
-pub use classify::{Arm, ViewShape, classify};
+pub use classify::{Arm, ViewShape, classify, selects_id};
 pub use engine::{
     DELETED, POS_CARRY, Params, ReadPosition, Snapshot, SqlEngine, bind, cursor_position,
 };

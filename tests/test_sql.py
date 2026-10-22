@@ -79,10 +79,16 @@ def test_views_filter_and_rename(p):
 
 
 def test_view_needs_an_id(p):
+    # Rule: an option that cannot work fails at definition time, before any work starts.
     p.table("t", [{"id": "a", "x": 1}])
-    v = p.view("bad", "SELECT x FROM t")
+    for sql in ["SELECT x FROM t", "SELECT _id, x FROM t UNION ALL SELECT x, x FROM t"]:
+        with pytest.raises(ValueError, match="_id"):
+            p.view("bad", sql)
+    p.view("ok", "SELECT t.*, 1 AS one FROM t")
+    # A duplicate _id is only known from the rows.
+    v = p.view("dup", "SELECT 'same' AS _id, x FROM t UNION ALL SELECT 'same' AS _id, x FROM t")
     j = p.run(v).wait()
-    assert j.status == "failed" and "_id" in j._error
+    assert j.status == "failed" and "duplicate _id" in j._error
 
 
 def test_view_union_with_namespaced_ids_and_rerun_hit(p):

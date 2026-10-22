@@ -60,9 +60,20 @@ listed producer or a listed editable table):
   deletes the rows they produce, so a view that selects another `_id` drops them too. A
   view passes on only the `_id`s it deleted, so a view over that view drops rows with the
   same `_id`.
-- **Storage.** Stored views are materialized as Lance datasets under `store/tables/`. They
-  are not stored as position references (design section 8). The reason: a view's rows carry
-  computed columns, and their keys must sit in the same fragments as the rows.
+- **Storage.** A stored view is either rows or position references (design section 8):
+  - `ViewStage::new` decides that a view may be references: stored, all inputs fixed in the
+    job, one input, `SELECT _id, <columns> FROM t [WHERE ...]` with plain or renamed
+    columns (`fg_sql::ref_shape`), and no node of the graph reads it.
+  - At write time the view's filter runs over the input with row addresses
+    (`SqlEngine::addresses`). Runs of consecutive rows, at least 4096 rows on average,
+    become references (`fg_tables::RunBuilder`, `Tables::write_refs`); anything else,
+    and projected columns that have a recipe, is materialized.
+  - References are recomputed in full when an input changes, not maintained from diffs.
+  - `SqlEngine::stored` reads every stored table: a reference view reads its input at the
+    named version, 8192 rows per take, 8 takes in flight (`fg_tables::read_refs`).
+  - Materialized rows of a view are Lance datasets under `store/tables/`; a view's computed
+    columns need their keys in the same fragments as its rows, so a view read by other
+    nodes is never references.
 
 ## External tables
 

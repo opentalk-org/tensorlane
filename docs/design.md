@@ -663,7 +663,7 @@ changes only how v1 is laid out across machines, never what a user sees.
 | --- | --- |
 | Tables, columns, cache, yields, read positions | Lance datasets under `store` |
 | Computed columns | Fragments aligned with their table's fragments: same rows, same order, so reading a table with its columns is a sequential scan |
-| Stored views | Row references as position ranges, which survive compaction. Views read by trainers or many times are materialized as columns |
+| Stored views | A filter over one input that keeps its `_id` and plain columns, read by no other node, whose rows form runs of at least 4096 input rows on average: one reference per run into the input at a fixed version (below). Every other stored view: its rows |
 | Versions | A commit number; unchanged fragments are shared |
 | Files (audio, checkpoints, large yielded state) | Content-addressed `store/blobs/<blake3>` plus node disk caches |
 | Catalog | Postgres (SQLite when local) |
@@ -687,12 +687,20 @@ frozen and versioned like the API:
   `store/blobs/<hash>`.
 - `store/_fieldgraph.json` names the contract and Lance format versions; changes are
   additive.
-- Only Fieldgraph writes. Stored views are position references, readable through `p.sql`;
-  a view outside tools need is materialized with `p.table`. With per-machine logs
-  (section 7), outside readers see compacted versions.
+- Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
+  compacted versions.
+- A stored view of references has `fg.ref.table` in its schema metadata. Its rows are
+  `(fragment, offset, rows)`. An outside reader opens the input
+  `store/tables/<fg.ref.table>.lance` at version `fg.ref.version` and reads, for each row
+  in order, `ds.get_fragment(fragment).to_table(offset=offset, limit=rows)` (offsets count
+  rows after deletions). `fg.ref.columns` maps input columns to view columns
+  (`[[input, view], ...]`); `_id` and `_pos` are the input's, and `_job` is
+  `fg.ref.job`. Plain readers that ignore the metadata see only the references.
 
-**Retention.** GC keeps the latest version, versions within the retention window, and the
-versions pinned jobs read or wrote. Reading a version GC removed is an error naming the job
+**Retention.** GC keeps the latest version, versions within the retention window, the
+versions pinned jobs read or wrote, and the input versions that kept versions of reference
+views point into (compacting the input frees its old files only once no kept view version
+refers to them). Reading a version GC removed is an error naming the job
 (`VersionGone`), never silently another version.
 
 ## 9 Use cases (acceptance: each uses only the rules above)
