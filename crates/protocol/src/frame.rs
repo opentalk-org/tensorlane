@@ -265,6 +265,7 @@ mod tests {
                 labels: vec!["gpu".into()],
                 listen: Some("127.0.0.1:1".into()),
                 token: Some("tok".into()),
+                code: Default::default(),
             },
             Message::Assign {
                 job: "job-1".into(),

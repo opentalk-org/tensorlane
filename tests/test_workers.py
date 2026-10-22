@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, Cluster, Proc, free_port, rows, wait_for
+from conftest import FG, Cluster, Proc, free_port, progress, rows, wait_for
 
 
 @pytest.fixture
@@ -699,3 +699,63 @@ def test_continuous_dedup_resumes_from_its_last_yield_after_a_node_kill(
         assert job.wait(30).status == "cancelled"
     finally:
         c.close()
+
+
+RUST_WORKER = FG.parent / "examples" / "rust_worker"
+RUST_SOURCE = pathlib.Path(__file__).resolve().parents[1] / "features/workers/examples/rust_worker.rs"
+
+
+def double(x: int) -> int:
+    """Served by the Rust worker (features/workers/examples/rust_worker.rs)."""
+    raise NotImplementedError("runs on the Rust worker")
+
+
+def build_rust_worker():
+    subprocess.run(
+        ["cargo", "build", "-p", "fg-workers", "--example", "rust_worker"],
+        check=True,
+        cwd=RUST_SOURCE.parents[3],
+    )
+
+
+def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch):
+    # Design 3.8 and 6: a worker is any process speaking FGP; the code version it declares
+    # joins the op key, so a change to its source recomputes the op's cells.
+    assert RUST_WORKER.exists(), "build it first: cargo build -p fg-workers --example rust_worker"
+    node = cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(500)])
+    op = fg.op(double)
+    t["d"] = op(t.x)
+    p.worker("rust", ops=[op])
+    env = {"FG_NODE_SOCKET": node.socket, "FG_PROJECT": p.name, "FG_WORKER_NAME": "rust"}
+
+    def run_with_worker():
+        worker = cluster._start([str(RUST_WORKER)], env)
+        try:
+            job = p.run(t.d)
+            assert job.wait(180).status == "succeeded"
+            return job
+        finally:
+            worker.kill()
+
+    job = run_with_worker()
+    assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 500
+    first = rows(p, "SELECT DISTINCT op_key FROM fg.calls WHERE job = ? AND op = 'double'", [job.id])
+    stub = rows(p, "SELECT op_key FROM fg.ops WHERE name = 'double'")[0]["op_key"]
+    assert len(first) == 1 and first[0]["op_key"] != stub, "the declared code joins the key"
+
+    again = run_with_worker()
+    assert progress(again)["double"]["done"] == 0, "same code: every cell is a hit"
+
+    original = RUST_SOURCE.read_text()
+    try:
+        RUST_SOURCE.write_text(original + "\n// an edit of the worker's source\n")
+        build_rust_worker()
+        edited = run_with_worker()
+    finally:
+        RUST_SOURCE.write_text(original)
+        build_rust_worker()
+    assert progress(edited)["double"]["done"] == 500, "new code: every cell recomputes"
+    second = rows(p, "SELECT DISTINCT op_key FROM fg.calls WHERE job = ? AND op = 'double'", [edited.id])
+    assert second[0]["op_key"] != first[0]["op_key"]

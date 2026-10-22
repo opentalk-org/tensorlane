@@ -130,6 +130,7 @@ impl RegionWriter for Arena {
         &self.name
     }
 
+    #[allow(clippy::mut_from_ref)]
     fn alloc(&self, len: usize) -> Option<(usize, &mut [u8])> {
         if len > self.len / 2 {
             return None;

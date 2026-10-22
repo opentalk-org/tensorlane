@@ -17,7 +17,7 @@ use fg_system::CallEvent;
 use fg_tables::{
     ROWADDR_COLUMN, internal_key_column, internal_recipe_column, is_internal, key_array, key_at,
 };
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 
 use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
 use crate::commit::Write;
@@ -32,6 +32,8 @@ pub(crate) struct ColumnPlan {
     pub(crate) name: String,
     pub(crate) stored: bool,
     pub(crate) op: OpSpec,
+    /// The op key, with the code version a worker in another language declared for it.
+    op_key: Key,
     pub(crate) key_base: Key,
     pub(crate) args: Vec<ArgSpec>,
     /// `init` Values: (producer's table, the call key holding the value). Their content
@@ -85,6 +87,7 @@ impl TableStage {
                     .unwrap_or_else(|| format!("~{id}")),
                 stored: cs.is_some_and(|c| c.stored) && index.op(op)?.options.store,
                 op: index.op(op)?.clone(),
+                op_key: index.op(op)?.op_key,
                 key_base: *key_base,
                 args: args.clone(),
                 init_values,
@@ -124,6 +127,16 @@ impl TableStage {
     /// mix each value's content into its column's keys: a retrained model recomputes.
     async fn resolve_init_values(&mut self, ctx: &Ctx) -> Result<()> {
         for c in &mut self.columns {
+            if let Some(code) = ctx.workers.code_version(&c.op.name)? {
+                c.op_key = Hasher::new("fg-code")
+                    .raw(&c.op_key.0)
+                    .field(code.as_bytes())
+                    .finish();
+                c.key_base = Hasher::new("fg-code")
+                    .raw(&c.key_base.0)
+                    .field(code.as_bytes())
+                    .finish();
+            }
             for node in &c.init_values {
                 let blob = ctx
                     .value_blob(node)
@@ -151,77 +164,14 @@ impl TableStage {
     ) -> Result<()> {
         self.resolve_init_values(&ctx).await?;
         let this = Arc::new(self);
-        let inflight = ctx.config.inflight_batches.max(1);
         match input {
-            Some(mut rx) => {
-                // Batches run `inflight` at a time and finish out of order. Per-row readers
-                // take each as it finishes; ordered readers get them through the reorder
-                // buffer. A delete waits for the batches before it, so an updated row's
-                // delete never overtakes its new version.
-                let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
-                let (tx, mut done) =
-                    tokio::sync::mpsc::unbounded_channel::<(u64, Result<Option<Msg>>)>();
-                let feeder = {
-                    let this = this.clone();
-                    let ctx = ctx.clone();
-                    let permits = permits.clone();
-                    async move {
-                        let mut seq = 0u64;
-                        while let Some(msg) = rx.recv_batch(ctx.config.batch_rows).await? {
-                            ctx.check_cancelled()?;
-                            if msg.deleted {
-                                let all = permits
-                                    .clone()
-                                    .acquire_many_owned(inflight as u32)
-                                    .await
-                                    .map_err(Error::worker)?;
-                                let _ = tx.send((seq, Ok(Some(msg))));
-                                drop(all);
-                            } else {
-                                let permit = permits
-                                    .clone()
-                                    .acquire_owned()
-                                    .await
-                                    .map_err(Error::worker)?;
-                                let (this, ctx, tx) = (this.clone(), ctx.clone(), tx.clone());
-                                tokio::spawn(async move {
-                                    let r = this.process(&ctx, msg).await;
-                                    let _ = tx.send((seq, r));
-                                    drop(permit);
-                                });
-                            }
-                            seq += 1;
-                        }
-                        Ok::<_, Error>(())
-                    }
-                };
-                let (ordered, unordered): (Vec<Sender>, Vec<Sender>) =
-                    outs.iter().cloned().partition(|o| o.is_ordered());
-                let drain = async {
-                    let mut reorder = ReorderBuffer::new(ctx.config.reorder_bytes);
-                    while let Some((seq, r)) = done.recv().await {
-                        let m = r?;
-                        if let Some(m) = &m {
-                            broadcast(&unordered, m.clone()).await?;
-                        }
-                        if !ordered.is_empty() {
-                            for m in reorder.insert(seq, m)? {
-                                broadcast(&ordered, m).await?;
-                            }
-                        }
-                    }
-                    if reorder.waiting() > 0 {
-                        return Err(Error::Worker(format!(
-                            "{}: {} batches never finished",
-                            this.table,
-                            reorder.waiting()
-                        )));
-                    }
-                    Ok::<_, Error>(())
-                };
-                let (a, b) = tokio::join!(feeder, drain);
-                a?;
-                b?;
+            Some(rx) => {
+                let batch_rows = ctx.config.batch_rows;
+                let msgs = futures::stream::try_unfold(rx, move |mut rx| async move {
+                    Ok(rx.recv_batch(batch_rows).await?.map(|m| (m, rx)))
+                })
+                .boxed();
+                this.drive(&ctx, msgs, &outs).await?;
             }
             None => {
                 let version = ctx.plan.fixed.get(&this.table).copied();
@@ -232,42 +182,39 @@ impl TableStage {
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
                 if let Some(ds) = ds {
-                    let limit = if ctx.plan.live_tables.contains(&this.table) {
-                        ctx.plan.limit
+                    // `limit=` counts rows read from the source.
+                    let left = if ctx.plan.live_tables.contains(&this.table) {
+                        ctx.plan.limit.map(|l| l as usize)
                     } else {
                         None
                     };
-                    let stream = ctx
+                    let scan = ctx
                         .tables
                         .scan_addressed(&ds, ctx.config.batch_rows)
                         .await?;
-                    let mut seen = 0u64;
-                    let mut results = stream
-                        .map(|b| {
-                            let (this, ctx) = (this.clone(), ctx.clone());
-                            async move {
-                                let mut b = b?;
-                                if let Some(r) = ctx.plan.partition {
-                                    b = in_partitions(&b, r)?;
-                                }
-                                if let Some(l) = limit {
-                                    b = b.slice(0, b.num_rows().min(l as usize));
-                                }
-                                ctx.check_cancelled()?;
-                                let b = this.mask_stale(&ctx, b)?;
-                                this.process(&ctx, Msg::rows(b, false)).await
+                    let msgs = futures::stream::try_unfold(
+                        (scan, left, this.clone(), ctx.clone()),
+                        |(mut scan, mut left, this, ctx)| async move {
+                            if left == Some(0) {
+                                return Ok(None);
                             }
-                        })
-                        .buffered(inflight);
-                    while let Some(r) = results.next().await {
-                        if let Some(m) = r? {
-                            seen += m.batch.num_rows() as u64;
-                            broadcast(&outs, m).await?;
-                            if limit.is_some_and(|l| seen >= l) {
-                                break;
+                            let Some(b) = scan.try_next().await.map_err(Error::storage)? else {
+                                return Ok(None);
+                            };
+                            let mut b = b;
+                            if let Some(r) = ctx.plan.partition {
+                                b = in_partitions(&b, r)?;
                             }
-                        }
-                    }
+                            if let Some(l) = left.as_mut() {
+                                b = b.slice(0, b.num_rows().min(*l));
+                                *l -= b.num_rows();
+                            }
+                            let m = Msg::rows(this.mask_stale(&ctx, b)?, false);
+                            Ok(Some((m, (scan, left, this, ctx))))
+                        },
+                    )
+                    .boxed();
+                    this.drive(&ctx, msgs, &outs).await?;
                 }
                 if ctx.plan.live_tables.contains(&this.table) {
                     this.follow_edits(&ctx, &outs, read_version).await?;
@@ -283,6 +230,78 @@ impl TableStage {
             }
         }
         Ok(())
+    }
+
+    /// Run batches `inflight` at a time; they finish out of order. Per-row readers take each
+    /// as it finishes; ordered readers get them back in input order through the reorder
+    /// buffer. A delete waits for the batches before it, so an updated row's delete never
+    /// overtakes its new version.
+    async fn drive(
+        self: &Arc<Self>,
+        ctx: &Arc<Ctx>,
+        mut msgs: futures::stream::BoxStream<'static, Result<Msg>>,
+        outs: &[Sender],
+    ) -> Result<()> {
+        let inflight = ctx.config.inflight_batches.max(1);
+        let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
+        let (tx, mut done) = tokio::sync::mpsc::unbounded_channel::<(u64, Result<Option<Msg>>)>();
+        let feeder = async {
+            let mut seq = 0u64;
+            while let Some(msg) = msgs.next().await.transpose()? {
+                ctx.check_cancelled()?;
+                if msg.deleted {
+                    let all = permits
+                        .clone()
+                        .acquire_many_owned(inflight as u32)
+                        .await
+                        .map_err(Error::worker)?;
+                    let _ = tx.send((seq, Ok(Some(msg))));
+                    drop(all);
+                } else {
+                    let permit = permits
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(Error::worker)?;
+                    let (this, ctx, tx) = (self.clone(), ctx.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let r = this.process(&ctx, msg).await;
+                        let _ = tx.send((seq, r));
+                        drop(permit);
+                    });
+                }
+                seq += 1;
+            }
+            drop(tx);
+            Ok::<_, Error>(())
+        };
+        let (ordered, unordered): (Vec<Sender>, Vec<Sender>) =
+            outs.iter().cloned().partition(|o| o.is_ordered());
+        let drain = async {
+            let mut reorder = ReorderBuffer::new(ctx.config.reorder_bytes);
+            while let Some((seq, r)) = done.recv().await {
+                let m = r?;
+                if let Some(m) = &m {
+                    broadcast(&unordered, m.clone()).await?;
+                }
+                if !ordered.is_empty() {
+                    for m in reorder.insert(seq, m)? {
+                        broadcast(&ordered, m).await?;
+                    }
+                }
+            }
+            if reorder.waiting() > 0 {
+                return Err(Error::Worker(format!(
+                    "{}: {} batches never finished",
+                    self.table,
+                    reorder.waiting()
+                )));
+            }
+            Ok::<_, Error>(())
+        };
+        let (a, b) = tokio::join!(feeder, drain);
+        a?;
+        b
     }
 
     /// A listed editable table is read live (design §3.4): edits after the version read at
@@ -544,7 +563,7 @@ impl TableStage {
                 id: call_id,
                 job: ctx.job_id.clone(),
                 op: c.op.name.clone(),
-                op_key: c.op.op_key.to_hex(),
+                op_key: c.op_key.to_hex(),
                 call_key: None,
                 partition: 0,
                 worker: resp.worker.clone(),

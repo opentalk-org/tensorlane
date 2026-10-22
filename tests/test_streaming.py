@@ -740,3 +740,43 @@ def test_rank_environments_leave_the_process_environment_working(p, monkeypatch)
         check=True,
     )
     assert out.stdout.strip() == "seen", "a variable set after ranks ran reaches the real environment"
+
+
+def first_waits(x: int, gate: str) -> int:
+    """Row 0 finishes only after the gate file appears."""
+    import os
+    import time
+
+    if x == 0:
+        deadline = time.monotonic() + 60
+        while not os.path.exists(gate):
+            if time.monotonic() > deadline:
+                raise TimeoutError("row 0 waited for the last row in vain")
+            time.sleep(0.01)
+    return x
+
+
+def open_gate(y: int, gate: str, last: int) -> Iterator[dict]:
+    if y == last:
+        open(gate, "w").close()
+    yield {"y": y}
+
+
+def in_order(rows: Iterable[dict]) -> list:
+    return [r["y"] for r in rows]
+
+
+def test_a_slow_row_holds_back_ordered_readers_only(p, tmp_path):
+    # Design 3.3 and 7: per-row readers never wait for a slow row; ordered readers (a
+    # streaming call) get every row in table order once it finishes.
+    n = 3000
+    gate = str(tmp_path / "gate")
+    slow = fg.op(first_waits)
+    p.worker("w", ops=[slow], count=2)  # on a cluster: a second process takes later batches
+    t = p.table("t", [{"id": f"r{i:05d}", "x": i} for i in range(n)])
+    t["y"] = slow(t.x, gate=gate)
+    u = p.table("u", fg.op(open_gate, key=None)(t.y, gate=gate, last=n - 1))
+    order = fg.op(in_order)(t)
+    assert p.run(t.y, u, order).wait(180).status == "succeeded"
+    assert p.get(order) == list(range(n))
+    assert rows(p, "SELECT count(*) AS n FROM u")[0]["n"] == n

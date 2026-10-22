@@ -601,6 +601,13 @@ impl Wiring {
             listed_producer: BTreeMap::new(),
             consumers: BTreeMap::new(),
         };
+        // Tables with listed columns flow through their table stage, so a listed reader gets
+        // their rows with those columns as they are computed.
+        let computed_live: BTreeSet<String> = plan
+            .listed
+            .iter()
+            .filter_map(|id| index.column_of(id).map(|(t, _)| t.to_string()))
+            .collect();
         for id in &plan.listed {
             let node = index.node(id)?;
             if let Some(t) = index.table_of(id) {
@@ -636,6 +643,7 @@ impl Wiring {
                 }
                 w.tables.insert(input.table.clone());
                 let live = plan.live_tables.contains(&input.table)
+                    || computed_live.contains(&input.table)
                     || index
                         .producer(&input.table)
                         .is_some_and(|p| plan.listed.contains(&p.id));

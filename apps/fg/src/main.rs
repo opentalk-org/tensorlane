@@ -160,6 +160,7 @@ async fn cluster_client(address: &str) -> Result<Arc<fg_transport::Peer>> {
         labels: vec![],
         listen: None,
         token,
+        code: Default::default(),
     };
     let tls = fg_transport::tls::client_config(&cluster_ca()?, None)?;
     let (conn, h) =

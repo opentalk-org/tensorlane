@@ -81,6 +81,15 @@ pub(crate) struct Proc {
     pub feeds: Mutex<HashMap<u64, Arc<dyn StreamFeed>>>,
     /// Generator calls running in this process.
     pub calls: AtomicU32,
+    /// What the process announced in `Hello`: the ops it serves, if it named them (a worker
+    /// in another language), and the version of the code serving each.
+    pub declared: Mutex<Declared>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Declared {
+    pub ops: Vec<String>,
+    pub code: std::collections::BTreeMap<String, String>,
 }
 
 impl Proc {
@@ -191,6 +200,7 @@ fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
         labels: opts.labels.clone(),
         listen,
         token: opts.token.clone(),
+        code: Default::default(),
     }
 }
 
@@ -857,6 +867,7 @@ impl NodeHost {
                 exit: tokio::sync::watch::Sender::new(None),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
+                declared: Mutex::default(),
             });
             self.procs.lock().unwrap().insert(id, proc.clone());
             let launch = self.launch_spec(&proc, spec, index, count, &env)?;
@@ -1081,6 +1092,8 @@ impl NodeHost {
             project,
             worker,
             token,
+            ops,
+            code,
             ..
         } = &h
         else {
@@ -1138,6 +1151,7 @@ impl NodeHost {
                     exit: tokio::sync::watch::Sender::new(None),
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
+                    declared: Mutex::default(),
                 });
                 self.procs.lock().unwrap().insert(p.id.clone(), p.clone());
                 p
@@ -1146,6 +1160,10 @@ impl NodeHost {
         if let Ok(pid) = process.parse::<u32>() {
             proc.pid.store(pid, Ordering::SeqCst);
         }
+        *proc.declared.lock().unwrap() = Declared {
+            ops: ops.clone(),
+            code: code.clone(),
+        };
         let logs = proc.logs.clone();
         let (peer, mut incoming) = Peer::start_with_tap(
             conn,

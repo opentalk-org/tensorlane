@@ -51,9 +51,25 @@ fn serves(job: &JobState, proc: &Proc, op: &str) -> bool {
         && proc.connected().is_some()
 }
 
+/// Processes of this job's project that named `op` in their `Hello` (workers in another
+/// language). When there are any, they alone serve it.
+fn declaring(procs: &[Arc<Proc>], job: &JobState, op: &str) -> Vec<Arc<Proc>> {
+    procs
+        .iter()
+        .filter(|p| {
+            p.project == job.project
+                && p.connected().is_some()
+                && p.declared.lock().unwrap().ops.iter().any(|o| o == op)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Claim an idle local process serving `op`, if there is one now.
 fn try_local(node: &NodeHost, job: &JobState, op: &str) -> Option<Arc<Proc>> {
     let procs: Vec<Arc<Proc>> = node.procs.lock().unwrap().values().cloned().collect();
+    let declared = declaring(&procs, job, op);
+    let procs = if declared.is_empty() { procs } else { declared };
     procs.into_iter().find(|p| {
         serves(job, p, op)
             && p.busy
@@ -601,6 +617,31 @@ fn reply_errors(f: &Frame) -> Result<(Vec<RowError>, String)> {
 }
 
 impl WorkerPool for JobPool {
+    fn code_version(&self, op: &str) -> Result<Option<String>> {
+        let procs: Vec<Arc<Proc>> = self
+            .0
+            .node
+            .procs
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        let mut versions: Vec<String> = declaring(&procs, &self.0.job, op)
+            .iter()
+            .filter_map(|p| p.declared.lock().unwrap().code.get(op).cloned())
+            .collect();
+        versions.sort();
+        versions.dedup();
+        match versions.len() {
+            0 => Ok(None),
+            1 => Ok(versions.pop()),
+            _ => Err(Error::Planning(format!(
+                "op {op:?}: its workers declare different code versions {versions:?}; its key would depend on routing"
+            ))),
+        }
+    }
+
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>> {
         let this = self.0.clone();
         Box::pin(async move {

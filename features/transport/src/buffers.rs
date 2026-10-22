@@ -45,6 +45,8 @@ pub trait RegionWriter {
     fn arena(&self) -> &str;
     /// A free region of `len` bytes, 64-byte aligned: its offset and bytes. `None` when
     /// the arena has no room.
+    // An allocator: each call hands out a region no other caller holds.
+    #[allow(clippy::mut_from_ref)]
     fn alloc(&self, len: usize) -> Option<(usize, &mut [u8])>;
 }
 
