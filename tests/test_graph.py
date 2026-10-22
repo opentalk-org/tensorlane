@@ -596,11 +596,6 @@ def count_batches(batches: Iterable[list]) -> Iterator[dict]:
     yield {"id": "n", "n": len(list(batches))}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="a @graph fused into a DDP worker shards the trainer's input twice: the stage "
-    "runs on each rank's shard of its input, then its output is sharded again",
-)
 def test_fusing_a_stage_into_a_ddp_worker_keeps_the_results(tmp_path):
     results = []
     for fused in (False, True):

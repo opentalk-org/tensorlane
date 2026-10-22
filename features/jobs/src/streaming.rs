@@ -30,12 +30,15 @@ fn worker_count(index: &GraphIndex<'_>, op: &str) -> u32 {
         .unwrap_or(1)
 }
 
-/// The group size of a streaming op without `by=` (part of its key, design §1 rule 5).
+/// The group size of a streaming op without `by=` (part of its key, design §1 rule 5). A
+/// `store=False` op runs inside its reader, whatever worker serves it fused: it is one call.
 pub(crate) fn ranks(index: &GraphIndex<'_>, node: &NodeSpec) -> u32 {
     match &node.kind {
         NodeKind::Call { op, shape, .. }
             if matches!(shape, Shape::Stream | Shape::Reduce)
-                && index.op(op).is_ok_and(|o| o.options.by.is_none()) =>
+                && index
+                    .op(op)
+                    .is_ok_and(|o| o.options.by.is_none() && o.options.store) =>
         {
             worker_count(index, op)
         }
