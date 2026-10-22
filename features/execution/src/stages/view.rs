@@ -628,21 +628,20 @@ impl ViewStage {
             let (input, msg) = item?;
             ctx.check_cancelled()?;
             if msg.deleted {
-                // Rows of an in-job rewind's replaced yields: a view row with the same `_id`
-                // goes now; one with another `_id` goes when the job reconciles its view.
-                let ids: Vec<String> = strings(&msg.batch, "_id")
-                    .into_iter()
-                    .flatten()
-                    .map(|s| quote(&s))
-                    .collect();
+                let ids = self
+                    .deleted_ids(ctx, &arms, &base, &input, &msg.batch)
+                    .await?;
+                let quoted: Vec<String> = ids.iter().map(|s| quote(s)).collect();
                 if let Some(s) = &sink {
-                    for chunk in ids.chunks(1000) {
+                    for chunk in quoted.chunks(1000) {
                         s.write(Write::Delete(format!("_id IN ({})", chunk.join(", "))))
                             .await?;
                     }
                 }
-                if let Some(o) = &out {
-                    o.send(msg).await?;
+                if let Some(o) = &out
+                    && !ids.is_empty()
+                {
+                    o.send(Msg::deleted(ids)).await?;
                 }
                 continue;
             }
@@ -692,6 +691,37 @@ impl ViewStage {
         self.progress(ctx, rows_in, written, total.saturating_sub(written));
         let versions = self.input_versions(ctx).await?;
         self.record(ctx, versions, total).await
+    }
+
+    /// `_id`s of the view rows that came from rows deleted from `input`. With the deleted
+    /// rows in full, each arm over `input` runs over them; with only their `_id`s, a view
+    /// row with the same `_id` goes.
+    async fn deleted_ids(
+        &self,
+        ctx: &Ctx,
+        arms: &[Arm],
+        base: &Snapshot,
+        input: &str,
+        batch: &RecordBatch,
+    ) -> Result<Vec<String>> {
+        if batch.num_columns() == 1 {
+            return Ok(strings(batch, "_id").into_iter().flatten().collect());
+        }
+        let mut ids = Vec::new();
+        for arm in arms.iter().filter(|a| a.stream.as_deref() == Some(input)) {
+            let mut snap = Snapshot {
+                driving: Some(input.to_string()),
+                ..base.clone()
+            };
+            for p in &arm.parents {
+                snap.versions.remove(p);
+            }
+            snap.memory.insert(input.to_string(), vec![batch.clone()]);
+            for b in self.query(ctx, &arm.sql, &snap).await? {
+                ids.extend(strings(&b, "_id").into_iter().flatten());
+            }
+        }
+        Ok(ids)
     }
 
     /// The committed rows (with the view's own computed columns and their keys) for the rows

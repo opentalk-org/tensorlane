@@ -34,6 +34,16 @@ impl Msg {
         }
     }
 
+    /// Rows gone from a live input, as their full rows: a reader that derives its own `_id`
+    /// from them (a view selecting another `_id`) finds which of its rows go.
+    pub fn deleted_rows(batch: RecordBatch) -> Msg {
+        Msg {
+            batch,
+            fresh: true,
+            deleted: true,
+        }
+    }
+
     /// Rows gone from a live input: a batch of their `_id`s.
     pub fn deleted(ids: Vec<String>) -> Msg {
         let batch = RecordBatch::try_from_iter([(

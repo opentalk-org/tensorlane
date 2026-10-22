@@ -868,20 +868,31 @@ impl StreamStage {
         let sink = ctx.sink(t);
         sink.flush().await?;
         let depth = self.prefix_pos(p).len() + 1;
+        // Readers get the rows they go with, in full.
+        let columns = match out {
+            Some(_) => "*, _pos, _job, _parent, _call, _cursor",
+            None => "_id, _pos, _call",
+        };
         let mut gone = Vec::new();
-        let mut gone_ids = Vec::new();
-        for b in self.partition_rows(ctx, p, "_id, _pos, _call").await? {
+        let mut gone_rows = Vec::new();
+        for b in self.partition_rows(ctx, p, columns).await? {
             let ids = strings(&b, "_id");
             let calls = strings(&b, "_call");
             let pos = crate::util::positions(&b);
+            let mut mask = Vec::with_capacity(b.num_rows());
             for i in 0..b.num_rows() {
                 let index = pos[i].get(depth - 1).copied().unwrap_or(0);
                 let kept = keep_until.is_some_and(|k| index <= k)
                     || calls[i].as_ref().is_some_and(|c| run_calls.contains(c));
                 if !kept && let Some(id) = &ids[i] {
                     gone.push(quote(id));
-                    gone_ids.push(id.clone());
                 }
+                mask.push(!kept);
+            }
+            if out.is_some() && mask.contains(&true) {
+                let mask = arrow::array::BooleanArray::from(mask);
+                gone_rows
+                    .push(arrow::compute::filter_record_batch(&b, &mask).map_err(Error::storage)?);
             }
         }
         for chunk in gone.chunks(1000) {
@@ -889,10 +900,10 @@ impl StreamStage {
                 .await?;
         }
         sink.flush().await?;
-        if let Some(o) = out
-            && !gone_ids.is_empty()
-        {
-            o.send(Msg::deleted(gone_ids)).await?;
+        if let Some(o) = out {
+            for b in gone_rows {
+                o.send(Msg::deleted_rows(b)).await?;
+            }
         }
         Ok(())
     }

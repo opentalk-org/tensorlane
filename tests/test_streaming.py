@@ -789,7 +789,8 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     t = keyed(p, 40)
     run = fg.op(make_dedup(log), name="dedup", resume="seen")(t)
     unique = p.table("unique", run.of(dict))
-    job = p.run(t, run, unique, follow=True)
+    by_x = p.view("by_x", "SELECT 'x' || CAST(x AS VARCHAR) AS _id, x FROM unique")
+    job = p.run(t, run, unique, by_x, follow=True)
     try:
         wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
         assert rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 24}]
@@ -797,12 +798,15 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
         t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
         wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
         assert reads(log)[0] == 20, "rows from the last state before row 24 are read again"
+        # The view derives its `_id` from the replaced yields: their rows go too.
+        wait_for(lambda: rows(p, "SELECT _id FROM by_x WHERE x IN (24, 25) ORDER BY _id") == [{"_id": "x25"}])
         t.update("r031", x=131)  # an update rewinds too; k15 keeps its first row
         wait_for(lambda: 131 in reads(log))
         t.append([{"id": "r040", "x": 40, "key": "k20"}])
         wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
         assert job.status == "running", job._error
         live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
+        assert rows(p, "SELECT x FROM by_x ORDER BY x") == rows(p, "SELECT x FROM unique ORDER BY x")
     finally:
         job.cancel()
     assert job.wait(30).status == "cancelled"
