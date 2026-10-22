@@ -2529,6 +2529,7 @@ dependencies = [
  "fg-cache",
  "fg-catalog",
  "fg-core",
+ "fg-execution",
  "fg-protocol",
  "fg-store",
  "fg-tables",

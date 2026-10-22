@@ -17,8 +17,8 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::col;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use fg_catalog::{Catalog, now_micros};
-use fg_core::{Error, Result};
-use fg_tables::{KEY_COLUMN, Tables, internal_key_column, internal_recipe_column};
+use fg_core::{Error, Key, Result};
+use fg_tables::{FRAGMENT_ROWS, KEY_COLUMN, Tables, internal_key_column, internal_recipe_column};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
@@ -179,9 +179,11 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 None => {}
             }
         }
-        compact_files(&mut ds, CompactionOptions::default(), None)
-            .await
-            .map_err(lerr)?;
+        let options = CompactionOptions {
+            target_rows_per_fragment: FRAGMENT_ROWS,
+            ..CompactionOptions::default()
+        };
+        compact_files(&mut ds, options, None).await.map_err(lerr)?;
         let policy = CleanupPolicyBuilder::default()
             .before_timestamp(
                 chrono::DateTime::from_timestamp_micros(cutoff.min(now))
@@ -333,12 +335,14 @@ fn is_blob(f: &Field) -> bool {
 }
 
 /// Blob hashes in a column: values of blob fields, inside structs and lists too.
-fn blob_hashes(a: &ArrayRef, f: &Field, out: &mut HashSet<String>) {
+fn blob_hashes(a: &ArrayRef, f: &Field, out: &mut Vec<Key>) {
     if is_blob(f) {
         if let Some(s) = a.as_string_opt::<i32>() {
             for i in 0..s.len() {
-                if s.is_valid(i) {
-                    out.insert(s.value(i).to_string());
+                if s.is_valid(i)
+                    && let Some(k) = Key::from_hex(s.value(i))
+                {
+                    out.push(k);
                 }
             }
         }
@@ -366,21 +370,24 @@ fn has_blob_fields(f: &Field) -> bool {
         }
 }
 
-fn batch_blobs(b: &RecordBatch, out: &mut HashSet<String>) {
+fn batch_blobs(b: &RecordBatch, out: &mut Vec<Key>) {
     let schema = b.schema();
     for (i, f) in schema.fields().iter().enumerate() {
         blob_hashes(b.column(i), f, out);
     }
 }
 
-/// Erase blobs older than `cutoff` that no kept version and no call result refers to.
+/// Erase blobs older than `cutoff` that no kept version and no call result refers to. The
+/// referenced hashes are held in memory, 32 bytes each (benches/README.md, `gc`).
 async fn prune_blobs(
     tables: &Tables,
     catalog: &Catalog,
     kept: &[Dataset],
     cutoff: i64,
 ) -> Result<u64> {
-    let mut referenced = HashSet::new();
+    // Sorted and deduplicated once collected: 32 bytes per hash, where a hash set of them
+    // costs about four times that.
+    let mut referenced: Vec<Key> = Vec::new();
     for ds in kept {
         let schema = arrow::datatypes::Schema::from(ds.schema());
         let cols: Vec<String> = schema
@@ -392,7 +399,9 @@ async fn prune_blobs(
         if cols.is_empty() {
             continue;
         }
-        for b in tables.scan(ds, Some(&cols), None, 8192).await? {
+        referenced.reserve(ds.count_rows(None).await.map_err(lerr)? * cols.len());
+        let mut stream = tables.scan_stream(ds, Some(&cols), None, 8192).await?;
+        while let Some(b) = stream.try_next().await.map_err(lerr)? {
             batch_blobs(&b, &mut referenced);
         }
     }
@@ -406,11 +415,17 @@ async fn prune_blobs(
                 batch_blobs(&b, &mut referenced);
             }
         }
-        referenced.insert(h);
+        if let Some(k) = Key::from_hex(&h) {
+            referenced.push(k);
+        }
     }
+    referenced.sort_unstable();
+    referenced.dedup();
     let mut removed = 0u64;
     for (hash, modified) in blobs.list().await? {
-        if modified < cutoff && !referenced.contains(&hash) {
+        if modified < cutoff
+            && Key::from_hex(&hash).is_some_and(|k| referenced.binary_search(&k).is_err())
+        {
             blobs.remove(&hash).await?;
             removed += 1;
         }

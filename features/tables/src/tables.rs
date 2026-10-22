@@ -30,8 +30,9 @@ pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
 const ID_INDEX_MIN_ROWS: usize = 50_000;
 /// Rows per fragment. A computed column's commit rewrites that column in each fragment it
-/// touches, so fragments are kept small enough for that to cost about the cells written.
-const FRAGMENT_ROWS: usize = 65_536;
+/// touches, so fragments are kept small enough for that to cost about the cells written
+/// (retention compacts to the same size).
+pub const FRAGMENT_ROWS: usize = 65_536;
 /// Lance's row address column (`lance_core::ROW_ADDR`).
 const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
@@ -775,25 +776,28 @@ async fn live_addresses(
     addrs: Option<&UInt64Array>,
     n: usize,
 ) -> Result<Vec<Option<u64>>> {
-    let mut out = vec![None; n];
+    let mut out: Vec<Option<u64>> = vec![None; n];
     let Some(addrs) = addrs else {
         return Ok(out);
     };
     let mut fragments = HashMap::new();
-    for i in 0..n {
+    for (i, slot) in out.iter_mut().enumerate() {
         if addrs.is_null(i) {
             continue;
         }
         let a = addrs.value(i);
         let fid = a >> 32;
-        if !fragments.contains_key(&fid) {
-            let state = match ds.get_fragment(fid as usize) {
-                Some(f) => Some(f.get_deletion_vector().await.map_err(lerr)?),
-                None => None,
-            };
-            fragments.insert(fid, state);
-        }
-        out[i] = match &fragments[&fid] {
+        let state = match fragments.entry(fid) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let state = match ds.get_fragment(fid as usize) {
+                    Some(f) => Some(f.get_deletion_vector().await.map_err(lerr)?),
+                    None => None,
+                };
+                e.insert(state)
+            }
+        };
+        *slot = match state {
             Some(Some(dv)) if dv.contains(a as u32) => None,
             Some(_) => Some(a),
             None => None,
