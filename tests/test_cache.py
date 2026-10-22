@@ -336,7 +336,7 @@ def file_size(f: pathlib.Path) -> int:
 
 
 def test_a_rerun_of_a_column_on_children_writes_nothing(p):
-    from typing import Iterator
+    from collections.abc import Iterator
 
     import lance
 
