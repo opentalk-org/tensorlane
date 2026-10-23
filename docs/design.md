@@ -261,6 +261,11 @@ finishing.
   (a poller that yields new files or events); everything listed downstream runs for each new
   row. Views over the system tables turn the same mechanism into alerts (section 9).
 
+**Waiting.** `p.run` returns the `Job` without waiting. `job.wait()` returns it once the job
+has ended; on a job that already ended it returns at once. `job.wait(timeout)` returns after
+at most `timeout` seconds, with the job still running if it has not ended; it never cancels
+the job.
+
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
 - in a continuous job, a node that waits for complete input (N→1, `.result`, set-based SQL,
   a per-row op with a stream parameter) downstream of a followed node

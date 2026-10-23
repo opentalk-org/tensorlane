@@ -299,6 +299,8 @@ def test_progress_of_a_running_source(p):
     while not progress(j).get("endless", {}).get("done"):
         assert time.monotonic() < deadline and j.status in ("queued", "running"), j._error
         time.sleep(0.05)
+    start = time.monotonic()
+    assert j.wait(0.5).status == "running" and time.monotonic() - start < 1.5
     j.cancel()
     assert j.wait(30).status == "cancelled"
 
