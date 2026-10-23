@@ -1733,8 +1733,11 @@ impl NodeHost {
                         me.announced(&project, host);
                     }
                 }
-                let r = if let Message::Fetch { hash, .. } = &frame.message {
-                    me.serve_blob(seq, hash, &serves).await
+                let r = if let Message::Fetch {
+                    hash, offset, len, ..
+                } = &frame.message
+                {
+                    me.serve_blob(seq, hash, *offset, *len, &serves).await
                 } else if allowed {
                     me.relay(&from, &peer, frame).await
                 } else {
@@ -1757,7 +1760,14 @@ impl NodeHost {
 
     /// A blob this node holds, for a peer it announced it to, from the projects that peer
     /// serves. Only the disk cache: a peer that misses goes to the object store itself.
-    async fn serve_blob(&self, seq: u64, hash: &str, serves: &str) -> Result<Frame> {
+    async fn serve_blob(
+        &self,
+        seq: u64,
+        hash: &str,
+        offset: u64,
+        len: Option<u64>,
+        serves: &str,
+    ) -> Result<Frame> {
         let projects: Vec<Arc<ProjectNode>> = self
             .projects
             .lock()
@@ -1775,10 +1785,10 @@ impl NodeHost {
             Message::Blob {
                 seq,
                 hash: hash.to_string(),
-                offset: 0,
+                offset,
                 path: None,
             },
-            fg_jobs::bytes_batch(&bytes),
+            fg_jobs::bytes_batch(fg_jobs::byte_range(&bytes, offset, len)),
         ))
     }
 

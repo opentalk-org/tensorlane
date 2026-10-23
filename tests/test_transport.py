@@ -1,0 +1,134 @@
+"""FGP on a local cluster (design §6): every connection begins with `Hello`, seen in the
+message trace (docs/features/transport.md), and a client speaking raw FGP gets ranged
+blobs of its own project only."""
+
+import json
+import os
+import re
+import socket
+import ssl
+import struct
+import subprocess
+
+import pyarrow as pa
+
+import fieldgraph as fg
+from fieldgraph import _native
+from conftest import FG, Cluster, rows
+
+TRACE = re.compile(r"fgp: conn=(\d+) (send|recv) (\w+) (.*)")
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def traced(lines):
+    """(conn, direction, message, rest of the line) of each trace line."""
+    return [m.groups() for ln in lines if (m := TRACE.search(ANSI.sub("", ln)))]
+
+
+def fields(rest):
+    return dict(kv.split("=", 1) for kv in re.findall(r"(\w+=\[[^\]]*\]|\w+=\{[^}]*\}|\w+=\S+)", rest))
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+def test_every_connection_begins_with_hello_and_a_workers_hello_names_it(tmp_path, monkeypatch):
+    c = Cluster(tmp_path / "c", FG_LOG="warn,fgp=trace")
+    try:
+        node = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": "a", "x": 1}])
+        t["y"] = fg.op(double)(t.x)
+        assert p.run(t.y).wait(120).status == "succeeded"
+        for proc in (c.server, node):
+            first = {}
+            for conn, _, msg, _ in traced(proc.lines):
+                first.setdefault(conn, msg)
+            assert first and set(first.values()) == {"Hello"}, first
+        hellos = [fields(rest) for _, d, msg, rest in traced(node.lines) if (d, msg) == ("recv", "Hello")]
+        worker = next(h for h in hellos if h["role"] == "worker")
+        assert worker["project"] == p.name and worker["language"] == "python"
+        assert worker["worker"] == 'Some("default")' and worker["token"] == "set"
+        assert int(worker["process"]) > 0 and worker["host"] == "h1"
+        assert worker["transports"] != "[]"
+        assign = next(fields(r) for _, d, m, r in traced(node.lines) if (d, m) == ("send", "Assign"))
+        assert assign["op"] == "double" and assign["op_key"] and assign["bundle"].startswith("Some(")
+    finally:
+        c.close()
+
+
+class RawClient:
+    """A client speaking FGP itself: TLS, frames of `u32 length, u8 body kind, u32 header
+    length, JSON header, body` (crates/protocol/src/frame.rs)."""
+
+    def __init__(self, address, ca, project, token):
+        host, port = address.removeprefix("fg://").rsplit(":", 1)
+        ctx = ssl.create_default_context(cafile=ca)
+        self.sock = ctx.wrap_socket(socket.create_connection((host, int(port))), server_hostname=host)
+        self.seq = 0
+        self.send({
+            "type": "Hello", "process": str(os.getpid()), "role": "client", "project": project,
+            "worker": None, "ops": [], "language": "python",
+            "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0}, "transports": ["tcp"],
+            "host": socket.gethostname(), "labels": [], "listen": None, "token": token,
+        })
+        assert self.recv()[0]["type"] == "Hello"
+
+    def send(self, msg):
+        header = json.dumps(msg).encode()
+        self.sock.sendall(struct.pack("<IBI", 1 + 4 + len(header), 0, len(header)) + header)
+
+    def read(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            assert chunk, "the coordinator closed the connection"
+            out += chunk
+        return out
+
+    def recv(self):
+        (total,) = struct.unpack("<I", self.read(4))
+        frame = self.read(total)
+        kind, hlen = frame[0], struct.unpack("<I", frame[1:5])[0]
+        body = frame[5 + hlen :]
+        batch = pa.ipc.open_stream(body).read_all() if kind == 1 else None
+        return json.loads(frame[5 : 5 + hlen]), batch
+
+    def fetch(self, h, offset=0, length=None):
+        self.seq += 1
+        self.send({"type": "Fetch", "seq": self.seq, "hash": h, "offset": offset, "len": length})
+        msg, batch = self.recv()
+        return msg, batch and batch.column("bytes")[0].as_py()
+
+
+def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, monkeypatch):
+    c = Cluster(tmp_path / "c")
+    try:
+        c.node("h1")
+
+        def token(*args):
+            out = subprocess.run([str(FG), "token", "create", *args], env=c.base, capture_output=True, text=True)
+            assert out.returncode == 0, out.stderr
+            return out.stdout.strip()
+
+        tp, tq = token("--project", "pp"), token("--project", "qq")
+        data = os.urandom(1 << 20)
+        (tmp_path / "big.bin").write_bytes(data)
+        monkeypatch.setenv("FG_CA", c.ca)
+        monkeypatch.setenv("FG_TOKEN", tp)
+        p = fg.project("pp", cluster=c.address)
+        p.table("files", [{"id": "a", "f": tmp_path / "big.bin"}])
+        h = rows(p, "SELECT f FROM files")[0]["f"]
+
+        own = RawClient(c.address, c.ca, "pp", tp)
+        msg, part = own.fetch(h, 100, 100)
+        assert msg["type"] == "Blob" and part == data[100:200]
+        _, whole = own.fetch(h)
+        assert _native.hash_bytes(whole) == h
+
+        msg, body = RawClient(c.address, c.ca, "qq", tq).fetch(h)
+        assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied" and body is None
+    finally:
+        c.close()
+

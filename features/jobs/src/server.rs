@@ -305,6 +305,14 @@ pub fn bytes_batch(bytes: &[u8]) -> RecordBatch {
     .expect("one binary column")
 }
 
+/// The bytes a `Fetch` asks for: `len` bytes from `offset` (to the end without `len`),
+/// clipped to the blob.
+pub fn byte_range(bytes: &[u8], offset: u64, len: Option<u64>) -> &[u8] {
+    let start = (offset as usize).min(bytes.len());
+    let end = len.map_or(bytes.len(), |l| (start + l as usize).min(bytes.len()));
+    &bytes[start..end]
+}
+
 /// The bytes of a `bytes_batch`.
 pub fn batch_bytes(body: Option<&RecordBatch>) -> Result<Vec<u8>> {
     let b = body.ok_or_else(|| Error::Protocol("missing bytes body".into()))?;
@@ -1882,9 +1890,7 @@ impl Server {
             )));
         }
         let bytes = self.project(project).await?.read_blob(hash).await?;
-        let start = (offset as usize).min(bytes.len());
-        let end = len.map_or(bytes.len(), |l| (start + l as usize).min(bytes.len()));
-        Ok(bytes[start..end].to_vec())
+        Ok(byte_range(&bytes, offset, len).to_vec())
     }
 
     async fn submit(
@@ -2064,5 +2070,17 @@ mod tests {
         deal(&asr, &candidates, "a", &near, &specs, &mut out).unwrap();
         assert_eq!(out[1].node, "b");
         assert_eq!(out[1].count, 2);
+
+#[cfg(test)]
+mod range_tests {
+    use super::byte_range;
+
+    #[test]
+    fn a_fetch_range_is_clipped_to_the_blob() {
+        let b: Vec<u8> = (0..=255).collect();
+        assert_eq!(byte_range(&b, 100, Some(100)), &b[100..200]);
+        assert_eq!(byte_range(&b, 200, Some(100)), &b[200..]);
+        assert_eq!(byte_range(&b, 300, None), &[] as &[u8]);
+        assert_eq!(byte_range(&b, 0, None), &b[..]);
     }
 }

@@ -75,6 +75,8 @@ type Reader = Box<dyn AsyncRead + Send + Unpin>;
 #[derive(Clone)]
 pub struct Tx {
     inner: TxInner,
+    /// Names the connection in the trace.
+    conn: u64,
 }
 
 /// This side's arena, created on the first large body; shared by both halves (the
@@ -124,6 +126,7 @@ enum TxInner {
 /// The receiving half of a connection.
 pub struct Rx {
     inner: RxInner,
+    conn: u64,
 }
 
 enum RxInner {
@@ -144,18 +147,30 @@ enum RxInner {
 impl Tx {
     pub async fn send(&self, frame: Frame) -> Result<()> {
         match &self.inner {
-            TxInner::Direct(tx) => tx
-                .send(frame)
-                .await
-                .map_err(|_| Error::Protocol("peer closed".into())),
+            TxInner::Direct(tx) => {
+                trace(
+                    self.conn,
+                    "send",
+                    TransportKind::Direct,
+                    &frame.message,
+                    0,
+                    direct_body(&frame),
+                );
+                tx.send(frame)
+                    .await
+                    .map_err(|_| Error::Protocol("peer closed".into()))
+            }
             TxInner::Stream {
                 w,
                 shm,
                 arena,
                 lending,
             } => {
-                let bytes = match (&frame.body, shm) {
-                    (None, _) => encode_raw(&frame.message, BodyKind::None, &[])?,
+                let (bytes, body) = match (&frame.body, shm) {
+                    (None, _) => (
+                        encode_raw(&frame.message, BodyKind::None, &[])?,
+                        ("none", 0),
+                    ),
                     (Some(b), Some(dir)) if b.get_array_memory_size() >= shm::SHM_MIN_BYTES => {
                         let a = {
                             let mut slot = arena.lock().unwrap();
@@ -184,18 +199,40 @@ impl Tx {
                         match written {
                             Some(Some(h)) => {
                                 let handle = format!("{}\n{}\n{}", h.arena, h.offset, h.len);
-                                encode_raw(&frame.message, BodyKind::Buffers, handle.as_bytes())?
+                                (
+                                    encode_raw(
+                                        &frame.message,
+                                        BodyKind::Buffers,
+                                        handle.as_bytes(),
+                                    )?,
+                                    ("buffers", h.len as usize),
+                                )
                             }
                             _ => {
                                 let ipc = ipc_bytes(b)?;
                                 let name = shm::write_segment(dir, &ipc)?;
                                 let handle = format!("{name}\n{}", ipc.len());
-                                encode_raw(&frame.message, BodyKind::Shm, handle.as_bytes())?
+                                (
+                                    encode_raw(&frame.message, BodyKind::Shm, handle.as_bytes())?,
+                                    ("shm", ipc.len()),
+                                )
                             }
                         }
                     }
-                    (Some(b), _) => encode_raw(&frame.message, BodyKind::Inline, &ipc_bytes(b)?)?,
+                    (Some(b), _) => {
+                        let ipc = ipc_bytes(b)?;
+                        (
+                            encode_raw(&frame.message, BodyKind::Inline, &ipc)?,
+                            ("inline", ipc.len()),
+                        )
+                    }
                 };
+                let kind = if shm.is_some() {
+                    TransportKind::Shm
+                } else {
+                    TransportKind::Unix
+                };
+                trace(self.conn, "send", kind, &frame.message, bytes.len(), body);
                 let mut w = w.lock().await;
                 w.write_all(&bytes).await?;
                 w.flush().await?;
@@ -220,7 +257,20 @@ impl Rx {
     /// The next frame, `None` once the peer closed.
     pub async fn recv(&mut self) -> Result<Option<Frame>> {
         match &mut self.inner {
-            RxInner::Direct(rx) => Ok(rx.recv().await),
+            RxInner::Direct(rx) => {
+                let frame = rx.recv().await;
+                if let Some(f) = &frame {
+                    trace(
+                        self.conn,
+                        "recv",
+                        TransportKind::Direct,
+                        &f.message,
+                        0,
+                        direct_body(f),
+                    );
+                }
+                Ok(frame)
+            }
             RxInner::Stream {
                 r,
                 split,
@@ -232,7 +282,21 @@ impl Rx {
                 release,
             } => loop {
                 if let Some(bytes) = split.next_frame() {
+                    let frame_len = bytes.len();
                     let raw = decode_raw(bytes)?;
+                    let kind = if shm.is_some() {
+                        TransportKind::Shm
+                    } else {
+                        TransportKind::Unix
+                    };
+                    trace(
+                        self.conn,
+                        "recv",
+                        kind,
+                        &raw.message,
+                        frame_len,
+                        raw_body(&raw),
+                    );
                     match raw.message {
                         Message::Release { offset } => {
                             if let Some(a) = arena.lock().unwrap().as_ref() {
@@ -257,6 +321,99 @@ impl Rx {
                 split.push(&buf[..n]);
             },
         }
+    }
+}
+
+/// One line per FGP message at `FG_LOG=fgp=trace` (docs/features/transport.md).
+fn trace(
+    conn: u64,
+    dir: &str,
+    kind: TransportKind,
+    m: &Message,
+    frame: usize,
+    body: (&str, usize),
+) {
+    if !tracing::enabled!(target: "fgp", tracing::Level::TRACE) {
+        return;
+    }
+    tracing::trace!(
+        target: "fgp",
+        "conn={conn} {dir} {} transport={} seq={} frame={frame} body={} body_bytes={}{}",
+        m.name(),
+        kind.as_str(),
+        m.request_seq()
+            .or(m.reply_seq())
+            .map_or("-".to_string(), |s| s.to_string()),
+        body.0,
+        body.1,
+        fields(m),
+    );
+}
+
+/// The fields of `Hello` and `Assign` (a token only as set or not); other messages carry
+/// values (secrets, rows) a log must not hold.
+fn fields(m: &Message) -> String {
+    match m {
+        Message::Hello {
+            process,
+            role,
+            project,
+            worker,
+            ops,
+            language,
+            resources,
+            transports,
+            host,
+            labels,
+            listen,
+            token,
+            code,
+        } => format!(
+            " process={process} role={role} project={project} worker={worker:?} ops={ops:?} \
+             language={language} cpu={} gpu={} memory={} transports={transports:?} host={host} \
+             labels={labels:?} listen={listen:?} token={} code={code:?}",
+            resources.cpu,
+            resources.gpu,
+            resources.memory_bytes,
+            if token.is_some() { "set" } else { "unset" },
+        ),
+        Message::Assign {
+            job,
+            op,
+            op_key,
+            bundle,
+            entry,
+            init,
+            batch,
+            workdir,
+        } => format!(
+            " job={job} op={op} op_key={op_key} bundle={bundle:?} entry={entry} \
+             init_bytes={} batch={batch:?} workdir={workdir:?}",
+            init.len()
+        ),
+        _ => String::new(),
+    }
+}
+
+fn direct_body(f: &Frame) -> (&'static str, usize) {
+    match &f.body {
+        Some(b) => ("direct", b.get_array_memory_size()),
+        None => ("none", 0),
+    }
+}
+
+fn raw_body(raw: &RawFrame) -> (&'static str, usize) {
+    let handle_len = || {
+        std::str::from_utf8(raw.payload.as_slice())
+            .ok()
+            .and_then(|h| h.rsplit('\n').next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    match raw.kind {
+        BodyKind::None => ("none", 0),
+        BodyKind::Inline => ("inline", raw.payload.len()),
+        BodyKind::Shm => ("shm", handle_len()),
+        BodyKind::Buffers => ("buffers", handle_len()),
     }
 }
 
@@ -329,8 +486,10 @@ impl Conn {
         let (r, w) = tokio::io::split(stream);
         let arena: ArenaSlot = Arc::default();
         let lending: Arc<Lending> = Arc::default();
+        let id = next_conn();
         let mut c = Conn {
             tx: Tx {
+                conn: id,
                 inner: TxInner::Stream {
                     w: Arc::new(Mutex::new(Box::new(w))),
                     shm: None,
@@ -339,6 +498,7 @@ impl Conn {
                 },
             },
             rx: Rx {
+                conn: id,
                 inner: RxInner::Stream {
                     r: Box::new(r),
                     split: FrameSplitter::default(),
@@ -395,15 +555,25 @@ impl Conn {
 pub fn direct_pair(capacity: usize) -> (Conn, Conn) {
     let (a_tx, b_rx) = mpsc::channel(capacity);
     let (b_tx, a_rx) = mpsc::channel(capacity);
-    let end = |tx, rx| Conn {
-        tx: Tx {
-            inner: TxInner::Direct(tx),
-        },
-        rx: Rx {
-            inner: RxInner::Direct(rx),
-        },
-        kind: TransportKind::Direct,
-        remote: Remote::default(),
+    let end = |tx, rx| {
+        let conn = next_conn();
+        Conn {
+            tx: Tx {
+                conn,
+                inner: TxInner::Direct(tx),
+            },
+            rx: Rx {
+                conn,
+                inner: RxInner::Direct(rx),
+            },
+            kind: TransportKind::Direct,
+            remote: Remote::default(),
+        }
     };
     (end(a_tx, a_rx), end(b_tx, b_rx))
+}
+
+fn next_conn() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
