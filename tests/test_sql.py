@@ -269,6 +269,13 @@ def test_params_enter_the_key_and_are_values(p):
     assert {r["split"] for r in rows(p, "SELECT split FROM part")} == {"train"}
 
 
+def test_a_views_leading_comments_are_its_description(p):
+    p.table("t", [{"id": "a", "ok": True}])
+    v = p.view("good", "-- Good rows only.\n-- Second line.\nSELECT _id FROM t WHERE ok")
+    p.run(v).wait()
+    assert rows(p, "SELECT doc FROM fg.ops WHERE name = 'good'") == [{"doc": "Good rows only.\nSecond line."}]
+
+
 def test_sql_is_read_only(p):
     p.table("t", [{"id": "a"}])
     for q in ("INSERT INTO t VALUES ('b')", "CREATE TABLE u (a INT)", "DROP TABLE t"):

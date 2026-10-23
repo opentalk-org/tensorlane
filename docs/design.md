@@ -161,6 +161,8 @@ computed name, `importlib.import_module`, `eval`), which its key cannot follow (
 
 **Descriptions.** An op's docstring, its dataclass field docs and SQL comments are its
 description in the catalog (`fg.ops.doc`, `fg.recipes`); there is no separate parameter.
+A view has a row in `fg.ops` under its name once a job runs it; its leading `--` comment
+lines are its `doc`.
 
 ### 3.2 Arguments
 

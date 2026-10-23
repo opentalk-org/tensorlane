@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use fg_catalog::{CallRow, Catalog, JobRow, OpRow, ViewRow, now_micros};
-use fg_core::{Error, Key, Result, new_job_id};
+use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
     CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest,
@@ -261,6 +261,52 @@ impl Coordinator {
                     args: "[]".into(),
                     defined_in_job: Some(job_id.clone()),
                     doc: doc.clone(),
+                })
+                .await?;
+        }
+        // A view is a node like an op: its leading SQL comments are its description.
+        for node in req.graph.nodes.iter().filter(|n| listed.contains(&n.id)) {
+            let NodeKind::View {
+                sql,
+                params,
+                inputs,
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            let Some(name) = index.table_of(&node.id) else {
+                continue;
+            };
+            let bound = if params.is_empty() {
+                sql.clone()
+            } else {
+                fg_sql::bind(
+                    sql,
+                    &fg_sql::Params::Named(params.clone().into_iter().collect()),
+                )?
+            };
+            let mut key = Hasher::new("fg-view-def");
+            key.field(bound.as_bytes());
+            let key = key.finish().to_hex();
+            let args: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            let doc: Vec<&str> = sql
+                .lines()
+                .map(str::trim)
+                .take_while(|l| l.starts_with("--"))
+                .map(|l| l.trim_start_matches('-').trim())
+                .collect();
+            self.catalog
+                .record_op(&OpRow {
+                    name: name.to_string(),
+                    op_key: key.clone(),
+                    code_hash: key,
+                    packages: "{}".into(),
+                    reaches: serde_json::to_string(inputs).unwrap_or_default(),
+                    init: String::new(),
+                    args: serde_json::to_string(&args).unwrap_or_default(),
+                    defined_in_job: Some(job_id.clone()),
+                    doc: (!doc.is_empty()).then(|| doc.join("\n")),
                 })
                 .await?;
         }
