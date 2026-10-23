@@ -457,11 +457,21 @@ impl Coordinator {
         self.catalog
             .set_job_status(&job_id, "running", None)
             .await?;
+        // Every listed op and view has a progress row from the start, at zero.
+        let progress = listed
+            .iter()
+            .filter_map(|id| match &index.node(id).ok()?.kind {
+                NodeKind::Call { op, .. } => Some(op.clone()),
+                NodeKind::View { .. } => index.table_of(id).map(str::to_string),
+                _ => None,
+            })
+            .map(|name| (name, Progress::default()))
+            .collect();
         self.running.lock().unwrap().insert(
             job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
-                progress: Mutex::default(),
+                progress: Mutex::new(progress),
                 recipes: recipes.clone(),
                 outputs: Mutex::default(),
             }),

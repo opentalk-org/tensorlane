@@ -302,11 +302,12 @@ def endless() -> Iterator[dict]:
     while True:
         yield {"id": f"r{i}"}
         i += 1
-        time.sleep(0.05)
+        time.sleep(0.2)
 
 
 def test_progress_of_a_running_source(p):
-    j = p.run(p.table("src", fg.op(endless)()))
+    j = p.run(p.table("src", fg.op(endless)()), follow=True)
+    assert "endless" in progress(j), "every listed op has a row from the start"
     deadline = time.monotonic() + 60
     while not progress(j).get("endless", {}).get("done"):
         assert time.monotonic() < deadline and j.status in ("queued", "running"), j._error

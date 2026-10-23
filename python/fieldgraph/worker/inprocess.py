@@ -16,6 +16,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import traceback
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
@@ -31,6 +32,8 @@ if TYPE_CHECKING:
     from fieldgraph.project import Project
 
 YIELD_CHUNK = 256
+# A slow source's yields reach the node runtime at least this often (seconds).
+YIELD_WAIT = 0.5
 
 
 class _Capture(threading.local):
@@ -561,7 +564,8 @@ class _SourceRun:
                 if self.gen is None:
                     self._start()
                 assert self.gen is not None
-                while len(items) < YIELD_CHUNK:
+                deadline = time.monotonic() + YIELD_WAIT
+                while len(items) < YIELD_CHUNK and time.monotonic() < deadline:
                     try:
                         items.append(next(self.gen))
                     except StopIteration:
