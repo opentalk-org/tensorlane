@@ -327,6 +327,11 @@ mod tests {
                     starts: vec![("xs".into(), 1, 5)],
                     rank: 1,
                     ranks: 2,
+                    group: Some(crate::RankPlace {
+                        master: "gpu-0".into(),
+                        local_rank: 0,
+                        local_ranks: 1,
+                    }),
                 }),
                 feed: true,
             },

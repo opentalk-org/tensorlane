@@ -208,11 +208,7 @@ def test_leases_longer_than_the_hand_off_time_still_end(tmp_path, monkeypatch, m
         c.close()
 
 
-def test_a_ddp_worker_dealt_over_nodes_keeps_its_ranks_on_the_home_node(
-    tmp_path, monkeypatch, module, counter
-):
-    # Generator calls run on the home node's processes: a group with a rank elsewhere
-    # never started.
+def test_ddp_ranks_and_by_buckets_run_on_the_processes_of_every_node(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:
         c.node("a")
@@ -222,22 +218,41 @@ def test_a_ddp_worker_dealt_over_nodes_keeps_its_ranks_on_the_home_node(
             import json, os
             from typing import Iterable, Iterator
 
-            def ranked(rows: Iterable[dict]) -> Iterator[dict]:
+            def note(**kv):
                 with open({counter.path!r}, "a") as f:
-                    f.write(json.dumps({{"rank": os.environ["RANK"], "host": os.environ["FG_HOST_ID"]}}) + "\\n")
+                    f.write(json.dumps({{**kv, "host": os.environ["FG_HOST_ID"]}}) + "\\n")
+
+            def ranked(rows: Iterable[dict]) -> Iterator[dict]:
+                note(rank=os.environ["RANK"], local=os.environ["LOCAL_RANK"])
                 yield {{"n": sum(1 for _ in rows)}}
+
+            def firsts(rows: Iterable[dict]) -> Iterator[dict]:
+                seen = set()
+                for r in rows:
+                    if r["k"] not in seen:
+                        seen.add(r["k"])
+                        note(key=r["k"])
+                        yield {{"id": r["k"], "first": r["id"]}}
             """
         )
         p = c.project(monkeypatch)
-        t = p.table("t", [{"id": str(i)} for i in range(10)])
-        ranked = fg.op(m.ranked)
+        t = p.table("t", [{"id": f"{i:03d}", "k": f"k{i % 30}"} for i in range(90)])
+        ranked, firsts = fg.op(m.ranked), fg.op(m.firsts, by="k")
         out = p.table("out", ranked(t))
+        first = p.table("first", firsts(t))
         p.worker("ddp", ops=[ranked], count=2, hosts="*")
-        job = p.run(out).wait(60)
+        p.worker("by2", ops=[firsts], count=2, hosts="*")
+        job = p.run(out, first).wait(120)
         assert job.status == "succeeded", job._error
-        assert rows(p, "SELECT n FROM out") == [{"n": 5}], "rank 0's yields: its half of the rows"
-        ranks = {e["rank"]: e["host"] for e in counter()}
-        assert sorted(ranks) == ["0", "1"] and len(set(ranks.values())) == 1, ranks
+        assert rows(p, "SELECT n FROM out") == [{"n": 45}], "rank 0's yields: its half of the rows"
+        ranks = {e["rank"]: (e["host"], e["local"]) for e in counter() if "rank" in e}
+        assert ranks == {"0": ("a", "0"), "1": ("b", "0")}, ranks
+        keys = [e for e in counter() if "key" in e]
+        assert len(keys) == 30 and {e["host"] for e in keys} == {"a", "b"}
+        got = rows(p, "SELECT _id, first FROM first ORDER BY _id")
+        assert got == sorted(
+            ({"_id": f"k{i}", "first": f"{i:03d}"} for i in range(30)), key=lambda r: r["_id"]
+        )
     finally:
         c.close()
 
@@ -709,11 +724,6 @@ def test_sim_a_follow_job_survives_a_coordinator_restart(sim, module, counter):
 
 
 @pytest.mark.sim
-@pytest.mark.xfail(
-    strict=True,
-    reason="generator calls run on the home node's processes only (docs/features/workers.md, "
-    "Not implemented): both ranks run on one machine, with MASTER_ADDR 127.0.0.1",
-)
 def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
     m = module(
         f"""

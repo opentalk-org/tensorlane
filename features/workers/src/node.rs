@@ -107,12 +107,18 @@ pub(crate) struct JobState {
     pub project: String,
     pub plan: JobPlan,
     pub generation: AtomicU64,
-    pub placement: Vec<Placement>,
+    /// Where its workers run; the coordinator sends a new one when a machine holding some
+    /// is lost.
+    placement: Mutex<Vec<Placement>>,
     pub specs: Vec<WorkerSpec>,
     pub cancelled: AtomicBool,
 }
 
 impl JobState {
+    pub fn placement(&self) -> Vec<Placement> {
+        self.placement.lock().unwrap().clone()
+    }
+
     /// Worker definitions that serve an op.
     pub fn workers_of(&self, op: &str) -> Vec<String> {
         self.specs
@@ -150,12 +156,46 @@ pub struct NodeHost {
     overlay: Vec<PathBuf>,
     /// Calls relayed for peers: (peer, call) → the local process running it and its call.
     relayed: Mutex<HashMap<(String, u64), Relayed>>,
+    /// Stream parameters of calls running on peers' processes, by (peer node, call): the
+    /// peers read them over the connection this node dialed.
+    pub(crate) peer_feeds: PeerFeeds,
     /// Per project, the hosts of peer nodes that sent batches here or answered ours: a blob
     /// those name is fetched from them before the object store (design §6).
     announcers: Mutex<HashMap<String, BTreeSet<String>>>,
 }
 
-type Relayed = (Arc<Proc>, u64);
+pub(crate) type PeerFeeds = Arc<Mutex<HashMap<(String, u64), Arc<dyn StreamFeed>>>>;
+
+/// A call a peer runs on a local process.
+#[derive(Clone)]
+struct Relayed {
+    proc: Arc<Proc>,
+    /// The call's seq on the process connection.
+    call: u64,
+    hold: Hold,
+}
+
+/// How a relayed call holds its process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// The process is busy until the call ends (a source).
+    Busy,
+    /// The process runs other calls alongside (a call that reads streams).
+    Shared,
+}
+
+impl Relayed {
+    fn release(&self, node: &NodeHost) {
+        match self.hold {
+            Hold::Busy => self.proc.busy.store(false, Ordering::SeqCst),
+            Hold::Shared => {
+                self.proc.calls.fetch_sub(1, Ordering::SeqCst);
+                self.proc.feeds.lock().unwrap().remove(&self.call);
+            }
+        }
+        node.notify.notify_waiters();
+    }
+}
 
 /// The connection to the coordinator. While the coordinator is down, calls wait for the
 /// node runtime to reconnect instead of failing: leased work goes on, and lease clocks
@@ -371,6 +411,7 @@ impl NodeHost {
             notify: Notify::new(),
             overlay,
             relayed: Mutex::default(),
+            peer_feeds: PeerFeeds::default(),
             announcers: Mutex::default(),
             memory: fg_core::Budget::new(buffers(opts.resources.memory_bytes, 0) as usize),
             slice,
@@ -607,6 +648,24 @@ impl NodeHost {
         Ok(p)
     }
 
+    /// Start this machine's share of a job's workers.
+    async fn start_share(self: &Arc<Self>, job: &Arc<JobState>, pn: &ProjectNode) -> Result<()> {
+        for p in job.placement().iter().filter(|p| p.node == self.id) {
+            let spec = job
+                .specs
+                .iter()
+                .find(|s| s.name == p.worker)
+                .cloned()
+                .ok_or_else(|| {
+                    Error::Planning(format!("placement names unknown worker {}", p.worker))
+                })?;
+            self.ensure_workers(&job.project, &spec, p.count, pn, job.plan.code.as_ref())
+                .await?;
+        }
+        self.assign_all(job).await;
+        Ok(())
+    }
+
     async fn lease(self: Arc<Self>, lease: Leased, plan: JobPlan) -> Result<()> {
         let Leased {
             project,
@@ -620,9 +679,12 @@ impl NodeHost {
         } = lease;
         let store = (store, credentials);
         let job_id = plan.job_id.clone();
-        if let Some(j) = self.jobs.lock().unwrap().get(&job_id) {
+        let running = self.jobs.lock().unwrap().get(&job_id).cloned();
+        if let Some(j) = running {
             j.generation.store(generation, Ordering::SeqCst);
-            return Ok(());
+            *j.placement.lock().unwrap() = placement.clone();
+            let pn = self.project(&project, store, &catalog).await?;
+            return self.start_share(&j, &pn).await;
         }
         let specs = worker_specs(&plan);
         if let Some(policy) = &self.opts.policy {
@@ -649,7 +711,7 @@ impl NodeHost {
             project: project.clone(),
             plan: plan.clone(),
             generation: AtomicU64::new(generation),
-            placement: placement.clone(),
+            placement: Mutex::new(placement.clone()),
             specs: specs.clone(),
             cancelled: AtomicBool::new(false),
         });
@@ -658,19 +720,7 @@ impl NodeHost {
             .unwrap()
             .insert(job_id.clone(), job.clone());
 
-        // Start this machine's share of the job's workers.
-        for p in placement.iter().filter(|p| p.node == self.id) {
-            let spec = specs
-                .iter()
-                .find(|s| s.name == p.worker)
-                .cloned()
-                .ok_or_else(|| {
-                    Error::Planning(format!("placement names unknown worker {}", p.worker))
-                })?;
-            self.ensure_workers(&project, &spec, p.count, &pn, plan.code.as_ref())
-                .await?;
-        }
-        self.assign_all(&job).await;
+        self.start_share(&job, &pn).await?;
 
         if home != self.id {
             return Ok(());
@@ -1394,27 +1444,9 @@ impl NodeHost {
                 let (peer, seq, call, param, pass, from) =
                     (peer.clone(), *seq, *call, param.clone(), *pass, *from);
                 tokio::spawn(async move {
-                    let reply = match feed {
-                        None => Err(Error::NotFound(format!("stream of call {call}"))),
-                        Some(f) => f.read(&param, pass, from).await,
-                    };
-                    let frame = match reply {
-                        Ok(rows) => Frame {
-                            message: Message::Rows {
-                                seq,
-                                call,
-                                param,
-                                end: rows.is_none(),
-                            },
-                            body: rows,
-                        },
-                        Err(e) => Frame::new(Message::Error {
-                            seq,
-                            kind: e.kind().into(),
-                            message: e.text(),
-                        }),
-                    };
-                    let _ = peer.send(frame).await;
+                    let _ = peer
+                        .send(rows_reply(feed, seq, call, param, pass, from).await)
+                        .await;
                 });
             } else if let Message::Request { seq, method, args } = &frame.message {
                 let r = self.worker_request(&proc, method, args).await;
@@ -1520,7 +1552,7 @@ impl NodeHost {
                 let p = jobs
                     .values()
                     .filter(|j| j.project == project)
-                    .flat_map(|j| j.placement.iter())
+                    .flat_map(|j| j.placement())
                     .find(|p| p.host == host && p.addr.is_some())?;
                 Some((p.node.clone(), p.addr.clone()?))
             })
@@ -1579,7 +1611,30 @@ impl NodeHost {
             Some(tls),
         )
         .await?;
-        let (peer, _incoming) = Peer::start(conn, h);
+        let (peer, mut incoming) = Peer::start(conn, h);
+        // The peer reads stream parameters of the calls this node runs on its processes.
+        let (feeds, answer, node_id) = (self.peer_feeds.clone(), peer.clone(), node.to_string());
+        tokio::spawn(async move {
+            while let Some(f) = incoming.recv().await {
+                if let Message::Read {
+                    seq,
+                    call,
+                    param,
+                    pass,
+                    from,
+                    ..
+                } = f.message
+                {
+                    let feed = feeds.lock().unwrap().get(&(node_id.clone(), call)).cloned();
+                    let answer = answer.clone();
+                    tokio::spawn(async move {
+                        let _ = answer
+                            .send(rows_reply(feed, seq, call, param, pass, from).await)
+                            .await;
+                    });
+                }
+            }
+        });
         peers.insert(node.to_string(), peer.clone());
         Ok(peer)
     }
@@ -1636,7 +1691,7 @@ impl NodeHost {
                 let r = if let Message::Fetch { hash, .. } = &frame.message {
                     me.serve_blob(seq, hash, &serves).await
                 } else if allowed {
-                    me.relay(&from, frame).await
+                    me.relay(&from, &peer, frame).await
                 } else {
                     Err(Error::PermissionDenied(format!(
                         "peer {from} does not serve this job's project"
@@ -1682,103 +1737,146 @@ impl NodeHost {
         ))
     }
 
-    /// Run a peer's `Batch` / `Read` on a local process; the reply keeps the peer's seq.
-    async fn relay(&self, from: &str, frame: Frame) -> Result<Frame> {
-        let (job, op, mode, peer_seq, read, process) = match &frame.message {
+    /// Run a peer's `Batch` / `Read` on a local process, or stop a call it relayed here
+    /// (`Request` `abort`); the reply keeps the peer's seq. `back` is the connection the
+    /// frame came on: a relayed call reads its stream parameters over it.
+    async fn relay(&self, from: &str, back: &Arc<Peer>, frame: Frame) -> Result<Frame> {
+        let peer_seq = frame.message.request_seq().unwrap_or(0);
+        let (mut reply, project) = match &frame.message {
+            Message::Request { method, args, .. } if method == "abort" => {
+                let call = args["call"].as_u64().unwrap_or_default();
+                let r = self
+                    .relayed
+                    .lock()
+                    .unwrap()
+                    .remove(&(from.to_string(), call));
+                if let Some(r) = r {
+                    kill(r.proc.pid.load(Ordering::SeqCst));
+                    r.release(self);
+                }
+                return Ok(Frame::new(Message::Reply {
+                    seq: peer_seq,
+                    value: Value::Null,
+                }));
+            }
+            Message::Read { call, max_rows, .. } => {
+                let (call, closing) = (*call, *max_rows == 0);
+                let r = self
+                    .relayed
+                    .lock()
+                    .unwrap()
+                    .get(&(from.to_string(), call))
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound(format!("relayed call {call}")))?;
+                let mut f = frame;
+                if let Message::Read { call, seq, .. } = &mut f.message {
+                    *call = r.call;
+                    *seq = r.proc.connected().map(|p| p.seq()).unwrap_or(0);
+                }
+                let out = crate::pool::exec_on(&r.proc, f).await;
+                let ends = matches!(&out, Ok(f) if matches!(f.message, Message::Return { .. }));
+                if closing || ends || out.is_err() {
+                    self.relayed
+                        .lock()
+                        .unwrap()
+                        .remove(&(from.to_string(), call));
+                    r.release(self);
+                }
+                (out?, r.proc.project.clone())
+            }
             Message::Batch {
-                seq,
                 job,
                 op,
                 mode,
                 process,
                 ..
-            } => (
-                Some(job.clone()),
-                Some(op.clone()),
-                Some(*mode),
-                *seq,
-                None,
-                *process,
-            ),
-            Message::Read { seq, call, .. } => (None, None, None, *seq, Some(*call), None),
+            } => {
+                let (op, mode, process) = (op.clone(), *mode, *process);
+                let job = self
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .get(job)
+                    .cloned()
+                    .ok_or_else(|| Error::NotFound("relayed job".into()))?;
+                let (proc, hold) = match (mode, process) {
+                    (fg_protocol::BatchMode::Stream, Some(k)) => {
+                        let worker = job
+                            .workers_of(&op)
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| Error::Planning(format!("no worker serves {op}")))?;
+                        let p =
+                            crate::pool::acquire_local_shared(self, &job, &op, &worker, k).await?;
+                        (p, Hold::Shared)
+                    }
+                    (_, Some(k)) => {
+                        let worker = job
+                            .specs
+                            .iter()
+                            .find(|w| w.fused && w.ops.contains(&op))
+                            .map(|w| w.name.clone())
+                            .ok_or_else(|| {
+                                Error::Planning(format!("no fused worker serves {op}"))
+                            })?;
+                        let p =
+                            crate::pool::acquire_local_index(self, &job, &op, &worker, k).await?;
+                        (p, Hold::Busy)
+                    }
+                    (_, None) => (
+                        crate::pool::acquire_local(self, &job, &op).await?,
+                        Hold::Busy,
+                    ),
+                };
+                let mut f = frame;
+                if let Message::Batch { seq, .. } = &mut f.message {
+                    *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
+                }
+                let local_seq = f.message.request_seq().unwrap_or(0);
+                let relayed = Relayed {
+                    proc: proc.clone(),
+                    call: local_seq,
+                    hold,
+                };
+                if mode == fg_protocol::BatchMode::Stream {
+                    proc.feeds.lock().unwrap().insert(
+                        local_seq,
+                        Arc::new(PeerFeed {
+                            peer: back.clone(),
+                            call: peer_seq,
+                        }),
+                    );
+                }
+                let mut r = crate::pool::exec_on(&proc, f).await;
+                // The reply crosses machines: GPU handles stay here, released by their producer.
+                if let Ok(reply) = &mut r
+                    && let Some(body) = &reply.body
+                {
+                    let (host_only, handles) = fg_protocol::split_handles(body);
+                    if !handles.is_empty() {
+                        for (h, _) in handles {
+                            crate::pool::send_discard(&proc, h).await;
+                        }
+                        reply.body = Some(host_only);
+                    }
+                }
+                let lives = matches!(
+                    mode,
+                    fg_protocol::BatchMode::Source | fg_protocol::BatchMode::Stream
+                );
+                if lives && r.is_ok() {
+                    self.relayed
+                        .lock()
+                        .unwrap()
+                        .insert((from.to_string(), peer_seq), relayed);
+                } else {
+                    relayed.release(self);
+                }
+                (r?, proc.project.clone())
+            }
             other => {
                 return Err(Error::Protocol(format!("peer sent {}", other.name())));
             }
-        };
-        let (mut reply, project) = if let Some(call) = read {
-            let (proc, local_call) = self
-                .relayed
-                .lock()
-                .unwrap()
-                .get(&(from.to_string(), call))
-                .cloned()
-                .ok_or_else(|| Error::NotFound(format!("relayed call {call}")))?;
-            let mut f = frame;
-            let closing = matches!(f.message, Message::Read { max_rows: 0, .. });
-            if let Message::Read { call, seq, .. } = &mut f.message {
-                *call = local_call;
-                *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
-            }
-            let r = crate::pool::exec_on(&proc, f).await;
-            let ends = matches!(&r, Ok(f) if matches!(f.message, Message::Return { .. }));
-            if closing || ends || r.is_err() {
-                self.relayed
-                    .lock()
-                    .unwrap()
-                    .remove(&(from.to_string(), call));
-                proc.busy.store(false, Ordering::SeqCst);
-                self.notify.notify_waiters();
-            }
-            (r?, proc.project.clone())
-        } else {
-            let job = self
-                .jobs
-                .lock()
-                .unwrap()
-                .get(job.as_deref().unwrap_or_default())
-                .cloned()
-                .ok_or_else(|| Error::NotFound("relayed job".into()))?;
-            let op = op.unwrap_or_default();
-            let proc = match process {
-                Some(k) => {
-                    let worker = job
-                        .specs
-                        .iter()
-                        .find(|w| w.fused && w.ops.contains(&op))
-                        .map(|w| w.name.clone())
-                        .ok_or_else(|| Error::Planning(format!("no fused worker serves {op}")))?;
-                    crate::pool::acquire_local_index(self, &job, &op, &worker, k).await?
-                }
-                None => crate::pool::acquire_local(self, &job, &op).await?,
-            };
-            let mut f = frame;
-            if let Message::Batch { seq, .. } = &mut f.message {
-                *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
-            }
-            let local_seq = f.message.request_seq().unwrap_or(0);
-            let mut r = crate::pool::exec_on(&proc, f).await;
-            // The reply crosses machines: GPU handles stay here, released by their producer.
-            if let Ok(reply) = &mut r
-                && let Some(body) = &reply.body
-            {
-                let (host_only, handles) = fg_protocol::split_handles(body);
-                if !handles.is_empty() {
-                    for (h, _) in handles {
-                        crate::pool::send_discard(&proc, h).await;
-                    }
-                    reply.body = Some(host_only);
-                }
-            }
-            if mode == Some(fg_protocol::BatchMode::Source) && r.is_ok() {
-                self.relayed
-                    .lock()
-                    .unwrap()
-                    .insert((from.to_string(), peer_seq), (proc.clone(), local_seq));
-            } else {
-                proc.busy.store(false, Ordering::SeqCst);
-                self.notify.notify_waiters();
-            }
-            (r?, proc.project.clone())
         };
         // The peer commits what this reply names: blobs made here are in the store first.
         self.project_of(&project)
@@ -1789,6 +1887,74 @@ impl NodeHost {
             .await?;
         set_reply_seq(&mut reply.message, peer_seq);
         Ok(reply)
+    }
+}
+
+/// The answer to a `Read` of a stream parameter: the next rows from `feed`.
+async fn rows_reply(
+    feed: Option<Arc<dyn StreamFeed>>,
+    seq: u64,
+    call: u64,
+    param: String,
+    pass: u64,
+    from: u64,
+) -> Frame {
+    let reply = match feed {
+        None => Err(Error::NotFound(format!("stream of call {call}"))),
+        Some(f) => f.read(&param, pass, from).await,
+    };
+    match reply {
+        Ok(rows) => Frame {
+            message: Message::Rows {
+                seq,
+                call,
+                param,
+                end: rows.is_none(),
+            },
+            body: rows,
+        },
+        Err(e) => Frame::new(Message::Error {
+            seq,
+            kind: e.kind().into(),
+            message: e.text(),
+        }),
+    }
+}
+
+/// Stream parameters of a call relayed from a peer: the worker's reads go back to the
+/// peer that runs the call's stage, over the connection the call came on.
+struct PeerFeed {
+    peer: Arc<Peer>,
+    call: u64,
+}
+
+impl StreamFeed for PeerFeed {
+    fn read(
+        &self,
+        param: &str,
+        pass: u64,
+        offset: u64,
+    ) -> futures::future::BoxFuture<'_, Result<Option<arrow_array::RecordBatch>>> {
+        let msg = Message::Read {
+            seq: self.peer.seq(),
+            call: self.call,
+            param: param.to_string(),
+            pass,
+            from: offset,
+            max_rows: 0,
+        };
+        Box::pin(async move {
+            let f = self.peer.request(Frame::new(msg)).await?;
+            match f.message {
+                Message::Rows { end: true, .. } => Ok(None),
+                Message::Rows { .. } => Ok(f.body),
+                Message::Error { kind, message, .. } => Err(Error::from_wire(&kind, &message)),
+                other => Err(Error::Protocol(format!(
+                    "expected Rows, got {}",
+                    other.name()
+                ))),
+            }
+        })
     }
 }
 

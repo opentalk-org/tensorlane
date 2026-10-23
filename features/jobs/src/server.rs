@@ -136,6 +136,9 @@ struct JobEntry {
     /// A job run in partition leases (design §7); rebuilt when a restart re-leases it.
     #[serde(skip)]
     chunks: Option<Chunks>,
+    /// Nodes other than the home node that run its workers (not partition leases).
+    #[serde(skip)]
+    placed: Vec<String>,
 }
 
 /// The partition leases of a job: handed to node runtimes as they ask, moved off slow nodes
@@ -234,9 +237,10 @@ fn partitionable(plan: &JobPlan) -> bool {
     })
 }
 
-/// Ops whose calls run on processes of the job's home node: generator calls (sources,
-/// N→M, N→1, `by=`, DDP) and per-row calls with a stream parameter, directly or inside an
-/// `@fg.graph`.
+/// Ops whose calls the job's home node runs (it feeds their streams and commits their
+/// yields): generator calls (sources, N→M, N→1, `by=`, DDP) and per-row calls with a
+/// stream parameter, directly or inside an `@fg.graph`. A `by=` bucket or a DDP rank runs
+/// on its process wherever that is; other such calls run on the home node's processes.
 fn home_calls(plan: &JobPlan) -> std::collections::BTreeSet<String> {
     use fg_protocol::{NodeKind, Shape};
     let at_home = |id: &str| {
@@ -819,7 +823,7 @@ impl Server {
     async fn node_left(&self, node: &str) {
         self.nodes.lock().unwrap().remove(node);
         tracing::warn!(%node, "node left; re-leasing its jobs");
-        let affected: Vec<String> = {
+        let affected = {
             let mut jobs = self.jobs.lock().unwrap();
             // Partition leases of the lost node go back to the queue, under new generations
             // when they are handed out again.
@@ -834,14 +838,27 @@ impl Server {
                     }
                 }
             }
-            jobs.iter_mut()
+            let affected = jobs
+                .iter_mut()
                 .filter(|(_, j)| j.chunks.is_none() && j.home.as_deref() == Some(node))
                 .map(|(id, j)| {
                     j.home = None;
                     id.clone()
                 })
-                .collect()
+                .collect();
+            let replace: Vec<String> = jobs
+                .iter()
+                .filter(|(_, j)| j.home.is_some() && j.placed.iter().any(|n| n == node))
+                .map(|(id, _)| id.clone())
+                .collect();
+            (affected, replace)
         };
+        let (affected, replace): (Vec<String>, Vec<String>) = affected;
+        for id in replace {
+            if let Err(e) = self.place_again(&id).await {
+                tracing::warn!(job = %id, "placing workers again: {e}");
+            }
+        }
         if !affected.is_empty() {
             self.lease_waiting().await;
         }
@@ -895,7 +912,6 @@ impl Server {
         nodes: &[Arc<NodeEntry>],
     ) -> Result<Vec<Placement>> {
         let mut out = Vec::new();
-        let home_calls = home_calls(plan);
         for spec in worker_specs(plan) {
             // Each step runs only on a host whose policy accepts it (design §6).
             let accepting: Vec<&Arc<NodeEntry>> = nodes
@@ -967,16 +983,8 @@ impl Server {
                     limits.join(", ")
                 )));
             }
-            // The home node first, then the others in turn. Generator calls run on processes
-            // of the home node, so a worker serving one keeps them all there when its GPUs
-            // fit.
+            // The home node first, then the others in turn.
             fits.sort_by_key(|n| (n.id != home.id, n.id.clone()));
-            if spec.ops.iter().any(|o| home_calls.contains(o))
-                && fits[0].id == home.id
-                && home.resources.gpu >= spec.gpu * f64::from(spec.count)
-            {
-                fits.truncate(1);
-            }
             for i in 0..spec.count as usize {
                 let n = fits[i % fits.len()];
                 match out
@@ -1039,8 +1047,8 @@ impl Server {
             }
         }
         Err(Error::Planning(format!(
-            "no host can run the workers of {generators:?}: these calls run on the job's \
-             home node (generator calls across machines are not implemented)"
+            "no host holds a process of every worker of {generators:?}: calls of these ops \
+             without by= or DDP ranks run on the job's home node"
         )))
     }
 
@@ -1061,7 +1069,6 @@ impl Server {
                 .await;
         }
         let (home, placement) = self.plan_placement(&project, &plan)?;
-        let credentials = host.store.dataset_options().await?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
             j.redone |= j.generation != 0;
@@ -1069,8 +1076,35 @@ impl Server {
             j.generation = generation;
         }
         self.save()?;
+        self.send_lease(job_id, &project, &host, plan, &home, placement, generation)
+            .await?;
+        tracing::info!(job = %job_id, home = %home.id, generation, "leased");
+        Ok(())
+    }
+
+    /// Send a job's lease to its home node and to every node its placement names, workers
+    /// first, so the home node's first batches find them.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_lease(
+        &self,
+        job_id: &str,
+        project: &str,
+        host: &ProjectHost,
+        plan: JobPlan,
+        home: &NodeEntry,
+        placement: Vec<Placement>,
+        generation: u64,
+    ) -> Result<()> {
+        let credentials = host.store.dataset_options().await?;
+        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+            j.placed = placement
+                .iter()
+                .map(|p| p.node.clone())
+                .filter(|n| *n != home.id)
+                .collect();
+        }
         let lease = Message::Lease {
-            project: project.clone(),
+            project: project.to_string(),
             store: host.store.uri().to_string(),
             catalog: host.catalog_url.clone(),
             home: home.id.clone(),
@@ -1081,20 +1115,41 @@ impl Server {
             chunked: false,
         };
         let mut targets: Vec<String> = placement.iter().map(|p| p.node.clone()).collect();
-        targets.push(home.id.clone());
         targets.sort();
         targets.dedup();
         let nodes: Vec<Arc<NodeEntry>> = {
             let n = self.nodes.lock().unwrap();
             targets.iter().filter_map(|t| n.get(t).cloned()).collect()
         };
-        // Workers first, then the home node, so its first batches find them.
         for n in nodes.iter().filter(|n| n.id != home.id) {
             n.peer.send_message(lease.clone()).await?;
         }
-        home.peer.send_message(lease).await?;
-        tracing::info!(job = %job_id, home = %home.id, generation, "leased");
-        Ok(())
+        home.peer.send_message(lease).await
+    }
+
+    /// A machine running workers of a job whose home node is still up was lost: place the
+    /// job's workers again over the nodes up now, under the same generation. A `by=`
+    /// bucket or DDP group that ran there starts its next attempt on the new placement.
+    async fn place_again(&self, job_id: &str) -> Result<()> {
+        let (project, plan, home, generation) = {
+            let jobs = self.jobs.lock().unwrap();
+            let Some(j) = jobs.get(job_id) else {
+                return Ok(());
+            };
+            let Some(home) = j.home.clone() else {
+                return Ok(());
+            };
+            (j.project.clone(), j.plan.clone(), home, j.generation)
+        };
+        let host = self.project(&project).await?;
+        let nodes = self.ready_nodes(&project);
+        let Some(home) = nodes.iter().find(|n| n.id == home).cloned() else {
+            return Ok(());
+        };
+        let placement = self.place(&plan, &home, &nodes)?;
+        tracing::info!(job = %job_id, home = %home.id, "workers placed again");
+        self.send_lease(job_id, &project, &host, plan, &home, placement, generation)
+            .await
     }
 
     fn lease_time(&self) -> std::time::Duration {
@@ -1745,6 +1800,7 @@ impl Server {
                 home: None,
                 redone: false,
                 chunks: None,
+                placed: Vec::new(),
             },
         );
         if let Err(e) = self.lease(&id).await {

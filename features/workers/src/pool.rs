@@ -14,7 +14,7 @@ use fg_execution::{
     LogLine, RowError, RowsRequest, RowsResponse, SourceCall, StreamCall, StreamChunk, StreamFeed,
     StreamRequest, WorkerPool, YieldChunk,
 };
-use fg_protocol::{BatchMode, Frame, Message, Placement, StreamStart, WireError};
+use fg_protocol::{BatchMode, Frame, Message, Placement, RankPlace, StreamStart, WireError};
 use futures::future::BoxFuture;
 
 use crate::node::{JobState, NodeHost, Proc};
@@ -131,6 +131,30 @@ pub(crate) async fn acquire_local_index(
     }
 }
 
+/// Local process `index` of `worker` for a generator call relayed from a peer, once it is
+/// connected: generator calls share their process.
+pub(crate) async fn acquire_local_shared(
+    node: &NodeHost,
+    job: &JobState,
+    op: &str,
+    worker: &str,
+    index: u32,
+) -> Result<Arc<Proc>> {
+    let id = format!("{}/{worker}/{index}", job.project);
+    loop {
+        if job.cancelled.load(Ordering::SeqCst) {
+            return Err(Error::Cancelled);
+        }
+        let woken = node.notify.notified();
+        let p = node.procs.lock().unwrap().get(&id).cloned();
+        if let Some(p) = p.filter(|p| serves(job, p, op)) {
+            p.calls.fetch_add(1, Ordering::SeqCst);
+            return Ok(p);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+    }
+}
+
 /// Wait for an idle local process serving `op` (relayed batches run here).
 pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> Result<Arc<Proc>> {
     loop {
@@ -199,7 +223,7 @@ impl Inner {
         let mut inflight = self.remote_inflight.lock().unwrap();
         let best = self
             .job
-            .placement
+            .placement()
             .iter()
             .enumerate()
             .filter(|(_, p)| {
@@ -226,7 +250,7 @@ impl Inner {
             .find(|w| w.fused && w.ops.iter().any(|o| o == op))?;
         let n: u32 = self
             .job
-            .placement
+            .placement()
             .iter()
             .filter(|p| p.worker == spec.name)
             .map(|p| p.count)
@@ -239,7 +263,7 @@ impl Inner {
         let mut s = slot;
         for (i, p) in self
             .job
-            .placement
+            .placement()
             .iter()
             .enumerate()
             .filter(|(_, p)| p.worker == worker)
@@ -274,7 +298,7 @@ impl Inner {
                     let names = self.job.workers_of(op);
                     if !self
                         .job
-                        .placement
+                        .placement()
                         .iter()
                         .any(|p| p.node == self.node.id && names.contains(&p.worker))
                     {
@@ -307,14 +331,27 @@ impl Inner {
         }
     }
 
-    /// A process for a generator call: on this node, the one running the fewest calls (or
-    /// the process `target` names). Generator calls do not hold their process: a worker
-    /// runs each call in its own thread.
+    /// A process for a generator call: on this node, the one running the fewest calls, or
+    /// the process `target` names (on any node). Generator calls do not hold their process:
+    /// a worker runs each call in its own thread.
     async fn acquire_shared(&self, op: &str, target: &Target) -> Result<Exec> {
+        if let Target::Slot { worker, slot } = target {
+            let (i, p, k) = self
+                .slot_of(worker, *slot)
+                .ok_or_else(|| Error::Planning(format!("worker {worker} has no process {slot}")))?;
+            if p.node != self.node.id {
+                *self.remote_inflight.lock().unwrap().entry(i).or_default() += 1;
+                return Ok(Exec::Remote {
+                    placement: p,
+                    slot: i,
+                    process: Some(k),
+                });
+            }
+        }
         let names = self.job.workers_of(op);
         if !self
             .job
-            .placement
+            .placement()
             .iter()
             .any(|p| p.node == self.node.id && names.contains(&p.worker))
         {
@@ -397,9 +434,6 @@ impl Inner {
                 let logs = std::mem::take(&mut *p.logs.lock().unwrap());
                 Ok((f, logs))
             }
-            Exec::Remote { .. } if feed.is_some() => Err(Error::Worker(
-                "calls that read streams run on workers of the job's home node".into(),
-            )),
             Exec::Remote {
                 placement, process, ..
             } => {
@@ -411,12 +445,24 @@ impl Inner {
                     )
                     .await?;
                 let mut msg = msg;
-                set_seq(&mut msg, peer.seq());
+                let seq = peer.seq();
+                set_seq(&mut msg, seq);
                 if let Message::Batch { process: p, .. } = &mut msg {
                     *p = *process;
                 }
-                let f = peer.request(Frame { message: msg, body }).await?;
-                Ok((f, vec![]))
+                let key = (placement.node.clone(), seq);
+                if let Some(f) = feed {
+                    self.node
+                        .peer_feeds
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), f.clone());
+                }
+                let r = peer.request(Frame { message: msg, body }).await;
+                if feed.is_some() && r.is_err() {
+                    self.node.peer_feeds.lock().unwrap().remove(&key);
+                }
+                Ok((r?, vec![]))
             }
         }
     }
@@ -844,6 +890,7 @@ impl WorkerPool for JobPool {
                         .collect(),
                     rank: req.rank,
                     ranks: req.ranks,
+                    group: this.rank_place(&req, &target),
                 }),
                 feed: true,
             };
@@ -885,6 +932,33 @@ impl WorkerPool for JobPool {
 }
 
 impl Inner {
+    /// A DDP rank's place: rank 0's host (from its node's announced address) and the
+    /// rank's index among the group's processes on its machine.
+    fn rank_place(&self, req: &StreamRequest, target: &Target) -> Option<RankPlace> {
+        let Target::Slot { worker, slot } = target else {
+            return None;
+        };
+        if req.ranks < 2 {
+            return None;
+        }
+        let (_, lead, _) = self.slot_of(worker, 0)?;
+        let (_, mine, local_rank) = self.slot_of(worker, *slot)?;
+        let master = lead
+            .addr
+            .as_deref()
+            .and_then(|a| fg_transport::Address::parse(a).ok())
+            .and_then(|a| match a {
+                fg_transport::Address::Tcp { host, .. } => Some(host),
+                fg_transport::Address::Unix(_) => None,
+            })
+            .unwrap_or_else(|| "127.0.0.1".into());
+        Some(RankPlace {
+            master,
+            local_rank,
+            local_ranks: mine.count.min(req.ranks),
+        })
+    }
+
     /// Where a call that reads streams runs: DDP rank `r` and `by=` partition `p` on
     /// process `r` / `p` of the op's worker, other calls on any process of this node.
     fn stream_target(&self, req: &StreamRequest) -> Result<Target> {
@@ -902,7 +976,7 @@ impl Inner {
             .ok_or_else(|| Error::Planning(format!("no worker serves op {:?}", req.op)))?;
         let total: u32 = self
             .job
-            .placement
+            .placement()
             .iter()
             .filter(|p| p.worker == worker)
             .map(|p| p.count)
@@ -953,6 +1027,22 @@ fn stream_body(req: &StreamRequest) -> Result<RecordBatch> {
         .map_err(|e| Error::Protocol(e.to_string()))
 }
 
+/// Drop the stream feed of `call` once it ended.
+fn forget_feed(pool: &Inner, e: &Exec, call: u64) {
+    match e {
+        Exec::Shared(p) | Exec::Local(p) => {
+            p.feeds.lock().unwrap().remove(&call);
+        }
+        Exec::Remote { placement, .. } => {
+            pool.node
+                .peer_feeds
+                .lock()
+                .unwrap()
+                .remove(&(placement.node.clone(), call));
+        }
+    }
+}
+
 /// A call that reads streams, running on one process until it ends.
 struct Stream {
     pool: Arc<Inner>,
@@ -966,9 +1056,7 @@ struct Stream {
 impl Stream {
     fn end(&mut self) {
         if let Some(e) = self.exec.take() {
-            if let Exec::Shared(p) = &e {
-                p.feeds.lock().unwrap().remove(&self.call);
-            }
+            forget_feed(&self.pool, &e, self.call);
             self.pool.release(&e);
         }
     }
@@ -1048,10 +1136,18 @@ impl StreamCall for Stream {
             match &self.exec {
                 Some(Exec::Local(p) | Exec::Shared(p)) => {
                     crate::node::kill(p.pid.load(std::sync::atomic::Ordering::SeqCst));
-                    self.end();
                 }
-                _ => self.close().await,
+                Some(Exec::Remote { placement, .. }) => {
+                    let addr = placement.addr.clone().unwrap_or_default();
+                    if let Ok(peer) = self.pool.node.peer(&placement.node, &addr).await {
+                        let _ = peer
+                            .call("abort", serde_json::json!({"call": self.call}))
+                            .await;
+                    }
+                }
+                None => {}
             }
+            self.end();
         })
     }
 
@@ -1073,9 +1169,7 @@ impl StreamCall for Stream {
                     max_rows: 0,
                 };
                 let _ = pool.run(&exec, msg, None, None).await;
-                if let Exec::Shared(p) = &exec {
-                    p.feeds.lock().unwrap().remove(&call);
-                }
+                forget_feed(&pool, &exec, call);
                 pool.release(&exec);
             });
         })

@@ -28,6 +28,17 @@ pub struct StreamStart {
     pub starts: Vec<(String, u64, u64)>,
     pub rank: u32,
     pub ranks: u32,
+    /// Where the rank runs in its DDP group (with more than one rank).
+    pub group: Option<RankPlace>,
+}
+
+/// A DDP rank's place: the host of rank 0 (the rendezvous), and the rank's index and the
+/// group's process count on its own machine.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RankPlace {
+    pub master: String,
+    pub local_rank: u32,
+    pub local_ranks: u32,
 }
 
 /// One failed row (or call) after all its attempts, as reported in `Result` / `Yield`.

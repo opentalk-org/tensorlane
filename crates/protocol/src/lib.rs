@@ -18,4 +18,4 @@ pub use graph::{
     LoopPlan, NodeKind, NodeSpec, OpOptions, OpSpec, ParamSpec, RunRequest, Shape, TableSource,
     TableSpec, Target, WorkerSpec,
 };
-pub use message::{BatchMode, Message, Resources, StreamStart, WireError};
+pub use message::{BatchMode, Message, RankPlace, Resources, StreamStart, WireError};

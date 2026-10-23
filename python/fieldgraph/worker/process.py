@@ -362,13 +362,13 @@ def main() -> None:
                     st = m["stream"]
                     if st["ranks"] > 1:
                         # torch.distributed reads the real environment.
-                        os.environ.update(_rank_env(st["rank"], st["ranks"], st["call_id"]))
+                        os.environ.update(_rank_env(st["rank"], st["ranks"], st["call_id"], st["group"]))
                     feed = _LinkFeed(link, seq)
                     body = body.read_all().combine_chunks()
                     run = worker.start_stream(
                         job, node, op, st["call_id"], _part(body, "row"), _part(body, "values"),
                         _part(body, "resume"), [tuple(s) for s in st["starts"]], feed,
-                        st["rank"], st["ranks"],
+                        st["rank"], st["ranks"], st["group"],
                     )  # fmt: skip
                 else:
                     run = worker.start_source(job, node, op)

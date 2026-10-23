@@ -484,6 +484,7 @@ class InProcessWorker:
         feed: Any,
         rank: int,
         ranks: int,
+        group: dict | None = None,
     ) -> _StreamRun:
         node = self._node(node_id)
         kwargs = self._resolve(node.consts)
@@ -503,7 +504,7 @@ class InProcessWorker:
             kwargs[node.op._resume] = _record_value(
                 _one_batch(resume), self._blob_path, _element_type(node, node.op._resume)
             )
-        env = _rank_env(rank, ranks, call_id) if ranks > 1 else None
+        env = _rank_env(rank, ranks, call_id, group) if ranks > 1 else None
         return _StreamRun(self, node, kwargs, positions, env)
 
     def _row_streams(self, node: CallNode, feed: Any) -> dict[str, _Stream]:
@@ -725,14 +726,17 @@ def _yielded(row: dict[str, Any], annotated: Any = None) -> Any:
     return row.get("value")
 
 
-def _rank_env(rank: int, ranks: int, call_id: str) -> dict[str, str]:
+def _rank_env(rank: int, ranks: int, call_id: str, group: dict | None = None) -> dict[str, str]:
+    """`group`: where the rank runs on a cluster (rank 0's host, the rank's index on its
+    machine); without it every rank runs on this machine."""
     port = 20000 + int(call_id.removeprefix("call-")[:4], 16) % 20000
+    group = group or {"master": "127.0.0.1", "local_rank": rank, "local_ranks": ranks}
     return {
         "RANK": str(rank),
-        "LOCAL_RANK": str(rank),
+        "LOCAL_RANK": str(group["local_rank"]),
         "WORLD_SIZE": str(ranks),
-        "LOCAL_WORLD_SIZE": str(ranks),
-        "MASTER_ADDR": "127.0.0.1",
+        "LOCAL_WORLD_SIZE": str(group["local_ranks"]),
+        "MASTER_ADDR": group["master"],
         "MASTER_PORT": str(port),
     }
 
