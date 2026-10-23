@@ -1,6 +1,6 @@
 """Shared wire schemas; these could also be independently published.
 
-Domain types belong to this library, not to fieldgraph. Ordinary frozen dataclasses: their
+Domain types belong to this library, not to the framework that runs it. Ordinary frozen dataclasses: their
 fields become columns. Path fields are files; a graph runtime stores them as blobs and hands
 nodes local Paths again. A row read back from a table may arrive as a dict; `from_row`
 rebuilds the dataclass.

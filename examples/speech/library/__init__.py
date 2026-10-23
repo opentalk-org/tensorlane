@@ -1,4 +1,4 @@
-"""Ordinary Python speech functions and classes, independent of fieldgraph.
+"""Ordinary Python speech functions and classes, with no framework import.
 
 Call them directly with dataclasses, lists, iterables and Paths; pipeline.py wraps the same
 code with fg.op. Shapes follow docs/design.md 3.1: functions that return give one value per row,
