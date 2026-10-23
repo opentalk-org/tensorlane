@@ -208,6 +208,38 @@ def test_leases_longer_than_the_hand_off_time_still_end(tmp_path, monkeypatch, m
         c.close()
 
 
+def test_a_ddp_worker_dealt_over_nodes_keeps_its_ranks_on_the_home_node(tmp_path, monkeypatch, module, counter):
+    # Generator calls run on the home node's processes: a group with a rank elsewhere
+    # never started.
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        c.node("b")
+        m = module(
+            f"""
+            import json, os
+            from typing import Iterable, Iterator
+
+            def ranked(rows: Iterable[dict]) -> Iterator[dict]:
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"rank": os.environ["RANK"], "host": os.environ["FG_HOST_ID"]}}) + "\\n")
+                yield {{"n": sum(1 for _ in rows)}}
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i)} for i in range(10)])
+        ranked = fg.op(m.ranked)
+        out = p.table("out", ranked(t))
+        p.worker("ddp", ops=[ranked], count=2, hosts="*")
+        job = p.run(out).wait(60)
+        assert job.status == "succeeded", job._error
+        assert rows(p, "SELECT n FROM out") == [{"n": 5}], "rank 0's yields: its half of the rows"
+        ranks = {e["rank"]: e["host"] for e in counter()}
+        assert sorted(ranks) == ["0", "1"] and len(set(ranks.values())) == 1, ranks
+    finally:
+        c.close()
+
+
 def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path, FG_HANDOFF_MS="1500", FG_COMMIT_INTERVAL_MS="200")
     try:
@@ -675,6 +707,11 @@ def test_sim_a_follow_job_survives_a_coordinator_restart(sim, module, counter):
 
 
 @pytest.mark.sim
+@pytest.mark.xfail(
+    strict=True,
+    reason="generator calls run on the home node's processes only (docs/features/workers.md, "
+    "Not implemented): both ranks run on one machine, with MASTER_ADDR 127.0.0.1",
+)
 def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
     m = module(
         f"""
@@ -707,4 +744,4 @@ def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
     ranks = {e["rank"]: e for e in counter()}
     assert sorted(ranks) == [0, 1] and {e["host"] for e in ranks.values()} == {"m1", "m2"}
     assert all(e["sum"] == 1.0 for e in ranks.values()), "gloo all_reduce of 0+1"
-    assert rows(p, "SELECT n FROM out") == [{"n": 20}]
+    assert rows(p, "SELECT n FROM out") == [{"n": 10}]

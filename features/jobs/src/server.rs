@@ -943,8 +943,21 @@ impl Server {
                     spec.name, spec.memory
                 )));
             }
-            // The home node first, then the others in turn.
+            // The home node first, then the others in turn. Generator calls run on processes
+            // of the home node, so a worker serving one keeps them all there when its GPUs
+            // fit.
             fits.sort_by_key(|n| (n.id != home.id, n.id.clone()));
+            let generator = plan
+                .graph
+                .ops
+                .iter()
+                .any(|o| o.is_generator && spec.ops.contains(&o.name));
+            if generator
+                && fits[0].id == home.id
+                && home.resources.gpu >= spec.gpu * f64::from(spec.count)
+            {
+                fits.truncate(1);
+            }
             for i in 0..spec.count as usize {
                 let n = fits[i % fits.len()];
                 match out
@@ -998,7 +1011,6 @@ impl Server {
             .filter(|o| o.is_generator)
             .map(|o| o.name.as_str())
             .collect();
-        let mut first = None;
         for home in homes {
             let placement = self.place(plan, home, &nodes)?;
             let holds = |op: &str| {
@@ -1012,9 +1024,11 @@ impl Server {
             if generators.iter().all(|g| holds(g)) {
                 return Ok((home.clone(), placement));
             }
-            first.get_or_insert((home.clone(), placement));
         }
-        Ok(first.expect("at least one node"))
+        Err(Error::Planning(format!(
+            "no host can run the workers of {generators:?}: these calls run on the job's \
+             home node (generator calls across machines are not implemented)"
+        )))
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
