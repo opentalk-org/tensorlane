@@ -559,7 +559,9 @@ class InProcessWorker:
 
     # ── sources ─────────────────────────────────────────────────────────────
 
-    def start_source(self, job: str, node_id: str, op: str, resume: pa.RecordBatchReader | None = None) -> _SourceRun:
+    def start_source(
+        self, job: str, node_id: str, op: str, resume: pa.RecordBatchReader | None = None
+    ) -> _SourceRun:
         node = self._node(node_id)
         value = None
         if resume is not None:
@@ -971,7 +973,9 @@ class _Stream:
                 rows = cols["value"]
             elif self.yields and "type" in cols:
                 names = list(cols)
-                rows = [_yielded({k: cols[k][i] for k in names}, self.yield_type) for i in range(batch.num_rows)]
+                rows = [
+                    _yielded({k: cols[k][i] for k in names}, self.yield_type) for i in range(batch.num_rows)
+                ]
             else:
                 names = list(cols)
                 rows = [

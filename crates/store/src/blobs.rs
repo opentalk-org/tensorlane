@@ -840,7 +840,7 @@ mod tests {
                 .map(|e| e.unwrap().metadata().unwrap().len())
                 .sum()
         };
-        let mut hashes = Vec::new();
+        let mut hashes: Vec<String> = Vec::new();
         for i in 0..10u8 {
             if i == 5 {
                 // Read blob 2 of the cached 2, 3, 4: blob 3 is the least recently used now.
