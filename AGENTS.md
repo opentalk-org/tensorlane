@@ -27,7 +27,10 @@ with its state. Blobs are packed into `store/blobs.lance`, one fragment per comm
 Scale-out is measured on up to 4 simulated machines on one 6-core host (network, mount and
 UTS namespaces with shaped links, `benches/cluster_sim.py`); never on separate hardware,
 and never at 10–100 machines. `by=` buckets and DDP ranks run on processes of every node;
-the home node runs their stage, feeds their streams and commits their yields. The layout below is
+the home node runs their stage, feeds their streams and commits their yields. A job's 1→1
+ops can run in partition leases that push their rows to the home node's streaming calls and
+views before they commit; client queries, uploads and downloads run on a node runtime the
+coordinator picks. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

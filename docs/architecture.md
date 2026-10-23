@@ -43,14 +43,25 @@ and writes a table or a column of one. The shape of a Python node comes from its
 ## 2. Processes
 
 Every box is a process that speaks FGP, the fieldgraph protocol (section 6). The
-coordinator handles control only and never sees row data.
+coordinator handles control only and never sees row data: a client's queries, uploads and
+downloads go to a node runtime the coordinator picks.
+
+```
+┌──────────────┐  plans, status, data_node   ┌──────────────┐
+│ client       ├────────────────────────────>│ coordinator  │
+│              │                             └──────┬───────┘
+│              │                                    │ check_ticket
+│              │  queries, uploads, blobs    ┌──────┴───────┐
+│              ├────────────────────────────>│ node runtime │
+└──────────────┘  (one-time ticket)          └──────────────┘
+```
 
 ```
  ┌───────────────────────┐   ┌───────────────────────┐
  │ client (Python)       │   │ client (`fg sql`)     │
  │ p.run / p.sql / p.get │   │                       │
  └───────────┬───────────┘   └───────────┬───────────┘
-             │ plans, queries            │
+             │ plans, status             │
              v                           v
  ┌─────────────────────────────────────────────────────┐        ┌─────────────────────────┐
  │ coordinator (Rust)                                  │        │ catalog                 │

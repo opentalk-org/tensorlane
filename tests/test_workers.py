@@ -1361,6 +1361,96 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
         c.close()
 
 
+class CountingProxy:
+    """An HTTP proxy in front of the S3 server that records each request it forwards
+    (method, path): the object-store requests of the one process pointed at it."""
+
+    def __init__(self, upstream: str):
+        import http.client
+        import http.server
+        import threading
+        import urllib.parse
+
+        up = urllib.parse.urlsplit(upstream)
+        seen = self.requests = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def forward(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append((self.command, urllib.parse.urlsplit(self.path).path))
+                conn = http.client.HTTPConnection(up.hostname, up.port, timeout=60)
+                headers = {k: v for k, v in self.headers.items() if k.lower() != "connection"}
+                conn.request(self.command, self.path, body=body, headers=headers)
+                r = conn.getresponse()
+                data = r.read()
+                self.send_response(r.status)
+                for k, v in r.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                conn.close()
+
+            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = forward
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def data_reads(self):
+        """Reads of row or blob bytes: table, cache and system data files, and blobs.lance.
+        Manifests and transaction files are metadata."""
+        return [
+            (m, path)
+            for m, path in self.requests
+            if m in ("GET", "HEAD") and ("/data/" in path or "/blobs.lance/" in path)
+        ]
+
+
+def test_the_coordinator_reads_no_table_or_blob_bytes(tmp_path, monkeypatch, module, s3_store):
+    """Uploads, `p.sql` and `p.get` run on a node runtime; the coordinator, whose object
+    store is behind a counting proxy, reads none of their bytes."""
+    direct = os.environ["AWS_ENDPOINT_URL"]
+    proxy = CountingProxy(direct)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        c.node("a", AWS_ENDPOINT_URL=direct)
+        m = module(
+            """
+            from typing import Iterable
+
+            def total(rows: Iterable[dict]) -> int:
+                return sum(r["x"] for r in rows)
+            """
+        )
+        p = c.project(monkeypatch)
+        p.table("warm", [{"id": "0", "x": 0}])
+        data = os.urandom(1 << 16)
+        (tmp_path / "f.bin").write_bytes(data)
+        proxy.requests.clear()
+        files = p.table("files", [{"id": "a", "f": tmp_path / "f.bin", "x": 1}])
+        h = rows(p, "SELECT f FROM files")[0]["f"]
+        assert p.get(h).read_bytes() == data
+        assert p.get(files.f)[0].read_bytes() == data
+        assert proxy.data_reads() == [], proxy.data_reads()
+        assert any(path.endswith(".manifest") for _, path in proxy.requests), "the proxy saw the coordinator"
+        total = fg.op(m.total)(files)
+        assert p.run(total).wait(120).status == "succeeded"
+        proxy.requests.clear()
+        assert p.get(total) == 1
+        assert proxy.data_reads() == [], proxy.data_reads()
+    finally:
+        c.close()
+
+
 def test_a_node_runs_workers_within_its_memory_limit_and_says_why_one_waits(
     cluster, monkeypatch, module, counter, tmp_path
 ):

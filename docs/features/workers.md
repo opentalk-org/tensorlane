@@ -31,8 +31,18 @@ reaches a worker, and what the deployment modes do. The semantics are in
 
 - Workers connect only to their node runtime's Unix socket. They never connect to the
   coordinator; blobs, secrets and log lines go through the node.
-- A job runs on one node runtime, its home node. Batches for ops whose workers are placed
-  on other machines go to that machine's node runtime, which relays them to its workers.
+- A job runs on one node runtime, its home node, unless it splits by partition
+  ([partitions.md](partitions.md)). Batches for ops whose workers are placed on other
+  machines go to that machine's node runtime, which relays them to its workers.
+- A client's data goes to a node runtime too, never through the coordinator: `p.sql`,
+  `fg sql`, uploads (`p.table` and `append` with file values, the code bundle) and `p.get`
+  of files and values. The client asks the coordinator for a data node (`data_node`: the
+  project's ready nodes in turn, each with a one-time ticket good for 60 s) and dials its
+  data port with TLS, the ticket in its `Hello` instead of a certificate. The node checks
+  the ticket with the coordinator (`check_ticket`), which answers with the project's store
+  and catalog. Uploads wait in the node's disk cache until the client asks it to `settle`
+  them, which it does before the table write or `p.run` that names them. The coordinator
+  answers a client's `Fetch` with `PermissionDenied`.
 
 ## Settings
 
@@ -226,9 +236,12 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   calls and per-row calls with a stream parameter): it feeds the stream parameters and
   commits the yields through its own commit log.
 - DDP rank `r` of a call runs on process `r` of the op's worker, and `by=` bucket `b` on
-  process `b mod count`, counted over the worker's placements on every node. Other such
-  calls run on processes of the home node. A worker with fewer processes than ranks or
-  partitions is a planning error.
+  process `b mod count`, counted over the worker's placements on every node. Other
+  generator calls run on a process of the home node, or, when the op's worker has none
+  there, on a process of another node it is placed on (the placement running the fewest
+  of the job's calls, its processes in turn). Per-row calls with a stream parameter run on
+  the home node only. A worker with fewer processes than ranks or partitions is a
+  planning error.
 - A call on a process of another node goes to that node as a `Batch`, which it relays to
   its worker. The worker's `Read`s of stream parameters go back to the home node over
   the same connection, and its `Yield`s come back as replies. Stream rows and yields
