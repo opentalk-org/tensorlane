@@ -12,7 +12,7 @@ import uuid
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, Cluster, Proc, free_port, progress, rows, wait_for
+from conftest import FG, Cluster, Proc, free_port, progress, rows, stored_blobs, wait_for
 
 
 @pytest.fixture
@@ -1049,8 +1049,14 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
         assert fetched(b.lines, "blob from the peer that announced it") == set(hashes)
         assert not fetched(b.lines, "blob from the object store"), "nothing from the store"
         # Each commit waited for its blobs: all six are in the object store now.
-        keys = s3_store.list_objects_v2(Bucket="fgblobs", Prefix="root/")["Contents"]
-        assert all(any(k["Key"].endswith(f"/blobs/{h}") for k in keys) for h in hashes)
+        s3 = {
+            "aws_endpoint": os.environ["AWS_ENDPOINT_URL"],
+            "aws_access_key_id": "fg",
+            "aws_secret_access_key": "fg",
+            "aws_region": "us-east-1",
+            "allow_http": "true",
+        }
+        assert set(hashes) <= stored_blobs(p._runtime.store_uri, **s3)
 
         # Node a is gone (a fresh machine takes its label) and node b's copies are evicted:
         # b reads them from the store.

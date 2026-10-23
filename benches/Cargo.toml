@@ -69,3 +69,7 @@ harness = false
 [[bench]]
 name = "handoff"
 harness = false
+
+[[bench]]
+name = "blobs"
+harness = false

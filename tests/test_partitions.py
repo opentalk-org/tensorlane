@@ -377,3 +377,44 @@ def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, mo
         assert ("fg.calls", "append") in kinds
     finally:
         c.close()
+
+
+def test_small_blobs_are_packed_one_fragment_per_commit(tmp_path, monkeypatch, module):
+    import lance
+
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        c.node("b")
+        m = module(
+            """
+            import pathlib, tempfile
+
+            def blob(x: int) -> pathlib.Path:
+                f = pathlib.Path(tempfile.mkdtemp()) / "b.bin"
+                f.write_bytes(x.to_bytes(8, "little") * 128)  # 1 KB, distinct per row
+                return f
+            """
+        )
+        p = c.project(monkeypatch)
+        n = 10_000
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(n)])
+        t["f"] = fg.op(m.blob)(t.x)
+        job = p.run(t.f).wait(600)
+        assert job.status == "succeeded", job._error
+        store = c.tmp / "store" / p.name
+        logs = len(list((store / "logs").rglob("*.fglog")))
+        packs = len(list((store / "blobs.lance" / "data").iterdir()))
+        assert 1 <= packs <= logs, f"{packs} packs for {logs} commit logs"
+        blobs = lance.dataset(str(store / "blobs.lance"))
+        got = {r["x"]: r["f"] for r in rows(p, "SELECT x, f FROM nums")}
+        hashes = {h.hex() for h in blobs.to_table(columns=["hash"]).column("hash").to_pylist()}
+        assert set(got.values()) <= hashes and len(hashes) == blobs.count_rows(), "each once"
+        # Every row's blob is fetchable by its hash, through the reading contract.
+        for x in (0, 1, 4321, n - 1):
+            h = got[x]
+            row = blobs.to_table(columns=["hash"], filter=f"hash = X'{h}'", with_row_address=True)
+            [b] = blobs.take_blobs("bytes", addresses=row["_rowaddr"].to_pylist())
+            assert b.read() == x.to_bytes(8, "little") * 128
+    finally:
+        c.close()

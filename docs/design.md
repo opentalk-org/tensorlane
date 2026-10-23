@@ -645,7 +645,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   background. About 10 object-store writes/s for 100 machines.
 - **Fencing.** Every log and commit carries its lease generation; the coordinator rejects
   stale ones, and readers find logs only through the coordinator.
-- **Blob packs.** Small blobs are packed into one file per commit and partition.
+- **Blob packs.** All blobs live in one Lance dataset, `store/blobs.lance`. Each commit
+  of a node writes the blobs it references as one fragment (one pack), so 10 000 files of
+  one commit are one object, not 10 000. A hash the store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Coordinator outage.** Lease clocks pause while it is down; logs are self-describing, so
   it can rebuild its records from them.
@@ -666,7 +668,7 @@ changes only how v1 is laid out across machines, never what a user sees.
 | Computed columns | Fragments aligned with their table's fragments: same rows, same order, so reading a table with its columns is a sequential scan |
 | Stored views | A filter over one input that keeps its `_id` and plain columns, read by no other node, whose rows form runs of at least 4096 input rows on average: one reference per run into the input at a fixed version (below). Every other stored view: its rows |
 | Versions | A commit number; unchanged fragments are shared |
-| Files (audio, checkpoints, large yielded state) | Content-addressed `store/blobs/<blake3>` plus node disk caches |
+| Files (audio, checkpoints, large yielded state) | Content-addressed rows of `store/blobs.lance`, one pack per commit, plus node disk caches |
 | Catalog | Postgres (SQLite when local) |
 | `fg.calls`, `fg.logs`, `fg.errors` | Lance tables; each distinct traceback stored once |
 | Secrets | Coordinator secret store (`fg secret set`) or worker environment |
@@ -684,12 +686,26 @@ frozen and versioned like the API:
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
 - System columns `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor` have fixed types;
   internal columns (cache keys) are named `__fg_*` and are ignored by readers.
-- Dataclasses are Arrow structs; file fields hold a blob hash, the bytes are at
-  `store/blobs/<hash>`.
+- Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
+  of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,
+  indexed), `bytes` (`large_binary` with Lance blob encoding) and `written`. A reader finds
+  the row by hash and reads that blob's byte range alone:
+
+  ```python
+  import lance
+
+  blobs = lance.dataset(f"{store}/blobs.lance")
+  row = blobs.to_table(columns=["hash"], filter=f"hash = X'{h}'", with_row_address=True)
+  [blob] = blobs.take_blobs("bytes", addresses=row["_rowaddr"].to_pylist())
+  data = blob.read()
+  ```
+
+  A blob's hash may appear in two rows (two nodes storing it at once); both hold the same
+  bytes.
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
-- `store/_fieldgraph.json` names the contract and Lance format versions; changes are
-  additive.
+- `store/_fieldgraph.json` names the contract and Lance format versions. A change within
+  a contract version is additive; any other change bumps `contract`.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
   compacted versions.
 - A stored view of references has `fg.ref.table` in its schema metadata. Its rows are

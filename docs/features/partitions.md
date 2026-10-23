@@ -110,7 +110,6 @@ dial it again; see `docs/features/workers.md` ("Failures").
 
 ## Not implemented
 
-- Blob packs.
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
   Rows new to a job's tables are appended, but cells of a column over an existing table
   cost one patch per node per fragment (`benches/README.md`, "Scale-out on one machine").

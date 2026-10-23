@@ -7,7 +7,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, progress, rows
+from conftest import fg_cli, progress, rows, stored_blobs
 
 CODE = """
 SCALE = {scale}
@@ -354,8 +354,7 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
                 .to_pylist()
             )
             assert "gone" not in ids, f"{path.name} version {v['version']}"
-    blobs = {f.name for f in (store / "blobs").iterdir()}
-    assert len(blobs) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
+    assert len(stored_blobs(store)) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
 
 
 def file_size(f: pathlib.Path) -> int:

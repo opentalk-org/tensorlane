@@ -100,6 +100,17 @@ def free_port():
         return sock.getsockname()[1]
 
 
+def stored_blobs(store, **storage_options):
+    """Hex hashes of the blobs in a store's `blobs.lance` (the reading contract, design 8)."""
+    import lance
+
+    try:
+        ds = lance.dataset(f"{store}/blobs.lance", storage_options=storage_options or None)
+    except (FileNotFoundError, ValueError):
+        return set()
+    return {h.hex() for h in ds.to_table(columns=["hash"]).column("hash").to_pylist()}
+
+
 def wait_for(cond, timeout=60.0, what="condition"):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

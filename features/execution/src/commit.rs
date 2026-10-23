@@ -184,6 +184,8 @@ async fn apply(
         ctx.system.flush().await?;
         return Ok(rows);
     }
+    // A commit is durable only after every blob it references is in the store (§7).
+    ctx.tables.store().blobs().settle().await?;
     let applied =
         fg_partitions::apply(&ctx.tables, table, writes, fg_partitions::Rows::MayExist).await?;
     if let Some(v) = applied.version

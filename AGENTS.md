@@ -23,8 +23,8 @@ TLS for nodes, the project boundary, host policies and client-owned stores
 leases across node runtimes, commits through per-machine commit logs that the coordinator
 fences by lease generation, and an empty catalog is rebuilt from those logs
 (`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
-with its state. Blob packs are not implemented, and scale-out is measured on one machine
-only. The layout below is
+with its state. Blobs are packed into `store/blobs.lance`, one fragment per commit.
+Scale-out is measured on one machine only. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 
@@ -35,7 +35,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 
 - `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging. No feature logic
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers
-- `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob upload and the disk cache
+- `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
 - `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)

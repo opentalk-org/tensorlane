@@ -1,108 +1,119 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use arrow::array::{
+    ArrayRef, AsArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray, RecordBatch,
+    RecordBatchIterator,
+};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use fg_core::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
-use object_store::path::Path as ObjectPath;
-use object_store::{ObjectStore, ObjectStoreExt};
-use tokio::io::AsyncWriteExt;
+use lance::Dataset;
+use lance::dataset::cleanup::CleanupPolicyBuilder;
+use lance::dataset::optimize::{CompactionOptions, compact_files};
+use lance::dataset::{WriteMode, WriteParams};
+use lance::index::DatasetIndexExt;
+use lance_index::IndexType;
+use lance_index::optimize::OptimizeOptions;
+use lance_index::scalar::ScalarIndexParams;
 
-/// Bytes of blobs being uploaded at once per process (design §7: "blobs waiting for upload
-/// are bounded, so a slow object store blocks the producer").
+use crate::credentials::Credentials;
+
+/// Bytes of blobs a process keeps waiting for their commit (design §7: "blobs waiting for
+/// upload are bounded, so a slow object store blocks the producer"): past it, a put writes
+/// the waiting blobs out before it returns.
 pub const UPLOAD_BYTES: usize = 256 << 20;
 
-/// Content-addressed files at `store/blobs/<blake3 hex>`. A blob is never written twice;
-/// on a local store the blob file itself is the path handed to workers (no copy).
+const HASH: &str = "hash";
+const BYTES: &str = "bytes";
+const WRITTEN: &str = "written";
+const HASH_INDEX: &str = "hash_idx";
+/// Lance's field metadata for a blob column: values stored apart, read by byte range.
+const BLOB_ENCODING: &str = "lance-encoding:blob";
+/// Hashes per `IN (...)` lookup.
+const LOOKUP: usize = 1000;
+/// Bytes of small blobs per write batch.
+const BATCH_BYTES: usize = 8 << 20;
+/// Unindexed rows that make a commit merge them into the hash index.
+const UNINDEXED_ROWS: u64 = 10_000;
+/// Unindexed packs that make a commit index them as a delta.
+const UNINDEXED_PACKS: u64 = 32;
+
+/// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
+/// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes only that blob's
+/// byte range) and `written`. Each `settle` writes the blobs waiting for it as one fragment,
+/// so a commit of a node is one pack, and a hash already stored is never written again.
 ///
-/// `put_file` and `put_bytes` return only once the blob is in the object store, so a
-/// commit referencing its hash is never durable before the blob. `put_file_later` returns
-/// once the blob is in this process's disk cache; its committer calls `settle` first. At most `UPLOAD_BYTES`
-/// are in flight; a producer past that waits for the store.
+/// Every blob passes through this process's disk cache: a worker on the same machine gets
+/// the cache file's path, and peers fetch from it (design §6). `put_file` and `put_bytes`
+/// return once the blob is in the store; `put_file_later` returns once it is cached, and its
+/// committer calls `settle` before the commit that names it.
 #[derive(Clone)]
 pub struct BlobStore {
-    objects: Arc<dyn ObjectStore>,
-    prefix: ObjectPath,
-    local: Option<PathBuf>,
+    uri: String,
+    credentials: Option<Arc<Credentials>>,
     cache: PathBuf,
-    /// One permit per KiB in flight.
-    uploads: Arc<tokio::sync::Semaphore>,
-    upload_kib: u32,
-    /// Uploads `put_file_later` started that no `settle` has waited for yet.
-    pending: Arc<tokio::sync::Mutex<tokio::task::JoinSet<Result<()>>>>,
+    /// Blobs cached and waiting for `settle`: hash → cache file.
+    pending: Arc<tokio::sync::Mutex<Pending>>,
+    /// One writer at a time per process.
+    writing: Arc<tokio::sync::Mutex<()>>,
+    /// The dataset as last opened; reopened when a lookup misses (another process wrote).
+    dataset: Arc<tokio::sync::Mutex<Option<Arc<Dataset>>>>,
+}
+
+#[derive(Default)]
+struct Pending {
+    blobs: Vec<(String, PathBuf)>,
+    hashes: HashSet<String>,
+    bytes: usize,
 }
 
 impl BlobStore {
-    pub(crate) fn new(
-        objects: Arc<dyn ObjectStore>,
-        prefix: ObjectPath,
-        local: Option<PathBuf>,
-        cache: PathBuf,
-    ) -> Self {
-        let upload_kib = (UPLOAD_BYTES >> 10) as u32;
+    pub(crate) fn new(uri: String, cache: PathBuf, credentials: Option<Arc<Credentials>>) -> Self {
         BlobStore {
-            objects,
-            prefix,
-            local,
+            uri,
+            credentials,
             cache,
-            uploads: Arc::new(tokio::sync::Semaphore::new(upload_kib as usize)),
-            upload_kib,
             pending: Default::default(),
+            writing: Default::default(),
+            dataset: Default::default(),
         }
     }
 
-    /// Wait until `bytes` more may be in flight; a blob larger than the bound waits for
-    /// all others and then goes alone.
-    async fn upload_permit(&self, bytes: usize) -> Result<tokio::sync::SemaphorePermit<'_>> {
-        let kib = (bytes.div_ceil(1024) as u32).clamp(1, self.upload_kib);
-        self.uploads.acquire_many(kib).await.map_err(Error::storage)
+    /// `store/blobs.lance`.
+    pub fn uri(&self) -> &str {
+        &self.uri
     }
 
-    /// Hash a file by content and store it. Returns the hex hash. The blob is durable when
-    /// this returns, so a commit referencing it may proceed.
+    /// Hash a file by content and store it. Returns the hex hash; the blob is durable.
     pub async fn put_file(&self, path: &Path) -> Result<String> {
-        let path = path.to_path_buf();
-        let hash = tokio::task::spawn_blocking(move || -> Result<(String, PathBuf)> {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update_mmap(&path)?;
-            Ok((hasher.finalize().to_hex().to_string(), path))
-        })
-        .await
-        .map_err(Error::storage)??;
-        let (hash, path) = hash;
-        if let Some(dir) = &self.local {
-            let dest = dir.join(&hash);
-            if !dest.exists() {
-                std::fs::create_dir_all(dir)?;
-                let tmp = temp_name(dir, &hash);
-                if std::fs::hard_link(&path, &tmp).is_err() {
-                    std::fs::copy(&path, &tmp)?;
-                }
-                std::fs::rename(&tmp, &dest)?;
-            }
-            return Ok(hash);
-        }
-        let key = self.prefix.clone().join(hash.as_str());
-        if self.objects.head(&key).await.is_err() {
-            let _permit = self
-                .upload_permit(std::fs::metadata(&path)?.len() as usize)
-                .await?;
-            let bytes = tokio::fs::read(&path).await?;
-            self.objects
-                .put(&key, bytes.into())
-                .await
-                .map_err(Error::storage)?;
-        }
+        let hash = self.put_file_later(path).await?;
+        self.settle().await?;
         Ok(hash)
     }
 
-    /// Hash a file and keep it in the disk cache, where peers can fetch it, and upload it in
-    /// the background. A commit referencing it is durable only after `settle`. Uploads in
-    /// flight are bounded as for `put_file`: past the bound this waits.
-    pub async fn put_file_later(&self, path: &Path) -> Result<String> {
-        if self.local.is_some() {
-            return self.put_file(path).await;
+    /// Store bytes (e.g. an encoded return value). Returns the hex hash; the blob is durable.
+    pub async fn put_bytes(&self, bytes: Vec<u8>) -> Result<String> {
+        let hash = self.put_bytes_later(bytes).await?;
+        self.settle().await?;
+        Ok(hash)
+    }
+
+    /// `put_file_later` for bytes in memory.
+    pub async fn put_bytes_later(&self, bytes: Vec<u8>) -> Result<String> {
+        let hash = blake3::hash(&bytes).to_hex().to_string();
+        if self.cached(&hash).is_none() {
+            self.cache_bytes(&hash, &bytes).await?;
         }
+        self.wait_for_commit(&hash, bytes.len()).await?;
+        Ok(hash)
+    }
+
+    /// Hash a file and keep it in the disk cache, where workers and peers read it; it is
+    /// written to the store by the next `settle`.
+    pub async fn put_file_later(&self, path: &Path) -> Result<String> {
         let src = path.to_path_buf();
         let hash = tokio::task::spawn_blocking(move || -> Result<String> {
             let mut hasher = blake3::Hasher::new();
@@ -114,173 +125,449 @@ impl BlobStore {
         let cached = self.cache.join(&hash);
         if !cached.exists() {
             std::fs::create_dir_all(&self.cache)?;
-            let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+            let tmp = temp_name(&self.cache, &hash);
             if std::fs::hard_link(path, &tmp).is_err() {
                 std::fs::copy(path, &tmp)?;
             }
             std::fs::rename(&tmp, &cached)?;
         }
-        let kib =
-            (std::fs::metadata(&cached)?.len().div_ceil(1024) as u32).clamp(1, self.upload_kib);
-        let permit = self
-            .uploads
-            .clone()
-            .acquire_many_owned(kib)
-            .await
-            .map_err(Error::storage)?;
-        let (objects, key) = (
-            self.objects.clone(),
-            self.prefix.clone().join(hash.as_str()),
-        );
-        self.pending.lock().await.spawn(async move {
-            let _permit = permit;
-            if objects.head(&key).await.is_err() {
-                let bytes = tokio::fs::read(&cached).await?;
-                objects
-                    .put(&key, bytes.into())
-                    .await
-                    .map_err(Error::storage)?;
-            }
-            Ok(())
-        });
+        self.wait_for_commit(&hash, std::fs::metadata(&cached)?.len() as usize)
+            .await?;
         Ok(hash)
     }
 
-    /// Wait until every blob `put_file_later` handed out is in the object store.
-    pub async fn settle(&self) -> Result<()> {
-        let mut uploads = self.pending.lock().await;
-        while let Some(r) = uploads.join_next().await {
-            r.map_err(Error::storage)??;
+    async fn wait_for_commit(&self, hash: &str, bytes: usize) -> Result<()> {
+        let over = {
+            let mut p = self.pending.lock().await;
+            if p.hashes.insert(hash.to_string()) {
+                p.blobs.push((hash.to_string(), self.cache.join(hash)));
+                p.bytes += bytes;
+            }
+            p.bytes > UPLOAD_BYTES
+        };
+        if over {
+            self.settle().await?;
         }
         Ok(())
+    }
+
+    /// Write every blob waiting for its commit, as one fragment, skipping hashes the store
+    /// already holds. They are durable when this returns; on an error they wait for the
+    /// next `settle`. Only `settle` removes pending blobs, under `writing`, so the ones it
+    /// read are still the first ones when it is done.
+    pub async fn settle(&self) -> Result<()> {
+        let _one = self.writing.lock().await;
+        // The blobs stay pending until written: `exists` and peers see them meanwhile.
+        let (blobs, bytes) = {
+            let p = self.pending.lock().await;
+            (p.blobs.clone(), p.bytes)
+        };
+        if blobs.is_empty() {
+            return Ok(());
+        }
+        self.write(&blobs).await?;
+        let mut guard = self.pending.lock().await;
+        let p = &mut *guard;
+        for (h, _) in p.blobs.drain(..blobs.len()) {
+            p.hashes.remove(&h);
+        }
+        p.bytes -= bytes.min(p.bytes);
+        Ok(())
+    }
+
+    async fn write(&self, blobs: &[(String, PathBuf)]) -> Result<()> {
+        let hashes: Vec<String> = blobs.iter().map(|(h, _)| h.clone()).collect();
+        let (stored, _) = self.lookup(&hashes, true).await?;
+        let new: Vec<(String, PathBuf)> = blobs
+            .iter()
+            .filter(|(h, _)| !stored.contains_key(h))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return Ok(());
+        }
+        let written = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros() as i64);
+        let mut exists = self.open(false).await?.is_some();
+        let mut ds = loop {
+            let schema = schema();
+            let batches = Batches {
+                schema: schema.clone(),
+                blobs: new.clone().into_iter(),
+                written,
+            };
+            let params = WriteParams {
+                mode: if exists {
+                    WriteMode::Append
+                } else {
+                    WriteMode::Create
+                },
+                // One commit, one fragment: a pack.
+                max_rows_per_file: usize::MAX,
+                max_bytes_per_file: usize::MAX,
+                store_params: self.store_params().await?,
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(batches, schema);
+            match Dataset::write(reader, self.uri.as_str(), Some(params)).await {
+                Ok(ds) => break ds,
+                // Another process created it first: append to it.
+                Err(_) if !exists && self.open(true).await?.is_some() => exists = true,
+                Err(e) => return Err(Error::storage(e)),
+            }
+        };
+        // The blobs are durable: a failed index update only slows later lookups.
+        if let Err(e) = self.index(&mut ds).await {
+            tracing::warn!("blob store hash index: {e}");
+        }
+        *self.dataset.lock().await = Some(Arc::new(ds));
+        Ok(())
+    }
+
+    /// Fold new fragments into the hash index: lookups then probe it instead of scanning.
+    async fn index(&self, ds: &mut Dataset) -> Result<()> {
+        let indexed = ds
+            .load_indices()
+            .await
+            .map_err(Error::storage)?
+            .iter()
+            .any(|i| i.name == HASH_INDEX);
+        if !indexed {
+            ds.create_index(
+                &[HASH],
+                IndexType::BTree,
+                Some(HASH_INDEX.to_string()),
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .map_err(Error::storage)?;
+            return Ok(());
+        }
+        let stats: serde_json::Value = serde_json::from_str(
+            &ds.index_statistics(HASH_INDEX)
+                .await
+                .map_err(Error::storage)?,
+        )
+        .map_err(Error::storage)?;
+        // A lookup scans every unindexed pack. Merging into the index costs a pass over it,
+        // so it waits until the unindexed rows are a quarter of the indexed ones (each row is
+        // merged O(1) times); before that, every `UNINDEXED_PACKS` packs get a delta index.
+        let unindexed = stats["num_unindexed_rows"].as_u64().unwrap_or(0);
+        let indexed = stats["num_indexed_rows"].as_u64().unwrap_or(0);
+        let packs = stats["num_unindexed_fragments"].as_u64().unwrap_or(0);
+        let options = if unindexed >= UNINDEXED_ROWS.max(indexed / 4) {
+            OptimizeOptions::default()
+        } else if packs >= UNINDEXED_PACKS {
+            OptimizeOptions::append()
+        } else {
+            return Ok(());
+        };
+        ds.optimize_indices(&options)
+            .await
+            .map_err(Error::storage)?;
+        Ok(())
+    }
+
+    /// Row addresses of the stored hashes among `hashes`, in the dataset version they were
+    /// found in.
+    async fn lookup(
+        &self,
+        hashes: &[String],
+        fresh: bool,
+    ) -> Result<(HashMap<String, u64>, Option<Arc<Dataset>>)> {
+        match self.lookup_in(hashes, fresh).await {
+            // `fg gc` in another process may have rewritten packs of the version held here.
+            Err(_) if !fresh => self.lookup_in(hashes, true).await,
+            r => r,
+        }
+    }
+
+    async fn lookup_in(
+        &self,
+        hashes: &[String],
+        fresh: bool,
+    ) -> Result<(HashMap<String, u64>, Option<Arc<Dataset>>)> {
+        let mut found = HashMap::new();
+        let Some(ds) = self.open(fresh).await? else {
+            return Ok((found, None));
+        };
+        for chunk in hashes.chunks(LOOKUP) {
+            let list: Vec<String> = chunk
+                .iter()
+                .filter(|h| blake3::Hash::from_hex(h.as_str()).is_ok())
+                .map(|h| format!("X'{h}'"))
+                .collect();
+            if list.is_empty() {
+                continue;
+            }
+            let mut scan = ds.scan();
+            scan.project(&[HASH]).map_err(Error::storage)?;
+            scan.filter(&format!("{HASH} IN ({})", list.join(", ")))
+                .map_err(Error::storage)?;
+            scan.with_row_address();
+            let mut rows = scan.try_into_stream().await.map_err(Error::storage)?;
+            while let Some(b) = rows.try_next().await.map_err(Error::storage)? {
+                let h = b.column_by_name(HASH).unwrap().as_fixed_size_binary();
+                let a = b
+                    .column_by_name("_rowaddr")
+                    .unwrap()
+                    .as_primitive::<arrow::datatypes::UInt64Type>();
+                for i in 0..b.num_rows() {
+                    found.entry(hex(h.value(i))).or_insert(a.value(i));
+                }
+            }
+        }
+        Ok((found, Some(ds)))
+    }
+
+    async fn open(&self, fresh: bool) -> Result<Option<Arc<Dataset>>> {
+        let mut slot = self.dataset.lock().await;
+        if let (false, Some(ds)) = (fresh, slot.as_ref()) {
+            return Ok(Some(ds.clone()));
+        }
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(&self.uri);
+        if let Some(c) = &self.credentials {
+            open = open.with_storage_options(c.options().await?.into_iter().collect());
+        }
+        match open.load().await {
+            Ok(ds) => {
+                let ds = Arc::new(ds);
+                *slot = Some(ds.clone());
+                Ok(Some(ds))
+            }
+            Err(lance::Error::DatasetNotFound { .. }) | Err(lance::Error::NotFound { .. }) => {
+                Ok(None)
+            }
+            Err(e) => Err(Error::storage(e)),
+        }
+    }
+
+    async fn store_params(&self) -> Result<Option<lance::io::ObjectStoreParams>> {
+        let Some(c) = &self.credentials else {
+            return Ok(None);
+        };
+        Ok(Some(lance::io::ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(
+                lance::io::StorageOptionsAccessor::with_static_options(
+                    c.options().await?.into_iter().collect(),
+                ),
+            )),
+            ..Default::default()
+        }))
+    }
+
+    /// A local path holding the blob: this process's disk cache, filled from the store with a
+    /// ranged read of that blob alone on a miss.
+    pub async fn path(&self, hash: &str) -> Result<PathBuf> {
+        if blake3::Hash::from_hex(hash).is_err() {
+            return Err(Error::NotFound(format!("not a blob hash: {hash:?}")));
+        }
+        if let Some(p) = self.cached(hash) {
+            return Ok(p);
+        }
+        // A cached version may predate the blob, or a compaction may have moved it since:
+        // the second try reads the latest version.
+        let mut last = None;
+        for fresh in [false, true] {
+            let (at, ds) = self.lookup(&[hash.to_string()], fresh).await?;
+            let (Some(addr), Some(ds)) = (at.get(hash), ds) else {
+                continue;
+            };
+            match read_blob(&ds, *addr).await {
+                Ok(bytes) => return self.cache_bytes(hash, &bytes).await,
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last.unwrap_or_else(|| Error::NotFound(format!("blob {hash}"))))
     }
 
     /// The blob's file when this process holds it, without fetching it.
     pub fn cached(&self, hash: &str) -> Option<PathBuf> {
         blake3::Hash::from_hex(hash).ok()?;
-        let p = self.local.as_ref().unwrap_or(&self.cache).join(hash);
+        let p = self.cache.join(hash);
         p.exists().then_some(p)
     }
 
-    /// Keep bytes fetched from a peer in the disk cache, checked against their hash.
+    /// Keep bytes in the disk cache, checked against their hash.
     pub async fn cache_bytes(&self, hash: &str, bytes: &[u8]) -> Result<PathBuf> {
         if blake3::hash(bytes).to_hex().as_str() != hash {
-            return Err(Error::Storage(format!(
-                "bytes from a peer do not hash to {hash}"
-            )));
+            return Err(Error::Storage(format!("bytes do not hash to {hash}")));
         }
         std::fs::create_dir_all(&self.cache)?;
         let dest = self.cache.join(hash);
-        let tmp = self.cache.join(format!(".{hash}.{}", std::process::id()));
+        let tmp = temp_name(&self.cache, hash);
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, &dest).await?;
         Ok(dest)
     }
 
-    /// Store bytes (e.g. an encoded return value). Returns the hex hash.
-    pub async fn put_bytes(&self, bytes: Vec<u8>) -> Result<String> {
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        if let Some(dir) = &self.local {
-            let dest = dir.join(&hash);
-            if !dest.exists() {
-                std::fs::create_dir_all(dir)?;
-                let tmp = temp_name(dir, &hash);
-                std::fs::write(&tmp, &bytes)?;
-                std::fs::rename(&tmp, &dest)?;
-            }
-            return Ok(hash);
-        }
-        let key = self.prefix.clone().join(hash.as_str());
-        let _permit = self.upload_permit(bytes.len()).await?;
-        self.objects
-            .put(&key, bytes.into())
-            .await
-            .map_err(Error::storage)?;
-        Ok(hash)
-    }
-
-    /// A local path holding the blob: the store file itself when local, else the disk cache
-    /// (fetched from the object store on a miss).
-    pub async fn path(&self, hash: &str) -> Result<PathBuf> {
-        if blake3::Hash::from_hex(hash).is_err() {
-            return Err(Error::NotFound(format!("not a blob hash: {hash:?}")));
-        }
-        if let Some(dir) = &self.local {
-            let p = dir.join(hash);
-            return if p.exists() {
-                Ok(p)
-            } else {
-                Err(Error::NotFound(format!("blob {hash}")))
-            };
-        }
-        let dest = self.cache.join(hash);
-        if dest.exists() {
-            return Ok(dest);
-        }
-        std::fs::create_dir_all(&self.cache)?;
-        let got = self
-            .objects
-            .get(&self.prefix.clone().join(hash))
-            .await
-            .map_err(|e| Error::NotFound(format!("blob {hash}: {e}")))?;
-        let tmp = temp_name(&self.cache, hash);
-        let mut file = tokio::fs::File::create(&tmp).await?;
-        let mut stream = got.into_stream();
-        while let Some(chunk) = stream.try_next().await.map_err(Error::storage)? {
-            file.write_all(chunk.as_ref()).await?;
-        }
-        file.flush().await?;
-        tokio::fs::rename(&tmp, &dest).await?;
-        Ok(dest)
-    }
-
-    /// Every stored blob with its last-modified time (microseconds since the epoch), as
-    /// the store lists them, without holding the listing in memory.
+    /// Every stored blob with the time it was written (microseconds since the epoch),
+    /// streamed.
     pub fn list_stream(&self) -> BoxStream<'static, Result<(String, i64)>> {
-        self.objects
-            .list(Some(&self.prefix))
-            .map_err(Error::storage)
-            .try_filter_map(|m| async move {
-                let Some(name) = m.location.filename().map(str::to_string) else {
-                    return Ok(None);
-                };
-                Ok(blake3::Hash::from_hex(&name)
-                    .is_ok()
-                    .then(|| (name, m.last_modified.timestamp_micros())))
-            })
-            .boxed()
+        let me = self.clone();
+        futures::stream::once(async move {
+            let Some(ds) = me.open(true).await? else {
+                return Ok::<_, Error>(futures::stream::empty().boxed());
+            };
+            let mut scan = ds.scan();
+            scan.project(&[HASH, WRITTEN]).map_err(Error::storage)?;
+            let rows = scan.try_into_stream().await.map_err(Error::storage)?;
+            Ok(rows
+                .map_err(Error::storage)
+                .map_ok(|b| {
+                    let h = b
+                        .column_by_name(HASH)
+                        .unwrap()
+                        .as_fixed_size_binary()
+                        .clone();
+                    let w = b
+                        .column_by_name(WRITTEN)
+                        .unwrap()
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .clone();
+                    futures::stream::iter(
+                        (0..b.num_rows())
+                            .map(move |i| Ok((hex(h.value(i)), w.value(i))))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .try_flatten()
+                .boxed())
+        })
+        .try_flatten()
+        .boxed()
     }
 
-    /// Erase a blob from the store and from this machine's disk cache.
-    pub async fn remove(&self, hash: &str) -> Result<()> {
-        match self.objects.delete(&self.prefix.clone().join(hash)).await {
-            Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
-            Err(e) => return Err(Error::storage(e)),
+    /// Erase blobs from the store and from this machine's disk cache. Packs that are then
+    /// at least half deleted are rewritten; other packs stay as they are. Versions of
+    /// `blobs.lance` older than `cleanup_before` (microseconds) are removed, which frees the
+    /// bytes of deleted blobs.
+    pub async fn remove_many(&self, hashes: &[String], cleanup_before: i64) -> Result<u64> {
+        let _one = self.writing.lock().await;
+        let mut freed = 0;
+        if let Some(ds) = self.open(true).await? {
+            let mut ds = (*ds).clone();
+            for chunk in hashes.chunks(LOOKUP) {
+                let list: Vec<String> = chunk.iter().map(|h| format!("X'{h}'")).collect();
+                ds.delete(&format!("{HASH} IN ({})", list.join(", ")))
+                    .await
+                    .map_err(Error::storage)?;
+            }
+            let options = CompactionOptions {
+                // No pack is too small to keep: only deletions make one worth rewriting.
+                target_rows_per_fragment: 1,
+                materialize_deletions_threshold: 0.5,
+                ..CompactionOptions::default()
+            };
+            compact_files(&mut ds, options, None)
+                .await
+                .map_err(Error::storage)?;
+            let now = chrono::Utc::now();
+            let before =
+                chrono::DateTime::from_timestamp_micros(cleanup_before).map_or(now, |t| t.min(now));
+            let policy = CleanupPolicyBuilder::default()
+                .before_timestamp(before)
+                .build();
+            freed = ds
+                .cleanup_with_policy(policy)
+                .await
+                .map_err(Error::storage)?
+                .bytes_removed;
+            *self.dataset.lock().await = Some(Arc::new(ds));
         }
-        let cached = self.cache.join(hash);
-        if cached.exists() {
-            std::fs::remove_file(cached)?;
+        for h in hashes {
+            let cached = self.cache.join(h);
+            if cached.exists() {
+                std::fs::remove_file(cached)?;
+            }
         }
-        Ok(())
+        Ok(freed)
     }
 
-    /// Whether the store holds a blob (so a sender can skip uploading it).
+    /// Whether the store holds a blob, or this process has it waiting for its commit (so a
+    /// sender can skip sending it).
     pub async fn exists(&self, hash: &str) -> Result<bool> {
         if blake3::Hash::from_hex(hash).is_err() {
             return Ok(false);
         }
-        if let Some(dir) = &self.local {
-            return Ok(dir.join(hash).exists());
+        if self.pending.lock().await.hashes.contains(hash) {
+            return Ok(true);
         }
-        Ok(self
-            .objects
-            .head(&self.prefix.clone().join(hash))
-            .await
-            .is_ok())
+        // The dataset as last opened holds every blob stored before it; only a miss reloads.
+        for fresh in [false, true] {
+            if !self.lookup(&[hash.to_string()], fresh).await?.0.is_empty() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
+    }
+}
+
+/// The bytes of the blob at a row address: a ranged read of that blob alone.
+async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
+    let file = ds
+        .take_blobs_by_addresses(&[addr], BYTES)
+        .await
+        .map_err(Error::storage)?
+        .into_iter()
+        .next()
+        .flatten()
+        .ok_or_else(|| Error::NotFound(format!("blob at row {addr}")))?;
+    Ok(file.read().await.map_err(Error::storage)?.to_vec())
+}
+
+fn schema() -> SchemaRef {
+    let blob = HashMap::from([(BLOB_ENCODING.to_string(), "true".to_string())]);
+    Arc::new(Schema::new(vec![
+        Field::new(HASH, DataType::FixedSizeBinary(32), false),
+        Field::new(BYTES, DataType::LargeBinary, false).with_metadata(blob),
+        Field::new(WRITTEN, DataType::Int64, false),
+    ]))
+}
+
+/// The waiting blobs as record batches read from their cache files: a large blob alone,
+/// small ones together up to `BATCH_BYTES`, so a write holds little of a pack in memory.
+struct Batches {
+    schema: SchemaRef,
+    blobs: std::vec::IntoIter<(String, PathBuf)>,
+    written: i64,
+}
+
+impl Iterator for Batches {
+    type Item = std::result::Result<RecordBatch, arrow::error::ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
+        let mut bytes: Vec<Vec<u8>> = Vec::new();
+        let mut size = 0usize;
+        while size < BATCH_BYTES {
+            let Some((h, path)) = self.blobs.next() else {
+                break;
+            };
+            let b = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => return Some(Err(arrow::error::ArrowError::ExternalError(Box::new(e)))),
+            };
+            size += b.len();
+            hashes.push(*blake3::Hash::from_hex(&h).expect("a blob hash").as_bytes());
+            bytes.push(b);
+        }
+        if hashes.is_empty() {
+            return None;
+        }
+        let n = hashes.len();
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(FixedSizeBinaryArray::try_from_iter(hashes.iter()).expect("32 bytes")),
+            Arc::new(LargeBinaryArray::from_iter_values(bytes.iter())),
+            Arc::new(Int64Array::from(vec![self.written; n])),
+        ];
+        Some(RecordBatch::try_new(self.schema.clone(), cols))
     }
 }
 
@@ -291,135 +578,136 @@ fn temp_name(dir: &Path, hash: &str) -> PathBuf {
     dir.join(format!(".{hash}.{}.{n}", std::process::id()))
 }
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
-    use object_store::memory::InMemory;
-    use object_store::throttle::{ThrottleConfig, ThrottledStore};
-
     use super::*;
     use crate::Store;
 
-    #[tokio::test]
-    async fn a_later_put_is_cached_at_once_and_durable_after_settle() {
-        let slow = ThrottledStore::new(
-            InMemory::new(),
-            ThrottleConfig {
-                wait_put_per_call: Duration::from_millis(200),
-                ..ThrottleConfig::default()
-            },
-        );
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = BlobStore::new(
-            Arc::new(slow),
-            ObjectPath::from("blobs"),
-            None,
-            dir.path().join("cache"),
-        );
-        let file = dir.path().join("f.bin");
-        std::fs::write(&file, b"made here").unwrap();
-        let start = Instant::now();
-        let h = blobs.put_file_later(&file).await.unwrap();
-        assert!(
-            start.elapsed() < Duration::from_millis(200),
-            "no wait for the upload"
-        );
-        assert!(
-            blobs.cached(&h).is_some(),
-            "peers can fetch it from the disk cache"
-        );
-        assert!(!blobs.exists(&h).await.unwrap(), "not in the store yet");
-        blobs.settle().await.unwrap();
-        assert!(blobs.exists(&h).await.unwrap(), "durable after settle");
-        assert!(blobs.cache_bytes(&h, b"not these bytes").await.is_err());
+    async fn store(dir: &Path, cache: &str) -> Store {
+        Store::open(dir.join("store").to_str().unwrap(), &dir.join(cache))
+            .await
+            .unwrap()
+    }
+
+    fn file(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p
     }
 
     #[tokio::test]
-    async fn a_slow_store_blocks_producers_past_the_upload_bound() {
-        let slow = ThrottledStore::new(
-            InMemory::new(),
-            ThrottleConfig {
-                wait_put_per_call: Duration::from_millis(100),
-                ..ThrottleConfig::default()
-            },
-        );
+    async fn a_commit_packs_its_blobs_into_one_fragment() {
         let dir = tempfile::tempdir().unwrap();
-        let mut blobs = BlobStore::new(
-            Arc::new(slow),
-            ObjectPath::from("blobs"),
-            None,
-            dir.path().to_path_buf(),
-        );
-        // A 1 MiB bound: two 512 KiB blobs in flight at a time.
-        blobs.upload_kib = 1024;
-        blobs.uploads = Arc::new(tokio::sync::Semaphore::new(1024));
-        let start = Instant::now();
-        let puts = (0..8u8).map(|i| {
-            let b = blobs.clone();
-            tokio::spawn(async move { b.put_bytes(vec![i; 512 << 10]).await.unwrap() })
-        });
-        let hashes = futures::future::join_all(puts).await;
-        // Unbounded, all 8 would finish in one 100 ms put; bounded, in four rounds.
+        let s = store(dir.path(), "cache-a").await;
+        let mut hashes = Vec::new();
+        for i in 0..50u8 {
+            let p = file(dir.path(), &format!("f{i}"), &[i; 3000]);
+            hashes.push(s.blobs().put_file_later(&p).await.unwrap());
+        }
+        let elsewhere = store(dir.path(), "cache-c").await;
         assert!(
-            start.elapsed() >= Duration::from_millis(390),
-            "{:?}",
-            start.elapsed()
+            !elsewhere.blobs().exists(&hashes[0]).await.unwrap(),
+            "not in the store yet"
         );
-        for h in hashes {
-            assert!(
-                blobs.exists(&h.unwrap()).await.unwrap(),
-                "durable once returned"
-            );
+        assert!(
+            s.blobs().exists(&hashes[0]).await.unwrap(),
+            "waiting here for its commit"
+        );
+        assert!(
+            s.blobs().cached(&hashes[0]).is_some(),
+            "peers can fetch it from the cache"
+        );
+        s.blobs().settle().await.unwrap();
+        let ds = Dataset::open(s.blobs().uri()).await.unwrap();
+        assert_eq!(ds.get_fragments().len(), 1, "one commit, one pack");
+        // Another machine reads each blob by hash, through its own cache.
+        let other = store(dir.path(), "cache-b").await;
+        for (i, h) in hashes.iter().enumerate() {
+            assert_eq!(other.blobs().read(h).await.unwrap(), vec![i as u8; 3000]);
         }
     }
 
     #[tokio::test]
-    async fn put_twice_is_one_blob() {
+    async fn a_hash_is_stored_once() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(
-            dir.path().join("s").to_str().unwrap(),
-            &dir.path().join("c"),
-        )
-        .await
-        .unwrap();
-        let f = dir.path().join("a.txt");
-        std::fs::write(&f, b"hello").unwrap();
-        let h1 = store.blobs().put_file(&f).await.unwrap();
-        let h2 = store.blobs().put_bytes(b"hello".to_vec()).await.unwrap();
-        assert_eq!(h1, h2);
-        assert_eq!(store.blobs().read(&h1).await.unwrap(), b"hello");
-        assert!(dir.path().join("s/_fieldgraph.json").exists());
+        let s = store(dir.path(), "cache").await;
+        let h = s.blobs().put_bytes(b"same".to_vec()).await.unwrap();
+        let other = store(dir.path(), "cache-2").await;
+        assert_eq!(other.blobs().put_bytes(b"same".to_vec()).await.unwrap(), h);
+        let ds = Dataset::open(s.blobs().uri()).await.unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 1);
+        assert_eq!(
+            ds.get_fragments().len(),
+            1,
+            "nothing new to write: no fragment"
+        );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-    async fn concurrent_puts_of_one_content_all_succeed() {
+    fn data_files(s: &Store) -> std::collections::BTreeSet<String> {
+        std::fs::read_dir(Path::new(s.blobs().uri()).join("data"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn removed_blobs_are_gone_and_only_dead_packs_are_rewritten() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(
-            dir.path().join("s").to_str().unwrap(),
-            &dir.path().join("c"),
-        )
-        .await
-        .unwrap();
-        for round in 0..20 {
-            let f = dir.path().join(format!("{round}.bin"));
-            std::fs::write(&f, format!("content {round}")).unwrap();
-            let puts = (0..32).map(|i| {
-                let (blobs, f) = (store.blobs().clone(), f.clone());
-                tokio::spawn(async move {
-                    if i % 2 == 0 {
-                        blobs.put_file(&f).await
-                    } else {
-                        blobs.put_bytes(std::fs::read(&f).unwrap()).await
-                    }
-                })
-            });
-            let hashes: Vec<String> = futures::future::join_all(puts)
-                .await
-                .into_iter()
-                .map(|r| r.unwrap().unwrap())
-                .collect();
-            assert!(hashes.iter().all(|h| h == &hashes[0]));
+        let s = store(dir.path(), "cache").await;
+        let mut packs = Vec::new();
+        let mut hashes = Vec::new();
+        for round in 0..3u8 {
+            for i in 0..10u8 {
+                let p = file(
+                    dir.path(),
+                    &format!("r{round}-{i}"),
+                    &vec![round * 16 + i; 4096],
+                );
+                hashes.push(s.blobs().put_file_later(&p).await.unwrap());
+            }
+            s.blobs().settle().await.unwrap();
+            packs.push(data_files(&s));
         }
+        let first = packs[0].clone();
+        let second: Vec<_> = packs[1].difference(&packs[0]).cloned().collect();
+        let third: Vec<_> = packs[2].difference(&packs[1]).cloned().collect();
+        // Pack 1 loses every blob, pack 2 loses 7 of 10, pack 3 loses 2 of 10.
+        let mut gone: Vec<String> = hashes[..17].to_vec();
+        gone.extend(hashes[20..22].iter().cloned());
+        let freed = s.blobs().remove_many(&gone, i64::MAX).await.unwrap();
+        assert!(freed >= 17 * 4096, "deleted bytes leave the store: {freed}");
+        let now = data_files(&s);
+        assert!(
+            first.iter().all(|f| !now.contains(f)),
+            "a dead pack is gone"
+        );
+        assert!(!now.contains(&second[0]), "a mostly dead pack is rewritten");
+        assert!(now.contains(&third[0]), "a mostly live pack stays as it is");
+        let fresh = store(dir.path(), "cache-2").await;
+        assert!(!fresh.blobs().exists(&gone[0]).await.unwrap());
+        assert!(fresh.blobs().read(&gone[3]).await.is_err());
+        assert_eq!(
+            fresh.blobs().read(&hashes[18]).await.unwrap(),
+            vec![24; 4096]
+        );
+        assert_eq!(
+            fresh.blobs().read(&hashes[25]).await.unwrap(),
+            vec![37; 4096]
+        );
+        let listed: Vec<_> = fresh.blobs().list_stream().try_collect().await.unwrap();
+        assert_eq!(listed.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn cached_bytes_must_match_their_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "cache").await;
+        let h = blake3::hash(b"x").to_hex().to_string();
+        assert!(s.blobs().cache_bytes(&h, b"not these bytes").await.is_err());
+        assert!(s.blobs().cache_bytes(&h, b"x").await.is_ok());
     }
 }
