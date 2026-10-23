@@ -12,6 +12,7 @@ use fg_core::{Error, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
 use fg_streaming::LiveLog;
+use fg_system::CallEvent;
 use fg_tables::KEY_COLUMN;
 use tokio::task::JoinSet;
 
@@ -19,7 +20,7 @@ use super::call_args;
 use super::feed::{CallFeed, Param, Select, Source};
 use super::stream::{CURSOR, StreamArg, cursor_rows, resolve_values, stream_args};
 use super::yields::{INDEX, Owner, rows_from_entries};
-use super::{report_errors, report_logs};
+use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
@@ -299,6 +300,7 @@ impl LoopRowsStage {
             base: None,
         };
         ctx.control.record_call(record(CallStatus::Running)).await?;
+        let started = fg_catalog_now();
         let feed = Arc::new(CallFeed::new(
             ctx.clone(),
             self.params(ctx, logs),
@@ -362,6 +364,24 @@ impl LoopRowsStage {
             }
         };
         call.close().await;
+        ctx.system.call(CallEvent {
+            id: call_id.clone(),
+            job: ctx.job_id.clone(),
+            op: self.op.name.clone(),
+            op_key: self.op.op_key.to_hex(),
+            call_key: Some(self.key_base.to_hex()),
+            partition: 0,
+            worker: "default".into(),
+            attempt: 1,
+            started,
+            finished: Some(fg_catalog_now()),
+            status: status.as_str().into(),
+            rows_in: 0,
+            rows_out: index,
+            rows_cached: 0,
+            cursor: None,
+            gpu_seconds: 0.0,
+        });
         ctx.control.record_call(record(status)).await
     }
 

@@ -113,8 +113,8 @@ def test_rl_loop_runs_as_one_node_and_ends_when_the_trainer_returns(p, tmp_path)
     steps = [r["policy_step"] for r in rows(p, "SELECT policy_step FROM episodes")]
     assert max(steps) > 0, "players picked up checkpoints the trainer yielded during the run"
     assert len(rows(p, "SELECT * FROM metrics")) == 10
-    statuses = {r["status"] for r in rows(p, "SELECT status FROM fg.calls WHERE op = 'play'")}
-    assert statuses <= {"cancelled", "succeeded"}
+    players = rows(p, "SELECT status FROM fg.calls WHERE op = 'play'")
+    assert len(players) == 2 and {r["status"] for r in players} <= {"cancelled", "succeeded"}
     cursors = rows(p, "SELECT _cursor FROM metrics LIMIT 1")
     assert cursors[0]["_cursor"][0]["param"] == "batches"
 
