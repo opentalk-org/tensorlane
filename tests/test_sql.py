@@ -239,6 +239,17 @@ def test_id_joins_with_an_upstream_live_input_stream(p):
     assert min(SEEN["downstream"]) < max(SEEN["source"])
 
 
+def test_a_query_streams_past_its_window_and_a_dropped_reader_ends_it(p):
+    # On a cluster the node sends 8 batches ahead of the client's acks.
+    p.table("big", [{"id": f"r{i}", "x": i} for i in range(200_000)])
+    batches = list(p.sql("SELECT x FROM big"))
+    assert len(batches) > 8 and sum(b.num_rows for b in batches) == 200_000
+    reader = iter(p.sql("SELECT x FROM big"))
+    next(reader)
+    del reader
+    assert rows(p, "SELECT count(*) AS n FROM big") == [{"n": 200_000}]
+
+
 def test_union_all_of_live_inputs_takes_their_commit_order(p):
     # design 3.3: timing, not the order of the arms, picks the order of a UNION ALL.
     late = p.table("late", PRODUCE(n=3))

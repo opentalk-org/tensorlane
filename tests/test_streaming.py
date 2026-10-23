@@ -1213,8 +1213,9 @@ def test_a_hot_by_key_is_one_process(p, module, request):
     tagged = p.table("tagged", run.of(dict))
     j = p.run(run, tagged).wait()
     assert j.status == "succeeded", j._error
-    hot = {r["proc"] for r in rows(p, "SELECT proc FROM tagged WHERE key = 'hot'")}
-    assert len(hot) == 1, hot
+    hot = rows(p, "SELECT proc, _call FROM tagged WHERE key = 'hot'")
+    assert len(hot) == 60 and len({r["_call"] for r in hot}) == 1
+    assert len({r["proc"] for r in hot}) == 1, hot
     if request.node.callspec.params["p"] == "lc":
         assert len({r["proc"] for r in rows(p, "SELECT proc FROM tagged")}) > 1
 

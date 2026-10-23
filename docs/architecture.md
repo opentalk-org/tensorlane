@@ -442,11 +442,10 @@ already committed. This user doesn't import the team's code or start the team's 
 ```python
 import fieldgraph as fg
 import mylib                                     # the user's own code, as in 8.1
-from library import audio                        # the team's library package
 
 p = fg.project("speech")                         # the team's project              # [1]
 my_train = fg.op(mylib.train, resume="initial")                                   # [2]
-prosody = fg.op(audio.prosody)                                                    # [3]
+prosody = fg.op(mylib.prosody)                                                    # [3]
 p.worker("mine", ops=[my_train, prosody], gpu=1, hosts="trainer")                 # [4]
 
 team = p.sql("SELECT id FROM fg.jobs WHERE name = 'release-1'").to_pylist()[0]["id"]

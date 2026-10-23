@@ -538,7 +538,8 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
 
 def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypatch, module, counter):
     # A lease takes ~3 s, less than the hand-off time; the stop lasts longer than it.
-    c = Cluster(tmp_path, FG_HANDOFF_MS="4000")
+    handoff = 4.0
+    c = Cluster(tmp_path, FG_HANDOFF_MS=str(int(handoff * 1000)))
     try:
         c.node("a")
         c.node("b")
@@ -563,7 +564,9 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
             lambda: stat.read_text().rsplit(")", 1)[1].split()[0] == "T" and time.monotonic(),
             what="the coordinator stopped",
         )
-        wait_for(lambda: time.monotonic() - stopped > 6, what="a stop longer than the hand-off time")
+        wait_for(
+            lambda: time.monotonic() - stopped > handoff + 2, what="a stop longer than the hand-off time"
+        )
         os.killpg(c.server.p.pid, signal.SIGCONT)
         assert job.wait(180).status == "succeeded", job._error
         states = [

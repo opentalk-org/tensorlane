@@ -422,6 +422,10 @@ class Metric:
     value: float
 
 
+def prosody(audio: str) -> float:
+    return float(len(audio))
+
+
 def decode_clip(video: list[Path]) -> list[int]:
     return [len(Path(v).read_bytes()) for v in video]
 
@@ -472,9 +476,6 @@ def hf_rows(dataset: str, revision: str, split: str) -> Iterator[dict]:
 def normalize(audio: str, sample_rate: int, channels: int) -> str:
     return f"{audio}@{sample_rate}x{channels}"
 
-
-def prosody(audio: str) -> float:
-    return float(len(audio))
 """,
     "library/asr.py": """
 from .types import Model
