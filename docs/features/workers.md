@@ -103,8 +103,11 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 - **Admission.** A worker process starts only when its `memory=` fits next to the running
   workers, min(10%, 4 GB) of headroom and 256 MB for buffers. Until then it waits, and
   `fg.workers` shows `status` `waiting` with a `reason` like "memory: needs 24.0 GB,
-  10.0 GB free on gpu-1". A worker whose `memory=` is more than every node's limit is a
-  planning error naming it and the nodes.
+  10.0 GB free on gpu-1". The processes of projects with no job on the node (kept for
+  `FG_WORKER_IDLE_MS`) are stopped first to make room.
+- **Planning.** A worker whose `memory=` is more than every node's limit, and a job whose
+  workers placed on one node need more than its limit leaves for workers, are planning
+  errors naming the workers and the node.
 - **Buffers.** The edges, live logs and reorder buffers of the node's jobs share what is
   left: the node limit less the running workers' `memory=` and the headroom, set again
   whenever a worker starts or stops (`docs/features/execution.md`).

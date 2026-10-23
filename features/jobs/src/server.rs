@@ -977,6 +977,32 @@ impl Server {
                 }
             }
         }
+        // The job's processes on a node hold their memory= while it runs: together they must
+        // fit the node's limit, else the last of them would wait for memory forever.
+        let specs = worker_specs(plan);
+        for n in nodes {
+            let limit = n.resources.memory_bytes;
+            let mut need = 0u64;
+            let mut names = Vec::new();
+            for p in out.iter().filter(|p| p.node == n.id) {
+                if let Some(spec) = specs.iter().find(|s| s.name == p.worker) {
+                    need += parse_memory(&spec.memory)? * p.count as u64;
+                    names.push(format!("{} ({} x {})", spec.name, p.count, spec.memory));
+                }
+            }
+            let room = limit
+                .saturating_sub(fg_core::headroom(limit as usize) as u64)
+                .saturating_sub(fg_core::MIN_BUFFERS);
+            if limit > 0 && need > room {
+                return Err(Error::Planning(format!(
+                    "the workers this job places on {} need {:.1} GB, more than the {:.1} GB its memory limit leaves for workers: {}",
+                    n.host,
+                    need as f64 / (1u64 << 30) as f64,
+                    room as f64 / (1u64 << 30) as f64,
+                    names.join(", ")
+                )));
+            }
+        }
         Ok(out)
     }
 

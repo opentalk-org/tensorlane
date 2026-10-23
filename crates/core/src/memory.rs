@@ -88,6 +88,10 @@ pub fn parse_limit(s: &str, machine: u64) -> crate::Result<u64> {
     Ok(limit)
 }
 
+/// Bytes of a node's limit no worker may take: the buffers' minimum, enough for the floors
+/// of a node's edges.
+pub const MIN_BUFFERS: u64 = 256 << 20;
+
 /// What a node keeps out of its limit: min(10%, 4 GB).
 pub fn headroom(limit: usize) -> usize {
     (limit / 10).min(4 << 30)

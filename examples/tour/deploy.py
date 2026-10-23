@@ -37,7 +37,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, mode: LocalCluster) -> None:
     t = p.table("deploy", [{"id": "a", "x": 1}])
     sixer = fg.op(six_version)
     t["six"] = sixer(t.x)
-    p.worker("sixer", ops=[sixer], env=str(env))
+    p.worker("sixer", ops=[sixer], env=str(env), memory="512MB")
     assert p.run(t.six).wait(300).status == "succeeded"
     [r] = p.sql("SELECT six FROM deploy").to_pylist()
     version, prefix = r["six"].split()
@@ -50,10 +50,10 @@ def run(p: fg.Project, check, tmp: pathlib.Path, mode: LocalCluster) -> None:
     mode.node("vetted", "--policy", str(policy), PYTHONPATH=str(pathlib.Path(__file__).parent))
     t["host"] = where(t.x)
     t["six_there"] = fg.op(six_version, name="six_there")(t.x)
-    p.worker("vetted", ops=["six_there"], hosts="vetted")
+    p.worker("vetted", ops=["six_there"], hosts="vetted", memory="512MB")
     with raises(Exception, match="no host accepts"):
         p.run(t.six_there)
-    p.worker("vetted", ops=[where], hosts="vetted")
+    p.worker("vetted", ops=[where], hosts="vetted", memory="512MB")
     assert p.run(t.host).wait(120).status == "succeeded"
     check(
         "fg node --policy: the host runs the ops it accepts and refuses the rest",

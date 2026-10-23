@@ -1074,45 +1074,56 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
 
 
 def test_a_node_runs_workers_within_its_memory_limit_and_says_why_one_waits(
-    cluster, monkeypatch, module, counter
+    cluster, monkeypatch, module, counter, tmp_path
 ):
-    # A 1 GB node: a 512 MB worker computes 8000 rows of 20 KB with the buffers left to it;
-    # a 900 MB worker does not fit next to it and waits, and fg.workers says why. A worker
-    # larger than every node is a planning error.
+    # A 1 GB node. Project A's 512 MB worker runs a job that waits on a gate; project B's
+    # 400 MB worker does not fit next to it and waits, and fg.workers says why. Once A's
+    # job ends, its idle worker makes room and B's job runs. Workers of one job that cannot
+    # fit together, or larger than every node, are planning errors.
     cluster.node("small", args=("--memory", "1GB"))
+    gate = tmp_path / "gate"
     m = counted_ops(
         module,
         counter.path,
-        extra="""
-        def pad(x: int) -> str:
-            return "p" * 20_000
-
-        def size(padded: str) -> int:
-            return len(padded)
+        extra=f"""
+        import os, time
+        def held(x: int) -> int:
+            while not os.path.exists({str(gate)!r}):
+                time.sleep(0.01)
+            return x
         """,
     )
-    p = cluster.project(monkeypatch)
-    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(8000)])
-    pad = fg.op(m.pad, store=False)
-    t["n"] = fg.op(m.size)(pad(t.x))
-    p.worker("chain", ops=["pad", "size"], memory="512MB")
-    job = p.run(t.n)
-    assert job.wait(300).status == "succeeded", job._error
-    assert rows(p, "SELECT count(*) AS c FROM nums WHERE n = 20000")[0]["c"] == 8000
-
-    t["d"] = fg.op(m.double)(t.x)
-    p.worker("big", ops=["double"], memory="900MB")
-    waiting = p.run(t.d)
+    a = cluster.project(monkeypatch)
+    ta = a.table("nums", [{"id": "0", "x": 1, "text": "w"}])
+    ta["h"] = fg.op(m.held)(ta.x)
+    a.worker("holder", ops=["held"], memory="512MB")
+    held = a.run(ta.h)
     wait_for(
-        lambda: rows(p, "SELECT status, reason FROM fg.workers WHERE name = 'big' AND status = 'waiting'"),
-        what="the big worker to wait for memory",
+        lambda: rows(a, "SELECT 1 FROM fg.workers WHERE name = 'holder' AND status = 'running'"),
+        what="A's worker",
     )
-    (w,) = rows(p, "SELECT status, reason FROM fg.workers WHERE name = 'big' AND status = 'waiting'")
-    assert w["reason"].startswith("memory: needs 0.9 GB") and "free on small" in w["reason"], w
-    waiting.cancel()
 
-    p.worker("huge", ops=["double"], memory="4TB")
+    b = cluster.project(monkeypatch)
+    tb = b.table("nums", [{"id": "0", "x": 1, "text": "w"}])
+    tb["d"] = fg.op(m.double)(tb.x)
+    b.worker("big", ops=["double"], memory="400MB")
+    job = b.run(tb.d)
+    wait_for(
+        lambda: rows(b, "SELECT reason FROM fg.workers WHERE name = 'big' AND status = 'waiting'"),
+        what="B's worker to wait for memory",
+    )
+    (w,) = rows(b, "SELECT reason FROM fg.workers WHERE name = 'big' AND status = 'waiting'")
+    assert w["reason"].startswith("memory: needs 0.4 GB") and "free on small" in w["reason"], w
+    gate.touch()
+    assert held.wait(120).status == "succeeded", held._error
+    assert job.wait(120).status == "succeeded", job._error
+    assert rows(b, "SELECT d FROM nums") == [{"d": 2}]
+
+    b.worker("big", ops=["double"], memory="400MB", count=2)
+    with pytest.raises(Exception, match=r"workers this job places on small need 0.8 GB.*big \(2 x 400MB\)"):
+        b.run(tb.d)
+    b.worker("big", ops=["double"], memory="4TB")
     with pytest.raises(
-        Exception, match=r"huge.*memory=4TB is more than the memory limit of every node.*small 1.0 GB"
+        Exception, match=r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB"
     ):
-        p.run(t.d)
+        b.run(tb.d)

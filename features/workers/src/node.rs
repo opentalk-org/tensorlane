@@ -1159,12 +1159,18 @@ impl NodeHost {
                     .values()
                     .map(|p| p.admitted.load(Ordering::SeqCst))
                     .sum();
-                limit.saturating_sub(held + fg_core::headroom(limit as usize) as u64 + MIN_BUFFERS)
+                limit.saturating_sub(
+                    held + fg_core::headroom(limit as usize) as u64 + fg_core::MIN_BUFFERS,
+                )
             };
             if bytes <= free {
                 proc.admitted.store(bytes.max(1), Ordering::SeqCst);
                 self.rebudget();
                 return true;
+            }
+            // Processes of projects with no job here only wait to be reaped: they go first.
+            if self.stop_idle_processes() {
+                continue;
             }
             if !reported {
                 let reason = format!(
@@ -1179,6 +1185,34 @@ impl NodeHost {
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
         }
+    }
+
+    /// Stop the processes of projects that have no job on this node (`reap_later` would stop
+    /// them after `worker_idle`). `true` when one held memory.
+    fn stop_idle_processes(&self) -> bool {
+        let busy: HashSet<String> = self
+            .jobs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|j| j.project.clone())
+            .collect();
+        let idle: Vec<Arc<Proc>> = {
+            let mut all = self.procs.lock().unwrap();
+            let ids: Vec<String> = all
+                .values()
+                .filter(|p| !busy.contains(&p.project) && !p.hand_started)
+                .map(|p| p.id.clone())
+                .collect();
+            ids.iter().filter_map(|id| all.remove(id)).collect()
+        };
+        let mut freed = false;
+        for p in idle {
+            freed |= p.admitted.load(Ordering::SeqCst) > 0;
+            p.wanted.store(false, Ordering::SeqCst);
+            kill(p.pid.load(Ordering::SeqCst));
+        }
+        freed
     }
 
     /// Set the buffer budget from the memory the running workers hold.
@@ -2088,17 +2122,13 @@ impl ControlPlane for RemoteControl {
     }
 }
 
-/// Bytes of the node limit no worker may take: the buffers' minimum, enough for the floors
-/// of a node's edges.
-const MIN_BUFFERS: u64 = 256 << 20;
-
 /// The buffer budget of a node: its limit less the memory its workers hold and headroom,
-/// never under `MIN_BUFFERS`.
+/// never under `fg_core::MIN_BUFFERS`.
 fn buffers(limit: u64, workers: u64) -> u64 {
     limit
         .saturating_sub(workers)
         .saturating_sub(fg_core::headroom(limit as usize) as u64)
-        .max(MIN_BUFFERS)
+        .max(fg_core::MIN_BUFFERS)
 }
 
 fn gigabytes(bytes: u64) -> String {
