@@ -161,6 +161,10 @@ def test_rerun_is_a_hit_and_a_new_row_is_a_new_call(p, tmp_path):
     assert rows(p, "SELECT n FROM counts") == [{"n": 6}]
 
 
+def count_rows(xs: Iterable[dict]) -> int:
+    return len(list(xs))
+
+
 def test_calling_an_op_again_on_the_same_unnamed_input_hits(p):
     t = numbered(p, "t", 6)
     batches = fg.op(collate)(t, size=2)
@@ -168,6 +172,11 @@ def test_calling_an_op_again_on_the_same_unnamed_input_hits(p):
     assert p.run(batches, trainer(batches, steps=2)).wait().status == "succeeded"
     again = progress(p.run(trainer(batches, steps=2)).wait())
     assert (again["train"]["done"], again["train"]["cached"]) == (0, 2)
+    metrics = trainer(batches, steps=2).of(Metric)
+    summed = fg.op(count_rows, name="total_loss")
+    assert p.run(summed(metrics)).wait().status == "succeeded"
+    again = progress(p.run(summed(metrics)).wait())
+    assert again["total_loss"]["done"] == 0
 
 
 def size(value: list) -> int:

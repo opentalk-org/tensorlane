@@ -233,7 +233,8 @@ def seed(value: int) -> None:
     """Seed the generators a call may draw from (Python's, NumPy's and torch's), so its
     results depend on its key only, not on what else ran in the process. NumPy and torch
     are seeded when loaded: a call that imports them gets them seeded too."""
-    if not isinstance(sys.meta_path[0], _SeedOnImport):
+    if not _SeedOnImport.installed:
+        _SeedOnImport.installed = True
         sys.meta_path.insert(0, _SeedOnImport())
     _SeedOnImport.value = value
     random.seed(value)
@@ -257,6 +258,7 @@ class _SeedOnImport(importlib.abc.MetaPathFinder):
 
     MODULES = ("numpy", "torch")
     value = 0
+    installed = False
 
     def find_spec(self, name: str, path: Any, target: Any = None) -> Any:
         if name not in self.MODULES:
