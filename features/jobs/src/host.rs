@@ -473,6 +473,9 @@ impl ProjectHost {
         {
             let _ = std::fs::remove_file(dir.join(job_id));
         }
+        if self.owned.lock().unwrap().is_empty() {
+            self.store.blobs().release().await?;
+        }
         if let Some(tx) = self.ends.lock().unwrap().get(job_id) {
             tx.send_replace(Some(status.to_string()));
         }
@@ -586,6 +589,12 @@ impl ProjectHost {
     pub async fn blob_path(&self, hash: &str) -> Result<PathBuf> {
         self.own_blob(hash).await?;
         self.store.blobs().path(hash).await
+    }
+
+    /// A local path holding a blob that `p.get` hands to the client: it stays cached.
+    pub async fn kept_blob_path(&self, hash: &str) -> Result<PathBuf> {
+        self.store.blobs().keep([hash.to_string()]);
+        self.blob_path(hash).await
     }
 
     pub async fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {

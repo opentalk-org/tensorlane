@@ -263,6 +263,11 @@ impl Client {
             .0)
     }
 
+    /// `blob_path`: the client's own cache keeps every blob it downloads.
+    fn kept_blob_path(&self, py: Python<'_>, hash: String) -> PyResult<String> {
+        self.blob_path(py, hash)
+    }
+
     /// Download a blob into the local cache (once); returns its path.
     fn blob_path(&self, py: Python<'_>, hash: String) -> PyResult<String> {
         if blake3::Hash::from_hex(&hash).is_err() {

@@ -46,6 +46,44 @@ fn whole_rows(node: &NodeSpec) -> Vec<&str> {
         .collect()
 }
 
+/// The stored outputs of `disk_cache=True` ops (design §7): the tables they yield (and the
+/// `of` tables over them), the columns they compute, and their op caches (`cache:<op>`).
+#[derive(Clone, Debug, Default)]
+pub struct DiskCached {
+    tables: BTreeSet<String>,
+    columns: BTreeSet<(String, String)>,
+}
+
+/// Which columns of a table a node keeps in its disk cache.
+pub enum Kept<'a> {
+    All,
+    Columns(Vec<&'a str>),
+    None,
+}
+
+impl DiskCached {
+    pub fn is_empty(&self) -> bool {
+        self.tables.is_empty() && self.columns.is_empty()
+    }
+
+    pub fn of(&self, table: &str) -> Kept<'_> {
+        if self.tables.contains(table) {
+            return Kept::All;
+        }
+        let cols: Vec<&str> = self
+            .columns
+            .iter()
+            .filter(|(t, _)| t == table)
+            .map(|(_, c)| c.as_str())
+            .collect();
+        if cols.is_empty() {
+            Kept::None
+        } else {
+            Kept::Columns(cols)
+        }
+    }
+}
+
 /// A validated `GraphSpec` with lookups used by planning and execution.
 pub struct GraphIndex<'a> {
     pub spec: &'a GraphSpec,
@@ -199,6 +237,32 @@ impl<'a> GraphIndex<'a> {
     /// `(table, column)` a per-row call computes.
     pub fn column_of(&self, node: &str) -> Option<(&'a str, &'a str)> {
         self.column_of.get(node).copied()
+    }
+
+    /// The stored outputs of this graph's `disk_cache=True` ops.
+    pub fn disk_cached(&self) -> DiskCached {
+        let mut out = DiskCached::default();
+        for n in &self.spec.nodes {
+            let Some(op) = self.op_of(n).filter(|o| o.options.disk_cache) else {
+                continue;
+            };
+            out.tables.insert(format!("cache:{}", op.name));
+            if let Some((t, c)) = self.column_of(&n.id) {
+                out.columns.insert((t.to_string(), c.to_string()));
+            }
+            if let Some(t) = self.table_of(&n.id) {
+                out.tables.insert(t.to_string());
+            }
+        }
+        for n in &self.spec.nodes {
+            if let NodeKind::Of { table, .. } = &n.kind
+                && out.tables.contains(table)
+                && let Some(t) = self.table_of(&n.id)
+            {
+                out.tables.insert(t.to_string());
+            }
+        }
+        out
     }
 
     /// The table a yielding call, view or `of` produces.

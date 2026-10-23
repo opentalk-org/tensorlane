@@ -5,10 +5,12 @@
 mod blobs;
 mod credentials;
 mod layout;
+mod refs;
 mod session;
 
 pub(crate) use blobs::BlobStore;
 pub use credentials::{CredentialSource, Credentials, StoreOptions};
 
 pub use layout::Store;
+pub use refs::{batch_blobs, blob_hashes, has_blob_fields, is_blob};
 pub use session::LanceSession;

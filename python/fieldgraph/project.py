@@ -413,7 +413,7 @@ class Project:
     def get(self, ref: Value | Column | str) -> Any:
         """Bring a value to the client. Blobs inside come back as local Paths."""
         if isinstance(ref, str):
-            return pathlib.Path(self._runtime.blob_path(ref))
+            return pathlib.Path(self._runtime.kept_blob_path(ref))
         if isinstance(ref, Value):
             node = ref._node
             if not isinstance(node, CallNode):
@@ -422,7 +422,7 @@ class Project:
             if data is None:
                 raise LookupError("that value has not been computed (run the call that produces it first)")
             batch = pa.ipc.open_stream(data).read_all().to_batches()[0]
-            value = codec.decode(batch.column(0), batch.schema.field(0), self._runtime.blob_path)[0]
+            value = codec.decode(batch.column(0), batch.schema.field(0), self._runtime.kept_blob_path)[0]
             for f in ref._fields:
                 value = value[f] if isinstance(value, Mapping) else getattr(value, f)
             return value
@@ -443,7 +443,7 @@ class Project:
             arr, field = t.column(0).combine_chunks(), t.schema.field(0)
             for f in ref._fields:
                 arr, field = arr.field(f), field.type.field(f)
-            return codec.decode(arr, field, self._runtime.blob_path)
+            return codec.decode(arr, field, self._runtime.kept_blob_path)
         raise TypeError("p.get takes a Value, a Column or a blob hash")
 
 

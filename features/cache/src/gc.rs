@@ -12,14 +12,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keyset::{KEYSET_CAP, KeySet, missing_from};
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
-use arrow::datatypes::{DataType, Field};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::col;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use fg_catalog::{Catalog, now_micros};
 use fg_core::{Error, Key, Result};
+use fg_store::{batch_blobs, has_blob_fields};
 use fg_tables::{
     FRAGMENT_ROWS, KEY_COLUMN, RefTarget, Tables, internal_key_column, internal_recipe_column,
     parse_ref_tag,
@@ -361,53 +360,6 @@ async fn prune_cache(
             .await?;
     }
     Ok(removed)
-}
-
-fn is_blob(f: &Field) -> bool {
-    f.metadata().get("fg.blob").is_some_and(|v| v == "1")
-}
-
-/// Blob hashes in a column: values of blob fields, inside structs and lists too.
-fn blob_hashes(a: &ArrayRef, f: &Field, out: &mut Vec<Key>) {
-    if is_blob(f) {
-        if let Some(s) = a.as_string_opt::<i32>() {
-            for i in 0..s.len() {
-                if s.is_valid(i)
-                    && let Some(k) = Key::from_hex(s.value(i))
-                {
-                    out.push(k);
-                }
-            }
-        }
-        return;
-    }
-    match f.data_type() {
-        DataType::Struct(fields) => {
-            let s = a.as_struct();
-            for (child, cf) in s.columns().iter().zip(fields.iter()) {
-                blob_hashes(child, cf, out);
-            }
-        }
-        DataType::List(inner) => blob_hashes(a.as_list::<i32>().values(), inner, out),
-        DataType::LargeList(inner) => blob_hashes(a.as_list::<i64>().values(), inner, out),
-        _ => {}
-    }
-}
-
-fn has_blob_fields(f: &Field) -> bool {
-    is_blob(f)
-        || match f.data_type() {
-            DataType::Struct(fields) => fields.iter().any(|c| has_blob_fields(c)),
-            DataType::List(inner) | DataType::LargeList(inner) => has_blob_fields(inner),
-            _ => false,
-        }
-}
-
-fn batch_blobs(b: &RecordBatch, out: &mut Vec<Key>) {
-    let schema = b.schema();
-    for (i, f) in schema.fields().iter().enumerate() {
-        blob_hashes(b.column(i), f, out);
-    }
 }
 
 /// Erase blobs older than `cutoff` that no kept version and no call result refers to.

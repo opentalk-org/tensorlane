@@ -9,5 +9,5 @@ mod layout;
 mod loops;
 
 pub use diagram::{Counts, Described, Sample, describe, merge};
-pub use index::{GraphIndex, Input, InputKind};
+pub use index::{DiskCached, GraphIndex, Input, InputKind, Kept};
 pub use layout::{Diagram, render};

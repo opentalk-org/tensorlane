@@ -71,6 +71,11 @@ pub struct BlobStore {
     /// Bytes in the disk cache as far as this process knows; `u64::MAX` until counted.
     cache_held: Arc<AtomicU64>,
     lance: Arc<LanceSession>,
+    /// Blobs this process cached that no output of a `disk_cache=True` op names: `release`
+    /// drops them, and eviction takes them first.
+    transient: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Blobs named by outputs of `disk_cache=True` ops, kept when cached (until `release`).
+    keep: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -98,6 +103,8 @@ impl BlobStore {
             cache_limit,
             cache_held: Arc::new(AtomicU64::new(u64::MAX)),
             lance,
+            transient: Default::default(),
+            keep: Default::default(),
         }
     }
 
@@ -151,6 +158,7 @@ impl BlobStore {
             std::fs::rename(&tmp, &cached)?;
             self.cache_held
                 .fetch_add(std::fs::metadata(&cached)?.len(), Ordering::Relaxed);
+            self.cached_now(&hash);
         }
         self.wait_for_commit(&hash, std::fs::metadata(&cached)?.len() as usize)
             .await?;
@@ -198,9 +206,10 @@ impl BlobStore {
         self.evict().await
     }
 
-    /// Past `FG_DISK_CACHE`, delete the least recently used cached blobs (oldest file time
-    /// first; a read touches it) until the cache fits. Blobs waiting for their commit stay:
-    /// they are the only copy. An evicted blob is fetched again from the store when read.
+    /// Past `FG_DISK_CACHE`, delete cached blobs until the cache fits: the ones no
+    /// `disk_cache=True` op named first, then the least recently used (oldest file time
+    /// first; a read touches it). Blobs waiting for their commit stay: they are the only
+    /// copy. An evicted blob is fetched again from the store when read.
     async fn evict(&self) -> Result<()> {
         if self.cache_held.load(Ordering::Relaxed) <= self.cache_limit {
             return Ok(());
@@ -223,7 +232,10 @@ impl BlobStore {
                 files.push((meta.modified()?, meta.len(), name));
             }
         }
-        files.sort();
+        {
+            let transient = self.transient.lock().unwrap();
+            files.sort_by_key(|(t, _, name)| (!transient.contains(name), *t));
+        }
         for (_, len, name) in files {
             if held <= self.cache_limit {
                 break;
@@ -472,12 +484,65 @@ impl BlobStore {
         }
         std::fs::create_dir_all(&self.cache)?;
         let dest = self.cache.join(hash);
+        let new = !dest.exists();
         let tmp = temp_name(&self.cache, hash);
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, &dest).await?;
-        self.cache_held
-            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if new {
+            self.cache_held
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            self.cached_now(hash);
+        }
         Ok(dest)
+    }
+
+    fn cached_now(&self, hash: &str) {
+        if !self.keep.lock().unwrap().contains(hash) {
+            self.transient.lock().unwrap().insert(hash.to_string());
+        }
+    }
+
+    /// Keep these blobs in the disk cache (they are outputs of a `disk_cache=True` op): the
+    /// cached ones stay, and the others stay once cached.
+    pub fn keep<I: IntoIterator<Item = String>>(&self, hashes: I) {
+        let mut keep = self.keep.lock().unwrap();
+        let mut transient = self.transient.lock().unwrap();
+        for h in hashes {
+            transient.remove(&h);
+            keep.insert(h);
+        }
+    }
+
+    /// Drop the cached blobs that no `disk_cache=True` op named, except those waiting for
+    /// their commit. A node calls it when no job of the project runs.
+    pub async fn release(&self) -> Result<()> {
+        let pending = self.pending.lock().await;
+        let gone: Vec<String> = {
+            let mut transient = self.transient.lock().unwrap();
+            let gone = transient
+                .iter()
+                .filter(|h| !pending.hashes.contains(*h))
+                .cloned()
+                .collect::<Vec<_>>();
+            for h in &gone {
+                transient.remove(h);
+            }
+            gone
+        };
+        self.keep.lock().unwrap().clear();
+        for h in gone {
+            let p = self.cache.join(&h);
+            if let Ok(meta) = std::fs::metadata(&p) {
+                std::fs::remove_file(&p)?;
+                let held = self.cache_held.load(Ordering::Relaxed);
+                if held != u64::MAX {
+                    self.cache_held
+                        .store(held.saturating_sub(meta.len()), Ordering::Relaxed);
+                }
+            }
+            let _ = std::fs::remove_dir_all(self.cache.join(format!("{h}.d")));
+        }
+        Ok(())
     }
 
     /// Every stored blob with the time it was written (microseconds since the epoch),
@@ -930,6 +995,26 @@ mod tests {
         );
         let listed: Vec<_> = fresh.blobs().list_stream().try_collect().await.unwrap();
         assert_eq!(listed.len(), 44);
+    }
+
+    #[tokio::test]
+    async fn release_drops_uploaded_blobs_unless_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "cache").await;
+        let once = s
+            .blobs()
+            .put_bytes_later(b"one pass".to_vec())
+            .await
+            .unwrap();
+        let kept = s.blobs().put_bytes_later(b"kept".to_vec()).await.unwrap();
+        s.blobs().keep([kept.clone()]);
+        s.blobs().release().await.unwrap();
+        assert!(s.blobs().cached(&once).is_some(), "waiting for its commit");
+        s.blobs().settle().await.unwrap();
+        s.blobs().release().await.unwrap();
+        assert!(s.blobs().cached(&once).is_none(), "uploaded, then dropped");
+        assert!(s.blobs().cached(&kept).is_some());
+        assert_eq!(s.blobs().read(&once).await.unwrap(), b"one pass");
     }
 
     #[tokio::test]

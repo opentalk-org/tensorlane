@@ -34,6 +34,8 @@ pub struct Ctx {
     pub memory: fg_core::Budget,
     /// The commit log on a cluster; `None` commits straight into Lance (test mode).
     pub log: Option<Arc<dyn CommitLog>>,
+    /// Outputs of `disk_cache=True` ops: their blobs stay in this machine's disk cache.
+    pub disk_cached: fg_graph::DiskCached,
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
     batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
@@ -53,6 +55,58 @@ pub struct Ctx {
 pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, bool)>;
 
 impl Ctx {
+    /// Store a call's return value as a blob; a `disk_cache=True` op's stays cached here,
+    /// with the blobs it names.
+    pub(crate) async fn put_result(
+        &self,
+        op: &fg_protocol::OpSpec,
+        value: &arrow::array::RecordBatch,
+    ) -> Result<String> {
+        let blobs = self.tables.store().blobs();
+        let hash = blobs
+            .put_bytes(crate::stages::source::ipc_bytes(value)?)
+            .await?;
+        if op.options.disk_cache {
+            let mut named = Vec::new();
+            fg_store::batch_blobs(value, &mut named);
+            blobs.keep(named.iter().map(|k| k.to_hex()).chain([hash.clone()]));
+        }
+        Ok(hash)
+    }
+
+    /// Keep the blobs that writes of `disk_cache=True` outputs name in this machine's disk
+    /// cache. Nothing to do (the common case) costs one lookup.
+    pub(crate) fn keep_blobs(&self, table: &str, writes: &[crate::commit::Write]) {
+        use crate::commit::Write;
+        let kept = self.disk_cached.of(table);
+        if matches!(kept, fg_graph::Kept::None) {
+            return;
+        }
+        let mut named = Vec::new();
+        for w in writes {
+            let (Write::Upsert(b)
+            | Write::Append(b)
+            | Write::Sync(b)
+            | Write::Cells(b)
+            | Write::Replace(b)) = w
+            else {
+                continue;
+            };
+            for (i, f) in b.schema().fields().iter().enumerate() {
+                if match &kept {
+                    fg_graph::Kept::Columns(cs) => cs.contains(&f.name().as_str()),
+                    _ => true,
+                } {
+                    fg_store::blob_hashes(b.column(i), f, &mut named);
+                }
+            }
+        }
+        self.tables
+            .store()
+            .blobs()
+            .keep(named.iter().map(|k| k.to_hex()));
+    }
+
     /// The commit sink of a table (`cache:<op>` for an op's cache), created on first use.
     pub fn sink(self: &Arc<Self>, table: &str) -> Arc<CommitSink> {
         self.sinks
@@ -332,6 +386,7 @@ impl NodeRuntime {
             config: self.config.clone(),
             memory: self.memory.clone(),
             log: self.log.clone(),
+            disk_cached: index.disk_cached(),
             sinks: Mutex::default(),
             batchers: Mutex::default(),
             done: Mutex::default(),

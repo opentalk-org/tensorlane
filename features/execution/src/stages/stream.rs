@@ -32,7 +32,6 @@ use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
 use super::feed::{CallFeed, Param, Pushed, Select, Source, bucket_of, prefix};
-use super::source::ipc_bytes;
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
@@ -856,7 +855,7 @@ impl StreamStage {
                     yields,
                 } => {
                     let result_blob = match &result {
-                        Some(b) => Some(ctx.tables.store().blobs().put_bytes(ipc_bytes(b)?).await?),
+                        Some(b) => Some(ctx.put_result(&self.op, b).await?),
                         None => None,
                     };
                     let cursor = CallCursor {

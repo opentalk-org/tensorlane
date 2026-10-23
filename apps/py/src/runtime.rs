@@ -231,6 +231,17 @@ impl Runtime {
         })
     }
 
+    /// A local path holding a blob that `p.get` returns: it stays in the disk cache.
+    fn kept_blob_path(&self, py: Python<'_>, hash: String) -> PyResult<String> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move {
+            Ok(h.kept_blob_path(&hash)
+                .await?
+                .to_string_lossy()
+                .into_owned())
+        })
+    }
+
     /// The Arrow IPC bytes of the return value of the call with this key base (`.result`).
     fn call_result<'py>(
         &self,

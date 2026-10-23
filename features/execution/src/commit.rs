@@ -178,6 +178,7 @@ async fn apply(
     if writes.is_empty() {
         return Ok(0);
     }
+    ctx.keep_blobs(table, &writes);
     if let Some(log) = &ctx.log {
         let rows = writes.iter().map(Write::rows).sum();
         pending.push(log.submit(table, writes, urgent));

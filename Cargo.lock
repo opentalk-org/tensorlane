@@ -2617,6 +2617,7 @@ dependencies = [
  "fg-partitions",
  "fg-protocol",
  "fg-sql",
+ "fg-store",
  "fg-streaming",
  "fg-system",
  "fg-tables",

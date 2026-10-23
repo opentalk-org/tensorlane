@@ -827,9 +827,24 @@ impl NodeHost {
         Ok(())
     }
 
-    /// Stop a project's worker processes once it has had no job here for `worker_idle`.
+    /// Stop a project's worker processes once it has had no job here for `worker_idle`. With
+    /// no job of the project running, its blobs that no `disk_cache=True` op named go now.
     fn reap_later(self: Arc<Self>, project: String) {
         tokio::spawn(async move {
+            let idle = |node: &Self| {
+                !node
+                    .jobs
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|j| j.project == project)
+            };
+            if idle(&self)
+                && let Ok(pn) = self.project_of(&project).await
+                && let Err(e) = pn.store.blobs().release().await
+            {
+                tracing::warn!("dropping cached blobs of {project}: {e}");
+            }
             tokio::time::sleep(self.opts.worker_idle).await;
             if self
                 .jobs
