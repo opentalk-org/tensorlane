@@ -7,5 +7,5 @@ mod registry;
 mod sts;
 
 pub use policy::Policy;
-pub use registry::{Access, ClientStore, Grant, Registry, cert_fingerprint};
-pub use sts::{StoreCredentials, assume_role};
+pub use registry::{Access, Grant, Registry};
+pub use sts::assume_role;

@@ -18,7 +18,10 @@ mod shm;
 pub mod tls;
 
 pub use buffers::body_bytes;
-pub use conn::{Conn, Remote, Rx, TransportKind, Tx, direct_pair, supported};
+pub use conn::{Conn, Remote, TransportKind, direct_pair, supported};
+
 pub use net::{Address, Listener, dial};
-pub use peer::{Peer, Replies, Tap};
-pub use shm::{SHM_MIN_BYTES, shm_dir};
+
+pub use peer::{Peer, Replies};
+
+pub use shm::shm_dir;

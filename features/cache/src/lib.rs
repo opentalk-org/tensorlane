@@ -8,8 +8,10 @@ mod keyset;
 mod probe;
 mod store;
 
-pub use gc::{DEFAULT_RETENTION, GcReport, collect, parse_retention};
+pub use gc::{DEFAULT_RETENTION, collect, parse_retention};
 pub use keys::{cell_keys, hash_row_values};
-pub use keyset::{KEYSET_CAP, KeySet, SortedKeys, missing_from};
+pub use keyset::KeySet;
+
 pub use probe::merge_probe;
-pub use store::{CACHE_INDEX, CACHE_KEY, OpCache, cell_entries, entry_keys, index as index_cache};
+
+pub use store::{CACHE_KEY, OpCache, cell_entries, entry_keys, index as index_cache};

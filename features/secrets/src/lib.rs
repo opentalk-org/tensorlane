@@ -47,7 +47,7 @@ impl SecretStore {
     }
 }
 
-pub fn key_path() -> PathBuf {
+pub(crate) fn key_path() -> PathBuf {
     if let Some(p) = std::env::var_os("FG_SECRET_KEY_FILE") {
         return PathBuf::from(p);
     }

@@ -6,6 +6,7 @@ mod blobs;
 mod credentials;
 mod layout;
 
-pub use blobs::BlobStore;
+pub(crate) use blobs::BlobStore;
 pub use credentials::{CredentialSource, Credentials, StoreOptions};
-pub use layout::{CONTRACT_VERSION, Store};
+
+pub use layout::Store;

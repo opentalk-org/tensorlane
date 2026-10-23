@@ -10,9 +10,8 @@ mod refs;
 mod rewrite;
 
 pub use classify::{Arm, ViewShape, classify, reads_unversioned, selects_id};
-pub use engine::{
-    DELETED, POS_CARRY, Params, ReadPosition, Snapshot, SqlEngine, bind, cursor_position,
-};
-pub use external::{ExternalKind, ExternalTable, parse_external};
+pub use engine::{DELETED, POS_CARRY, Params, Snapshot, SqlEngine, bind};
+pub use external::parse_external;
 pub use refs::{RefShape, ref_shape};
-pub use rewrite::{VersionRef, bind_params, referenced_tables, rewrite_versions};
+
+pub use rewrite::{VersionRef, referenced_tables, rewrite_versions};

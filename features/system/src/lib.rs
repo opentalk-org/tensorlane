@@ -8,6 +8,5 @@ mod writer;
 
 pub use catalog_tables::{CATALOG_TABLES, catalog_table};
 pub use writer::{
-    APPENDED_TABLES, CallEvent, ErrorEvent, LANCE_TABLES, LogEvent, SystemSink, SystemWriter,
-    empty_system_table,
+    APPENDED_TABLES, CallEvent, ErrorEvent, LogEvent, SystemSink, SystemWriter, empty_system_table,
 };

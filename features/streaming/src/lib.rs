@@ -7,4 +7,5 @@ mod cursor;
 mod live;
 
 pub use cursor::{CallCursor, PassRead, Position, StreamRead, YieldPoint, resume_point};
-pub use live::{Changed, LiveLog};
+
+pub use live::LiveLog;

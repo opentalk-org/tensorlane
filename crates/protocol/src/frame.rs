@@ -178,7 +178,8 @@ pub fn decode_raw(bytes: Buffer) -> Result<RawFrame> {
 }
 
 /// Decode one frame whose body (if any) is inline.
-pub fn decode_frame(bytes: Buffer) -> Result<Frame> {
+#[cfg(test)]
+fn decode_frame(bytes: Buffer) -> Result<Frame> {
     let raw = decode_raw(bytes)?;
     let body = match raw.kind {
         BodyKind::None => None,

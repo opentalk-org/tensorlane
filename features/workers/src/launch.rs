@@ -161,58 +161,6 @@ pub fn k3s_pod(l: &Launch, node_name: &str, namespace: &str) -> Value {
     })
 }
 
-/// The node runtime as a DaemonSet: one per machine, host IPC, the machine caches and
-/// socket directory as `hostPath` volumes.
-pub fn k3s_daemonset(image: &str, coordinator: &str, cache_root: &str, namespace: &str) -> Value {
-    json!({
-        "apiVersion": "apps/v1",
-        "kind": "DaemonSet",
-        "metadata": {"name": "fieldgraph-node", "namespace": namespace},
-        "spec": {
-            "selector": {"matchLabels": {"app.kubernetes.io/name": "fieldgraph-node"}},
-            "template": {
-                "metadata": {"labels": {"app.kubernetes.io/name": "fieldgraph-node"}},
-                "spec": {
-                    "hostIPC": true,
-                    "hostNetwork": true,
-                    "serviceAccountName": "fieldgraph-node",
-                    "containers": [{
-                        "name": "node",
-                        "image": image,
-                        "args": ["node", "--connect", coordinator, "--runtime", "k3s"],
-                        "env": [{"name": "FG_NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}}],
-                        "volumeMounts": [{"name": "fg-cache", "mountPath": cache_root}],
-                    }],
-                    "volumes": [{"name": "fg-cache", "hostPath": {"path": cache_root, "type": "DirectoryOrCreate"}}],
-                },
-            },
-        },
-    })
-}
-
-/// The coordinator as a Deployment with Postgres (`FG_CATALOG`).
-pub fn k3s_coordinator(image: &str, store: &str, namespace: &str) -> Value {
-    json!({
-        "apiVersion": "apps/v1",
-        "kind": "Deployment",
-        "metadata": {"name": "fieldgraph-coordinator", "namespace": namespace},
-        "spec": {
-            "replicas": 1,
-            "selector": {"matchLabels": {"app.kubernetes.io/name": "fieldgraph-coordinator"}},
-            "template": {
-                "metadata": {"labels": {"app.kubernetes.io/name": "fieldgraph-coordinator"}},
-                "spec": {"containers": [{
-                    "name": "coordinator",
-                    "image": image,
-                    "args": ["server", "--store", store],
-                    "env": [{"name": "FG_CATALOG", "valueFrom": {"secretKeyRef": {"name": "fieldgraph-postgres", "key": "url"}}}],
-                    "ports": [{"containerPort": 7333}],
-                }]},
-            },
-        },
-    })
-}
-
 /// The `systemd-run` wrapper that puts a process worker in its own cgroup with the
 /// worker's CPU and memory limits, when this machine delegates cgroups to the user.
 pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
@@ -469,13 +417,6 @@ mod tests {
         assert_eq!(
             p["spec"]["containers"][0]["resources"]["limits"]["nvidia.com/gpu"],
             1
-        );
-        let ds = k3s_daemonset("fg:1", "fg://coord:7333", "/var/cache/fg", "fg");
-        assert_eq!(ds["kind"], "DaemonSet");
-        assert_eq!(ds["spec"]["template"]["spec"]["hostIPC"], true);
-        assert_eq!(
-            k3s_coordinator("fg:1", "s3://b", "fg")["kind"],
-            "Deployment"
         );
     }
 

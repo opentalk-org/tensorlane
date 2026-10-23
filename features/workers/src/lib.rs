@@ -16,10 +16,6 @@ mod launch;
 mod node;
 mod pool;
 
-pub use bundle::unpack;
-pub use env::{Env, build as build_env, cache_root, env_paths, python_version};
-pub use launch::{
-    BASE_IMAGE, Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_coordinator,
-    k3s_daemonset, k3s_pod,
-};
+pub use env::cache_root;
+pub use launch::Mode;
 pub use node::{NodeHost, NodeOptions};
