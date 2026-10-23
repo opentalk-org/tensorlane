@@ -178,7 +178,7 @@ class Table:
     def __delitem__(self, column: str) -> None:
         """Remove a column's recipe; cached values stay until GC."""
     def of(self, type_: type) -> "Table":
-        """Yields that are instances of this type; its fields (dict: keys) become columns."""
+        """Yields of exactly this type; its fields (dict: keys) become columns."""
 
     # Editable tables only (p.table with literal rows or None):
     def append(self, rows: Iterable[Mapping | Any]) -> None: ...
