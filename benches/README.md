@@ -32,8 +32,9 @@ uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
 uv run --project python python benches/wide_cluster.py 3 64       # 64 MB cells, one hop, local cluster
-uv run --project python python benches/first_row.py 10000
-uv run --project python python benches/rerun.py 1000000
+uv run --project python python benches/first_row.py 10000 [cluster]
+uv run --project python python benches/rerun.py 1000000 [cluster]
+uv run --project python python benches/coordinator_cpu.py 1,3,6 20 # coordinator CPU per commit
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
 uv run --project python python benches/cluster_sim.py 20000 1,2,4  # simulated machines
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
@@ -459,6 +460,36 @@ earlier run of the same op and links (load 4.8 at its start), the last three fro
 - 8 machines and other latencies are not reported: 6 cores cannot give 8 machines a core
   each.
 
+## Coordinator CPU per commit
+
+`benches/coordinator_cpu.py 1,3,6 20` (`fg server` and N `fg node` over TCP+TLS; an async
+per-row op over partition leases; the coordinator's utime + stime from `/proc` over a
+20 s window, minus its idle CPU with the same nodes connected). Debug `fg` build, other
+builds running (load 5–6):
+
+| Nodes | Commits/s (measured) | Coordinator, % of one core | Idle | CPU per commit |
+| --- | --- | --- | --- | --- |
+| 1 | 5.5 | 6.55% | 0.05% | 11.7 ms |
+| 3 | 9.9 | 9.65% | 0.05% | 9.7 ms |
+| 6 | 8.4 | 12.3% | 0.10% | 14.6 ms |
+
+- The 5%-of-a-core target at 10 commits/s (C-PERF-006) is missed by the debug build. A
+  release build is not measured.
+- Projection for 100 machines at one commit each per 10 s (10 commits/s): about 10–15% of
+  a core with this build, linear in the commit rate.
+
+## Local-cluster first row and rerun
+
+One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
+`benches/rerun.py N cluster`):
+
+| Bench | Commit interval | Median | p99 | Target |
+| --- | --- | --- | --- | --- |
+| first row, 5 stages, 10 000 source rows | 2 s | 0.528 s | 0.827 s | ≤ 2 s + interval; ≤ 1 s with same-machine uncommitted reads: met |
+| first row, same | 10 s | 0.492 s | 0.759 s | met: the first row does not wait for a commit |
+| all-hit rerun, 20 000 rows, 5 ops | 2 s | 0.141 s | 0.228 s | (first run 5.66 s) |
+| all-hit rerun, 1 000 000 rows | 2 s | not measured | | ≤ 10 s (C-PERF-009): the first run fails (limits below) |
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
@@ -469,7 +500,12 @@ earlier run of the same op and links (load 4.8 at its start), the last three fro
   the other slots keep running, so 4 slow batches at once stall the stage.
 - **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
   the 200k target was met idle before and is not re-measured idle.
-- The coordinator's CPU at 10 commits/s has no bench yet.
+- **Coordinator CPU** at about 10 commits/s is 6.5–12% of a core with the debug `fg`
+  (10–15 ms of CPU per commit), above the 5% target; the release build is not measured
+  yet (see "Coordinator CPU per commit").
+- **A 200 000-row first run of `rerun.py` on a local cluster fails** with "Retryable commit
+  conflict … DataReplacement transaction was preempted by concurrent transaction
+  DataReplacement", reported as `PermissionDenied`. 20 000 rows succeed. Not fixed.
 - **Pack count** grows by one per commit of a node and per durable put (about 864 000 a
   day at 100 machines committing every 10 s) until `fg gc` merges small packs; between
   two GCs, commit cost grows with the packs added (`packs` phase above).

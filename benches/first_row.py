@@ -1,9 +1,9 @@
 """Time for the first row to reach training (design §12 stage 2, checklist C-PERF-008):
-source → 1→1 → 1→N → filter view → trainer, all listed in one run, in test mode. The
+source → 1→1 → 1→N → filter view → trainer, all listed in one run, in test mode or on a local cluster. The
 trainer records when its first row arrives; the figure is that time minus the time
 `p.run` was called.
 
-    uv run --project python python benches/first_row.py [N]
+    uv run --project python python benches/first_row.py [N] [test|cluster]
 """
 
 import os
@@ -41,8 +41,8 @@ def train(rows: Iterable[dict], mark: str) -> int:
     return seen
 
 
-def once(n: int) -> float:
-    p = project()
+def once(n: int, mode: str) -> float:
+    p = project(mode)
     mark = os.path.join(tempfile.mkdtemp(prefix="fg-first-row-"), "first")
     docs = p.table("docs", fg.op(source)(n=n))
     docs["n"] = fg.op(length)(docs.text)
@@ -58,8 +58,9 @@ def once(n: int) -> float:
 
 def main() -> None:
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 10_000
+    mode = sys.argv[2] if len(sys.argv) > 2 else "test"
     print(f"# first_row on {hardware()}")
-    report("first_row", f"5 stages, {n} source rows, test mode", "s", [once(n) for _ in range(RUNS)])
+    report("first_row", f"5 stages, {n} source rows, {mode} mode", "s", [once(n, mode) for _ in range(RUNS)])
 
 
 if __name__ == "__main__":

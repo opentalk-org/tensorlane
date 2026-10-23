@@ -2,7 +2,7 @@
 batched 1→1 ops, run once to fill the cache, then rerun. Every cell is a hit, so the rerun
 is planning plus the cache probe.
 
-    uv run --project python python benches/rerun.py [N]
+    uv run --project python python benches/rerun.py [N] [test|cluster]
 """
 
 import sys
@@ -19,8 +19,9 @@ def inc(x: list[int]) -> list[int]:
 
 def main() -> None:
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000
-    print(f"# rerun on {hardware()}")
-    p = project()
+    mode = sys.argv[2] if len(sys.argv) > 2 else "test"
+    print(f"# rerun on {hardware()}, {mode} mode")
+    p = project(mode)
     t = p.table("nums", [{"id": str(i), "c0": i} for i in range(n)])
     ops = [fg.op(inc, name=f"inc{k}", batch=fg.Batch(max_items=4096)) for k in range(5)]
     for k, op in enumerate(ops):

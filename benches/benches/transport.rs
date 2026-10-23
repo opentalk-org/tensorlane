@@ -6,6 +6,8 @@
 //!   and answers with an empty reply. Reported as payload GB/s.
 //! - Small: 1-row batches as sequential request/reply round trips (messages/s and
 //!   latency), and with 64 requests in flight.
+//! - Copies: bytes the sender copied into shared-memory bodies per batch
+//!   (`fg_transport::body_bytes`).
 //! - Wire bytes: the `Batch` frame of a 1-column op over a 10-column table (the node sends
 //!   `_id` plus the op's columns), per row, against that column's Arrow size.
 //!
@@ -127,6 +129,7 @@ fn main() {
                 let batch = int_batch(size);
                 let count = (mb << 20) / size;
                 let mut rates = Vec::new();
+                let (copied0, named0) = fg_transport::body_bytes();
                 for _ in 0..RUNS {
                     let t = Instant::now();
                     for _ in 0..count {
@@ -142,6 +145,20 @@ fn main() {
                     "GB/s",
                     rates,
                 );
+                if kind == "shm" {
+                    // The batch is private memory: each buffer is copied once into the
+                    // arena. Buffers already in shared memory are named, not copied
+                    // (`handoff` bench).
+                    let (copied, named) = fg_transport::body_bytes();
+                    let batches = (RUNS * count) as f64;
+                    println!(
+                        "transport  {kind}: {} MB private batches: {:.0} bytes copied per batch ({:.2} per payload byte), {:.0} named",
+                        size >> 20,
+                        (copied - copied0) as f64 / batches,
+                        (copied - copied0) as f64 / batches / size as f64,
+                        (named - named0) as f64 / batches,
+                    );
+                }
             }
             let one = int_batch(8);
             let mut lat = Vec::new();
