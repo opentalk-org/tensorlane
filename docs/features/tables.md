@@ -9,7 +9,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   `_id` index, gives each row's address. Each fragment touched gets one new data file for
   the column, written in row order from the new cells, the values it held for the other
   rows (read only when some rows have no new cell), and NULL for deleted rows; one Lance
-  `DataReplacement` swaps the files in. Nothing is joined. Rows never move, so a table
+  `DataReplacement` swaps the files in, or, for a column's first cells, one `Merge` adds the
+  column with its files. Nothing is joined. Rows never move, so a table
   read with its columns is a sequential scan, and recomputing a column writes one new copy
   of it in each fragment it touches.
 - A fragment holds at most 65 536 rows, so a commit of a few cells rewrites one small file.

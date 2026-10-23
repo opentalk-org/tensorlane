@@ -1,7 +1,9 @@
 //! The node runtime's per-machine commit log (design §7): every commit of every job of a
 //! project on this machine goes into one log per commit interval, written with one PUT.
-//! The coordinator registers the log under the lease generations its entries carry and
-//! builds their Lance versions; a commit resolves once that is done.
+//! Appends are written to the store as files first (`fg_partitions::prepare`), so their log
+//! entries carry only file references. The coordinator registers the log under the lease
+//! generations its entries carry and builds their Lance versions; a commit resolves once
+//! that is done.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -11,6 +13,7 @@ use fg_core::{Error, PartitionRange, Result};
 use fg_execution::{CommitLog, Write};
 use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
 use fg_store::Store;
+use fg_tables::Tables;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
@@ -39,20 +42,25 @@ impl NodeLog {
         project: String,
         node: String,
         store: Store,
+        tables: Arc<Tables>,
         coord: Arc<CoordLink>,
         interval: Duration,
         max_bytes: usize,
     ) -> Arc<NodeLog> {
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run(project, node, store, coord, interval, max_bytes, rx));
+        tokio::spawn(run(
+            project, node, store, tables, coord, interval, max_bytes, rx,
+        ));
         Arc::new(NodeLog { tx })
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     project: String,
     node: String,
     store: Store,
+    tables: Arc<Tables>,
     coord: Arc<CoordLink>,
     interval: Duration,
     max_bytes: usize,
@@ -80,10 +88,10 @@ async fn run(
                 Ok(None) | Err(_) => break,
             }
         }
-        seq = seq.max(fg_catalog::now_micros() as u64);
-        let path = format!("{LOG_DIR}/{node}/{seq:020}.fglog");
-        seq += 1;
-        let results = flush(&project, &node, &store, &coord, &path, seq, &mut batch).await;
+        let results = flush(
+            &project, &node, &store, &tables, &coord, &mut seq, &mut batch,
+        )
+        .await;
         match results {
             Ok(per_pending) => {
                 for (p, r) in batch.into_iter().zip(per_pending) {
@@ -100,22 +108,41 @@ async fn run(
     }
 }
 
-/// Write one log and register it; the result of each pending commit, in order.
+/// How often a node runtime prepares a write again after the coordinator found it stale (a
+/// cell write whose fragment another node rewrote since it was prepared).
+const RETRIES: usize = 10;
+
+/// Write one log and register it; the result of each pending commit, in order. Prepared
+/// writes refused as stale are prepared again on the latest version and sent in a new log.
+#[allow(clippy::too_many_arguments)]
 async fn flush(
     project: &str,
     node: &str,
     store: &Store,
+    tables: &Tables,
     coord: &CoordLink,
-    path: &str,
-    seq: u64,
+    seq: &mut u64,
     batch: &mut [Pending],
 ) -> Result<Vec<Result<Option<u64>>>> {
     // A log is the commit: every blob its rows name is in the object store first (§7).
     store.blobs().settle().await?;
-    let mut writes = Vec::new();
-    let mut owner = Vec::new();
+    // (pending, the write as logged, the write to prepare again if it is stale)
+    let mut units: Vec<(usize, Write, Option<Write>)> = Vec::new();
     for (i, p) in batch.iter_mut().enumerate() {
-        for w in std::mem::take(&mut p.writes) {
+        let writes_of_p = std::mem::take(&mut p.writes);
+        for (w, source) in fg_partitions::prepare(tables, &p.table, writes_of_p).await? {
+            units.push((i, w, source));
+        }
+    }
+    let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
+    for round in 0.. {
+        *seq = (*seq).max(fg_catalog::now_micros() as u64);
+        let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
+        *seq += 1;
+        let mut writes = Vec::with_capacity(units.len());
+        let mut sources = Vec::with_capacity(units.len());
+        for (i, w, source) in units.drain(..) {
+            let p = &batch[i];
             writes.push((
                 LogEntry {
                     job: p.job.clone(),
@@ -130,31 +157,40 @@ async fn flush(
                 },
                 w,
             ));
-            owner.push(i);
+            sources.push((i, source));
         }
-    }
-    let footer = LogFooter {
-        format: 1,
-        project: project.to_string(),
-        node: node.to_string(),
-        seq,
-        written: fg_catalog::now_micros(),
-        entries: vec![],
-        built: None,
-    };
-    write_log(store, path, footer, writes).await?;
-    let reply = coord
-        .call("log", json!({"project": project, "path": path}))
-        .await?;
-    let entries = reply["entries"]
-        .as_array()
-        .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
-    let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
-    for (e, &i) in entries.iter().zip(&owner) {
-        if let Some(err) = e["error"].as_str() {
-            out[i] = Err(Error::PermissionDenied(err.to_string()));
-        } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
-            out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
+        let footer = LogFooter {
+            format: 1,
+            project: project.to_string(),
+            node: node.to_string(),
+            seq: *seq,
+            written: fg_catalog::now_micros(),
+            entries: vec![],
+            built: None,
+        };
+        write_log(store, &path, footer, writes).await?;
+        let reply = coord
+            .call("log", json!({"project": project, "path": path}))
+            .await?;
+        let entries = reply["entries"]
+            .as_array()
+            .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+        for (e, (i, source)) in entries.iter().zip(sources) {
+            if let (Some(_), Some(source)) = (e["stale"].as_str(), source)
+                && round < RETRIES
+            {
+                let table = &batch[i].table;
+                for (w, source) in fg_partitions::prepare(tables, table, vec![source]).await? {
+                    units.push((i, w, source));
+                }
+            } else if let Some(err) = e["error"].as_str().or(e["stale"].as_str()) {
+                out[i] = Err(Error::PermissionDenied(err.to_string()));
+            } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
+                out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
+            }
+        }
+        if units.is_empty() {
+            break;
         }
     }
     Ok(out)

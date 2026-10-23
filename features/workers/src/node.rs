@@ -579,6 +579,7 @@ impl NodeHost {
             name.to_string(),
             self.id.clone(),
             store.clone(),
+            tables.clone(),
             self.coord.clone(),
             self.opts.config.commit_interval,
             self.opts.config.commit_bytes,

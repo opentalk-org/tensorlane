@@ -12,6 +12,7 @@ arrow.workspace = true
 futures.workspace = true
 lance.workspace = true
 lance-index.workspace = true
+prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -58,8 +58,17 @@ pub struct LogFooter {
     pub built: Option<Vec<Built>>,
 }
 
-/// What building one entry gave: the version it made, or why it was refused.
-pub type Built = std::result::Result<Option<u64>, String>;
+/// What building one entry gave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Built {
+    /// Applied: the version it made (`None`: it changed nothing).
+    Applied(Option<u64>),
+    /// Refused for good (a stale lease): never applied.
+    Refused(String),
+    /// A prepared write refused because a commit since it was prepared touched the same
+    /// files: never applied; the node runtime prepares it again on the latest version.
+    Stale(String),
+}
 
 fn encode_into(body: &mut Vec<u8>, batch: &RecordBatch) -> Result<()> {
     let mut w = StreamWriter::try_new(body, &batch.schema()).map_err(Error::storage)?;
@@ -109,9 +118,12 @@ pub async fn write_log(
                 e.predicate = Some(serde_json::to_string(target).map_err(Error::protocol)?);
                 encode_into(&mut body, runs)?;
             }
+            Write::Prepared(p) => body.extend(p.encode()),
             _ => encode_into(&mut body, w.batch().expect("rows"))?,
         }
         e.len = body.len() as u64 - e.offset;
+        // The next entry's Arrow buffers stay 8-byte aligned.
+        body.resize(body.len().next_multiple_of(8), 0);
         footer.entries.push(e);
     }
     let meta = serde_json::to_vec(&footer).map_err(Error::protocol)?;
@@ -173,17 +185,16 @@ pub async fn read_entries(
         .enumerate()
         .filter(|(i, e)| keep(*i, e))
     {
-        let batch = if e.len > 0 {
-            Some(decode(
-                store.get_range(path, e.offset..e.offset + e.len).await?,
-            )?)
+        let bytes = if e.len > 0 {
+            Some(store.get_range(path, e.offset..e.offset + e.len).await?)
         } else {
             None
         };
-        out.push((
-            e.clone(),
-            Write::from_parts(&e.kind, batch, e.predicate.clone())?,
-        ));
+        let w = match (e.kind.as_str(), bytes) {
+            ("prepared", Some(b)) => Write::Prepared(Box::new(fg_tables::Prepared::decode(&b)?)),
+            (kind, b) => Write::from_parts(kind, b.map(decode).transpose()?, e.predicate.clone())?,
+        };
+        out.push((e.clone(), w));
     }
     Ok(out)
 }
@@ -271,7 +282,11 @@ mod tests {
         assert!(matches!(&all[1].1, Write::Delete(p) if p == "_id = 'z'"));
         assert_eq!(all[0].0.rows, 2);
 
-        let built = vec![Ok(Some(4)), Err("stale".to_string()), Ok(None)];
+        let built = vec![
+            Built::Applied(Some(4)),
+            Built::Refused("fenced".to_string()),
+            Built::Stale("conflict".to_string()),
+        ];
         seal_log(&store, "logs/n1/7.fglog", f, built.clone())
             .await
             .unwrap();

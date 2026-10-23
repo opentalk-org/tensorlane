@@ -1390,8 +1390,9 @@ impl Server {
                 let entries: Vec<Value> = results
                     .into_iter()
                     .map(|r| match r {
-                        Ok(v) => json!({"version": v}),
-                        Err(e) => json!({"error": e}),
+                        fg_partitions::Built::Applied(v) => json!({"version": v}),
+                        fg_partitions::Built::Refused(e) => json!({"error": e}),
+                        fg_partitions::Built::Stale(e) => json!({"stale": e}),
                     })
                     .collect();
                 Ok(json!({"entries": entries}))

@@ -208,7 +208,9 @@ def test_leases_longer_than_the_hand_off_time_still_end(tmp_path, monkeypatch, m
         c.close()
 
 
-def test_a_ddp_worker_dealt_over_nodes_keeps_its_ranks_on_the_home_node(tmp_path, monkeypatch, module, counter):
+def test_a_ddp_worker_dealt_over_nodes_keeps_its_ranks_on_the_home_node(
+    tmp_path, monkeypatch, module, counter
+):
     # Generator calls run on the home node's processes: a group with a rank elsewhere
     # never started.
     c = Cluster(tmp_path)
@@ -745,3 +747,38 @@ def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
     assert sorted(ranks) == [0, 1] and {e["host"] for e in ranks.values()} == {"m1", "m2"}
     assert all(e["sum"] == 1.0 for e in ranks.values()), "gloo all_reduce of 0+1"
     assert rows(p, "SELECT n FROM out") == [{"n": 10}]
+
+
+def log_entries(c, p) -> list[dict]:
+    """Every commit log's entries, in the order the logs were written."""
+    out = []
+    for f in sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"), key=lambda f: f.name):
+        b = f.read_bytes()
+        n = int.from_bytes(b[-16:-8], "little")
+        out += json.loads(b[-16 - n : -16])["entries"]
+    return out
+
+
+def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(50)])
+        t["d"] = fg.op(m.double)(t.x)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        before = len(log_entries(c, p))
+        t.append([{"id": f"r{i}", "x": i} for i in range(50, 250)])
+        assert p.run(t.d).wait(120).status == "succeeded"
+        second = log_entries(c, p)[before:]
+        prepared = {e["table"] for e in second if e["kind"] == "prepared" and e["rows"] > 0}
+        # The op cache and fg.calls exist after the first job: the second job's node runtime
+        # writes their new rows as Lance files, and the log names those files.
+        assert {"cache:double", "fg.calls"} <= prepared, second
+        assert not {e["table"] for e in second if e["kind"] == "append"} & prepared
+        got = rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")
+        assert got[0]["n"] == 250
+        assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] >= 2
+    finally:
+        c.close()

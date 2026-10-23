@@ -5,7 +5,7 @@
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use fg_core::{Error, Result};
-use fg_tables::Tables;
+use fg_tables::{Prepared, Tables};
 
 #[derive(Debug)]
 pub enum Write {
@@ -26,6 +26,9 @@ pub enum Write {
         runs: RecordBatch,
         target: fg_tables::RefTarget,
     },
+    /// Rows already written as files by the node runtime; committing them is one manifest
+    /// commit (`Tables::commit_prepared`).
+    Prepared(Box<Prepared>),
 }
 
 impl Write {
@@ -38,6 +41,7 @@ impl Write {
             | Write::Replace(b)
             | Write::Refs { runs: b, .. } => b.get_array_memory_size(),
             Write::Delete(p) => p.len(),
+            Write::Prepared(_) => 0,
         }
     }
 
@@ -49,6 +53,7 @@ impl Write {
             | Write::Cells(b)
             | Write::Replace(b) => b.num_rows() as u64,
             Write::Delete(_) | Write::Refs { .. } => 0,
+            Write::Prepared(p) => p.rows(),
         }
     }
 
@@ -61,6 +66,7 @@ impl Write {
             Write::Delete(_) => "delete",
             Write::Replace(_) => "replace",
             Write::Refs { .. } => "refs",
+            Write::Prepared(_) => "prepared",
         }
     }
 
@@ -72,7 +78,7 @@ impl Write {
             | Write::Cells(b)
             | Write::Replace(b)
             | Write::Refs { runs: b, .. } => Some(b),
-            Write::Delete(_) => None,
+            Write::Delete(_) | Write::Prepared(_) => None,
         }
     }
 
@@ -146,9 +152,48 @@ pub async fn apply(
                     }
                 }
             }
+            (Write::Prepared(p), Some(cs)) if p.cells().is_some() => {
+                for n in p.cells().unwrap() {
+                    if !cs.contains(n) {
+                        cs.push(n.clone());
+                    }
+                }
+            }
             _ => columns = None,
         }
     }
+    let groups = group(writes)?;
+    let mut version = None;
+    for g in groups {
+        let v = match g {
+            Write::Upsert(b) if rows_are == Rows::New => append(tables, table, b).await?,
+            Write::Upsert(b) => tables.upsert_rows(table, vec![b]).await?,
+            Write::Append(b) => append(tables, table, b).await?,
+            Write::Prepared(p) => Some(tables.commit_prepared(table, *p).await?),
+            Write::Sync(b) => tables.sync_rows(table, vec![b]).await?,
+            Write::Cells(b) => {
+                tables
+                    .write_cells(table, vec![fg_tables::CellWrite { batch: b }])
+                    .await?
+            }
+            Write::Delete(p) => tables.delete(table, &p).await?,
+            Write::Replace(b) => tables.replace_rows(table, vec![b]).await?,
+            Write::Refs { runs, target } => Some(tables.write_refs(table, runs, &target).await?),
+        };
+        if v.is_some() {
+            version = v;
+        }
+    }
+    Ok(Applied {
+        version,
+        rows,
+        columns,
+    })
+}
+
+/// Consecutive writes of one kind and schema joined, and cells of rows an earlier write
+/// carries folded into those rows, in order.
+fn group(writes: Vec<Write>) -> Result<Vec<Write>> {
     let mut groups: Vec<Write> = Vec::new();
     for w in writes {
         let w = match w {
@@ -174,31 +219,48 @@ pub async fn apply(
             (_, w) => groups.push(w),
         }
     }
-    let mut version = None;
-    for g in groups {
-        let v = match g {
-            Write::Upsert(b) if rows_are == Rows::New => tables.append_rows(table, vec![b]).await?,
-            Write::Upsert(b) => tables.upsert_rows(table, vec![b]).await?,
-            Write::Append(b) => tables.append_rows(table, vec![b]).await?,
-            Write::Sync(b) => tables.sync_rows(table, vec![b]).await?,
-            Write::Cells(b) => {
+    Ok(groups)
+}
+
+/// Append rows in two phases, as a node runtime does on a cluster (`prepare`), unless the
+/// table is new or the rows add columns.
+async fn append(tables: &Tables, table: &str, rows: RecordBatch) -> Result<Option<u64>> {
+    match tables
+        .prepare_append(table, std::slice::from_ref(&rows))
+        .await?
+    {
+        Some(p) => Ok(Some(tables.commit_prepared(table, p).await?)),
+        None => tables.append_rows(table, vec![rows]).await,
+    }
+}
+
+/// The writes of one table as a node runtime logs them: consecutive writes joined and cells
+/// of rows an earlier write carries folded into them (as `apply` does), then appends and
+/// cells written as files (`Write::Prepared`), so the log carries no rows for them. Each
+/// prepared write comes with the write it was prepared from, to prepare it again on a newer
+/// version if the coordinator finds it stale.
+pub async fn prepare(
+    tables: &Tables,
+    table: &str,
+    writes: Vec<Write>,
+) -> Result<Vec<(Write, Option<Write>)>> {
+    let mut out = Vec::new();
+    for w in group(writes)? {
+        let prepared = match &w {
+            Write::Append(b) => {
                 tables
-                    .write_cells(table, vec![fg_tables::CellWrite { batch: b }])
+                    .prepare_append(table, std::slice::from_ref(b))
                     .await?
             }
-            Write::Delete(p) => tables.delete(table, &p).await?,
-            Write::Replace(b) => tables.replace_rows(table, vec![b]).await?,
-            Write::Refs { runs, target } => Some(tables.write_refs(table, runs, &target).await?),
+            Write::Cells(b) => tables.prepare_cells(table, b).await?,
+            _ => None,
         };
-        if v.is_some() {
-            version = v;
-        }
+        out.push(match prepared {
+            Some(p) => (Write::Prepared(Box::new(p)), Some(w)),
+            None => (w, None),
+        });
     }
-    Ok(Applied {
-        version,
-        rows,
-        columns,
-    })
+    Ok(out)
 }
 
 /// Put the cells of rows that earlier writes in `groups` carry into those rows; the cells

@@ -60,10 +60,29 @@ side).
   of the project instead of writing Lance (`CommitLog` in `fg-execution`). The log is
   written every `FG_COMMIT_INTERVAL_MS` or at 64 MB, in one PUT, or within 20 ms when a
   sink flushes (a stage ends, a reader needs the rows).
-- A log is self-describing (`features/partitions/src/log.rs`): Arrow IPC entries, then a
-  JSON footer naming the project, node, sequence and, per entry, the job, lease
-  generation, table, partitions and byte range, then the footer length and a magic.
-  Readers fetch the footer and the entries they want with ranged reads.
+- A log is self-describing (`features/partitions/src/log.rs`): entries, then a JSON footer
+  naming the project, node, sequence and, per entry, the job, lease generation, table,
+  kind, partitions and byte range, then the footer length and a magic. Readers fetch the
+  footer and the entries they want with ranged reads.
+- Appends and cells are written in two phases. Before writing the log, the node runtime
+  writes them as Lance files on the table's latest version: new rows of an existing table
+  whose columns they fit (cache entries, `fg.*` records) as new fragments, and cells as
+  one new column file per fragment touched (`docs/features/tables.md`); the commit of a
+  column's first cells also adds the column.
+  The entry (`prepared`) carries the Lance transaction naming those files, no rows, and the
+  coordinator commits it as a manifest commit. Every other write (upserts, deletes, views,
+  the first rows of a table, rows adding a column, cells widening a column's type) carries
+  its rows as Arrow IPC
+  and is applied by the coordinator.
+- A prepared cell write is refused as stale when a commit since it was prepared rewrote
+  one of its fragments' columns (another node's cells of the same fragment, a compaction):
+  committing it would drop that commit's values. Its result is `stale`, and the node
+  runtime prepares it again on the latest version and sends it in its next log, up to 10
+  times.
+- Files of an entry the coordinator refuses (a stale lease, or a node that dies before its
+  log is registered) are referenced by no version; `fg gc` deletes them once they are older
+  than Lance's 7-day threshold for unreferenced files, so files of a log still in flight
+  are never deleted.
 - The node then calls `log` on the coordinator. The coordinator checks every entry's
   generation, builds the fresh ones into Lance (one commit per job and table in the log,
   tables in parallel), records the commits, and adds the log to the catalog's `logs` table
@@ -154,7 +173,6 @@ uv run --project python pytest tests/test_partitions.py -m sim
 
 ## Not implemented
 
-- Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.
-  Rows new to a job's tables are appended, but cells of a column over an existing table
-  cost one patch per node per fragment (`benches/README.md`, "Scale-out on one machine").
+- Two-phase upserts, deletes and views: their logs carry rows, and the coordinator writes
+  them into Lance.
 - Generator calls and stream feeds on another node than the job's home node.

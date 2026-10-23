@@ -641,8 +641,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   hash of their root `_id`; descendants follow their `_parent`. The coordinator leases
   partitions to nodes, and overloaded nodes hand some off.
 - **Per-machine commit logs.** Each machine writes one log per ~10 s for all its partitions,
-  with a footer index for ranged reads; large Lance files are built from the logs in the
-  background. About 10 object-store writes/s for 100 machines.
+  with a footer index for ranged reads. About 10 object-store writes/s for 100 machines.
+  Appended rows and computed cells are written as Lance files by the machine first, so
+  their entries carry only file references and the coordinator commits manifests; other
+  writes carry their rows and the coordinator builds their Lance files.
 - **Fencing.** Every log and commit carries its lease generation; the coordinator rejects
   stale ones, and readers find logs only through the coordinator.
 - **Blob packs.** All blobs live in one Lance dataset, `store/blobs.lance`. Each commit

@@ -24,7 +24,20 @@ use crate::{Coordinator, JobOutcome};
 
 /// The writes of one job to one table in a commit log: `(job, table)`, the entries' indexes
 /// and their writes in log order.
-type LogGroup = ((String, String), Vec<usize>, Vec<fg_partitions::Write>);
+/// Writes of one job to one table that become one commit, and the log entries they are.
+struct LogGroup {
+    job: String,
+    members: Vec<usize>,
+    writes: Vec<fg_partitions::Write>,
+    prepared: bool,
+}
+
+fn refused(built: &[fg_partitions::Built]) -> usize {
+    built
+        .iter()
+        .filter(|b| !matches!(b, fg_partitions::Built::Applied(_)))
+        .count()
+}
 
 pub struct ProjectHost {
     pub name: String,
@@ -102,7 +115,7 @@ impl ProjectHost {
         let started = std::time::Instant::now();
         let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
         if let Some(built) = footer.built {
-            let rejected = built.iter().filter(|r| r.is_err()).count();
+            let rejected = refused(&built);
             self.catalog
                 .record_log(path, &footer.node, built.len() - rejected, rejected)
                 .await?;
@@ -118,52 +131,80 @@ impl ProjectHost {
         let fresh_index: Vec<usize> = (0..verdicts.len())
             .filter(|&i| verdicts[i].is_ok())
             .collect();
-        let mut out: Vec<fg_partitions::Built> =
-            verdicts.iter().map(|v| v.clone().map(|()| None)).collect();
-        // Every write of one job to one table becomes one commit, in log order; tables are
-        // independent of each other.
-        let mut groups: Vec<LogGroup> = Vec::new();
+        let mut out: Vec<fg_partitions::Built> = verdicts
+            .iter()
+            .map(|v| match v {
+                Ok(()) => fg_partitions::Built::Applied(None),
+                Err(e) => fg_partitions::Built::Refused(e.clone()),
+            })
+            .collect();
+        // Consecutive row writes of one job to one table become one commit; each prepared
+        // write is its own (it alone is stale when its files are). Each table's commits run
+        // in log order; tables are independent of each other.
+        let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
         for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
-            let key = (e.job, e.table);
-            match groups.iter_mut().find(|g| g.0 == key) {
-                Some(g) => {
-                    g.1.push(i);
-                    g.2.push(w);
+            let prepared = matches!(w, fg_partitions::Write::Prepared(_));
+            let lane = match lanes.iter().position(|l| l.0 == e.table) {
+                Some(l) => &mut lanes[l].1,
+                None => {
+                    lanes.push((e.table.clone(), Vec::new()));
+                    &mut lanes.last_mut().unwrap().1
                 }
-                None => groups.push((key, vec![i], vec![w])),
+            };
+            match lane.last_mut() {
+                Some(g) if !prepared && !g.prepared && g.job == e.job => {
+                    g.members.push(i);
+                    g.writes.push(w);
+                }
+                _ => lane.push(LogGroup {
+                    job: e.job,
+                    members: vec![i],
+                    writes: vec![w],
+                    prepared,
+                }),
             }
         }
-        // Tables build concurrently; writes to one table are ordered by its lock in `Tables`.
-        let built = futures::future::try_join_all(groups.into_iter().map(
-            |((job, table), members, writes)| {
-                let rows = rows_are(&job, &table);
-                async move {
-                    let applied = fg_partitions::apply(&self.tables, &table, writes, rows).await?;
+        let built = futures::future::try_join_all(lanes.into_iter().map(|(table, groups)| {
+            let rows_are = &rows_are;
+            async move {
+                let mut results = Vec::new();
+                for g in groups {
+                    let rows = rows_are(&g.job, &table);
+                    let applied =
+                        match fg_partitions::apply(&self.tables, &table, g.writes, rows).await {
+                            Ok(a) => a,
+                            Err(e) if g.prepared && fg_tables::is_stale(&e) => {
+                                let stale = fg_partitions::Built::Stale(e.to_string());
+                                results.extend(g.members.into_iter().map(|m| (m, stale.clone())));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                     if let Some(v) = applied.version
                         && !table.starts_with("cache:")
                         && !table.starts_with("fg.")
                     {
                         self.coordinator
                             .committed(fg_protocol::CommitRecord {
-                                job_id: job,
-                                table,
+                                job_id: g.job,
+                                table: table.clone(),
                                 lance_version: v,
                                 rows: applied.rows,
                                 columns: applied.columns,
                             })
                             .await?;
                     }
-                    Ok::<_, Error>((members, applied.version))
+                    let done = fg_partitions::Built::Applied(applied.version);
+                    results.extend(g.members.into_iter().map(|m| (m, done.clone())));
                 }
-            },
-        ))
-        .await?;
-        for (members, version) in built {
-            for m in members {
-                out[m] = Ok(version);
+                Ok::<_, Error>(results)
             }
+        }))
+        .await?;
+        for (m, b) in built.into_iter().flatten() {
+            out[m] = b;
         }
-        let rejected = out.iter().filter(|r| r.is_err()).count();
+        let rejected = refused(&out);
         let entries = footer.entries.len();
         let node = footer.node.clone();
         fg_partitions::seal_log(&self.store, path, footer, out.clone()).await?;
@@ -709,7 +750,8 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            built[0].is_err() && matches!(built[1], Ok(Some(_))),
+            matches!(built[0], fg_partitions::Built::Refused(_))
+                && matches!(built[1], fg_partitions::Built::Applied(Some(_))),
             "{built:?}"
         );
         assert!(host.tables.latest("stale").await.unwrap().is_none());
