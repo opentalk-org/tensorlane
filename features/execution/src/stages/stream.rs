@@ -346,10 +346,12 @@ impl StreamStage {
             }
         }
         ctx.call_finished(&this.node.id, first.is_none());
-        match first {
+        let r = match first {
             Some(e) => Err(e),
             None => Ok(()),
-        }
+        };
+        super::report_duplicate(&ctx, &this.op.name, &r).await?;
+        r
     }
 
     /// A `by=` op: one call per bucket that has rows now or output from earlier runs. One
@@ -778,8 +780,9 @@ impl StreamStage {
         let mut oom_at: Option<Vec<Position>> = None;
         let mut run_calls: Vec<String>;
         let mut attempt = 0u32;
-        // Readers in this job saw the yields an in-job rewind replaces; they get deletes.
-        let mut rewound = false;
+        // Readers in this job saw the yields a failed attempt or an in-job rewind leaves
+        // behind; they get deletes.
+        let mut replaced = false;
         loop {
             attempt += 1;
             ctx.check_cancelled()?;
@@ -791,7 +794,7 @@ impl StreamStage {
                 Start::Fresh => None,
             };
             if self.stored() {
-                let readers = out.as_ref().filter(|_| rewound);
+                let readers = out.as_ref().filter(|_| replaced);
                 self.drop_after(ctx, p, keep_until, &run_calls, readers)
                     .await?;
             }
@@ -923,6 +926,7 @@ impl StreamStage {
                     row,
                     error,
                 } => {
+                    replaced = true;
                     let n = fails.entry(row.clone()).or_default();
                     *n += 1;
                     let tries = *n;
@@ -978,7 +982,7 @@ impl StreamStage {
                     };
                 }
                 Attempt::Rewound { limits } => {
-                    rewound = true;
+                    replaced = true;
                     if let Some(t) = &self.table {
                         ctx.sink(t).flush().await?;
                     }
