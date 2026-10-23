@@ -415,7 +415,7 @@ _FAKE = _install()
 
 def produce(n: int) -> OnGpu:
     assert _FAKE
-    return OnGpu(np.full(8, float(n), np.float32), f"{{n}}-{{os.getpid()}}-{{np.random.randint(1 << 30)}}")
+    return OnGpu(np.full(8, float(n), np.float32), f"{{n}}-{{os.getpid()}}-{{os.urandom(4).hex()}}")
 
 def use(x) -> float:
     assert _FAKE
