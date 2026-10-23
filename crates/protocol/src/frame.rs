@@ -288,6 +288,7 @@ mod tests {
             code: None,
             partition: None,
             new_tables: Default::default(),
+            split: None,
         };
         vec![
             Message::Hello {

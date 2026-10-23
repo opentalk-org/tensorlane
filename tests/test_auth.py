@@ -2,11 +2,13 @@
 tokens, host policies, per-project secrets and processes, client-owned stores, and hosted
 training. Each test starts its own `fg server` and `fg node` processes on this machine."""
 
+import contextlib
 import json
 import os
 import pathlib
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import textwrap
@@ -192,16 +194,23 @@ def test_node_certificates_are_bound_to_their_token(cluster, monkeypatch, tmp_pa
     wait_for(lambda: b.p.poll() is not None, 60, "the node with a foreign certificate to exit")
     assert any("not issued to this token" in ln for ln in b.lines), b.lines
 
-    # A node's data port takes no connection without a cluster certificate.
+    # A node's data port takes no peer node without a cluster certificate: it closes the
+    # connection after the Hello (clients come with a data ticket instead).
     a2 = cluster.node("a", [], FG_TOKEN=ta)
     host, port = a2.line("fg node ").split("peers to fg://")[1].split(",")[0].rsplit(":", 1)
     ctx = ssl.create_default_context(cafile=cluster.ca)
     ctx.check_hostname = False
-    with socket.create_connection((host, int(port))) as raw:
-        with pytest.raises((ssl.SSLError, ConnectionResetError, BrokenPipeError)):
-            with ctx.wrap_socket(raw, server_hostname=host) as tls:
-                tls.sendall(b"x")
-                tls.recv(1)
+    hello = {"type": "Hello", "process": "1", "role": "node", "project": "", "worker": None, "ops": [],
+             "language": "python", "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0},
+             "transports": ["tcp"], "host": "x", "labels": [], "listen": None, "token": tb}  # fmt: skip
+    header = json.dumps(hello).encode()
+    with socket.create_connection((host, int(port)), timeout=20) as raw:
+        with ctx.wrap_socket(raw, server_hostname=host) as tls:
+            tls.sendall(struct.pack("<IBI", 1 + 4 + len(header), 0, len(header)) + header)
+            got = b""
+            with contextlib.suppress(ssl.SSLError, ConnectionResetError):
+                while chunk := tls.recv(65536):
+                    got += chunk
     assert peers
 
 

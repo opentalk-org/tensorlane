@@ -70,20 +70,31 @@ struct HitsOnly {
     rows: u64,
 }
 
-/// A reader of a table stage's rows and the columns it reads (`None`: whole rows). A row
-/// whose cell failed reaches only the readers that do not read that cell.
+/// A reader of a table stage's rows and what of them it reads. A row whose cell failed
+/// reaches only the readers that do not read that cell.
 pub struct Reader {
     pub out: Sender,
-    pub reads: Option<Vec<String>>,
+    pub reads: Reads,
     /// The reading node's id.
     pub node: String,
 }
 
+/// What of a table stage's rows a reader takes.
+pub enum Reads {
+    /// Whole rows.
+    Rows,
+    /// These columns.
+    Columns(Vec<String>),
+    /// Every row, its failed cells marked: a partition lease's rows for the home node of a
+    /// split job, whose readers each take their part there.
+    Marked,
+}
+
 impl Reader {
-    /// The columns of `table` that `node` reads, `None` when it reads whole rows.
-    pub fn reads(node: &fg_protocol::NodeSpec, table: &str) -> Option<Vec<String>> {
+    /// What of `table` `node` reads.
+    pub fn reads(node: &fg_protocol::NodeSpec, table: &str) -> Reads {
         let NodeKind::Call { args, .. } = &node.kind else {
-            return None;
+            return Reads::Rows;
         };
         let mut reads = Vec::new();
         for a in args {
@@ -97,12 +108,12 @@ impl Reader {
                     ..
                 } if t == table => reads.push(column.clone()),
                 ArgValue::Rows { table: t } | ArgValue::Stream { table: t, .. } if t == table => {
-                    return None;
+                    return Reads::Rows;
                 }
                 _ => {}
             }
         }
-        Some(reads)
+        Reads::Columns(reads)
     }
 
     /// This reader's part of a message: without the rows whose read cells failed.
@@ -111,16 +122,14 @@ impl Reader {
         let failed: Vec<usize> = (0..schema.fields().len())
             .filter(|i| schema.field(*i).name().starts_with(FAILED))
             .collect();
-        if msg.kind.is_deleted() || failed.is_empty() {
+        if msg.kind.is_deleted() || failed.is_empty() || matches!(self.reads, Reads::Marked) {
             return Ok(Some(msg.clone()));
         }
         let mut drop = vec![false; msg.batch.num_rows()];
         for i in &failed {
             let column = &schema.field(*i).name()[FAILED.len()..];
-            if self
-                .reads
-                .as_ref()
-                .is_some_and(|r| !r.iter().any(|c| c == column))
+            if let Reads::Columns(r) = &self.reads
+                && !r.iter().any(|c| c == column)
             {
                 continue;
             }
@@ -146,7 +155,7 @@ impl Reader {
 }
 
 /// Deliver a table stage's message to each reader, as its part.
-async fn send(readers: &[&Reader], msg: &Msg) -> Result<()> {
+pub(crate) async fn send(readers: &[&Reader], msg: &Msg) -> Result<()> {
     for r in readers {
         if let Some(m) = r.part(msg)? {
             r.out.send(m).await?;
@@ -298,8 +307,9 @@ impl TableStage {
         // A view reads the columns its SQL names (any of them, for `*`); other readers say.
         let read_outside = |column: &str| {
             outs.iter().any(|r| match &r.reads {
-                Some(rs) => rs.iter().any(|c| c == column),
-                None => match ctx.plan.graph.node(&r.node).map(|n| &n.kind) {
+                Reads::Columns(rs) => rs.iter().any(|c| c == column),
+                Reads::Marked => true,
+                Reads::Rows => match ctx.plan.graph.node(&r.node).map(|n| &n.kind) {
                     Some(NodeKind::View { sql, .. }) => sql.contains('*') || mentions(sql, column),
                     _ => true,
                 },

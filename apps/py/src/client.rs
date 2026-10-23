@@ -1,9 +1,12 @@
 //! The cluster client behind `fg.project(name, cluster="fg://host:port")`: the same
-//! methods as the in-process `Runtime`, each one an FGP request to the coordinator. It
-//! never holds table data; query results stream through.
+//! methods as the in-process `Runtime`, each one an FGP request. Control goes to the
+//! coordinator; queries, uploads and blob downloads go to the node runtime it picks
+//! (`data_node`), so table and blob bytes never pass through the coordinator. It never holds
+//! table data; query results stream through.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
@@ -25,6 +28,12 @@ pub struct Client {
     rt: Arc<tokio::runtime::Runtime>,
     peer: Arc<Peer>,
     cache: PathBuf,
+    project: String,
+    ca_pem: String,
+    /// The data connection to a node runtime, opened on first use and again when it drops.
+    data: Mutex<Option<Arc<Peer>>>,
+    /// Blobs were uploaded since the data node last made them durable (`settle`).
+    unsettled: AtomicBool,
 }
 
 impl Client {
@@ -39,19 +48,95 @@ impl Client {
         args: Value,
         body: Option<RecordBatch>,
     ) -> PyResult<(Value, Option<RecordBatch>)> {
-        let peer = self.peer.clone();
-        let method = method.to_string();
-        py.detach(|| {
-            self.rt.block_on(async move {
-                let f = peer.call_frame(&method, args, body).await?;
-                match f.message {
-                    Message::Reply { value, .. } => Ok((value, f.body)),
-                    other => Err(Error::Protocol(format!("unexpected {}", other.name()))),
-                }
-            })
-        })
-        .map_err(to_py)
+        call_on(py, &self.rt, self.peer.clone(), method, args, body)
     }
+
+    fn data(&self, py: Python<'_>) -> PyResult<Arc<Peer>> {
+        let mut data = self.data.lock().unwrap();
+        if let Some(p) = data.as_ref().filter(|p| !p.is_closed()) {
+            return Ok(p.clone());
+        }
+        let (coord, ca, project) = (self.peer.clone(), self.ca_pem.clone(), self.project.clone());
+        let p = py
+            .detach(|| {
+                self.rt
+                    .block_on(async move { fg_jobs::data_peer(&coord, &ca, &project).await })
+            })
+            .map_err(to_py)?;
+        *data = Some(p.clone());
+        Ok(p)
+    }
+
+    fn data_call(
+        &self,
+        py: Python<'_>,
+        method: &str,
+        args: Value,
+        body: Option<RecordBatch>,
+    ) -> PyResult<(Value, Option<RecordBatch>)> {
+        call_on(py, &self.rt, self.data(py)?, method, args, body)
+    }
+
+    /// Make this client's uploads durable before a table write or a job names them.
+    fn settle(&self, py: Python<'_>) -> PyResult<()> {
+        if self.unsettled.swap(false, Ordering::SeqCst)
+            && let Err(e) = self.data_call(py, "settle", json!({}), None)
+        {
+            self.unsettled.store(true, Ordering::SeqCst);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// A blob's bytes, from the data node.
+    fn fetch(&self, py: Python<'_>, hash: &str) -> PyResult<Vec<u8>> {
+        let peer = self.data(py)?;
+        let frame = py
+            .detach(|| {
+                self.rt.block_on(peer.request(Frame::new(Message::Fetch {
+                    seq: peer.seq(),
+                    hash: hash.to_string(),
+                    offset: 0,
+                    len: None,
+                })))
+            })
+            .map_err(to_py)?;
+        batch_bytes(frame.body.as_ref()).map_err(to_py)
+    }
+
+    fn upload(&self, py: Python<'_>, hash: String, bytes: &[u8]) -> PyResult<String> {
+        let have: bool = de(self
+            .data_call(py, "has_blob", json!({"hash": hash}), None)?
+            .0)?;
+        if have {
+            return Ok(hash);
+        }
+        self.unsettled.store(true, Ordering::SeqCst);
+        de(self
+            .data_call(py, "put_blob_bytes", json!({}), Some(bytes_batch(bytes)))?
+            .0)
+    }
+}
+
+fn call_on(
+    py: Python<'_>,
+    rt: &tokio::runtime::Runtime,
+    peer: Arc<Peer>,
+    method: &str,
+    args: Value,
+    body: Option<RecordBatch>,
+) -> PyResult<(Value, Option<RecordBatch>)> {
+    let method = method.to_string();
+    py.detach(|| {
+        rt.block_on(async move {
+            let f = peer.call_frame(&method, args, body).await?;
+            match f.message {
+                Message::Reply { value, .. } => Ok((value, f.body)),
+                other => Err(Error::Protocol(format!("unexpected {}", other.name()))),
+            }
+        })
+    })
+    .map_err(to_py)
 }
 
 fn de<T: serde::de::DeserializeOwned>(v: Value) -> PyResult<T> {
@@ -75,7 +160,7 @@ impl Client {
         let hello = Message::Hello {
             process: std::process::id().to_string(),
             role: "client".into(),
-            project,
+            project: project.clone(),
             worker: None,
             ops: vec![],
             language: "python".into(),
@@ -100,6 +185,10 @@ impl Client {
             rt,
             peer,
             cache: PathBuf::from(cache_dir),
+            project,
+            ca_pem,
+            data: Mutex::default(),
+            unsettled: AtomicBool::new(false),
         })
     }
 
@@ -142,6 +231,7 @@ impl Client {
         content_hash: String,
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, rows)?;
+        self.settle(py)?;
         let (v, _) = self.call_body(
             py,
             "sync_literal",
@@ -158,6 +248,7 @@ impl Client {
         rows: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, rows)?;
+        self.settle(py)?;
         de(self
             .call_body(py, "append", json!({"table": table}), Some(b))?
             .0)
@@ -170,6 +261,7 @@ impl Client {
         values: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, values)?;
+        self.settle(py)?;
         de(self
             .call_body(py, "update", json!({"table": table}), Some(b))?
             .0)
@@ -182,6 +274,7 @@ impl Client {
     fn submit(&self, py: Python<'_>, request: String) -> PyResult<String> {
         let req: Value = serde_json::from_str(&request)
             .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
+        self.settle(py)?;
         de(self.call(py, "submit", json!({"request": req}))?)
     }
 
@@ -211,7 +304,7 @@ impl Client {
     /// A streaming `pyarrow.RecordBatchReader` over the query result.
     #[pyo3(signature = (query, params=None))]
     fn sql(&self, py: Python<'_>, query: String, params: Option<String>) -> PyResult<Py<PyAny>> {
-        let peer = self.peer.clone();
+        let peer = self.data(py)?;
         let (replies, schema) = py
             .detach(|| {
                 self.rt.block_on(async move {
@@ -242,25 +335,13 @@ impl Client {
     fn put_blob(&self, py: Python<'_>, path: String) -> PyResult<String> {
         let bytes = std::fs::read(&path).map_err(|e| to_py(Error::Io(e)))?;
         let hash = blake3::hash(&bytes).to_hex().to_string();
-        let have: bool = de(self.call(py, "has_blob", json!({"hash": hash}))?)?;
-        if have {
-            return Ok(hash);
-        }
-        de(self
-            .call_body(py, "put_blob_bytes", json!({}), Some(bytes_batch(&bytes)))?
-            .0)
+        self.upload(py, hash, &bytes)
     }
 
     /// Upload bytes as a blob; returns its hash.
     fn put_blob_bytes(&self, py: Python<'_>, data: &[u8]) -> PyResult<String> {
         let hash = blake3::hash(data).to_hex().to_string();
-        let have: bool = de(self.call(py, "has_blob", json!({"hash": hash}))?)?;
-        if have {
-            return Ok(hash);
-        }
-        de(self
-            .call_body(py, "put_blob_bytes", json!({}), Some(bytes_batch(data)))?
-            .0)
+        self.upload(py, hash, data)
     }
 
     /// `blob_path`: the client's own cache keeps every blob it downloads.
@@ -275,18 +356,7 @@ impl Client {
         }
         let dest = self.cache.join("blobs").join(&hash);
         if !dest.exists() {
-            let peer = self.peer.clone();
-            let frame = py
-                .detach(|| {
-                    self.rt.block_on(peer.request(Frame::new(Message::Fetch {
-                        seq: peer.seq(),
-                        hash: hash.clone(),
-                        offset: 0,
-                        len: None,
-                    })))
-                })
-                .map_err(to_py)?;
-            let bytes = batch_bytes(frame.body.as_ref()).map_err(to_py)?;
+            let bytes = self.fetch(py, &hash)?;
             std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| to_py(Error::Io(e)))?;
             let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
             std::fs::write(&tmp, &bytes).map_err(|e| to_py(Error::Io(e)))?;
@@ -300,12 +370,12 @@ impl Client {
         py: Python<'py>,
         key_base: String,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let (v, body) = self.call_body(py, "call_result", json!({"key_base": key_base}), None)?;
-        if v.is_null() {
-            return Ok(None);
+        let hash: Option<String> =
+            de(self.call(py, "call_blob", json!({"key_base": key_base}))?)?;
+        match hash {
+            Some(h) => Ok(Some(PyBytes::new(py, &self.fetch(py, &h)?))),
+            None => Ok(None),
         }
-        let bytes = batch_bytes(body.as_ref()).map_err(to_py)?;
-        Ok(Some(PyBytes::new(py, &bytes)))
     }
 
     fn table_version(&self, py: Python<'_>, table: String) -> PyResult<Option<u64>> {
@@ -335,7 +405,7 @@ impl Client {
     }
 }
 
-/// Query batches as they arrive from the coordinator.
+/// Query batches as they arrive from the data node.
 struct RemoteReader {
     schema: SchemaRef,
     replies: Option<Replies>,

@@ -130,7 +130,8 @@ pub struct Registry {
 
 const PREFIX: &str = "fgt_";
 
-fn random_hex(bytes: usize) -> Result<String> {
+/// `bytes` random bytes from the kernel, as hex: secrets and one-time tickets.
+pub fn random_hex(bytes: usize) -> Result<String> {
     let mut buf = vec![0u8; bytes];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())

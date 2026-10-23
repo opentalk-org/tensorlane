@@ -33,8 +33,15 @@ side).
 
 - A job splits by partition when every listed node is a per-row op (1→1, 1→N) over
   committed tables: no streaming, source or value calls, views, loops, live tables,
-  `follow=True` or `limit=`. It needs two or more ready node runtimes. Everything else runs
-  whole on one node runtime, as before.
+  `follow=True` or `limit=`. It needs two or more ready node runtimes.
+- A job whose listed 1→1 ops are over committed tables, next to other listed steps
+  (streaming calls, N→1 and value calls, views) and no 1→N op, splits too: its 1→1 ops run in
+  partition leases, the rest on its home node, which reads their rows as they come
+  ("Streaming into the home node" below). Its leases go to the nodes that can host the
+  per-row ops' workers, and each such node runs them on its own share of those workers'
+  processes (at least one each), so a lost node loses no other node's rows. It needs a
+  node other than the home node that can.
+- Everything else runs whole on one node runtime.
 - The coordinator cuts the P partitions into one range per node runtime and sends every
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
@@ -101,6 +108,41 @@ side).
   `fg.errors`, `fg.logs`). System records do not wait for their log, except at the end of
   a run, which waits until they are in Lance.
 - Test mode keeps committing to Lance directly.
+
+## Streaming into the home node
+
+```
+┌──────────────────┐ push (table, lo, gen) ┌───────────────────────────────┐
+│ node a: lease    ├──────────────────────>│ home node                     │
+│ [0, 341)         │  rows in _pos order   │ inbox: one stream per lease,  │
+└──────────────────┘                       │ newest generation only        │
+┌──────────────────┐                       │ merge by _pos, drop rows at   │
+│ node b: lease    ├──────────────────────>│ or before the last passed on  │
+│ [341, 682)       │                       │       │                       │
+└──────────────────┘                       │       v                       │
+┌──────────────────┐                       │ the table's readers: stream   │
+│ node c: lease    ├──────────────────────>│ calls, views (live logs)      │
+│ [682, 1024)      │                       └───────────────────────────────┘
+└──────────────────┘
+```
+
+- Each lease's table stage gives its rows, in table order and with their failed cells
+  marked, to one more reader: a request `push` to the home node over the node-to-node
+  connection (or straight into the home node's inbox when it runs the lease itself). The
+  rows go as they leave the stage, before the lease commits them; a lease pushes its end
+  once its run ended and its commits are built.
+- The home node runs every listed step but the leases' 1→1 ops. In place of the stage of
+  a table those ops compute, it merges the leases' streams by `_pos` (k-way, one head batch
+  per lease) and hands the rows to the table's readers, each taking its part as the table
+  stage would.
+- **Fencing and dedupe.** Each push names its lease's range and generation. A newer
+  generation of a range replaces the older one's stream: the older one's queued rows and
+  later pushes are dropped. The merge drops a row at or before the last position it passed
+  on, so a lease run again from the start of its range (a lost node, a hand-off) adds no row
+  twice and misses none.
+- The job ends when every lease is done and the home node's steps finished. A failed lease
+  cancels the home node's steps; a failed or cancelled home node cancels the leases. A lost
+  home node fails the job (not re-leased).
 
 ## Reads before commits
 

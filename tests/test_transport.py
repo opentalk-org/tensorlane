@@ -62,7 +62,7 @@ class RawClient:
     """A client speaking FGP itself: TLS, frames of `u32 length, u8 body kind, u32 header
     length, JSON header, body` (crates/protocol/src/frame.rs)."""
 
-    def __init__(self, address, ca, project, token):
+    def __init__(self, address, token, ca, project):
         host, port = address.removeprefix("fg://").rsplit(":", 1)
         ctx = ssl.create_default_context(cafile=ca)
         self.sock = ctx.wrap_socket(socket.create_connection((host, int(port))), server_hostname=host)
@@ -106,6 +106,14 @@ class RawClient:
         batch = pa.ipc.open_stream(body).read_all() if kind == 1 else None
         return json.loads(frame[5 : 5 + hlen]), batch
 
+    def data_node(self):
+        """The node runtime the coordinator picks for this client's data, and its ticket."""
+        self.seq += 1
+        self.send({"type": "Request", "seq": self.seq, "method": "data_node", "args": {}})
+        msg, _ = self.recv()
+        assert msg["type"] == "Reply", msg
+        return msg["value"]["addr"], msg["value"]["ticket"]
+
     def fetch(self, h, offset=0, length=None):
         self.seq += 1
         self.send({"type": "Fetch", "seq": self.seq, "hash": h, "offset": offset, "len": length})
@@ -134,13 +142,20 @@ def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, m
         p.table("files", [{"id": "a", "f": tmp_path / "big.bin"}])
         h = rows(p, "SELECT f FROM files")[0]["f"]
 
-        own = RawClient(c.address, c.ca, "pp", tp)
+        coordinator = RawClient(c.address, tp, c.ca, "pp")
+        msg, body = coordinator.fetch(h)
+        assert msg["type"] == "Error" and "node runtime" in msg["message"] and body is None
+        own = RawClient(*coordinator.data_node(), c.ca, "pp")
         msg, part = own.fetch(h, 100, 100)
         assert msg["type"] == "Blob" and part == data[100:200]
         _, whole = own.fetch(h)
         assert _native.hash_bytes(whole) == h
 
-        msg, body = RawClient(c.address, c.ca, "qq", tq).fetch(h)
+        other = RawClient(*RawClient(c.address, tq, c.ca, "qq").data_node(), c.ca, "qq")
+        msg, body = other.fetch(h)
         assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied" and body is None
+        addr, _ = coordinator.data_node()
+        msg, _ = RawClient(addr, "not-a-ticket", c.ca, "pp").fetch(h)
+        assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied", msg
     finally:
         c.close()

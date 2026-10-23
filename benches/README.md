@@ -492,6 +492,23 @@ Failure and placement runs on the same 6 containers (`cluster_docker.py by|ddp|k
 - `docker kill` of 2 of 6 machines during a 6 000-row job (10 ms per row): 6 000 rows, 6 000
   distinct, all correct, in 23.5 s (load 2.1).
 
+Streaming across machines (`cluster_docker.py xstream`, dev build at `56c1707`, host load
+7–9 from other agents): a 1→1 op (5 ms per row) on 3 machines streaming 3 000 rows into an
+N→M consumer on a 4th, two runs each:
+- Plain: first row at the consumer 0.32 and 0.45 s after `p.run`; 3 000 rows in 8.0 and
+  9.6 s (375 and 314 rows/s); the consumer read every row once, in table order; `out`
+  equals the same job in test mode; the job ran as 3 partition leases.
+- `docker kill` of a producer mid-job: first row 0.42 and 0.39 s; 12.4 and 13.1 s; no row
+  missing or twice at the consumer, `out` equals test mode.
+- Not measured: the same job before this change (it ran whole on one node), and 1→6
+  containers.
+
+Uploads through node runtimes (`cluster_docker.py ingest`, same build): 3 clients at once,
+each 60 files of 1 MiB, two runs each: 43.4 and 44.5 MiB/s through 1 machine, 43.1 and
+51.3 MiB/s through 3. Three data nodes do not raise it here: one moto process and one disk
+take every container's writes, on a host at load 9. The same through the coordinator (the
+code before this change) was not measured.
+
 What the coordinator spends its CPU on (`perf record` of `fg server` during the
 3-machine run, debug build, 818 samples): 21% parsing PEM certificates
 (`rustls_pki_types::pem` and `base64`), then copies and compares (`memmove`, `memcmp`,

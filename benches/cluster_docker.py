@@ -2,18 +2,22 @@
 `fg node` machines, each a rootless Docker container with 1 vCPU (`--cpus=1`), its own
 memory limit, disk (a volume), `/dev/shm`, host name and address on one Docker network.
 The containers run Debian trixie with this host's `/nix`, uv Python and worktree mounted
-read-only, so they run the debug `fg` binary and the Python venv as built here. The client
-is this process, on the host, through published ports.
+read-only, so they run the debug `fg` binary and the Python venv as built here. Clients
+connect to node runtimes' data ports (queries, uploads), which only the Docker network
+reaches: this process sets the machines up and runs each client in a container of its own
+on that network (`Cluster.client`), which runs this file's `inside` half.
 
 Runs: (1) a 1 ms CPU op over 30k rows at 1, 2, 3 and 6 machines, 3 times each, and a fit
 of the Universal Scalability Law projected to 10, 50 and 100 machines; (2) a `by=` dedup
 on 6 machines; (3) a DDP group of 6 ranks, one per machine; (4) `docker kill` of 2 of 6
-machines mid-job.
+machines mid-job; (5) a 1→1 op on 3 machines streaming into a consumer on a 4th: the
+first row's latency, the output against test mode, and `docker kill` of a producer;
+(6) uploads by 3 clients at once through 1 or 3 machines.
 
     export DOCKER_HOST=unix:///run/user/1000/docker.sock
     uv run --project python python benches/cluster_docker.py speedup [rows] [machines] [repeats]
     # FG_BIN=target/release/fg runs a release fg server and fg node
-    uv run --project python python benches/cluster_docker.py by|ddp|kill
+    uv run --project python python benches/cluster_docker.py by|ddp|kill|xstream|ingest
 
 It starts only with 6 GB available, and a watchdog removes every container of the run as
 soon as less than 2 GB is available.
@@ -205,6 +209,26 @@ class Cluster:
         self.machines.append(name)
         return name
 
+    def client(self, what: str, *args, ec: pathlib.Path | None = None, wait=True):
+        """Run `inside(what, *args)` in a client container on the cluster's network, as a
+        new project; its JSON result. `wait=False`: the started `subprocess.Popen`."""
+        name = f"p{uuid.uuid4().hex[:8]}"
+        env = {"FG_CA": str(self.ca), "FG_TOKEN": self.token("--project", name)}
+        role = f"client-{uuid.uuid4().hex[:4]}"
+        argv = [sys.executable, str(pathlib.Path(__file__).resolve()), "inside", what,
+                json.dumps([f"fg://{self.run}-coord:{COORD_PORT}", name, str(ec or self.tmp / "ec.jsonl"), *args])]  # fmt: skip
+        mounts = ["-v", "/nix:/nix:ro", "-v", f"{UV_PYTHON}:{UV_PYTHON}:ro", "-v", f"{ROOT}:{ROOT}:ro"]
+        mounts += ["-v", f"{self.tmp}:{self.tmp}"]
+        cmd = ["docker", "run", "--rm", "--name", f"{self.run}-{role}", "--network", self.net, *mounts]
+        cmd += ["--memory", "2g", "-w", str(self.tmp)]
+        for k, v in {**self.env, **env, "HOME": str(self.tmp / role), "TMPDIR": str(self.tmp)}.items():
+            cmd += ["-e", f"{k}={v}"]
+        cmd += [IMAGE, *argv]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not wait:
+            return proc
+        return client_result(proc)
+
     def kill(self, machine: str):
         docker("kill", f"{self.run}-{machine}")
 
@@ -285,6 +309,16 @@ def dedup(rows: Iterable[dict], seen: Seen) -> Iterator[object]:
         if i % 3 == 2:
             yield Seen(sorted(keys))
 
+def stream_double(x: int) -> int:
+    note(op="double", x=x, t=time.time())
+    time.sleep(0.005)
+    return 2 * x
+
+def consume(rows: Iterable[dict]) -> Iterator[dict]:
+    for r in rows:
+        note(op="consume", x=r["x"], t=time.time())
+        yield {{"x": r["x"], "d": r["d"]}}
+
 def train(rows: Iterable[dict]) -> Iterator[dict]:
     import torch
     import torch.distributed as dist
@@ -311,6 +345,38 @@ def client_module(tmp: pathlib.Path, ec: pathlib.Path):
     return importlib.import_module(name)
 
 
+def client_result(proc: subprocess.Popen):
+    out, _ = proc.communicate()
+    if proc.returncode:
+        raise RuntimeError(f"client exited {proc.returncode}: {out[-2000:]}")
+    return json.loads(out.strip().splitlines()[-1])
+
+
+def signal_file(ec: pathlib.Path, name: str) -> pathlib.Path:
+    return ec.parent / f"{ec.name}.{name}"
+
+
+def handshake(ec: pathlib.Path, name: str, timeout=900.0):
+    """Client side: say `name` is reached, then wait for the host's go."""
+    signal_file(ec, name).touch()
+    wait_for(lambda: signal_file(ec, f"{name}.go").exists(), timeout, f"go after {name}")
+
+
+def host_step(ec: pathlib.Path, name: str, timeout=900.0):
+    """Host side: wait for the client to reach `name`; the caller acts, then `go`."""
+    wait_for(lambda: signal_file(ec, name).exists(), timeout, name)
+
+
+def go(ec: pathlib.Path, name: str):
+    signal_file(ec, f"{name}.go").touch()
+
+
+def client_project(address: str, name: str):
+    import fieldgraph as fg
+
+    return fg.project(name, cluster=address)
+
+
 def with_cluster(machines: int, run):
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-dock-"))
     ec = tmp / "ec.jsonl"
@@ -331,26 +397,39 @@ def events(ec: pathlib.Path) -> list[dict]:
     return [json.loads(ln) for ln in ec.read_text().splitlines()]
 
 
-def throughput(m, n: int, machines: int) -> dict:
+def inside_throughput(address, name, ec, n):
     import fieldgraph as fg
 
+    m = client_module(pathlib.Path(ec).parent, pathlib.Path(ec))
+    p = client_project(address, name)
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(n)])
+    burn = fg.op(m.burn)
+    t["y"] = burn(t.x)
+    p.worker("burn", ops=[burn], memory=WORKER_MEMORY, count=1, hosts="*")
+    handshake(pathlib.Path(ec), "start")
+    start = time.monotonic()
+    job = p.run(t.y).wait(3600)
+    wall = time.monotonic() - start
+    assert job.status == "succeeded", job._error
+    handshake(pathlib.Path(ec), "end")
+    assert p.sql("SELECT count(*) AS n FROM nums WHERE y IS NOT NULL").to_pylist()[0]["n"] == n
+    return {"wall": wall}
+
+
+def throughput(n: int, machines: int) -> dict:
     def run(c: Cluster, ec):
-        p = c.project()
-        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(n)])
-        burn = fg.op(m.burn)
-        t["y"] = burn(t.x)
-        p.worker("burn", ops=[burn], memory=WORKER_MEMORY, count=1, hosts="*")
+        proc = c.client("throughput", n, ec=ec, wait=False)
+        host_step(ec, "start")
         cpu, _ = c.coord_stats()
         req, cat = c.store_requests(), c.catalog_rows()
-        start = time.monotonic()
-        job = p.run(t.y).wait(3600)
-        wall = time.monotonic() - start
-        assert job.status == "succeeded", job._error
-        assert p.sql("SELECT count(*) AS n FROM nums WHERE y IS NOT NULL").to_pylist()[0]["n"] == n
+        go(ec, "start")
+        host_step(ec, "end", 3600)
         cpu2, rss = c.coord_stats()
-        cat2 = c.catalog_rows()
+        cat2, req2 = c.catalog_rows(), c.store_requests()
+        go(ec, "end")
+        wall = client_result(proc)["wall"]
         return {"wall": wall, "rows_s": n / wall, "coord_us_row": (cpu2 - cpu) / n * 1e6, "coord_mb": rss,
-                "store_rps": (c.store_requests() - req) / wall, "load": os.getloadavg()[0],
+                "store_rps": (req2 - req) / wall, "load": os.getloadavg()[0],
                 "logs_s": (cat2["logs"] - cat["logs"]) / wall,
                 "versions_s": (cat2["versions"] - cat["versions"]) / wall}  # fmt: skip
 
@@ -378,14 +457,12 @@ def speedup(n: int, counts: tuple[int, ...] = (1, 2, 3, 6), repeats: int = 3) ->
     sys.path.insert(0, str(ROOT / "benches"))
     from _common import hardware
 
-    tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-dock-client-"))
-    m = client_module(tmp, tmp / "unused.jsonl")
     print(f"machine: {hardware()}; {FG}; containers with 1 vCPU each; {n} rows of a 1 ms CPU op", flush=True)
     runs: dict[int, list[dict]] = {}
     for k in counts:
         runs[k] = []
         for _ in range(repeats):
-            r = throughput(m, n, k)
+            r = throughput(n, k)
             runs[k].append(r)
             print(f"  {k} machine(s): {r['wall']:.1f} s, {r['rows_s']:.0f} rows/s, coordinator "
                   f"{r['coord_us_row']:.1f} us/row {r['coord_mb']:.0f} MB, store {r['store_rps']:.1f} req/s, "
@@ -421,79 +498,236 @@ def dedup_job(p, mod):
     return p.run(out, firsts)
 
 
-def by_dedup() -> None:
-    """(2) A `by=` dedup on 6 machines against the same job in test mode."""
+def inside_by(address, name, ec):
     import fieldgraph as fg
 
-    def run(c, ec):
-        mod = client_module(c.tmp, ec)
-        ref = fg.project("ref", store=str(c.tmp / "tm"))
-        assert dedup_job(ref, mod).wait(600).status == "succeeded"
-        want = ref.sql("SELECT _id, first FROM firsts ORDER BY _id").to_pylist()
-        ec.write_text("")
-        p = c.project()
-        job = dedup_job(p, mod).wait(600)
-        assert job.status == "succeeded", job._error
-        got = p.sql("SELECT _id, first FROM firsts ORDER BY _id").to_pylist()
-        hosts = sorted({e["host"] for e in events(ec) if e["op"] == "dedup"})
-        return got == want and len(want) == 60, hosts
+    ec = pathlib.Path(ec)
+    mod = client_module(ec.parent, ec)
+    ref = fg.project("ref", store=str(ec.parent / f"tm-{name}"))
+    assert dedup_job(ref, mod).wait(600).status == "succeeded"
+    want = ref.sql("SELECT _id, first FROM firsts ORDER BY _id").to_pylist()
+    ec.write_text("")
+    p = client_project(address, name)
+    job = dedup_job(p, mod).wait(600)
+    assert job.status == "succeeded", job._error
+    got = p.sql("SELECT _id, first FROM firsts ORDER BY _id").to_pylist()
+    hosts = sorted({e["host"] for e in events(ec) if e["op"] == "dedup"})
+    return [got == want and len(want) == 60, hosts]
 
-    equal, hosts = with_cluster(6, run)
+
+def by_dedup() -> None:
+    """(2) A `by=` dedup on 6 machines against the same job in test mode."""
+    equal, hosts = with_cluster(6, lambda c, ec: c.client("by", ec=ec))
     print(f"by= dedup on 6: equals test mode {equal}; machines used {hosts}; load {os.getloadavg()[0]:.1f}")
+
+
+def inside_ddp(address, name, ec):
+    import fieldgraph as fg
+
+    ec = pathlib.Path(ec)
+    mod = client_module(ec.parent, ec)
+    p = client_project(address, name)
+    t = p.table("t", [{"id": str(i)} for i in range(60)])
+    train = fg.op(mod.train, retries=1)
+    out = p.table("out", train(t))
+    p.worker("ddp", ops=[train], count=6, hosts="*", memory="512MB")
+    job = p.run(out).wait(600)
+    assert job.status == "succeeded", job._error
+    ranks = {e["rank"]: (e["host"], e["sum"]) for e in events(ec) if e["op"] == "rank"}
+    return [ranks, p.sql("SELECT n, sum FROM out").to_pylist()]
 
 
 def ddp() -> None:
     """(3) A DDP group of 6 ranks, one per machine; gloo all_reduce of the ranks."""
+    ranks, out = with_cluster(6, lambda c, ec: c.client("ddp", ec=ec))
+    print(f"DDP count=6: ranks {ranks}; out {out} (sum 0+..+5 = 15); load {os.getloadavg()[0]:.1f}")
+
+
+def inside_kill(address, name, ec):
     import fieldgraph as fg
 
-    def run(c, ec):
-        mod = client_module(c.tmp, ec)
-        p = c.project()
-        t = p.table("t", [{"id": str(i)} for i in range(60)])
-        train = fg.op(mod.train, retries=1)
-        out = p.table("out", train(t))
-        p.worker("ddp", ops=[train], count=6, hosts="*", memory="512MB")
-        job = p.run(out).wait(600)
-        assert job.status == "succeeded", job._error
-        ranks = {e["rank"]: (e["host"], e["sum"]) for e in events(ec) if e["op"] == "rank"}
-        return ranks, p.sql("SELECT n, sum FROM out").to_pylist()
-
-    ranks, out = with_cluster(6, run)
-    print(f"DDP count=6: ranks {ranks}; out {out} (sum 0+..+5 = 15); load {os.getloadavg()[0]:.1f}")
+    ec = pathlib.Path(ec)
+    mod = client_module(ec.parent, ec)
+    p = client_project(address, name)
+    rows_n = 6000
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(rows_n)])
+    op = fg.op(mod.slow_double)
+    t["d"] = op(t.x)
+    p.worker("dbl", ops=[op], count=1, hosts="*", memory=WORKER_MEMORY)
+    start = time.monotonic()
+    job = p.run(t.d)
+    wait_for(lambda: sum(e["host"] in ("m5", "m6") for e in events(ec)) > 100, 300, "m5, m6 under way")
+    handshake(ec, "kill")
+    assert job.wait(900).status == "succeeded", job._error
+    got = p.sql(
+        "SELECT count(*) AS n, count(DISTINCT _id) AS u, sum(CAST(d = 2 * x AS INT)) AS ok FROM nums"
+    ).to_pylist()[0]
+    return [got, time.monotonic() - start]
 
 
 def kill() -> None:
     """(4) `docker kill` of 2 of 6 machines mid-job."""
-    import fieldgraph as fg
 
     def run(c, ec):
-        mod = client_module(c.tmp, ec)
-        p = c.project()
-        rows_n = 6000
-        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(rows_n)])
-        op = fg.op(mod.slow_double)
-        t["d"] = op(t.x)
-        p.worker("dbl", ops=[op], count=1, hosts="*", memory=WORKER_MEMORY)
-        start = time.monotonic()
-        job = p.run(t.d)
-        wait_for(lambda: sum(e["host"] in ("m5", "m6") for e in events(ec)) > 100, 300, "m5, m6 under way")
+        proc = c.client("kill", ec=ec, wait=False)
+        host_step(ec, "kill", 400)
         c.kill("m5")
         c.kill("m6")
-        assert job.wait(900).status == "succeeded", job._error
-        got = p.sql(
-            "SELECT count(*) AS n, count(DISTINCT _id) AS u, sum(CAST(d = 2 * x AS INT)) AS ok FROM nums"
-        ).to_pylist()[0]
-        return got, time.monotonic() - start
+        go(ec, "kill")
+        return client_result(proc)
 
     got, took = with_cluster(6, run)
     print(f"kill of 2 of 6: {got} (of 6000) in {took:.1f} s; load {os.getloadavg()[0]:.1f}")
 
 
+XSTREAM_ROWS = 3000
+
+
+def xstream_job(p, double, consume):
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(XSTREAM_ROWS)])
+    t["d"] = double(t.x)
+    return t, p.table("out", consume(t))
+
+
+def inside_xstream(address, name, ec, kill):
+    import fieldgraph as fg
+
+    ec = pathlib.Path(ec)
+    mod = client_module(ec.parent, ec)
+    double, consume = fg.op(mod.stream_double), fg.op(mod.consume)
+    ref = fg.project("ref", store=str(ec.parent / f"tm-{name}"))
+    t, out = xstream_job(ref, double, consume)
+    assert ref.run(t.d, out).wait(600).status == "succeeded"
+    want = ref.sql("SELECT x, d FROM out ORDER BY _pos").to_pylist()
+    p = client_project(address, name)
+    p.worker("cpu", ops=[double], count=3, hosts=["m1", "m2", "m3"], memory=WORKER_MEMORY)
+    p.worker("trainer", ops=[consume], hosts="m4", memory=WORKER_MEMORY)
+    # Workers started and warm: a first job over other rows.
+    warm = p.table("warm", [{"id": f"w{i}", "x": i} for i in range(30)])
+    warm["d"] = double(warm.x)
+    assert p.run(warm.d, p.table("wout", consume(warm))).wait(600).status == "succeeded"
+    ec.write_text("")
+    t, out = xstream_job(p, double, consume)
+    start = time.time()
+    job = p.run(t.d, out)
+    if kill:
+        under_way = lambda: sum(e["host"] == "m2" for e in events(ec) if e["op"] == "double") > 200  # noqa: E731
+        wait_for(under_way, 300, "m2 under way")
+        handshake(ec, "kill")
+    assert job.wait(900).status == "succeeded", job._error
+    took = time.time() - start
+    got = p.sql("SELECT x, d FROM out ORDER BY _pos").to_pylist()
+    consumed = [e for e in events(ec) if e["op"] == "consume"]
+    hosts = sorted({e["host"] for e in events(ec) if e["op"] == "double"})
+    return {
+        "first_row_s": consumed[0]["t"] - start if consumed else None,
+        "took_s": took,
+        "rows_s": XSTREAM_ROWS / took,
+        "equal_to_test_mode": got == want,
+        "consumed_in_order_once": [e["x"] for e in consumed] == list(range(XSTREAM_ROWS)),
+        "producer_hosts": hosts,
+        "consumer_hosts": sorted({e["host"] for e in consumed}),
+        "rows_out": len(got),
+        "consumed": len(consumed),
+        "missing": sorted(set(range(XSTREAM_ROWS)) - {r["x"] for r in got})[:10],
+        "calls": p.sql(
+            "SELECT op, worker, status, attempt, rows_in, started, finished FROM fg.calls WHERE id IN (SELECT call FROM fg.errors)"
+        ).to_pylist(),
+        "errors": p.sql(
+            "SELECT e.call, count(*) AS n, min(e._id) AS lo, max(e._id) AS hi, min(c.worker) AS w"
+            " FROM fg.errors e LEFT JOIN fg.calls c ON c.id = e.call GROUP BY e.call"
+        ).to_pylist(),
+    }
+
+
+def xstream() -> None:
+    """(5) 3 producer machines into a consumer on a 4th; then the same with `docker kill`
+    of a producer mid-job."""
+
+    def run(kill):
+        def go_run(c, ec):
+            proc = c.client("xstream", kill, ec=ec, wait=False)
+            if kill:
+                host_step(ec, "kill", 600)
+                c.kill("m2")
+                go(ec, "kill")
+            r = client_result(proc)
+            # The warm-up job and this one each ran as 3 partition leases, all done.
+            r["done_leases"] = int(docker("exec", f"{c.run}-pg", os.path.realpath(shutil.which("psql")), "-h",
+                                          "127.0.0.1", "-U", "fg", "-d", "postgres", "-tA", "-c",
+                                          "SELECT count(*) FROM leases WHERE status = 'done'").strip())  # fmt: skip
+            return r
+
+        return with_cluster(4, go_run)
+
+    for kill in [k for k in (False, True) if os.environ.get("XSTREAM_ONLY", str(k)) == str(k)]:
+        r = run(kill)
+        print(
+            f"xstream{' with kill of m2' if kill else ''}: {json.dumps(r)}; load {os.getloadavg()[0]:.1f}",
+            flush=True,
+        )
+
+
+INGEST_FILES, INGEST_BYTES, INGEST_CLIENTS = 60, 1 << 20, 3
+
+
+def inside_ingest(address, name, ec, k):
+    ec = pathlib.Path(ec)
+    files = ec.parent / f"files-{name}"
+    files.mkdir()
+    paths = []
+    for i in range(INGEST_FILES):
+        f = files / f"{i}.bin"
+        f.write_bytes(os.urandom(INGEST_BYTES))
+        paths.append(f)
+    p = client_project(address, name)
+    handshake(ec, f"ingest{k}")
+    start = time.monotonic()
+    p.table("files", [{"id": str(i), "f": f} for i, f in enumerate(paths)])
+    took = time.monotonic() - start
+    n = p.sql("SELECT count(*) AS n FROM files").to_pylist()[0]["n"]
+    return {"seconds": took, "files": n}
+
+
+def ingest() -> None:
+    """(6) 3 clients at once each upload 60 files of 1 MiB, through 1 machine and through 3:
+    the clients' data nodes are the project's machines in turn. One disk holds every
+    container's volume and the store."""
+    for machines in (1, 3):
+
+        def run(c, ec):
+            procs = []
+            for k in range(INGEST_CLIENTS):
+                procs.append(c.client("ingest", k, ec=ec, wait=False))
+            for k in range(INGEST_CLIENTS):
+                host_step(ec, f"ingest{k}", 300)
+            start = time.monotonic()
+            for k in range(INGEST_CLIENTS):
+                go(ec, f"ingest{k}")
+            results = [client_result(proc) for proc in procs]
+            wall = time.monotonic() - start
+            return wall, results
+
+        wall, results = with_cluster(machines, run)
+        mb = INGEST_CLIENTS * INGEST_FILES * INGEST_BYTES / 2**20
+        print(f"ingest through {machines} machine(s): {mb:.0f} MiB from {INGEST_CLIENTS} clients in {wall:.1f} s "
+              f"= {mb / wall:.1f} MiB/s; per client {[round(r['seconds'], 1) for r in results]} s; "
+              f"load {os.getloadavg()[0]:.1f}", flush=True)  # fmt: skip
+
+
+def inside(what: str, args: list):
+    """The client half of a run, in its own container on the cluster's network."""
+    result = globals()[f"inside_{what}"](*args)
+    print(json.dumps(result, default=str), flush=True)
+
+
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "speedup"
-    if what == "speedup":
+    if what == "inside":
+        inside(sys.argv[2], json.loads(sys.argv[3]))
+    elif what == "speedup":
         rows = int(sys.argv[2]) if len(sys.argv) > 2 else 30000
         counts = tuple(int(k) for k in sys.argv[3].split(",")) if len(sys.argv) > 3 else (1, 2, 3, 6)
         speedup(rows, counts, int(sys.argv[4]) if len(sys.argv) > 4 else 3)
     else:
-        {"by": by_dedup, "ddp": ddp, "kill": kill}[what]()
+        {"by": by_dedup, "ddp": ddp, "kill": kill, "xstream": xstream, "ingest": ingest}[what]()

@@ -355,9 +355,7 @@ impl Inner {
             .iter()
             .any(|p| p.node == self.node.id && names.contains(&p.worker))
         {
-            return Err(Error::Worker(format!(
-                "op {op:?} runs generator calls, which run on workers of the job's home node, and none is placed there"
-            )));
+            return self.remote_shared(op);
         }
         loop {
             if self.job.cancelled.load(Ordering::SeqCst) {
@@ -384,6 +382,30 @@ impl Inner {
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
         }
+    }
+
+    /// A process of another node for a generator call whose workers have none here: the
+    /// placement running the fewest of this job's calls, its processes taken in turn.
+    fn remote_shared(&self, op: &str) -> Result<Exec> {
+        let names = self.job.workers_of(op);
+        let mut inflight = self.remote_inflight.lock().unwrap();
+        let (i, p) = self
+            .job
+            .placement()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| names.contains(&p.worker) && p.addr.is_some() && p.count > 0)
+            .min_by_key(|(i, _)| inflight.get(i).copied().unwrap_or(0))
+            .map(|(i, p)| (i, p.clone()))
+            .ok_or_else(|| Error::Planning(format!("no worker serves op {op:?}")))?;
+        let n = inflight.entry(i).or_default();
+        let process = *n % p.count;
+        *n += 1;
+        Ok(Exec::Remote {
+            placement: p,
+            slot: i,
+            process: Some(process),
+        })
     }
 
     fn release(&self, e: &Exec) {

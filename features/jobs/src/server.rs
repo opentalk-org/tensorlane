@@ -2,7 +2,7 @@
 //! FGP; node runtimes join, take leases on jobs and report commits and calls back. It
 //! holds no row data: rows travel between node runtimes, workers and the store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +18,6 @@ use fg_protocol::{
 use fg_store::{CredentialSource, Credentials, StoreOptions};
 use fg_transport::tls::{Authority, ClientAuth, Identity, cert_der, local_names, server_config};
 use fg_transport::{Conn, Listener, Peer, Remote};
-use futures::StreamExt;
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -150,6 +149,37 @@ struct Chunks {
     left: usize,
     failed: Option<String>,
     cancelled: bool,
+    /// The home node's steps of a split job, which stream from the leases.
+    home: HomePart,
+}
+
+#[derive(Clone, Default)]
+enum HomePart {
+    /// Every listed step runs in the leases.
+    #[default]
+    None,
+    Running,
+    Ended(JobOutcome),
+}
+
+impl Chunks {
+    /// How the job ended, once its leases and its home node's steps are over: a failed
+    /// lease first, then the home node's failure, then a cancel.
+    fn outcome(&self) -> Option<JobOutcome> {
+        let leases_over = self.left == 0
+            || ((self.failed.is_some() || self.cancelled) && self.running.is_empty());
+        if !leases_over || matches!(self.home, HomePart::Running) {
+            return None;
+        }
+        Some(match (&self.failed, &self.home) {
+            (Some(e), _) => JobOutcome::Failed(e.clone()),
+            (None, HomePart::Ended(o @ (JobOutcome::Failed(_) | JobOutcome::Cancelled))) => {
+                o.clone()
+            }
+            _ if self.cancelled => JobOutcome::Cancelled,
+            _ => JobOutcome::Succeeded,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -237,6 +267,63 @@ fn partitionable(plan: &JobPlan) -> bool {
     })
 }
 
+/// The per-row part of a job that splits by partition while its other listed steps run on
+/// the home node, reading its rows as they come (design §7): its listed 1→1 columns, over
+/// tables no listed step produces, and those tables. `None` when there is no such part or
+/// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
+fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    use fg_protocol::{NodeKind, Shape};
+    if plan.follow || !plan.loops.is_empty() || !plan.live_tables.is_empty() || plan.limit.is_some()
+    {
+        return None;
+    }
+    let index = fg_graph::GraphIndex::new(&plan.graph).ok()?;
+    let table_of = |id: &str| -> Option<String> {
+        let n = index.node(id).ok()?;
+        match &n.kind {
+            NodeKind::Call { row_table, .. } => index
+                .column_of(id)
+                .map(|(t, _)| t.to_string())
+                .or_else(|| row_table.clone()),
+            _ => None,
+        }
+    };
+    let (mut producers, mut tables, mut home_columns) =
+        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    for id in &plan.listed {
+        match &index.node(id).ok()?.kind {
+            NodeKind::Call {
+                shape: Shape::Row, ..
+            } => {
+                let t = table_of(id)?;
+                if index
+                    .producer(&t)
+                    .is_some_and(|p| plan.listed.contains(&p.id))
+                {
+                    return None;
+                }
+                producers.insert(id.clone());
+                tables.insert(t);
+            }
+            NodeKind::Call {
+                shape: Shape::RowStream,
+                ..
+            } => {
+                home_columns.insert(table_of(id)?);
+            }
+            NodeKind::Call {
+                shape: Shape::Expand | Shape::ExpandStream,
+                ..
+            }
+            | NodeKind::Graph { .. } => return None,
+            _ => {}
+        }
+    }
+    let rest = plan.listed.len() - producers.len();
+    (rest > 0 && !producers.is_empty() && tables.is_disjoint(&home_columns))
+        .then_some((producers, tables))
+}
+
 /// What survives a coordinator restart: the jobs not finished yet and the lease generation
 /// counter (`<state dir>/jobs.json`). Everything else lives in the catalogs.
 #[derive(Default, Serialize, Deserialize)]
@@ -261,11 +348,18 @@ pub struct Server {
     /// rejoin before they are leased again.
     rejoin_until: std::time::Instant,
     clock: std::sync::OnceLock<Arc<LeaseClock>>,
+    /// Data tickets handed to clients (`data_node`): ticket → project and when it expires.
+    tickets: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Picks the node runtime of the next client's data connection, in turn.
+    next_data_node: AtomicU64,
 }
 
 fn overlap(a: &PartitionRange, b: &PartitionRange) -> bool {
     a.count == b.count && a.lo < b.hi && b.lo < a.hi
 }
+
+/// How long a client has to present its data ticket to the node runtime it names.
+const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long reloaded jobs wait for their node runtimes to rejoin (`FG_REJOIN_GRACE_MS`).
 fn rejoin_grace() -> std::time::Duration {
@@ -328,6 +422,35 @@ pub fn batch_bytes(body: Option<&RecordBatch>) -> Result<Vec<u8>> {
         .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
         .ok_or_else(|| Error::Protocol("body has no bytes column".into()))?;
     Ok(col.value(0).to_vec())
+}
+
+/// A client's data connection: the node runtime the coordinator at `coord` picks for
+/// `project` (`data_node`), dialed with the cluster CA and the one-time ticket it handed out.
+/// Queries, uploads and blob downloads go over it, never through the coordinator.
+pub async fn data_peer(coord: &Peer, ca_pem: &str, project: &str) -> Result<Arc<Peer>> {
+    let v = coord.call("data_node", json!({})).await?;
+    let addr = v["addr"]
+        .as_str()
+        .ok_or_else(|| Error::Protocol("data_node without an address".into()))?;
+    let hello = Message::Hello {
+        process: std::process::id().to_string(),
+        role: "client".into(),
+        project: project.to_string(),
+        worker: None,
+        ops: vec![],
+        language: "rust".into(),
+        resources: Default::default(),
+        transports: vec![],
+        host: fg_transport::tls::hostname().unwrap_or_default(),
+        labels: vec![],
+        listen: None,
+        token: v["ticket"].as_str().map(str::to_string),
+        code: Default::default(),
+    };
+    let tls = fg_transport::tls::client_config(ca_pem, None)?;
+    let (conn, h) =
+        fg_transport::dial(&fg_transport::Address::parse(addr)?, hello, Some(tls)).await?;
+    Ok(Peer::start(conn, h).0)
 }
 
 /// Whether a host with `labels` matches a worker's `hosts=`.
@@ -508,6 +631,8 @@ impl Server {
             next_node: AtomicU64::new(1),
             rejoin_until: std::time::Instant::now() + rejoin_grace(),
             clock: std::sync::OnceLock::new(),
+            tickets: Mutex::default(),
+            next_data_node: AtomicU64::new(0),
         }))
     }
 
@@ -704,24 +829,17 @@ impl Server {
                 len,
             } = &frame.message
             {
-                let r = self.fetch(&role, &project, hash, *offset, *len).await;
-                let reply = match r {
-                    Ok(bytes) => Frame::with_body(
-                        Message::Blob {
-                            seq: *seq,
-                            hash: hash.clone(),
-                            offset: *offset,
-                            path: None,
-                        },
-                        bytes_batch(&bytes),
-                    ),
-                    Err(e) => Frame::new(Message::Error {
+                let _ = hash;
+                let e = Error::PermissionDenied(format!(
+                    "the coordinator serves no blob bytes ({offset}+{len:?}): a {role} fetches them from a node runtime (`data_node`)"
+                ));
+                let _ = peer
+                    .send(Frame::new(Message::Error {
                         seq: *seq,
                         kind: e.kind().into(),
                         message: e.text(),
-                    }),
-                };
-                let _ = peer.send(reply).await;
+                    }))
+                    .await;
                 continue;
             }
             let Message::Request { seq, method, args } = &frame.message else {
@@ -743,27 +861,16 @@ impl Server {
             let access = access.clone();
             tokio::spawn(async move {
                 let r = match role.as_str() {
-                    "client" => me.client_call(&peer2, seq, &project, &method, &frame).await,
-                    "node" => me
-                        .node_call(&access, &method, &frame.message_args())
-                        .await
-                        .map(|v| Some((v, None))),
-                    "worker" if method == "worker_cert" => me
-                        .worker_cert(&access, &frame.message_args())
-                        .map(|v| Some((v, None))),
+                    "client" => me.client_call(&project, &method, &frame).await,
+                    "node" => me.node_call(&access, &method, &frame.message_args()).await,
+                    "worker" if method == "worker_cert" => {
+                        me.worker_cert(&access, &frame.message_args())
+                    }
                     other => Err(Error::PermissionDenied(format!(
                         "role {other:?} may not call the coordinator"
                     ))),
                 };
-                match r {
-                    Ok(Some((v, body))) => {
-                        let _ = peer2.reply_frame(seq, Ok((v, body))).await;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = peer2.reply(seq, Err(e)).await;
-                    }
-                }
+                let _ = peer2.reply(seq, r).await;
             });
         }
         if let Some(id) = node_id {
@@ -901,9 +1008,9 @@ impl Server {
             .unwrap()
             .iter()
             .filter(|(_, j)| {
-                j.chunks
-                    .as_ref()
-                    .is_some_and(|c| c.failed.is_none() && !c.cancelled)
+                j.chunks.as_ref().is_some_and(|c| {
+                    c.failed.is_none() && !c.cancelled && matches!(c.home, HomePart::None)
+                })
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -966,6 +1073,20 @@ impl Server {
                     }
                 }
             }
+            // A split job's home node holds the merge of every lease's rows: the job fails.
+            let orphaned: Vec<(String, String)> = jobs
+                .iter()
+                .filter(|(_, j)| {
+                    j.home.as_deref() == Some(node)
+                        && j.chunks
+                            .as_ref()
+                            .is_some_and(|c| matches!(c.home, HomePart::Running))
+                })
+                .map(|(id, j)| (id.clone(), j.project.clone()))
+                .collect();
+            for (id, _) in &orphaned {
+                jobs.remove(id);
+            }
             let affected = jobs
                 .iter_mut()
                 .filter(|(_, j)| j.chunks.is_none() && j.home.as_deref() == Some(node))
@@ -979,9 +1100,19 @@ impl Server {
                 .filter(|(_, j)| j.home.is_some() && j.placed.iter().any(|n| n == node))
                 .map(|(id, _)| id.clone())
                 .collect();
-            (affected, replace)
+            (affected, replace, orphaned)
         };
-        let (affected, replace): (Vec<String>, Vec<String>) = affected;
+        let (affected, replace, orphaned): (Vec<String>, Vec<String>, _) = affected;
+        for (id, project) in orphaned {
+            tracing::warn!(job = %id, %node, "the home node of a split job was lost");
+            let _ = self.save();
+            if let Ok(host) = self.project(&project).await {
+                let lost =
+                    format!("the node runtime running its non-per-row steps ({node}) was lost");
+                let _ = host.finish(&id, JobOutcome::Failed(lost)).await;
+            }
+            self.job_done(&id).await;
+        }
         for id in replace {
             if let Err(e) = self.place_again(&id).await {
                 tracing::warn!(job = %id, "placing workers again: {e}");
@@ -1039,9 +1170,26 @@ impl Server {
         home: &NodeEntry,
         nodes: &[Arc<NodeEntry>],
     ) -> Result<Vec<Placement>> {
+        self.place_serving(plan, home, nodes, None)
+    }
+
+    /// `place` for the workers serving `ops` only (`None`: every worker).
+    fn place_serving(
+        &self,
+        plan: &JobPlan,
+        home: &NodeEntry,
+        nodes: &[Arc<NodeEntry>],
+        ops: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Placement>> {
         let mut out: Vec<Placement> = Vec::new();
         let index = fg_graph::GraphIndex::new(&plan.graph)?;
         let mut specs = worker_specs(plan);
+        if let Some(ops) = ops {
+            for s in &mut specs {
+                s.ops.retain(|o| ops.contains(o));
+            }
+            specs.retain(|s| !s.ops.is_empty());
+        }
         // The default worker (on the home node) first, then the others in graph order, so a
         // step's producers are placed before it.
         let first_use = |s: &WorkerSpec| {
@@ -1218,13 +1366,14 @@ impl Server {
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
-        let (project, plan) = {
+        let (project, mut plan) = {
             let jobs = self.jobs.lock().unwrap();
             let j = jobs
                 .get(job_id)
                 .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
             (j.project.clone(), j.plan.clone())
         };
+        plan.split = None;
         let host = self.project(&project).await?;
         host.coordinator.adopt(&plan).await?;
         let nodes = self.ready_nodes(&project);
@@ -1232,6 +1381,14 @@ impl Server {
             return self
                 .lease_chunked(job_id, &project, &host, plan, nodes)
                 .await;
+        }
+        if nodes.len() > 1
+            && let Some((producers, tables)) = split_part(&plan)
+            && self
+                .lease_split(job_id, &project, &host, &plan, &nodes, producers, tables)
+                .await?
+        {
+            return Ok(());
         }
         let (home, placement) = self.plan_placement(&project, &plan)?;
         // The plan as decided, before any worker starts: a node's deployment mode is no
@@ -1375,6 +1532,162 @@ impl Server {
         Ok(())
     }
 
+    /// Lease a job whose per-row part splits by partition (`split_part`): its leases run on
+    /// the nodes that can host that part's workers, which push their rows to the home node
+    /// running the other steps. `false`: no node but the home node could run a lease, so
+    /// the job runs whole on one node.
+    #[allow(clippy::too_many_arguments)]
+    async fn lease_split(
+        &self,
+        job_id: &str,
+        project: &str,
+        host: &ProjectHost,
+        plan: &JobPlan,
+        nodes: &[Arc<NodeEntry>],
+        producers: BTreeSet<String>,
+        tables: BTreeSet<String>,
+    ) -> Result<bool> {
+        let (home, home_placement) = self.plan_placement(project, plan)?;
+        // The leases place only the workers of the per-row part.
+        let index = fg_graph::GraphIndex::new(&plan.graph)?;
+        let ops: BTreeSet<String> = producers
+            .iter()
+            .filter_map(|id| index.node(id).ok().and_then(|n| index.op_of(n)))
+            .map(|o| o.name.clone())
+            .collect();
+        let mut part = plan.clone();
+        part.listed = producers.clone();
+        part.graph
+            .workers
+            .retain(|w| w.ops.iter().any(|o| ops.contains(o)));
+        // A node can run leases when one process of each of those workers fits on it.
+        let mut one = part.clone();
+        for w in &mut one.graph.workers {
+            w.count = 1;
+        }
+        let mut leasing: Vec<Arc<NodeEntry>> = Vec::new();
+        for n in nodes {
+            match self.place_serving(&one, n, std::slice::from_ref(n), Some(&ops)) {
+                Ok(_) => leasing.push(n.clone()),
+                Err(e) => tracing::info!(job = %job_id, node = %n.id, "runs no lease: {e}"),
+            }
+        }
+        if leasing.is_empty() || (leasing.len() == 1 && leasing[0].id == home.id) {
+            tracing::info!(job = %job_id, "not split: no node but the home node runs its per-row part");
+            return Ok(false);
+        }
+        let Some(home_addr) = home.addr.clone() else {
+            return Ok(false);
+        };
+        let count = host.catalog.partitions(None).await?;
+        let ranges = PartitionRange::split(count, LEASES_PER_NODE * leasing.len() as u32);
+        let mut plan = plan.clone();
+        plan.split = Some(fg_protocol::SplitPlan {
+            home: home.id.clone(),
+            home_addr,
+            producers,
+            tables,
+            ranges: ranges.clone(),
+        });
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
+            j.redone |= j.generation != 0;
+            j.home = Some(home.id.clone());
+            j.generation = generation;
+            j.plan = plan.clone();
+            j.chunks = Some(Chunks {
+                left: ranges.len(),
+                queue: ranges.into(),
+                home: HomePart::Running,
+                ..Default::default()
+            });
+        }
+        self.save()?;
+        let credentials = host.store.dataset_options().await?;
+        let lease = |placement: Vec<Placement>, chunked: bool| Message::Lease {
+            project: project.to_string(),
+            credentials: credentials.clone(),
+            store: host.store.uri().to_string(),
+            catalog: host.catalog_url.clone(),
+            home: home.id.clone(),
+            placement,
+            plan: Box::new(plan.clone()),
+            generation,
+            chunked,
+        };
+        // A lease node gets its leases' placement (the per-row workers only) plus what the
+        // home node's placement puts on it; a node only in the latter hosts workers.
+        let serves = |p: &Placement| {
+            worker_specs(&part)
+                .iter()
+                .any(|w| w.name == p.worker && w.ops.iter().any(|o| ops.contains(o)))
+        };
+        let mut hosting: Vec<String> = home_placement
+            .iter()
+            .map(|p| p.node.clone())
+            .filter(|n| *n != home.id && !leasing.iter().any(|l| l.id == *n))
+            .collect();
+        hosting.sort();
+        hosting.dedup();
+        for n in leasing.iter().filter(|n| n.id != home.id) {
+            let mut placement = self.lease_placement(&part, n, &leasing, &ops, &serves)?;
+            placement.extend(
+                home_placement
+                    .iter()
+                    .filter(|p| p.node == n.id && !serves(p))
+                    .cloned(),
+            );
+            n.peer.send_message(lease(placement, true)).await?;
+        }
+        for n in nodes.iter().filter(|n| hosting.contains(&n.id)) {
+            n.peer
+                .send_message(lease(home_placement.clone(), false))
+                .await?;
+        }
+        let home_leases = leasing.iter().any(|n| n.id == home.id);
+        let mut home_placement = home_placement;
+        if home_leases {
+            home_placement.retain(|p| !serves(p));
+            home_placement.extend(self.lease_placement(&part, &home, &leasing, &ops, &serves)?);
+        }
+        home.peer
+            .send_message(lease(home_placement, home_leases))
+            .await?;
+        tracing::info!(job = %job_id, home = %home.id, leases = leasing.len(), generation, "leased split by partition");
+        Ok(true)
+    }
+
+    /// The per-row workers a lease node runs its leases on: its share of their processes,
+    /// at least one each, all on the node itself, so a lost node takes no other node's
+    /// rows with it.
+    fn lease_placement(
+        &self,
+        part: &JobPlan,
+        n: &NodeEntry,
+        leasing: &[Arc<NodeEntry>],
+        ops: &BTreeSet<String>,
+        serves: &dyn Fn(&Placement) -> bool,
+    ) -> Result<Vec<Placement>> {
+        let dealt = self.place_serving(part, n, leasing, Some(ops))?;
+        let mut mine: Vec<Placement> = dealt
+            .iter()
+            .filter(|p| p.node == n.id && serves(p))
+            .cloned()
+            .collect();
+        for p in dealt.iter().filter(|p| serves(p)) {
+            if !mine.iter().any(|m| m.worker == p.worker) {
+                mine.push(Placement {
+                    worker: p.worker.clone(),
+                    node: n.id.clone(),
+                    host: n.host.clone(),
+                    addr: n.addr.clone(),
+                    count: 1,
+                });
+            }
+        }
+        Ok(mine)
+    }
+
     /// The next partition lease for `node`: from the queue, else the oldest lease running
     /// longer than the hand-off time on another node, under a new generation (its old
     /// holder's commits are refused from then on). `Some(None)`: none now, ask again;
@@ -1477,12 +1790,13 @@ impl Server {
         status: &str,
         error: Option<String>,
     ) -> Result<()> {
-        let (project, lease, outcome) = {
+        let (project, lease, outcome, stop_home) = {
             let mut jobs = self.jobs.lock().unwrap();
             let Some(j) = jobs.get_mut(job) else {
                 return Ok(());
             };
             let project = j.project.clone();
+            let home = j.home.clone();
             let Some(c) = j.chunks.as_mut() else {
                 return Ok(());
             };
@@ -1505,21 +1819,19 @@ impl Server {
                         .get_or_insert_with(|| error.clone().unwrap_or_default());
                 }
             }
-            let over = c.left == 0 || ((c.failed.is_some() || c.cancelled) && c.running.is_empty());
-            let outcome = over.then(|| {
-                if let Some(e) = &c.failed {
-                    JobOutcome::Failed(e.clone())
-                } else if c.cancelled {
-                    JobOutcome::Cancelled
-                } else {
-                    JobOutcome::Succeeded
-                }
-            });
+            // The home node's steps of a split job wait for rows of every lease: a lease
+            // that will not end stops them.
+            let stop_home =
+                matches!(c.home, HomePart::Running) && (c.failed.is_some() || c.cancelled);
+            let outcome = c.outcome();
             if outcome.is_some() {
                 jobs.remove(job);
             }
-            (project, lease, outcome)
+            (project, lease, outcome, home.filter(|_| stop_home))
         };
+        if let Some(home) = stop_home {
+            self.cancel_on(&[home], job).await;
+        }
         let host = self.project(&project).await?;
         let state = if status == "succeeded" {
             "done"
@@ -1542,6 +1854,22 @@ impl Server {
             self.job_done(job).await;
         }
         Ok(())
+    }
+
+    /// Send `Cancel` of a job to these node runtimes.
+    async fn cancel_on(&self, nodes: &[String], job: &str) {
+        let peers: Vec<Arc<NodeEntry>> = {
+            let n = self.nodes.lock().unwrap();
+            nodes.iter().filter_map(|id| n.get(id).cloned()).collect()
+        };
+        for n in peers {
+            let _ = n
+                .peer
+                .send_message(Message::Cancel {
+                    job: job.to_string(),
+                })
+                .await;
+        }
     }
 
     /// Tell every node runtime a job ended.
@@ -1696,6 +2024,33 @@ impl Server {
                     "cancelled" => JobOutcome::Cancelled,
                     _ => JobOutcome::Failed(args["error"].as_str().unwrap_or("").to_string()),
                 };
+                // A split job's home node finished its steps: the job ends with its leases.
+                let split = {
+                    let mut jobs = self.jobs.lock().unwrap();
+                    jobs.get_mut(job)
+                        .and_then(|j| j.chunks.as_mut())
+                        .filter(|c| matches!(c.home, HomePart::Running))
+                        .map(|c| {
+                            c.cancelled |= !matches!(outcome, JobOutcome::Succeeded);
+                            c.home = HomePart::Ended(outcome.clone());
+                            (c.outcome(), c.cancelled)
+                        })
+                };
+                let outcome = match split {
+                    None => outcome,
+                    Some((None, stop)) => {
+                        if stop {
+                            let nodes: Vec<String> = self
+                                .project_nodes(project()?)
+                                .iter()
+                                .map(|n| n.id.clone())
+                                .collect();
+                            self.cancel_on(&nodes, job).await;
+                        }
+                        return Ok(Value::Null);
+                    }
+                    Some((Some(o), _)) => o,
+                };
                 self.jobs.lock().unwrap().remove(job);
                 self.save()?;
                 host.finish(job, outcome).await?;
@@ -1715,6 +2070,25 @@ impl Server {
             "store_credentials" => {
                 let host = self.project(project()?).await?;
                 Ok(json!(host.store.dataset_options().await?))
+            }
+            "check_ticket" => {
+                // A client's data connection to a node runtime: the project its ticket is
+                // for, and where that project's store and catalog are.
+                let ticket = arg_str(args, "ticket")?;
+                let project = {
+                    let mut tickets = self.tickets.lock().unwrap();
+                    tickets.retain(|_, (_, until)| *until > std::time::Instant::now());
+                    tickets.remove(ticket).map(|(p, _)| p)
+                }
+                .ok_or_else(|| Error::PermissionDenied("unknown or expired data ticket".into()))?;
+                access.check(&project)?;
+                let host = self.project(&project).await?;
+                Ok(json!({
+                    "project": project,
+                    "store": host.store.uri(),
+                    "catalog": host.catalog_url,
+                    "credentials": host.store.dataset_options().await?,
+                }))
             }
             "check_peer" => {
                 // A node's data port asks which projects the node (or hand-started worker)
@@ -1743,20 +2117,14 @@ impl Server {
 
     // ── clients ─────────────────────────────────────────────────────────────
 
-    /// Serve one client request. `Ok(None)`: the handler replied itself (streams).
-    async fn client_call(
-        &self,
-        peer: &Arc<Peer>,
-        seq: u64,
-        project: &str,
-        method: &str,
-        frame: &Frame,
-    ) -> Result<Option<(Value, Option<RecordBatch>)>> {
+    /// Serve one client request: control only. Its data requests go to a node runtime
+    /// (`data_node`).
+    async fn client_call(&self, project: &str, method: &str, frame: &Frame) -> Result<Value> {
         let args = frame.message_args();
         if method == "use_store" {
             self.project_in(project, Some(arg_str(&args, "store")?))
                 .await?;
-            return Ok(Some((Value::Null, None)));
+            return Ok(Value::Null);
         }
         let host = self.project(project).await?;
         let body = frame.body.as_ref();
@@ -1808,7 +2176,7 @@ impl Server {
                 let idle = self.jobs.lock().unwrap().get_mut(job).and_then(|j| {
                     let c = j.chunks.as_mut()?;
                     c.cancelled = true;
-                    Some(c.running.is_empty())
+                    Some(c.running.is_empty() && !matches!(c.home, HomePart::Running))
                 });
                 if idle == Some(true) {
                     self.jobs.lock().unwrap().remove(job);
@@ -1843,39 +2211,8 @@ impl Server {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
                 json!(host.diagram(job, rows).await?)
             }
-            "sql" => {
-                let mut stream = host
-                    .sql(arg_str(&args, "query")?, args["params"].as_str())
-                    .await?;
-                let schema = stream.schema();
-                peer.send(Frame::with_body(
-                    Message::SqlRows { seq, end: false },
-                    RecordBatch::new_empty(schema),
-                ))
-                .await?;
-                while let Some(b) = stream.next().await {
-                    let b = b.map_err(Error::sql)?;
-                    peer.send(Frame::with_body(Message::SqlRows { seq, end: false }, b))
-                        .await?;
-                }
-                peer.send_message(Message::SqlRows { seq, end: true })
-                    .await?;
-                return Ok(None);
-            }
-            "has_blob" => json!(host.store.blobs().exists(arg_str(&args, "hash")?).await?),
-            "put_blob_bytes" => json!(host.put_blob_bytes(batch_bytes(body)?).await?),
-            "read_blob" => {
-                let bytes = host.read_blob(arg_str(&args, "hash")?).await?;
-                return Ok(Some((Value::Null, Some(bytes_batch(&bytes)))));
-            }
-            "call_result" => {
-                return Ok(Some(
-                    match host.call_result(arg_str(&args, "key_base")?).await? {
-                        Some(b) => (json!(true), Some(bytes_batch(&b))),
-                        None => (Value::Null, None),
-                    },
-                ));
-            }
+            "data_node" => json!(self.data_node(project)?),
+            "call_blob" => json!(host.call_blob(arg_str(&args, "key_base")?).await?),
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),
             "register_worker" => {
                 host.register_worker(&parse(arg(&args, "row")?)?).await?;
@@ -1896,7 +2233,7 @@ impl Server {
             "store_uri" => json!(host.store.uri()),
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),
         };
-        Ok(Some((v, None)))
+        Ok(v)
     }
 
     /// Tell every node runtime about an edit, so jobs reading the table live see it.
@@ -1920,23 +2257,23 @@ impl Server {
         }
     }
 
-    /// A raw FGP `Fetch` (design §6): blobs of the caller's project only, and the same
-    /// error for a blob of another project as for one that exists nowhere.
-    async fn fetch(
-        &self,
-        role: &str,
-        project: &str,
-        hash: &str,
-        offset: u64,
-        len: Option<u64>,
-    ) -> Result<Vec<u8>> {
-        if role != "client" {
-            return Err(Error::PermissionDenied(format!(
-                "a {role} fetches blobs from its node runtime"
+    /// A node runtime for a client's data requests (`p.sql`, uploads, `p.get` of files and
+    /// values), so table and blob bytes never pass through the coordinator: the project's
+    /// ready nodes in turn, with a one-time ticket the node checks with `check_ticket`.
+    fn data_node(&self, project: &str) -> Result<Value> {
+        let nodes = self.ready_nodes(project);
+        if nodes.is_empty() {
+            return Err(Error::Planning(format!(
+                "no node runtime serving project {project:?} is connected (start `fg node`): queries and uploads run on one"
             )));
         }
-        let bytes = self.project(project).await?.read_blob(hash).await?;
-        Ok(byte_range(&bytes, offset, len).to_vec())
+        let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
+        let ticket = fg_auth::random_hex(24)?;
+        self.tickets.lock().unwrap().insert(
+            ticket.clone(),
+            (project.to_string(), std::time::Instant::now() + TICKET_TTL),
+        );
+        Ok(json!({"addr": n.addr, "ticket": ticket}))
     }
 
     async fn submit(
@@ -1966,6 +2303,7 @@ impl Server {
             code: None,
             partition: None,
             new_tables: Default::default(),
+            split: None,
         };
         self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;

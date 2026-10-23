@@ -637,6 +637,10 @@ the same machine gets a file path, and nothing is copied.
 **Routing.** A batch goes to a worker serving its op on the same machine first, else the
 least-loaded remote one. Only the op's input columns travel.
 
+**Client data.** `p.sql`, `fg sql`, uploads and `p.get` of files and values run on a node
+runtime the coordinator picks for the client, which connects to it with a one-time
+ticket. Table and blob bytes never pass through the coordinator.
+
 **Failure.** A dropped connection is a dead peer. Unacknowledged batches are re-sent, and
 idempotent commits by row key absorb duplicates.
 
@@ -764,6 +768,12 @@ changes only how v1 is laid out across machines, never what a user sees.
   of a node writes the blobs it references as one fragment (one pack), so 10 000 files of
   one commit are one object, not 10 000. A hash the store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
+- **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
+  other listed steps (streaming calls, views) on the home node, each lease pushes its rows
+  to the home node over node-to-node TCP as they are computed, and commits behind them.
+  The home node merges the leases' streams by `_pos`; a lease run again under a newer
+  generation replaces the older one's rows, and rows already passed on are dropped, so its
+  steps read each row once, in table order.
 - **Coordinator outage.** Lease clocks pause while it is down; logs are self-describing, so
   it can rebuild its records from them.
 

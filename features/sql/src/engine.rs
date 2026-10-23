@@ -69,6 +69,18 @@ fn derr(e: datafusion::error::DataFusionError) -> Error {
     Error::sql(e)
 }
 
+impl Params {
+    /// The parameters of a `p.sql` request: a JSON list, dict or null.
+    pub fn from_json(params: Option<&str>) -> Result<Params> {
+        match params.map(serde_json::from_str::<serde_json::Value>) {
+            None | Some(Ok(serde_json::Value::Null)) => Ok(Params::None),
+            Some(Ok(serde_json::Value::Array(a))) => Ok(Params::Positional(a)),
+            Some(Ok(serde_json::Value::Object(o))) => Ok(Params::Named(o)),
+            Some(_) => Err(Error::Sql("params must be a list or a dict".into())),
+        }
+    }
+}
+
 /// Bind parameters into the SQL text.
 pub fn bind(sql: &str, params: &Params) -> Result<String> {
     match params {

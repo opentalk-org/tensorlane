@@ -31,9 +31,12 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   (`identity.json`). The coordinator records which token each certificate was issued to.
 - A node presents that certificate on its next connection; one issued to another token
   is refused.
-- A node's data port requires a certificate from the cluster CA (mutual TLS). It asks the
-  coordinator which projects the node behind that certificate serves and refuses batches of
-  other projects' jobs.
+- A node's data port requires a certificate from the cluster CA (mutual TLS) from peer
+  nodes. It asks the coordinator which projects the node behind that certificate serves and
+  refuses batches of other projects' jobs.
+- A client connects to a node's data port without a certificate, with the one-time ticket
+  `data_node` gave it ([workers.md](workers.md#processes)); the node serves it only the
+  ticket's project, and only if the node's own token serves that project.
 - A worker started by hand on another machine (`fg worker NAME --connect fg://host:port`)
   authenticates like a node: it gets a certificate for its node token from the
   coordinator, then dials the node's data port with it. The node takes it only for a
