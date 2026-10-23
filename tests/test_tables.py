@@ -107,6 +107,11 @@ class Metric:
 
 
 @dataclasses.dataclass
+class SubMetric(Metric):
+    tag: str
+
+
+@dataclasses.dataclass
 class Note:
     text: str
 
@@ -116,6 +121,7 @@ def trainer(steps: int):
         yield Metric(s, 1.0 / (s + 1))
         if s % 2 == 0:
             yield Note(f"step {s}")
+    yield SubMetric(9, 0.0, "sub")
     return {"steps": steps}
 
 
@@ -126,10 +132,11 @@ def test_source_yields_of_and_result(p):
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT step, loss FROM metrics ORDER BY _pos") == [
         {"step": s, "loss": 1.0 / (s + 1)} for s in range(4)
-    ]
+    ], "of(T) matches the exact type: the SubMetric is not in it"
     assert p.get(run.result) == {"steps": 4}
-    raw = rows(p, f'SELECT type FROM "{run.name}" ORDER BY _pos')
-    assert {r["type"] for r in raw} == {f"{__name__}:Metric", f"{__name__}:Note"}
+    raw = rows(p, f'SELECT type, step, tag FROM "{run.name}" ORDER BY _pos')
+    assert {r["type"] for r in raw} == {f"{__name__}:{c}" for c in ("Metric", "Note", "SubMetric")}
+    assert raw[-1] == {"type": f"{__name__}:SubMetric", "step": 9, "tag": "sub"}, "fields are columns"
     j2 = p.run(run, metrics).wait()
     assert j2.status == "succeeded"
     assert {r["op"]: r for r in j2.progress().to_pylist()}["trainer"]["done"] == 0

@@ -208,7 +208,7 @@ class Table:
             self._project._runtime.delete_recipe(self.name, column)
 
     def of(self, type_: type) -> Table:
-        """Yields that are instances of this type; its fields (dict: keys) become columns."""
+        """Yields of exactly this type (not its subclasses); its fields (dict: keys) become columns."""
         import dataclasses
 
         from fieldgraph.tables.codec import class_name

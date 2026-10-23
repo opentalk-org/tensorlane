@@ -231,8 +231,9 @@ depends on timing, batching or placement:
 - Computed tables are never edited directly. Keep corrections in an editable table and
   join them in SQL.
 
-**Yield tables.** `t.of(T)` rows are the yields that are instances of `T`, with `T`'s fields
-as columns (`dict` yields: their keys). The raw call table has `type` and a struct `value`.
+**Yield tables.** `t.of(T)` rows are the yields whose type is exactly `T` (not its
+subclasses), with `T`'s fields as columns (`dict` yields: their keys). The raw call table
+has `type` and the yields' fields as columns.
 `.result` exists only on a table produced by one call.
 
 **Recipes.**
@@ -823,7 +824,8 @@ retrain on new data, online trainers continue (3.5); a feedback loop is timing-d
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
 inputs wait, and set-based SQL waits for complete inputs and recomputes in full when one
 changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
-using `now()` or unversioned external reads are not stored (3.7); code reached only
+using `now()` or unversioned external reads are not stored (3.7); `t.of(T)` matches the
+exact type, not subclasses (3.3); code reached only
 dynamically is invisible to keys (4); execution is at-least-once, so external side effects
 of the rows in flight can repeat after a crash: pass `_id` as an idempotency key or record
 sent effects in an editable table (7); outside readers see compacted versions only (8); the
