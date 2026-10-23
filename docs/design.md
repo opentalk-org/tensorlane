@@ -7,8 +7,8 @@ training. Schedules, sensors, alerts and checks are built from the same tables a
 and the stored tables are an open format that other tools read directly. Every component
 is a process speaking one protocol; the transport underneath is chosen per connection.
 
-Status: partly implemented (section 12 step 1, in test mode). [AGENTS.md](../AGENTS.md) lists
-what runs and what does not.
+Status: partly implemented. [AGENTS.md](../AGENTS.md) lists what runs (test mode, a local
+cluster, scale-out across node runtimes, shared clusters) and what does not.
 - [api/fieldgraph.pyi](api/fieldgraph.pyi): the frozen end-user API, the single source of truth.
 - [minimal.py](../examples/minimal.py): a minimal program.
 - [tour/](../examples/tour/tour.py): a shop's graph over four tables plus a section per feature; it asserts every result, in test mode or on a local cluster.
@@ -74,7 +74,7 @@ with them, not with new features.
 | Generalization, no predefined fields | none | One table kind, one node kind; no training/metric/audio types |
 | 1→1, 1→N, N→M, N→1 | function signature | Section 3.1 |
 | Group nodes as one input → output | `@fg.graph` | One node; fused when one worker serves it |
-| Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker` CLI | FGP over in-process / shared memory / socket / QUIC; workers in any language |
+| Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker` CLI | FGP over in-process / shared memory / Unix socket / TCP with TLS (QUIC is not implemented); workers in any language |
 | Run as plain processes, Docker or k3s | `p.worker(env=)` + `fg node --runtime` | One uv lockfile per env, built once per machine from a shared uv cache (section 7) |
 | Client never materializes data | `p.get` is the only explicit exception | Client sends graphs, receives status and query results |
 | Libraries of nodes | Python packages exporting ops and graphs | Op keys follow the code and package versions each op uses |
@@ -281,6 +281,13 @@ has ended; on a job that already ended it returns at once. `job.wait(timeout)` r
 at most `timeout` seconds, with the job still running if it has not ended; it never cancels
 the job.
 
+**Calls.** Each row of `fg.calls` is one call:
+- a per-row batch: `rows_in` its rows, `rows_cached` its hits, `rows_out` the rows with a
+  value. Rows retry in place, so its `attempt` is 1; failed attempts are in `fg.errors`.
+- a 1→N parent row, in that row's partition.
+- each attempt of a streaming call, and a source call.
+- `gpu_seconds` is 0: GPU time is not measured.
+
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
 - two different ops with the same `name` in the job (wrap one class twice with distinct
   `name=`)
@@ -459,7 +466,8 @@ same thing.
     functions and classes of the project and local libraries are followed recursively;
     module-level constants are hashed by value (a dict of functions is followed into each
     function); closures, defaults and decorators are followed the same way. Each piece is
-    hashed as normalized syntax, so comments, docstrings and formatting do not count.
+    hashed as normalized syntax, so comments, docstrings, formatting and the names of local
+    variables do not count (parameter names do).
     Editing code no op reaches changes no key.
   - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
     the package; its version comes from the env's `uv.lock` and stands for the package's
@@ -473,8 +481,10 @@ same thing.
     key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `store`,
     `retries`, `timeout`, workers, fusion) are not (rule 5).
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
-  - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed),
-    so comparing two versions of an op shows which function or package changed.
+  - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed).
+    Comparing two versions of an op shows whether its code changed (`code_hash`), which
+    package versions changed (`packages`) and whether it reaches other functions
+    (`reaches`); it does not show which reached function's body changed.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the version of each stream parameter). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
@@ -569,7 +579,7 @@ Messages and semantics are identical on all of them. v1 has three:
 | --- | --- |
 | Same process (SQL, keyed routing, commits in the node runtime; fused graph steps; test mode) | Direct call |
 | Same machine | Shared-memory arena of Arrow buffers, pinned for GPU copies; queues pass handles. Fallback: Unix socket |
-| Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU later) |
+| Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU are not implemented) |
 
 **Code moves as a blob.** The client packs the project's own code (`uv build`) into a
 content-addressed bundle; workers fetch it by hash like any blob, so the same code runs in
@@ -669,7 +679,7 @@ changes only how v1 is laid out across machines, never what a user sees.
   it once, and every job and worker on the machine shares each env. Concurrent builds wait
   for the first.
 - **One cache per machine**, not on a network filesystem (hard links do not cross
-  filesystems). Cold machines warm faster from a package mirror. Projects with private
+  filesystems). Cold machines can install from a package mirror. Projects with private
   packages use their own cache directory (section 6).
 - `docker://` envs run as images in `docker` and `k3s` mode, and are unpacked in `process`
   mode.
@@ -693,15 +703,13 @@ changes only how v1 is laid out across machines, never what a user sees.
 - **Coordinator outage.** Lease clocks pause while it is down; logs are self-describing, so
   it can rebuild its records from them.
 
-**Scale check, 1B rows.**
+**Scale check, 1B rows.** Estimates from the design, not measurements;
+[benches/README.md](../benches/README.md) has what is measured (per-row overhead, commit
+rate) and on how many machines.
 - Cache entries: ~30B over all ops, ~1–2 TB of keys, stored with the outputs and probed by
   merge, never held in RAM.
 - Coordinator: about 10 commits/s, none per row. `fg.calls` for 1→N ops is per parent row,
   so it lives in Lance like `fg.logs` and `fg.errors`.
-- `fg.calls` rows: a per-row batch is one call (`rows_in` its rows, `rows_cached` its hits,
-  `rows_out` the rows with a value; rows retry in place, so its `attempt` is 1 and failed
-  attempts are in `fg.errors`); a 1→N parent row is one call in that row's partition; each
-  attempt of a streaming call is a row. `gpu_seconds` is 0: GPU time is not measured.
 - Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,
   which fits 25 GbE.
 
@@ -729,8 +737,12 @@ frozen and versioned like the API:
   files in the same fragments.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
-- System columns `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor` have fixed types;
-  internal columns (cache keys) are named `__fg_*` and are ignored by readers.
+- System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<uint64>` (not
+  null; one element for rows of a source or an editable table, the parent's `_pos` plus
+  the yield index for 1→N children, so `ORDER BY _pos` is table order), `_job`, `_parent`
+  and `_call` `utf8`, `_cursor`
+  `list<struct<param: utf8, table: utf8, version: uint64, pass: uint64, offset: uint64>>`.
+  Internal columns (cache keys) are named `__fg_*` and are ignored by readers.
 - Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
   of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,
   indexed), `bytes` (`large_binary` with Lance blob encoding) and `written`. A reader finds
@@ -763,8 +775,14 @@ frozen and versioned like the API:
   bytes.
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
-- `store/_fieldgraph.json` names the contract and Lance format versions. A change within
-  a contract version is additive; any other change bumps `contract`.
+- `store/_fieldgraph.json` describes the contract for readers: `contract` (its version,
+  2), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
+  above), `internal_columns` (`__fg_*`), `blobs` (`dataset` and its `columns`) and
+  `versions`. A change within a contract version is additive; any other change bumps
+  `contract`.
+- Everything else under `store` is internal and may change without a contract bump:
+  `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`), `logs/`
+  (per-machine commit logs), `_running/` and, in test mode, `_catalog.sqlite`.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
   compacted versions.
 - A stored view of references has `fg.ref.table` in its schema metadata. Its rows are

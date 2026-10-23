@@ -32,10 +32,13 @@ enum Command {
     },
     /// Node runtime (one per machine; starts defined workers).
     Node {
+        /// The coordinator, `fg://host:port`.
         #[arg(long)]
         connect: Option<String>,
+        /// How workers run here: `process` (default), `docker` or `k3s`.
         #[arg(long)]
         runtime: Option<String>,
+        /// A host policy file: the ops, op keys and envs this host accepts.
         #[arg(long)]
         policy: Option<PathBuf>,
         /// Memory for everything on this node, its worker processes included: a size

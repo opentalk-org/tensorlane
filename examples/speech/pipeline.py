@@ -1,4 +1,5 @@
-"""Full speech pipeline against the API in docs/api/fieldgraph.pyi / docs/design.md. Not runnable yet.
+"""Full speech pipeline against the API in docs/api/fieldgraph.pyi / docs/design.md.
+tests/test_speech.py runs it in test mode with CPU stand-ins for the models.
 
 Every box of the speech pipeline graph is marked with a [box] comment carrying its exact
 name.

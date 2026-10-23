@@ -1,4 +1,5 @@
-"""Async actor-learner RL with a feedback loop (docs/design.md section 3.10). Not runnable yet.
+"""Async actor-learner RL with a feedback loop (docs/design.md section 3.10).
+tests/test_examples.py runs it with toy versions of the helpers it leaves to the user.
 
 64 players use the newest policy, fetchers and processors prepare their episodes, a batcher
 groups transitions, and the trainer yields checkpoints that the players pick up.

@@ -260,4 +260,5 @@ class Result:
 #                                         what that job ran, with done/cached counts per op
 # fg token create (--project P | --node --hosts H [--policy F])   credentials (shared clusters)
 # fg node --policy FILE                   ops and envs this host accepts
+# fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
 # fg store set PROJECT --role ARN         use a client-owned bucket as the project store
