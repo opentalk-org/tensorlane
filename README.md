@@ -20,29 +20,29 @@ call and placement ([docs/features/graph.md](docs/features/graph.md)). The tour 
 these are the first 25 of its rows:
 
 ```text
-                 ┌──────────────────────────────────────┐    ┌──────────────────────────────────────┐
-                 │ editable table `products`            │    │ editable table `orders`              │
-                 │ band = price_band(price)             │    │ discount = coupon(code)              │
-                 │   1→1 (return) · on default          │    │   1→1 (return) · on default          │
-                 │ _id │ id │ tit… │ cat… │ pri… │ band │    │ _… │ id │ c… │ pr… │ day │ co… │ di… │
-                 │ p1  │ p1 │ ite… │ gam… │ 7.5  │ bud… │    │ o… │ o… │ c0 │ p1  │ 0   │ FR… │     │
-                 └───────────────────┬──────────────────┘    └───────────────────┬──────────────────┘
-                                     │                                           │ N→M (Iterable in, yield)
-                                     │                                           │ streaks(orders)
-                                     │                                           │ on default · by=customer
-                                     │                  ┌────────────────────────┘
-                                     │ SQL              │
-                                 ┌───┘                  │
-                                 │                      v
-                                 │  ┌──────────────────────────────────────┐    ┌──────────────────────────────────────┐
-                                 │  │ table `streaks`                      │    │ editable table `reviews`             │
-                                 │  │ _id  │ type │ id   │ custo… │ streak │    │ words = word_count(~clean)           │
-                                 │  │ o006 │ dict │ o006 │ c0     │ 1      │    │   1→1 (return) · on default          │
-                                 │  └──────────────────────────────────────┘    │ ~clean = clean(text)                 │
-                                 │                                              │   1→1 (return) · on default · store… │
-                                 │                                              │ language = language(~clean, key=sec… │
-                                 │                                              │   1→1 (return) · on default          │
-                                 │                                              │ _… │ id │ p… │ c… │ t… │ s… │ w… │ … │
-                                 │                                              │ r… │ r… │ p1 │ c0 │ G… │ 5  │ 4  │ … │
-                                 │                                              └─────────┬─────────┬─────────┬────────┘
+┌────────────────────────────────┐         ┌────────────────────────────────┐         ┌────────────────────────────────┐
+│ editable table `products`      │         │ editable table `orders`        │         │ editable table `reviews`       │
+│ band = price_band(price)       │         │ discount = coupon(code)        │         │ words = word_count(~clean)     │
+│   1→1 (return) · on default    │         │   1→1 (return) · on default    │         │   1→1 (return) · on default    │
+│ id │ title  │ category │ +3    │         │ id   │ customer │ product │ +4 │         │ ~clean = clean(text)           │
+│ p1 │ item 1 │ games    │       │         │ o000 │ c0       │ p1      │    │         │   1→1 (return) · on default    │
+└────────────────┬───────────────┘         └────────────────┬───────────────┘         │ language = language(~clean, k… │
+                 │                                          │                         │   1→1 (return) · on default    │
+                 │                                          │                         │ id  │ product │ customer │ +5  │
+                 │                                          │                         │ r00 │ p1      │ c0       │     │
+                 │                                          │                         └───────┬────────┬───────┬───────┘
+                 │                                          │                       ┌─────────┬────────┘       │
+                 │                                          │                       │ 1→N (y… │                │
+                 │                                          │                       │ senten… │                │
+                 │                                          │                       │ on def… │                │
+                 │                                          │                       │         │        ┌───────┘
+                 │                                          │                       │         │        │ N→1 (return)
+                 │                                          │                       │         │        │ vocabulary(re…
+                 │                                          │                       │         │        │ on default
+                 │                                          │                    ┌──┼─────────┘        │
+                 │                                          │                    │  │                  │
+                 │                                          │ N→M (yield)        │  │                  │
+                 │                                          │ streaks(orders)    │  │                  │
+                 │                                          │ on default         │  │                  │
+                 │                                          └─────────────────┐  │  │                  │
 ```

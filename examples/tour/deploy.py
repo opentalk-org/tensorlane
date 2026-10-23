@@ -3,6 +3,7 @@ the ops its policy names, and a project whose store is the client's own bucket
 (docs/features/workers.md, docs/features/auth.md). Cluster mode only."""
 
 import json
+import logging
 import os
 import pathlib
 import subprocess
@@ -61,6 +62,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, mode: LocalCluster) -> None:
     )
 
     # fg store set: a project whose tables live in the client's bucket (S3 here is moto).
+    logging.getLogger("werkzeug").setLevel(logging.ERROR)  # one line per S3 request otherwise
     s3 = ThreadedMotoServer(port=0)
     s3.start()
     try:

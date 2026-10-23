@@ -21,8 +21,6 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
   view computed (`done`) and took from the cache (`cached`). A running job shows its
   counters only on a cluster; in test mode they are stored when the job ends.
 - `--rows N` (default 2): the first N rows of each stored table, read as committed.
-  Columns are always shown: `_id`, `_parent` when a sampled row has one, and the
-  user columns; `_pos`, `_job`, `_call` and `_cursor` are left out.
 - The output is a box drawing in a markdown ```` ```text ```` fence.
 
 ## Where the definitions come from
@@ -36,23 +34,40 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
 
 ## What is drawn
 
-| Box | Title |
-| --- | --- |
-| Editable table (`p.table` with rows or `None`) | `editable table `t`` |
-| Table named from an op output or `of` | `table `t`` |
-| Unnamed op output | `streaming call `op``, `source `op``, `output of `op`` |
-| View | `view `v``, with `SQL, row-local (streams)` or `SQL, set-based (waits)` |
-| N→1 or value call | `value `op``, `value call `op`` |
-| Input not defined by the project | `system table `fg.jobs``, `external `parquet.…`` |
+One set of rules applies to every box and edge.
 
-- `store=False` is in the title of views and op outputs.
-- A 1→1 column is a line in its table's box: `words = word_count(text)`, with its shape
-  and placement when no edge carries them.
-- Each edge into a node has its label: the shape (`1→N (yield)`, `N→M (Iterable in,
-  yield)`, ...), the call with its arguments, and the placement: `on <worker> ×<count>`,
-  `by=`, `store=False`, and with a job, `done N cached M`.
-- Values reach their readers as edges labelled `param= (value)` or `init param=`.
-- Nodes inside a `@fg.graph` carry the note `in @graph `name``.
+**Box titles** are `<kind> `name``:
+
+| Kind | Node |
+| --- | --- |
+| `editable table` | `p.table` with rows or `None` |
+| `table` | a 1→N op's output, `t.of(T)`, a table the project did not define, a system table |
+| `streaming call` | an N→M or source call's yields |
+| `view` | a stored view that streams (row-local SQL) |
+| `stored view` | a stored view that waits for complete inputs (set-based SQL) |
+| `view (store=False)` | a view computed when read |
+| `value` | an N→1 or value call |
+| `external parquet`, `external delta`, `external iceberg` | an external snapshot a view reads |
+
+- **Markers** are the second line, when there are any: `store=False`, `by=<key>`,
+  `count=<n>` (the worker's processes, or DDP ranks), `@graph <name>`.
+- **Computed columns** and calls with no input edge are two lines in the box:
+  `words = word_count(text)`, then `  1→1 (return) · on <worker>`.
+- **Table.** User columns in definition order, then `_id`. `_pos`, `_parent`, `_job`,
+  `_call`, `_cursor` and the `type` column of a yields table are left out. A box shows as
+  many columns as fit at 6 characters each; a last `+k` cell counts the others. Headers
+  are never cut below 6 characters.
+- **Cells** are left-aligned and cut with `…` at the column width. Arrays and tensors
+  show their dtype and shape (`f32[2×4]`), blobs `blob:<first 8 hex>`, structs as Arrow
+  prints them (`{total: 12.0, items: 2}`).
+- **Edge labels** are three lines, each left out only when empty: the shape, the call
+  with its arguments, the worker (`on <worker>`). Shapes use the API's terms:
+  `1→1 (return)`, `1→N (yield)`, `N→M (yield)`, `N→1 (return)`, `0→N (yield)` (a source),
+  `0→1 (return)` (a value call), with `+ stream in` for a per-row op reading a stream
+  and `+ .result` when something reads the call's return value. A view's inputs are
+  labelled `SQL`, `t.of(T)` `.of(T)`, a Value argument `value in (param=)`.
+- **Counts.** With `JOB_ID`, `done N · cached M` follows the worker line of each edge and
+  computed column, and the title block of each view.
 - An edge that closes a feedback loop (§3.10) points up and is labelled `loop`.
 
 ## Layout
@@ -60,32 +75,35 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
 ```
 ┌──────────────────────┐     ┌──────────────────────┐
 │ layers               │────>│ order                │
-│ longest path, ≤ 3    │     │ barycenter sweeps,   │
-│ boxes and ≤ 120 cols │     │ fewest crossings     │
+│ longest path         │     │ barycenter sweeps,   │
+│                      │     │ fewest crossings     │
 └──────────────────────┘     └──────────┬───────────┘
                                         v
 ┌──────────────────────┐     ┌──────────────────────┐
-│ route                │<────│ place                │
-│ one row per turning  │     │ centered on          │
-│ edge, labels beside  │     │ neighbors, ≤ 120 cols│
+│ route                │<────│ rows and slots       │
+│ lanes for long edges,│     │ 3 boxes of 34 cols,  │
+│ one row per turn     │     │ gutters of 9         │
 └──────────────────────┘     └──────────────────────┘
 ```
 
+- **Width.** Every box is 34 columns wide; a row holds 3 boxes with gutters of 9, so no
+  line passes 120 columns. Titles, notes, cells and labels are cut with `…` to fit.
 - **Loops.** A depth-first search in box order finds the edges that close cycles; they
   are laid out reversed and drawn with the arrowhead at the top.
-- **Layers.** A box goes one layer below its lowest predecessor, or further down when that
-  layer already holds 3 boxes or the box would not fit in 120 columns. An edge spanning
-  several layers passes each one as a 1-column dummy node.
+- **Layers and rows.** A box goes one layer below its lowest predecessor. A layer with
+  more than 3 boxes continues on the next row.
 - **Order.** Eight barycenter sweeps, alternating down and up; the order with the fewest
   crossings between adjacent layers is kept.
-- **Placement.** Each node is centered under its predecessors, then over its successors,
-  then under its predecessors again, never overlapping the node to its left. A layer
-  wider than 120 columns moves back left as far as its own width allows.
+- **Slots.** Each row takes the slots nearest the centers of its boxes' predecessors; a
+  row with no predecessors is centered.
+- **Lanes.** An edge spanning rows runs down one column, a lane, clear of the boxes of
+  the rows it passes (with a blank column beside them when there is room) and of the
+  other lanes in those rows and channels. When no column is free, it shares a lane, so
+  the width holds.
 - **Routing.** Every edge leaves its box from its own port on the bottom border and
-  enters its own port on the top border. Between two layers, edges are taken rightmost
-  first: each gets its label rows beside its vertical line, then one row to turn. An
-  edge turning at a column waits until any edge arriving at that column has left it, so
-  no two vertical lines overlap. Crossings show as `┼`.
-- **Width.** A box is at most 40 columns wide. Cells, titles and labels are cut with `…`;
-  columns that do not fit become one `…` column. Labels stop one column before the next
-  line or box.
+  enters its own port on the top border. Between two rows, labelled edges go first,
+  rightmost first. An edge turning right has its label rows beside its line, then one
+  row to turn; an edge turning left turns first, with its label beside the line into its
+  target. An edge turning at a column waits until any edge arriving at that column has
+  left it, so no two vertical lines overlap. Crossings show as `┼`. Labels stop one
+  column before the next line.
