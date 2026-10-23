@@ -276,16 +276,19 @@ class _SeedOnImport(importlib.abc.MetaPathFinder):
         return spec
 
 
-def _seeds(batch: pa.RecordBatch) -> tuple[pa.RecordBatch, list[int]]:
-    """`batch` without its `SEED` column, and the seeds (0 for every row without one)."""
+def _seeds(batch: pa.RecordBatch, draws: bool) -> tuple[pa.RecordBatch, list[int | None]]:
+    """`batch` without its `SEED` column, and each row's seed: None when the op reaches no
+    code that may draw random numbers (`Reached.draws`), so it pays nothing."""
     i = batch.schema.get_field_index(SEED)
     if i < 0:
-        return batch, [0] * batch.num_rows
-    return batch.remove_column(i), batch.column(i).to_pylist()
+        return batch, [None] * batch.num_rows
+    seeds = batch.column(i).to_pylist() if draws else [None] * batch.num_rows
+    return batch.remove_column(i), seeds
 
 
-def _seeded(value: int, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-    seed(value)
+def _seeded(value: int | None, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    if value is not None:
+        seed(value)
     return fn(**kwargs)
 
 
@@ -410,7 +413,7 @@ class InProcessWorker:
                 raise
             raise _failure(e) from None
 
-    def _call(self, fn: Callable[..., Any], kwargs: dict[str, Any], seed_value: int) -> Any:
+    def _call(self, fn: Callable[..., Any], kwargs: dict[str, Any], seed_value: int | None) -> Any:
         out = _seeded(seed_value, fn, kwargs)
         if asyncio.iscoroutine(out):
             return asyncio.run(out)
@@ -431,9 +434,9 @@ class InProcessWorker:
         batch = reader.read_all().combine_chunks().to_batches()
         rows = batch[0] if batch else None
         n = rows.num_rows if rows is not None else 0
-        seeds = [0] * n
+        seeds: list[int | None] = [None] * n
         if rows is not None:
-            rows, seeds = _seeds(rows)
+            rows, seeds = _seeds(rows, node.op._draws)
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
         values: list[Any] = [None] * n
@@ -449,7 +452,7 @@ class InProcessWorker:
                 kwargs = _batch_kwargs(consts, cols, n)
                 try:
                     _, out = self._attempts(
-                        node, lambda: self._call(fn, kwargs, seeds[0] if n else 0), split_on_oom=n > 1
+                        node, lambda: self._call(fn, kwargs, seeds[0] if n else None), split_on_oom=n > 1
                     )
                     out = list(out)
                     if len(out) != n:
@@ -505,7 +508,7 @@ class InProcessWorker:
         batches = reader.read_all().combine_chunks().to_batches()
         if not batches:
             return []
-        cols = codec.decode_batch(_seeds(batches[0])[0], self._blob_path)
+        cols = codec.decode_batch(_seeds(batches[0], False)[0], self._blob_path)
         cols.pop("_id", None)
         cost = node.op._batch._cost
         consts = self._resolve(node.consts)
@@ -522,7 +525,7 @@ class InProcessWorker:
         fn: Callable[..., Any],
         cols: dict[str, list[Any]],
         consts: dict[str, Any],
-        seeds: list[int],
+        seeds: list[int | None],
     ):
         n = len(seeds)
         values: list[Any] = [None] * n
@@ -606,9 +609,9 @@ class InProcessWorker:
         batches = reader.read_all().combine_chunks().to_batches()
         rows = batches[0] if batches else None
         n = rows.num_rows if rows is not None else 0
-        seeds = [0] * n
+        seeds: list[int | None] = [None] * n
         if rows is not None:
-            rows, seeds = _seeds(rows)
+            rows, seeds = _seeds(rows, node.op._draws)
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
         records: list[dict[str, Any]] = []

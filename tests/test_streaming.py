@@ -264,6 +264,8 @@ def test_results_do_not_depend_on_draws_of_other_ops(p):
     random.random()
     assert run() == first
     assert len({r["r"] for r in first[0]}) == 6, "each draw within a call differs"
+    # Seeding costs a per-row op nothing unless its code reaches `random` or a package.
+    assert jitter_op._draws and fg.op(draw)._draws and not fg.op(size)._draws
 
 
 def test_value_arguments_live_and_committed(p, tmp_path):

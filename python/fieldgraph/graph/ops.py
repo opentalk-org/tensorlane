@@ -188,6 +188,7 @@ class Op:
         self._code_hash = r.code_hash
         self._packages = r.packages
         self._reaches = r.reaches
+        self._draws = r.draws
         init_hash = value_hash(self._init)
         shape_bits = json.dumps(
             {

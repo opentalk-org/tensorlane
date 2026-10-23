@@ -18,6 +18,7 @@ import importlib.metadata
 import inspect
 import os
 import pathlib
+import random
 import sys
 import sysconfig
 import textwrap
@@ -42,6 +43,8 @@ class Reached:
     code_hash: str
     packages: dict[str, str]
     reaches: list[str]
+    # It may draw random numbers: it reaches the `random` module or any package.
+    draws: bool
 
 
 _STDLIB = {
@@ -172,6 +175,7 @@ class _Walker:
         self.reaches: list[str] = []
         self.seen: set[int] = set()
         self.warned: set[str] = set()
+        self.random = False
 
     def warn(self, what: str) -> None:
         if what not in self.warned:
@@ -192,6 +196,7 @@ class _Walker:
 
     def follow(self, obj: Any, label: str) -> None:
         if isinstance(obj, types.ModuleType):
+            self.random |= obj.__name__ == "random"
             kind = _module_kind(obj)
             if kind == "package":
                 self.package(obj.__name__)
@@ -218,6 +223,7 @@ class _Walker:
             self.code(target)
             return
         if isinstance(target, types.BuiltinFunctionType | types.BuiltinMethodType):
+            self.random |= isinstance(getattr(target, "__self__", None), random.Random)
             mod = getattr(target, "__module__", None)
             if mod and _module_kind(sys.modules.get(mod)) == "package":
                 self.package_name(target)
@@ -290,6 +296,7 @@ class _Walker:
                 self.follow(wrapped, qual)
 
     def imported(self, module: str, names: list[str] | None = None) -> None:
+        self.random |= module == "random"
         try:
             mod = importlib.import_module(module)
         except Exception:
@@ -530,6 +537,7 @@ def reached(fn: Callable[..., Any], name: str) -> Reached:
         code_hash=blake3_hex("\n".join(w.pieces).encode()),
         packages=dict(sorted(w.packages.items())),
         reaches=w.reaches,
+        draws=w.random or bool(w.packages),
     )
 
 
