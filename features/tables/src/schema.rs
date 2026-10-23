@@ -53,7 +53,8 @@ pub fn unify(a: &DataType, b: &DataType) -> Option<DataType> {
     })
 }
 
-/// One schema for several batches, unifying the types of equally named columns.
+/// One schema for several batches, unifying the types of equally named columns. A column
+/// some batches lack is nullable: they align to it with NULLs.
 pub fn unify_schemas(schemas: &[SchemaRef]) -> Result<SchemaRef> {
     let mut fields: Vec<Field> = Vec::new();
     for s in schemas {
@@ -65,6 +66,11 @@ pub fn unify_schemas(schemas: &[SchemaRef]) -> Result<SchemaRef> {
                     *g = g.clone().with_data_type(t).with_nullable(true);
                 }
             }
+        }
+    }
+    for g in &mut fields {
+        if schemas.iter().any(|s| s.field_with_name(g.name()).is_err()) {
+            *g = g.clone().with_nullable(true);
         }
     }
     Ok(Arc::new(Schema::new(fields)))

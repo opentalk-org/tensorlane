@@ -161,6 +161,26 @@ def test_unnamed_columns_compute_when_consumed(p):
     assert progress(j2)["plus1"]["cached"] == 1
 
 
+def test_an_op_as_a_column_and_inside_a_graph_in_one_run(p):
+    double = fg.op(lambda x: x * 2, name="double")
+    plus = fg.op(lambda x: x + 1, name="plus")
+
+    @fg.graph
+    def double_plus(x: int) -> int:
+        return plus(double(x))
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["d"] = double(t.x)
+    t["g"] = double_plus(t.x)
+    j = p.run(t.d, t.g).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT d, g FROM t ORDER BY _pos") == [
+        {"d": 0, "g": 1},
+        {"d": 2, "g": 3},
+        {"d": 4, "g": 5},
+    ]
+
+
 def test_a_cluster_nobody_serves_fails_loudly(tmp_path, monkeypatch):
     ca = tmp_path / "ca.pem"
     ca.write_text("")

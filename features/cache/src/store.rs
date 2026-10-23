@@ -98,23 +98,28 @@ pub fn cell_entries(
     job: &str,
 ) -> Result<RecordBatch> {
     let n = keys.len();
-    RecordBatch::try_from_iter([
-        (CACHE_KEY, key_array(keys.iter().copied().map(Some))),
+    // Nullable: entries holding a value (an unnamed column) share the dataset and name no cell.
+    RecordBatch::try_from_iter_with_nullable([
+        (CACHE_KEY, key_array(keys.iter().copied().map(Some)), false),
         (
             ENTRY_TABLE,
             Arc::new(StringArray::from(vec![table; n])) as ArrayRef,
+            true,
         ),
         (
             ENTRY_COLUMN,
             Arc::new(StringArray::from(vec![column; n])) as ArrayRef,
+            true,
         ),
         (
             ENTRY_ROW,
             Arc::new(StringArray::from(ids.to_vec())) as ArrayRef,
+            true,
         ),
         (
             ENTRY_JOB,
             Arc::new(StringArray::from(vec![job; n])) as ArrayRef,
+            true,
         ),
     ])
     .map_err(Error::storage)
@@ -421,6 +426,35 @@ mod tests {
         assert_eq!(entry_keys(&cells), vec![Some(keys[3])]);
         let v = cells.column_by_name("value").unwrap();
         assert_eq!(v.as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
+    }
+
+    #[tokio::test]
+    async fn entries_naming_cells_and_holding_values_share_a_dataset() {
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let tables = Tables::new(store);
+        let named = || cell_entries(&[Key::of(b"a")], "t", "c", &["x"], "job-1").unwrap();
+        let valued = || {
+            RecordBatch::try_from_iter([
+                (CACHE_KEY, key_array([Some(Key::of(b"b"))])),
+                ("value", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        let writes = [
+            vec![vec![named(), valued()]],
+            vec![vec![valued(), named()]],
+            vec![vec![named()], vec![valued()]],
+            vec![vec![valued()], vec![named()]],
+        ];
+        for (i, batches) in writes.into_iter().enumerate() {
+            let table = format!("cache:op{i}");
+            for b in batches {
+                tables.append_rows(&table, b).await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
