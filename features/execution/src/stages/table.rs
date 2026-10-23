@@ -45,6 +45,15 @@ pub(crate) struct ColumnPlan {
     init_values: Vec<String>,
     /// `Value` arguments, resolved when the stage starts.
     values: Vec<ResolvedValue>,
+    /// Batches whose cells all hit: one `fg.calls` row for the job, written when the stage
+    /// ends, so a rerun adds a row per op, not per batch.
+    hits_only: std::sync::Mutex<Option<HitsOnly>>,
+}
+
+#[derive(Clone, Copy)]
+struct HitsOnly {
+    started: i64,
+    rows: u64,
 }
 
 /// A reader of a table stage's rows and the columns it reads (`None`: whole rows). A row
@@ -181,6 +190,7 @@ impl TableStage {
                 args: args.clone(),
                 init_values,
                 values: Vec::new(),
+                hits_only: Default::default(),
             });
         }
         // Dependency order: a column reading another computed column of this table runs after it.
@@ -315,6 +325,26 @@ impl TableStage {
             ctx.sink(&this.table).flush().await?;
         }
         for c in &this.columns {
+            if let Some(h) = *c.hits_only.lock().unwrap() {
+                ctx.system.call(CallEvent {
+                    id: new_call_id(),
+                    job: ctx.job_id.clone(),
+                    op: c.op.name.clone(),
+                    op_key: c.op_key.to_hex(),
+                    call_key: None,
+                    partition: 0,
+                    worker: String::new(),
+                    attempt: 1,
+                    started: h.started,
+                    finished: Some(fg_catalog_now()),
+                    status: "succeeded".into(),
+                    rows_in: h.rows,
+                    rows_out: h.rows,
+                    rows_cached: h.rows,
+                    cursor: None,
+                    gpu_seconds: 0.0,
+                });
+            }
             if ctx.has_sink(&format!("cache:{}", c.op.name)) {
                 ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
             }
@@ -854,26 +884,13 @@ impl TableStage {
                 ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
             }
         } else if own_hits + cache_hits > 0 {
-            // All hits: no worker ran, but the call's rows and hits still count.
-            let now = fg_catalog_now();
-            ctx.system.call(CallEvent {
-                id: new_call_id(),
-                job: ctx.job_id.clone(),
-                op: c.op.name.clone(),
-                op_key: c.op_key.to_hex(),
-                call_key: None,
-                partition: 0,
-                worker: String::new(),
-                attempt: 1,
-                started: now,
-                finished: Some(now),
-                status: "succeeded".into(),
-                rows_in: n as u64,
-                rows_out: own_hits + cache_hits,
-                rows_cached: own_hits + cache_hits,
-                cursor: None,
-                gpu_seconds: 0.0,
+            // All hits: no worker ran, but the rows and hits still count.
+            let mut h = c.hits_only.lock().unwrap();
+            let h = h.get_or_insert(HitsOnly {
+                started: fg_catalog_now(),
+                rows: 0,
             });
+            h.rows += own_hits + cache_hits;
         }
 
         // Assemble the column from its three sources.

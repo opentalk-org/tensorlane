@@ -282,9 +282,12 @@ at most `timeout` seconds, with the job still running if it has not ended; it ne
 the job.
 
 **Calls.** Each row of `fg.calls` is one call:
-- a per-row batch, also one of hits only: `rows_in` its rows, `rows_cached` its hits,
-  `rows_out` the rows with a value. Rows retry in place, so its `attempt` is 1; failed
-  attempts are in `fg.errors`.
+- a per-row batch that computes: `rows_in` its rows, `rows_cached` its hits, `rows_out`
+  the rows with a value. Rows retry in place, so its `attempt` is 1; failed attempts are in
+  `fg.errors`.
+- all of a job's batches of one op whose cells all hit, as one row with their counts
+  summed. So an unchanged rerun adds one row per listed op, not one per batch: run history
+  grows with the number of ops and reruns, never with the rows.
 - a 1→N parent row, in that row's partition.
 - each attempt of a streaming call, and a source call.
 - `gpu_seconds` is 0: GPU time is not measured.
