@@ -302,6 +302,26 @@ from submission, the median run):
 - 1920–2520: the coordinator builds it, 0.5 s of it writing the 192 MB column file.
 - 2520–2570: the logs of the cache entries and the system records, and the job's end.
 
+## Two-phase writes
+
+On a cluster, node runtimes write appends and cells as Lance files and their commit logs
+carry the Lance transactions; the coordinator commits manifests
+(`docs/features/partitions.md`). Release builds, before (`03466c1`) → after, on the same
+machine:
+
+| | before | after |
+| --- | --- | --- |
+| `row_cost_cluster.py`, coordinator CPU per row | 1.15–1.30 µs | 0.25–0.30 µs |
+| `row_cost_cluster.py`, node runtime CPU per row | 2.50–2.75 µs | 3.50–4.55 µs |
+| `wide_cluster.py 3 64`, coordinator log build | 0.59–0.84 s | 0.06–0.32 s |
+| `wide_cluster.py 3 64`, hop | 2.2–2.7 s | 2.7–3.2 s |
+
+- The coordinator's per-row work moves to the node runtimes, which scale with machines.
+- The node runtime does more than the coordinator saved; where the extra 0.4–0.9 µs per row
+  goes was not measured.
+- The hop is not faster: the node runtime writes the 192 MB column file (about 1 s of the
+  hop) instead of the coordinator. Three runs each, with other builds on the machine.
+
 ## What changed the numbers
 
 - **First runs** grew with the square of their rows: a job probed its op caches while it

@@ -6,6 +6,7 @@ the output table and the op's cache.
 """
 
 import datetime
+import json
 import os
 import pathlib
 import subprocess
@@ -32,7 +33,8 @@ def size(path: pathlib.Path) -> int:
 
 def phases(p, job: str, store: pathlib.Path, server_lines: list[str]) -> None:
     """The hop's timeline in ms from its submission: worker calls, logs written (by their
-    sequence stamp), and the coordinator's log builds (end time and duration)."""
+    sequence stamp), each entry's kind and result, and the coordinator's log builds (end
+    time and duration)."""
     j = p.sql("SELECT submitted, started, finished FROM fg.jobs WHERE id = ?", [job]).to_pylist()[0]
     t0 = j["submitted"].timestamp() * 1e6
 
@@ -47,6 +49,14 @@ def phases(p, job: str, store: pathlib.Path, server_lines: list[str]) -> None:
         print("  call", ms(c["started"]), "->", ms(c["finished"]), "rows", c["rows_in"])
     seqs = sorted(int(f.stem) for f in (store / "logs").rglob("*.fglog"))
     print("  logs written at", [ms(seq) for seq in seqs if seq >= t0])
+    kinds: dict[str, int] = {}
+    for f in (store / "logs").rglob("*.fglog"):
+        b = f.read_bytes()
+        footer = json.loads(b[-16 - int.from_bytes(b[-16:-8], "little") : -16])
+        for e, built in zip(footer["entries"], footer["built"], strict=True):
+            k = e["kind"] + (" (stale)" if "Stale" in built else "")
+            kinds[k] = kinds.get(k, 0) + 1
+    print("  log entries", kinds)
     for ln in server_lines:
         if "built a commit log" in ln:
             at = datetime.datetime.fromisoformat(ln.split()[0].replace("Z", "+00:00"))
