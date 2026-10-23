@@ -46,6 +46,7 @@ def op(fn: Callable, *,
        key: str | None = "id",           # field of yielded records used as _id; missing field or None = parent _id + index
        stream: Sequence[str] = (),       # parameter names to treat as streams (for unannotated functions)
        store: bool = True,               # False: no cache entry or version; runs inside whoever reads it
+       disk_cache: bool = False,         # True: machines keep its stored outputs on local disk for later reads
        concurrency: int = 1,             # async def only: calls in flight per worker process
        retries: int = 3,                 # attempts per row/call before it is recorded as an error
        timeout: float | None = None,     # seconds per row/batch/call attempt

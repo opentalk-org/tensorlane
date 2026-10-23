@@ -75,6 +75,9 @@ pub struct OpOptions {
     pub by: Option<String>,
     pub key: Option<String>,
     pub store: bool,
+    /// Machines keep the op's stored outputs (data files and blobs) in their disk cache.
+    #[serde(default)]
+    pub disk_cache: bool,
     pub concurrency: u32,
     pub retries: u32,
     pub timeout: Option<f64>,

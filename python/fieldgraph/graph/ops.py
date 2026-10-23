@@ -106,6 +106,7 @@ class Op:
         key: str | None,
         stream: Sequence[str],
         store: bool,
+        disk_cache: bool,
         concurrency: int,
         retries: int,
         timeout: float | None,
@@ -164,6 +165,8 @@ class Op:
             )
         if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
+        if disk_cache and not store:
+            raise ValueError(f"op {self.name!r}: disk_cache= keeps stored outputs; store=False stores none")
         self._init = dict(init or {})
         self._init_values = {k: v for k, v in self._init.items() if isinstance(v, Value)}
         for k, v in self._init_values.items():
@@ -174,6 +177,7 @@ class Op:
         self._key = key
         self._stream = list(stream)
         self._store = store
+        self._disk_cache = disk_cache
         self._concurrency = concurrency
         self._retries = retries
         self._timeout = timeout
@@ -245,6 +249,7 @@ class Op:
                 "by": self._by,
                 "key": self._key,
                 "store": self._store,
+                "disk_cache": self._disk_cache,
                 "concurrency": self._concurrency,
                 "retries": self._retries,
                 "timeout": self._timeout,
@@ -451,6 +456,7 @@ def op(
     key: str | None = "id",
     stream: Sequence[str] = (),
     store: bool = True,
+    disk_cache: bool = False,
     concurrency: int = 1,
     retries: int = 3,
     timeout: float | None = None,
@@ -466,6 +472,7 @@ def op(
         key=key,
         stream=stream,
         store=store,
+        disk_cache=disk_cache,
         concurrency=concurrency,
         retries=retries,
         timeout=timeout,

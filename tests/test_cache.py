@@ -81,6 +81,13 @@ def test_renaming_a_local_keeps_the_key_and_renaming_a_parameter_does_not(module
     assert c._op_key != a._op_key
 
 
+def test_disk_cache_stays_out_of_the_key_and_needs_store(module):
+    m = module(CODE.format(scale=1))
+    assert fg.op(m.score, disk_cache=True)._op_key == fg.op(m.score)._op_key
+    with pytest.raises(ValueError, match="store=False"):
+        fg.op(m.score, store=False, disk_cache=True)
+
+
 def test_unreached_code_keeps_the_key(module):
     a = fg.op(module(CODE.format(scale=1)).other)
     b = fg.op(module(CODE.format(scale=3)).other)
