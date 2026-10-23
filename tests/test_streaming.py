@@ -439,6 +439,41 @@ def test_failure_without_resume_restarts_and_replaces_yields(p, tmp_path):
     assert steps == list(range(1, 51))
 
 
+@dataclasses.dataclass
+class Page:
+    n: int
+
+
+def make_crawler(log):
+    def crawl(site: str, page: Page) -> Iterator[object]:
+        with open(log, "a") as f:
+            f.write(f"start {page.n}\n")
+        for n in range(page.n, 6):
+            for i in range(3):
+                yield {"id": f"{site}-{n}-{i}", "n": n}
+            yield {"n": n, "note": "keyless"}
+            yield Page(n + 1)
+            if n == 2 and not (log.parent / "failed").exists():
+                (log.parent / "failed").write_text("1")
+                yield {"n": n, "note": "after the last page"}
+                raise RuntimeError("boom")
+
+    crawl.__name__ = "crawl"
+    return crawl
+
+
+def test_a_failed_source_with_resume_continues_from_its_last_page(p, tmp_path):
+    log = tmp_path / "log.txt"
+    run = fg.op(make_crawler(log), name="crawl", resume="page", retries=2)(site="s", page=Page(0))
+    items = p.table("items", run.of(dict))
+    job = p.run(run, items).wait()
+    assert job.status == "succeeded", job._error
+    assert log.read_text().splitlines() == ["start 0", "start 3"]
+    got = rows(p, "SELECT n, note FROM items ORDER BY _pos")
+    assert [r["n"] for r in got] == [n for n in range(6) for _ in range(4)]
+    assert all(r["note"] != "after the last page" for r in got)
+
+
 def test_a_row_failing_every_attempt_is_recorded_and_skipped(p):
     def strict(rows: Iterable[dict]) -> Iterator[dict]:
         for r in rows:
@@ -600,6 +635,30 @@ def test_row_plus_stream_reads_the_stream_in_full_per_row(p):
     assert job.status == "succeeded", job._error
     assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [7, 8, 9]
     assert len(rows(p, "SELECT * FROM pairs")) == 21
+
+
+def test_a_stream_of_yields_rebuilds_a_class_the_worker_cannot_import(p, module):
+    m = module("""
+        import dataclasses
+        from typing import Iterable, Iterator
+
+        @dataclasses.dataclass
+        class Ep:
+            id: str
+            r: int
+
+        def gen(x: int) -> Iterator[Ep]:
+            yield Ep(f"e{x}", x)
+
+        def look(rows: Iterable[dict]) -> list:
+            return [repr(r) for r in rows]
+    """)
+    t = numbered(p, "t", 2)
+    eps = p.table("eps", fg.op(m.gen)(t.x))
+    v = fg.op(m.look)(eps)
+    job = p.run(eps, v).wait()
+    assert job.status == "succeeded", job._error
+    assert p.get(v) == ["Ep(id='e0', r=0)", "Ep(id='e1', r=1)"]
 
 
 def test_eval_per_checkpoint_row_rebuilds_records(p, tmp_path):

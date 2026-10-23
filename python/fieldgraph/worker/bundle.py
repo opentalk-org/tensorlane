@@ -142,7 +142,20 @@ class _Ref:
         self._fg_yields = (
             getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
         )
+        self._fg_yield_type = yield_type(ref)
         self._fields = tuple(_attr(ref, "_fields") or ())
+
+
+def yield_type(ref: Any) -> Any:
+    """The `T` its producer's `Iterator[T]` annotation names, when `ref` is a generator's
+    output table. It travels with the call, so a worker that cannot import `T` rebuilds the
+    rows as `T`."""
+    from fieldgraph.graph.ops import _yielded_type
+
+    op = getattr(_attr(ref, "_node"), "op", None)
+    if not getattr(op, "_is_generator", False):
+        return None
+    return _yielded_type(op._hints.get("return"))
 
 
 def _attr(ref: Any, name: str) -> Any:

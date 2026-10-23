@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import traceback
+import typing
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +27,7 @@ import pyarrow as pa
 from fieldgraph.graph.ops import fill
 from fieldgraph.graph.refs import Value
 from fieldgraph.tables import codec, tensors
+from fieldgraph.worker import bundle
 
 if TYPE_CHECKING:
     from fieldgraph.graph.refs import CallNode
@@ -241,6 +243,8 @@ class InProcessWorker:
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fg-timeout")
         self.name = f"default@{socket.gethostname()}:{os.getpid()}"
         self.blobs = _BlobPaths()
+        # One batch of an async op at a time, as in a worker process: `concurrency` is per process.
+        self.async_ops: collections.defaultdict[str, threading.Lock] = collections.defaultdict(threading.Lock)
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -393,7 +397,8 @@ class InProcessWorker:
                         errors.extend(f.rows(i))
             elif node.op._is_async and node.op._concurrency > 1:
                 consts, fn = setup
-                values, errors = self._async_rows(node, fn, cols, consts, n)
+                with self.async_ops[node.op.name]:
+                    values, errors = self._async_rows(node, fn, cols, consts, n)
             else:
                 consts, fn = setup
                 for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
@@ -554,9 +559,12 @@ class InProcessWorker:
 
     # ── sources ─────────────────────────────────────────────────────────────
 
-    def start_source(self, job: str, node_id: str, op: str) -> _SourceRun:
+    def start_source(self, job: str, node_id: str, op: str, resume: pa.RecordBatchReader | None = None) -> _SourceRun:
         node = self._node(node_id)
-        return _SourceRun(self, node)
+        value = None
+        if resume is not None:
+            value = _record_value(_one_batch(resume), self._blob_path, _element_type(node, node.op._resume))
+        return _SourceRun(self, node, value)
 
     # ── streaming calls ─────────────────────────────────────────────────────
 
@@ -626,9 +634,10 @@ class _SourceRun:
     blocking source (a clock, a poller) hands on each yield instead of waiting for a full
     chunk. At most one yield is computed ahead of the chunks returned."""
 
-    def __init__(self, worker: InProcessWorker, node: CallNode):
+    def __init__(self, worker: InProcessWorker, node: CallNode, resume: Any = None):
         self.worker = worker
         self.node = node
+        self.resume = resume
         self.index = 0
         self.returned: Any = None
         self.done = False
@@ -647,6 +656,8 @@ class _SourceRun:
         for name, ref in self.node.args:
             if isinstance(ref, Value):
                 kwargs[name] = self.worker.project.get(ref)
+        if self.resume is not None:
+            kwargs[self.node.op._resume] = self.resume
         self.gen = self._wrap(fn(**kwargs))
         threading.Thread(target=self._produce, daemon=True).start()
 
@@ -861,8 +872,12 @@ def _yielded(row: dict[str, Any], annotated: Any = None) -> Any:
     if type_name == "dict" or type_name is None:
         return {k: v for k, v in row.items() if v is not None}
     cls = codec._load_class(type_name)
-    if cls is None and isinstance(annotated, type) and type_name.endswith(":" + annotated.__qualname__):
-        cls = annotated
+    if cls is None:
+        candidates = typing.get_args(annotated) or (annotated,)
+        cls = next(
+            (t for t in candidates if isinstance(t, type) and type_name.endswith(":" + t.__qualname__)),
+            None,
+        )
     if isinstance(cls, type) and dataclasses.is_dataclass(cls):
         names = {f.name for f in dataclasses.fields(cls) if f.init}
         return cls(**{k: v for k, v in row.items() if k in names})
@@ -941,6 +956,7 @@ class _Stream:
             "_fg_yields",
             getattr(getattr(producer, "op", None), "_is_generator", False) and not self.column,
         )
+        self.yield_type = _own(ref, "_fg_yield_type", None) or bundle.yield_type(ref)
 
     def __iter__(self) -> Iterator[Any]:
         ps, off = self.positions.open_pass(self.param)
@@ -955,7 +971,7 @@ class _Stream:
                 rows = cols["value"]
             elif self.yields and "type" in cols:
                 names = list(cols)
-                rows = [_yielded({k: cols[k][i] for k in names}) for i in range(batch.num_rows)]
+                rows = [_yielded({k: cols[k][i] for k in names}, self.yield_type) for i in range(batch.num_rows)]
             else:
                 names = list(cols)
                 rows = [
