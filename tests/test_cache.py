@@ -395,6 +395,8 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
             )
             assert "gone" not in ids, f"{path.name} version {v['version']}"
     assert len(stored_blobs(store)) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
+    left = [f for f in store.rglob("*") if f.is_file() and b"remove me remove me" in f.read_bytes()]
+    assert left == [], "the deleted blob's bytes are erased, not only hidden by a deletion vector"
 
 
 def file_size(f: pathlib.Path) -> int:
