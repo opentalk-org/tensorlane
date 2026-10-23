@@ -492,6 +492,19 @@ Failure and placement runs on the same 6 containers (`cluster_docker.py by|ddp|k
 - `docker kill` of 2 of 6 machines during a 6 000-row job (10 ms per row): 6 000 rows, 6 000
   distinct, all correct, in 23.5 s (load 2.1).
 
+What the coordinator spends its CPU on (`perf record` of `fg server` during the
+3-machine run, debug build, 818 samples): 21% parsing PEM certificates
+(`rustls_pki_types::pem` and `base64`), then copies and compares (`memmove`, `memcmp`,
+13%) and allocation. `strace` of the same runs: the CA bundle is read 65 times in a
+6 000-row job and 162 times in a 30 000-row job (12 s), with as many `/proc/self/cgroup`
+reads and 887 `/etc/hosts` lookups. Each Lance dataset open builds a new S3 client
+(`DatasetBuilder` without a shared session; the object-store registry holds its stores
+weakly), which loads the CA bundle and resolves the store's host again. That is work per
+commit log and dataset open, not per row: it follows the job's duration and the number of
+committing nodes. No per-row work showed up in the profile. Per row, the coordinator costs
+`(CPU per node-second × nodes × seconds) / rows`, so the µs/row figures above fall for ops
+slower than 1 ms.
+
 #### Projection to 50 and 100 machines
 
 An extrapolation from 4 points on one 6-core host under load, not a measurement.
@@ -504,8 +517,9 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
 - **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
   node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
   45 750 rows/s and need 0.8–1.5 cores; 100 machines need 1.6–3.0 cores. One core runs
-  out at about 33–60 machines for this 1 ms op; ops slower per row move it out in
-  proportion.
+  out at about 33–60 machines for this 1 ms op. The cost is per commit log and dataset
+  open (above), about 17 ms of coordinator CPU per node-second at 3 machines, so it
+  scales with machines, not rows.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
   interval (5.1/s at 6). At the default 10 s interval that is about 0.2 per node per
   second: 10/s at 50 machines and 20/s at 100. Each log is one Postgres insert into
