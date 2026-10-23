@@ -501,7 +501,10 @@ impl Inner {
             };
             let r = self.run(&exec, msg, Some(body), req.streams.as_ref()).await;
             let oom = match &exec {
-                Exec::Local(p) if r.is_err() => died_of_oom(p, pid).await,
+                Exec::Local(p) => match &r {
+                    Err(e) => died_of_oom(p, pid, e).await,
+                    Ok(_) => None,
+                },
                 _ => None,
             };
             self.release(&exec);
@@ -626,14 +629,16 @@ fn set_seq(m: &mut Message, to: u64) {
 /// How long a failed batch waits for its process's supervisor to say how it ended.
 const EXIT_REPORT: Duration = Duration::from_secs(10);
 
-/// Whether the process `pid` that a batch failed on was killed by its memory limit. A
-/// process that is still running did not die; for one that did, the supervisor's report
-/// (written before the slot restarts) decides.
-/// When process `pid` of `p` was killed by its memory limit: the `OutOfMemory` error to
-/// report, naming the worker, its `memory=` and its peak usage.
-async fn died_of_oom(p: &Proc, pid: u32) -> Option<Error> {
+/// When process `pid` of `p`, which a batch failed on with `failed`, was killed by its
+/// memory limit: the `OutOfMemory` error to report, naming the worker, its `memory=` and
+/// its peak usage. The supervisor's report (written once the process is reaped, before the
+/// slot restarts) decides. A link the worker closed means its process is ending: the report
+/// is awaited even while the kernel has not reaped it yet. On any other failure, a process
+/// still running did not die.
+async fn died_of_oom(p: &Proc, pid: u32, failed: &Error) -> Option<Error> {
+    let closed = matches!(failed, Error::Protocol(m) if m == "peer closed");
     // Processes started by hand have no supervisor to report.
-    if pid == 0 || p.hand_started || running(pid) {
+    if pid == 0 || p.hand_started || (!closed && running(pid)) {
         return None;
     }
     let mut exits = p.exit.subscribe();
@@ -988,7 +993,7 @@ impl StreamCall for Stream {
                 Ok(x) => x,
                 Err(e) => {
                     let oom = match exec {
-                        Exec::Local(p) | Exec::Shared(p) => died_of_oom(p, self.pid).await,
+                        Exec::Local(p) | Exec::Shared(p) => died_of_oom(p, self.pid, &e).await,
                         Exec::Remote { .. } => None,
                     };
                     self.end();
