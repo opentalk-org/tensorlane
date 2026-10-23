@@ -41,6 +41,10 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   authenticates like a node: it gets a certificate for its node token from the
   coordinator, then dials the node's data port with it. The node takes it only for a
   project that token serves. A project token gets no certificate.
+- The coordinator and a node's data port check a peer before they answer its `Hello`. A
+  peer that fails the check gets one `Error` (`PermissionDenied`) and the connection
+  closes: it learns nothing about the process it dialed. A node's token goes only to the
+  coordinator, in the node's own `Hello`.
 
 ## The project boundary
 

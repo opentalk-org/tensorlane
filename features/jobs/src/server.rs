@@ -17,7 +17,7 @@ use fg_protocol::{
 };
 use fg_store::{CredentialSource, Credentials, StoreOptions};
 use fg_transport::tls::{Authority, ClientAuth, Identity, cert_der, local_names, server_config};
-use fg_transport::{Conn, Listener, Peer, Remote};
+use fg_transport::{Incoming, Listener, Peer, Remote};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -685,9 +685,9 @@ impl Server {
         .await?;
         let addr = listener.address("127.0.0.1")?.to_string();
         let me = self.clone();
-        listener.serve(self.hello(), move |conn, hello| {
+        listener.serve(self.hello(), move |incoming| {
             let me = me.clone();
-            async move { me.connection(conn, hello).await }
+            async move { me.connection(incoming).await }
         });
         self.clock.get_or_init(LeaseClock::start);
         let me = self.clone();
@@ -812,31 +812,29 @@ impl Server {
         Ok(access)
     }
 
-    async fn connection(self: Arc<Self>, conn: Conn, hello: Message) {
+    async fn connection(self: Arc<Self>, incoming: Incoming) {
         let Message::Hello {
             role,
             project,
             token,
             ..
-        } = &hello
+        } = incoming.hello()
         else {
             return;
         };
         let (role, project) = (role.clone(), project.clone());
-        let auth = self.authenticate(&conn.remote, &role, &project, token.as_deref());
-        let (peer, mut incoming) = Peer::start(conn, hello);
+        let auth = self.authenticate(incoming.remote(), &role, &project, token.as_deref());
         let access = match auth {
             Ok(a) => a,
             Err(e) => {
-                // The peer learns why on its first request; then the connection closes.
                 tracing::warn!(%role, %project, "rejected: {e}");
-                if let Some(seq) = incoming.recv().await.and_then(|f| f.message.request_seq()) {
-                    let _ = peer.reply(seq, Err(e)).await;
-                }
-                peer.close().await;
-                return;
+                return incoming.refuse(e).await;
             }
         };
+        let Ok((conn, hello)) = incoming.accept().await else {
+            return;
+        };
+        let (peer, mut incoming) = Peer::start(conn, hello);
         let mut node_id = None;
         let mut relayed = Vec::new();
         while let Some(frame) = incoming.recv().await {

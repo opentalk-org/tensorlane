@@ -792,9 +792,9 @@ def test_a_token_of_another_project_reaches_no_actor(tmp_path, monkeypatch, ec):
         addr = node.line_containing("peers to ").split("peers to ")[1].split(",")[0]
         from fieldgraph import _native
 
-        intruder = _native.Client("pa", addr, pathlib.Path(c.ca).read_text(), tb, str(tmp_path / "cache"))
+        # Its data port answers a token instead of a data ticket with an error alone.
         with pytest.raises(fg.PermissionDenied):
-            intruder.table_kind("guarded")
+            _native.Client("pa", addr, pathlib.Path(c.ca).read_text(), tb, str(tmp_path / "cache"))
         monkeypatch.setenv("FG_TOKEN", tb)
         with pytest.raises(fg.PermissionDenied):
             fg.project("pa", cluster=c.address).actor("guarded", counter(ec)).add(1).result()

@@ -1,5 +1,6 @@
 //! Dialing and listening. Every connection starts with a `Hello` each way; the accepting
-//! side picks the fastest transport both support and names it in its reply.
+//! side checks the peer, picks the fastest transport both support and names it in its
+//! reply, or answers with an `Error` alone.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -176,11 +177,12 @@ impl Listener {
         })
     }
 
-    /// Accept connections forever; each runs `handler(conn, peer_hello)` in its own task
-    /// once its `Hello` exchange is done. `hello` is this process's `Hello`.
+    /// Accept connections forever; each runs `handler(incoming)` in its own task once the
+    /// peer's `Hello` arrived. The handler checks the peer, then accepts (this process's
+    /// `hello` goes back) or refuses (only an `Error` goes back).
     pub fn serve<F, Fut>(self, hello: Message, handler: F) -> tokio::task::JoinHandle<()>
     where
-        F: Fn(Conn, Message) -> Fut + Send + Sync + 'static,
+        F: Fn(Incoming) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         let handler = Arc::new(handler);
@@ -205,7 +207,7 @@ impl Listener {
                 let (handler, hello) = (handler.clone(), hello.clone());
                 tokio::spawn(async move {
                     match handshake(conn, hello).await {
-                        Ok((c, peer)) => handler(c, peer).await,
+                        Ok(incoming) => handler(incoming).await,
                         Err(e) => tracing::debug!("rejected connection: {e}"),
                     }
                 });
@@ -219,7 +221,48 @@ enum Pending {
     Tcp(TcpStream, TlsAcceptor),
 }
 
-async fn handshake(p: Pending, hello: Message) -> Result<(Conn, Message)> {
+/// An accepted connection whose peer sent its `Hello` and has not been answered yet.
+pub struct Incoming {
+    conn: Conn,
+    peer: Message,
+    reply: Message,
+    chosen: TransportKind,
+}
+
+impl Incoming {
+    /// The peer's `Hello`.
+    pub fn hello(&self) -> &Message {
+        &self.peer
+    }
+
+    pub fn remote(&self) -> &Remote {
+        &self.conn.remote
+    }
+
+    /// Answer with this process's `Hello` and settle the transport. Returns the connection
+    /// and the peer's `Hello`.
+    pub async fn accept(mut self) -> Result<(Conn, Message)> {
+        self.conn.tx.send_message(self.reply).await?;
+        self.conn.settle(self.chosen);
+        tracing::debug!(transport = self.chosen.as_str(), "FGP connection accepted");
+        Ok((self.conn, self.peer))
+    }
+
+    /// Answer with `e` alone and close: the peer learns nothing about this process.
+    pub async fn refuse(self, e: Error) {
+        let _ = self
+            .conn
+            .tx
+            .send_message(Message::Error {
+                seq: 0,
+                kind: e.kind().into(),
+                message: e.text(),
+            })
+            .await;
+    }
+}
+
+async fn handshake(p: Pending, hello: Message) -> Result<Incoming> {
     let mut conn = match p {
         Pending::Unix(s) => Conn::over_stream(s, TransportKind::Unix),
         Pending::Tcp(s, acc) => {
@@ -264,10 +307,10 @@ async fn handshake(p: Pending, hello: Message) -> Result<(Conn, Message)> {
             "peer offers {offered:?}, none usable here"
         )));
     }
-    conn.tx
-        .send_message(with_transports(hello, vec![chosen.as_str().to_string()]))
-        .await?;
-    conn.settle(chosen);
-    tracing::debug!(transport = chosen.as_str(), "FGP connection accepted");
-    Ok((conn, first.message))
+    Ok(Incoming {
+        conn,
+        peer: first.message,
+        reply: with_transports(hello, vec![chosen.as_str().to_string()]),
+        chosen,
+    })
 }

@@ -35,7 +35,8 @@ fn batch(n: i64) -> RecordBatch {
 
 /// An echo server: replies to each `Request` with its body.
 fn echo(listener: Listener, host: &str) {
-    listener.serve(hello("server", host), |conn, peer_hello| async move {
+    listener.serve(hello("server", host), |incoming| async move {
+        let (conn, peer_hello) = incoming.accept().await.unwrap();
         let (peer, mut incoming) = Peer::start(conn, peer_hello);
         while let Some(f) = incoming.recv().await {
             if let Message::Request { seq, .. } = f.message {
@@ -176,7 +177,8 @@ async fn a_dropped_connection_fails_waiting_requests() {
     let path = dir.path().join("d.sock");
     Listener::unix(path.clone())
         .unwrap()
-        .serve(hello("server", "h"), |mut conn, _h| async move {
+        .serve(hello("server", "h"), |incoming| async move {
+            let (mut conn, _h) = incoming.accept().await.unwrap();
             // Read the request, then drop the connection without replying.
             let _ = conn.rx.recv().await;
             drop(conn);

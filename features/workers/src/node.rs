@@ -22,7 +22,7 @@ use fg_sql::SqlEngine;
 use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
 use fg_tables::Tables;
 use fg_transport::tls::{ClientAuth, Identity, client_config, hostname, server_config};
-use fg_transport::{Address, Conn, Listener, Peer, dial};
+use fg_transport::{Address, Conn, Incoming, Listener, Peer, dial};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -244,10 +244,11 @@ impl CoordLink {
     }
 }
 
-fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
+/// The node's `Hello`. Only the coordinator, which checks it, ever gets the node's token.
+fn hello(opts: &NodeOptions, listen: Option<String>, token: Option<String>) -> Message {
     Message::Hello {
         process: std::process::id().to_string(),
-        role: role.into(),
+        role: "node".into(),
         project: String::new(),
         worker: None,
         ops: vec![],
@@ -257,7 +258,7 @@ fn hello(opts: &NodeOptions, role: &str, listen: Option<String>) -> Message {
         host: opts.host.clone(),
         labels: opts.labels.clone(),
         listen,
-        token: opts.token.clone(),
+        token,
         code: Default::default(),
     }
 }
@@ -271,7 +272,12 @@ async fn join_coordinator(
     jobs: Vec<(String, u64)>,
 ) -> Result<(Arc<Peer>, tokio::sync::mpsc::Receiver<Frame>, Value)> {
     let tls = client_config(&opts.ca_pem, saved_identity(&opts.run_dir).as_ref())?;
-    let (conn, coord_hello) = dial(&opts.coordinator, hello(opts, "node", None), Some(tls)).await?;
+    let (conn, coord_hello) = dial(
+        &opts.coordinator,
+        hello(opts, None, opts.token.clone()),
+        Some(tls),
+    )
+    .await?;
     let (coord, incoming) = Peer::start(conn, coord_hello);
     let joined = coord
         .call(
@@ -428,9 +434,13 @@ impl NodeHost {
         // Workers dial the Unix socket; peers, and workers started by hand on other
         // machines, dial the data port.
         let me = node.clone();
-        Listener::unix(socket)?.serve(hello(&node.opts, "node", None), move |c, h| {
+        Listener::unix(socket)?.serve(hello(&node.opts, None, None), move |incoming| {
             let me = me.clone();
-            async move { me.worker_connection(c, h).await }
+            async move {
+                if let Ok((c, h)) = incoming.accept().await {
+                    me.worker_connection(c, h).await
+                }
+            }
         });
         let data = Listener::tcp(
             &node.opts.listen,
@@ -441,10 +451,10 @@ impl NodeHost {
         let addr = data.address(&public_host(&node.opts.listen)?)?.to_string();
         let me = node.clone();
         data.serve(
-            hello(&node.opts, "node", Some(addr.clone())),
-            move |c, h| {
+            hello(&node.opts, Some(addr.clone()), None),
+            move |incoming| {
                 let me = me.clone();
-                async move { me.peer_connection(c, h).await }
+                async move { me.peer_connection(incoming).await }
             },
         );
         node.coord
@@ -1809,7 +1819,7 @@ impl NodeHost {
         let tls = client_config(&self.opts.ca_pem, Some(&self.identity))?;
         let (conn, h) = dial(
             &Address::parse(addr)?,
-            hello(&self.opts, "node", None),
+            hello(&self.opts, None, None),
             Some(tls),
         )
         .await?;
@@ -1842,46 +1852,30 @@ impl NodeHost {
     }
 
     /// Batches from a peer node for workers placed here, or a client's data requests.
-    async fn peer_connection(self: Arc<Self>, conn: Conn, h: Message) {
-        let from = match &h {
+    /// A peer is checked before it gets the node's `Hello`: one that fails gets an `Error`.
+    async fn peer_connection(self: Arc<Self>, incoming: Incoming) {
+        let from = match incoming.hello() {
             Message::Hello { role, .. } if role == "client" => {
-                return self.client_connection(conn, h).await;
+                return self.client_connection(incoming).await;
             }
             Message::Hello { host, process, .. } => format!("{host}:{process}"),
             _ => return,
         };
-        if conn.remote.cert.is_none() {
-            tracing::warn!("peer {from}: no node certificate; closing");
-            return;
-        }
-        // Mutual TLS: the coordinator says which projects the node behind this certificate
-        // serves; batches of other projects' jobs are refused.
-        let hex: String = conn
-            .remote
-            .cert
-            .iter()
-            .flatten()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let serves = match self.coord.call("check_peer", json!({"cert": hex})).await {
-            Ok(v) => v["projects"].as_str().map(str::to_string),
+        let (cert, hello) = (incoming.remote().cert.clone(), incoming.hello().clone());
+        let serves = match self.check_peer(cert.as_deref(), &hello).await {
+            Ok(serves) => serves,
             Err(e) => {
-                tracing::warn!("peer {from}: {e}");
-                None
+                tracing::warn!("peer {from}: {e}; closing");
+                return incoming.refuse(e).await;
             }
         };
-        let Some(serves) = serves else {
-            tracing::warn!("peer {from}: its certificate belongs to no node token; closing");
+        let Ok((conn, h)) = incoming.accept().await else {
             return;
         };
-        if let Message::Hello { role, project, .. } = &h
+        if let Message::Hello { role, .. } = &h
             && role == "worker"
         {
-            if serves == "*" || &serves == project {
-                return self.worker_connection(conn, h).await;
-            }
-            tracing::warn!("worker {from}: its token does not serve project {project}; closing");
-            return;
+            return self.worker_connection(conn, h).await;
         }
         let (peer, mut incoming) = Peer::start(conn, h);
         while let Some(frame) = incoming.recv().await {
@@ -1935,11 +1929,35 @@ impl NodeHost {
         }
     }
 
+    /// Mutual TLS: the coordinator says which projects the node behind the peer's
+    /// certificate serves (`*` for all); batches of other projects' jobs are refused, and a
+    /// worker must serve the project it names.
+    async fn check_peer(&self, cert: Option<&[u8]>, hello: &Message) -> Result<String> {
+        let Some(cert) = cert else {
+            return Err(Error::PermissionDenied("no node certificate".into()));
+        };
+        let hex: String = cert.iter().map(|b| format!("{b:02x}")).collect();
+        let v = self.coord.call("check_peer", json!({"cert": hex})).await?;
+        let serves = v["projects"].as_str().map(str::to_string).ok_or_else(|| {
+            Error::PermissionDenied("the certificate belongs to no node token".into())
+        })?;
+        if let Message::Hello { role, project, .. } = hello
+            && role == "worker"
+            && serves != "*"
+            && &serves != project
+        {
+            return Err(Error::PermissionDenied(format!(
+                "the worker's token does not serve project {project}"
+            )));
+        }
+        Ok(serves)
+    }
+
     /// A client's data connection (`data_node` on the coordinator): `p.sql`, uploads and
     /// downloads of its project's blobs run here, never on the coordinator. The Hello's token
     /// is the one-time ticket the coordinator gave the client.
-    async fn client_connection(self: Arc<Self>, conn: Conn, h: Message) {
-        let Message::Hello { token, .. } = &h else {
+    async fn client_connection(self: Arc<Self>, incoming: Incoming) {
+        let Message::Hello { token, .. } = incoming.hello() else {
             return;
         };
         let ticket = token.clone().unwrap_or_default();
@@ -1947,7 +1965,6 @@ impl NodeHost {
             .coord
             .call("check_ticket", json!({"ticket": ticket}))
             .await;
-        let (peer, mut incoming) = Peer::start(conn, h);
         let pn = match checked {
             Ok(v) => {
                 let project = v["project"].as_str().unwrap_or_default().to_string();
@@ -1965,13 +1982,13 @@ impl NodeHost {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("client data connection rejected: {e}");
-                if let Some(seq) = incoming.recv().await.and_then(|f| f.message.request_seq()) {
-                    let _ = peer.reply(seq, Err(e)).await;
-                }
-                peer.close().await;
-                return;
+                return incoming.refuse(e).await;
             }
         };
+        let Ok((conn, h)) = incoming.accept().await else {
+            return;
+        };
+        let (peer, mut incoming) = Peer::start(conn, h);
         let mut handles = Vec::new();
         // Each query's credit: batches it may send before the client acks more.
         let windows: Arc<Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>> = Arc::default();

@@ -20,7 +20,7 @@ pub mod tls;
 pub use buffers::body_bytes;
 pub use conn::{Conn, Remote, TransportKind, direct_pair, supported};
 
-pub use net::{Address, Listener, dial};
+pub use net::{Address, Incoming, Listener, dial};
 
 pub use peer::{Peer, Replies};
 

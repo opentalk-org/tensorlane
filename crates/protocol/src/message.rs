@@ -74,7 +74,8 @@ pub const SQL_WINDOW: usize = 8;
 #[serde(tag = "type")]
 pub enum Message {
     /// First message on every connection, both ways. The dialing side lists the transports
-    /// it supports; the accepting side answers with the one chosen.
+    /// it supports; the accepting side checks the peer, then answers with the one chosen
+    /// (a peer that fails the check gets an `Error` instead).
     Hello {
         process: String,
         role: String,

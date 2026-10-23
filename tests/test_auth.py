@@ -194,24 +194,52 @@ def test_node_certificates_are_bound_to_their_token(cluster, monkeypatch, tmp_pa
     wait_for(lambda: b.p.poll() is not None, 60, "the node with a foreign certificate to exit")
     assert any("not issued to this token" in ln for ln in b.lines), b.lines
 
-    # A node's data port takes no peer node without a cluster certificate: it closes the
-    # connection after the Hello (clients come with a data ticket instead).
-    a2 = cluster.node("a", [], FG_TOKEN=ta)
-    host, port = a2.line("fg node ").split("peers to fg://")[1].split(",")[0].rsplit(":", 1)
-    ctx = ssl.create_default_context(cafile=cluster.ca)
+    assert peers
+
+
+def raw_hello(addr: str, ca: str, role: str, tok: str | None) -> tuple[bytes, list[dict]]:
+    """Dial a data port over TLS without a client certificate and send one `Hello`: the raw
+    bytes that come back until the connection closes, and their frame headers."""
+    host, port = addr.removeprefix("fg://").rsplit(":", 1)
+    ctx = ssl.create_default_context(cafile=ca)
     ctx.check_hostname = False
-    hello = {"type": "Hello", "process": "1", "role": "node", "project": "", "worker": None, "ops": [],
+    hello = {"type": "Hello", "process": "1", "role": role, "project": "pp", "worker": None, "ops": [],
              "language": "python", "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0},
-             "transports": ["tcp"], "host": "x", "labels": [], "listen": None, "token": tb}  # fmt: skip
+             "transports": ["tcp"], "host": "x", "labels": [], "listen": None, "token": tok}  # fmt: skip
     header = json.dumps(hello).encode()
+    got = b""
     with socket.create_connection((host, int(port)), timeout=20) as raw:
         with ctx.wrap_socket(raw, server_hostname=host) as tls:
             tls.sendall(struct.pack("<IBI", 1 + 4 + len(header), 0, len(header)) + header)
-            got = b""
             with contextlib.suppress(ssl.SSLError, ConnectionResetError):
                 while chunk := tls.recv(65536):
                     got += chunk
-    assert peers
+    frames, rest = [], got
+    while len(rest) >= 9:
+        (n,) = struct.unpack("<I", rest[:4])
+        (hl,) = struct.unpack("<I", rest[5:9])
+        frames.append(json.loads(rest[9 : 9 + hl]))
+        rest = rest[4 + n :]
+    return got, frames
+
+
+def test_a_data_port_answers_an_unauthenticated_peer_with_an_error_alone(cluster):
+    node_tok = token(cluster, "--node", "--project", "pp", "--hosts", "cpu")
+    node = cluster.node("h1", [], FG_TOKEN=node_tok)
+    data_port = node.line("fg node ").split("peers to ")[1].split(",")[0]
+    # No client certificate, and no ticket, a forged one, or another credential as the ticket.
+    for role, tok in [
+        ("client", None),
+        ("client", "forged"),
+        ("client", node_tok),
+        ("node", node_tok),
+        ("worker", node_tok),
+        ("node", None),
+    ]:
+        got, frames = raw_hello(data_port, cluster.ca, role, tok)
+        assert node_tok.encode() not in got, (role, tok)
+        assert [f["type"] for f in frames] == ["Error"], (role, tok, frames)
+        assert frames[0]["kind"] == "PermissionDenied", frames
 
 
 STAMP = """
