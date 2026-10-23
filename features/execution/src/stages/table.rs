@@ -280,7 +280,7 @@ impl TableStage {
         let (ordered, unordered): (Vec<Sender>, Vec<Sender>) =
             outs.iter().cloned().partition(|o| o.is_ordered());
         let drain = async {
-            let mut reorder = ReorderBuffer::new(ctx.config.reorder_bytes);
+            let mut reorder = ReorderBuffer::new(&ctx.memory);
             while let Some((seq, r)) = done.recv().await {
                 let m = r?;
                 if let Some(m) = &m {

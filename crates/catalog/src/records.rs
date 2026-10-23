@@ -78,6 +78,41 @@ pub struct WorkerRow {
     pub transport: String,
     pub started: i64,
     pub alive: bool,
+    pub status: WorkerStatus,
+    /// Why it waits or exited (`None` while starting or running).
+    pub reason: Option<String>,
+}
+
+/// Where a worker process is in its life (`fg.workers.status`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkerStatus {
+    Starting,
+    Running,
+    /// Not started yet: the node lacks what it needs (`reason`).
+    Waiting,
+    Exited,
+}
+
+impl WorkerStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerStatus::Starting => "starting",
+            WorkerStatus::Running => "running",
+            WorkerStatus::Waiting => "waiting",
+            WorkerStatus::Exited => "exited",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<WorkerStatus> {
+        Some(match s {
+            "starting" => WorkerStatus::Starting,
+            "running" => WorkerStatus::Running,
+            "waiting" => WorkerStatus::Waiting,
+            "exited" => WorkerStatus::Exited,
+            _ => return None,
+        })
+    }
 }
 
 /// A view's definition, so `p.sql` can read views that store no rows (`store=False`).

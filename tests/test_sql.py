@@ -125,7 +125,7 @@ SYSTEM_COLUMNS = {
     "ops": "name op_key code_hash packages reaches init args defined_in_job doc",
     "errors": "job op call _id attempt error_type message traceback time",
     "logs": "job op worker process time stream line",
-    "workers": "name process host env cpu gpu memory ops transport started alive",
+    "workers": "name process host env cpu gpu memory ops transport started alive status reason",
     "recipes": "table_name column op_key job defined",
 }
 

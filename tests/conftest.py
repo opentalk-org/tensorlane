@@ -255,9 +255,13 @@ class Cluster:
         self.procs.append(p)
         return p
 
-    def node(self, host, labels=(), **env):
+    def node(self, host, labels=(), args=(), **env):
+        # Test workers keep the default memory="4GB"; a node limit above this machine's lets
+        # the many workers of one test run at once (memory tests pass their own --memory).
+        if "--memory" not in args:
+            args = ("--memory", "1TB", *args)
         n = self._start(
-            [str(FG), "node", "--connect", self.address],
+            [str(FG), "node", "--connect", self.address, *args],
             {
                 "FG_HOST_ID": host,
                 "FG_HOST_LABELS": ",".join(labels),

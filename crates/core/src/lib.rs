@@ -1,16 +1,20 @@
 //! Foundation shared by every Fieldgraph crate: ids, BLAKE3 keys, partitions, errors,
-//! config, logging.
+//! config, logging, the node's memory budget.
 
 mod config;
 mod error;
 mod hash;
 mod ids;
 mod logging;
+mod memory;
 mod partition;
 
-pub use config::{Config, QueueBound};
+pub use config::Config;
 pub use error::{Error, Result};
 pub use hash::{Hasher, Key};
 pub use ids::{SYSTEM_COLUMNS, new_call_id, new_job_id};
 pub use logging::init_logging;
+pub use memory::{
+    Budget, FLOOR_BATCHES, Holder, headroom, machine_memory, parse_limit, parse_size,
+};
 pub use partition::{PART_SPACE, PartitionRange, partition_hash, partition_of};

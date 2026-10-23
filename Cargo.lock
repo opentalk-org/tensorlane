@@ -2602,6 +2602,7 @@ dependencies = [
  "blake3",
  "serde",
  "thiserror",
+ "tokio",
  "tracing-subscriber",
 ]
 

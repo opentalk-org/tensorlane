@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import rows
+from conftest import Cluster, rows
 
 
 @dataclasses.dataclass
@@ -259,3 +259,19 @@ def test_a_per_row_op_reading_its_own_table_live_is_rejected(p):
     out["seen"] = fg.op(tool)(out.question, history=requests)
     with pytest.raises(Exception, match="wait for itself"):
         p.run(out)
+
+
+def test_a_loop_finishes_on_a_node_with_little_memory(tmp_path, monkeypatch):
+    # Design 7: every edge keeps its floor of 4 batches, so the loop's edges move with the
+    # least buffer memory a node has (a 1 GB node, a 300 MB worker).
+    c = Cluster(tmp_path)
+    try:
+        c.node("small", args=("--memory", "1GB"))
+        p = c.project(monkeypatch)
+        run, _, _, metrics = rl(p, tmp_path / "train.txt")
+        p.worker("loop", ops=["play", "advantage", "batches", "train"], memory="300MB")
+        job = p.run(run, metrics).wait(180)
+        assert job.status == "succeeded", job._error
+        assert p.get(run.result) == Policy(10)
+    finally:
+        c.close()

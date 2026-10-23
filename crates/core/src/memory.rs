@@ -1,0 +1,228 @@
+//! The node's memory for buffered batches (design §7): one budget that every edge, live log
+//! and reorder buffer of the node runtime draws from.
+//!
+//! - **Floors.** A holder always keeps its next [`FLOOR_BATCHES`] batches in memory,
+//!   whatever their size. Floor bytes count against the budget but are never refused, so a
+//!   batch can always move.
+//! - **Above the floor** a holder takes bytes while the budget has room; read batches give
+//!   theirs back. A holder that gets no room spills (stored edges, live logs, reorder
+//!   buffers) or waits for room (`store=False` edges).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::Notify;
+
+/// Batches each edge keeps in memory whatever their size.
+pub const FLOOR_BATCHES: usize = 4;
+
+/// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
+/// `MemTotal`.
+pub fn machine_memory() -> usize {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_string))
+        });
+    let limited = cgroup.and_then(|path| {
+        std::fs::read_to_string(format!(
+            "/sys/fs/cgroup{}/memory.max",
+            path.trim_end_matches('/')
+        ))
+        .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+    });
+    limited.unwrap_or_else(|| {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|m| {
+                m.lines()
+                    .find_map(|l| l.strip_prefix("MemTotal:"))
+                    .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<usize>().ok())
+            })
+            .map(|kb| kb << 10)
+            .unwrap_or(8 << 30)
+    })
+}
+
+/// Bytes in a size like `4GB`, `512MB` or `1.5TB`.
+pub fn parse_size(s: &str) -> crate::Result<u64> {
+    let t = s.trim().to_ascii_uppercase();
+    let (num, mult) = [
+        ("TB", 1u64 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+        ("B", 1),
+    ]
+    .iter()
+    .find_map(|(suf, m)| t.strip_suffix(suf).map(|n| (n.trim().to_string(), *m)))
+    .unwrap_or((t.clone(), 1));
+    match num.parse::<f64>() {
+        Ok(n) if n >= 0.0 && n.is_finite() => Ok((n * mult as f64) as u64),
+        _ => Err(crate::Error::Definition(format!(
+            "{s:?} is not a size like \"4GB\""
+        ))),
+    }
+}
+
+/// A node's memory limit, `fg node --memory`: a size or a percent of `machine` bytes.
+pub fn parse_limit(s: &str, machine: u64) -> crate::Result<u64> {
+    let bad = |why: &str| crate::Error::Definition(format!("--memory {s:?}: {why}"));
+    let limit = match s.trim().strip_suffix('%') {
+        Some(p) => match p.trim().parse::<f64>() {
+            Ok(p) if p > 0.0 && p <= 100.0 => (machine as f64 * p / 100.0) as u64,
+            Ok(_) => return Err(bad("a percent must be over 0 and at most 100")),
+            Err(_) => return Err(bad("expected a size like 64GB or a percent like 80%")),
+        },
+        None => {
+            parse_size(s).map_err(|_| bad("expected a size like 64GB or a percent like 80%"))?
+        }
+    };
+    if limit == 0 {
+        return Err(bad("the limit is zero"));
+    }
+    Ok(limit)
+}
+
+/// What a node keeps out of its limit: min(10%, 4 GB).
+pub fn headroom(limit: usize) -> usize {
+    (limit / 10).min(4 << 30)
+}
+
+/// The node's budget. Clones share it.
+#[derive(Clone)]
+pub struct Budget(Arc<Shared>);
+
+struct Shared {
+    limit: AtomicUsize,
+    used: AtomicUsize,
+    /// Signalled whenever bytes are given back or the limit grows.
+    room: Notify,
+}
+
+/// What one edge, live log or reorder buffer holds of the budget.
+pub struct Holder {
+    budget: Budget,
+    held: AtomicUsize,
+}
+
+impl Budget {
+    pub fn new(limit: usize) -> Budget {
+        Budget(Arc::new(Shared {
+            limit: AtomicUsize::new(limit),
+            used: AtomicUsize::new(0),
+            room: Notify::new(),
+        }))
+    }
+
+    pub fn limit(&self) -> usize {
+        self.0.limit.load(Ordering::Relaxed)
+    }
+
+    pub fn used(&self) -> usize {
+        self.0.used.load(Ordering::Relaxed)
+    }
+
+    /// A new limit (worker processes started or stopped).
+    pub fn set_limit(&self, limit: usize) {
+        self.0.limit.store(limit, Ordering::Relaxed);
+        self.0.room.notify_waiters();
+    }
+
+    pub fn holder(&self) -> Holder {
+        Holder {
+            budget: self.clone(),
+            held: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Holder {
+    /// Bytes of a floor batch: always granted.
+    pub fn take_floor(&self, bytes: usize) {
+        self.held.fetch_add(bytes, Ordering::Relaxed);
+        self.budget.0.used.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Bytes above the floor: granted when they fit under the limit.
+    pub fn try_take(&self, bytes: usize) -> bool {
+        let shared = &self.budget.0;
+        let limit = self.budget.limit();
+        let granted = shared
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |u| {
+                (u + bytes <= limit).then_some(u + bytes)
+            })
+            .is_ok();
+        if granted {
+            self.held.fetch_add(bytes, Ordering::Relaxed);
+        }
+        granted
+    }
+
+    /// Bytes no longer held: a batch read or spilled.
+    pub fn release(&self, bytes: usize) {
+        self.held.fetch_sub(bytes, Ordering::Relaxed);
+        self.budget.0.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.budget.0.room.notify_waiters();
+    }
+
+    /// The registration for "bytes were given back", made before checking the budget so
+    /// that a release in between is not missed.
+    pub fn room(&self) -> tokio::sync::futures::Notified<'_> {
+        self.budget.0.room.notified()
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let held = self.held.swap(0, Ordering::Relaxed);
+        self.budget.0.used.fetch_sub(held, Ordering::Relaxed);
+        self.budget.0.room.notify_waiters();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floors_are_granted_and_takes_above_them_fit_the_limit() {
+        let b = Budget::new(1000);
+        let h = b.holder();
+        h.take_floor(800);
+        h.take_floor(800);
+        assert_eq!(b.used(), 1600, "floors are never refused");
+        assert!(!h.try_take(1));
+        h.release(1600);
+        assert!(h.try_take(900));
+        assert!(!h.try_take(200));
+        h.release(900);
+        assert_eq!(b.used(), 0);
+    }
+
+    #[test]
+    fn limits_are_sizes_or_percents_of_the_machine() {
+        assert_eq!(parse_limit("64GB", 1 << 40).unwrap(), 64 << 30);
+        assert_eq!(parse_limit("512mb", 1 << 40).unwrap(), 512 << 20);
+        assert_eq!(parse_limit("80%", 1000).unwrap(), 800);
+        for bad in ["120%", "0%", "x", "-1GB", "0"] {
+            assert!(parse_limit(bad, 1000).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn dropping_a_holder_gives_its_bytes_back() {
+        let b = Budget::new(100);
+        {
+            let h = b.holder();
+            h.take_floor(60);
+            assert!(h.try_take(40));
+        }
+        assert_eq!(b.used(), 0);
+    }
+}

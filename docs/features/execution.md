@@ -38,24 +38,39 @@ edges (`edge.rs`):
   only, waits until its inputs are committed and runs once. Details in [sql.md](sql.md).
 - **Of** (`stages/of.rs`): filters yields by `type`.
 
-## Edges and bounds
+## Edges and the memory budget
 
-- A stored edge holds `Config::edge` rows and bytes (64k rows, 64 MB) in memory and spills the rest to a temporary
-  Arrow IPC file, so a producer never waits for a slow reader.
-- A `store=False` edge blocks its sender when full.
+Every edge, live log and reorder buffer of a node runtime draws on one budget
+(`fg_core::Budget`, held by `NodeRuntime::memory`): the node limit less its running
+workers' `memory=` and headroom ([workers.md](workers.md#memory)); in test mode, the
+machine's memory less headroom.
+
+- **Floors.** An edge keeps the next 4 batches at its read head in memory whatever their
+  size, so a batch can always move; a reorder buffer keeps the next batch in order; a live
+  log keeps its newest batch. Floors count against the budget but are never refused.
+- **Past the budget:**
+  - a stored edge writes each new batch (read last) to a temporary Arrow IPC file and never
+    blocks its sender; its reader reads spilled batches back in order, the next one ahead
+    of time;
+  - a `store=False` edge blocks its sender until the reader frees room;
+  - a reorder buffer spills the batches that wait for an earlier one;
+  - a live log spills its oldest batches.
+- **No deadlock.** Every edge can always take its floor, so a reader that runs always gets a
+  batch, and only `store=False` edges ever wait. Feedback loops close through live logs
+  and stored tables, never through `store=False` edges only, so no cycle waits on itself.
 - Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode) or `commit_bytes`
   (64 MB), and at the end of the job.
 
 ## Live logs and rewinds
 
 - A streaming call reads an input produced in the same job from its live log
-  (`fg_streaming::LiveLog`), bounded in memory by `Config::edge` and spilled past it.
+  (`fg_streaming::LiveLog`), which draws on the node's budget (above).
 - An edit of a row already in the log rewrites the log: a deleted row goes, an updated row
   returns at its `_pos`. The rewrite records the first offset it changed.
 - A running call that has read past that offset stops and starts again from its last
   yield of the `resume=` type before the edit (from the start without `resume=`). Its
   yields after that point are deleted, and readers in the job get the deletes.
-- A rewrite goes segment by segment into a fresh log (memory stays within the bound), so
+- A rewrite goes segment by segment into a fresh log (memory stays within the budget), so
   each edit costs one pass over the rows the log holds.
 - The replaced call's reads end (`CallFeed::cancel`), so a generator blocked reading the
   live input returns; then the call is closed. Its worker process and the other calls in

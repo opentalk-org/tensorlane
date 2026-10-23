@@ -8,6 +8,7 @@ license.workspace = true
 blake3.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

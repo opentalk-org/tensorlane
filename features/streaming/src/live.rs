@@ -1,6 +1,7 @@
 //! The live log of a table produced in this job: the rows its producer emits, in table
-//! order, readable from any offset by any number of readers (each pass of each call). It
-//! holds a bounded number of batches in memory and spills older ones to a local file, so a
+//! order, readable from any offset by any number of readers (each pass of each call). Its
+//! batches draw on the node's memory budget (`fg_core::Budget`): past it the oldest batches
+//! spill to a local file and the newest stays in memory (a live pass reads it next), so a
 //! slow reader never holds the producer back and memory stays bounded.
 //!
 //! Edits of rows already in the log (a live editable table's deletes and updates) rewrite
@@ -16,7 +17,7 @@ use std::sync::Mutex;
 use arrow::array::{Array, AsArray, RecordBatch, UInt32Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Error, QueueBound, Result};
+use fg_core::{Budget, Error, Holder, Result};
 use tokio::sync::{Notify, watch};
 
 enum Place {
@@ -60,17 +61,17 @@ pub struct Changed {
 }
 
 pub struct LiveLog {
-    bound: QueueBound,
+    holder: Holder,
     state: Mutex<State>,
     grew: Notify,
     epoch: watch::Sender<u64>,
 }
 
 impl LiveLog {
-    /// A log keeping at most `bound` rows and bytes in memory (the newest batch always).
-    pub fn new(bound: QueueBound) -> LiveLog {
+    /// A log drawing on `budget` (its newest batch always in memory).
+    pub fn new(budget: &Budget) -> LiveLog {
         LiveLog {
-            bound,
+            holder: budget.holder(),
             state: Mutex::new(State {
                 segments: Vec::new(),
                 rows: 0,
@@ -224,6 +225,7 @@ impl LiveLog {
         );
         st.closed = old.closed;
         st.edits = std::mem::take(&mut old.edits);
+        self.forget(&old);
         let starts: Vec<u64> = old.segments.iter().map(|s| s.start).collect();
         for start in starts {
             let b = read_at(&mut old, start)?;
@@ -288,6 +290,15 @@ impl LiveLog {
         let rows = batch.num_rows() as u64;
         let bytes = batch.get_array_memory_size();
         let start = st.rows;
+        // Room is made from the oldest batches; the newest always stays.
+        while !self.holder.try_take(bytes) {
+            let freed = spill_oldest(st)?;
+            if freed == 0 {
+                self.holder.take_floor(bytes);
+                break;
+            }
+            self.holder.release(freed);
+        }
         st.segments.push(Segment {
             start,
             rows,
@@ -298,11 +309,16 @@ impl LiveLog {
         st.in_memory += 1;
         st.mem_rows += rows as usize;
         st.mem_bytes += bytes;
-        while st.in_memory > 1 && (st.mem_rows > self.bound.rows || st.mem_bytes > self.bound.bytes)
-        {
-            spill_oldest(st)?;
-        }
         Ok(())
+    }
+
+    /// Give back the memory of a state being replaced.
+    fn forget(&self, st: &State) {
+        for seg in &st.segments {
+            if matches!(seg.place, Place::Memory(_)) {
+                self.holder.release(seg.bytes);
+            }
+        }
     }
 
     /// No more rows: readers at the end get `None`.
@@ -368,13 +384,14 @@ fn positions(b: &RecordBatch) -> Vec<Vec<u64>> {
         .collect()
 }
 
-fn spill_oldest(st: &mut State) -> Result<()> {
+/// Spill the oldest batch in memory; the bytes it frees.
+fn spill_oldest(st: &mut State) -> Result<usize> {
     let Some(i) = st
         .segments
         .iter()
         .position(|s| matches!(s.place, Place::Memory(_)))
     else {
-        return Ok(());
+        return Ok(0);
     };
     if st.file.is_none() {
         st.file = Some(tempfile::tempfile()?);
@@ -400,7 +417,7 @@ fn spill_oldest(st: &mut State) -> Result<()> {
     st.in_memory -= 1;
     st.mem_rows -= st.segments[i].rows as usize;
     st.mem_bytes -= st.segments[i].bytes;
-    Ok(())
+    Ok(st.segments[i].bytes)
 }
 
 fn read_at(st: &mut State, offset: u64) -> Result<RecordBatch> {
@@ -453,10 +470,8 @@ mod tests {
 
     #[tokio::test]
     async fn readers_read_any_offset_after_spilling() {
-        let log = LiveLog::new(QueueBound {
-            rows: 6,
-            bytes: usize::MAX,
-        });
+        // Room for two batches of 3 rows: the newest and one more.
+        let log = LiveLog::new(&Budget::new(2 * batch(0, 3).get_array_memory_size()));
         for i in 0..10 {
             log.push(batch(i * 3, 3)).unwrap();
         }
@@ -503,10 +518,9 @@ mod tests {
 
     #[tokio::test]
     async fn edits_rewrite_the_log_and_name_the_first_offset_changed() {
-        let log = LiveLog::new(QueueBound {
-            rows: 2,
-            bytes: usize::MAX,
-        });
+        let log = LiveLog::new(&Budget::new(
+            2 * rows_at(&[("a", 0)]).get_array_memory_size(),
+        ));
         log.push(rows_at(&[("a", 0), ("b", 1)])).unwrap();
         log.push(rows_at(&[("c", 2), ("d", 3)])).unwrap();
         let epoch = *log.epochs().borrow();
@@ -539,10 +553,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_finds_its_place_again_after_a_rewrite() {
-        let log = LiveLog::new(QueueBound {
-            rows: 2,
-            bytes: usize::MAX,
-        });
+        let log = LiveLog::new(&Budget::new(
+            2 * rows_at(&[("a", 0)]).get_array_memory_size(),
+        ));
         log.push(rows_at(&[("a", 0), ("b", 1)])).unwrap();
         log.push(rows_at(&[("c", 2), ("d", 3)])).unwrap();
         let last = log.pos_at(2).unwrap().unwrap(); // read through "c"
@@ -554,19 +567,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rewriting_a_spilled_log_stays_within_the_bound() {
-        let log = LiveLog::new(QueueBound {
-            rows: 4,
-            bytes: usize::MAX,
-        });
+    async fn rewriting_a_spilled_log_stays_within_the_budget() {
+        let budget = Budget::new(4 * rows_at(&[("a", 0)]).get_array_memory_size());
+        let log = LiveLog::new(&budget);
         for i in 0..50u64 {
             let id = format!("r{i:02}");
             log.push(rows_at(&[(id.as_str(), i)])).unwrap();
         }
         log.delete(&HashSet::from(["r10".to_string()])).unwrap();
-        assert!(log.state.lock().unwrap().mem_rows <= 4);
+        assert!(budget.used() <= budget.limit());
         log.push(rows_at(&[("r10", 10)])).unwrap();
-        assert!(log.state.lock().unwrap().mem_rows <= 4);
+        assert!(budget.used() <= budget.limit());
         log.close();
         let want: Vec<String> = (0..50).map(|i| format!("r{i:02}")).collect();
         assert_eq!(ids(&log).await, want);
@@ -574,10 +585,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_reader_waits_for_rows() {
-        let log = Arc::new(LiveLog::new(QueueBound {
-            rows: 12,
-            bytes: usize::MAX,
-        }));
+        let log = Arc::new(LiveLog::new(&Budget::new(
+            12 * rows_at(&[("a", 0)]).get_array_memory_size(),
+        )));
         let reader = {
             let log = log.clone();
             tokio::spawn(async move { log.read(0).await.unwrap().map(|b| values(&b)) })

@@ -236,7 +236,9 @@ class Result:
 #              args, defined_in_job, doc (from the docstring)
 # fg.errors    job, op, call, _id, attempt, error_type, message, traceback, time
 # fg.logs      job, op, worker, process, time, stream ("stdout" | "stderr"), line
-# fg.workers   name, process, host, env, cpu, gpu, memory, ops, transport, started, alive
+# fg.workers   name, process, host, env, cpu, gpu, memory, ops, transport, started, alive,
+#              status ("starting" | "running" | "waiting" | "exited"),
+#              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
 # fg.recipes   table_name, column, op_key, job, defined
 # Every table has: _id, _pos (order), _job (job that committed the row).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).

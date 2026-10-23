@@ -10,7 +10,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS calls (project TEXT NOT NULL, id TEXT NOT NULL, job TEXT NOT NULL, op TEXT NOT NULL, call_key TEXT NOT NULL, tbl TEXT, status TEXT NOT NULL, rows_out BIGINT NOT NULL, result_blob TEXT, cursor TEXT, started BIGINT NOT NULL, finished BIGINT, base TEXT, PRIMARY KEY (project, id))",
     "CREATE INDEX IF NOT EXISTS calls_by_key ON calls (project, call_key)",
     "CREATE INDEX IF NOT EXISTS calls_by_base ON calls (project, base)",
-    "CREATE TABLE IF NOT EXISTS workers (project TEXT NOT NULL, name TEXT NOT NULL, process TEXT NOT NULL, host TEXT NOT NULL, env TEXT, cpu DOUBLE PRECISION NOT NULL, gpu DOUBLE PRECISION NOT NULL, memory TEXT NOT NULL, ops TEXT NOT NULL, transport TEXT NOT NULL, started BIGINT NOT NULL, alive BIGINT NOT NULL, PRIMARY KEY (project, name, process))",
+    "CREATE TABLE IF NOT EXISTS workers (project TEXT NOT NULL, name TEXT NOT NULL, process TEXT NOT NULL, host TEXT NOT NULL, env TEXT, cpu DOUBLE PRECISION NOT NULL, gpu DOUBLE PRECISION NOT NULL, memory TEXT NOT NULL, ops TEXT NOT NULL, transport TEXT NOT NULL, started BIGINT NOT NULL, alive BIGINT NOT NULL, status TEXT NOT NULL, reason TEXT, PRIMARY KEY (project, name, process))",
     "CREATE TABLE IF NOT EXISTS secrets (project TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (project, name))",
     "CREATE TABLE IF NOT EXISTS views (project TEXT NOT NULL, name TEXT NOT NULL, sql TEXT NOT NULL, params TEXT NOT NULL, stored BIGINT NOT NULL, PRIMARY KEY (project, name))",
     "CREATE TABLE IF NOT EXISTS logs (project TEXT NOT NULL, path TEXT NOT NULL, node TEXT NOT NULL, applied BIGINT NOT NULL, rejected BIGINT NOT NULL, time BIGINT NOT NULL, PRIMARY KEY (project, path))",

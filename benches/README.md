@@ -61,7 +61,7 @@ machine above; 6-thread figures need the machine otherwise idle (load below 1).
 | commit, cells by row address (rows a table stage read) | 1M rows, 640k-row commits | | 1.53M rows/s | 1M rows/s: met |
 | commit, cells by `_id` (rows new to the stage) | 1M rows, 640k-row commits | 0.40M rows/s | 0.62M rows/s | |
 | commit, cells by `_id` | 1M rows, 16k-row commits | 0.29M rows/s | 0.46M rows/s | |
-| edge, in memory | 2M rows of ~88 B, 1024-row batches | 19.4M rows/s | 18.3M rows/s (bounded by 64k rows / 64 MB, load 15) | 2M rows/s (C-PERF-011): met |
+| edge, in memory | 2M rows of ~88 B, 1024-row batches | 19.4M rows/s | 18.3M rows/s (fixed bound of 64k rows / 64 MB, load 15) | 2M rows/s (C-PERF-011): met |
 | edge, spilled to the IPC file and read back | same | 18.2M rows/s, 1.61 GB/s | 19.1M rows/s, 1.69 GB/s (load 15) | 200 MB/s: met |
 | reorder buffer, batches finishing in swapped pairs | 2M rows of ~88 B | | 234M rows/s | 2M rows/s (C-PERF-011): met |
 | reorder buffer, first batch last (all others wait, spill past 64 MB) | same | | 17.8M rows/s, 1.57 GB/s | 200 MB/s: met |
@@ -76,21 +76,15 @@ machine above; 6-thread figures need the machine otherwise idle (load below 1).
 | all-hit rerun, test mode | 1M rows, 5 batched ops | 2.1 s | 1.8 s | 10 s (C-PERF-009, asks local cluster): met in test mode |
 | first run of the same pipeline | 100k / 300k / 1M rows, 5 ops | 12.3 s / 50.5 s / 409 s | 7.4 s / 21.8 s / 70.3 s | none: linear after, 14–15 µs per cell |
 
-Slow first row (`tests/test_streaming.py::test_a_slow_first_row_spills_the_reorder_buffer_in_bounded_memory`,
-test mode, dev build; C-EXEC-018). Row 0 blocks until every later row of 1 KB is done; the
-same job with row 0 fast is the baseline. Peak RSS (VmHWM) of the process, after the
-client's appends:
+The `edge` and `reorder` rows above were measured with fixed 64 MB bounds per edge and per
+reorder buffer. Both benches now run on a 64 MB node budget (`fg_core::Budget`); they were
+not re-run.
 
-| Rows held back behind row 0 | Peak, row 0 fast | Peak, row 0 slow, before | Peak, row 0 slow, after |
-| --- | --- | --- | --- |
-| 100k (100 MB) | 443 MB | 478 MB | 465 MB |
-| 300k (300 MB) | 581 MB | 800 MB | 598 MB |
-
-"Before" delivered every spilled batch at once when row 0 finished (read back into one
-`Vec`); "after" reads them back one at a time (`ReorderBuffer::pop`). The test asserts
-slow minus fast stays under 96 MB at both sizes. 1M rows was not run (disk). The
-`reorder` bench rows above predate this change; they were not re-run (no release build
-with 11 GB of disk free).
+Slow first row (`tests/test_streaming.py::test_a_slow_first_row_holds_back_delivery_but_not_memory`,
+C-EXEC-018): on a node with `--memory 1GB`, row 0 blocks until 400k and then 800k later
+rows of 2 KB are done (0.8 and 1.6 GB held back). The test asserts that the node's peak
+RSS (VmHWM) grows by less than a quarter of the 0.8 GB more rows held back; the measured
+values are not recorded here.
 
 Stored filter views (`benches/benches/views.rs`, release, warm page cache only, 1M input
 rows of 256 B in 10 appends; each materialized view written in one commit). Both readers

@@ -1,7 +1,8 @@
 //! The reorder buffer in front of ordered readers (design §7): batches finish out of order,
 //! and an ordered reader (a streaming call reading the table) gets them back in input order.
-//! Batches waiting for an earlier one stay in memory up to a byte bound, then spill to a
-//! local file, so one slow batch holds back delivery but never memory.
+//! Batches waiting for an earlier one stay in memory while the node's budget has room; past
+//! it they spill to a local file (the next batch always stays), so one slow batch holds back
+//! delivery but never memory.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -10,7 +11,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use arrow::array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Error, Result};
+use fg_core::{Budget, Error, Holder, Result};
 
 use crate::edge::Msg;
 
@@ -24,18 +25,18 @@ pub struct ReorderBuffer {
     next: u64,
     pending: BTreeMap<u64, Slot>,
     mem_bytes: usize,
-    max_bytes: usize,
+    holder: Holder,
     spill: Option<(File, tempfile::TempPath)>,
     spill_end: u64,
 }
 
 impl ReorderBuffer {
-    pub fn new(max_bytes: usize) -> ReorderBuffer {
+    pub fn new(budget: &Budget) -> ReorderBuffer {
         ReorderBuffer {
             next: 0,
             pending: BTreeMap::new(),
             mem_bytes: 0,
-            max_bytes,
+            holder: budget.holder(),
             spill: None,
             spill_end: 0,
         }
@@ -59,8 +60,14 @@ impl ReorderBuffer {
             None => Slot::Empty,
             Some(m) => {
                 let size = m.batch.get_array_memory_size();
-                // The next batch is delivered right away; later ones wait within the bound.
-                if seq == self.next || self.mem_bytes + size <= self.max_bytes {
+                // The next batch is delivered right away; later ones wait if they fit.
+                let in_memory = if seq == self.next {
+                    self.holder.take_floor(size);
+                    true
+                } else {
+                    self.holder.try_take(size)
+                };
+                if in_memory {
                     self.mem_bytes += size;
                     Slot::Mem(m)
                 } else {
@@ -80,7 +87,9 @@ impl ReorderBuffer {
             let m = match slot {
                 Slot::Empty => continue,
                 Slot::Mem(m) => {
-                    self.mem_bytes -= m.batch.get_array_memory_size();
+                    let size = m.batch.get_array_memory_size();
+                    self.mem_bytes -= size;
+                    self.holder.release(size);
                     m
                 }
                 Slot::Spilled { offset, len, flags } => self.read(offset, len, flags)?,
@@ -177,8 +186,9 @@ mod tests {
     }
 
     #[test]
-    fn delivers_in_order_and_spills_past_the_bound() {
-        let mut rb = ReorderBuffer::new(64 << 10);
+    fn delivers_in_order_and_spills_past_the_budget() {
+        let budget = Budget::new(64 << 10);
+        let mut rb = ReorderBuffer::new(&budget);
         // Batch 0 is slow; 1..=200 finish first (about 8 KB each: most must spill).
         for s in 1..=200u64 {
             rb.insert(s, Some(msg(s as i64, 1000))).unwrap();
@@ -202,7 +212,8 @@ mod tests {
 
     #[test]
     fn empty_results_advance_the_order() {
-        let mut rb = ReorderBuffer::new(1 << 20);
+        let budget = Budget::new(1 << 20);
+        let mut rb = ReorderBuffer::new(&budget);
         rb.insert(1, Some(msg(1, 1))).unwrap();
         rb.insert(2, None).unwrap();
         assert!(rb.pop().unwrap().is_none());
