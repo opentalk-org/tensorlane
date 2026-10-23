@@ -725,21 +725,25 @@ impl NodeHost {
         if home != self.id {
             return Ok(());
         }
-        // Progress goes to the coordinator in order, and all of it before `finished`.
-        let (progress, mut queued) = tokio::sync::mpsc::unbounded_channel::<Report>();
-        let coord = self.coord.clone();
-        tokio::spawn(async move {
-            while let Some(r) = queued.recv().await {
-                match r {
-                    Report::Progress(args) => {
-                        let _ = coord.call("progress", args).await;
-                    }
-                    Report::Flush(done) => {
-                        let _ = done.send(());
-                    }
+        // Progress goes to the coordinator, all of it before `finished`.
+        let progress = Arc::new(ProgressReports {
+            coord: self.coord.clone(),
+            project: project.clone(),
+            job: job_id.clone(),
+            pending: Mutex::default(),
+            wake: Notify::new(),
+            sending: tokio::sync::Mutex::new(()),
+        });
+        let reporter = tokio::spawn({
+            let progress = progress.clone();
+            async move {
+                loop {
+                    progress.wake.notified().await;
+                    progress.send().await;
                 }
             }
         });
+        let _stop_reporter = AbortOnDrop(reporter);
         let flush = progress.clone();
         let control: Arc<dyn ControlPlane> = Arc::new(RemoteControl {
             node: self.clone(),
@@ -799,17 +803,11 @@ impl NodeHost {
                     )
                     .await?;
             }
-            let (done, flushed) = tokio::sync::oneshot::channel();
-            if flush.send(Report::Flush(done)).is_ok() {
-                let _ = flushed.await;
-            }
+            flush.send().await;
             return Ok(());
         }
         let r = runtime(None, None).run(plan, control).await;
-        let (done, flushed) = tokio::sync::oneshot::channel();
-        if flush.send(Report::Flush(done)).is_ok() {
-            let _ = flushed.await;
-        }
+        flush.send().await;
         let (status, error) = outcome(&r);
         self.jobs.lock().unwrap().remove(&job_id);
         self.clone().reap_later(project.clone());
@@ -2041,14 +2039,54 @@ struct RemoteControl {
     node: Arc<NodeHost>,
     project: String,
     job: Arc<JobState>,
-    progress: tokio::sync::mpsc::UnboundedSender<Report>,
+    progress: Arc<ProgressReports>,
 }
 
-/// What a job's progress reporter sends to the coordinator, in order.
-enum Report {
-    Progress(Value),
-    /// Answered once every report queued before it was sent.
-    Flush(tokio::sync::oneshot::Sender<()>),
+/// A job's progress deltas on their way to the coordinator. Deltas of one op add up while a
+/// report is in flight, so a slow coordinator holds one entry per op, not one per batch.
+struct ProgressReports {
+    coord: Arc<CoordLink>,
+    project: String,
+    job: String,
+    pending: Mutex<BTreeMap<String, Progress>>,
+    wake: Notify,
+    /// Held while reports are sent, so `send` returns after every earlier delta arrived.
+    sending: tokio::sync::Mutex<()>,
+}
+
+impl ProgressReports {
+    fn add(&self, op: &str, d: Progress) {
+        let mut pending = self.pending.lock().unwrap();
+        let e = pending.entry(op.to_string()).or_default();
+        e.rows_in += d.rows_in;
+        e.done += d.done;
+        e.cached += d.cached;
+        e.failed += d.failed;
+        drop(pending);
+        self.wake.notify_one();
+    }
+
+    async fn send(&self) {
+        let _sending = self.sending.lock().await;
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for (op, delta) in pending {
+            let _ = self
+                .coord
+                .call(
+                    "progress",
+                    json!({"project": self.project, "job": self.job, "op": op, "delta": delta}),
+                )
+                .await;
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl ControlPlane for RemoteControl {
@@ -2111,10 +2149,8 @@ impl ControlPlane for RemoteControl {
         })
     }
 
-    fn progress(&self, job_id: &str, op: &str, delta: Progress) {
-        let _ = self.progress.send(Report::Progress(
-            json!({"project": self.project, "job": job_id, "op": op, "delta": delta}),
-        ));
+    fn progress(&self, _job_id: &str, op: &str, delta: Progress) {
+        self.progress.add(op, delta);
     }
 
     fn is_cancelled(&self, _job_id: &str) -> bool {
