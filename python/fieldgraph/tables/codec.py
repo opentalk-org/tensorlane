@@ -5,7 +5,8 @@ hashes (`fg.blob`; a directory is one blob, a tar archive whose first member is
 `.fieldgraph-directory`, unpacked next to the blob when read), dicts become structs over the union of their keys (a dataclass field
 annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg.map`), lists
 become Arrow lists, NumPy arrays, torch tensors and pyarrow arrays are stored natively
-(`tensors.py`), and anything else is pickled into a binary column (`fg.pickle`). Fields
+(`tensors.py`), datetimes become timestamps (aware ones in UTC) and dates dates,
+and anything else is pickled into a binary column (`fg.pickle`). Fields
 that are None in every row take their type from the dataclass annotations. Decoding rebuilds the
 values from that metadata, so a worker receives the objects its function returned upstream.
 """
@@ -13,6 +14,7 @@ values from that metadata, so a worker receives the objects its function returne
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import importlib
 import os
 import pathlib
@@ -74,6 +76,10 @@ def _kind(v: Any) -> _Kind:
         return _Kind("str")
     if isinstance(v, bytes | bytearray | memoryview):
         return _Kind("bytes")
+    if isinstance(v, datetime.datetime):
+        return _Kind("datetime" if v.tzinfo is None else "utc")
+    if isinstance(v, datetime.date):
+        return _Kind("date")
     if isinstance(v, pathlib.PurePath):
         return _Kind("path")
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
@@ -111,7 +117,15 @@ def _primitive(k: _Kind) -> _Kind:
     return _Kind("float" if (k.cls or "").startswith("float") else "int")
 
 
-_SIMPLE = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes"}
+_SIMPLE = {
+    bool: "bool",
+    int: "int",
+    float: "float",
+    str: "str",
+    bytes: "bytes",
+    datetime.datetime: "datetime",
+    datetime.date: "date",
+}
 _hints: dict[type, dict[str, _Kind]] = {}
 
 
@@ -224,6 +238,12 @@ def _field(name: str, k: _Kind) -> pa.Field:
         t = pa.string()
     elif k.tag == "bytes":
         t = pa.binary()
+    elif k.tag == "datetime":
+        t = pa.timestamp("us")
+    elif k.tag == "utc":
+        t = pa.timestamp("us", tz="UTC")
+    elif k.tag == "date":
+        t = pa.date32()
     elif k.tag == "path":
         t = pa.string()
         meta[BLOB] = b"1"
@@ -261,6 +281,8 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
         return item() if callable(item) and not isinstance(v, int | str | bool) else v
     if tag == "bytes":
         return bytes(v)
+    if tag == "utc":
+        return v.astimezone(datetime.UTC)
     if tag == "struct":
         get = (lambda n: getattr(v, n, None)) if not isinstance(v, Mapping) else v.get
         return {n: _to_arrow_value(get(n), fk, put_blob) for n, fk in (k.fields or {}).items()}

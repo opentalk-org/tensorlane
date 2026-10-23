@@ -901,6 +901,11 @@ def test_a_listed_table_read_directly_and_through_an_unlisted_column_is_rejected
         p.run(t, v)
     job = p.run(t, t["m"], v).wait()
     assert job.status == "succeeded", job._error
+    # A view that does not name the column does not read it through its op.
+    w = p.view("w", "SELECT _id, x + 1 AS y FROM t WHERE x > 0")
+    job = p.run(t, w).wait()
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT y FROM w") == [{"y": 2}]
 
 
 @pytest.mark.parametrize("kind", ["result", "row_stream", "set_sql"])

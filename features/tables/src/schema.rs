@@ -53,6 +53,82 @@ pub fn unify(a: &DataType, b: &DataType) -> Option<DataType> {
     })
 }
 
+/// `a` at type `to` where the parts whose types do not unify hold only NULLs (a column
+/// that was None in every row so far, an empty list), else `None`. Struct fields of `a`
+/// missing from `to` must be all NULL too.
+pub fn adopt(a: &ArrayRef, to: &DataType) -> Option<ArrayRef> {
+    if a.data_type() == to {
+        return Some(a.clone());
+    }
+    if a.null_count() == a.len() {
+        return Some(null_column(to, a.len()));
+    }
+    match (a.data_type(), to) {
+        (DataType::Struct(from), DataType::Struct(fields)) => {
+            let s = a.as_struct();
+            let dropped_null = from.iter().enumerate().all(|(i, f)| {
+                fields.find(f.name()).is_some() || s.column(i).null_count() == s.len()
+            });
+            if !dropped_null {
+                return None;
+            }
+            let cols = fields
+                .iter()
+                .map(|f| match s.column_by_name(f.name()) {
+                    Some(c) => adopt(c, f.data_type()),
+                    None => Some(null_column(f.data_type(), a.len())),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some(Arc::new(
+                StructArray::try_new(fields.clone(), cols, s.nulls().cloned()).ok()?,
+            ))
+        }
+        (DataType::List(_), DataType::List(f)) => {
+            let l = a.as_list::<i32>();
+            let values = adopt(l.values(), f.data_type())?;
+            Some(Arc::new(
+                ListArray::try_new(f.clone(), l.offsets().clone(), values, l.nulls().cloned())
+                    .ok()?,
+            ))
+        }
+        _ if unify(a.data_type(), to).as_ref() == Some(to) => cast_unified(a, to).ok(),
+        _ => None,
+    }
+}
+
+/// The type a stored column takes for values of type `new` that do not unify with it, when
+/// the stored values are NULL where the types conflict (`adopt`): `new` at the conflicts,
+/// struct fields of both, list elements recursively.
+pub fn widened(stored: &DataType, new: &DataType) -> DataType {
+    use DataType::*;
+    if let Some(t) = unify(stored, new) {
+        return t;
+    }
+    match (stored, new) {
+        (Struct(fa), Struct(fb)) => {
+            let mut fields: Vec<Field> = Vec::new();
+            for f in fa.iter() {
+                let t = match fb.iter().find(|g| g.name() == f.name()) {
+                    Some(g) => widened(f.data_type(), g.data_type()),
+                    None => f.data_type().clone(),
+                };
+                fields.push(Field::new(f.name(), t, true).with_metadata(f.metadata().clone()));
+            }
+            for g in fb.iter() {
+                if !fa.iter().any(|f| f.name() == g.name()) {
+                    fields.push(g.as_ref().clone().with_nullable(true));
+                }
+            }
+            Struct(Fields::from(fields))
+        }
+        (List(x), List(y)) => List(Arc::new(
+            Field::new(x.name(), widened(x.data_type(), y.data_type()), true)
+                .with_metadata(y.metadata().clone()),
+        )),
+        _ => new.clone(),
+    }
+}
+
 /// One schema for several batches, unifying the types of equally named columns.
 pub fn unify_schemas(schemas: &[SchemaRef]) -> Result<SchemaRef> {
     let mut fields: Vec<Field> = Vec::new();
@@ -61,7 +137,9 @@ pub fn unify_schemas(schemas: &[SchemaRef]) -> Result<SchemaRef> {
             match fields.iter_mut().find(|g| g.name() == f.name()) {
                 None => fields.push(f.as_ref().clone()),
                 Some(g) => {
-                    let t = unify(g.data_type(), f.data_type()).ok_or_else(|| mismatch(f, g))?;
+                    // Where only NULLs conflict, `align_to_schema` adopts them; real
+                    // conflicts fail there.
+                    let t = widened(g.data_type(), f.data_type());
                     *g = g.clone().with_data_type(t).with_nullable(true);
                 }
             }
@@ -154,11 +232,11 @@ pub fn align_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<Record
                 Some(c) => {
                     let new = batch.schema().field_with_name(f.name()).unwrap().clone();
                     // Stored first: the stored type keeps its nested field metadata.
-                    if unify(f.data_type(), c.data_type()).as_ref() != Some(f.data_type()) {
-                        return Err(mismatch(&new, f));
+                    if unify(f.data_type(), c.data_type()).as_ref() == Some(f.data_type()) {
+                        return cast_unified(c, f.data_type())
+                            .map_err(|e| Error::Storage(format!("column {}: {e}", f.name())));
                     }
-                    cast_unified(c, f.data_type())
-                        .map_err(|e| Error::Storage(format!("column {}: {e}", f.name())))
+                    adopt(c, f.data_type()).ok_or_else(|| mismatch(&new, f))
                 }
             }
         })

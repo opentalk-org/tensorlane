@@ -54,9 +54,20 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
-            NodeKind::View { inputs, .. } => {
+            NodeKind::View { inputs, sql, .. } => {
                 for t in inputs {
-                    table(t, None, &mut out);
+                    match self.table(t) {
+                        Ok(spec) if !selects_all(sql) => {
+                            let read: Vec<&str> = spec
+                                .columns
+                                .iter()
+                                .map(|c| c.name.as_str())
+                                .filter(|c| names(sql, c))
+                                .collect();
+                            table(t, Some(&read), &mut out);
+                        }
+                        _ => table(t, None, &mut out),
+                    }
                 }
             }
             NodeKind::Of { table: t, .. } => table(t, Some(&[]), &mut out),
@@ -144,6 +155,23 @@ impl<'a> GraphIndex<'a> {
         }
         out
     }
+}
+
+/// Whether `sql` selects every column somewhere (`*`, `t.*`); `count(*)` does not.
+fn selects_all(sql: &str) -> bool {
+    sql.match_indices('*').any(|(i, _)| {
+        let before = sql[..i].trim_end();
+        let after = sql[i + 1..].trim_start();
+        !(before.ends_with('(') && after.starts_with(')'))
+    })
+}
+
+/// Whether `sql` names the identifier `name` (a whole word, any case).
+fn names(sql: &str, name: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    sql.to_lowercase()
+        .split(|c: char| !word(c))
+        .any(|w| w == name.to_lowercase())
 }
 
 #[cfg(test)]

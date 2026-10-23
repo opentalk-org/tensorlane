@@ -26,7 +26,8 @@ use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 
 use crate::columns::ROWADDR_COLUMN;
-use crate::schema::{align_to_schema, cast_unified, unify, unify_schemas};
+use crate::columns::null_column;
+use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
 
 /// Name of the scalar index over `_id`.
 pub const ID_INDEX: &str = "__fg_id_idx";
@@ -297,7 +298,7 @@ impl Tables {
             }
             Some(mut ds) => {
                 for b in &batches {
-                    Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
+                    Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b))).await?;
                 }
                 let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
                 let aligned = batches
@@ -525,7 +526,7 @@ impl Tables {
             if batch.num_columns() <= 1 {
                 continue;
             }
-            Box::pin(add_missing_columns(&mut ds, &batch.schema())).await?;
+            Box::pin(add_missing_columns(&mut ds, &batch)).await?;
             let full = Schema::from(ds.schema());
             let fields: Vec<Field> = batch
                 .schema()
@@ -656,7 +657,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
+            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b))).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -700,7 +701,7 @@ impl Tables {
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
         for b in &batches {
-            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b).schema())).await?;
+            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b))).await?;
         }
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let aligned = batches
@@ -1442,15 +1443,20 @@ fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
     take_rows(b, &keep)
 }
 
-/// Columns and struct fields whose type is Null carry no information; Lance cannot store
-/// them, and a reader sees them as NULL anyway. Lists of Null (only empty or null lists so
-/// far) become lists of Utf8, so an empty list stays empty.
+/// Lance cannot store the type Null. A column None in every row so far is stored as a
+/// NULL Utf8 column, so readers find it; struct fields of type Null are left out (a reader
+/// sees them as NULL); lists of Null (only empty or null lists so far) become lists of
+/// Utf8, so an empty list stays empty. A later commit with values of another type turns
+/// those NULL-only parts into its type (`schema::adopt`).
 fn drop_null_columns(b: &RecordBatch) -> RecordBatch {
     let schema = b.schema();
     let mut fields = Vec::new();
     let mut cols = Vec::new();
     for (f, a) in schema.fields().iter().zip(b.columns()) {
-        if let Some((nf, na)) = without_nulls(f, a) {
+        if f.data_type() == &DataType::Null {
+            fields.push(f.as_ref().clone().with_data_type(DataType::Utf8));
+            cols.push(null_column(&DataType::Utf8, a.len()));
+        } else if let Some((nf, na)) = without_nulls(f, a) {
             fields.push(nf);
             cols.push(na);
         }
@@ -1526,25 +1532,32 @@ fn without_nulls(f: &Field, a: &ArrayRef) -> Option<(Field, ArrayRef)> {
     }
 }
 
-/// Make the dataset able to store `schema`: columns it lacks are added (all NULL), and a
+/// Make the dataset able to store `batch`: columns it lacks are added (all NULL), and a
 /// column whose stored type is narrower than the unified type (design's unification rule,
-/// `schema::unify`) is rewritten at that type. A type that does not unify is an error.
-async fn add_missing_columns(ds: &mut Dataset, schema: &SchemaRef) -> Result<()> {
+/// `schema::unify`) is rewritten at that type. Where the types do not unify, NULL-only
+/// parts take the other side's type (`schema::adopt`): a batch's, or the stored column's,
+/// rewritten at the type of the batch. Anything else is an error.
+async fn add_missing_columns(ds: &mut Dataset, batch: &RecordBatch) -> Result<()> {
+    let schema = batch.schema();
     let existing = Schema::from(ds.schema());
-    for f in schema.fields() {
+    for (f, col) in schema.fields().iter().zip(batch.columns()) {
         let Ok(stored) = existing.field_with_name(f.name()) else {
             continue;
         };
-        let t = unify(stored.data_type(), f.data_type()).ok_or_else(|| {
-            Error::Storage(format!(
-                "column {} has type {} but the table stores {}",
-                f.name(),
-                f.data_type(),
-                stored.data_type()
-            ))
-        })?;
+        let t = match unify(stored.data_type(), f.data_type()) {
+            Some(t) => t,
+            None if adopt(col, stored.data_type()).is_some() => continue,
+            None => widened(stored.data_type(), f.data_type()),
+        };
         if &t != stored.data_type() {
-            Box::pin(widen_column(ds, stored, t)).await?;
+            Box::pin(widen_column(ds, stored, t)).await.map_err(|e| {
+                Error::Storage(format!(
+                    "column {} has type {} but the table stores {} ({e})",
+                    f.name(),
+                    f.data_type(),
+                    stored.data_type()
+                ))
+            })?;
         }
     }
     let existing = Schema::from(ds.schema());
@@ -1600,8 +1613,9 @@ async fn widen_column(ds: &mut Dataset, stored: &Field, to: DataType) -> Result<
         let (name, out, to) = (name.clone(), out.clone(), to.clone());
         move |b: &RecordBatch| -> lance::Result<RecordBatch> {
             let col = b.column_by_name(&name).expect("read column");
-            let cast =
-                cast_unified(col, &to).map_err(|e| lance::Error::invalid_input(e.to_string()))?;
+            let cast = adopt(col, &to).ok_or_else(|| {
+                lance::Error::invalid_input(format!("{name} holds values of another type"))
+            })?;
             RecordBatch::try_new(out.clone(), vec![cast])
                 .map_err(|e| lance::Error::invalid_input(e.to_string()))
         }
@@ -1800,6 +1814,89 @@ mod tests {
             "no open or write built a store"
         );
         assert!(built <= 2, "{built} stores for one store's datasets");
+    }
+
+    #[tokio::test]
+    async fn columns_none_so_far_take_the_type_of_later_values() {
+        use arrow::array::{ListArray, NullArray};
+        use arrow::buffer::OffsetBuffer;
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let batch = |id: &str, seg: ArrayRef, gaps: ArrayRef| {
+            let user = RecordBatch::try_from_iter([("seg", seg), ("gaps", gaps)]).unwrap();
+            with_system_columns(
+                SystemColumns {
+                    ids: vec![id.into()],
+                    positions: vec![vec![0]],
+                    job: Some("job-1".into()),
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        let empty = ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Null, true)),
+            OffsetBuffer::new(vec![0, 0].into()),
+            Arc::new(NullArray::new(0)),
+            None,
+        )
+        .unwrap();
+        t.upsert_rows(
+            "y",
+            vec![batch("a", Arc::new(NullArray::new(1)), Arc::new(empty))],
+        )
+        .await
+        .unwrap();
+        let ds = t.latest("y").await.unwrap().unwrap();
+        assert!(
+            Schema::from(ds.schema()).field_with_name("seg").is_ok(),
+            "a None column is kept"
+        );
+        let gaps =
+            ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(vec![Some(vec![
+                Some(3),
+                Some(4),
+            ])]);
+        t.upsert_rows(
+            "y",
+            vec![batch(
+                "b",
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(gaps),
+            )],
+        )
+        .await
+        .unwrap();
+        let ds = t.latest("y").await.unwrap().unwrap();
+        let schema = Schema::from(ds.schema());
+        assert_eq!(
+            schema.field_with_name("seg").unwrap().data_type(),
+            &DataType::Int64
+        );
+        assert_eq!(
+            schema.field_with_name("gaps").unwrap().data_type(),
+            &DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
+        );
+        assert_eq!(ds.count_rows(None).await.unwrap(), 2);
+        // Values of another type than the stored ones still do not unify.
+        let words = Arc::new(StringArray::from(vec!["x"])) as ArrayRef;
+        let gaps =
+            ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(vec![Some(vec![
+                Some(1),
+            ])]);
+        let err = t
+            .upsert_rows("y", vec![batch("c", words, Arc::new(gaps))])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("column seg has type Utf8"),
+            "{err}"
+        );
     }
 
     #[tokio::test]

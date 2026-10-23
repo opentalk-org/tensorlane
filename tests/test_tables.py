@@ -279,6 +279,22 @@ def test_value_types_unify_across_commits(p):
     ]
 
 
+def test_none_columns_and_datetimes_of_editable_tables(p):
+    import datetime
+
+    at = datetime.datetime(2026, 1, 2, 3, 4, 5)
+    utc = datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=2)))
+    t = p.table("clips", [{"id": "a", "segment": None, "at": at, "utc": utc, "day": at.date()}])
+    view = p.view("segments", "SELECT _id, segment FROM clips WHERE day = DATE '2026-01-02'")
+    assert p.run(view).wait().status == "succeeded"
+    assert rows(p, "SELECT segment FROM segments") == [{"segment": None}]
+    got = rows(p, "SELECT at, utc, day, at < TIMESTAMP '2026-02-01 00:00:00' AS early FROM clips")[0]
+    assert (got["at"], got["day"], got["early"]) == (at, at.date(), True)
+    assert got["utc"] == utc and got["utc"].utcoffset() == datetime.timedelta(0)
+    t.append([{"id": "b", "segment": 3, "at": at, "utc": utc, "day": at.date()}])
+    assert rows(p, "SELECT segment FROM clips ORDER BY _pos") == [{"segment": None}, {"segment": 3}]
+
+
 def growing(steps: int):
     for s in range(steps):
         yield {"step": s} if s % 2 == 0 else {"step": s, "lr": 0.1 * s}
