@@ -1148,9 +1148,26 @@ impl Server {
         home: &NodeEntry,
         nodes: &[Arc<NodeEntry>],
     ) -> Result<Vec<Placement>> {
+        self.place_serving(plan, home, nodes, None)
+    }
+
+    /// `place` for the workers serving `ops` only (`None`: every worker).
+    fn place_serving(
+        &self,
+        plan: &JobPlan,
+        home: &NodeEntry,
+        nodes: &[Arc<NodeEntry>],
+        ops: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<Placement>> {
         let mut out: Vec<Placement> = Vec::new();
         let index = fg_graph::GraphIndex::new(&plan.graph)?;
         let mut specs = worker_specs(plan);
+        if let Some(ops) = ops {
+            for s in &mut specs {
+                s.ops.retain(|o| ops.contains(o));
+            }
+            specs.retain(|s| !s.ops.is_empty());
+        }
         // The default worker (on the home node) first, then the others in graph order, so a
         // step's producers are placed before it.
         let first_use = |s: &WorkerSpec| {
@@ -1521,12 +1538,20 @@ impl Server {
         part.graph
             .workers
             .retain(|w| w.ops.iter().any(|o| ops.contains(o)));
-        let leasing: Vec<Arc<NodeEntry>> = nodes
-            .iter()
-            .filter(|n| self.place(&part, n, &[(*n).clone()]).is_ok())
-            .cloned()
-            .collect();
+        // A node can run leases when one process of each of those workers fits on it.
+        let mut one = part.clone();
+        for w in &mut one.graph.workers {
+            w.count = 1;
+        }
+        let mut leasing: Vec<Arc<NodeEntry>> = Vec::new();
+        for n in nodes {
+            match self.place_serving(&one, n, &[n.clone()], Some(&ops)) {
+                Ok(_) => leasing.push(n.clone()),
+                Err(e) => tracing::info!(job = %job_id, node = %n.id, "runs no lease: {e}"),
+            }
+        }
         if leasing.is_empty() || (leasing.len() == 1 && leasing[0].id == home.id) {
+            tracing::info!(job = %job_id, "not split: no node but the home node runs its per-row part");
             return Ok(false);
         }
         let Some(home_addr) = home.addr.clone() else {
@@ -1583,7 +1608,7 @@ impl Server {
         hosting.sort();
         hosting.dedup();
         for n in leasing.iter().filter(|n| n.id != home.id) {
-            let mut placement = self.lease_placement(&part, n, &leasing, &serves)?;
+            let mut placement = self.lease_placement(&part, n, &leasing, &ops, &serves)?;
             placement.extend(
                 home_placement
                     .iter()
@@ -1601,7 +1626,7 @@ impl Server {
         let mut home_placement = home_placement;
         if home_leases {
             home_placement.retain(|p| !serves(p));
-            home_placement.extend(self.lease_placement(&part, &home, &leasing, &serves)?);
+            home_placement.extend(self.lease_placement(&part, &home, &leasing, &ops, &serves)?);
         }
         home.peer
             .send_message(lease(home_placement, home_leases))
@@ -1618,9 +1643,10 @@ impl Server {
         part: &JobPlan,
         n: &NodeEntry,
         leasing: &[Arc<NodeEntry>],
+        ops: &BTreeSet<String>,
         serves: &dyn Fn(&Placement) -> bool,
     ) -> Result<Vec<Placement>> {
-        let dealt = self.place(part, n, leasing)?;
+        let dealt = self.place_serving(part, n, leasing, Some(ops))?;
         let mut mine: Vec<Placement> = dealt
             .iter()
             .filter(|p| p.node == n.id && serves(p))

@@ -224,7 +224,7 @@ class Cluster:
         for k, v in {**self.env, **env, "HOME": str(self.tmp / role), "TMPDIR": str(self.tmp)}.items():
             cmd += ["-e", f"{k}={v}"]
         cmd += [IMAGE, *argv]
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if not wait:
             return proc
         return client_result(proc)
@@ -627,6 +627,16 @@ def inside_xstream(address, name, ec, kill):
         "consumed_in_order_once": [e["x"] for e in consumed] == list(range(XSTREAM_ROWS)),
         "producer_hosts": hosts,
         "consumer_hosts": sorted({e["host"] for e in consumed}),
+        "rows_out": len(got),
+        "consumed": len(consumed),
+        "missing": sorted(set(range(XSTREAM_ROWS)) - {r["x"] for r in got})[:10],
+        "calls": p.sql(
+            "SELECT op, worker, status, attempt, rows_in, started, finished FROM fg.calls WHERE id IN (SELECT call FROM fg.errors)"
+        ).to_pylist(),
+        "errors": p.sql(
+            "SELECT e.call, count(*) AS n, min(e._id) AS lo, max(e._id) AS hi, min(c.worker) AS w"
+            " FROM fg.errors e LEFT JOIN fg.calls c ON c.id = e.call GROUP BY e.call"
+        ).to_pylist(),
     }
 
 
@@ -641,11 +651,16 @@ def xstream() -> None:
                 host_step(ec, "kill", 600)
                 c.kill("m2")
                 go(ec, "kill")
-            return client_result(proc)
+            r = client_result(proc)
+            # The warm-up job and this one each ran as 3 partition leases, all done.
+            r["done_leases"] = int(docker("exec", f"{c.run}-pg", os.path.realpath(shutil.which("psql")), "-h",
+                                          "127.0.0.1", "-U", "fg", "-d", "postgres", "-tA", "-c",
+                                          "SELECT count(*) FROM leases WHERE status = 'done'").strip())  # fmt: skip
+            return r
 
         return with_cluster(4, go_run)
 
-    for kill in (False, True):
+    for kill in [k for k in (False, True) if os.environ.get("XSTREAM_ONLY", str(k)) == str(k)]:
         r = run(kill)
         print(
             f"xstream{' with kill of m2' if kill else ''}: {json.dumps(r)}; load {os.getloadavg()[0]:.1f}",
@@ -703,7 +718,7 @@ def ingest() -> None:
 def inside(what: str, args: list):
     """The client half of a run, in its own container on the cluster's network."""
     result = globals()[f"inside_{what}"](*args)
-    print(json.dumps(result), flush=True)
+    print(json.dumps(result, default=str), flush=True)
 
 
 if __name__ == "__main__":

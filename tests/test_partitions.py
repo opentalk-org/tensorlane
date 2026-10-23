@@ -395,7 +395,8 @@ def split_job(p, m, n):
     double, consume = fg.op(m.double), fg.op(m.consume)
     t["d"] = double(t.x)
     out = p.table("out", consume(t))
-    p.worker("cpu", ops=[double], count=3, hosts="cpu")
+    # Three such processes fit no node alone (3 GB nodes): each node runs one.
+    p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
     p.worker("trainer", ops=[consume], hosts="trainer")
     return t, out
 
@@ -405,7 +406,7 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
     c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="5000")
     try:
         for h in ("a", "b", "c"):
-            c.node(h, ["cpu"])
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
         c.node("t", ["trainer"])
         m = streaming_ops(module, counter.path)
         p = c.project(monkeypatch)
@@ -434,7 +435,7 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
 def test_a_killed_producer_leaves_the_consumer_no_duplicates_or_gaps(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="300")
     try:
-        nodes = {h: c.node(h, ["cpu"]) for h in ("a", "b", "c")}
+        nodes = {h: c.node(h, ["cpu"], args=("--memory", "3GB")) for h in ("a", "b", "c")}
         c.node("t", ["trainer"])
         m = streaming_ops(module, counter.path, slow=0.01)
         p = c.project(monkeypatch)
