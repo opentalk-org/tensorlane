@@ -344,6 +344,17 @@ pub struct NodeRuntime {
     pub log: Option<Arc<dyn CommitLog>>,
     /// The node's memory for buffered batches, shared by its jobs.
     pub memory: fg_core::Budget,
+    /// This run's side of a split job (`JobPlan::split`); `None` otherwise.
+    pub split: Option<SplitSide>,
+}
+
+/// Where a split job's per-row rows cross machines.
+#[derive(Clone)]
+pub enum SplitSide {
+    /// The home node: the partition leases' rows arrive here.
+    Home(Arc<crate::split::Inbox>),
+    /// A partition lease: its rows go to the home node.
+    Lease(Arc<dyn crate::split::Outlet>),
 }
 
 impl NodeRuntime {
@@ -484,6 +495,18 @@ impl NodeRuntime {
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }
         }
+        let mut set: JoinSet<Result<()>> = JoinSet::new();
+        if let (Some(split), Some(SplitSide::Lease(outlet))) = (&plan.split, &self.split) {
+            for t in split.tables.iter().filter(|t| wiring.tables.contains(*t)) {
+                let (tx, rx) = edge(EdgeKind::Stored, &self.memory);
+                table_out.entry(t.clone()).or_default().push(table::Reader {
+                    out: tx.into_ordered(),
+                    reads: table::Reads::Marked,
+                    node: format!("push:{t}"),
+                });
+                set.spawn(crate::split::push(outlet.clone(), t.clone(), rx));
+            }
+        }
         let mut table_in: HashMap<String, Receiver> = HashMap::new();
         let mut producer_out: HashMap<String, Sender> = HashMap::new();
         for t in &wiring.tables {
@@ -500,7 +523,6 @@ impl NodeRuntime {
             done_tx.insert(t.clone(), tx);
         }
 
-        let mut set: JoinSet<Result<()>> = JoinSet::new();
         if !plan.follow {
             for (i, l) in plan.loops.iter().enumerate() {
                 let members = returning_calls(&index, &l.nodes);
@@ -520,6 +542,30 @@ impl NodeRuntime {
             }
         }
         for t in &wiring.tables {
+            if let (Some(split), Some(SplitSide::Home(inbox))) = (&plan.split, &self.split)
+                && split.tables.contains(t)
+            {
+                let outs = table_out.remove(t).unwrap_or_default();
+                let done = done_tx.remove(t).unwrap();
+                let ranges = split.ranges.iter().map(|r| r.lo).collect();
+                let (ctx2, table, inbox) = (ctx.clone(), t.clone(), inbox.clone());
+                set.spawn(async move {
+                    let merged =
+                        crate::split::merge(inbox, table.clone(), ranges, ctx2.config.batch_rows, outs);
+                    let r = tokio::select! {
+                        r = merged => r,
+                        _ = ctx2.cancelled() => Err(Error::Cancelled),
+                    };
+                    if r.is_ok()
+                        && let Some(v) = ctx2.tables.latest_version(&table).await?
+                    {
+                        ctx2.finished_at.lock().unwrap().insert(table, v);
+                    }
+                    let _ = done.send(r.is_ok());
+                    r
+                });
+                continue;
+            }
             let stage = table::TableStage::new(
                 &ctx,
                 &index,

@@ -7,6 +7,7 @@ mod commit;
 mod edge;
 mod reorder;
 mod runtime;
+mod split;
 mod stages;
 mod util;
 mod worker;
@@ -15,7 +16,8 @@ pub use commit::{CommitLog, Write};
 pub use edge::{EdgeKind, Msg, Receiver, Sender, edge};
 pub use reorder::ReorderBuffer;
 
-pub use runtime::NodeRuntime;
+pub use runtime::{NodeRuntime, SplitSide};
+pub use split::{Inbox, Outlet};
 pub use stages::source::ipc_bytes;
 pub use stages::yields::{IDVAL, INDEX, ROW};
 pub use worker::{

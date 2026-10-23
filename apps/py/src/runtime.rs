@@ -77,6 +77,7 @@ impl Runtime {
                 let machine = fg_core::machine_memory();
                 fg_core::Budget::new(machine - fg_core::headroom(machine))
             },
+            split: None,
         });
         Ok(Runtime { rt, host, node })
     }

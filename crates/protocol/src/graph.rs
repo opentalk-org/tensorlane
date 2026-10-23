@@ -340,6 +340,36 @@ pub struct JobPlan {
     /// run can be stale in them (no orphan sweeps, no replaced children).
     #[serde(default)]
     pub new_tables: BTreeSet<String>,
+    /// Set when the job's per-row part runs in partition leases on several node runtimes
+    /// while its other steps run on the home node and read its rows as they come (design §7).
+    #[serde(default)]
+    pub split: Option<SplitPlan>,
+}
+
+/// How a split job crosses machines: the node runtimes running its partition leases push
+/// the rows of `tables` to the home node, which merges them in table order for its steps.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SplitPlan {
+    /// The node runtime running the steps that are not per-row.
+    pub home: String,
+    /// Its data port, where the leases push their rows.
+    pub home_addr: String,
+    /// The listed per-row nodes: they run in the partition leases, not on the home node.
+    pub producers: BTreeSet<String>,
+    /// The tables whose listed columns the partition leases compute.
+    pub tables: BTreeSet<String>,
+    /// The partition leases, each one ordered stream of rows into the home node.
+    pub ranges: Vec<fg_core::PartitionRange>,
+}
+
+impl JobPlan {
+    /// What a partition lease of a split job runs: its per-row nodes only.
+    pub fn producer_part(&self) -> Option<JobPlan> {
+        let split = self.split.as_ref()?;
+        let mut part = self.clone();
+        part.listed = split.producers.clone();
+        Some(part)
+    }
 }
 
 /// Fixed number of `by=` buckets: changing `count` moves buckets, never their keys.
