@@ -573,6 +573,17 @@ impl TableStage {
                 }
             }
         }
+        // The batch is pending while its misses run.
+        ctx.control.progress(
+            &ctx.job_id,
+            &c.op.name,
+            Progress {
+                rows_in: n as u64,
+                done: 0,
+                cached: own_hits + cache_hits,
+                failed: 0,
+            },
+        );
         if !misses.is_empty() {
             let mut req_input = take_rows(&input, &misses)?;
             if in_loop.is_some() {
@@ -806,9 +817,9 @@ impl TableStage {
             &ctx.job_id,
             &c.op.name,
             Progress {
-                rows_in: n as u64,
+                rows_in: 0,
                 done: computed_ok,
-                cached: own_hits + cache_hits,
+                cached: 0,
                 failed: errors_n,
             },
         );

@@ -9,10 +9,11 @@ use arrow_ipc::writer::StreamWriter;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress};
+use fg_system::CallEvent;
 use futures::StreamExt;
 
 use super::yields::{INDEX, Owner, rows_from_entries};
-use super::{report_errors, report_logs};
+use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Sender};
 use crate::runtime::Ctx;
@@ -138,6 +139,7 @@ impl SourceStage {
             cursor: None,
             base: Some(self.key_base),
         };
+        let started = fg_catalog_now();
         ctx.control
             .record_call(record(CallStatus::Running, 0, None))
             .await?;
@@ -186,7 +188,18 @@ impl SourceStage {
                     .collect();
                 let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(&call_id))?;
                 let batch = drop_key(batch)?;
-                produced += batch.num_rows() as u64;
+                let n = batch.num_rows() as u64;
+                produced += n;
+                ctx.control.progress(
+                    &ctx.job_id,
+                    &self.op.name,
+                    Progress {
+                        rows_in: n,
+                        done: n,
+                        cached: 0,
+                        failed: 0,
+                    },
+                );
                 ctx.sink(&self.table)
                     .write(Write::Upsert(batch.clone()))
                     .await?;
@@ -225,19 +238,27 @@ impl SourceStage {
         } else {
             CallStatus::Succeeded
         };
+        ctx.system.call(CallEvent {
+            id: call_id.clone(),
+            job: ctx.job_id.clone(),
+            op: self.op.name.clone(),
+            op_key: self.op.op_key.to_hex(),
+            call_key: Some(self.call_key.to_hex()),
+            partition: 0,
+            worker: "default".into(),
+            attempt,
+            started,
+            finished: Some(fg_catalog_now()),
+            status: status.as_str().into(),
+            rows_in: 0,
+            rows_out: produced,
+            rows_cached: 0,
+            cursor: None,
+            gpu_seconds: 0.0,
+        });
         ctx.control
             .record_call(record(status, produced, result_blob))
             .await?;
-        ctx.control.progress(
-            &ctx.job_id,
-            &self.op.name,
-            Progress {
-                rows_in: produced,
-                done: produced,
-                cached: 0,
-                failed: 0,
-            },
-        );
         Ok(())
     }
 }

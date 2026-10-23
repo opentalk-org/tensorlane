@@ -164,6 +164,13 @@ def test_ops_and_recipes_are_recorded(p):
     assert calls == [{"op": "double", "status": "succeeded", "rows_in": 1}]
 
 
+def test_a_source_is_one_call(p):
+    src = p.table("src", fg.op(numbers)(n=5))
+    j = p.run(src).wait()
+    calls = rows(p, "SELECT op, status, rows_out FROM fg.calls WHERE job = ?", [j.id])
+    assert calls == [{"op": "numbers", "status": "succeeded", "rows_out": 5}]
+
+
 def test_changing_a_recipe_hides_stale_cells(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
@@ -276,6 +283,40 @@ def test_progress_reports_per_op(p):
     pr = progress(j)["double"]
     assert (pr["rows_in"], pr["done"], pr["cached"], pr["pending"], pr["failed"]) == (4, 4, 0, 0, 0)
     assert json.loads(p._runtime.progress(j.id))
+
+
+def endless() -> Iterator[dict]:
+    i = 0
+    while True:
+        yield {"id": f"r{i}"}
+        i += 1
+        time.sleep(0.05)
+
+
+def test_progress_of_a_running_source(p):
+    j = p.run(p.table("src", fg.op(endless)()))
+    deadline = time.monotonic() + 60
+    while not progress(j).get("endless", {}).get("done"):
+        assert time.monotonic() < deadline and j.status in ("queued", "running"), j._error
+        time.sleep(0.05)
+    j.cancel()
+    assert j.wait(30).status == "cancelled"
+
+
+def slow(x: int) -> int:
+    time.sleep(0.05)
+    return x
+
+
+def test_progress_shows_rows_pending_while_they_compute(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(60)])
+    t["y"] = fg.op(slow)(t.x)
+    j = p.run(t.y)
+    deadline = time.monotonic() + 60
+    while not progress(j).get("slow", {}).get("pending"):
+        assert time.monotonic() < deadline and j.status in ("queued", "running"), j.status
+        time.sleep(0.02)
+    assert progress(j.wait())["slow"]["done"] == 60
 
 
 def six_rows(rows: Iterable[dict]) -> Iterator[dict]:
