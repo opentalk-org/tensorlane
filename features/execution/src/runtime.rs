@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use arrow::array::RecordBatch;
 use fg_core::{Config, Error, Result};
 use fg_graph::{GraphIndex, InputKind};
-use fg_protocol::{ControlPlane, JobPlan, NodeKind, Shape, TableSource};
+use fg_protocol::{ControlPlane, JobPlan, NodeKind, NodeSpec, Shape, TableSource};
 use fg_sql::SqlEngine;
 use fg_system::SystemWriter;
 use fg_tables::Tables;
@@ -365,7 +365,7 @@ impl NodeRuntime {
                 };
                 let (tx, rx) = edge(kind, &self.memory);
                 let node = index.node(c)?;
-                let ordered = stream::stream_args(node).iter().any(|a| &a.table == t);
+                let ordered = wiring.reads_in_order(&index, node, t);
                 let tx = if ordered { tx.into_ordered() } else { tx };
                 table_out.entry(t.clone()).or_default().push(table::Reader {
                     out: tx,
@@ -680,6 +680,22 @@ struct Wiring {
 }
 
 impl Wiring {
+    /// Whether `node` gets `t`'s rows in table order: it reads `t` as a stream, or it is a
+    /// row-local view whose own rows a listed node reads in order.
+    fn reads_in_order(&self, index: &GraphIndex<'_>, node: &NodeSpec, t: &str) -> bool {
+        if stream::stream_args(node).iter().any(|a| a.table == t) {
+            return true;
+        }
+        let (NodeKind::View { .. }, Some(out)) = (&node.kind, index.table_of(&node.id)) else {
+            return false;
+        };
+        self.consumers.get(out).is_some_and(|cs| {
+            cs.iter()
+                .filter_map(|c| index.node(c).ok())
+                .any(|c| self.reads_in_order(index, c, out))
+        })
+    }
+
     fn new(index: &GraphIndex<'_>, plan: &JobPlan) -> Result<Wiring> {
         let mut w = Wiring {
             tables: BTreeSet::new(),

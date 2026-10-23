@@ -8,8 +8,9 @@
 //! 4. When the last of them is dropped, the receiver sends `Release { offset }` and the
 //!    sender's `Arena::release` makes the region reusable. (A buffer named as a `Ref` is
 //!    lent instead: the sender holds it until the receiver's `Unref`.) Regions are reused in
-//!    allocation order (a ring), so pages are touched once and steady-state batches cost
-//!    one memory copy and no page faults.
+//!    allocation order (a ring) that wraps to the start as soon as the start is free, so
+//!    the pages touched stay near the bytes in flight and steady-state batches cost one
+//!    memory copy and no page faults.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
@@ -92,10 +93,12 @@ impl Arena {
             (Some(&(head, _, _)), Some(&(o, l, _))) => {
                 let tail = o + l;
                 if tail >= head {
-                    if self.len - tail >= want {
-                        Some(tail)
-                    } else if head >= want {
+                    // Wrap as soon as the start is free: the pages in use stay near the bytes
+                    // in flight, and a worker's `memory=` counts the pages it touched.
+                    if head >= want {
                         Some(0)
+                    } else if self.len - tail >= want {
+                        Some(tail)
                     } else {
                         None
                     }
@@ -328,6 +331,23 @@ mod tests {
             Some(0),
             "both released: from the start"
         );
+    }
+
+    #[test]
+    fn a_steady_stream_touches_only_the_pages_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arena::create(dir.path()).unwrap();
+        let mut live = std::collections::VecDeque::new();
+        let mut highest = 0;
+        for _ in 0..2000 {
+            let off = a.reserve(1 << 20).unwrap();
+            highest = highest.max(off + (1 << 20));
+            live.push_back(off);
+            if live.len() > 2 {
+                a.release(live.pop_front().unwrap());
+            }
+        }
+        assert!(highest <= 4 << 20, "{highest} bytes of the arena touched");
     }
 
     #[test]
