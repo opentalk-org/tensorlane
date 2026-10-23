@@ -25,7 +25,6 @@ serde_json.workspace = true
 anyhow.workspace = true
 arrow.workspace = true
 clap.workspace = true
-datafusion.workspace = true
 futures.workspace = true
 tokio.workspace = true
 
