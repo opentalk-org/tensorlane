@@ -545,6 +545,7 @@ Use `refresh=[op]` or change an argument.
 | You want | Control |
 | --- | --- |
 | Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it |
+| Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
 | Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
@@ -660,6 +661,17 @@ changes only how v1 is laid out across machines, never what a user sees.
     waiting for upload are bounded, so a slow object store blocks the producer; the disk
     cache evicts committed blobs. Storage of stored outputs is not bounded: it is the
     data you asked to keep.
+  - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
+    used first. It holds immutable stored objects only: blobs, and 4 MB blocks of the
+    Lance data, index and deletion files of tables and op caches. Manifests always come
+    from the store, so a read never sees a stale version.
+    - Outputs of ops with `disk_cache=True` stay: the files a node commits are written
+      through, and the files it reads from the store or a peer are read through. The data
+      files kept are those holding the op's columns or the rows' `_id`.
+    - Everything else passes through: a blob a node writes waits on local disk for its
+      upload and goes once no job of the project runs there; it is evicted first.
+    - `store=False` outputs are never committed, so never cached.
+    - Lance reads a local-directory store directly, so test mode caches blobs only.
   - **Order.** Workers finish out of order; results are committed as they finish, with
     their position stored. Only ordered readers sort, at delivery, through a reorder
     buffer that spills to disk.

@@ -1144,6 +1144,146 @@ def s3_store(monkeypatch):
     server.stop()
 
 
+class StoreProxy:
+    """An HTTP proxy in front of the S3 server that counts the bytes of each GET by path."""
+
+    def __init__(self, upstream: str):
+        import http.client
+        import http.server
+        import threading
+        import urllib.parse
+
+        self.reads: list[tuple[str, int]] = []
+        target = urllib.parse.urlsplit(upstream)
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _forward(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
+                headers = {k: v for k, v in self.headers.items() if k.lower() != "connection"}
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                if self.command == "GET":
+                    proxy.reads.append((urllib.parse.urlsplit(self.path).path, len(data)))
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                length = resp.getheader("Content-Length") if self.command == "HEAD" else None
+                self.send_header("Content-Length", length or str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                conn.close()
+
+            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = _forward
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def data_bytes(self, since: int = 0) -> int:
+        """Bytes read of the data, index and deletion files of tables and op caches
+        (manifests are never cached)."""
+        pattern = r"/(tables|cache)/[^/]+\.lance/(data|_indices|_deletions)/"
+        return sum(n for path, n in self.reads[since:] if re.search(pattern, path))
+
+    def close(self):
+        self.server.shutdown()
+
+
+DISK_CACHE_OPS = """
+import pathlib, tempfile
+from typing import Iterable
+
+def encode(x: int) -> list[float]:
+    return [float(x)] * 4096
+
+def train(rows: Iterable[list[float]]) -> pathlib.Path:
+    f = pathlib.Path(tempfile.mkdtemp()) / "weights.bin"
+    f.write_bytes(bytes(range(256)) * 4096)
+    return f
+
+def finetune(rows: Iterable[list[float]], weights: pathlib.Path) -> int:
+    return sum(len(r) for r in rows) + len(weights.read_bytes())
+"""
+
+
+def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
+    tmp_path, monkeypatch, module, s3_store
+):
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        node = c.node("a", ["a"], AWS_ENDPOINT_URL=proxy.url, FG_LOG="fg_workers=info")
+        m = module(DISK_CACHE_OPS)
+        p = c.project(monkeypatch)
+        t = p.table("clips", [{"id": str(i), "x": i} for i in range(40)])
+        encode = fg.op(m.encode, disk_cache=True)
+        train = fg.op(m.train, disk_cache=True)
+        t["latents"] = encode(t.x)
+        weights = train(t.latents)
+        p.worker("w", ops=[encode, train, fg.op(m.finetune)])
+        job = p.run(t.latents, weights).wait(120)
+        assert job.status == "succeeded", job._error
+        assert proxy.data_bytes() > 0, "the first job reads the table it computes over"
+
+        before, lines = len(proxy.reads), len(node.lines)
+        tuned = fg.op(m.finetune)(t.latents, weights=weights)
+        job = p.run(tuned).wait(120)
+        assert job.status == "succeeded", job._error
+        assert p.get(tuned) == 40 * 4096 + 256 * 4096
+        assert proxy.data_bytes(before) == 0, "\n".join(f"{n} {p}" for p, n in proxy.reads[before:] if n)
+        # The weights come from the disk cache; only the client's code for the job is fetched.
+        fetched = [ln for ln in node.lines[lines:] if "blob from the object store" in ln]
+        assert not [ln for ln in fetched if p.get(weights).name in ln], fetched
+    finally:
+        c.close()
+        proxy.close()
+
+
+def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monkeypatch, module, s3_store):
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        c.node("a", ["a"])
+        m = module(
+            """
+            import pathlib, tempfile
+
+            def dump(x: int, tag: int) -> pathlib.Path:
+                f = pathlib.Path(tempfile.mkdtemp()) / "out.bin"
+                f.write_bytes(bytes([tag, x]) * 50_000)
+                return f
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("clips", [{"id": str(i), "x": i} for i in range(10)])
+        once, kept = fg.op(m.dump, name="once"), fg.op(m.dump, name="kept", disk_cache=True)
+        t["a"], t["b"] = once(t.x, tag=1), kept(t.x, tag=2)
+        p.worker("w", ops=[once, kept])
+        job = p.run(t.a, t.b).wait(120)
+        assert job.status == "succeeded", job._error
+        stored = rows(p, "SELECT a, b FROM clips")
+        a = {r["a"] for r in stored}
+        b = {r["b"] for r in stored}
+        assert len(a) == len(b) == 10
+
+        def cached():
+            return {f.name for f in tmp_path.glob("node-a-*/**/blobs/*") if f.is_file()}
+
+        wait_for(lambda: not (cached() & a), what="the blobs of once to leave the node")
+        assert b <= cached(), "disk_cache=True keeps its blobs"
+    finally:
+        c.close()
+
+
 def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
     tmp_path, monkeypatch, module, counter, s3_store
 ):
@@ -1171,7 +1311,8 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
         )
         p = c.project(monkeypatch)
         t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
-        make, size = fg.op(m.make), fg.op(m.size)
+        # make keeps its blobs on its machine, where the peer fetches them.
+        make, size = fg.op(m.make, disk_cache=True), fg.op(m.size)
         t["f"] = make(t.x)
         t["n"] = size(t.f)
         p.worker("wa", ops=[make], hosts="a")
