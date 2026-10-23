@@ -52,6 +52,10 @@ def _dies_with_us():
 
 
 MACHINE_HEADROOM_MB = 3000
+# Each machine's node limit (`fg node --memory`): room for a few workers of the default
+# memory="4GB" of which tests use a fraction. Without cgroups (FG_NO_CGROUP) it is only
+# admission accounting.
+MACHINE_MEMORY = "6GB"
 
 
 def available_memory_mb() -> int:
@@ -561,7 +565,7 @@ class Sim:
 
     def start_node(self, m: Machine, **env: str) -> Proc:
         n = m.start(
-            [str(FG), "node", "--connect", f"fg://coord:{COORD_PORT}"],
+            [str(FG), "node", "--connect", f"fg://coord:{COORD_PORT}", "--memory", MACHINE_MEMORY],
             self._env(
                 m,
                 FG_CA=str(self.ca),
