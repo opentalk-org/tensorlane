@@ -168,8 +168,9 @@ class Project:
         rank 0 replies. idle: stop after this long without a call ("90s", "10m", "2h"),
         freeing its processes; None never stops on idle. Placement only, in no key.
         Errors here: an op that is not a class; batch, by, stream, store=False or
-        concurrency > 1 on it; a public `stop`, `__enter__` or `__exit__` on the class; a
-        malformed idle; a name already used by a table that is not an actor's call log."""
+        concurrency > 1 on it; a public generator method; a public `stop`, `__enter__` or
+        `__exit__` on the class; a malformed idle; a name already used by a table that is
+        not an actor's call log."""
 
 
 # ── refs ────────────────────────────────────────────────────────────────────────

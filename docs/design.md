@@ -557,9 +557,9 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   answered.
 
 **Durability window and resend.**
-- The calls since the last commit are the durability window. The client keeps each of them
-  (method and argument hashes) until the node reports its row committed. That buffer is
-  bounded like a commit (64 MB); when it is full, the next method call blocks.
+- The calls since the last commit are the durability window. The client keeps each call
+  (method and arguments, blobs as hashes) until the node reports its row committed. Those
+  bytes are bounded like a commit (64 MB); when they are full, the next method call blocks.
 - When a rank, its process or its machine dies, the coordinator starts the actor again (on
   another node if needed). It restores from the last committed checkpoint, catches up
   through the committed log, and reports its committed position. The client resends its
@@ -567,8 +567,9 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   The user sees latency, not an error.
 - A method that raises restarts nothing: the Future re-raises the exception, the row is
   logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
-  `retries=` counts restarts caused by one call (its process died, or it exceeded
-  `timeout=`); after `retries` the call fails its Future and catch-up skips it.
+  `retries=` is the attempts per call: an attempt ends when its process dies or the call
+  exceeds `timeout=`, and the actor restarts. After `retries` attempts the call fails its
+  Future and catch-up skips it.
 - A client that dies leaves the node committing what ran. If the client and the node die
   together, the window is lost; rerunning the script replays the committed calls and
   computes the rest.
@@ -1049,7 +1050,7 @@ WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
 | Use case | How |
 | --- | --- |
 | Step-API LoRA training (Tinker-style) on N machines × 4 GPUs | `lora = fg.op(LoRATrainer, init={"base": BASE, "rank": 32}, resume="state")` on `p.worker("lora", ops=[lora], gpu=1, count=4*N, hosts="gpu")`: one DDP group of 4N ranks, 4 per machine. The client's loop calls `forward_backward(batch)`, `optim_step(lr=)`, `sample(prompts)` and every 100 steps `save()`, which returns a `State`. Each rank takes `batch[RANK::WORLD_SIZE]`; rank 0 replies with the loss. Loss per step is a `SELECT` over the log's `optim_step` rows. A rerun script after a crash gets its logged steps back as hits and trains on from its first new step |
-| RL environment | `env = fg.op(Env, resume="snapshot")`, one actor per environment (`p.actor(f"env-{i}", env)`); an outside agent calls `reset(seed=)` and `step(action)`. Episodes are rows of each log, and a training job reads the logs as unlisted tables at their committed versions |
+| RL environment | `env = fg.op(Env, resume="snapshot")`, one actor per environment and run (`p.actor(f"env-{run}-{i}", env)`, since a log holds one driver's sequence of calls); an outside agent calls `reset(seed=)` and `step(action)`. Episodes are rows of the logs, and a training job reads them, a `UNION ALL` view over the logs, as unlisted tables at their committed versions |
 | Agent tool loop | An LLM agent in the client calls a sandbox actor's tools (`run(cmd)`, `read(path)`). The log is the agent's trajectory. Rerunning the agent with the same tool calls returns the logged results without touching the sandbox; a different call rewinds the sandbox to its last snapshot and runs from there |
 
 **Quality and people.**
