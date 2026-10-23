@@ -556,7 +556,8 @@ impl Coordinator {
             JobOutcome::Failed(e) => ("failed", Some(e.as_str())),
             JobOutcome::Cancelled => ("cancelled", None),
         };
-        self.catalog.set_job_status(job_id, status, err).await
+        self.catalog.set_job_status(job_id, status, err).await?;
+        self.catalog.checkpoint().await
     }
 
     pub fn cancel(&self, job_id: &str) {

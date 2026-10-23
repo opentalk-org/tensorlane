@@ -337,20 +337,19 @@ def test_switching_back_to_a_recipe_after_gc_never_reads_another_recipes_value(p
 
 
 def test_reruns_do_not_store_copies(p):
-    def size():
+    def size(under="tables"):
         return sum(
-            f.stat().st_size
-            for f in (pathlib.Path(p._runtime.store_uri) / "tables").rglob("*")
-            if f.is_file()
+            f.stat().st_size for f in (pathlib.Path(p._runtime.store_uri) / under).rglob("*") if f.is_file()
         )
 
     t = p.table("t", [{"id": f"r{i}", "x": i, "pad": "p" * 200} for i in range(5000)])
     t["y"] = DOUBLE(t.x)
     p.run(t.y).wait()
-    base = size()
+    base, whole = size(), size(".")
     for _ in range(3):
         p.run(t.y).wait()
     assert size() - base < 64 * 1024, "unchanged reruns add at most manifests"
+    assert size(".") - whole < 0.01 * whole, "the catalog grows by job records, not by its log"
     t.append([{"id": "new", "x": -1, "pad": "q"}])
     p.run(t.y).wait()
     assert size() - base < base / 10, "a new row stores the row, not another copy of the table"

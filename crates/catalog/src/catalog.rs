@@ -20,6 +20,7 @@ pub fn now_micros() -> i64 {
 pub struct Catalog {
     pool: AnyPool,
     project: String,
+    sqlite: bool,
 }
 
 fn err(e: sqlx::Error) -> Error {
@@ -57,6 +58,7 @@ impl Catalog {
         let cat = Catalog {
             pool,
             project: project.to_string(),
+            sqlite: url.starts_with("sqlite:"),
         };
         sqlx::query("INSERT INTO projects (name, store, created) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING")
             .bind(project)
@@ -70,6 +72,18 @@ impl Catalog {
 
     pub fn project(&self) -> &str {
         &self.project
+    }
+
+    /// Move SQLite's write-ahead log into the database file and empty it, so the file holds
+    /// each page once instead of every version written since the last checkpoint.
+    pub async fn checkpoint(&self) -> Result<()> {
+        if self.sqlite {
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.pool)
+                .await
+                .map_err(err)?;
+        }
+        Ok(())
     }
 
     /// The next number of a project-wide sequence (`commit`: the one commit sequence).
