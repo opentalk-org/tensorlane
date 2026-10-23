@@ -154,7 +154,9 @@ def test_result_streams_batches(p):
 def test_sql_never_starts_computation(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
-    assert rows(p, "SELECT * FROM t") == [{"_id": "a", "id": "a", "x": 1, "y": None}], "defining a recipe runs nothing"
+    assert rows(p, "SELECT * FROM t") == [{"_id": "a", "id": "a", "x": 1, "y": None}], (
+        "defining a recipe runs nothing"
+    )
     assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
 
 
