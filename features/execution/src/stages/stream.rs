@@ -585,13 +585,18 @@ impl StreamStage {
         self.stored() || self.table.is_none()
     }
 
-    /// Rows of this partition of the output table, in table order.
-    async fn partition_rows(&self, ctx: &Ctx, p: u32, columns: &str) -> Result<Vec<RecordBatch>> {
+    /// Rows of this partition of the output table, in table order, as the query yields them.
+    async fn partition_rows(
+        &self,
+        ctx: &Ctx,
+        p: u32,
+        columns: &str,
+    ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
         let Some(t) = &self.table else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if ctx.tables.latest(t).await?.is_none() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let filter = if self.plan.by.is_some() {
             format!(" WHERE array_element(_pos, 1) = {p}")
@@ -602,20 +607,22 @@ impl StreamStage {
             "SELECT {columns} FROM \"{}\"{filter} ORDER BY _pos",
             t.replace('"', "\"\"")
         );
-        ctx.sql
-            .query(&sql, &Params::None, &Snapshot::default())
-            .await?
-            .try_collect()
-            .await
-            .map_err(Error::sql)
+        Ok(Some(
+            ctx.sql
+                .query(&sql, &Params::None, &Snapshot::default())
+                .await?,
+        ))
     }
 
     async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<()> {
         let Some(out) = out else { return Ok(()) };
-        for b in self
+        let Some(mut rows) = self
             .partition_rows(ctx, p, "*, _pos, _job, _parent, _call, _cursor")
             .await?
-        {
+        else {
+            return Ok(());
+        };
+        while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             out.send(Msg::rows(b, false)).await?;
         }
         Ok(())
@@ -624,10 +631,13 @@ impl StreamStage {
     /// The yields of this partition with their read positions.
     async fn yield_points(&self, ctx: &Ctx, p: u32) -> Result<Vec<YieldPoint>> {
         let mut out = Vec::new();
-        for b in self
+        let Some(mut rows) = self
             .partition_rows(ctx, p, "_pos, \"type\", _cursor")
             .await?
-        {
+        else {
+            return Ok(out);
+        };
+        while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             let pos = crate::util::positions(&b);
             let types = strings(&b, "type");
             let cursors = b.column_by_name("_cursor").cloned();
