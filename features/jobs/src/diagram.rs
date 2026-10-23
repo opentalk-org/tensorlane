@@ -3,6 +3,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StringArray, StructArray};
+use datafusion::arrow::datatypes::Field;
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use fg_catalog::Catalog;
 use fg_core::{Error, Result};
@@ -11,8 +13,8 @@ use fg_protocol::{GraphSpec, Progress};
 use fg_sql::{Params, Snapshot, SqlEngine};
 use futures::TryStreamExt;
 
-/// Columns every row has that the boxes leave out to save width.
-const HIDDEN: &[&str] = &["_pos", "_job", "_call", "_cursor"];
+/// System columns the boxes leave out (`_id` is shown after the user columns).
+const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor"];
 
 fn set_based(sql: &str, live: &BTreeSet<String>) -> bool {
     fg_sql::classify(sql, live).is_ok_and(|s| s.is_set_based())
@@ -80,61 +82,108 @@ pub async fn diagram(
     Ok(fg_graph::render(&d.diagram))
 }
 
-/// Fill each box with its table's columns and first `rows` rows, read as committed. A
-/// table nothing has committed yet keeps the columns its definition names.
+/// Fill each box with its table's columns and first `rows` rows, read as committed: user
+/// columns in definition order, then `_id`. A table nothing has committed yet keeps the
+/// columns its definition names.
 async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
     for b in &mut d.diagram.boxes {
-        let (table, limit) = match d.samples.get(&b.key) {
-            Some(Sample::Rows(t)) => (t, rows),
-            Some(Sample::Columns(t)) => (t, 0),
+        let (table, limit, yields) = match d.samples.get(&b.key) {
+            Some(Sample::Rows { table, yields }) => (table, rows, *yields),
+            Some(Sample::Columns { table }) => (table, 0, false),
             _ => continue,
         };
-        // `*` leaves out `_parent`; tables without one take the plain query.
-        let mut stream = None;
-        for columns in ["_id, _parent, * EXCLUDE (_id)", "*"] {
-            let query = format!("SELECT {columns} FROM \"{table}\" LIMIT {limit}");
-            if let Ok(s) = sql.query(&query, &Params::None, &Snapshot::default()).await {
-                stream = Some(s);
-                break;
-            }
-        }
-        let Some(stream) = stream else {
+        let query = format!("SELECT * FROM \"{table}\" LIMIT {limit}");
+        let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
             continue;
         };
         let schema = stream.schema();
         let Ok(batches) = stream.try_collect::<Vec<_>>().await else {
             continue;
         };
+        let shown = |i: &usize| {
+            let name = schema.field(*i).name();
+            !HIDDEN.contains(&name.as_str())
+                && !name.starts_with('~')
+                && !(yields && name == "type")
+        };
+        let id = schema.index_of("_id").ok();
         let keep: Vec<usize> = (0..schema.fields().len())
-            .filter(|&i| {
-                let name = schema.field(i).name();
-                !HIDDEN.contains(&name.as_str()) && !name.starts_with('~')
-            })
+            .filter(|i| shown(i) && Some(*i) != id)
+            .chain(id)
             .collect();
         b.columns = keep
             .iter()
             .map(|&i| schema.field(i).name().clone())
             .collect();
         b.rows.clear();
-        let options = FormatOptions::default();
         for batch in &batches {
-            let formatters: Vec<_> = keep
+            let columns: Vec<Vec<String>> = keep
                 .iter()
-                .filter_map(|&i| ArrayFormatter::try_new(batch.column(i), &options).ok())
+                .map(|&i| cells(schema.field(i), batch.column(i)))
                 .collect();
             for r in 0..batch.num_rows() {
-                b.rows
-                    .push(formatters.iter().map(|f| f.value(r).to_string()).collect());
-            }
-        }
-        // Rows that are no one's children: their empty `_parent` only takes width.
-        if let Some(i) = b.columns.iter().position(|c| c == "_parent")
-            && b.rows.iter().all(|r| r[i].is_empty())
-        {
-            b.columns.remove(i);
-            for r in &mut b.rows {
-                r.remove(i);
+                b.rows.push(columns.iter().map(|c| c[r].clone()).collect());
             }
         }
     }
+}
+
+/// One column's cells as text: tensors as dtype and shape (`f32[2×4]`), blobs as
+/// `blob:<first 8 hex>`, everything else as Arrow prints it.
+fn cells(field: &Field, column: &ArrayRef) -> Vec<String> {
+    let n = column.len();
+    if let Some(s) = column.as_any().downcast_ref::<StructArray>()
+        && let (Some(shape), Some(dtype)) = (s.column_by_name("shape"), s.column_by_name("dtype"))
+        && s.column_by_name("data").is_some()
+        && let (Some(shape), Some(dtype)) = (
+            shape.as_any().downcast_ref::<ListArray>(),
+            dtype.as_any().downcast_ref::<StringArray>(),
+        )
+    {
+        return (0..n)
+            .map(|r| {
+                if s.is_null(r) {
+                    return String::new();
+                }
+                let dims = shape.value(r);
+                let dims: Vec<String> = dims
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .map(|a| a.values().iter().map(i64::to_string).collect())
+                    .unwrap_or_default();
+                format!("{}[{}]", short_dtype(dtype.value(r)), dims.join("×"))
+            })
+            .collect();
+    }
+    if field.metadata().contains_key("fg.blob")
+        && let Some(hashes) = column.as_any().downcast_ref::<StringArray>()
+    {
+        return (0..n)
+            .map(|r| match hashes.is_null(r) {
+                true => String::new(),
+                false => format!("blob:{}", &hashes.value(r)[..8.min(hashes.value(r).len())]),
+            })
+            .collect();
+    }
+    match ArrayFormatter::try_new(column, &FormatOptions::default()) {
+        Ok(f) => (0..n).map(|r| f.value(r).to_string()).collect(),
+        Err(_) => vec![String::new(); n],
+    }
+}
+
+/// `float32` → `f32`, `torch.bfloat16` → `bf16`, `int64` → `i64`, `uint8` → `u8`, `bool` as is.
+fn short_dtype(dtype: &str) -> String {
+    let d = dtype.trim_start_matches("torch.");
+    for (long, short) in [
+        ("bfloat", "bf"),
+        ("float", "f"),
+        ("uint", "u"),
+        ("int", "i"),
+        ("complex", "c"),
+    ] {
+        if let Some(bits) = d.strip_prefix(long) {
+            return format!("{short}{bits}");
+        }
+    }
+    d.to_string()
 }

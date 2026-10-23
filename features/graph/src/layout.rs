@@ -1,17 +1,23 @@
-//! The box drawing of `fg diagram`: a layered DAG (longest-path layers of at most three
-//! boxes, barycenter ordering, back edges for loops) with orthogonal edges on a character
-//! grid. A pure function of the `Diagram`: the same diagram gives the same bytes.
+//! The box drawing of `fg diagram`: a layered DAG (longest-path layers, barycenter
+//! ordering, back edges for loops) on a fixed grid. Every box is `BOX` columns wide and a
+//! row holds at most `PER_ROW` of them, so no line passes `WIDTH`; a layer with more boxes
+//! continues on the next row. Edges spanning rows run down lanes between and beside the
+//! boxes. A pure function of the `Diagram`: the same diagram gives the same bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Widest box, borders included.
-pub const MAX_BOX: usize = 40;
-const INNER: usize = MAX_BOX - 4;
-const PER_LAYER: usize = 3;
-const GAP: usize = 4;
+/// Columns a diagram fits in.
+pub const WIDTH: usize = 120;
+/// Width of every box, borders included.
+pub const BOX: usize = 36;
+const INNER: usize = BOX - 4;
+/// Gutter between two boxes of a row: room for two lanes.
+const GUTTER: usize = 6;
+const PER_ROW: usize = (WIDTH + GUTTER) / (BOX + GUTTER);
+const SLOT: usize = BOX + GUTTER;
+/// Narrowest column of a box's table; columns that do not fit become a `+k` cell.
+const MIN_COLUMN: usize = 6;
 const MAX_LABEL: usize = 40;
-/// Columns a diagram aims to fit in.
-const WIDTH: usize = 120;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagram {
@@ -58,82 +64,83 @@ fn pad(s: &str, w: usize) -> String {
     format!("{s}{}", " ".repeat(w.saturating_sub(len(s))))
 }
 
-/// Header and rows of a box's table in at most `max` characters: the widest columns
-/// shrink first; columns that still do not fit become one `…` column.
+/// Header and rows of a box's table in `max` characters: as many columns as fit at
+/// `MIN_COLUMN` each, then a `+k` cell for the `k` that do not. Spare width goes to the
+/// columns whose values are wider, left to right.
 fn table_lines(columns: &[String], rows: &[Vec<String>], max: usize) -> Vec<String> {
-    if columns.is_empty() {
+    const SEP: usize = 3;
+    let all = columns.len();
+    if all == 0 {
         return vec![];
     }
-    const SEP: usize = 3;
-    const MIN: usize = 2;
-    let all = columns.len();
+    let more = |n: usize| {
+        if n < all {
+            SEP + len(&format!("+{}", all - n))
+        } else {
+            0
+        }
+    };
     let mut n = all;
-    while n > 1 && MIN * n + SEP * (n - 1) + if n < all { SEP + 1 } else { 0 } > max {
+    while n > 1 && MIN_COLUMN * n + SEP * (n - 1) + more(n) > max {
         n -= 1;
     }
-    let more = n < all;
-    let budget = max - if more { SEP + 1 } else { 0 };
-    fn cell(r: &[String], i: usize) -> &str {
-        r.get(i).map(String::as_str).unwrap_or("")
-    }
-    let mut w: Vec<usize> = (0..n)
+    let cell = |r: &[String], i: usize| -> String {
+        fit(r.get(i).map(String::as_str).unwrap_or(""), usize::MAX)
+    };
+    let natural: Vec<usize> = (0..n)
         .map(|i| {
             rows.iter()
-                .map(|r| len(&fit(cell(r, i), usize::MAX)))
+                .map(|r| len(&cell(r, i)))
                 .chain([len(&columns[i])])
                 .max()
                 .unwrap_or(0)
-                .max(1)
         })
         .collect();
-    while w.iter().sum::<usize>() + SEP * (n - 1) > budget {
-        let widest = (0..n).max_by_key(|&i| (w[i], usize::MAX - i)).unwrap();
-        if w[widest] <= MIN {
+    let mut w: Vec<usize> = natural.iter().map(|&v| v.min(MIN_COLUMN)).collect();
+    let mut spare = max.saturating_sub(w.iter().sum::<usize>() + SEP * (n - 1) + more(n));
+    while spare > 0 {
+        let Some(i) = (0..n).find(|&i| w[i] < natural[i]) else {
             break;
-        }
-        w[widest] -= 1;
+        };
+        let grow = (natural[i] - w[i]).min(spare);
+        w[i] += grow;
+        spare -= grow;
     }
-    let line = |cells: Vec<&str>| {
+    let line = |cells: Vec<String>| {
         let mut parts: Vec<String> = cells
             .iter()
             .zip(&w)
             .map(|(c, &w)| pad(&fit(c, w), w))
             .collect();
-        if more {
-            parts.push("…".into());
+        if n < all {
+            parts.push(format!("+{}", all - n));
         }
         parts.join(" │ ").trim_end().to_string()
     };
-    let mut out = vec![line(columns[..n].iter().map(String::as_str).collect())];
+    let mut out = vec![line(columns[..n].to_vec())];
     for r in rows {
         out.push(line((0..n).map(|i| cell(r, i)).collect()));
     }
     out
 }
 
-fn box_lines(b: &NodeBox, min_inner: usize) -> Vec<String> {
+fn box_lines(b: &NodeBox) -> Vec<String> {
     let mut content: Vec<String> = std::iter::once(&b.title)
         .chain(&b.notes)
         .map(|s| fit(s, INNER))
         .collect();
     content.extend(table_lines(&b.columns, &b.rows, INNER));
-    let iw = content
-        .iter()
-        .map(|c| len(c))
-        .max()
-        .unwrap_or(0)
-        .max(min_inner)
-        .min(INNER);
-    let mut out = vec![format!("┌{}┐", "─".repeat(iw + 2))];
-    out.extend(content.iter().map(|c| format!("│ {} │", pad(c, iw))));
-    out.push(format!("└{}┘", "─".repeat(iw + 2)));
+    let mut out = vec![format!("┌{}┐", "─".repeat(INNER + 2))];
+    out.extend(content.iter().map(|c| format!("│ {} │", pad(c, INNER))));
+    out.push(format!("└{}┘", "─".repeat(INNER + 2)));
     out
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Node {
     Box(usize),
-    Dummy,
+    /// A lane: where an edge spanning rows passes one row.
+    Lane,
 }
 
 struct Seg {
@@ -183,49 +190,21 @@ fn back_edges(n: usize, edges: &[(usize, usize)]) -> BTreeSet<usize> {
     back
 }
 
-/// Layer of each box: one below its lowest predecessor, or further down when that layer
-/// already holds `PER_LAYER` boxes or no room for it within `WIDTH` columns (edges
-/// passing through a layer take 3 columns each). Also returns the boxes in the order they
-/// were placed.
-fn layers(widths: &[usize], edges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
-    let n = widths.len();
+/// Longest-path layer of each box, and the boxes in topological order (ties by index).
+fn layers(n: usize, edges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
     let mut indegree = vec![0; n];
     let mut out = vec![vec![]; n];
-    let mut preds = vec![vec![]; n];
     for &(a, b) in edges {
         indegree[b] += 1;
         out[a].push(b);
-        preds[b].push(a);
     }
     let mut ready: BTreeSet<usize> = (0..n).filter(|&v| indegree[v] == 0).collect();
     let mut layer = vec![0; n];
-    let mut boxes: Vec<usize> = vec![];
-    let mut used: Vec<usize> = vec![];
     let mut order = vec![];
     while let Some(v) = ready.pop_first() {
-        let mut l = layer[v];
-        loop {
-            if boxes.len() <= l {
-                boxes.resize(l + 1, 0);
-                used.resize(l + 1, 0);
-            }
-            let fits = boxes[l] == 0 || used[l] + GAP + widths[v] <= WIDTH;
-            if boxes[l] < PER_LAYER && fits {
-                break;
-            }
-            l += 1;
-        }
-        boxes[l] += 1;
-        used[l] += widths[v] + if boxes[l] > 1 { GAP } else { 0 };
-        for &p in &preds[v] {
-            for u in &mut used[layer[p] + 1..l] {
-                *u += 3;
-            }
-        }
-        layer[v] = l;
         order.push(v);
         for &w in &out[v] {
-            layer[w] = layer[w].max(l + 1);
+            layer[w] = layer[w].max(layer[v] + 1);
             indegree[w] -= 1;
             if indegree[w] == 0 {
                 ready.insert(w);
@@ -235,28 +214,369 @@ fn layers(widths: &[usize], edges: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>
     (layer, order)
 }
 
-fn crossings(segs: &[Seg], pos: &[usize], layer: &[usize]) -> usize {
-    let mut by_layer: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
-    for s in segs {
-        by_layer
-            .entry(layer[s.from])
-            .or_default()
-            .push((pos[s.from], pos[s.to]));
-    }
-    by_layer
-        .values()
-        .map(|v| {
-            let mut c = 0;
-            for (i, a) in v.iter().enumerate() {
-                for b in &v[i + 1..] {
-                    if (a.0 < b.0 && a.1 > b.1) || (a.0 > b.0 && a.1 < b.1) {
-                        c += 1;
-                    }
+fn crossings(edges: &[(usize, usize)], pos: &[usize], layer: &[usize]) -> usize {
+    let mut c = 0;
+    for (i, a) in edges.iter().enumerate() {
+        for b in &edges[i + 1..] {
+            if layer[a.0] == layer[b.0] && layer[a.1] == layer[b.1] {
+                let (s, t) = (
+                    pos[a.0] as i64 - pos[b.0] as i64,
+                    pos[a.1] as i64 - pos[b.1] as i64,
+                );
+                if s * t < 0 {
+                    c += 1;
                 }
             }
-            c
-        })
-        .sum()
+        }
+    }
+    c
+}
+
+/// The diagram as a box drawing in a ```text fence.
+pub fn render(d: &Diagram) -> String {
+    let n = d.boxes.len();
+    let index: BTreeMap<&str, usize> = d
+        .boxes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.key.as_str(), i))
+        .collect();
+    let resolved: Vec<(usize, usize, &Edge)> = d
+        .edges
+        .iter()
+        .filter_map(|e| Some((*index.get(e.from.as_str())?, *index.get(e.to.as_str())?, e)))
+        .filter(|(a, b, _)| a != b)
+        .collect();
+    let pairs: Vec<(usize, usize)> = resolved.iter().map(|&(a, b, _)| (a, b)).collect();
+    let back = back_edges(n, &pairs);
+    let layout: Vec<(usize, usize)> = pairs
+        .iter()
+        .enumerate()
+        .map(|(i, &(a, b))| if back.contains(&i) { (b, a) } else { (a, b) })
+        .collect();
+    let (box_layer_of, order) = layers(n, &layout);
+
+    // Order within each layer: barycenter sweeps, keeping the fewest crossings.
+    let layer_count = box_layer_of.iter().max().map_or(0, |m| m + 1);
+    let mut by_layer: Vec<Vec<usize>> = vec![vec![]; layer_count];
+    for &v in &order {
+        by_layer[box_layer_of[v]].push(v);
+    }
+    let mut preds = vec![vec![]; n];
+    let mut succs = vec![vec![]; n];
+    for &(a, b) in &layout {
+        succs[a].push(b);
+        preds[b].push(a);
+    }
+    let mut pos = vec![0; n];
+    let set_pos = |layers: &[Vec<usize>], pos: &mut [usize]| {
+        for l in layers {
+            for (i, &v) in l.iter().enumerate() {
+                pos[v] = i;
+            }
+        }
+    };
+    set_pos(&by_layer, &mut pos);
+    let mut best = (crossings(&layout, &pos, &box_layer_of), by_layer.clone());
+    for sweep in 0..8 {
+        let down = sweep % 2 == 0;
+        let ls: Vec<usize> = if down {
+            (1..layer_count).collect()
+        } else {
+            (0..layer_count.saturating_sub(1)).rev().collect()
+        };
+        for l in ls {
+            let nb = if down { &preds } else { &succs };
+            let bary = |v: usize| -> f64 {
+                if nb[v].is_empty() {
+                    pos[v] as f64
+                } else {
+                    nb[v].iter().map(|&u| pos[u] as f64).sum::<f64>() / nb[v].len() as f64
+                }
+            };
+            let mut keyed: Vec<(f64, usize, usize)> =
+                by_layer[l].iter().map(|&v| (bary(v), pos[v], v)).collect();
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+            by_layer[l] = keyed.into_iter().map(|k| k.2).collect();
+            set_pos(&by_layer, &mut pos);
+        }
+        let c = crossings(&layout, &pos, &box_layer_of);
+        if c < best.0 {
+            best = (c, by_layer.clone());
+        }
+    }
+    by_layer = best.1;
+
+    // Rows of at most `PER_ROW` boxes; each box takes the slots nearest its predecessors.
+    let mut rows: Vec<Vec<usize>> = by_layer
+        .iter()
+        .flat_map(|l| l.chunks(PER_ROW).map(<[usize]>::to_vec))
+        .collect();
+    let depth = rows.len();
+    let mut layer = vec![0usize; n];
+    for (r, row) in rows.iter().enumerate() {
+        for &v in row {
+            layer[v] = r;
+        }
+    }
+    let center = |slot: usize| slot * SLOT + BOX / 2;
+    let mut x = vec![0usize; n];
+    for row in &rows {
+        let k = row.len();
+        let want: Vec<Option<usize>> = row
+            .iter()
+            .map(|&v| {
+                let placed: Vec<usize> = preds[v]
+                    .iter()
+                    .filter(|&&u| layer[u] < layer[v])
+                    .map(|&u| x[u] + BOX / 2)
+                    .collect();
+                (!placed.is_empty()).then(|| placed.iter().sum::<usize>() / placed.len())
+            })
+            .collect();
+        let mut best: Option<((usize, usize), Vec<usize>)> = None;
+        for mask in 0u32..(1 << PER_ROW) {
+            if mask.count_ones() as usize != k {
+                continue;
+            }
+            let slots: Vec<usize> = (0..PER_ROW).filter(|s| mask & (1 << s) != 0).collect();
+            let near: usize = slots
+                .iter()
+                .zip(&want)
+                .filter_map(|(&s, w)| w.map(|w| center(s).abs_diff(w)))
+                .sum();
+            let middle = (slots.iter().map(|&s| center(s)).sum::<usize>() / k).abs_diff(WIDTH / 2);
+            if best.as_ref().is_none_or(|(c, _)| (near, middle) < *c) {
+                best = Some(((near, middle), slots));
+            }
+        }
+        if let Some((_, slots)) = best {
+            for (&v, s) in row.iter().zip(slots) {
+                x[v] = s * SLOT;
+            }
+        }
+    }
+
+    // Edges spanning rows: one lane, a column free of boxes in the rows it passes and of
+    // other lanes from its first row to its last.
+    let mut nodes: Vec<Node> = (0..n).map(Node::Box).collect();
+    let mut used: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); depth];
+    let mut overflow = WIDTH;
+    let mut segs: Vec<Seg> = vec![];
+    for (i, &(a, b)) in layout.iter().enumerate() {
+        let (ra, rb) = (layer[a], layer[b]);
+        let mut chain = vec![a];
+        if rb > ra + 1 {
+            let clear = |c: usize| {
+                (ra + 1..rb).all(|r| {
+                    rows[r]
+                        .iter()
+                        .filter(|&&v| matches!(nodes[v], Node::Box(_)))
+                        .all(|&v| c + 1 < x[v] || c > x[v] + BOX)
+                }) && (ra..=rb).all(|r| !used[r].contains(&c))
+            };
+            let target = x[a] + x[b] + BOX;
+            let lane = (0..WIDTH)
+                .filter(|&c| clear(c))
+                .min_by_key(|&c| ((2 * c).abs_diff(target), c))
+                .unwrap_or_else(|| {
+                    overflow += 1;
+                    overflow
+                });
+            for u in &mut used[ra..=rb] {
+                u.insert(lane);
+            }
+            for (r, row) in rows.iter_mut().enumerate().take(rb).skip(ra + 1) {
+                nodes.push(Node::Lane);
+                x.push(lane);
+                layer.push(r);
+                row.push(nodes.len() - 1);
+                chain.push(nodes.len() - 1);
+            }
+        }
+        chain.push(b);
+        let is_back = back.contains(&i);
+        let k = chain.len() - 1;
+        for (j, w) in chain.windows(2).enumerate() {
+            let mut label = vec![];
+            if j == 0 {
+                if is_back {
+                    label.push("loop".to_string());
+                }
+                label.extend(resolved[i].2.label.iter().map(|l| fit(l, MAX_LABEL)));
+            }
+            segs.push(Seg {
+                from: w[0],
+                to: w[1],
+                label,
+                back: is_back,
+                first: j == 0,
+                last: j + 1 == k,
+            });
+        }
+    }
+    let drawn: Vec<Vec<String>> = d.boxes.iter().map(box_lines).collect();
+    let width = |v: usize| match nodes[v] {
+        Node::Box(_) => BOX,
+        Node::Lane => 1,
+    };
+    let box_layer = layer.clone();
+    let center = |x: &[usize], v: usize| x[v] + width(v) / 2;
+
+    // Ports: outgoing edges spread along the bottom border, incoming along the top.
+    let mut src_x = vec![0; segs.len()];
+    let mut dst_x = vec![0; segs.len()];
+    for v in 0..nodes.len() {
+        let w = width(v);
+        let place = |mine: Vec<(usize, usize)>, out: &mut Vec<usize>| {
+            let k = mine.len();
+            let mut mine = mine;
+            mine.sort();
+            for (j, (_, s)) in mine.into_iter().enumerate() {
+                out[s] = match nodes[v] {
+                    Node::Box(_) => x[v] + (j + 1) * w / (k + 1),
+                    Node::Lane => x[v],
+                };
+            }
+        };
+        let mine: Vec<(usize, usize)> = (0..segs.len())
+            .filter(|&s| segs[s].from == v)
+            .map(|s| (center(&x, segs[s].to), s))
+            .collect();
+        place(mine, &mut src_x);
+        let mine: Vec<(usize, usize)> = (0..segs.len())
+            .filter(|&s| segs[s].to == v)
+            .map(|s| (center(&x, segs[s].from), s))
+            .collect();
+        place(mine, &mut dst_x);
+    }
+
+    // Rows: a layer is as tall as its tallest box; below it, a channel where each edge
+    // gets its label rows and one row to turn: labelled edges first, rightmost first.
+    let height = |v: usize| match nodes[v] {
+        Node::Box(i) => drawn[i].len(),
+        Node::Lane => 1,
+    };
+    let mut y = vec![0usize; depth];
+    let mut label_row = vec![0; segs.len()];
+    let mut track = vec![None; segs.len()];
+    let mut channel = vec![0usize; depth];
+    let mut top = 0;
+    for l in 0..depth {
+        y[l] = top;
+        let h = rows[l].iter().map(|&v| height(v)).max().unwrap_or(1);
+        let mine: Vec<usize> = (0..segs.len())
+            .filter(|&s| layer[segs[s].from] == l)
+            .collect();
+        // An edge turning at x turns after any edge arriving at x has left it.
+        let mut before: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        for &a in &mine {
+            for &b in &mine {
+                if a != b && src_x[a] == dst_x[b] {
+                    before.entry(b).or_default().insert(a);
+                }
+            }
+        }
+        let mut done = BTreeSet::new();
+        let mut r = 0;
+        while done.len() < mine.len() {
+            let ready = mine
+                .iter()
+                .filter(|s| !done.contains(*s))
+                .filter(|s| before.get(s).is_none_or(|b| b.is_subset(&done)))
+                .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
+                .or_else(|| {
+                    mine.iter()
+                        .filter(|s| !done.contains(*s))
+                        .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
+                })
+                .copied()
+                .unwrap();
+            done.insert(ready);
+            // An edge turning left has its label after the turn, beside the line into its
+            // target: the lines of the edges left of it would cut it short before.
+            if dst_x[ready] < src_x[ready] {
+                track[ready] = Some(r);
+                label_row[ready] = r + 1;
+                r += 1 + segs[ready].label.len();
+            } else {
+                label_row[ready] = r;
+                r += segs[ready].label.len();
+                if src_x[ready] != dst_x[ready] {
+                    track[ready] = Some(r);
+                    r += 1;
+                }
+            }
+        }
+        channel[l] = h;
+        top += h + if l + 1 < depth { r + 1 } else { 0 };
+    }
+
+    let mut g = Grid::default();
+    for (i, lines) in drawn.iter().enumerate() {
+        for (k, line) in lines.iter().enumerate() {
+            g.text(x[i], y[box_layer[i]] + k, line);
+        }
+    }
+    let mut marks: Vec<(usize, usize, char)> = vec![];
+    let mut labels: Vec<(usize, usize, &str)> = vec![];
+    for (s, seg) in segs.iter().enumerate() {
+        let l = layer[seg.from];
+        let c0 = y[l] + channel[l];
+        let end = y[l + 1] - 1;
+        let start = match nodes[seg.from] {
+            Node::Box(i) => {
+                let border = y[l] + drawn[i].len() - 1;
+                marks.push((src_x[s], border, '┬'));
+                border + 1
+            }
+            Node::Lane => y[l],
+        };
+        let (sx, dx) = (src_x[s], dst_x[s]);
+        match track[s] {
+            Some(t) => {
+                if start == c0 + t {
+                    g.at(sx, start).1 |= U; // turns right below the border
+                } else {
+                    g.line((sx, start), (sx, c0 + t));
+                }
+                g.line((sx, c0 + t), (dx, c0 + t));
+                g.line((dx, c0 + t), (dx, end));
+            }
+            None => g.line((sx, start), (sx, end)),
+        }
+        if seg.back && seg.first {
+            marks.push((sx, start, '^'));
+        }
+        if let Node::Box(_) = nodes[seg.to]
+            && seg.last
+        {
+            marks.push(if seg.back {
+                (dx, end + 1, '┴')
+            } else {
+                (dx, end, 'v')
+            });
+        }
+        let lx = if dx < sx { dx + 2 } else { sx + 2 };
+        for (k, text) in seg.label.iter().enumerate() {
+            labels.push((lx, c0 + label_row[s] + k, text));
+        }
+    }
+    for (mx, my, c) in marks {
+        g.at(mx, my).0 = c;
+    }
+    for (lx, ly, text) in labels {
+        let room = (0..len(text) + 1)
+            .take_while(|&i| g.free(lx + i, ly) && lx + i < WIDTH)
+            .count();
+        let room = if room > len(text) {
+            len(text)
+        } else {
+            room.saturating_sub(1)
+        };
+        g.text(lx, ly, &fit(text, room));
+    }
+    format!("```text\n{}```\n", g.render())
 }
 
 const U: u8 = 1;
@@ -351,343 +671,6 @@ impl Grid {
     }
 }
 
-/// The diagram as a box drawing in a ```text fence.
-pub fn render(d: &Diagram) -> String {
-    let n = d.boxes.len();
-    let index: BTreeMap<&str, usize> = d
-        .boxes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.key.as_str(), i))
-        .collect();
-    let resolved: Vec<(usize, usize, &Edge)> = d
-        .edges
-        .iter()
-        .filter_map(|e| Some((*index.get(e.from.as_str())?, *index.get(e.to.as_str())?, e)))
-        .filter(|(a, b, _)| a != b)
-        .collect();
-    let pairs: Vec<(usize, usize)> = resolved.iter().map(|&(a, b, _)| (a, b)).collect();
-    let back = back_edges(n, &pairs);
-    let layout: Vec<(usize, usize)> = pairs
-        .iter()
-        .enumerate()
-        .map(|(i, &(a, b))| if back.contains(&i) { (b, a) } else { (a, b) })
-        .collect();
-    let natural: Vec<usize> = d.boxes.iter().map(|b| len(&box_lines(b, 0)[0])).collect();
-    let (box_layer, order) = layers(&natural, &layout);
-
-    // Nodes: boxes, then one dummy per layer an edge passes through.
-    let mut nodes: Vec<Node> = (0..n).map(Node::Box).collect();
-    let mut layer = box_layer.clone();
-    let mut segs: Vec<Seg> = vec![];
-    for (i, &(a, b)) in layout.iter().enumerate() {
-        let mut chain = vec![a];
-        for l in layer[a] + 1..layer[b] {
-            nodes.push(Node::Dummy);
-            layer.push(l);
-            chain.push(nodes.len() - 1);
-        }
-        chain.push(b);
-        let is_back = back.contains(&i);
-        let k = chain.len() - 1;
-        for (j, w) in chain.windows(2).enumerate() {
-            let mut label = vec![];
-            if j == 0 {
-                if is_back {
-                    label.push("loop".to_string());
-                }
-                label.extend(resolved[i].2.label.iter().map(|l| fit(l, MAX_LABEL)));
-            }
-            segs.push(Seg {
-                from: w[0],
-                to: w[1],
-                label,
-                back: is_back,
-                first: j == 0,
-                last: j + 1 == k,
-            });
-        }
-    }
-    let depth = layer.iter().max().map_or(0, |m| m + 1);
-    let mut rows: Vec<Vec<usize>> = vec![vec![]; depth];
-    for &v in &order {
-        rows[layer[v]].push(v);
-    }
-    for v in n..nodes.len() {
-        rows[layer[v]].push(v);
-    }
-
-    // Ordering: barycenter sweeps, keeping the order with the fewest crossings.
-    let mut preds = vec![vec![]; nodes.len()];
-    let mut succs = vec![vec![]; nodes.len()];
-    for s in &segs {
-        succs[s.from].push(s.to);
-        preds[s.to].push(s.from);
-    }
-    let mut pos = vec![0; nodes.len()];
-    let set_pos = |rows: &[Vec<usize>], pos: &mut [usize]| {
-        for r in rows {
-            for (i, &v) in r.iter().enumerate() {
-                pos[v] = i;
-            }
-        }
-    };
-    set_pos(&rows, &mut pos);
-    let mut best = (crossings(&segs, &pos, &layer), rows.clone());
-    for sweep in 0..8 {
-        let ls: Vec<usize> = if sweep % 2 == 0 {
-            (1..depth).collect()
-        } else {
-            (0..depth.saturating_sub(1)).rev().collect()
-        };
-        for l in ls {
-            let nb = if sweep % 2 == 0 { &preds } else { &succs };
-            let bary = |v: usize| -> f64 {
-                if nb[v].is_empty() {
-                    pos[v] as f64
-                } else {
-                    nb[v].iter().map(|&u| pos[u] as f64).sum::<f64>() / nb[v].len() as f64
-                }
-            };
-            let mut keyed: Vec<(f64, usize, usize)> =
-                rows[l].iter().map(|&v| (bary(v), pos[v], v)).collect();
-            keyed.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            rows[l] = keyed.into_iter().map(|k| k.2).collect();
-            set_pos(&rows, &mut pos);
-        }
-        let c = crossings(&segs, &pos, &layer);
-        if c < best.0 {
-            best = (c, rows.clone());
-        }
-    }
-    rows = best.1;
-    set_pos(&rows, &mut pos);
-
-    // Widths: a box is wide enough to give each edge its own port.
-    let mut outs = vec![0usize; nodes.len()];
-    let mut ins = vec![0usize; nodes.len()];
-    for s in &segs {
-        outs[s.from] += 1;
-        ins[s.to] += 1;
-    }
-    let drawn: Vec<Vec<String>> = (0..n)
-        .map(|i| box_lines(&d.boxes[i], (2 * outs[i].max(ins[i]) + 3).saturating_sub(4)))
-        .collect();
-    let width = |v: usize| match nodes[v] {
-        Node::Box(i) => len(&drawn[i][0]),
-        Node::Dummy => 1,
-    };
-    // Labels start right of a box's middle; the gap after a box leaves them room.
-    let mut overhang = vec![0usize; nodes.len()];
-    for s in &segs {
-        let w = width(s.from);
-        let longest = s.label.iter().map(|l| len(l)).max().unwrap_or(0);
-        overhang[s.from] = overhang[s.from].max((w / 2 + 3 + longest).saturating_sub(w));
-    }
-    let gap = |a: usize, b: usize| match (nodes[a], nodes[b]) {
-        (Node::Box(_), Node::Box(_)) => GAP.max(overhang[a]),
-        (Node::Box(_), Node::Dummy) => 2.max(overhang[a]),
-        _ => 2,
-    };
-
-    // Placement: each node centered under (or over) its neighbors, pushed right of the
-    // node before it.
-    let mut x = vec![0usize; nodes.len()];
-    for r in &rows {
-        let mut at = 0;
-        for (i, &v) in r.iter().enumerate() {
-            if i > 0 {
-                at += gap(r[i - 1], v);
-            }
-            x[v] = at;
-            at += width(v);
-        }
-    }
-    let center = |x: &[usize], v: usize| x[v] + width(v) / 2;
-    let passes: Vec<(usize, bool)> = (1..depth)
-        .map(|l| (l, true))
-        .chain((0..depth.saturating_sub(1)).rev().map(|l| (l, false)))
-        .chain((1..depth).map(|l| (l, true)))
-        .collect();
-    for (l, down) in passes {
-        let nb = if down { &preds } else { &succs };
-        let mut right = 0usize;
-        for (i, &v) in rows[l].iter().enumerate() {
-            let want = if nb[v].is_empty() {
-                x[v]
-            } else {
-                let c = nb[v].iter().map(|&u| center(&x, u)).sum::<usize>() / nb[v].len();
-                c.saturating_sub(width(v) / 2)
-            };
-            let min = if i == 0 {
-                0
-            } else {
-                right + gap(rows[l][i - 1], v)
-            };
-            x[v] = want.max(min);
-            right = x[v] + width(v);
-        }
-    }
-    let shift = x.iter().copied().min().unwrap_or(0);
-    for v in &mut x {
-        *v -= shift;
-    }
-    // A layer pushed past `WIDTH` moves back left, as far as its own width allows.
-    for r in &rows {
-        let packed: usize = r.iter().map(|&v| width(v)).sum::<usize>()
-            + r.windows(2).map(|w| gap(w[0], w[1])).sum::<usize>();
-        let mut limit = WIDTH.max(packed);
-        for (i, &v) in r.iter().enumerate().rev() {
-            x[v] = x[v].min(limit.saturating_sub(width(v)));
-            if i > 0 {
-                limit = x[v].saturating_sub(gap(r[i - 1], v));
-            }
-        }
-    }
-
-    // Ports: outgoing edges spread along the bottom border, incoming along the top.
-    let mut src_x = vec![0; segs.len()];
-    let mut dst_x = vec![0; segs.len()];
-    for v in 0..nodes.len() {
-        let w = width(v);
-        let place = |mine: Vec<(usize, usize)>, out: &mut Vec<usize>| {
-            let k = mine.len();
-            let mut mine = mine;
-            mine.sort();
-            for (j, (_, s)) in mine.into_iter().enumerate() {
-                out[s] = match nodes[v] {
-                    Node::Box(_) => x[v] + (j + 1) * w / (k + 1),
-                    Node::Dummy => x[v],
-                };
-            }
-        };
-        let mine: Vec<(usize, usize)> = (0..segs.len())
-            .filter(|&s| segs[s].from == v)
-            .map(|s| (center(&x, segs[s].to), s))
-            .collect();
-        place(mine, &mut src_x);
-        let mine: Vec<(usize, usize)> = (0..segs.len())
-            .filter(|&s| segs[s].to == v)
-            .map(|s| (center(&x, segs[s].from), s))
-            .collect();
-        place(mine, &mut dst_x);
-    }
-
-    // Rows: a layer is as tall as its tallest box; below it, a channel where each edge
-    // gets its label rows and one row to turn: labelled edges first, rightmost first.
-    let height = |v: usize| match nodes[v] {
-        Node::Box(i) => drawn[i].len(),
-        Node::Dummy => 1,
-    };
-    let mut y = vec![0usize; depth];
-    let mut label_row = vec![0; segs.len()];
-    let mut track = vec![None; segs.len()];
-    let mut channel = vec![0usize; depth];
-    let mut top = 0;
-    for l in 0..depth {
-        y[l] = top;
-        let h = rows[l].iter().map(|&v| height(v)).max().unwrap_or(1);
-        let mine: Vec<usize> = (0..segs.len())
-            .filter(|&s| layer[segs[s].from] == l)
-            .collect();
-        // An edge turning at x turns after any edge arriving at x has left it.
-        let mut before: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-        for &a in &mine {
-            for &b in &mine {
-                if a != b && src_x[a] == dst_x[b] {
-                    before.entry(b).or_default().insert(a);
-                }
-            }
-        }
-        let mut done = BTreeSet::new();
-        let mut r = 0;
-        while done.len() < mine.len() {
-            let ready = mine
-                .iter()
-                .filter(|s| !done.contains(*s))
-                .filter(|s| before.get(s).is_none_or(|b| b.is_subset(&done)))
-                .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
-                .or_else(|| {
-                    mine.iter()
-                        .filter(|s| !done.contains(*s))
-                        .max_by_key(|&&s| (!segs[s].label.is_empty(), src_x[s], usize::MAX - s))
-                })
-                .copied()
-                .unwrap();
-            done.insert(ready);
-            label_row[ready] = r;
-            r += segs[ready].label.len();
-            if src_x[ready] != dst_x[ready] {
-                track[ready] = Some(r);
-                r += 1;
-            }
-        }
-        channel[l] = h;
-        top += h + if l + 1 < depth { r + 1 } else { 0 };
-    }
-
-    let mut g = Grid::default();
-    for (i, lines) in drawn.iter().enumerate() {
-        for (k, line) in lines.iter().enumerate() {
-            g.text(x[i], y[box_layer[i]] + k, line);
-        }
-    }
-    let mut marks: Vec<(usize, usize, char)> = vec![];
-    let mut labels: Vec<(usize, usize, &str)> = vec![];
-    for (s, seg) in segs.iter().enumerate() {
-        let l = layer[seg.from];
-        let c0 = y[l] + channel[l];
-        let end = y[l + 1] - 1;
-        let start = match nodes[seg.from] {
-            Node::Box(i) => {
-                let border = y[l] + drawn[i].len() - 1;
-                marks.push((src_x[s], border, '┬'));
-                border + 1
-            }
-            Node::Dummy => y[l],
-        };
-        let (sx, dx) = (src_x[s], dst_x[s]);
-        match track[s] {
-            Some(t) => {
-                g.line((sx, start), (sx, c0 + t));
-                g.line((sx, c0 + t), (dx, c0 + t));
-                g.line((dx, c0 + t), (dx, end));
-            }
-            None => g.line((sx, start), (sx, end)),
-        }
-        if seg.back && seg.first {
-            marks.push((sx, start, '^'));
-        }
-        if let Node::Box(_) = nodes[seg.to]
-            && seg.last
-        {
-            marks.push(if seg.back {
-                (dx, end + 1, '┴')
-            } else {
-                (dx, end, 'v')
-            });
-        }
-        for (k, text) in seg.label.iter().enumerate() {
-            labels.push((sx + 2, c0 + label_row[s] + k, text));
-        }
-    }
-    for (mx, my, c) in marks {
-        g.at(mx, my).0 = c;
-    }
-    for (lx, ly, text) in labels {
-        let room = (0..len(text) + 1)
-            .take_while(|&i| g.free(lx + i, ly) && lx + i < WIDTH)
-            .count();
-        let room = if room > len(text) {
-            len(text)
-        } else {
-            room.saturating_sub(1)
-        };
-        g.text(lx, ly, &fit(text, room));
-    }
-    format!("```text\n{}```\n", g.render())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,10 +695,10 @@ mod tests {
 
     fn shapes() -> BTreeMap<&'static str, Diagram> {
         let docs = || {
-            let mut d = b("docs", &["_id", "text"]);
+            let mut d = b("docs", &["text", "_id"]);
             d.rows = vec![
-                vec!["a".into(), "one two".into()],
-                vec!["b".into(), "three".into()],
+                vec!["one two".into(), "a".into()],
+                vec!["three".into(), "b".into()],
             ];
             d
         };
@@ -725,8 +708,8 @@ mod tests {
             Diagram {
                 boxes: vec![
                     docs(),
-                    b("words", &["_id", "_parent", "w"]),
-                    b("counts", &["_id", "n"]),
+                    b("words", &["w", "_id"]),
+                    b("counts", &["n", "_id"]),
                 ],
                 edges: vec![
                     e("docs", "words", &["1→N (yield)", "split(text)"]),
@@ -741,7 +724,7 @@ mod tests {
                 edges: vec![
                     e("docs", "a", &["1→N (yield)", "f(text)"]),
                     e("docs", "b", &["SQL"]),
-                    e("docs", "c", &["N→1 (Iterable in, return)", "total(docs)"]),
+                    e("docs", "c", &["N→1 (return)", "total(docs)"]),
                 ],
             },
         );
@@ -774,13 +757,9 @@ mod tests {
                     e(
                         "policies",
                         "episodes",
-                        &["1→N, stream read in full", "play(players)"],
+                        &["1→N (yield) + stream in", "play(players)"],
                     ),
-                    e(
-                        "episodes",
-                        "train",
-                        &["N→M (Iterable in, yield)", "learn(episodes)"],
-                    ),
+                    e("episodes", "train", &["N→M (yield)", "learn(episodes)"]),
                     e("train", "policies", &[".of(Policy)"]),
                 ],
             },
@@ -795,6 +774,7 @@ mod tests {
         for (name, d) in shapes() {
             got.push_str(&format!("{name}\n{}", render(&d)));
         }
+        assert!(got.lines().all(|l| len(l) <= WIDTH));
         if std::env::var_os("FG_BLESS").is_some() {
             std::fs::write(
                 concat!(env!("CARGO_MANIFEST_DIR"), "/src/layout_golden.txt"),
@@ -819,7 +799,7 @@ mod tests {
         }
         let out = render(&wide);
         assert_eq!(out, render(&wide));
-        assert!(out.lines().all(|l| len(l) <= 120), "{out}");
+        assert!(out.lines().all(|l| len(l) <= WIDTH), "{out}");
     }
 
     #[test]
@@ -834,17 +814,21 @@ mod tests {
             boxes: vec![docs],
             edges: vec![],
         });
-        assert!(out.lines().all(|l| len(l) <= MAX_BOX), "{out}");
+        assert!(out.lines().all(|l| len(l.trim()) <= BOX), "{out}");
         assert!(out.contains('…'), "{out}");
     }
 
     #[test]
-    fn many_columns_end_in_one_ellipsis_column() {
-        let cols: Vec<String> = (0..30).map(|i| format!("c{i}")).collect();
+    fn columns_that_do_not_fit_become_a_count() {
+        let cols: Vec<String> = (0..30).map(|i| format!("column_{i}")).collect();
         let lines = table_lines(&cols, &[], INNER);
         assert!(
-            len(&lines[0]) <= INNER && lines[0].ends_with('…'),
+            len(&lines[0]) <= INNER && lines[0].ends_with("+27"),
             "{lines:?}"
         );
+        let headers: Vec<&str> = lines[0].split(" │ ").collect();
+        let (count, shown) = headers.split_last().unwrap();
+        assert_eq!(*count, "+27");
+        assert!(shown.iter().all(|h| len(h) >= MIN_COLUMN), "{lines:?}");
     }
 }

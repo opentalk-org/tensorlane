@@ -17,10 +17,16 @@ pub type Counts = BTreeMap<String, (u64, u64)>;
 /// What the caller fills into a box from storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sample {
-    /// Columns and the first rows of a stored table.
-    Rows(String),
+    /// Columns and the first rows of a stored table; `yields`: an op's yields table, whose
+    /// `type` column names the type of each yield.
+    Rows {
+        table: String,
+        yields: bool,
+    },
     /// Columns only: a `store=False` view keeps no rows.
-    Columns(String),
+    Columns {
+        table: String,
+    },
     None,
 }
 
@@ -31,16 +37,31 @@ pub struct Described {
     pub samples: BTreeMap<String, Sample>,
 }
 
-fn shape_label(shape: Shape) -> &'static str {
-    match shape {
+/// A call's shape in the API's terms; `+ .result` when something reads its return value.
+fn shape_label(shape: Shape, result_read: bool) -> String {
+    let base = match shape {
         Shape::Row => "1→1 (return)",
         Shape::Expand => "1→N (yield)",
-        Shape::Source => "source (yield)",
-        Shape::Stream => "N→M (Iterable in, yield)",
-        Shape::Reduce => "N→1 (Iterable in, return)",
-        Shape::RowStream => "1→1, stream read in full",
-        Shape::ExpandStream => "1→N, stream read in full",
-        Shape::Value => "value call (return)",
+        Shape::Source => "0→N (yield)",
+        Shape::Stream => "N→M (yield)",
+        Shape::Reduce => "N→1 (return)",
+        Shape::RowStream => "1→1 (return) + stream in",
+        Shape::ExpandStream => "1→N (yield) + stream in",
+        Shape::Value => "0→1 (return)",
+    };
+    match result_read && shape.yields_rows() {
+        true => format!("{base} + .result"),
+        false => base.to_string(),
+    }
+}
+
+fn external_title(table: &str) -> String {
+    match table.split_once('.') {
+        Some(("fg", _)) => format!("table `{table}`"),
+        Some((format @ ("parquet" | "delta" | "iceberg"), rest)) => {
+            format!("external {format} `{}`", rest.trim_matches('"'))
+        }
+        _ => format!("table `{table}`"),
     }
 }
 
@@ -53,6 +74,11 @@ struct Builder<'a> {
     spec: &'a GraphSpec,
     counts: &'a Counts,
     current: Option<&'a BTreeSet<String>>,
+    set_based: &'a dyn Fn(&str, &BTreeSet<String>) -> bool,
+    /// Calls whose return value something reads (`.result`, `init=`).
+    result_read: BTreeSet<String>,
+    /// Box key → its markers (`store=False`, `by=`, `count=`, `@graph`), the box's second line.
+    markers: BTreeMap<String, Vec<String>>,
     boxes: Vec<NodeBox>,
     by_key: BTreeMap<String, usize>,
     edges: Vec<Edge>,
@@ -87,6 +113,37 @@ impl<'a> Builder<'a> {
 
     fn note(&mut self, key: &str, note: String) {
         self.boxes[self.by_key[key]].notes.push(note);
+    }
+
+    fn mark(&mut self, key: &str, marker: String) {
+        let m = self.markers.entry(key.to_string()).or_default();
+        if !m.contains(&marker) {
+            m.push(marker);
+        }
+    }
+
+    /// The markers an op's options put on the box of its output.
+    fn mark_op(&mut self, key: &str, op: &str) {
+        if let Ok(spec) = self.ix.op(op) {
+            if !spec.options.store {
+                self.mark(key, "store=False".into());
+            }
+            if let Some(by) = &spec.options.by {
+                self.mark(key, format!("by={by}"));
+            }
+        }
+        if let Some(w) = self.worker(op)
+            && w.count > 1
+        {
+            self.mark(key, format!("count={}", w.count));
+        }
+    }
+
+    fn worker(&self, op: &str) -> Option<&'a fg_protocol::WorkerSpec> {
+        self.spec
+            .workers
+            .iter()
+            .find(|w| w.ops.iter().any(|o| o == op))
     }
 
     fn edge(&mut self, from: &str, to: &str, label: Vec<String>) {
@@ -169,99 +226,92 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Where an op runs and what changes how: worker, count, `by=`, `store=False`.
+    /// The worker line: `on <worker>`.
     fn placement(&self, op: &str) -> String {
-        let mut parts = vec![];
-        let worker = self
-            .spec
-            .workers
-            .iter()
-            .find(|w| w.ops.iter().any(|o| o == op));
-        match worker {
-            Some(w) if w.count > 1 => parts.push(format!("on {} ×{}", w.name, w.count)),
-            Some(w) => parts.push(format!("on {}", w.name)),
-            None => parts.push("on default".into()),
-        }
-        if let Ok(spec) = self.ix.op(op) {
-            if let Some(by) = &spec.options.by {
-                parts.push(format!("by={by}"));
-            }
-            if !spec.options.store {
-                parts.push("store=False".into());
-            }
-        }
-        parts.join(" · ")
+        format!(
+            "on {}",
+            self.worker(op).map_or("default", |w| w.name.as_str())
+        )
     }
 
     /// `done N cached M` of a job's op or view, if any.
     fn counted(&self, name: &str) -> Option<String> {
         self.counts
             .get(name)
-            .map(|(done, cached)| format!("done {done} cached {cached}"))
+            .map(|(done, cached)| format!("done {done} · cached {cached}"))
     }
 
     fn tables(&mut self) {
         for t in &self.spec.tables {
             let producer = self.ix.producer(&t.name).map(|n| &n.kind);
+            let rows = Sample::Rows {
+                table: t.name.clone(),
+                yields: false,
+            };
             let (title, sample) = match (&t.source, producer) {
-                (TableSource::Editable, _) => (
-                    format!("editable table `{}`", t.name),
-                    Sample::Rows(t.name.clone()),
+                (TableSource::Editable, _) => (format!("editable table `{}`", t.name), rows),
+                (TableSource::Existing, _) => (format!("table `{}`", t.name), rows),
+                (_, Some(NodeKind::View { store: false, .. })) => (
+                    format!("view (store=False) `{}`", t.name),
+                    Sample::Columns {
+                        table: t.name.clone(),
+                    },
                 ),
-                (TableSource::Existing, _) => (
-                    format!("table `{}` (existing)", t.name),
-                    Sample::Rows(t.name.clone()),
-                ),
-                (_, Some(NodeKind::View { store, .. })) => {
-                    let title = format!("view `{}`", t.name);
-                    if *store {
-                        (title, Sample::Rows(t.name.clone()))
-                    } else {
-                        (
-                            format!("{title} (store=False)"),
-                            Sample::Columns(t.name.clone()),
-                        )
-                    }
+                (_, Some(NodeKind::View { sql, inputs, .. })) => {
+                    let live: BTreeSet<String> = inputs
+                        .iter()
+                        .filter(|i| self.ix.producer(i).is_some())
+                        .cloned()
+                        .collect();
+                    let kind = match (self.set_based)(sql, &live) {
+                        true => "stored view",
+                        false => "view",
+                    };
+                    (format!("{kind} `{}`", t.name), rows)
                 }
                 (_, Some(NodeKind::Call { op, shape, .. })) => {
-                    let stored = self.ix.op(op).is_ok_and(|o| o.options.store);
-                    let title = match (t.named, shape) {
-                        (true, _) => format!("table `{}`", t.name),
-                        (false, Shape::Stream) => format!("streaming call `{op}`"),
-                        (false, Shape::Source) => format!("source `{op}`"),
-                        (false, _) => format!("output of `{op}`"),
-                    };
-                    if stored {
-                        (title, Sample::Rows(t.name.clone()))
+                    let name = if t.named {
+                        t.name.as_str()
                     } else {
-                        (format!("{title} (store=False)"), Sample::None)
-                    }
+                        op.as_str()
+                    };
+                    let kind = match shape {
+                        Shape::Stream | Shape::Source => "streaming call",
+                        _ => "table",
+                    };
+                    let sample = match self.ix.op(op).is_ok_and(|o| o.options.store) {
+                        true => Sample::Rows {
+                            table: t.name.clone(),
+                            yields: true,
+                        },
+                        false => Sample::None,
+                    };
+                    (format!("{kind} `{name}`"), sample)
                 }
                 (_, Some(NodeKind::Of { type_name, .. })) => {
-                    let title = match t.named {
-                        true => format!("table `{}`", t.name),
-                        false => format!("`.of({})`", short_type(type_name)),
+                    let name = match t.named {
+                        true => t.name.clone(),
+                        false => format!(".of({})", short_type(type_name)),
                     };
-                    (title, Sample::Rows(t.name.clone()))
+                    (format!("table `{name}`"), rows)
                 }
-                _ => (format!("table `{}`", t.name), Sample::Rows(t.name.clone())),
+                _ => (format!("table `{}`", t.name), rows),
             };
             let key = match t.named {
                 true => t.name.clone(),
                 false => self.anonymous(title.clone()),
             };
             let key = self.add(key, title, sample);
-            let columns: Vec<String> = std::iter::once("_id".to_string())
-                .chain(
-                    t.columns
-                        .iter()
-                        .filter(|c| c.stored)
-                        .filter(|c| {
-                            self.current
-                                .is_none_or(|r| r.contains(&format!("{}.{}", t.name, c.name)))
-                        })
-                        .map(|c| c.name.clone()),
-                )
+            let columns: Vec<String> = t
+                .columns
+                .iter()
+                .filter(|c| c.stored)
+                .filter(|c| {
+                    self.current
+                        .is_none_or(|r| r.contains(&format!("{}.{}", t.name, c.name)))
+                })
+                .map(|c| c.name.clone())
+                .chain(["_id".to_string()])
                 .collect();
             self.boxes[self.by_key[&key]].columns = columns;
             self.table_box.insert(t.name.clone(), key);
@@ -269,14 +319,11 @@ impl<'a> Builder<'a> {
         for n in &self.spec.nodes {
             if let NodeKind::Call {
                 op,
-                shape: shape @ (Shape::Reduce | Shape::Value),
+                shape: Shape::Reduce | Shape::Value,
                 ..
             } = &n.kind
             {
-                let title = match shape {
-                    Shape::Reduce => format!("value `{op}`"),
-                    _ => format!("value call `{op}`"),
-                };
+                let title = format!("value `{op}`");
                 let key = self.anonymous(title.clone());
                 let key = self.add(key, title, Sample::None);
                 self.value_box.insert(n.id.clone(), key);
@@ -288,10 +335,7 @@ impl<'a> Builder<'a> {
         if let Some(k) = self.table_box.get(table) {
             return k.clone();
         }
-        let title = match table.starts_with("fg.") {
-            true => format!("system table `{table}`"),
-            false => format!("external `{table}`"),
-        };
+        let title = external_title(table);
         let key = self.add(table.to_string(), title, Sample::None);
         self.table_box.insert(table.to_string(), key.clone());
         key
@@ -337,12 +381,12 @@ impl<'a> Builder<'a> {
             },
         };
         let counted = self.counted(op);
-        let mut label = vec![
-            shape_label(*shape).to_string(),
-            call.clone(),
-            placement.clone(),
-        ];
+        let shape_line = shape_label(*shape, self.result_read.contains(&n.id));
+        let mut label = vec![shape_line.clone(), call.clone(), placement.clone()];
         label.extend(counted.clone());
+        if column.is_none() {
+            self.mark_op(&target, op);
+        }
         let mut sources: Vec<String> = vec![];
         if let Some(t) = row_table {
             sources.push(self.input_box(t));
@@ -364,24 +408,18 @@ impl<'a> Builder<'a> {
                 drawn = true;
             }
         }
-        match column {
-            Some(c) => {
-                self.note(&target, format!("{c} = {call}"));
-                if !drawn {
-                    self.note(&target, format!("  {} · {placement}", shape_label(*shape)));
-                    if let Some(c) = counted {
-                        self.note(&target, format!("  {c}"));
-                    }
-                }
+        // A column, or a call with no input drawn as an edge: two lines in its box.
+        let head = match &column {
+            Some(c) => Some(format!("{c} = {call}")),
+            None if !drawn => Some(call.clone()),
+            None => None,
+        };
+        if let Some(head) = head {
+            self.note(&target, head);
+            self.note(&target, format!("  {shape_line} · {placement}"));
+            if let Some(c) = counted {
+                self.note(&target, format!("  {c}"));
             }
-            None if !drawn => {
-                self.note(&target, call.clone());
-                self.note(&target, format!("{} · {placement}", shape_label(*shape)));
-                if let Some(c) = counted {
-                    self.note(&target, c);
-                }
-            }
-            None => {}
         }
         for a in args {
             if let ArgValue::Value { node } = &a.value
@@ -390,7 +428,11 @@ impl<'a> Builder<'a> {
                 self.edge(
                     &from,
                     &target,
-                    vec![format!("{}= (value)", a.param), call.clone()],
+                    vec![
+                        format!("value in ({}=)", a.param),
+                        call.clone(),
+                        placement.clone(),
+                    ],
                 );
             }
         }
@@ -400,36 +442,28 @@ impl<'a> Builder<'a> {
                     self.edge(
                         &from,
                         &target,
-                        vec![format!("init {}=", iv.param), call.clone()],
+                        vec![
+                            format!("value in (init {}=)", iv.param),
+                            call.clone(),
+                            placement.clone(),
+                        ],
                     );
                 }
             }
         }
     }
 
-    fn view(&mut self, n: &NodeSpec, set_based: &dyn Fn(&str, &BTreeSet<String>) -> bool) {
-        let NodeKind::View { sql, inputs, .. } = &n.kind else {
+    fn view(&mut self, n: &NodeSpec) {
+        let NodeKind::View { inputs, .. } = &n.kind else {
             return;
         };
-        let Some(target) = self
-            .ix
-            .table_of(&n.id)
-            .and_then(|t| self.table_box.get(t).cloned())
-        else {
+        let Some(name) = self.ix.table_of(&n.id) else {
             return;
         };
-        let live: BTreeSet<String> = inputs
-            .iter()
-            .filter(|t| self.ix.producer(t).is_some())
-            .cloned()
-            .collect();
-        let kind = match set_based(sql, &live) {
-            true => "SQL, set-based (waits)",
-            false => "SQL, row-local (streams)",
+        let Some(target) = self.table_box.get(name).cloned() else {
+            return;
         };
-        let name = self.ix.table_of(&n.id).unwrap_or_default().to_string();
-        self.note(&target, kind.to_string());
-        if let Some(c) = self.counted(&name) {
+        if let Some(c) = self.counted(name) {
             self.note(&target, c);
         }
         for t in inputs {
@@ -471,11 +505,8 @@ impl<'a> Builder<'a> {
                     .or_else(|| self.ix.column_of(i).map(|(t, _)| t))
                     .and_then(|t| self.table_box.get(t).cloned())
             });
-            let note = format!("in @graph `{name}`");
-            if let Some(t) = target
-                && !self.boxes[self.by_key[&t]].notes.contains(&note)
-            {
-                self.note(&t, note);
+            if let Some(t) = target {
+                self.mark(&t, format!("@graph {name}"));
             }
         }
     }
@@ -495,6 +526,27 @@ pub fn describe(
         spec,
         counts,
         current,
+        set_based,
+        result_read: spec
+            .nodes
+            .iter()
+            .flat_map(|n| match &n.kind {
+                NodeKind::Call { args, .. } => args
+                    .iter()
+                    .filter_map(|a| match &a.value {
+                        ArgValue::Value { node } => Some(node.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => vec![],
+            })
+            .chain(
+                spec.ops
+                    .iter()
+                    .flat_map(|o| o.init_values.iter().map(|v| v.node.clone())),
+            )
+            .collect(),
+        markers: BTreeMap::new(),
         boxes: vec![],
         by_key: BTreeMap::new(),
         edges: vec![],
@@ -507,13 +559,18 @@ pub fn describe(
     for n in &spec.nodes {
         match &n.kind {
             NodeKind::Call { .. } => b.call(n),
-            NodeKind::View { .. } => b.view(n, set_based),
+            NodeKind::View { .. } => b.view(n),
             NodeKind::Of { .. } => b.of(n),
             NodeKind::Graph { .. } => {}
         }
     }
     for n in &spec.nodes {
         b.graph(n);
+    }
+    for bx in &mut b.boxes {
+        if let Some(m) = b.markers.get(&bx.key) {
+            bx.notes.insert(0, m.join(" · "));
+        }
     }
     Ok(Described {
         diagram: Diagram {

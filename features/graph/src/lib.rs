@@ -10,4 +10,4 @@ mod loops;
 
 pub use diagram::{Counts, Described, Sample, describe, merge};
 pub use index::{GraphIndex, Input, InputKind};
-pub use layout::{Diagram, Edge, MAX_BOX, NodeBox, render};
+pub use layout::{Diagram, Edge, NodeBox, WIDTH, render};
