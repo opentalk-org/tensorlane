@@ -130,6 +130,27 @@ pub(crate) fn report_errors(
     }
 }
 
+/// A duplicate `_id` in an op's yields fails the job; `fg.errors` records it first.
+pub(crate) async fn report_duplicate(ctx: &Ctx, op: &str, r: &Result<()>) -> Result<()> {
+    if let Err(Error::Definition(m)) = r
+        && m.contains("duplicate _id")
+    {
+        ctx.system.error(ErrorEvent {
+            job: ctx.job_id.clone(),
+            op: op.to_string(),
+            call: None,
+            row_id: None,
+            attempt: 1,
+            error_type: "DuplicateId".into(),
+            message: m.clone(),
+            traceback: String::new(),
+            time: fg_catalog_now(),
+        });
+        ctx.system.flush().await?;
+    }
+    Ok(())
+}
+
 pub(crate) fn report_logs(ctx: &Ctx, op: &str, worker: &str, logs: &[LogLine]) {
     for l in logs {
         ctx.system.log(LogEvent {

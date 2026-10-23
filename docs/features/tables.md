@@ -25,7 +25,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   reach 50 000 and a quarter of the indexed ones. Smaller tables are scanned.
 - The same `_id` at the same `_pos` is a retry: the later row wins. The same `_id` written by
   the same job at another `_pos` is a duplicate `_id`, an error, whether the two rows are
-  in one commit or in two.
+  in one commit or in two. A source or streaming call that yields one fails its job with
+  a `DuplicateId` row in `fg.errors`.
 
 **Arrays and tensors** (`python/fieldgraph/tables/tensors.py`):
 - A NumPy array or a strided torch tensor is a struct `{data: list<T>, shape: list<int64>,

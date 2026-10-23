@@ -69,6 +69,7 @@ impl SourceStage {
                 self.op.name
             ))),
         };
+        super::report_duplicate(&ctx, &self.op.name, &r).await?;
         ctx.call_finished(&self.node, r.is_ok());
         r
     }

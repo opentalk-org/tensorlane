@@ -2255,7 +2255,10 @@ mod upsert_tests {
         let ds = t.latest("t").await.unwrap().unwrap();
         assert_eq!(ds.count_rows(None).await.unwrap(), 2);
         let err = t
-            .upsert_rows("u", vec![rows(&["r1".into(), "r1".into()], &[1, 2], "job-a")])
+            .upsert_rows(
+                "u",
+                vec![rows(&["r1".into(), "r1".into()], &[1, 2], "job-a")],
+            )
             .await
             .unwrap_err();
         assert!(err.to_string().contains("duplicate _id \"r1\""), "{err}");

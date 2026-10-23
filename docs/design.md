@@ -190,7 +190,8 @@ lines are its `doc`.
   need no id.
 - A SQL node must select a unique `_id`; unions namespace it (`'yt:' || _id`). In SQL, `*`
   means `_id` plus user columns, never the other system columns.
-- A duplicate `_id` is an error.
+- A duplicate `_id` is an error: in literal rows at `p.table`; in an op's output it fails
+  the job, recorded in `fg.errors` (`DuplicateId`).
 
 **Order (`_pos`).** Every table version is an ordered sequence, and a row's position never
 depends on timing, batching or placement:

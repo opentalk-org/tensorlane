@@ -43,9 +43,19 @@ def test_redefining_unchanged_literal_rows_writes_nothing(p):
     assert p._runtime.table_version("t") > v
 
 
+def same_twice(n: int) -> Iterator[dict]:
+    yield {"id": "same", "v": 1}
+    yield {"id": "same", "v": 2}
+
+
 def test_duplicate_ids_are_errors(p):
     with pytest.raises(Exception, match="duplicate"):
         p.table("t", [{"id": "a"}, {"id": "a"}])
+    s = p.table("s", fg.op(same_twice)(n=1))
+    job = p.run(s).wait()
+    assert job.status == "failed"
+    [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert (err["op"], err["error_type"]) == ("same_twice", "DuplicateId") and '"same"' in err["message"]
 
 
 def test_star_is_id_plus_user_columns(p):
