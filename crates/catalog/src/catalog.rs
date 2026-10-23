@@ -910,6 +910,100 @@ fn call_row(r: &AnyRow) -> Result<CallRow> {
 mod tests {
     use super::*;
 
+    /// `(table, column)` of every catalog table, sorted.
+    async fn columns(cat: &Catalog, sql: &'static str) -> Vec<(String, String)> {
+        let rows = sqlx::query(sql).fetch_all(&cat.pool).await.unwrap();
+        let mut out: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.try_get(0).unwrap(), r.try_get(1).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A Postgres server of its own in `dir` (initdb and pg_ctl from PATH), stopped on drop.
+    struct Postgres {
+        dir: std::path::PathBuf,
+        port: u16,
+    }
+
+    /// Run a command quietly; the server pg_ctl starts must not hold our pipes.
+    fn run(cmd: &str, args: &[&str]) -> bool {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    impl Postgres {
+        fn start(dir: &std::path::Path) -> Option<Postgres> {
+            let data = dir.join("pg");
+            let ok = run(
+                "initdb",
+                &["-D", data.to_str()?, "--auth=trust", "-U", "fg"],
+            );
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port();
+            let opts = format!("-h 127.0.0.1 -p {port} -k {}", dir.display());
+            let log = dir.join("pg.log");
+            let started = ok
+                && run(
+                    "pg_ctl",
+                    &[
+                        "-D",
+                        data.to_str()?,
+                        "-o",
+                        &opts,
+                        "-l",
+                        log.to_str()?,
+                        "-w",
+                        "start",
+                    ],
+                );
+            started.then(|| Postgres { dir: data, port })
+        }
+    }
+
+    impl Drop for Postgres {
+        fn drop(&mut self) {
+            run(
+                "pg_ctl",
+                &["-D", self.dir.to_str().unwrap(), "-m", "immediate", "stop"],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_and_sqlite_migrate_to_the_same_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(pg) = Postgres::start(dir.path()) else {
+            eprintln!("SKIPPED: no initdb/pg_ctl on PATH to start a Postgres");
+            return;
+        };
+        let url = format!("postgres://fg@127.0.0.1:{}/postgres", pg.port);
+        let on_pg = Catalog::open(&url, "p", "/s").await.unwrap();
+        let sqlite = format!("sqlite://{}", dir.path().join("c.db").display());
+        let on_sqlite = Catalog::open(&sqlite, "p", "/s").await.unwrap();
+        let pg_columns = columns(
+            &on_pg,
+            "SELECT table_name::text, column_name::text FROM information_schema.columns WHERE table_schema = 'public'",
+        )
+        .await;
+        let sqlite_columns = columns(
+            &on_sqlite,
+            "SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table'",
+        )
+        .await;
+        assert!(!pg_columns.is_empty());
+        assert_eq!(pg_columns, sqlite_columns);
+    }
+
     #[tokio::test]
     async fn content_version_skips_commits_of_excepted_columns() {
         let dir = tempfile::tempdir().unwrap();
