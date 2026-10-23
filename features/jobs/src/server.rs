@@ -237,31 +237,6 @@ fn partitionable(plan: &JobPlan) -> bool {
     })
 }
 
-/// Ops whose calls the job's home node runs (it feeds their streams and commits their
-/// yields): generator calls (sources, N→M, N→1, `by=`, DDP) and per-row calls with a
-/// stream parameter, directly or inside an `@fg.graph`. A `by=` bucket or a DDP rank runs
-/// on its process wherever that is; other such calls run on the home node's processes.
-fn home_calls(plan: &JobPlan) -> std::collections::BTreeSet<String> {
-    use fg_protocol::{NodeKind, Shape};
-    let at_home = |id: &str| {
-        matches!(
-            plan.graph.node(id).map(|n| &n.kind),
-            Some(NodeKind::Call { shape, .. }) if !matches!(shape, Shape::Row | Shape::Expand)
-        )
-    };
-    plan.graph
-        .nodes
-        .iter()
-        .filter_map(|n| match &n.kind {
-            NodeKind::Call { op, .. } if at_home(&n.id) => Some(op.clone()),
-            NodeKind::Graph { name, inner, .. } if inner.iter().any(|i| at_home(i)) => {
-                Some(name.clone())
-            }
-            _ => None,
-        })
-        .collect()
-}
-
 /// What survives a coordinator restart: the jobs not finished yet and the lease generation
 /// counter (`<state dir>/jobs.json`). Everything else lives in the catalogs.
 #[derive(Default, Serialize, Deserialize)]
@@ -1031,7 +1006,14 @@ impl Server {
         homes.sort_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()));
         // Generator calls run on workers of the home node: the least busy node that holds
         // a worker of every generator op is home (with host policies, often the only one).
-        let generators: Vec<String> = home_calls(plan).into_iter().collect();
+        let generators: Vec<&str> = plan
+            .graph
+            .ops
+            .iter()
+            .filter(|o| o.is_generator)
+            .map(|o| o.name.as_str())
+            .collect();
+        let mut first = None;
         for home in homes {
             let placement = self.place(plan, home, &nodes)?;
             let holds = |op: &str| {
@@ -1045,11 +1027,9 @@ impl Server {
             if generators.iter().all(|g| holds(g)) {
                 return Ok((home.clone(), placement));
             }
+            first.get_or_insert((home.clone(), placement));
         }
-        Err(Error::Planning(format!(
-            "no host holds a process of every worker of {generators:?}: calls of these ops \
-             without by= or DDP ranks run on the job's home node"
-        )))
+        Ok(first.expect("at least one node"))
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {

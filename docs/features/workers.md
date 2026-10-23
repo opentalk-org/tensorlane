@@ -76,11 +76,10 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
   have at least `gpu` GPUs and a memory limit of at least `memory`. Its `count` processes are dealt over those
   nodes, home node first.
-- A job whose ops include calls the home node runs (below) goes to a home node holding a
-  process of each of their workers; when no node does, planning fails.
 - No match is a planning error naming the worker: "no host labelled …", "no host with
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
-- The home node is the connected node with the fewest jobs.
+- The home node is the connected node with the fewest jobs, preferring one that holds a
+  process of every worker serving a generator op.
 
 ## Starting and restarting workers
 
