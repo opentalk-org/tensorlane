@@ -120,6 +120,10 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 - **Buffers.** The edges, live logs and reorder buffers of the node's jobs share what is
   left: the node limit less the running workers' `memory=` and the headroom, set again
   whenever a worker starts or stops (`docs/features/execution.md`).
+- **Shared memory.** A worker writes its batches into its connection's arena, and the
+  node reads them there until it is done with them; those pages count against the
+  worker's `memory=`. The arena is half its `memory=` (512 MB without one). A batch that
+  finds it full goes in a one-off segment, which the node copies into its own memory.
 
 
 ## Environments

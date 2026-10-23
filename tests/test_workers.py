@@ -333,6 +333,28 @@ def test_a_secret_resolves_from_the_node_environment(cluster, monkeypatch, modul
     assert rows(p, "SELECT s FROM t")[0]["s"] == "s3cr3t|-"
 
 
+def test_a_fast_source_stays_within_its_memory_limit(cluster, monkeypatch, module):
+    # The node holds a worker's batches in the worker's shared-memory arena until it commits
+    # them; the arena is half of memory=, so 1 GB of rows never pins more than the limit.
+    cluster.node("h1", args=("--memory", "2GB"))
+    m = module("""
+        from typing import Iterator
+        def gen(n: int) -> Iterator[dict]:
+            for i in range(n):
+                yield {"id": str(i), "x": i, "pad": "p" * 1000}
+    """)
+    p = cluster.project(monkeypatch)
+    g = fg.op(m.gen)
+    src = p.table("src", g(n=1_000_000))
+    p.worker("w", ops=[g], memory="400MB")
+    j = p.run(src).wait(600)
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM src") == [
+        {"n": 1_000_000, "d": 1_000_000}
+    ]
+    assert rows(p, "SELECT count(*) AS n FROM fg.workers WHERE name = 'w' AND NOT alive")[0]["n"] == 0
+
+
 def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counter):
     node = cluster.node("h1")
     gate_ops = counted_ops(module, counter.path)
