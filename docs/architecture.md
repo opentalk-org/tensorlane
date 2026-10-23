@@ -568,3 +568,52 @@ p.run(data["train"], run, ckpts.eval)                                           
 
 Development runs and production runs use the same code. `limit=` only cuts the source,
 and everything computed on the sample is reused by the full run.
+
+## 9. An actor call (section 3.11)
+
+The client sends each call straight to the node holding rank 0. The node runs it on every
+rank at once and returns rank 0's reply on the same connection. The call log commits
+behind the calls.
+
+```
+┌───────────────────────────┐   Call: method, args (blobs as hashes)  ┌──────────────────────────┐
+│ client (Python)           ├────────────────────────────────────────>│ node A (rank 0's node)   │
+│ f = t.forward_backward(b) │<────────────────────────────────────────┤ calls run in order,      │
+│ f.result()                │   Reply: rank 0's return value          │ one at a time            │
+│ keeps calls until their   │                                         └──┬────────┬────────┬─────┘
+│ log rows commit           │                                            │ Batch  │ Batch  │ Batch
+└─────────────┬─────────────┘                                            │ (1 row)│ (1 row)│ (1 row)
+              ┆ only when node A is unreachable:                         v        v        v
+              ┆ the coordinator relays Call and Reply                 ┌────────┐┌────────┐┌────────┐
+              v                                                       │ rank 0 ││ rank 1 ││ ...    │
+┌───────────────────────────┐                                         │ Result ││ Result ││        │
+│ coordinator               │                                         │ = Reply││ dropped││        │
+└───────────────────────────┘                                         └────────┘└────────┘└────────┘
+                                         in the background, every ~10 s or 64 MB:
+┌───────────────────────────────────┐    commit of (method, args, reply, _pos)    ┌───────────────┐
+│ table <name>: the call log        │<────────────────────────────────────────────┤ node A        │
+│ readable in SQL; replay and       │                                             └───────────────┘
+│ rewind compare calls with its rows│
+└───────────────────────────────────┘
+```
+
+**Several machines.** A DDP actor of 8 ranks with `gpu=1, count=8` on two 4-GPU machines.
+Node A forwards each call to node B over the node-to-node TCP connection; node B hands it
+to its ranks like any remote `Batch`. Only rank 0's `Result` becomes the `Reply`.
+
+```
+┌────────┐  Call / Reply  ┌──────────────────────────────┐    Batch    ┌──────────────────────────────┐
+│ client ├───────────────>│ node A                       ├────────────>│ node B                       │
+│        │<───────────────┤ ranks 0–3, one per GPU       │   (TCP,     │ ranks 4–7, one per GPU       │
+└────────┘                │ rank 0 replies               │    TLS)     │ Results dropped              │
+                          └──────────────┬───────────────┘             └──────────────────────────────┘
+                                         │ log commits             MASTER_ADDR = node A
+                                         v
+                          ┌──────────────────────────────┐
+                          │ object store: table <name>   │
+                          └──────────────────────────────┘
+```
+
+**After a crash.** The actor restarts from its last committed checkpoint, replays the
+committed calls after it, and reports its committed position. The client resends the calls
+it kept after that position, in order.

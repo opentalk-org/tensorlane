@@ -159,6 +159,18 @@ class Project:
         """Explicitly bring a value to the client (e.g. a final checkpoint). Blobs inside
         are downloaded into the local cache and returned as Paths. A str is a blob hash."""
 
+    def actor(self, name: str, op: "Op", *, idle: str | None = "10m") -> "Actor":
+        """A long-lived instance of a class op, driven by method calls from the client
+        (docs/design.md 3.11). Starts nothing: the first call starts it. Calls run in order;
+        every call and its reply are rows of the table `name` (the call log), so a rerun
+        script gets logged replies back without running them, and a diverging call rewinds.
+        With the op's worker at count=k it is one DDP group: every call runs on all k ranks,
+        rank 0 replies. idle: stop after this long without a call ("90s", "10m", "2h"),
+        freeing its processes; None never stops on idle. Placement only, in no key.
+        Errors here: an op that is not a class; batch, by, stream, store=False or
+        concurrency > 1 on it; a public `stop`, `__enter__` or `__exit__` on the class; a
+        malformed idle; a name already used by a table that is not an actor's call log."""
+
 
 # ── refs ────────────────────────────────────────────────────────────────────────
 
@@ -216,6 +228,27 @@ class Job:
         """Worker stdout/stderr lines, optionally for one op."""
     def pin(self) -> None:
         """Keep this job's outputs and history regardless of retention."""
+
+
+class Actor:
+    """Handle of p.actor. Any public method of the class is called through it."""
+    def __getattr__(self, method: str) -> Callable[..., "Future"]:
+        """t.method(*args, **kwargs) sends the call and returns its Future at once; it
+        blocks only while the handle's bounded queue of unanswered calls is full."""
+    def stop(self) -> None:
+        """Stop the actor after the calls already sent and free its processes; a later
+        call restarts it from its last checkpoint."""
+    def __enter__(self) -> "Actor": ...
+    def __exit__(self, *exc: Any) -> None:
+        """Calls stop()."""
+
+
+class Future:
+    """The reply of one actor call."""
+    def result(self, timeout: float | None = None) -> Any:
+        """Wait for the reply and return it (files as Paths, like p.get). Re-raises the
+        method's exception; raises TimeoutError after `timeout` seconds, leaving the call
+        running."""
 
 
 class Result:

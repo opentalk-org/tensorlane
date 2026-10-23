@@ -76,8 +76,9 @@ with them, not with new features.
 | Group nodes as one input → output | `@fg.graph` | One node; fused when one worker serves it |
 | Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker` CLI | FGP over in-process / shared memory / Unix socket / TCP with TLS (QUIC is not implemented); workers in any language |
 | Run as plain processes, Docker or k3s | `p.worker(env=)` + `fg node --runtime` | One uv lockfile per env, built once per machine from a shared uv cache (section 7) |
-| Client never materializes data | `p.get` is the only explicit exception | Client sends graphs, receives status and query results |
+| Client never materializes data | `p.get` and an actor's `Future.result` are the only explicit exceptions | Client sends graphs, receives status and query results |
 | Libraries of nodes | Python packages exporting ops and graphs | Op keys follow the code and package versions each op uses |
+| Long-lived nodes driven from outside (agents, environments, client-run training loops) | `p.actor`, `Future` | A class instance as a streaming call over its call log (section 3.11) |
 | Credentials | `fg.secret` | Resolved on the worker; never stored or hashed |
 | Shared clusters | `fg token`, `fg node --policy`, `fg store set` | Per-project isolation, host policies (section 6) |
 | Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
@@ -91,10 +92,12 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | Object | Names |
 | --- | --- |
 | `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
-| `Project` | `table`, `view`, `worker`, `run`, `job`, `sql`, `get` |
+| `Project` | `table`, `view`, `worker`, `run`, `job`, `sql`, `get`, `actor` |
 | `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
 | `Column` / `Value` | field access `.field` |
 | `Op` | call, `name` |
+| `Actor` | method calls `t.<method>(…)`, `stop`, `with` |
+| `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
@@ -428,7 +431,8 @@ One rule decides what a listed streaming call does:
 - Defining nodes and workers runs nothing.
 - The client never holds table data. It sends graphs and receives status, logs and `p.sql`
   results, streamed, with blobs as hashes.
-- `p.get` is the explicit way to bring a value (and its files) to the client.
+- `p.get` is the explicit way to bring a value (and its files) to the client; an actor's
+  `Future.result` brings back that call's reply (section 3.11).
 - `limit=N` caps rows from each listed source, for dev runs; what it computes is reused by
   the full run.
 - **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
@@ -472,6 +476,128 @@ same thing.
   predicted.
 - **Rejected when planned:** a node inside a loop that waits for complete input from the
   loop (N→1, `.result`, set-based SQL); it would wait forever.
+
+### 3.11 Actors
+
+Status: designed, not implemented.
+
+An actor is a long-lived instance of a class op, driven by method calls from the client,
+outside the graph: a trainer stepped by the client's own loop, an environment an agent
+steps, the tools an LLM agent calls. Signatures are in the stub (`Project.actor`, `Actor`,
+`Future`).
+
+```python
+lora = fg.op(LoRATrainer, init={"base": BASE, "rank": 32}, resume="state")
+p.worker("lora", ops=[lora], gpu=1, count=8, hosts="gpu")
+
+with p.actor("lora", lora) as t:
+    for step, batch in enumerate(batches):
+        t.forward_backward(batch)                  # a Future; the call queues on the node
+        loss = t.optim_step(lr=1e-4).result()      # waits for this reply only
+        if step % 100 == 0:
+            t.save()                               # returns a State: a checkpoint
+```
+
+**An actor is a streaming call over a table.** It adds no rule:
+- **The call log** is the table `<name>`: one row per call, in call order, with `method`,
+  `args` and `reply` (structs, encoded like a raw yield table's `value`, section 3.3), and
+  `_id` (the call's index), `_pos`, `_job`, `_call`. It commits like any output. SQL reads
+  it, and nodes read it as an unlisted input at its committed version.
+- **The instance** is one streaming call of the op over the log. It reads the call rows in
+  order and runs `getattr(instance, method)(*args, **kwargs)`; the return value is that
+  row's `reply`. Its call key is hash(op key, identity of the log). `count` is in the op key,
+  as for any streaming op without `by=` (rule 5).
+- **Arguments** follow section 3.2: plain values by value, `Path`s by content (uploaded as
+  blobs), a `Table` or `Value` resolved on the worker at its committed version, with that
+  version in the call's hash.
+- **Checkpoints.** `resume=` on the op names an annotated `__init__` parameter, and a reply
+  of that type is a checkpoint. A checkpoint's row commits before its Future resolves. A
+  restart runs `__init__` with the last checkpoint in place of that `init` value, then runs
+  the logged calls after it again (catch-up), as a streaming call restarts at the read
+  positions of its last yield (section 5). Without `resume=`, catch-up starts at the first
+  call, from `init`. Catch-up rebuilds state only; the logged replies stay.
+
+**Replay.** A handle numbers its calls from 0, and call k is compared with log row k by
+hash(method, args):
+
+| Call k | Result |
+| --- | --- |
+| Equal to row k, same op key as the log | Hit: the logged reply returns, nothing runs |
+| Beyond the end of the log | Runs, after catch-up if the instance is not at k |
+| Different from row k | **Rewind**: rows from k on are dropped (a new version of `<name>`; the old one stays readable with `FOR VERSION AS OF`), the instance restores from the last checkpoint before k, catches up to k−1 and runs the call |
+| Any call under a changed op key (code, packages, `init`, `count`) | A rewind at row 0: the log starts over |
+
+A script rerun after a crash therefore fast-forwards through its logged calls and computes
+from its first new one. A fresh instance for the same calls takes a new name.
+
+**One driver.** One handle drives an actor at a time. A call from a second handle while the
+first is connected fails, naming the first handle's client.
+
+**DDP groups.** With the op's worker at `count=k`, the actor is one group of k processes,
+one instance each, created once; ranks get the `torch.distributed` env vars and are placed
+as in section 3.5. A streaming call deals its rows to ranks; an actor sends every call to
+every rank, in the same order. Each rank takes its share of the arguments
+(`batch[RANK::WORLD_SIZE]`) or reads its part of a `Table` argument. Rank 0's return value
+is the reply. A rank that dies restarts the whole group (section 3.5).
+
+**Execute first, log behind.**
+- The client sends `Call` to the node holding rank 0, whose address the coordinator gives
+  when the actor starts. The connection uses the client's project token over TLS, and the
+  project boundary holds as for every message (section 6).
+- The node runs the call at once on every rank (ranks on other machines through their
+  node), and rank 0's reply returns as `Reply` on the same connection. Only a checkpoint
+  reply waits for a commit.
+- A client that cannot reach the node (another network, hosted training) sends `Call` and
+  receives `Reply` through the coordinator, which relays them; large arguments and replies
+  travel as blobs through the store on both paths.
+- The node appends each call with its reply to the log and commits it with its other
+  outputs (section 7: every ~10 s or 64 MB).
+- A method call returns its Future at once, and the node runs calls one at a time in order.
+  A handle has at most 64 unanswered calls; the next method call blocks until one is
+  answered.
+
+**Durability window and resend.**
+- The calls since the last commit are the durability window. The client keeps each of them
+  (method and argument hashes) until the node reports its row committed. That buffer is
+  bounded like a commit (64 MB); when it is full, the next method call blocks.
+- When a rank, its process or its machine dies, the coordinator starts the actor again (on
+  another node if needed). It restores from the last committed checkpoint, catches up
+  through the committed log, and reports its committed position. The client resends its
+  kept calls after that position, in order, and their Futures resolve from the new run.
+  The user sees latency, not an error.
+- A method that raises restarts nothing: the Future re-raises the exception, the row is
+  logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
+  `retries=` counts restarts caused by one call (its process died, or it exceeded
+  `timeout=`); after `retries` the call fails its Future and catch-up skips it.
+- A client that dies leaves the node committing what ran. If the client and the node die
+  together, the window is lost; rerunning the script replays the committed calls and
+  computes the rest.
+
+**Lifecycle.**
+- `p.actor` starts nothing (section 3.9); the first call starts it. It is a job named
+  `<name>` in `fg.jobs`, with one call in `fg.calls` whose `cursor` is the log position; each
+  restart is a new attempt, and output lines go to `fg.logs`. A running actor is a job on
+  its nodes, so the worker idle time (`docs/features/workers.md`) never stops its processes.
+- It stops after `idle` without a call, never with `idle=None`; on `t.stop()`, after the
+  calls already sent; at the end of a `with` block; or on `job.cancel()` of its job, which
+  fails the calls in flight. Stopping ends its job and exits its processes, which frees
+  their GPUs.
+- The next call starts a new job: the instance restores from the last checkpoint and
+  catches up (a continue, section 3.5). Without `resume=`, that catch-up reruns every
+  logged call.
+- `idle` is placement and is in no key.
+- `stop`, `__enter__` and `__exit__` belong to the handle, so a class that defines them is
+  an error at `p.actor`, naming the method. The other errors at `p.actor` are listed in the
+  stub.
+
+**Actor or streaming op.**
+
+| Use | When |
+| --- | --- |
+| A streaming op with the loop inside (sections 3.5, 3.10) | The loop is a function of tables: a trainer over a dataset, players and a trainer in a feedback loop. It is cached as a whole, resumes on the cluster and needs no client |
+| An actor | The client owns the loop: training written against a step API, an environment stepped by an outside agent, tools an LLM calls. Each step is one round trip, and each call is a logged row |
+
+Limits are in section 10.
 
 ## 4 Cache contract
 
@@ -613,8 +739,14 @@ are per job and per call, not per row.
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
 | `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes during a call, and in a process worker also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
+| `Call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle position, method, arguments (Arrow, blobs as hashes) / the reply or error, and the committed log position (section 3.11) |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
+
+An actor reuses the other messages: its node sends each call to every rank as a one-row
+`Batch` (through the rank's node when it is on another machine, like any remote batch), and
+rank 0's `Result` becomes the `Reply`. `t.stop()` is a `Call` of the reserved method `stop`,
+ordered after the calls before it; `Cancel` would abort calls in flight.
 
 **Transports.** Each connection picks the fastest transport both sides support, at `Hello`.
 Messages and semantics are identical on all of them. v1 has three:
@@ -912,6 +1044,14 @@ WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
 | Read results from other tools | DuckDB, Polars, pandas or Spark open the Lance datasets (reading contract, section 8) |
 | Warehouse data as input | A view over an Iceberg/Delta/Parquet snapshot (section 3.7) |
 
+**Actors** (section 3.11).
+
+| Use case | How |
+| --- | --- |
+| Step-API LoRA training (Tinker-style) on N machines × 4 GPUs | `lora = fg.op(LoRATrainer, init={"base": BASE, "rank": 32}, resume="state")` on `p.worker("lora", ops=[lora], gpu=1, count=4*N, hosts="gpu")`: one DDP group of 4N ranks, 4 per machine. The client's loop calls `forward_backward(batch)`, `optim_step(lr=)`, `sample(prompts)` and every 100 steps `save()`, which returns a `State`. Each rank takes `batch[RANK::WORLD_SIZE]`; rank 0 replies with the loss. Loss per step is a `SELECT` over the log's `optim_step` rows. A rerun script after a crash gets its logged steps back as hits and trains on from its first new step |
+| RL environment | `env = fg.op(Env, resume="snapshot")`, one actor per environment (`p.actor(f"env-{i}", env)`); an outside agent calls `reset(seed=)` and `step(action)`. Episodes are rows of each log, and a training job reads the logs as unlisted tables at their committed versions |
+| Agent tool loop | An LLM agent in the client calls a sandbox actor's tools (`run(cmd)`, `read(path)`). The log is the agent's trajectory. Rerunning the agent with the same tool calls returns the logged results without touching the sandbox; a different call rewinds the sandbox to its last snapshot and runs from there |
+
 **Quality and people.**
 
 | Use case | How |
@@ -937,6 +1077,9 @@ Left out:
 - User-defined SQL functions: logic that SQL cannot express is an op, and views read its
   column (requirement 17).
 - Auto-scaling replicas; `count` is what you define.
+- For actors: generator methods (a streaming reply is a streaming op), several handles
+  driving one actor, `batch=` and `concurrency` on an actor's op, actors of plain functions,
+  and `refresh=` for an actor (a new name is a fresh instance).
 
 Known limits (each explained where it is defined): timing-dependent order across a
 `UNION ALL` of live sources and in reads of live inputs (3.3, rule 5); epoch trainers
@@ -950,7 +1093,11 @@ using `now()` or unversioned external reads are not stored (3.7); `t.of(T)` matc
 exact type, not subclasses (3.3); code reached only
 dynamically is invisible to keys (4); execution is at-least-once, so external side effects
 of the rows in flight can repeat after a crash: pass `_id` as an idempotency key or record
-sent effects in an editable table (7); outside readers see compacted versions only (8); the
+sent effects in an editable table (7); an actor replays by position, so a call inserted
+early in a script rewinds everything after it, and a restart or rewind reruns the calls
+since its last checkpoint (3.11); after a crash, the calls of an actor's durability window
+run again, so a non-deterministic method's logged reply can differ from the one the client
+already received, and their side effects can repeat (3.11); outside readers see compacted versions only (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
 
 ## 11 Library (`examples/speech/library/`)
@@ -1002,3 +1149,10 @@ on CPU (`tests/`).
 4. **Scale tests** at 100M then 1B synthetic rows on 10–100 nodes. Measure coordinator
    load, object-store requests/s, cache probe throughput, version growth, recovery time,
    one slow node, a hot `by=` key, and one delete under a running dedup.
+5. **Actors** (section 3.11) in test mode, then on a local cluster of 2 nodes. Test: a
+   single-process actor and a `count=4` DDP actor over 2 nodes; queued Futures; a rerun
+   script that is all hits; a diverging call that rewinds to the checkpoint; kill -9 of a
+   rank mid-call with automatic resend and no duplicate rows; idle stop and restart;
+   `stop()` and `with`; the call log in SQL. Measure the round trip of an empty call,
+   direct and relayed (target, not measured: under 1 ms direct on a LAN), and steps/s with
+   queued Futures.
