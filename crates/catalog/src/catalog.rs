@@ -397,6 +397,19 @@ impl Catalog {
         Ok(())
     }
 
+    /// The constant arguments of an op's calls in the newest job that ran it.
+    pub async fn set_op_args(&self, name: &str, op_key: &str, args: &str) -> Result<()> {
+        sqlx::query("UPDATE ops SET args = $1 WHERE project = $2 AND name = $3 AND op_key = $4")
+            .bind(args)
+            .bind(&self.project)
+            .bind(name)
+            .bind(op_key)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
     pub async fn ops(&self) -> Result<Vec<OpRow>> {
         let rows = sqlx::query("SELECT name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc FROM ops WHERE project = $1 ORDER BY defined")
             .bind(&self.project)

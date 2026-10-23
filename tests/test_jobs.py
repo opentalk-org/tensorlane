@@ -164,6 +164,18 @@ def test_ops_and_recipes_are_recorded(p):
     assert calls == [{"op": "double", "status": "succeeded", "rows_in": 1}]
 
 
+def shifted(x: int, seed: int) -> int:
+    return x + seed
+
+
+def test_ops_record_the_arguments_of_their_last_run(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    for seed in (1, 2):
+        t["y"] = fg.op(shifted)(t.x, seed=seed)
+        p.run(t.y).wait()
+        assert rows(p, "SELECT args FROM fg.ops WHERE name = 'shifted'") == [{"args": f'["seed={seed}"]'}]
+
+
 def test_a_source_is_one_call(p):
     src = p.table("src", fg.op(numbers)(n=5))
     j = p.run(src).wait()

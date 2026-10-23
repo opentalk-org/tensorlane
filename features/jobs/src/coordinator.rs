@@ -265,7 +265,7 @@ impl Coordinator {
                 .await?;
         }
         for op in &req.graph.ops {
-            let args: Vec<String> = req
+            let calls: Vec<_> = req
                 .graph
                 .nodes
                 .iter()
@@ -277,6 +277,10 @@ impl Coordinator {
                     }
                     _ => None,
                 })
+                .collect();
+            let op_key = crate::streaming::recorded_op_key(&index, &op.name, op.op_key).to_hex();
+            let args: Vec<String> = calls
+                .iter()
                 .flat_map(|args| {
                     args.iter().filter_map(|a| match &a.value {
                         fg_protocol::ArgValue::Const { repr, .. } => {
@@ -286,19 +290,23 @@ impl Coordinator {
                     })
                 })
                 .collect();
+            let args = serde_json::to_string(&args).unwrap_or_default();
             self.catalog
                 .record_op(&OpRow {
                     name: op.name.clone(),
-                    op_key: crate::streaming::recorded_op_key(&index, &op.name, op.op_key).to_hex(),
+                    op_key: op_key.clone(),
                     code_hash: op.code_hash.clone(),
                     packages: serde_json::to_string(&op.packages).unwrap_or_default(),
                     reaches: serde_json::to_string(&op.reaches).unwrap_or_default(),
                     init: op.init.clone(),
-                    args: serde_json::to_string(&args).unwrap_or_default(),
+                    args: args.clone(),
                     defined_in_job: Some(job_id.clone()),
                     doc: op.doc.clone(),
                 })
                 .await?;
+            if !calls.is_empty() {
+                self.catalog.set_op_args(&op.name, &op_key, &args).await?;
+            }
         }
 
         // Unlisted inputs are read at the version committed now (rule 4).
