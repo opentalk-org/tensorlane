@@ -51,6 +51,14 @@ def _dies_with_us():
     _LIBC.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
 
 
+MACHINE_HEADROOM_MB = 3000
+
+
+def available_memory_mb() -> int:
+    meminfo = pathlib.Path("/proc/meminfo").read_text().splitlines()
+    return next(int(ln.split()[1]) for ln in meminfo if ln.startswith("MemAvailable")) // 1024
+
+
 def available() -> str | None:
     """Why the simulation cannot run here, or None."""
     if not FG.exists():
@@ -540,6 +548,11 @@ class Sim:
 
     def add_machine(self, name: str | None = None, **env: str) -> Machine:
         name = name or f"m{len(self.machines) + 1}"
+        free = available_memory_mb()
+        if free < MACHINE_HEADROOM_MB:
+            # The host's OOM killer picks from every process of the user, its session
+            # services too: a run that starves the host stops here instead.
+            raise MemoryError(f"{free} MB available, a machine needs {MACHINE_HEADROOM_MB} MB")
         spare = self.cores[1:] or self.cores
         m = self.fabric.machine(name, str(spare[len(self.machines) % len(spare)]))
         self.machines[name] = m

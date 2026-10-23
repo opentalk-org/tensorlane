@@ -141,6 +141,8 @@ real hosts, on one Linux box without root:
 - Faults: `Machine.kill()` (kill -9 of every process on it), `stop()` / `cont()`
   (SIGSTOP), `cut(*others)` and `heal()`; `Sim.kill_server()` and `start_server()`.
 - Nodes and clients use tokens and the cluster CA, as on a shared cluster.
+- A machine starts only while the host has 3 GB available: the host's OOM killer picks
+  from all of the user's processes, its session's D-Bus broker too.
 - Not simulated: separate kernels and page caches, clock skew, disk failures, the uv
   cache (shared, as with a package mirror), and test counter files, which live on the
   shared disk.
