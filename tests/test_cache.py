@@ -68,6 +68,19 @@ def test_formatting_and_comments_keep_the_key(module):
     assert c._op_key != a._op_key
 
 
+def test_renaming_a_local_keeps_the_key_and_renaming_a_parameter_does_not(module):
+    src = """
+        def words(text: str) -> int:
+            parts = text.split()
+            return len([w for w in parts])
+        """
+    a = fg.op(module(src).words)
+    b = fg.op(module(src.replace("parts", "tokens").replace("w for w", "t for t")).words)
+    assert a._op_key == b._op_key
+    c = fg.op(module(src.replace("text", "body")).words)
+    assert c._op_key != a._op_key
+
+
 def test_unreached_code_keeps_the_key(module):
     a = fg.op(module(CODE.format(scale=1)).other)
     b = fg.op(module(CODE.format(scale=3)).other)

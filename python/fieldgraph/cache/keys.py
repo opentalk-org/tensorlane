@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import dataclasses
 import functools
 import importlib.metadata
@@ -244,7 +245,9 @@ class _Walker:
             self.pieces.append(f"code {qual} {_code_digest(code) if code else qual}")
             self.globals_of(obj, [[n] for n in _code_names(code)] if code else [])
             return
-        self.pieces.append(f"code {obj.__qualname__} {ast.dump(tree, include_attributes=False)}")
+        self.pieces.append(
+            f"code {obj.__qualname__} {ast.dump(_local_names_numbered(tree, obj), include_attributes=False)}"
+        )
         chains: list[list[str]] = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Attribute | ast.Name) and isinstance(
@@ -351,6 +354,28 @@ def _code_names(code: types.CodeType) -> list[str]:
         if isinstance(c, types.CodeType):
             names.extend(_code_names(c))
     return names
+
+
+def _local_names_numbered(tree: ast.AST, obj: Any) -> ast.AST:
+    """`tree` with the function's local variables (not its parameters) renamed by order of
+    first use, so renaming a local keeps the key."""
+    code = getattr(obj, "__code__", None)
+    if code is None:
+        return tree
+    n = code.co_argcount + code.co_kwonlyargcount
+    n += bool(code.co_flags & inspect.CO_VARARGS) + bool(code.co_flags & inspect.CO_VARKEYWORDS)
+    local = (set(code.co_varnames[n:]) | set(code.co_cellvars)) - set(code.co_varnames[:n])
+    if not local:
+        return tree
+    numbered: dict[str, str] = {}
+
+    class Rename(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.Name:
+            if node.id in local:
+                return ast.Name(id=numbered.setdefault(node.id, f"_local{len(numbered)}"), ctx=node.ctx)
+            return node
+
+    return Rename().visit(copy.deepcopy(tree))
 
 
 def _local_names(obj: Any) -> set[str]:
