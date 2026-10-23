@@ -1,6 +1,8 @@
 """Per-cell cache and op keys (design section 4; section 12 step 1 tests)."""
 
+import os
 import pathlib
+import socket
 import sys
 import warnings
 from collections.abc import Iterator
@@ -8,7 +10,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, progress, rows, stored_blobs
+from conftest import Cluster, fg_cli, progress, rows, stored_blobs
 
 CODE = """
 SCALE = {scale}
@@ -266,8 +268,8 @@ def to_arrow(x: int) -> int:
     assert "pyarrow" in o._packages
 
 
-@pytest.mark.in_process("the installed package is on this process's path only")
-def test_functions_of_one_installed_package_have_distinct_keys(p, tmp_path, monkeypatch):
+def installed_package(tmp_path, monkeypatch):
+    """`fgtestlib`, imported from a site-packages directory, which code bundles do not ship."""
     site = tmp_path / "site-packages"
     site.mkdir()
     (site / "fgtestlib.py").write_text(
@@ -277,12 +279,33 @@ def test_functions_of_one_installed_package_have_distinct_keys(p, tmp_path, monk
     monkeypatch.delitem(sys.modules, "fgtestlib", raising=False)
     import fgtestlib
 
+    return site, fgtestlib
+
+
+def check_distinct_keys(p, fgtestlib):
     t = p.table("nums", [{"id": str(i), "x": i} for i in range(5)])
     t["f"] = fg.op(fgtestlib.double, name="f")(t.x)
     assert p.run(t.f).wait().status == "succeeded"
     t["f"] = fg.op(fgtestlib.plus, name="f")(t.x)
     assert p.run(t.f).wait().status == "succeeded"
     assert [r["f"] for r in rows(p, "SELECT f FROM nums ORDER BY _pos")] == [1, 2, 3, 4, 5]
+
+
+@pytest.mark.in_process("the installed package is on this process's path only")
+def test_functions_of_one_installed_package_have_distinct_keys(p, tmp_path, monkeypatch):
+    _, fgtestlib = installed_package(tmp_path, monkeypatch)
+    check_distinct_keys(p, fgtestlib)
+
+
+def test_functions_of_one_installed_package_have_distinct_keys_on_a_cluster(tmp_path, monkeypatch):
+    site, fgtestlib = installed_package(tmp_path, monkeypatch)
+    c = Cluster(tmp_path)
+    try:
+        path = os.pathsep.join(filter(None, [str(site), os.environ.get("PYTHONPATH")]))
+        c.node(socket.gethostname(), PYTHONPATH=path)
+        check_distinct_keys(c.project(monkeypatch), fgtestlib)
+    finally:
+        c.close()
 
 
 def test_stdlib_and_builtin_functions_are_named_in_the_key():

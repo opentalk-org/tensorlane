@@ -536,23 +536,33 @@ def _ipc(field, arr):
 
 @pytest.mark.in_process("switches the worker's encoding path in this process")
 def test_cell_keys_do_not_depend_on_the_encoding_path(p, tmp_path, monkeypatch):
-    import lance
-
     from fieldgraph.tables import codec
 
     def run(store):
-        q = fg.project("keys", store=str(store))
-        t = q.table("t", [{"id": str(i), "n": i} for i in range(50)])
-        t["pt"] = fg.op(lambda n: Pt(n, n / 2, None if n % 2 else "even"), name="mkpt")(t.n)
-        t["s"] = fg.op(lambda pt: pt.x + pt.y, name="sumpt")(t.pt)
-        assert q.run(t.pt, t.s).wait().status == "succeeded"
-        data = lance.dataset(str(store / "tables" / "t.lance")).to_table().sort_by("_id")
-        return {c: data[c].to_pylist() for c in data.column_names if c.startswith("__fg_key")}
+        return cell_keys(fg.project("keys", store=str(store)), store / "tables")
 
     fast = run(tmp_path / "fast")
     monkeypatch.setattr(codec, "_encode_uniform", lambda *a: None)
     general = run(tmp_path / "general")
     assert fast and fast == general
+
+
+def cell_keys(q, tables: pathlib.Path):
+    import lance
+
+    t = q.table("t", [{"id": str(i), "n": i} for i in range(50)])
+    t["pt"] = fg.op(lambda n: Pt(n, n / 2, None if n % 2 else "even"), name="mkpt")(t.n)
+    t["s"] = fg.op(lambda pt: pt.x + pt.y, name="sumpt")(t.pt)
+    assert q.run(t.pt, t.s).wait().status == "succeeded"
+    data = lance.dataset(str(tables / "t.lance")).to_table().sort_by("_id")
+    return {c: data[c].to_pylist() for c in data.column_names if c.startswith("__fg_key")}
+
+
+def test_cell_keys_are_the_same_in_test_mode_and_on_a_cluster(shared_cluster, tmp_path, monkeypatch):
+    local = cell_keys(fg.project("keys", store=str(tmp_path / "store")), tmp_path / "store" / "tables")
+    q = shared_cluster.project(monkeypatch)
+    remote = cell_keys(q, pathlib.Path(shared_cluster.store) / q.name / "tables")
+    assert local and local == remote
 
 
 def test_a_worker_reuses_the_hash_of_a_blob_file_it_was_handed_only_while_unchanged(tmp_path):

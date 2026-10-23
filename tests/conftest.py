@@ -35,7 +35,7 @@ def pytest_configure(config):
 
 def pytest_collection_modifyitems(config, items):
     """Tests marked `in_process` run in test mode only; their cluster variant is deselected
-    (the behavior they check has a cluster counterpart in test_workers.py)."""
+    (the behavior they check has a cluster counterpart)."""
     keep, drop = [], []
     for item in items:
         mode = getattr(getattr(item, "callspec", None), "params", {}).get("p")

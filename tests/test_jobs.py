@@ -90,50 +90,51 @@ def test_a_never_ending_source_runs_downstream_once_per_tick(p):
     assert all(r["d"] == 2 * r["i"] for r in ticks())
 
 
-def flaky_state():
-    return {"calls": 0}
+FLAKY = """
+import os
+from collections.abc import Iterable, Iterator
 
 
-STATE = {"calls": 0}
+def attempt(path):
+    \"\"\"Counts calls in a file, so attempts in any worker process count.\"\"\"
+    with open(path, "a") as f:
+        f.write("x")
+    return os.path.getsize(path)
 
 
-def flaky(x: int) -> int:
-    STATE["calls"] += 1
-    if STATE["calls"] < 3:
+def flaky(x: int, path: str) -> int:
+    if attempt(path) < 3:
         raise RuntimeError("transient")
     return x
+
+
+def flaky_total(rows: Iterable[dict], path: str) -> Iterator[dict]:
+    n = sum(r["x"] for r in rows)
+    if attempt(path) == 1:
+        raise RuntimeError("transient")
+    yield {"id": "total", "n": n}
+"""
 
 
 def always_fails(x: int) -> int:
     raise ValueError(f"bad row {x}")
 
 
-@pytest.mark.in_process("counts attempts in this process")
-def test_retries_then_success(p):
-    STATE["calls"] = 0
+def test_retries_then_success(p, module, tmp_path):
+    m = module(FLAKY)
+    calls = tmp_path / "calls"
     t = p.table("t", [{"id": "a", "x": 7}])
-    t["y"] = fg.op(flaky, retries=3)(t.x)
+    t["y"] = fg.op(m.flaky, retries=3)(t.x, path=str(calls))
     j = p.run(t.y).wait()
     assert j.status == "succeeded"
     assert rows(p, "SELECT y FROM t") == [{"y": 7}]
-    assert STATE["calls"] == 3
+    assert calls.read_text() == "xxx"
 
 
-def flaky_total(rows: Iterable[dict]) -> Iterator[dict]:
-    STATE["calls"] += 1
-    n = 0
-    for r in rows:
-        n += r["x"]
-    if STATE["calls"] == 1:
-        raise RuntimeError("transient")
-    yield {"id": "total", "n": n}
-
-
-@pytest.mark.in_process("counts attempts in this process")
-def test_each_attempt_of_a_streaming_call_is_in_fg_calls(p):
-    STATE["calls"] = 0
+def test_each_attempt_of_a_streaming_call_is_in_fg_calls(p, module, tmp_path):
+    m = module(FLAKY)
     t = p.table("t", [{"id": "a", "x": 7}])
-    j = p.run(p.table("out", fg.op(flaky_total, retries=1)(t))).wait()
+    j = p.run(p.table("out", fg.op(m.flaky_total, retries=1)(t, path=str(tmp_path / "calls")))).wait()
     assert j.status == "succeeded", j._error
     calls = rows(p, "SELECT attempt, status FROM fg.calls WHERE job = ? ORDER BY attempt", [j.id])
     assert calls == [{"attempt": 1, "status": "failed"}, {"attempt": 2, "status": "succeeded"}]
@@ -441,25 +442,27 @@ def test_two_ops_with_one_name_in_a_run(p):
         p.run(t.y, t.z)
 
 
-@pytest.mark.in_process("blocks the op on a threading.Event of this process")
-def test_recipe_conflict_between_running_jobs(p):
-    import threading
+def test_recipe_conflict_between_running_jobs(p, module, tmp_path):
+    m = module(
+        """
+        import os, time
 
-    gate = threading.Event()
-
-    def wait_gate(x: int) -> int:
-        gate.wait(10)
-        return x
-
+        def wait_gate(x: int, gate: str) -> int:
+            deadline = time.monotonic() + 60
+            while not os.path.exists(gate) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return x
+        """
+    )
+    gate = tmp_path / "gate"
     t = p.table("t", [{"id": "a", "x": 1}])
-    with pytest.warns(UserWarning, match="cannot be hashed by value"):
-        t["y"] = fg.op(wait_gate)(t.x)
+    t["y"] = fg.op(m.wait_gate)(t.x, gate=str(gate))
     j = p.run(t.y)
     t["y"] = fg.op(double)(t.x)
     with pytest.raises(fg.RecipeConflict):
         p.run(t.y)
-    gate.set()
-    j.wait()
+    gate.touch()
+    assert j.wait(60).status == "succeeded"
 
 
 @pytest.mark.in_process("blocks the op on a threading.Event of this process")
