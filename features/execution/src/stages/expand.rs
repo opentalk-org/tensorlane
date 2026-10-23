@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use arrow::array::{AsArray, RecordBatch};
+use arrow::array::{AsArray, RecordBatch, UInt32Array};
 use arrow::compute::concat_batches;
 use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
 use fg_core::{Error, Key, Result, new_call_id};
@@ -19,12 +19,13 @@ use futures::TryStreamExt;
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
 use super::{
     ResolvedValue, call_args, fg_catalog_now, report_errors, report_logs, resolve_value_args,
+    with_retries,
 };
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
 use crate::util::{gather, positions, quote, set_column, strings, take_rows, u32s, unify};
-use crate::worker::RowsRequest;
+use crate::worker::{RowsRequest, YieldChunk};
 
 pub struct ExpandStage {
     node: String,
@@ -266,31 +267,62 @@ impl ExpandStage {
         let mut failed = vec![false; n];
         let started = fg_catalog_now();
         if !misses.is_empty() {
-            let resp = ctx
-                .workers
-                .call_expand(RowsRequest {
-                    streams: streams
-                        .as_ref()
-                        .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
-                    job_id: ctx.job_id.clone(),
-                    node: self.node.clone(),
-                    op: self.op.name.clone(),
-                    input: set_column(
-                        &take_rows(&input, &misses)?,
-                        fg_protocol::SEED,
-                        crate::util::seeds(&keys, &misses),
-                        Default::default(),
-                    )?,
-                })
-                .await?;
+            let input = set_column(
+                &take_rows(&input, &misses)?,
+                fg_protocol::SEED,
+                crate::util::seeds(&keys, &misses),
+                Default::default(),
+            )?;
+            let streams = streams
+                .as_ref()
+                .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>);
+            let (attempts, errors) = with_retries(
+                &input,
+                self.op.options.retries,
+                |r: &YieldChunk| &r.errors,
+                |_, input| {
+                    ctx.workers.call_expand(RowsRequest {
+                        streams: streams.clone(),
+                        job_id: ctx.job_id.clone(),
+                        node: self.node.clone(),
+                        op: self.op.name.clone(),
+                        input,
+                    })
+                },
+            )
+            .await?;
+            let mut chunks = Vec::with_capacity(attempts.len());
+            for (k, a) in attempts.into_iter().enumerate() {
+                report_logs(ctx, &self.op.name, "default", &a.resp.logs);
+                if k == 0 {
+                    chunks.push(a.resp.rows);
+                    continue;
+                }
+                let rows: Vec<u32> = u32s(&a.resp.rows, ROW)
+                    .into_iter()
+                    .map(|r| a.rows[r.unwrap_or(0) as usize])
+                    .collect();
+                chunks.push(set_column(
+                    &a.resp.rows,
+                    ROW,
+                    Arc::new(UInt32Array::from(rows)),
+                    Default::default(),
+                )?);
+            }
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| pids[*i as usize].clone()).collect();
-            report_errors(ctx, &self.op.name, None, &miss_ids, &resp.errors);
-            report_logs(ctx, &self.op.name, "default", &resp.logs);
-            for e in &resp.errors {
+            report_errors(ctx, &self.op.name, None, &miss_ids, &errors);
+            for e in &errors {
                 failed[misses[e.row as usize] as usize] = true;
             }
-            computed = Some(resp.rows);
+            let resp = match chunks.len() {
+                1 => chunks.pop().expect("one attempt"),
+                _ => {
+                    let chunks = unify(&chunks)?;
+                    concat_batches(&chunks[0].schema(), &chunks).map_err(Error::storage)?
+                }
+            };
+            computed = Some(resp);
         }
 
         // Children of every parent, in parent order, from the cache or the worker.

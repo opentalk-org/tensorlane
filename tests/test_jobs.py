@@ -1,6 +1,7 @@
 """What a run computes (design section 3.4), job records, errors and retries."""
 
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -194,15 +195,22 @@ def hangs_on_5(x: int) -> int:
     return x
 
 
-def test_a_hanging_row_holds_up_no_other_row(p):
+@pytest.mark.parametrize("count", [1, 2])
+def test_a_hanging_row_holds_up_no_other_row(p, count):
+    # Design 3.3: a retry waits its backoff without a worker process, so even one process
+    # serves the other rows between the hanging row's attempts.
     t = p.table("t", [{"id": f"r{i:02d}", "x": i} for i in range(1, 11)])
-    hang = fg.op(hangs_on_5, timeout=1, retries=1)
+    hang = fg.op(hangs_on_5, timeout=1, retries=2)
     t["y"] = hang(t.x)
     t["at"] = fg.op(stamp)(t.y)
-    p.worker("two", ops=[hang], count=2)
+    p.worker("w", ops=[hang], count=count)
     j = p.run(t.y, t.at).wait()
     assert j.status == "succeeded", j._error
-    [failed] = rows(p, "SELECT time FROM fg.errors WHERE job = ? AND _id = 'r05'", [j.id])
+    failed = max(
+        rows(p, "SELECT attempt, time FROM fg.errors WHERE job = ? AND _id = 'r05'", [j.id]),
+        key=lambda e: e["attempt"],
+    )
+    assert failed["attempt"] == 2
     got = rows(p, "SELECT x, at FROM t WHERE at IS NOT NULL ORDER BY x")
     assert [r["x"] for r in got] == [1, 2, 3, 4, 6, 7, 8, 9, 10]
     late = [r["x"] for r in got if r["at"] >= failed["time"].timestamp()]
@@ -239,6 +247,27 @@ def test_logs_are_captured_per_job(p):
     assert sorted(j.logs(op=talk_op)) == ["row 1", "row 2"]
     assert list(j.logs(op="other")) == []
     assert rows(p, "SELECT DISTINCT stream FROM fg.logs") == [{"stream": "stdout"}]
+
+
+def warns(x: int) -> int:
+    logging.getLogger("fg-test-lib").warning(f"warned {x}")
+    return x
+
+
+@pytest.mark.in_process("configures logging in this process")
+def test_logging_output_is_captured_per_op(p):
+    # Design 6 (`Log`): a handler set up before the run (`logging.basicConfig()`) writes to
+    # the stream the worker wraps; its lines are the call's.
+    handler = logging.StreamHandler(getattr(sys.stderr, "original", sys.stderr))
+    logging.getLogger("fg-test-lib").addHandler(handler)
+    try:
+        t = p.table("t", [{"id": "a", "x": 1}])
+        t["y"] = fg.op(warns)(t.x)
+        j = p.run(t.y).wait()
+        assert list(j.logs()) == ["warned 1"]
+        assert rows(p, "SELECT stream FROM fg.logs WHERE job = ?", [j.id]) == [{"stream": "stderr"}]
+    finally:
+        logging.getLogger("fg-test-lib").removeHandler(handler)
 
 
 def test_a_process_worker_logs_what_is_written_to_its_file_descriptors(shared_cluster, monkeypatch):

@@ -216,10 +216,10 @@ depends on timing, batching or placement:
 - `UNION ALL` of independent sources is the one place where timing picks the order. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is absent (recorded in `fg.errors`), and so are its
-  descendants. Retries happen in place, so a slow row delays its readers by up to
-  `retries × timeout` (set `timeout` on slow ops). Ordered readers always wait that long.
-  Per-row readers wait only while no other process of the op's worker is free: with
-  `count=2` or more, the other rows pass the failing one.
+  descendants. A failed row is sent again after a backoff (100 ms, doubling) that holds no
+  worker process, so the other rows pass the failing one between its attempts, with any
+  `count`. Per-row readers wait at most one attempt (up to `timeout`; set it on slow ops),
+  not `retries × timeout`. Ordered readers wait for the row's last attempt.
 
 **Versions.**
 - Each commit of a node's output creates a new version. Versions share unchanged data:
@@ -286,8 +286,8 @@ the job.
 
 **Calls.** Each row of `fg.calls` is one call:
 - a per-row batch that computes: `rows_in` its rows, `rows_cached` its hits, `rows_out`
-  the rows with a value. Rows retry in place, so its `attempt` is 1; failed attempts are in
-  `fg.errors`.
+  the rows with a value. Its failed rows are sent again within the call, so its `attempt`
+  is 1; failed attempts are in `fg.errors`.
 - all of a job's batches of one op whose cells all hit, as one row with their counts
   summed. So an unchanged rerun adds one row per listed op, not one per batch: run history
   grows with the number of ops and reruns, never with the rows.
@@ -749,7 +749,7 @@ are per job and per call, not per row.
 | `Read` / `Rows` | worker ↔ node | stream arguments: next rows from a position |
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
-| `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes during a call, and in a process worker also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
+| `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes and `logging` output during a call; in a process worker (not in test mode) also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
 | `Request` `actor_call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |

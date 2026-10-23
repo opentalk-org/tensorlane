@@ -109,6 +109,61 @@ pub(crate) async fn resolve_value_args(
     Ok((values, key))
 }
 
+/// One attempt's response and the rows of the request it answers (its row `j` is row
+/// `rows[j]` of the request).
+pub(crate) struct Attempt<R> {
+    pub resp: R,
+    pub rows: Vec<u32>,
+}
+
+/// Run `attempt` on all rows of `input`, then on the rows that failed, after a backoff (100 ms,
+/// doubling), up to `retries` attempts in all. The backoff holds no worker process, so the
+/// other rows pass a failing one. Returns every attempt, and the errors of the rows that
+/// failed all of them (numbered by attempt, rows of `input`).
+pub(crate) async fn with_retries<R, F, Fut>(
+    input: &RecordBatch,
+    retries: u32,
+    errors: impl Fn(&R) -> &[RowError],
+    mut attempt: F,
+) -> Result<(Vec<Attempt<R>>, Vec<RowError>)>
+where
+    F: FnMut(Vec<u32>, RecordBatch) -> Fut,
+    Fut: std::future::Future<Output = Result<R>>,
+{
+    let mut rows: Vec<u32> = (0..input.num_rows() as u32).collect();
+    let mut resp = attempt(rows.clone(), input.clone()).await?;
+    let mut attempts = Vec::new();
+    let mut failures: Vec<RowError> = Vec::new();
+    let mut backoff = std::time::Duration::from_millis(100);
+    for tries in 1.. {
+        let mut bad = vec![false; rows.len()];
+        for e in errors(&resp) {
+            bad[e.row as usize] = true;
+            failures.push(RowError {
+                row: rows[e.row as usize],
+                attempt: tries,
+                ..e.clone()
+            });
+        }
+        let failed: Vec<u32> = rows
+            .iter()
+            .zip(&bad)
+            .filter(|(_, b)| **b)
+            .map(|(r, _)| *r)
+            .collect();
+        attempts.push(Attempt { resp, rows });
+        rows = failed;
+        if rows.is_empty() || tries >= retries {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff *= 2;
+        resp = attempt(rows.clone(), crate::util::take_rows(input, &rows)?).await?;
+    }
+    failures.retain(|e| rows.contains(&e.row));
+    Ok((attempts, failures))
+}
+
 pub(crate) fn report_errors(
     ctx: &Ctx,
     op: &str,

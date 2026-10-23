@@ -1,8 +1,8 @@
 """The worker loop: calls user functions on batches. In test mode the node runtime calls this
 object directly (the direct-call transport); process workers run the same code behind FGP.
 
-Per-row calls make up to `retries` attempts in place; a timed-out attempt is abandoned (its
-thread is left to finish) and counts as a failure.
+A per-row call makes one attempt per row; the node runtime sends failed rows again. A timed-out
+attempt is abandoned (its thread is left to finish) and counts as a failure.
 """
 
 from __future__ import annotations
@@ -87,12 +87,22 @@ class _Tee(io.TextIOBase):
 
 
 def _install_tees() -> list[_Tee]:
-    """Wrap the current stdout/stderr (someone, e.g. pytest, may have replaced them)."""
+    """Wrap the current stdout/stderr (someone, e.g. pytest, may have replaced them), and
+    point `logging` handlers that write to the wrapped streams at the wrappers."""
     if not isinstance(sys.stdout, _Tee):
         sys.stdout = _Tee("stdout", sys.stdout)
     if not isinstance(sys.stderr, _Tee):
         sys.stderr = _Tee("stderr", sys.stderr)
-    return [sys.stdout, sys.stderr]
+    tees = [sys.stdout, sys.stderr]
+    logging = sys.modules.get("logging")
+    if logging is not None:
+        for ref in list(logging._handlerList):
+            h = ref()
+            if isinstance(h, logging.StreamHandler) and not isinstance(h.stream, _Tee):
+                for t in tees:
+                    if h.stream is t.original:
+                        h.setStream(t)
+    return tees
 
 
 class _FdCapture:
@@ -224,12 +234,10 @@ class SecretNotSet(LookupError):
 class _Failure(Exception):
     def __init__(self, error_type: str, message: str, tb: str, oom: bool):
         self.error_type, self.message, self.tb, self.oom = error_type, message, tb, oom
-        self.attempt = 1
-        self.earlier: list[_Failure] = []
 
-    def rows(self, i: int) -> list[tuple[int, int, str, str, str, bool]]:
-        """One fg.errors entry per failed attempt of row `i`."""
-        return [(i, f.attempt, f.error_type, f.message, f.tb, f.oom) for f in [*self.earlier, self]]
+    def row(self, i: int) -> tuple[int, int, str, str, str, bool]:
+        """The fg.errors entry of row `i`'s attempt (the node runtime numbers attempts)."""
+        return (i, 1, self.error_type, self.message, self.tb, self.oom)
 
 
 def seed(value: int) -> None:
@@ -376,29 +384,6 @@ class InProcessWorker:
     def _put_blob(self, p: Any) -> str:
         return self.blobs.hash(str(p), self.project._runtime.put_blob)
 
-    def _attempts(
-        self,
-        node: CallNode,
-        fn: Callable[[], Any],
-        split_on_oom: bool = False,
-        failed: _Failure | None = None,
-    ) -> Any:
-        """Run `fn` up to `retries` times; raise the last failure, holding the earlier ones.
-        With `split_on_oom`, an out-of-memory failure is raised at once: the node runtime
-        splits the batch instead. `failed`: the failure of an attempt 1 the caller already made."""
-        failures: list[_Failure] = [] if failed is None else [failed]
-        for attempt in range(len(failures) + 1, node.op._retries + 1):
-            try:
-                return attempt, self._timed(node, fn)
-            except _Failure as f:
-                f.attempt = attempt
-                failures.append(f)
-                if f.oom and split_on_oom:
-                    break
-        last = failures[-1]
-        last.earlier = failures[:-1]
-        raise last
-
     def _timed(self, node: CallNode, fn: Callable[[], Any]) -> Any:
         timeout = node.op._timeout
         try:
@@ -454,10 +439,7 @@ class InProcessWorker:
                 # The node runtime packed this request as one batch (features/batching).
                 kwargs = _batch_kwargs(consts, cols, n)
                 try:
-                    _, out = self._attempts(
-                        node, lambda: self._call(fn, kwargs, seeds[0] if n else None), split_on_oom=n > 1
-                    )
-                    out = list(out)
+                    out = list(self._timed(node, lambda: self._call(fn, kwargs, seeds[0] if n else None)))
                     if len(out) != n:
                         raise _Failure(
                             "ValueError",
@@ -468,30 +450,17 @@ class InProcessWorker:
                     values = out
                 except _Failure as f:
                     for i in range(n):
-                        errors.extend(f.rows(i))
+                        errors.append(f.row(i))
             elif node.op._is_async and node.op._concurrency > 1:
                 consts, fn = setup
                 values, errors = self._async_rows(node, fn, cols, consts, seeds)
             else:
                 consts, fn = setup
                 for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
-                    if node.op._timeout is None:
-                        try:
-                            out = _seeded(seeds[i], fn, kwargs)
-                            values[i] = asyncio.run(out) if asyncio.iscoroutine(out) else out
-                            continue
-                        except BaseException as e:  # noqa: BLE001 - user code may raise anything
-                            if isinstance(e, KeyboardInterrupt | SystemExit):
-                                raise
-                            first = _failure(e)
-                    else:
-                        first = None
                     try:
-                        _, values[i] = self._attempts(
-                            node, lambda kw=kwargs, s=seeds[i]: self._call(fn, kw, s), failed=first
-                        )
+                        values[i] = self._timed(node, lambda kw=kwargs, s=seeds[i]: self._call(fn, kw, s))
                     except _Failure as f:
-                        errors.extend(f.rows(i))
+                        errors.append(f.row(i))
         bad = {e[0] for e in errors}
         with tensors.exporting():
             field, arr = codec.encode(
@@ -538,20 +507,11 @@ class InProcessWorker:
         async def one(i: int, sem: asyncio.Semaphore) -> None:
             kwargs = _row_kwargs(consts, cols, i)
             async with sem:
-                failures: list[_Failure] = []
-                for attempt in range(1, node.op._retries + 1):
-                    try:
-                        coro = _seeded(seeds[i], fn, kwargs)
-                        values[i] = await (
-                            asyncio.wait_for(coro, node.op._timeout) if node.op._timeout else coro
-                        )
-                        return
-                    except Exception as e:  # noqa: BLE001
-                        f = _failure(e)
-                        f.attempt = attempt
-                        failures.append(f)
-                failures[-1].earlier = failures[:-1]
-                errors.extend(failures[-1].rows(i))
+                try:
+                    coro = _seeded(seeds[i], fn, kwargs)
+                    values[i] = await (asyncio.wait_for(coro, node.op._timeout) if node.op._timeout else coro)
+                except Exception as e:  # noqa: BLE001
+                    errors.append(_failure(e).row(i))
 
         async def main() -> None:
             sem = asyncio.Semaphore(sem_size)
@@ -628,12 +588,12 @@ class InProcessWorker:
             for i in range(n):
                 kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                 try:
-                    _, items = self._attempts(
+                    items = self._timed(
                         node, lambda kw=kwargs, s=seeds[i]: list(self._yields(node, _seeded(s, fn, kw)))
                     )
                     records.extend(self._records(node, items, i))
                 except _Failure as f:
-                    errors.extend(f.rows(i))
+                    errors.append(f.row(i))
         return self._yield_batch(records), errors, logs
 
     # ── sources ─────────────────────────────────────────────────────────────

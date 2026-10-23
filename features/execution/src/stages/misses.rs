@@ -12,7 +12,7 @@ use fg_batching::{Batcher, Dispatch, Outcome, Policy};
 use fg_core::{Error, Result};
 use fg_protocol::{ArgValue, BatchSpec};
 
-use super::report_logs;
+use super::{report_logs, with_retries};
 use crate::runtime::Ctx;
 use crate::stages::table::ColumnPlan;
 use crate::util::{cast_to, common_type};
@@ -24,9 +24,63 @@ impl Outcome for RowsResponse {
     }
 }
 
-/// Results for `input` (the misses of one stage batch), aligned with its rows. Logs are
-/// already reported.
+/// Results for `input` (the misses of one stage batch), aligned with its rows, retried as
+/// `with_retries` says. Logs are already reported.
 pub(crate) async fn call(
+    ctx: &Arc<Ctx>,
+    c: &ColumnPlan,
+    batch: &RecordBatch,
+    misses: &[u32],
+    input: RecordBatch,
+    streams: Option<Arc<dyn crate::worker::StreamFeed>>,
+) -> Result<RowsResponse> {
+    let n = input.num_rows();
+    let (mut attempts, errors) = with_retries(
+        &input,
+        c.op.options.retries,
+        |r: &RowsResponse| &r.errors,
+        |rows: Vec<u32>, input| {
+            let misses: Vec<u32> = rows.iter().map(|r| misses[*r as usize]).collect();
+            let streams = streams.clone();
+            async move { attempt(ctx, c, batch, &misses, input, streams).await }
+        },
+    )
+    .await?;
+    if attempts.len() == 1 {
+        return Ok(RowsResponse {
+            errors,
+            ..attempts.pop().expect("one attempt").resp
+        });
+    }
+    let ok: Vec<Vec<(u32, u32)>> = attempts
+        .iter()
+        .map(|a| {
+            let mut bad = vec![false; a.rows.len()];
+            for e in &a.resp.errors {
+                bad[e.row as usize] = true;
+            }
+            (0..a.rows.len() as u32)
+                .filter(|j| !bad[*j as usize])
+                .map(|j| (j, a.rows[j as usize]))
+                .collect()
+        })
+        .collect();
+    let parts: Vec<(&RowsResponse, &[(u32, u32)])> = attempts
+        .iter()
+        .zip(&ok)
+        .map(|(a, r)| (&a.resp, r.as_slice()))
+        .collect();
+    let (values, worker) = merge(ctx, n, &parts).await?;
+    Ok(RowsResponse {
+        values,
+        errors,
+        logs: Vec::new(),
+        worker,
+    })
+}
+
+/// One attempt at `input`, through the op's batching queue for `batch=` ops.
+async fn attempt(
     ctx: &Arc<Ctx>,
     c: &ColumnPlan,
     batch: &RecordBatch,
@@ -51,14 +105,46 @@ pub(crate) async fn call(
     let n = input.num_rows();
     let costs = costs(ctx, c, spec, batch, misses, &input).await?;
     let parts = batcher(ctx, c, spec, &input).submit(input, costs).await?;
+    let mut errors = Vec::new();
+    for p in &parts {
+        for (chunk_row, row) in &p.rows {
+            errors.extend(
+                p.outcome
+                    .errors
+                    .iter()
+                    .filter(|e| e.row == *chunk_row)
+                    .map(|e| RowError {
+                        row: *row,
+                        ..e.clone()
+                    }),
+            );
+        }
+    }
+    let parts: Vec<(&RowsResponse, &[(u32, u32)])> = parts
+        .iter()
+        .map(|p| (p.outcome.as_ref(), p.rows.as_slice()))
+        .collect();
+    let (values, worker) = merge(ctx, n, &parts).await?;
+    Ok(RowsResponse {
+        values,
+        errors,
+        logs: Vec::new(),
+        worker,
+    })
+}
 
+/// The `value` column of `n` rows from responses that each hold some of them: `(row in the
+/// response, row in the result)`; a later response wins, and a row in none is null.
+async fn merge(
+    ctx: &Ctx,
+    n: usize,
+    parts: &[(&RowsResponse, &[(u32, u32)])],
+) -> Result<(RecordBatch, String)> {
     let mut pieces: Vec<ArrayRef> = Vec::new();
     let mut meta = Default::default();
     let mut index = vec![(usize::MAX, 0usize); n];
-    let mut errors = Vec::new();
     let mut worker = String::new();
-    for p in &parts {
-        let o = &p.outcome;
+    for (o, rows) in parts {
         let vi = o
             .values
             .schema()
@@ -69,17 +155,8 @@ pub(crate) async fn call(
         }
         pieces.push(o.values.column(vi).clone());
         let k = pieces.len() - 1;
-        for (chunk_row, row) in &p.rows {
+        for (chunk_row, row) in rows.iter() {
             index[*row as usize] = (k, *chunk_row as usize);
-            errors.extend(
-                o.errors
-                    .iter()
-                    .filter(|e| e.row == *chunk_row)
-                    .map(|e| RowError {
-                        row: *row,
-                        ..e.clone()
-                    }),
-            );
         }
         worker.clone_from(&o.worker);
     }
@@ -114,8 +191,8 @@ pub(crate) async fn call(
     };
     let mut fields = vec![Field::new("value", dt, true).with_metadata(meta)];
     let mut columns = vec![values];
-    for p in &parts {
-        for (h, producer) in fg_protocol::split_handles(&p.outcome.values).1 {
+    for (o, rows) in parts {
+        for (h, producer) in fg_protocol::split_handles(&o.values).1 {
             if whole {
                 fields.push(
                     Field::new(
@@ -128,7 +205,7 @@ pub(crate) async fn call(
                 columns.push(h);
             } else {
                 let mine =
-                    arrow::array::UInt32Array::from_iter_values(p.rows.iter().map(|(c, _)| *c));
+                    arrow::array::UInt32Array::from_iter_values(rows.iter().map(|(c, _)| *c));
                 let h = arrow::compute::take(h.as_ref(), &mine, None).map_err(Error::storage)?;
                 ctx.workers.discard(&producer, h).await;
             }
@@ -136,12 +213,7 @@ pub(crate) async fn call(
     }
     let values =
         RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(Error::storage)?;
-    Ok(RowsResponse {
-        values,
-        errors,
-        logs: Vec::new(),
-        worker,
-    })
+    Ok((values, worker))
 }
 
 /// The cost of each miss: a numeric column (an argument of the op, else a column of the
