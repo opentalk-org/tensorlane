@@ -123,6 +123,18 @@ it), one job per job id in the logs (`succeeded` when it tagged an output, else
 Not rebuilt: view definitions, recipes, ops, calls and job inputs, which only the
 coordinator records.
 
+## Generator calls across machines
+
+- `by=` buckets and DDP ranks run on the processes of their worker on every node
+  (`docs/features/workers.md`, "Generator calls and stream parameters"); the home node
+  runs their stage and commits their yields.
+- When a machine holding workers of a running job is lost and the job's home node is
+  still up, the coordinator places the job's workers again over the nodes up now and sends
+  the new placement under the same generation. A bucket's next attempt resumes from its
+  last yield (`resume=`) on its new process; a DDP group restarts whole on the new
+  placement.
+- A lost home node re-leases the whole job, as for any job.
+
 ## Coordinator restarts
 
 `fg server` writes its unfinished jobs and the generation counter to
@@ -175,4 +187,3 @@ uv run --project python pytest tests/test_partitions.py -m sim
 
 - Two-phase upserts, deletes and views: their logs carry rows, and the coordinator writes
   them into Lance.
-- Generator calls and stream feeds on another node than the job's home node.

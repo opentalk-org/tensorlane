@@ -76,10 +76,8 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
   have at least `gpu` GPUs and a memory limit of at least `memory`. Its `count` processes are dealt over those
   nodes, home node first.
-- A worker serving a call that runs on the home node (a source, N→M, N→1, a value call,
-  `by=`, DDP, a per-row op with a stream parameter, or a graph holding one) keeps all its
-  processes on the home node when the home node has `count` × `gpu` GPUs. The home node is one that holds every such worker; when no
-  node can, planning fails.
+- A job whose ops include calls the home node runs (below) goes to a home node holding a
+  process of each of their workers; when no node does, planning fails.
 - No match is a planning error naming the worker: "no host labelled …", "no host with
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs.
@@ -197,12 +195,21 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 - The node runtime pulls yields with `Read`; each `Yield` carries the read positions when
   it was yielded. The worker asks for rows of stream parameters with `Read` (a parameter, a
   pass and an offset); the node answers `Rows` from the job's stream feed.
-- Calls that read streams, and per-row calls with a stream parameter, run on processes of
-  the job's home node, where the feeds are.
-- DDP rank `r` of a call runs on process `r` of the op's worker and gets `RANK`,
-  `LOCAL_RANK`, `WORLD_SIZE`, `LOCAL_WORLD_SIZE`, `MASTER_ADDR` and `MASTER_PORT` in its
-  environment. `by=` partition `p` runs on process `p`. A worker with fewer processes than
-  ranks or partitions is a planning error.
+- The home node runs the stage of every call that reads streams (and of sources, value
+  calls and per-row calls with a stream parameter): it feeds the stream parameters and
+  commits the yields through its own commit log.
+- DDP rank `r` of a call runs on process `r` of the op's worker, and `by=` bucket `b` on
+  process `b mod count`, counted over the worker's placements on every node. Other such
+  calls run on processes of the home node. A worker with fewer processes than ranks or
+  partitions is a planning error.
+- A call on a process of another node goes to that node as a `Batch`, which it relays to
+  its worker. The worker's `Read`s of stream parameters go back to the home node over
+  the same connection, and its `Yield`s come back as replies. Stream rows and yields
+  cross the network once each; the inputs are not read from the store on the other node.
+- A DDP rank gets `RANK`, `WORLD_SIZE`, `LOCAL_RANK` (its index among the group's
+  processes on its machine), `LOCAL_WORLD_SIZE`, `MASTER_ADDR` (the host in the announced
+  address of rank 0's node) and `MASTER_PORT` (from the call id, 20000–39999; not
+  reserved, so another process may hold it).
 - `Value` arguments (also inside `init`) travel as the key of the call that produced them;
   the worker reads the committed value through the node runtime.
 - Edits of editable tables go from the coordinator to every node runtime, so a job that
@@ -305,4 +312,3 @@ workers write.
 ## Not implemented
 
 - Workers in other languages for shapes other than 1→1.
-- Generator calls and stream feeds on another machine than the job's home node.
