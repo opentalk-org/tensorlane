@@ -243,8 +243,10 @@ impl ProjectHost {
                 span.0 = span.0.min(footer.written);
                 span.1 = span.1.max(footer.written);
             }
+            let entries = footer.entries.len();
+            let rejected = footer.built.as_deref().map_or(0, refused);
             self.catalog
-                .record_log(path, &footer.node, footer.entries.len(), 0)
+                .record_log(path, &footer.node, entries - rejected, rejected)
                 .await?;
         }
         let mut names: std::collections::BTreeSet<String> = Default::default();
@@ -770,5 +772,25 @@ mod tests {
             .into_keys()
             .collect();
         assert_eq!(tags, vec![ref_tag("fresh", fresh.version().version)]);
+        let index = |h: &ProjectHost| {
+            let c = h.catalog.clone();
+            async move { c.logs().await.unwrap() }
+        };
+        assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 1)]);
+        drop(host);
+        std::fs::remove_file(dir.path().join("store/_catalog.sqlite")).unwrap();
+        for f in ["_catalog.sqlite-wal", "_catalog.sqlite-shm"] {
+            let _ = std::fs::remove_file(dir.path().join("store").join(f));
+        }
+        let rebuilt = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(index(&rebuilt).await, vec![(path.into(), "n".into(), 1, 1)]);
     }
 }

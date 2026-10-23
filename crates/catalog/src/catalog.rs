@@ -244,7 +244,7 @@ impl Catalog {
     }
 
     /// Record a registered commit log: the coordinator's log index, the only way readers
-    /// find logs (a stale node's log is never in it).
+    /// find logs. Entries written under a stale lease count as rejected; nothing applies them.
     pub async fn record_log(
         &self,
         path: &str,
