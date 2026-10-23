@@ -24,24 +24,57 @@ use arrow_ipc::writer::StreamWriter;
 use fg_core::{Budget, Error, FLOOR_BATCHES, Holder, Result};
 use tokio::sync::Notify;
 
-/// One message: a batch of rows in table order. `fresh` is false when the rows were
-/// replayed from committed data (cache hits), so derived stored outputs need no rewrite.
-/// With `deleted`, the batch holds only the `_id`s of rows that are gone (a live editable
-/// table's delete), and readers drop what they derived from them.
+/// One message: a batch of rows in table order.
 #[derive(Clone, Debug)]
 pub struct Msg {
     pub batch: RecordBatch,
-    pub fresh: bool,
-    pub deleted: bool,
+    pub kind: Kind,
+}
+
+/// What a message's rows are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Rows written or changed now.
+    Fresh,
+    /// Rows replayed from committed data (cache hits): derived stored outputs need no
+    /// rewrite.
+    Replayed,
+    /// Rows gone from a live input (their `_id`s, or their full rows): readers drop what
+    /// they derived from them.
+    Deleted,
+}
+
+impl Kind {
+    pub fn is_deleted(self) -> bool {
+        self == Kind::Deleted
+    }
+
+    /// Rows that are not replays: written now, or deleted.
+    pub fn is_fresh(self) -> bool {
+        self != Kind::Replayed
+    }
+
+    pub(crate) fn to_byte(self) -> u8 {
+        match self {
+            Kind::Replayed => 0,
+            Kind::Fresh => 1,
+            Kind::Deleted => 2,
+        }
+    }
+
+    pub(crate) fn from_byte(b: u8) -> Kind {
+        match b {
+            0 => Kind::Replayed,
+            1 => Kind::Fresh,
+            _ => Kind::Deleted,
+        }
+    }
 }
 
 impl Msg {
     pub fn rows(batch: RecordBatch, fresh: bool) -> Msg {
-        Msg {
-            batch,
-            fresh,
-            deleted: false,
-        }
+        let kind = if fresh { Kind::Fresh } else { Kind::Replayed };
+        Msg { batch, kind }
     }
 
     /// Rows gone from a live input, as their full rows: a reader that derives its own `_id`
@@ -49,8 +82,7 @@ impl Msg {
     pub fn deleted_rows(batch: RecordBatch) -> Msg {
         Msg {
             batch,
-            fresh: true,
-            deleted: true,
+            kind: Kind::Deleted,
         }
     }
 
@@ -63,8 +95,7 @@ impl Msg {
         .expect("one string column");
         Msg {
             batch,
-            fresh: true,
-            deleted: true,
+            kind: Kind::Deleted,
         }
     }
 }
@@ -164,7 +195,7 @@ impl Drop for Sender {
 }
 
 fn encode(msg: &Msg) -> Result<Vec<u8>> {
-    let mut body = vec![msg.fresh as u8 | (msg.deleted as u8) << 1];
+    let mut body = vec![msg.kind.to_byte()];
     {
         let mut w =
             StreamWriter::try_new(&mut body, &msg.batch.schema()).map_err(Error::storage)?;
@@ -184,8 +215,7 @@ fn decode(bytes: Vec<u8>) -> Result<Msg> {
         .map_err(Error::storage)?;
     Ok(Msg {
         batch,
-        fresh: flags & 1 != 0,
-        deleted: flags & 2 != 0,
+        kind: Kind::from_byte(flags),
     })
 }
 
@@ -341,7 +371,7 @@ impl Receiver {
         let Some(first) = self.recv().await? else {
             return Ok(None);
         };
-        if first.deleted {
+        if first.kind.is_deleted() {
             return Ok(Some(first));
         }
         let mut parts = vec![first.batch];
@@ -351,8 +381,8 @@ impl Receiver {
         // over in shared memory) go on as they are.
         while rows < max_rows && bytes < COALESCE_MAX_BYTES {
             let Some(next) = self.try_next()? else { break };
-            if next.deleted
-                || next.fresh != first.fresh
+            if next.kind.is_deleted()
+                || next.kind.is_fresh() != first.kind.is_fresh()
                 || next.batch.schema() != parts[0].schema()
                 || rows + next.batch.num_rows() > max_rows
             {
@@ -364,11 +394,11 @@ impl Receiver {
             parts.push(next.batch);
         }
         if parts.len() == 1 {
-            return Ok(Some(Msg::rows(parts.pop().unwrap(), first.fresh)));
+            return Ok(Some(Msg::rows(parts.pop().unwrap(), first.kind.is_fresh())));
         }
         let batch = arrow::compute::concat_batches(&parts[0].schema(), &parts)
             .map_err(fg_core::Error::storage)?;
-        Ok(Some(Msg::rows(batch, first.fresh)))
+        Ok(Some(Msg::rows(batch, first.kind.is_fresh())))
     }
 }
 
@@ -430,7 +460,7 @@ mod tests {
         drop(tx);
         let mut fresh = Vec::new();
         while let Some(m) = rx.recv().await.unwrap() {
-            fresh.push(m.fresh);
+            fresh.push(m.kind.is_fresh());
         }
         assert_eq!(fresh, (0..16).map(|i| i % 2 == 0).collect::<Vec<_>>());
         assert_eq!(budget.used(), 0);
@@ -484,7 +514,7 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap();
         assert_eq!(xs.values().to_vec(), vec![0, 1, 2]);
-        assert!(rx.recv_batch(100).await.unwrap().unwrap().deleted);
+        assert!(rx.recv_batch(100).await.unwrap().unwrap().kind.is_deleted());
         assert_eq!(
             rx.recv_batch(100).await.unwrap().unwrap().batch.num_rows(),
             1

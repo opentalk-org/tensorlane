@@ -86,7 +86,7 @@ impl Reader {
         let failed: Vec<usize> = (0..schema.fields().len())
             .filter(|i| schema.field(*i).name().starts_with(FAILED))
             .collect();
-        if msg.deleted || failed.is_empty() {
+        if msg.kind.is_deleted() || failed.is_empty() {
             return Ok(Some(msg.clone()));
         }
         let mut drop = vec![false; msg.batch.num_rows()];
@@ -116,7 +116,7 @@ impl Reader {
         let batch = take_rows(&msg.batch, &keep)?
             .project(&visible)
             .map_err(Error::storage)?;
-        Ok(Some(Msg::rows(batch, msg.fresh)))
+        Ok(Some(Msg::rows(batch, msg.kind.is_fresh())))
     }
 }
 
@@ -351,14 +351,14 @@ impl TableStage {
                 };
                 ctx.check_cancelled()?;
                 let n = chunk.rows();
-                let msg = if !msg.deleted && msg.batch.num_rows() > n {
+                let msg = if !msg.kind.is_deleted() && msg.batch.num_rows() > n {
                     let len = msg.batch.num_rows() - n;
-                    rest = Some(Msg::rows(msg.batch.slice(n, len), msg.fresh));
-                    Msg::rows(msg.batch.slice(0, n), msg.fresh)
+                    rest = Some(Msg::rows(msg.batch.slice(n, len), msg.kind.is_fresh()));
+                    Msg::rows(msg.batch.slice(0, n), msg.kind.is_fresh())
                 } else {
                     msg
                 };
-                if msg.deleted {
+                if msg.kind.is_deleted() {
                     let all = permits
                         .clone()
                         .acquire_many_owned(inflight as u32)
@@ -551,14 +551,14 @@ impl TableStage {
     }
 
     async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
-        if msg.deleted {
+        if msg.kind.is_deleted() {
             return Ok(Some(msg));
         }
         let mut batch = msg.batch;
         let n = batch.num_rows();
         // A failed cell skips the columns computed from it, not the row's other columns.
         let mut failed_by: HashMap<&str, Vec<bool>> = HashMap::new();
-        let mut fresh = msg.fresh;
+        let mut fresh = msg.kind.is_fresh();
         for c in &self.columns {
             let mut skip = vec![false; n];
             for a in &c.args {

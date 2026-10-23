@@ -128,7 +128,7 @@ impl ReorderBuffer {
         let slot = Slot::Spilled {
             offset: self.spill_end,
             len: body.len() as u64,
-            flags: m.fresh as u8 | (m.deleted as u8) << 1,
+            flags: m.kind.to_byte(),
         };
         self.spill_end += body.len() as u64;
         Ok(slot)
@@ -151,8 +151,7 @@ impl ReorderBuffer {
             .map_err(Error::storage)?;
         Ok(Msg {
             batch,
-            fresh: flags & 1 != 0,
-            deleted: flags & 2 != 0,
+            kind: crate::edge::Kind::from_byte(flags),
         })
     }
 }

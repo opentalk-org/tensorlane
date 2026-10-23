@@ -236,7 +236,7 @@ impl LoopRowsStage {
                 _ = ctx.loop_done(&this.node.id) => None,
             };
             let Some(msg) = msg else { break };
-            if msg.deleted {
+            if msg.kind.is_deleted() {
                 continue;
             }
             let ids = strings(&msg.batch, "_id");

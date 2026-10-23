@@ -46,7 +46,7 @@ impl OfStage {
     pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
-            if msg.deleted {
+            if msg.kind.is_deleted() {
                 let ids: Vec<String> = strings(&msg.batch, "_id")
                     .into_iter()
                     .flatten()
@@ -70,13 +70,13 @@ impl OfStage {
             if b.num_rows() == 0 {
                 continue;
             }
-            if msg.fresh || ctx.tables.latest(&self.table).await?.is_none() {
+            if msg.kind.is_fresh() || ctx.tables.latest(&self.table).await?.is_none() {
                 ctx.sink(&self.table)
                     .write(Write::Upsert(b.clone()))
                     .await?;
             }
             if let Some(o) = &out {
-                o.send(Msg::rows(b, msg.fresh)).await?;
+                o.send(Msg::rows(b, msg.kind.is_fresh())).await?;
             }
         }
         drop(out);

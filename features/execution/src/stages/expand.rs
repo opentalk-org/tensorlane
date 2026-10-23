@@ -95,7 +95,7 @@ impl ExpandStage {
             && ctx.tables.latest(&self.table).await?.is_some();
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
-            if msg.deleted {
+            if msg.kind.is_deleted() {
                 let gone = self.delete_children(&ctx, &msg.batch).await?;
                 if let Some(o) = &out
                     && !gone.is_empty()
@@ -479,7 +479,7 @@ impl ExpandStage {
         );
         Ok(children
             .filter(|c| c.num_rows() > 0)
-            .map(|batch| Msg::rows(batch, wrote || msg.fresh)))
+            .map(|batch| Msg::rows(batch, wrote || msg.kind.is_fresh())))
     }
 
     /// These children as the output table already holds them: `_id → (key, row)` and the

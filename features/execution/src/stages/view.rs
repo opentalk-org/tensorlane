@@ -769,7 +769,7 @@ impl ViewStage {
         while let Some(item) = merged.next().await {
             let (input, msg) = item?;
             ctx.check_cancelled()?;
-            if msg.deleted {
+            if msg.kind.is_deleted() {
                 let ids = self
                     .deleted_ids(ctx, &arms, &base, &input, &msg.batch)
                     .await?;
@@ -788,7 +788,7 @@ impl ViewStage {
                 continue;
             }
             rows_in += msg.batch.num_rows() as u64;
-            if msg.fresh || changed_def {
+            if msg.kind.is_fresh() || changed_def {
                 done += msg.batch.num_rows() as u64;
             }
             for arm in arms
@@ -809,7 +809,7 @@ impl ViewStage {
                 }
                 snap.memory.insert(input.clone(), vec![msg.batch.clone()]);
                 let out_rows = self.query(ctx, &arm.sql, &snap).await?;
-                let fresh = msg.fresh || changed_def;
+                let fresh = msg.kind.is_fresh() || changed_def;
                 for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                     total += r.num_rows() as u64;
                     let r = match &sink {
