@@ -1389,7 +1389,8 @@ class CountingProxy:
                 for k, v in r.getheaders():
                     if k.lower() not in ("transfer-encoding", "connection", "content-length"):
                         self.send_header(k, v)
-                self.send_header("Content-Length", str(len(data)))
+                length = r.getheader("Content-Length") if self.command == "HEAD" else None
+                self.send_header("Content-Length", length or str(len(data)))
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(data)
@@ -1443,7 +1444,8 @@ def test_the_coordinator_reads_no_table_or_blob_bytes(tmp_path, monkeypatch, mod
         assert proxy.data_reads() == [], proxy.data_reads()
         assert any(path.endswith(".manifest") for _, path in proxy.requests), "the proxy saw the coordinator"
         total = fg.op(m.total)(files)
-        assert p.run(total).wait(120).status == "succeeded"
+        job = p.run(total).wait(120)
+        assert job.status == "succeeded", job._error
         proxy.requests.clear()
         assert p.get(total) == 1
         assert proxy.data_reads() == [], proxy.data_reads()

@@ -1569,16 +1569,76 @@ impl Server {
             generation,
             chunked,
         };
+        // A lease node gets its leases' placement (the per-row workers only) plus what the
+        // home node's placement puts on it; a node only in the latter hosts workers.
+        let serves = |p: &Placement| {
+            worker_specs(&part)
+                .iter()
+                .any(|w| w.name == p.worker && w.ops.iter().any(|o| ops.contains(o)))
+        };
+        let mut hosting: Vec<String> = home_placement
+            .iter()
+            .map(|p| p.node.clone())
+            .filter(|n| *n != home.id && !leasing.iter().any(|l| l.id == *n))
+            .collect();
+        hosting.sort();
+        hosting.dedup();
         for n in leasing.iter().filter(|n| n.id != home.id) {
-            let placement = self.place(&part, n, &leasing)?;
+            let mut placement = self.lease_placement(&part, n, &leasing, &serves)?;
+            placement.extend(
+                home_placement
+                    .iter()
+                    .filter(|p| p.node == n.id && !serves(p))
+                    .cloned(),
+            );
             n.peer.send_message(lease(placement, true)).await?;
         }
+        for n in nodes.iter().filter(|n| hosting.contains(&n.id)) {
+            n.peer
+                .send_message(lease(home_placement.clone(), false))
+                .await?;
+        }
         let home_leases = leasing.iter().any(|n| n.id == home.id);
+        let mut home_placement = home_placement;
+        if home_leases {
+            home_placement.retain(|p| !serves(p));
+            home_placement.extend(self.lease_placement(&part, &home, &leasing, &serves)?);
+        }
         home.peer
             .send_message(lease(home_placement, home_leases))
             .await?;
         tracing::info!(job = %job_id, home = %home.id, leases = leasing.len(), generation, "leased split by partition");
         Ok(true)
+    }
+
+    /// The per-row workers a lease node runs its leases on: its share of their processes,
+    /// at least one each, all on the node itself, so a lost node takes no other node's
+    /// rows with it.
+    fn lease_placement(
+        &self,
+        part: &JobPlan,
+        n: &NodeEntry,
+        leasing: &[Arc<NodeEntry>],
+        serves: &dyn Fn(&Placement) -> bool,
+    ) -> Result<Vec<Placement>> {
+        let dealt = self.place(part, n, leasing)?;
+        let mut mine: Vec<Placement> = dealt
+            .iter()
+            .filter(|p| p.node == n.id && serves(p))
+            .cloned()
+            .collect();
+        for p in dealt.iter().filter(|p| serves(p)) {
+            if !mine.iter().any(|m| m.worker == p.worker) {
+                mine.push(Placement {
+                    worker: p.worker.clone(),
+                    node: n.id.clone(),
+                    host: n.host.clone(),
+                    addr: n.addr.clone(),
+                    count: 1,
+                });
+            }
+        }
+        Ok(mine)
     }
 
     /// The next partition lease for `node`: from the queue, else the oldest lease running
