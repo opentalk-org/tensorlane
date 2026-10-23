@@ -8,15 +8,18 @@ use std::sync::Arc;
 use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::concat_batches;
 use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
-use fg_core::{Error, Key, Result};
+use fg_core::{Error, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
+use fg_system::CallEvent;
 use fg_tables::{KEY_COLUMN, key_array, key_at};
 use futures::TryStreamExt;
 
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
-use super::{ResolvedValue, call_args, report_errors, report_logs, resolve_value_args};
+use super::{
+    ResolvedValue, call_args, fg_catalog_now, report_errors, report_logs, resolve_value_args,
+};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
@@ -37,6 +40,8 @@ pub struct ExpandStage {
     /// The output table had rows of an earlier job: only then can a recomputed parent leave
     /// stale children behind.
     had_rows: bool,
+    /// The project's partition count: a parent's call is in its row's partition.
+    partitions: u32,
 }
 
 impl ExpandStage {
@@ -67,6 +72,7 @@ impl ExpandStage {
                 .unwrap_or_default(),
             values: Vec::new(),
             had_rows: false,
+            partitions: 1,
         })
     }
 
@@ -81,6 +87,10 @@ impl ExpandStage {
             .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", self.op.name)))?;
         self.values = values;
         self.key_base = key;
+        self.partitions = match ctx.plan.partition {
+            Some(r) => r.count,
+            None => ctx.sql.catalog().partitions(None).await?,
+        };
         self.had_rows = !ctx.plan.new_tables.contains(&self.table)
             && ctx.tables.latest(&self.table).await?.is_some();
         while let Some(msg) = input.recv().await? {
@@ -254,6 +264,7 @@ impl ExpandStage {
             .collect();
         let mut computed: Option<RecordBatch> = None;
         let mut failed = vec![false; n];
+        let started = fg_catalog_now();
         if !misses.is_empty() {
             let resp = ctx
                 .workers
@@ -297,6 +308,36 @@ impl ExpandStage {
                     computed_rows.entry(misses[r as usize]).or_default().push(j);
                 }
             }
+        }
+        // fg.calls for a 1→N op is per parent row: one call each that ran.
+        let roots = batch
+            .column_by_name("_parent")
+            .map(|_| strings(&batch, "_parent"));
+        for i in &misses {
+            let i = *i as usize;
+            let children = computed_rows.get(&(i as u32)).map_or(0, Vec::len) as u64;
+            ctx.system.call(CallEvent {
+                id: new_call_id(),
+                job: ctx.job_id.clone(),
+                op: self.op.name.clone(),
+                op_key: self.op.op_key.to_hex(),
+                call_key: Some(keys[i].to_hex()),
+                partition: {
+                    let root = roots.as_ref().and_then(|r| r[i].as_deref());
+                    let root = root.or(pids[i].as_deref()).unwrap_or("");
+                    fg_core::partition_of(root, self.partitions)
+                },
+                worker: "default".into(),
+                attempt: 1,
+                started,
+                finished: Some(fg_catalog_now()),
+                status: if failed[i] { "failed" } else { "succeeded" }.into(),
+                rows_in: 1,
+                rows_out: if failed[i] { 0 } else { children },
+                rows_cached: 0,
+                cursor: None,
+                gpu_seconds: 0.0,
+            });
         }
         let mut order = Vec::new();
         let mut owner_of = Vec::new();

@@ -136,7 +136,7 @@ mode.
 ```
 
 **Cache (section 4).**
-- **Op key:** the code the op reaches, the versions of the packages it imports, `init`, plain args.
+- **Op key:** the code the op reaches, the versions of the packages it imports, `init`. Plain args enter the call and cell keys.
   Versions are automatic: formatting, comments and unreached code never change them.
 - **Per-row nodes:** the row key is the op key plus that row's inputs.
 - **Streaming nodes:** the call key is the op key plus the args plus the identity of each input.

@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph.tables import codec, tensors
-from fieldgraph.worker.inprocess import InProcessWorker, _rank_env
+from fieldgraph.worker.inprocess import InProcessWorker, _rank_env, capture_fds
 
 
 class _NodeServices:
@@ -277,6 +277,7 @@ class _Calls:
 
 def main() -> None:
     tensors.PROCESS_WORKER = True
+    capture_fds()
     worker_name = os.environ.get("FG_WORKER_NAME", "default")
     host = os.environ.get("FG_HOST_ID") or socket.gethostname()
     link = _native.WorkerLink(

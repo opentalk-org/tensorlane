@@ -368,6 +368,12 @@ impl Coordinator {
                         fg_protocol::ArgValue::Const { repr, .. } => {
                             Some(format!("{}={repr}", a.param))
                         }
+                        fg_protocol::ArgValue::Secret { name } => {
+                            Some(format!("{}=secret('{name}')", a.param))
+                        }
+                        fg_protocol::ArgValue::Value { node } => {
+                            Some(format!("{}=Value({node})", a.param))
+                        }
                         _ => None,
                     })
                 })

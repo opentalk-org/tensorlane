@@ -111,6 +111,9 @@ def test_secrets_resolve_on_the_worker_and_are_never_stored(p, monkeypatch):
         + str(rows(p, "SELECT * FROM fg.calls"))
     )
     assert "s3cr3t" not in dumped
+    assert rows(p, "SELECT args FROM fg.ops WHERE name = 'uses_secret'") == [
+        {"args": "[\"token=secret('FG_TEST_TOKEN')\"]"}
+    ]
     monkeypatch.setenv("FG_TEST_TOKEN", "another")
     j2 = p.run(t.y).wait()
     assert progress(j2)["uses_secret"]["cached"] == 1, "only the secret's name is hashed"
