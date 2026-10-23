@@ -581,12 +581,12 @@ behind the calls.
 │ f = t.forward_backward(b) │<────────────────────────────────────────┤ calls run in order,      │
 │ f.result()                │   Reply: rank 0's return value          │ one at a time            │
 │ keeps calls until their   │                                         └──┬────────┬────────┬─────┘
-│ log rows commit           │                                            │ Batch  │ Batch  │ Batch
-└─────────────┬─────────────┘                                            │ (1 row)│ (1 row)│ (1 row)
+│ log rows commit           │                                            │ Rows   │ Rows   │ Rows
+└─────────────┬─────────────┘                                            │(1 call)│(1 call)│(1 call)
               ┆ only when node A is unreachable:                         v        v        v
               ┆ the coordinator relays Call and Reply                 ┌────────┐┌────────┐┌────────┐
               v                                                       │ rank 0 ││ rank 1 ││ ...    │
-┌───────────────────────────┐                                         │ Result ││ Result ││        │
+┌───────────────────────────┐                                         │ Yield  ││ Yield  ││        │
 │ coordinator               │                                         │ = Reply││ dropped││        │
 └───────────────────────────┘                                         └────────┘└────────┘└────────┘
                                          in the background, every ~10 s or 64 MB:
@@ -598,14 +598,15 @@ behind the calls.
 ```
 
 **Several machines.** A DDP actor of 8 ranks with `gpu=1, count=8` on two 4-GPU machines.
-Node A forwards each call to node B over the node-to-node TCP connection; node B hands it
-to its ranks like any remote `Batch`. Only rank 0's `Result` becomes the `Reply`.
+Each rank runs one streaming call whose rows are the calls; node B's ranks read them from
+node A over the node-to-node TCP connection, like the stream of any remote call. A call is
+done when every rank ran it, and only rank 0's `Yield` becomes the `Reply`.
 
 ```
-┌────────┐  Call / Reply  ┌──────────────────────────────┐    Batch    ┌──────────────────────────────┐
+┌────────┐  Call / Reply  ┌──────────────────────────────┐ Read / Rows ┌──────────────────────────────┐
 │ client ├───────────────>│ node A                       ├────────────>│ node B                       │
 │        │<───────────────┤ ranks 0–3, one per GPU       │   (TCP,     │ ranks 4–7, one per GPU       │
-└────────┘                │ rank 0 replies               │    TLS)     │ Results dropped              │
+└────────┘                │ rank 0 replies               │    TLS)     │ Yields dropped               │
                           └──────────────┬───────────────┘             └──────────────────────────────┘
                                          │ log commits             MASTER_ADDR = node A
                                          v
@@ -615,5 +616,6 @@ to its ranks like any remote `Batch`. Only rank 0's `Result` becomes the `Reply`
 ```
 
 **After a crash.** The actor restarts from its last committed `resume=` value (any user
-type; without `resume=`, from `__init__`), replays the committed calls after it, and reports its committed position. The client resends the calls
-it kept after that position, in order.
+type; without `resume=`, from `__init__`), and replays the committed calls after it. The
+client resends the calls it kept, in order: those the log holds come back as hits, the rest
+run.

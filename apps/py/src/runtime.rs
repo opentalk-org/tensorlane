@@ -3,18 +3,21 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_core::{Config, Error};
-use fg_execution::NodeRuntime;
+use fg_execution::{ActorCall, ActorMsg, NodeRuntime, Reply};
 use fg_jobs::{JobOutcome, ProjectHost};
 use fg_protocol::RunRequest;
 use futures::StreamExt;
+use futures::future::BoxFuture;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
+use crate::actor::{ActorLink, Route, Sent};
 use crate::arrow_ffi::{batch_from_py, to_reader};
 use crate::to_py;
 use crate::workers::PyWorkerPool;
@@ -37,6 +40,19 @@ where
     py.detach(|| rt.block_on(f)).map_err(to_py)
 }
 
+/// Test mode commits often so tests see rows quickly; `FG_COMMIT_INTERVAL_MS` sets the
+/// interval, as for `fg node`.
+fn test_config() -> Config {
+    let mut c = Config::test_mode();
+    if let Some(ms) = std::env::var("FG_COMMIT_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        c.commit_interval = Duration::from_millis(ms);
+    }
+    c
+}
+
 pub(crate) fn new_tokio() -> PyResult<Arc<tokio::runtime::Runtime>> {
     Ok(Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -45,6 +61,136 @@ pub(crate) fn new_tokio() -> PyResult<Arc<tokio::runtime::Runtime>> {
             .build()
             .map_err(|e| to_py(Error::Io(e)))?,
     ))
+}
+
+/// Plan and start a job in this process; its id.
+async fn start(
+    host: &Arc<ProjectHost>,
+    node: &Arc<NodeRuntime>,
+    req: RunRequest,
+) -> fg_core::Result<String> {
+    let plan = host.plan(req).await?;
+    let job_id = plan.job_id.clone();
+    host.own(&job_id)?;
+    let (node, host) = (node.clone(), host.clone());
+    tokio::spawn(async move {
+        let id = plan.job_id.clone();
+        let outcome = match node.run(plan, host.control()).await {
+            Ok(()) => JobOutcome::Succeeded,
+            Err(Error::Cancelled) => JobOutcome::Cancelled,
+            Err(e) => JobOutcome::Failed(e.to_string()),
+        };
+        if let Err(e) = host.finish(&id, outcome).await {
+            tracing::error!("recording the end of {id}: {e}");
+        }
+    });
+    Ok(job_id)
+}
+
+/// An actor of this process: its calls go straight to its stage.
+struct Local {
+    host: Arc<ProjectHost>,
+    node: Arc<NodeRuntime>,
+    name: String,
+    request: RunRequest,
+}
+
+impl Local {
+    fn sender(&self) -> fg_core::Result<tokio::sync::mpsc::Sender<ActorMsg>> {
+        self.node
+            .actors
+            .get(&self.name)
+            .map(|(_, tx)| tx)
+            .ok_or_else(|| Error::NotFound(format!("actor {:?} is not running", self.name)))
+    }
+}
+
+/// How long a starting actor may take to take calls.
+const START: Duration = Duration::from_secs(120);
+
+impl Route for Local {
+    fn open(&self) -> BoxFuture<'_, fg_core::Result<()>> {
+        Box::pin(async move {
+            if self.node.actors.get(&self.name).is_some() {
+                return Ok(());
+            }
+            let job = start(&self.host, &self.node, self.request.clone()).await?;
+            let ready = self.node.actors.wait(&self.name, Some(&job), START);
+            tokio::select! {
+                tx = ready => tx.map(|_| ()).ok_or_else(|| {
+                    Error::Worker(format!("actor {:?} did not start within {START:?}", self.name))
+                }),
+                status = self.host.wait(&job, None) => {
+                    let status = status?;
+                    let (_, error) = self.host.status(&job).await?;
+                    Err(Error::Worker(format!(
+                        "actor {:?} ended ({status}) before taking calls: {}",
+                        self.name,
+                        error.unwrap_or_default()
+                    )))
+                }
+            }
+        })
+    }
+
+    fn call(
+        &self,
+        c: Sent,
+    ) -> BoxFuture<'_, fg_core::Result<BoxFuture<'static, fg_core::Result<Reply>>>> {
+        Box::pin(async move {
+            let tx = self.sender()?;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            let name = self.name.clone();
+            let args = c.args()?;
+            tx.send(ActorMsg::Call(ActorCall {
+                handle: c.handle,
+                client: c.client,
+                index: c.index,
+                method: c.method,
+                args,
+                hash: c.hash,
+                reply,
+            }))
+            .await
+            .map_err(|_| Error::NotFound(format!("actor {name:?} is not running")))?;
+            Ok(Box::pin(async move {
+                rx.await
+                    .map_err(|_| Error::NotFound(format!("actor {name:?} stopped")))?
+            }) as BoxFuture<'static, _>)
+        })
+    }
+
+    fn stop(&self, handle: &str) -> BoxFuture<'_, fg_core::Result<()>> {
+        let handle = handle.to_string();
+        Box::pin(async move {
+            let Ok(tx) = self.sender() else { return Ok(()) };
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            if tx.send(ActorMsg::Stop { handle, reply }).await.is_err() {
+                return Ok(());
+            }
+            rx.await.unwrap_or(Ok(()))
+        })
+    }
+
+    fn flush(&self) -> BoxFuture<'_, fg_core::Result<u64>> {
+        Box::pin(async move {
+            let tx = self.sender()?;
+            let (reply, rx) = tokio::sync::oneshot::channel();
+            tx.send(ActorMsg::Flush { reply })
+                .await
+                .map_err(|_| Error::NotFound("the actor stopped".into()))?;
+            rx.await
+                .map_err(|_| Error::NotFound("the actor stopped".into()))?
+        })
+    }
+
+    fn detach(&self, handle: &str) {
+        if let Ok(tx) = self.sender() {
+            let _ = tx.try_send(ActorMsg::Detach {
+                handle: handle.to_string(),
+            });
+        }
+    }
 }
 
 #[pymethods]
@@ -71,8 +217,9 @@ impl Runtime {
             tables: host.tables.clone(),
             sql: host.sql.clone(),
             workers: Arc::new(PyWorkerPool::new(worker)),
-            config: Config::test_mode(),
+            config: test_config(),
             log: None,
+            actors: Arc::default(),
             memory: {
                 let machine = fg_core::machine_memory();
                 fg_core::Budget::new(machine - fg_core::headroom(machine))
@@ -154,23 +301,28 @@ impl Runtime {
     fn submit(&self, py: Python<'_>, request: String) -> PyResult<String> {
         let req: RunRequest = serde_json::from_str(&request)
             .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
-        let h = self.host.clone();
-        let plan = block(py, &self.rt, async move { h.plan(req).await })?;
-        let job_id = plan.job_id.clone();
-        self.host.own(&job_id).map_err(to_py)?;
-        let (node, host) = (self.node.clone(), self.host.clone());
-        self.rt.spawn(async move {
-            let id = plan.job_id.clone();
-            let outcome = match node.run(plan, host.control()).await {
-                Ok(()) => JobOutcome::Succeeded,
-                Err(Error::Cancelled) => JobOutcome::Cancelled,
-                Err(e) => JobOutcome::Failed(e.to_string()),
-            };
-            if let Err(e) = host.finish(&id, outcome).await {
-                tracing::error!("recording the end of {id}: {e}");
-            }
+        let (h, n) = (self.host.clone(), self.node.clone());
+        block(py, &self.rt, async move { start(&h, &n, req).await })
+    }
+
+    /// The handle `handle` (of this client, `client`) of actor `name`, whose job is
+    /// `request`; it starts the actor at its first call.
+    fn actor(
+        &self,
+        name: String,
+        request: String,
+        handle: String,
+        client: String,
+    ) -> PyResult<ActorLink> {
+        let request: RunRequest = serde_json::from_str(&request)
+            .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
+        let route = Arc::new(Local {
+            host: self.host.clone(),
+            node: self.node.clone(),
+            name,
+            request,
         });
-        Ok(job_id)
+        Ok(ActorLink::new(self.rt.clone(), route, handle, client))
     }
 
     /// `(status, error)` of a job.
@@ -258,6 +410,12 @@ impl Runtime {
     fn table_version(&self, py: Python<'_>, table: String) -> PyResult<Option<u64>> {
         let h = self.host.clone();
         block(py, &self.rt, async move { h.table_version(&table).await })
+    }
+
+    /// What made a table (`editable`, `view`, `actor`, ...), if it exists.
+    fn table_kind(&self, py: Python<'_>, table: String) -> PyResult<Option<String>> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.table_kind(&table).await })
     }
 
     /// Record a worker process in `fg.workers`.

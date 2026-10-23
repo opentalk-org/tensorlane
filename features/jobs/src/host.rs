@@ -618,6 +618,11 @@ impl ProjectHost {
         self.tables.latest_version(table).await
     }
 
+    /// What made a table (`editable`, `view`, `of`, `op_output`, `actor`), if it exists.
+    pub async fn table_kind(&self, table: &str) -> Result<Option<String>> {
+        Ok(self.catalog.table(table).await?.map(|t| t.kind))
+    }
+
     /// Record a worker process in `fg.workers`.
     pub async fn register_worker(&self, w: &WorkerRow) -> Result<()> {
         self.catalog.upsert_worker(w).await

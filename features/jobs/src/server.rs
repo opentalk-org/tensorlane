@@ -24,6 +24,8 @@ use serde_json::{Value, json};
 
 use crate::{JobOutcome, ProjectHost};
 
+mod actors;
+
 /// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
 pub const DEFAULT_WORKER: &str = "default";
 
@@ -821,6 +823,7 @@ impl Server {
             }
         };
         let mut node_id = None;
+        let mut relayed = Vec::new();
         while let Some(frame) = incoming.recv().await {
             if let Message::Fetch {
                 seq,
@@ -846,6 +849,10 @@ impl Server {
                 continue;
             };
             let (seq, method) = (*seq, method.clone());
+            if role == "client" && actors::relayed(&method) {
+                relayed.extend(self.relay_actor(&peer, &project, &frame).await);
+                continue;
+            }
             let me = self.clone();
             let peer2 = peer.clone();
             if role == "node" && method == "join" {
@@ -876,6 +883,9 @@ impl Server {
         if let Some(id) = node_id {
             self.node_left(&id).await;
         }
+        relayed.sort();
+        relayed.dedup();
+        self.detach_relayed(&project, relayed).await;
     }
 
     // ── nodes ───────────────────────────────────────────────────────────────
@@ -2163,6 +2173,7 @@ impl Server {
                 let req: RunRequest = parse(arg(&args, "request")?)?;
                 json!(self.submit(project, &host, req).await?)
             }
+            "actor_open" => self.actor_open(project, &host, &args).await?,
             "status" => json!(host.status(arg_str(&args, "job")?).await?),
             "wait" => json!(
                 host.wait(arg_str(&args, "job")?, args["timeout"].as_f64())
@@ -2214,6 +2225,7 @@ impl Server {
             "data_node" => json!(self.data_node(project).await?),
             "call_blob" => json!(host.call_blob(arg_str(&args, "key_base")?).await?),
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),
+            "table_kind" => json!(host.table_kind(arg_str(&args, "table")?).await?),
             "register_worker" => {
                 host.register_worker(&parse(arg(&args, "row")?)?).await?;
                 Value::Null
@@ -2313,6 +2325,7 @@ impl Server {
             partition: None,
             new_tables: Default::default(),
             split: None,
+            idle_ms: None,
         };
         self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;

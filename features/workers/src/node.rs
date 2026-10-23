@@ -34,6 +34,8 @@ use crate::launch::{
 use crate::pool::JobPool;
 use crate::{bundle, env};
 
+mod actors;
+
 pub struct NodeOptions {
     pub coordinator: Address,
     pub mode: Mode,
@@ -136,6 +138,8 @@ struct ProjectNode {
     sql: Arc<SqlEngine>,
     store: Store,
     log: Arc<NodeLog>,
+    /// The project's actors running here: where their calls go (design §3.11).
+    actors: Arc<fg_execution::Actors>,
 }
 
 pub struct NodeHost {
@@ -538,6 +542,11 @@ impl NodeHost {
 
     async fn handle_coordinator(self: Arc<Self>, frame: Frame) {
         let node = self;
+        if let Message::Request { method, .. } = &frame.message
+            && Self::is_actor_request(method)
+        {
+            return node.relay_actor_request(frame);
+        }
         {
             match frame.message {
                 Message::Lease {
@@ -590,7 +599,8 @@ impl NodeHost {
                     let job = args["job"].as_str().unwrap_or_default().to_string();
                     let gone = node.jobs.lock().unwrap().remove(&job);
                     if let Some(j) = gone {
-                        node.clone().reap_later(j.project.clone());
+                        let after = node.idle_after(&j.plan);
+                        node.clone().reap_later(j.project.clone(), after);
                     }
                 }
                 Message::Request { method, args, .. } if method == "edit" => {
@@ -648,6 +658,7 @@ impl NodeHost {
             sql,
             store,
             log,
+            actors: Arc::default(),
         });
         projects.insert(name.to_string(), p.clone());
         Ok(p)
@@ -772,6 +783,7 @@ impl NodeHost {
             workers: Arc::new(JobPool::new(self.clone(), job.clone())),
             config: self.opts.config.clone(),
             memory: self.memory.clone(),
+            actors: pn.actors.clone(),
             log: Some(Arc::new(JobLog {
                 log: pn.log.clone(),
                 job: job.clone(),
@@ -876,14 +888,24 @@ impl NodeHost {
         flush.send().await;
         if whole {
             self.jobs.lock().unwrap().remove(&job_id);
-            self.clone().reap_later(project.clone());
+            self.clone()
+                .reap_later(project.clone(), self.idle_after(&job.plan));
         }
         a.and(b)
     }
 
-    /// Stop a project's worker processes once it has had no job here for `worker_idle`. With
+    /// How long a project's processes stay after this job ends: `worker_idle`, or nothing
+    /// after an actor, whose stop frees its processes (design §3.11).
+    fn idle_after(&self, plan: &JobPlan) -> Duration {
+        match plan.actor() {
+            Some(_) => Duration::ZERO,
+            None => self.opts.worker_idle,
+        }
+    }
+
+    /// Stop a project's worker processes once it has had no job here for `after`. With
     /// no job of the project running, its blobs that no `disk_cache=True` op named go now.
-    fn reap_later(self: Arc<Self>, project: String) {
+    fn reap_later(self: Arc<Self>, project: String, after: Duration) {
         tokio::spawn(async move {
             let idle = |node: &Self| {
                 !node
@@ -899,7 +921,7 @@ impl NodeHost {
             {
                 tracing::warn!("dropping cached blobs of {project}: {e}");
             }
-            tokio::time::sleep(self.opts.worker_idle).await;
+            tokio::time::sleep(after).await;
             if self
                 .jobs
                 .lock()
@@ -1950,7 +1972,14 @@ impl NodeHost {
                 return;
             }
         };
+        let mut handles = Vec::new();
         while let Some(frame) = incoming.recv().await {
+            if let Message::Request { method, .. } = &frame.message
+                && Self::is_actor_request(method)
+            {
+                handles.extend(self.client_actor_request(&peer, &project, &frame).await);
+                continue;
+            }
             let (peer, pn, project) = (peer.clone(), pn.clone(), project.clone());
             tokio::spawn(async move {
                 let seq = frame.message.request_seq().unwrap_or(0);
@@ -1959,6 +1988,7 @@ impl NodeHost {
                 }
             });
         }
+        self.detach_all(&project, handles).await;
     }
 
     /// Rows a partition lease of a split job pushed to this, its home node.

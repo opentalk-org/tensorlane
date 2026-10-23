@@ -152,7 +152,19 @@ class Op:
             raise ValueError(f"op {self.name!r}: batch= is for 1→1 ops only (no yield, no stream parameters)")
         if by is not None and not self._streams:
             raise ValueError(f"op {self.name!r}: by= needs a stream parameter")
-        if resume is not None:
+        # An actor's state (design 3.11) is a parameter of its class's `__init__`.
+        self._resume_init = self._is_class and resume is not None and resume not in names
+        if self._resume_init:
+            init_names = list(inspect.signature(fn).parameters)
+            try:
+                hints = {**typing.get_type_hints(fn.__init__), **hints}
+            except Exception:
+                pass
+            if resume not in init_names:
+                raise ValueError(f"op {self.name!r}: resume= names unknown parameter {resume!r}")
+            if resume not in hints:
+                raise ValueError(f"op {self.name!r}: resume= names {resume!r}, which has no type annotation")
+        elif resume is not None:
             if resume not in names:
                 raise ValueError(f"op {self.name!r}: resume= names unknown parameter {resume!r}")
             if resume not in hints:
@@ -221,11 +233,14 @@ class Op:
             return None
         from fieldgraph.tables.codec import class_name
 
-        hint = self._hints.get(param)
-        args = [a for a in typing.get_args(hint) if a is not type(None)] if typing.get_origin(hint) else []
-        if args:
-            hint = args[0]
+        hint = self._resume_type()
         return class_name(hint) if isinstance(hint, type) else None
+
+    def _resume_type(self) -> Any:
+        """The type the `resume=` parameter is annotated with (`X | None` gives X)."""
+        hint = self._hints.get(self._resume)
+        args = [a for a in typing.get_args(hint) if a is not type(None)] if typing.get_origin(hint) else []
+        return args[0] if args else hint
 
     def _spec(self) -> dict[str, Any]:
         return {
@@ -242,7 +257,12 @@ class Op:
             "params": [
                 {"name": p.name, "stream": p.name in self._streams, "annotation": self._annotation(p.name)}
                 for p in self._params
-            ],
+            ]
+            + (
+                [{"name": self._resume, "stream": False, "annotation": self._annotation(self._resume)}]
+                if self._resume_init
+                else []
+            ),
             "init_values": [{"param": k, "node": v._node.id} for k, v in self._init_values.items()],
             "yield_schema": self._yield_schema,
             "options": {

@@ -7,7 +7,7 @@ use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
     CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest,
-    Target,
+    Shape, Target,
 };
 use fg_tables::Tables;
 use futures::future::BoxFuture;
@@ -246,6 +246,10 @@ impl Coordinator {
                 Some(n) => match &n.kind {
                     NodeKind::View { .. } => "view",
                     NodeKind::Of { .. } => "of",
+                    NodeKind::Call {
+                        shape: Shape::Actor,
+                        ..
+                    } => "actor",
                     _ => "op_output",
                 },
             };
@@ -566,6 +570,7 @@ impl Coordinator {
             code: req.code,
             partition: None,
             split: None,
+            idle_ms: req.idle_ms,
         })
     }
 

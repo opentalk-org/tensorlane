@@ -356,7 +356,7 @@ def main() -> None:
                 # A class op loads once per process, when the process first serves it.
                 code.use(m["job"])
                 for site in services._nodes.values():
-                    if site.op.name == m["op"] and site.op._is_class:
+                    if site.op.name == m["op"] and site.op._is_class and site.shape != "actor":
                         worker._callable(site)
             elif kind == "Batch" and m["mode"] in ("rows", "expand", "costs"):
                 batches.put((m, body))

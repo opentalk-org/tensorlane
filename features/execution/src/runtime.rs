@@ -16,6 +16,7 @@ use tokio::task::JoinSet;
 
 use crate::commit::{CommitLog, CommitSink};
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
+use crate::stages::actor::{self, Actors};
 use crate::stages::{expand, loop_rows, of, source, stream, table, view};
 use crate::worker::{RowsResponse, WorkerPool};
 use fg_batching::Batcher;
@@ -36,6 +37,8 @@ pub struct Ctx {
     pub log: Option<Arc<dyn CommitLog>>,
     /// Outputs of `disk_cache=True` ops: their blobs stay in this machine's disk cache.
     pub disk_cached: fg_graph::DiskCached,
+    /// The project's running actors on this node, where their calls arrive.
+    pub actors: Arc<Actors>,
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
     batchers: Mutex<HashMap<String, Batcher<RowsResponse>>>,
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
@@ -346,6 +349,8 @@ pub struct NodeRuntime {
     pub memory: fg_core::Budget,
     /// This run's side of a split job (`JobPlan::split`); `None` otherwise.
     pub split: Option<SplitSide>,
+    /// The project's running actors on this node (design §3.11).
+    pub actors: Arc<Actors>,
 }
 
 /// Where a split job's per-row rows cross machines.
@@ -449,6 +454,7 @@ impl NodeRuntime {
             memory: self.memory.clone(),
             log: self.log.clone(),
             disk_cached: index.disk_cached(),
+            actors: self.actors.clone(),
             sinks: Mutex::default(),
             batchers: Mutex::default(),
             done: Mutex::default(),
@@ -633,6 +639,14 @@ impl NodeRuntime {
                     shape: Shape::Row | Shape::RowStream,
                     ..
                 } => {}
+                NodeKind::Call {
+                    shape: Shape::Actor,
+                    ..
+                } => {
+                    let stage = actor::ActorStage::new(&ctx, &index, node)?;
+                    let ctx2 = ctx.clone();
+                    set.spawn(async move { stage.run(ctx2).await });
+                }
                 // A source with `resume=` runs as a streaming call with no streams, which
                 // restarts from its last yield of the resume type (design §5).
                 NodeKind::Call { shape, .. }
@@ -878,7 +892,15 @@ impl Wiring {
             .collect();
         for id in &plan.listed {
             let node = index.node(id)?;
-            if let Some(t) = index.table_of(id) {
+            // An actor writes its call log itself, behind the calls.
+            let actor = matches!(
+                node.kind,
+                NodeKind::Call {
+                    shape: Shape::Actor,
+                    ..
+                }
+            );
+            if let Some(t) = index.table_of(id).filter(|_| !actor) {
                 w.tables.insert(t.to_string());
                 w.listed_producer.insert(t.to_string(), id.clone());
             }

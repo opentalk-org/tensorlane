@@ -13,7 +13,9 @@ dynamic batching in the node runtime, async ops, classes with `init` Values, `@f
 per-row ops, sealed secrets, `fg sql`, `fg gc` and `fg diagram`, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
 (ranks are threads in test mode), live editable tables, `follow=True` within one process,
-and feedback loops. A local cluster (`fg server`, `fg node`, `fg worker`;
+feedback loops, and actors (`p.actor`: method calls run at once in order on a class
+instance or a DDP group, a call log replayed and rewound, recovery through `resume=`, idle
+stop, `stop()` and `with`). A local cluster (`fg server`, `fg node`, `fg worker`;
 `fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
 over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
 restarts and re-leases (`docs/features/workers.md`); continuous jobs survive node runtime
@@ -49,7 +51,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
 - `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
 - `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7)
-- `features/streaming/` - Streaming calls: passes, continue, rewind, `resume=`, DDP groups, feedback loops (§3.5, §3.10, §5)
+- `features/streaming/` - Streaming calls: passes, continue, rewind, `resume=`, DDP groups, feedback loops (§3.5, §3.10, §5); actors run as a stage of `features/execution` (§3.11)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
 - `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes` (§2)
@@ -62,11 +64,12 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes; the worker process `python -m fieldgraph.workers`; code bundles)
+  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
   - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
 - `examples/minimal.py` - The minimal program
+- `examples/actor/` - Step-API training against an actor, with a CPU stand-in trainer (`train.py --store DIR` or `--cluster ADDR`)
 - `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
@@ -157,8 +160,8 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 ```
 
 - **Client** (`python/fieldgraph`): builds graphs from the API, computes op keys from the
-  code each op reaches, sends graphs, receives status, logs and `p.sql` results. It sends
-  actor calls straight to the actor's node (actors are not implemented).
+  code each op reaches, sends graphs, receives status, logs and `p.sql` results. An
+  actor's handle (`p.actor`) sends its calls straight to the node holding rank 0.
 - **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
   the next number in one sequence. It stores nothing per row. It is control only, plus one

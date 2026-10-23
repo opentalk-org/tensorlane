@@ -115,6 +115,9 @@ pub enum Shape {
     /// One call with no table input that returns (its arguments are constants and
     /// Values); a Value.
     Value,
+    /// A class instance driven by method calls from the client (`p.actor`, design §3.11):
+    /// one streaming call over its call log, the table it produces.
+    Actor,
 }
 
 impl Shape {
@@ -291,6 +294,10 @@ pub struct RunRequest {
     /// The code process workers run (cluster mode; test mode runs the client's objects).
     #[serde(default)]
     pub code: Option<CodeRef>,
+    /// An actor's job (`p.actor`): it stops after this many ms without a call; `None`
+    /// never stops on idle. Placement only.
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 /// The code of a job, as content-addressed blobs (design §6, "code moves as a blob").
@@ -344,6 +351,9 @@ pub struct JobPlan {
     /// while its other steps run on the home node and read its rows as they come (design §7).
     #[serde(default)]
     pub split: Option<SplitPlan>,
+    /// An actor's job: its idle stop (`RunRequest::idle_ms`).
+    #[serde(default)]
+    pub idle_ms: Option<u64>,
 }
 
 /// How a split job crosses machines: the node runtimes running its partition leases push
@@ -402,6 +412,23 @@ pub struct LoopPlan {
 }
 
 impl JobPlan {
+    /// The actor this job runs (`p.actor`): the name of its call log.
+    pub fn actor(&self) -> Option<&str> {
+        let node = self.graph.nodes.iter().find(|n| {
+            matches!(
+                n.kind,
+                NodeKind::Call {
+                    shape: Shape::Actor,
+                    ..
+                }
+            )
+        })?;
+        self.graph.tables.iter().find_map(|t| match &t.source {
+            TableSource::Node { node: n } if *n == node.id => Some(t.name.as_str()),
+            _ => None,
+        })
+    }
+
     /// The loop a node belongs to.
     pub fn loop_of(&self, node: &str) -> Option<&LoopPlan> {
         self.loops.iter().find(|l| l.nodes.contains(node))

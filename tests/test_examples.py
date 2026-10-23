@@ -129,3 +129,53 @@ def test_the_tour_checks_every_feature(tmp_path, mode):
     assert f"({mode} mode)" in out.stdout.splitlines()[-1]
     assert out.stdout.count("From `") >= 3, "fg diagram after the first section and twice at the end"
     assert max(len(line) for line in out.stdout.splitlines()) <= 120, "diagrams fit 120 columns"
+
+
+def test_actor_example_trains_on_after_a_killed_client(tmp_path, monkeypatch):
+    """examples/actor: step-API training on a `count=4` actor over 2 nodes; a killed client
+    reruns the script and trains on from its first new step (design 9, "Actors")."""
+    from conftest import Cluster, wait_for
+
+    here = ROOT / "examples" / "actor"
+    train = [sys.executable, str(here / "train.py"), "--steps", "40"]
+    ref = subprocess.run([*train, "--store", str(tmp_path / "ref")], cwd=here, capture_output=True, text=True)
+    assert ref.returncode == 0, ref.stderr
+    c = Cluster(tmp_path / "cluster")
+    try:
+        for h in ("h1", "h2"):
+            c.node(h, args=("--memory", "10GB"))
+        env = {**os.environ, "FG_CA": c.ca}
+        cmd = [*train, "--cluster", c.address, "--count", "4"]
+        first = subprocess.Popen(
+            cmd, cwd=here, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        monkeypatch.setenv("FG_CA", c.ca)
+        p = fg.project("lora", cluster=c.address)
+
+        def steps():
+            try:
+                return p.sql("SELECT count(*) AS n FROM lora WHERE method = 'optim_step'").to_pylist()[0]["n"]
+            except Exception:  # noqa: BLE001 - no commit yet
+                return 0
+
+        wait_for(lambda: steps() >= 15, 300, "15 committed steps")
+        first.kill()
+        first.wait()
+        again = subprocess.run(cmd, cwd=here, env=env, capture_output=True, text=True, timeout=600)
+        assert again.returncode == 0, again.stdout + again.stderr
+        hosts = p.sql("SELECT DISTINCT host FROM fg.workers WHERE name = 'lora'").to_pylist()
+        assert len(hosts) == 2
+
+        def losses(q):
+            return [
+                r["loss"]
+                for r in q.sql(
+                    "SELECT reply.value AS loss FROM lora WHERE method = 'forward_backward' ORDER BY _pos"
+                ).to_pylist()
+            ]
+
+        expected = losses(fg.project("lora", store=str(tmp_path / "ref")))
+        assert losses(p) == pytest.approx(expected, rel=1e-4)
+        assert len(expected) == 40
+    finally:
+        c.close()

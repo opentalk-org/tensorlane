@@ -48,6 +48,7 @@ fn shape_label(shape: Shape, result_read: bool) -> String {
         Shape::RowStream => "1→1 (return) + stream in",
         Shape::ExpandStream => "1→N (yield) + stream in",
         Shape::Value => "0→1 (return)",
+        Shape::Actor => "actor (method calls)",
     };
     match result_read && shape.yields_rows() {
         true => format!("{base} + .result"),

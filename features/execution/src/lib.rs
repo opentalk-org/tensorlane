@@ -18,6 +18,9 @@ pub use reorder::ReorderBuffer;
 
 pub use runtime::{NodeRuntime, SplitSide};
 pub use split::{Inbox, Outlet};
+pub use stages::actor::{
+    ActorCall, ActorMsg, Actors, Outcome, RAISED, Reply, UNANSWERED, reply_from_wire, reply_to_wire,
+};
 pub use stages::source::ipc_bytes;
 pub use stages::yields::{IDVAL, INDEX, ROW};
 pub use worker::{

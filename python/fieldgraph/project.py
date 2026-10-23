@@ -17,11 +17,13 @@ import pandas
 import pyarrow as pa
 
 from fieldgraph import _native
+from fieldgraph import streaming as _actors
 from fieldgraph.cache.keys import blake3_hex, git_state
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
 from fieldgraph.graph.spec import Builder
+from fieldgraph.streaming import Actor
 from fieldgraph.tables import codec
 from fieldgraph.workers import bundle as _bundle
 from fieldgraph.workers.inprocess import InProcessWorker
@@ -350,6 +352,20 @@ class Project:
         for r in refresh:
             if not isinstance(r, Op):
                 raise TypeError("refresh= takes Ops")
+        request = self._run_request(targets, follow=follow, refresh=refresh, limit=limit, name=name)
+        return Job(self, self._runtime.submit(request))
+
+    def _run_request(
+        self,
+        targets: Sequence[Column | Table | Value],
+        *,
+        follow: bool = False,
+        refresh: Sequence[Op] = (),
+        limit: int | None = None,
+        name: str | None = None,
+        idle_ms: int | None = None,
+    ) -> str:
+        """The JSON run request of a job over `targets`."""
         b = Builder(self)
         target_specs = [b.target(t) for t in targets]
         spec = b.spec()
@@ -389,10 +405,20 @@ class Project:
             "git_commit": commit,
             "git_dirty_hash": dirty,
             "client_host": socket.gethostname(),
+            "idle_ms": idle_ms,
         }
         if self._cluster is not None:
             request["code"] = _bundle.code_ref(self._runtime, b.node_objs)
-        return Job(self, self._runtime.submit(json.dumps(request)))
+        return json.dumps(request)
+
+    def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> Actor:
+        """A long-lived instance of a class op, driven by method calls (design 3.11)."""
+        ms = _actors.idle_ms(idle)
+        _actors.check(self, name, op)
+        return Actor(self, name, op, ms)
+
+    def _actor_link(self, name: str, request: str, handle: str) -> Any:
+        return self._runtime.actor(name, request, handle, socket.gethostname())
 
     def job(self, id: str) -> Job:
         """Attach to an existing job."""

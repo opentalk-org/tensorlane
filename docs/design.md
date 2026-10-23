@@ -479,7 +479,9 @@ same thing.
 
 ### 3.11 Actors
 
-Status: designed, not implemented.
+Status: implemented in test mode and on a local cluster (direct calls to the node, relayed
+calls on simulated machines, DDP groups over 2 nodes). Measured on one machine only
+(`benches/actor_calls.py`).
 
 An actor is a long-lived instance of a class op, driven by method calls from the client,
 outside the graph: a trainer stepped by the client's own loop, an environment an agent
@@ -501,8 +503,12 @@ with p.actor("lora", lora) as t:
 **An actor is a streaming call over a table.** It adds no rule:
 - **The call log** is the table `<name>`: one row per call, in call order, with `method`,
   `args` and `reply` (structs, encoded like a raw yield table's `value`, section 3.3), and
-  `_id` (the call's index), `_pos`, `_job`, `_call`. It commits like any output. SQL reads
-  it, and nodes read it as an unlisted input at its committed version.
+  `_id` (the call's index), `_pos`, `_job`, `_call`. `args` holds the arguments by
+  parameter name (`args.lr`); `reply` holds the record of the return value (`type` and its
+  fields, `value` for a plain value). It commits like any output. SQL reads it, and nodes
+  read it as an unlisted input at its committed version. Columns unify across calls as in
+  any table; a value whose type does not unify with what the column holds (a str where an
+  earlier call returned an int) is kept whole for replay, and SQL reads its fields as NULL.
 - **The instance** is one streaming call of the op over the log. It reads the call rows in
   order and runs `getattr(instance, method)(*args, **kwargs)`; the return value is that
   row's `reply`. Its call key is hash(op key, identity of the log). `count` is in the op key,
@@ -548,7 +554,8 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   project boundary holds as for every message (section 6).
 - The node runs the call at once on every rank (ranks on other machines through their
   node), and rank 0's reply returns as `Reply` on the same connection. Only a reply of the
-  `resume=` type waits for a commit.
+  `resume=` type, or one holding files (which the client reads from the store), waits for a
+  commit.
 - A client that cannot reach the node (another network, hosted training) sends `Call` and
   receives `Reply` through the coordinator, which relays them; large arguments and replies
   travel as blobs through the store on both paths.
@@ -563,9 +570,9 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   (method and arguments, blobs as hashes) until the node reports its row committed. Those
   bytes are bounded like a commit (64 MB); when they are full, the next method call blocks.
 - When a rank, its process or its machine dies, the coordinator starts the actor again (on
-  another node if needed). It restores from the last committed `resume=` value, catches up
-  through the committed log, and reports its committed position. The client resends its
-  kept calls after that position, in order, and their Futures resolve from the new run.
+  another node if needed). It restores from the last committed `resume=` value and catches
+  up through the committed log. The client resends its kept calls in order: the ones the
+  log holds are hits, the rest run, and their Futures resolve from the new run.
   The user sees latency, not an error.
 - A method that raises restarts nothing: the Future re-raises the exception, the row is
   logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
@@ -742,14 +749,16 @@ are per job and per call, not per row.
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
 | `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes during a call, and in a process worker also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
-| `Call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle position, method, arguments (Arrow, blobs as hashes) / the reply or error, and the committed log position (section 3.11) |
+| `Request` `actor_call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
 
-An actor reuses the other messages: its node sends each call to every rank as a one-row
-`Batch` (through the rank's node when it is on another machine, like any remote batch), and
-rank 0's `Result` becomes the `Reply`. `t.stop()` is a `Call` of the reserved method `stop`,
-ordered after the calls before it; `Cancel` would abort calls in flight.
+An actor reuses the other messages: each rank runs one streaming call (`Batch` in stream
+mode, through the rank's node when it is on another machine, like any remote call) whose
+stream rows are the calls (`Read` / `Rows`), and rank 0's `Yield` becomes the `Reply`.
+`t.stop()` is a `Request` `actor_stop`, sent once the calls before it are answered;
+`actor_flush` commits the log when a handle's kept calls are full; `actor_detach` frees the
+actor for another handle. `Cancel` aborts calls in flight.
 
 **Transports.** Each connection picks the fastest transport both sides support, at `Hello`.
 Messages and semantics are identical on all of them. v1 has three:
@@ -1100,7 +1109,9 @@ sent effects in an editable table (7); an actor replays by position, so a call i
 early in a script rewinds everything after it, and a restart or rewind reruns the calls
 since its last `resume=` value (3.11); after a crash, the calls of an actor's durability window
 run again, so a non-deterministic method's logged reply can differ from the one the client
-already received, and their side effects can repeat (3.11); outside readers see compacted versions only (8); the
+already received, and their side effects can repeat (3.11); a reply or argument whose type
+does not unify with what the call log holds (a method returning a str where another returned
+an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
 
 ## 11 Library (`examples/speech/library/`)
@@ -1154,8 +1165,9 @@ on CPU (`tests/`).
    one slow node, a hot `by=` key, and one delete under a running dedup.
 5. **Actors** (section 3.11) in test mode, then on a local cluster of 2 nodes. Test: a
    single-process actor and a `count=4` DDP actor over 2 nodes; queued Futures; a rerun
-   script that is all hits; a diverging call that rewinds to the checkpoint; kill -9 of a
-   rank mid-call with automatic resend and no duplicate rows; idle stop and restart;
-   `stop()` and `with`; the call log in SQL. Measure the round trip of an empty call,
-   direct and relayed (target, not measured: under 1 ms direct on a LAN), and steps/s with
-   queued Futures.
+   script that is all hits; a diverging call that rewinds to the last `resume=` value;
+   kill -9 of a rank mid-call with automatic resend and no duplicate rows; idle stop and
+   restart; `stop()` and `with`; the call log in SQL. Measure the round trip of an empty
+   call, direct and relayed, and steps/s with queued Futures (`benches/README.md`, "Actor
+   calls": 0.94 ms direct on localhost with debug builds; under 1 ms on a LAN is a target,
+   not measured).

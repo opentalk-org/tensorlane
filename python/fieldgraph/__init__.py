@@ -7,10 +7,13 @@ from fieldgraph._native import PermissionDenied, RecipeConflict, VersionGone
 from fieldgraph.graph.ops import Batch, Op, graph, op, secret
 from fieldgraph.graph.refs import Column, Table, Value
 from fieldgraph.project import Job, Project, Result, project
+from fieldgraph.streaming import Actor, Future
 
 __all__ = [
+    "Actor",
     "Batch",
     "Column",
+    "Future",
     "Job",
     "Op",
     "PermissionDenied",

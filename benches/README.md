@@ -38,6 +38,7 @@ uv run --project python python benches/coordinator_cpu.py 1,3,6 20 # coordinator
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
 uv run --project python python benches/cluster_sim.py 20000 1,2,4  # simulated machines
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
+uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -600,6 +601,25 @@ One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
 | all-hit rerun, 20 000 rows, 5 ops | 2 s | 0.141 s | 0.228 s | (first run 5.66 s) |
 | all-hit rerun, 200 000 rows, 5 ops | 2 s | 0.153 s | 0.164 s | (first run 14.75 s, 1 000 000 cells) |
 | all-hit rerun, 1 000 000 rows | 2 s | not measured | | ≤ 10 s (C-PERF-009) |
+
+## Actor calls
+
+`benches/actor_calls.py 2000`, debug builds, one machine. "direct": a local cluster, the
+client calls the node holding the actor. "relayed": one simulated machine
+(`benches/cluster_sim.py`), the client outside the fabric reaches the coordinator only, which
+relays each call to the node. The feature is new, so there is no "before".
+
+| Bench | Mode | Median | p99 | Target |
+| --- | --- | --- | --- | --- |
+| empty call, waiting for each reply | test mode | 0.438 ms | 2.986 ms | |
+| empty call, waiting for each reply | direct, localhost | 0.943 ms | 1.980 ms | under 1 ms direct on a LAN (C-ACT-063): not measured on a LAN |
+| empty call, waiting for each reply | relayed, simulated link | 3.997 ms | 18.006 ms | |
+| 2000 queued calls `step(x)` | test mode | 1282 calls/s | 2178 calls/s | |
+| 2000 queued calls `step(x)` | direct, localhost | 1190 calls/s | 1548 calls/s | |
+| 2000 queued calls `step(x)` | relayed, simulated link | 750 calls/s | 917 calls/s | |
+
+Queued calls gain little over waited ones: the node runs one call at a time, and each call
+is one `Read` / `Rows` / `Yield` exchange with the worker. A release build is not measured.
 
 ## Known limits these numbers show
 

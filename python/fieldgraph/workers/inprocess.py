@@ -11,8 +11,10 @@ import asyncio
 import collections.abc
 import concurrent.futures
 import contextlib
+import dataclasses
 import importlib.abc
 import importlib.machinery
+import inspect
 import io
 import os
 import random
@@ -25,6 +27,7 @@ import typing
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
+import cloudpickle
 import pyarrow as pa
 
 from fieldgraph.graph.ops import fill
@@ -659,6 +662,12 @@ class InProcessWorker:
         seed_value: int,
     ) -> _StreamRun:
         node = self._node(node_id)
+        env = _rank_env(rank, ranks, call_id, group) if ranks > 1 else None
+        if node.shape == "actor":
+            state = None
+            if resume is not None:
+                state = _record_value(_one_batch(resume), self._blob_path, node.op._resume_type())
+            return _ActorRun(self, node, feed, state, env, seed_value)
         kwargs = self._resolve(node.consts)
         for name, vals in self._values(node, values).items():
             kwargs[name] = vals
@@ -676,7 +685,6 @@ class InProcessWorker:
             kwargs[node.op._resume] = _record_value(
                 _one_batch(resume), self._blob_path, _element_type(node, node.op._resume)
             )
-        env = _rank_env(rank, ranks, call_id, group) if ranks > 1 else None
         return _StreamRun(self, node, kwargs, positions, env, seed_value)
 
     def _row_streams(self, node: CallNode, feed: Any) -> dict[str, _Stream]:
@@ -1144,11 +1152,7 @@ class _StreamRun:
         self.returned = yield from self.worker._yields(self.node, gen)
 
     def _env(self) -> Any:
-        if self.env is None:
-            return contextlib.nullcontext()
-        if not isinstance(os.environ, _RankEnviron):
-            os.environ = _RankEnviron(os.environ)  # type: ignore[assignment]  # noqa: B003 - wraps the real one
-        return _with_env(self.env)
+        return _ranked(self.env)
 
     def next_chunk(self):
         if self.done and self.gen is None:
@@ -1201,6 +1205,124 @@ class _StreamRun:
             except ValueError:
                 return  # running on another thread: closed when its next yield comes back
         self.gen = None
+
+
+@dataclasses.dataclass
+class Raised:
+    """What an actor's rank yields when a method raised; the instance keeps its state."""
+
+    error_type: str
+    message: str
+    traceback: str
+    exception: bytes
+
+
+class _ActorRun:
+    """One rank of an actor (design 3.11): the class instance, built once from `init` (the
+    last `resume=` value in place of its parameter), runs each call row of the feed in
+    order; each reply is one chunk."""
+
+    def __init__(
+        self, worker: InProcessWorker, node: CallNode, feed: Any, state: Any, env: dict | None, seed_value: int
+    ):
+        self.worker, self.node, self.feed, self.state, self.env = worker, node, feed, state, env
+        self.seed = seed_value
+        self.instance: Any = None
+        self.calls = self._calls()
+        self.index = 0
+
+    def _calls(self) -> Iterator[tuple[str, dict[str, Any]]]:
+        offset = 0
+        while True:
+            reader = self.feed.read("calls", 0, offset)
+            if reader is None:
+                return
+            batch = _one_batch(reader)
+            cols = codec.decode_batch(batch, self.worker._blob_path)
+            for i in range(batch.num_rows):
+                offset += 1
+                yield cols["method"][i], cols["args"][i] or {}
+
+    def _env(self) -> Any:
+        return _ranked(self.env)
+
+    def next_chunk(self):
+        errors: list[tuple[int, int, str, str, str, bool]] = []
+        out: Any = None
+        with _Logged() as logs, self._env():
+            try:
+                if self.instance is None:
+                    op = self.node.op
+                    init = self.worker._resolve(op._init)
+                    if self.state is not None:
+                        init[op._resume] = self.state
+                    seed(self.seed)
+                    self.instance = op._fn(**init)
+            except Exception as e:  # noqa: BLE001 - user __init__ may raise anything
+                f = _failure(e)
+                errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
+            if not errors:
+                call = next(self.calls, None)
+                if call is None:
+                    return None
+                method, args = call
+                try:
+                    out = _bound_call(getattr(self.instance, method), args)
+                except Exception as e:  # noqa: BLE001 - the Future re-raises it
+                    out = Raised(
+                        type(e).__name__, str(e), "".join(traceback.format_exception(e)), _pickled(e)
+                    )
+        if errors:
+            return pa.RecordBatch.from_pydict({}), errors, logs, None
+        records = self.worker._records(self.node, [out], 0)
+        records[0]["__fg_index"] = self.index
+        self.index += 1
+        return self.worker._yield_batch(records), errors, logs, None
+
+    def result(self):
+        return None
+
+    def close(self) -> None:
+        return
+
+
+def _bound_call(fn: Callable[..., Any], args: dict[str, Any]) -> Any:
+    """Call `fn` with arguments bound by parameter name (`*args` as a list, `**kwargs` as a
+    dict), as `Actor` sent them."""
+    pos: list[Any] = []
+    kw: dict[str, Any] = {}
+    for p in inspect.signature(fn).parameters.values():
+        if p.name not in args:
+            continue
+        v = args[p.name]
+        if p.kind is p.POSITIONAL_ONLY:
+            pos.append(v)
+        elif p.kind is p.VAR_POSITIONAL:
+            pos.extend(v or ())
+        elif p.kind is p.VAR_KEYWORD:
+            kw.update({k: x for k, x in (v or {}).items() if x is not None})
+        else:
+            kw[p.name] = v
+    out = fn(*pos, **kw)
+    if asyncio.iscoroutine(out):
+        return asyncio.run(out)
+    return out
+
+
+def _pickled(e: BaseException) -> bytes:
+    try:
+        return cloudpickle.dumps(e)
+    except Exception:  # noqa: BLE001 - an exception that cannot travel is raised by name
+        return b""
+
+
+def _ranked(env: dict[str, str] | None) -> Any:
+    """The context a DDP rank's code runs in: its own RANK / WORLD_SIZE / MASTER_* variables."""
+    if env is None:
+        return contextlib.nullcontext()
+    if not isinstance(os.environ, _RankEnviron):
+        os.environ = _RankEnviron(os.environ)  # type: ignore[assignment]  # noqa: B003 - wraps the real one
+    return _with_env(env)
 
 
 @contextlib.contextmanager

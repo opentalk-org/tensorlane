@@ -35,12 +35,13 @@ fn worker_count(index: &GraphIndex<'_>, op: &str) -> u32 {
         .unwrap_or(1)
 }
 
-/// The group size of a streaming op without `by=` (part of its key, design §1 rule 5). A
-/// `store=False` op runs inside its reader, whatever worker serves it fused: it is one call.
+/// The group size of a streaming op without `by=` or an actor (part of its key, design §1
+/// rule 5). A `store=False` op runs inside its reader, whatever worker serves it fused: it is
+/// one call.
 pub(crate) fn ranks(index: &GraphIndex<'_>, node: &NodeSpec) -> u32 {
     match &node.kind {
         NodeKind::Call { op, shape, .. }
-            if matches!(shape, Shape::Stream | Shape::Reduce)
+            if matches!(shape, Shape::Stream | Shape::Reduce | Shape::Actor)
                 && index
                     .op(op)
                     .is_ok_and(|o| o.options.by.is_none() && o.options.store) =>
@@ -63,9 +64,20 @@ impl Identities<'_, '_> {
     fn self_key(&self, node: &NodeSpec) -> Key {
         let mut h = Hasher::new("fg-self");
         match &node.kind {
-            NodeKind::Call { key_base, .. } => {
+            NodeKind::Call {
+                key_base,
+                shape,
+                op,
+                ..
+            } => {
                 h.raw(&key_base.0);
                 h.field(&ranks(self.index, node).to_le_bytes());
+                // An actor's key base names its log only (design §3.11).
+                if *shape == Shape::Actor
+                    && let Ok(o) = self.index.op(op)
+                {
+                    h.raw(&o.op_key.0);
+                }
             }
             NodeKind::View { sql, params, .. } => {
                 h.field(sql.as_bytes());
@@ -512,7 +524,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
         let resumed_source = *shape == Shape::Source && o.options.resume.is_some();
         if !(shape.is_single_call()
             || resumed_source
-            || matches!(shape, Shape::RowStream | Shape::ExpandStream))
+            || matches!(shape, Shape::RowStream | Shape::ExpandStream | Shape::Actor))
         {
             continue;
         }

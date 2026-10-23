@@ -11,14 +11,17 @@ use std::sync::{Arc, Mutex};
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use fg_core::Error;
+use fg_execution::{Reply, reply_from_wire};
 use fg_jobs::{batch_bytes, bytes_batch};
 use fg_protocol::{Frame, Message, Resources};
 use fg_transport::tls::client_config;
 use fg_transport::{Address, Peer, Replies, dial};
+use futures::future::BoxFuture;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use serde_json::{Value, json};
 
+use crate::actor::{ActorLink, Route, Sent};
 use crate::arrow_ffi::{batch_from_py, to_reader};
 use crate::runtime::new_tokio;
 use crate::to_py;
@@ -382,6 +385,33 @@ impl Client {
         de(self.call(py, "table_version", json!({"table": table}))?)
     }
 
+    /// The handle `handle` (of this client, `client`) of actor `name`, whose job is
+    /// `request`; it starts the actor at its first call.
+    fn actor(
+        &self,
+        name: String,
+        request: String,
+        handle: String,
+        client: String,
+    ) -> PyResult<ActorLink> {
+        let request: Value =
+            serde_json::from_str(&request).map_err(|e| to_py(Error::protocol(e)))?;
+        let route = Arc::new(Cluster {
+            coord: self.peer.clone(),
+            project: self.project.clone(),
+            ca_pem: self.ca_pem.clone(),
+            rt: self.rt.handle().clone(),
+            name,
+            request,
+            path: tokio::sync::Mutex::new(None),
+        });
+        Ok(ActorLink::new(self.rt.clone(), route, handle, client))
+    }
+
+    fn table_kind(&self, py: Python<'_>, table: String) -> PyResult<Option<String>> {
+        de(self.call(py, "table_kind", json!({"table": table}))?)
+    }
+
     fn secret(&self, py: Python<'_>, name: String) -> PyResult<Option<String>> {
         de(self.call(py, "secret", json!({"name": name}))?)
     }
@@ -436,5 +466,156 @@ impl Iterator for RemoteReader {
 impl RecordBatchReader for RemoteReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+/// An actor on a cluster: the client calls its node directly, or through the coordinator
+/// when the node does not answer it (another network).
+struct Cluster {
+    coord: Arc<Peer>,
+    project: String,
+    ca_pem: String,
+    rt: tokio::runtime::Handle,
+    name: String,
+    request: Value,
+    /// The connection calls go over: the node's, or the coordinator's (relayed).
+    path: tokio::sync::Mutex<Option<Arc<Peer>>>,
+}
+
+/// How long a handle tries its actor's node before it relays through the coordinator.
+const DIRECT: std::time::Duration = std::time::Duration::from_secs(3);
+
+impl Cluster {
+    async fn peer(&self) -> fg_core::Result<Arc<Peer>> {
+        self.path
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| Error::NotFound(format!("actor {:?} is not open", self.name)))
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        mut args: Value,
+        body: Option<RecordBatch>,
+    ) -> fg_core::Result<BoxFuture<'static, fg_core::Result<(Value, Option<RecordBatch>)>>> {
+        let peer = self.peer().await?;
+        args["name"] = json!(self.name);
+        let frame = Frame {
+            message: Message::Request {
+                seq: peer.seq(),
+                method: method.into(),
+                args,
+            },
+            body,
+        };
+        let mut replies = peer.request_stream(frame).await?;
+        Ok(Box::pin(async move {
+            let f = replies.next().await?;
+            match f.message {
+                Message::Reply { value, .. } => Ok((value, f.body)),
+                other => Err(Error::Protocol(format!("unexpected {}", other.name()))),
+            }
+        }))
+    }
+}
+
+impl Route for Cluster {
+    fn open(&self) -> BoxFuture<'_, fg_core::Result<()>> {
+        Box::pin(async move {
+            let v = self
+                .coord
+                .call(
+                    "actor_open",
+                    json!({"name": self.name, "request": self.request}),
+                )
+                .await?;
+            let addr = v["addr"].as_str().unwrap_or_default().to_string();
+            // The node takes the one-time ticket the coordinator gave for this project.
+            let hello = Message::Hello {
+                process: std::process::id().to_string(),
+                role: "client".into(),
+                project: self.project.clone(),
+                worker: None,
+                ops: vec![],
+                language: "python".into(),
+                resources: Resources::default(),
+                transports: vec![],
+                host: fg_transport::tls::hostname().unwrap_or_default(),
+                labels: vec![],
+                listen: None,
+                token: v["ticket"].as_str().map(str::to_string),
+                code: Default::default(),
+            };
+            let direct = async {
+                let tls = client_config(&self.ca_pem, None)?;
+                let (conn, h) = dial(&Address::parse(&addr)?, hello, Some(tls)).await?;
+                Ok::<_, Error>(Peer::start(conn, h).0)
+            };
+            let peer = match tokio::time::timeout(DIRECT, direct).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) if matches!(e, Error::PermissionDenied(_)) => return Err(e),
+                _ => {
+                    tracing::info!(actor = %self.name, %addr, "the actor's node does not answer; relaying through the coordinator");
+                    self.coord.clone()
+                }
+            };
+            *self.path.lock().await = Some(peer);
+            Ok(())
+        })
+    }
+
+    fn call(
+        &self,
+        c: Sent,
+    ) -> BoxFuture<'_, fg_core::Result<BoxFuture<'static, fg_core::Result<Reply>>>> {
+        Box::pin(async move {
+            let args = json!({
+                "handle": c.handle,
+                "client": c.client,
+                "index": c.index,
+                "method": c.method,
+                "hash": c.hash.to_hex(),
+            });
+            let reply = self.request("actor_call", args, Some(c.args()?)).await?;
+            Ok(Box::pin(async move {
+                let (v, body) = reply.await?;
+                reply_from_wire(&v, body)
+            }) as BoxFuture<'static, _>)
+        })
+    }
+
+    fn stop(&self, handle: &str) -> BoxFuture<'_, fg_core::Result<()>> {
+        let args = json!({"handle": handle});
+        Box::pin(async move {
+            match self.request("actor_stop", args, None).await {
+                Ok(r) => r.await.map(|_| ()),
+                Err(Error::NotFound(_)) => Ok(()),
+                Err(e) => Err(e),
+            }
+        })
+    }
+
+    fn flush(&self) -> BoxFuture<'_, fg_core::Result<u64>> {
+        Box::pin(async move {
+            let (v, _) = self.request("actor_flush", json!({}), None).await?.await?;
+            Ok(v.as_u64().unwrap_or(0))
+        })
+    }
+
+    fn detach(&self, handle: &str) {
+        let Ok(guard) = self.path.try_lock() else {
+            return;
+        };
+        let Some(peer) = guard.clone() else { return };
+        let msg = Message::Request {
+            seq: peer.seq(),
+            method: "actor_detach".into(),
+            args: json!({"name": self.name, "handle": handle}),
+        };
+        self.rt.spawn(async move {
+            let _ = peer.send_message(msg).await;
+        });
     }
 }

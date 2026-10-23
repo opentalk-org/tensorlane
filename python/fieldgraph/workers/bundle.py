@@ -104,10 +104,11 @@ class _Site:
     """A call site as a worker needs it: the op, its constant arguments, and for each ref
     argument whether it is rows (a Table or Column) and the field access applied to it."""
 
-    def __init__(self, op: Any, consts: dict[str, Any], args: list[tuple[str, Any]]):
+    def __init__(self, op: Any, shape: str, consts: dict[str, Any], args: list[tuple[str, Any]]):
         from fieldgraph.graph.refs import Value
 
         self.op = op
+        self.shape = shape
         self.consts = consts
         self.args = [(name, v if isinstance(v, Value) else _Ref(v)) for name, v in args]
 
@@ -188,7 +189,7 @@ def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
         cloudpickle.register_pickle_by_value(m)
     try:
         buf = io.BytesIO()
-        _Pickler(buf).dump({nid: _Site(n.op, n.consts, n.args) for nid, n in sites.items()})
+        _Pickler(buf).dump({nid: _Site(n.op, n.shape, n.consts, n.args) for nid, n in sites.items()})
         return buf.getvalue()
     finally:
         for m in by_value:

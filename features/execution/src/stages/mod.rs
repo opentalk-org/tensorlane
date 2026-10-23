@@ -1,5 +1,6 @@
 //! The stages a job is built from (plan.md "Execution model").
 
+pub mod actor;
 pub mod expand;
 pub mod feed;
 pub mod loop_rows;

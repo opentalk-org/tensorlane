@@ -4,6 +4,7 @@
 
 #![recursion_limit = "256"]
 
+mod actor;
 mod arrow_ffi;
 mod client;
 mod link;
@@ -56,6 +57,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
     m.add_function(wrap_pyfunction!(selects_id, m)?)?;
     m.add_class::<runtime::Runtime>()?;
+    m.add_class::<actor::ActorLink>()?;
+    m.add_class::<actor::ActorReply>()?;
     m.add_class::<workers::Feed>()?;
     m.add_class::<client::Client>()?;
     m.add_class::<link::WorkerLink>()?;
