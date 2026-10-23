@@ -320,6 +320,121 @@ pub fn host_matches(hosts: &[String], labels: &[String]) -> bool {
     hosts.iter().any(|h| h == "*" || labels.contains(h))
 }
 
+/// A node a worker's processes may run on.
+struct Candidate<'a> {
+    id: &'a str,
+    host: &'a str,
+    addr: Option<&'a str>,
+    resources: &'a Resources,
+}
+
+/// Place `spec`'s processes one by one. Each goes to a node running its producers (`near`),
+/// then to the node with the most free GPUs (memory for a CPU worker), the home node first
+/// on ties. A GPU worker whose processes do not all fit the free GPUs is a planning error.
+fn deal(
+    spec: &WorkerSpec,
+    candidates: &[Candidate<'_>],
+    home: &str,
+    near: &std::collections::BTreeSet<String>,
+    specs: &[WorkerSpec],
+    out: &mut Vec<Placement>,
+) -> Result<()> {
+    for _ in 0..spec.count {
+        let free = |n: &Candidate<'_>| free_capacity(n, specs, out);
+        let Some(n) = candidates
+            .iter()
+            .filter(|n| spec.gpu <= 0.0 || free(n).0 + 1e-9 >= spec.gpu)
+            .min_by_key(|n| {
+                let (gpu, memory) = free(n);
+                let room = if spec.gpu > 0.0 {
+                    (gpu * 1000.0) as u64
+                } else {
+                    memory
+                };
+                (
+                    !near.contains(n.id),
+                    std::cmp::Reverse(room),
+                    n.id != home,
+                    n.id,
+                )
+            })
+        else {
+            let free: Vec<String> = candidates
+                .iter()
+                .map(|n| format!("{} {}", n.host, free(n).0))
+                .collect();
+            return Err(Error::Planning(format!(
+                "p.worker({:?}): count={} with gpu={} needs {} GPUs; the hosts it may run on have {} free",
+                spec.name,
+                spec.count,
+                spec.gpu,
+                spec.count as f64 * spec.gpu,
+                free.join(", ")
+            )));
+        };
+        match out
+            .iter_mut()
+            .find(|p| p.worker == spec.name && p.node == n.id)
+        {
+            Some(p) => p.count += 1,
+            None => out.push(Placement {
+                worker: spec.name.clone(),
+                node: n.id.to_string(),
+                host: n.host.to_string(),
+                addr: n.addr.map(str::to_string),
+                count: 1,
+            }),
+        }
+    }
+    Ok(())
+}
+
+/// Free GPUs and memory of a node once the processes placed so far hold theirs (a node
+/// with no memory limit has room for any memory).
+fn free_capacity(n: &Candidate<'_>, specs: &[WorkerSpec], placed: &[Placement]) -> (f64, u64) {
+    let (mut gpu, mut memory) = (0.0, 0u64);
+    for p in placed.iter().filter(|p| p.node == n.id) {
+        if let Some(s) = specs.iter().find(|s| s.name == p.worker) {
+            gpu += s.gpu * p.count as f64;
+            memory += parse_memory(&s.memory).unwrap_or(0) * p.count as u64;
+        }
+    }
+    let limit = match n.resources.memory_bytes {
+        0 => u64::MAX,
+        m => m,
+    };
+    (n.resources.gpu - gpu, limit.saturating_sub(memory))
+}
+
+/// The nodes running the producers of the steps a worker serves, among those placed.
+fn producer_nodes(
+    index: &fg_graph::GraphIndex<'_>,
+    plan: &JobPlan,
+    spec: &WorkerSpec,
+    specs: &[WorkerSpec],
+    placed: &[Placement],
+) -> std::collections::BTreeSet<String> {
+    let producers: std::collections::BTreeSet<&str> = plan
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| index.op_of(n).is_some_and(|o| spec.ops.contains(&o.name)))
+        .flat_map(|n| index.deps(n))
+        .filter_map(|d| index.node(d).ok().and_then(|n| index.op_of(n)))
+        .map(|o| o.name.as_str())
+        .collect();
+    placed
+        .iter()
+        .filter(|p| {
+            p.worker != spec.name
+                && specs.iter().any(|s| {
+                    s.name == p.worker && s.ops.iter().any(|o| producers.contains(o.as_str()))
+                })
+        })
+        .map(|p| p.node.clone())
+        .collect()
+}
+
 /// Worker definitions of a plan plus the implicit `default` worker for unassigned ops.
 pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
     let mut specs = plan.graph.workers.clone();
@@ -886,8 +1001,21 @@ impl Server {
         home: &NodeEntry,
         nodes: &[Arc<NodeEntry>],
     ) -> Result<Vec<Placement>> {
-        let mut out = Vec::new();
-        for spec in worker_specs(plan) {
+        let mut out: Vec<Placement> = Vec::new();
+        let index = fg_graph::GraphIndex::new(&plan.graph)?;
+        let mut specs = worker_specs(plan);
+        // The default worker (on the home node) first, then the others in graph order, so a
+        // step's producers are placed before it.
+        let first_use = |s: &WorkerSpec| {
+            plan.graph
+                .nodes
+                .iter()
+                .position(|n| index.op_of(n).is_some_and(|o| s.ops.contains(&o.name)))
+                .unwrap_or(usize::MAX)
+        };
+        specs.sort_by_key(|s| (s.name != DEFAULT_WORKER, first_use(s)));
+        let all = specs.clone();
+        for spec in specs {
             // Each step runs only on a host whose policy accepts it (design §6).
             let accepting: Vec<&Arc<NodeEntry>> = nodes
                 .iter()
@@ -958,24 +1086,17 @@ impl Server {
                     limits.join(", ")
                 )));
             }
-            // The home node first, then the others in turn.
-            fits.sort_by_key(|n| (n.id != home.id, n.id.clone()));
-            for i in 0..spec.count as usize {
-                let n = fits[i % fits.len()];
-                match out
-                    .iter_mut()
-                    .find(|p: &&mut Placement| p.worker == spec.name && p.node == n.id)
-                {
-                    Some(p) => p.count += 1,
-                    None => out.push(Placement {
-                        worker: spec.name.clone(),
-                        node: n.id.clone(),
-                        host: n.host.clone(),
-                        addr: n.addr.clone(),
-                        count: 1,
-                    }),
-                }
-            }
+            let near = producer_nodes(&index, plan, &spec, &all, &out);
+            let candidates: Vec<Candidate<'_>> = fits
+                .iter()
+                .map(|n| Candidate {
+                    id: &n.id,
+                    host: &n.host,
+                    addr: n.addr.as_deref(),
+                    resources: &n.resources,
+                })
+                .collect();
+            deal(&spec, &candidates, &home.id, &near, &all, &mut out)?;
         }
         // The job's processes on a node hold their memory= while it runs: together they must
         // fit the node's limit, else the last of them would wait for memory forever.
@@ -1838,4 +1959,110 @@ pub fn identity_from(v: &Value) -> Result<Identity> {
         cert_pem: arg_str(v, "cert")?.to_string(),
         key_pem: arg_str(v, "key")?.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(name: &str, gpu: f64, count: u32) -> WorkerSpec {
+        WorkerSpec {
+            name: name.into(),
+            ops: vec![],
+            env: None,
+            cpu: 1.0,
+            gpu,
+            memory: "4GB".into(),
+            count,
+            hosts: vec!["*".into()],
+            fused: false,
+        }
+    }
+
+    fn counts(out: &[Placement]) -> Vec<(String, u32)> {
+        let mut c: Vec<(String, u32)> = out.iter().map(|p| (p.node.clone(), p.count)).collect();
+        c.sort();
+        c
+    }
+
+    #[test]
+    fn processes_go_to_free_gpus_and_never_oversubscribe() {
+        let res: Vec<Resources> = [1.0, 2.0, 3.0]
+            .map(|gpu| Resources {
+                cpu: 8.0,
+                gpu,
+                memory_bytes: 64 << 30,
+            })
+            .to_vec();
+        let ids = ["a", "b", "c"];
+        let candidates: Vec<Candidate<'_>> = ids
+            .iter()
+            .zip(&res)
+            .map(|(id, r)| Candidate {
+                id,
+                host: id,
+                addr: None,
+                resources: r,
+            })
+            .collect();
+        let six = spec("asr", 1.0, 6);
+        let mut out = Vec::new();
+        deal(
+            &six,
+            &candidates,
+            "a",
+            &Default::default(),
+            &[six.clone()],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(
+            counts(&out),
+            [("a".into(), 1), ("b".into(), 2), ("c".into(), 3)]
+        );
+        let seven = spec("asr", 1.0, 7);
+        let mut out = Vec::new();
+        let e = deal(
+            &seven,
+            &candidates,
+            "a",
+            &Default::default(),
+            &[seven.clone()],
+            &mut out,
+        );
+        assert!(e.unwrap_err().to_string().contains("needs 7 GPUs"));
+    }
+
+    #[test]
+    fn a_step_goes_next_to_its_producer_when_it_fits() {
+        let res = [8.0, 8.0].map(|gpu| Resources {
+            cpu: 8.0,
+            gpu,
+            memory_bytes: 64 << 30,
+        });
+        let candidates: Vec<Candidate<'_>> = ["a", "b"]
+            .iter()
+            .zip(&res)
+            .map(|(id, r)| Candidate {
+                id,
+                host: id,
+                addr: None,
+                resources: r,
+            })
+            .collect();
+        let cut = spec("cut", 0.0, 1);
+        let asr = spec("asr", 1.0, 2);
+        let specs = [cut, asr.clone()];
+        let mut out = vec![Placement {
+            worker: "cut".into(),
+            node: "b".into(),
+            host: "b".into(),
+            addr: None,
+            count: 1,
+        }];
+        let near = ["b".to_string()].into_iter().collect();
+        deal(&asr, &candidates, "a", &near, &specs, &mut out).unwrap();
+        assert_eq!(out[1].node, "b");
+        assert_eq!(out[1].count, 2);
+    }
 }

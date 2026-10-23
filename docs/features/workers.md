@@ -74,8 +74,16 @@ At `p.run` the coordinator places every worker definition before it records the 
 - The implicit `default` worker serves the ops no `p.worker` names. It runs one process
   on the home node.
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
-  have at least `gpu` GPUs and a memory limit of at least `memory`. Its `count` processes are dealt over those
-  nodes, home node first.
+  have at least `gpu` GPUs and a memory limit of at least `memory`. Workers are placed in
+  graph order, so a step's producers are placed before it. Its `count` processes are dealt
+  one by one (`deal` in `features/jobs/src/server.rs`), each to:
+  1. a node that runs a worker of one of its producers (graph edges), if it has room;
+  2. else the node with the most free GPUs (free memory for a CPU worker), counting the
+     processes this job placed already;
+  3. the home node first on ties.
+- A GPU worker whose processes do not all fit the free GPUs is a planning error: three
+  nodes with 1, 2 and 3 GPUs take `count=6, gpu=1` as 1/2/3, and `count=7` fails with
+  "needs 7 GPUs; the hosts it may run on have … free".
 - No match is a planning error naming the worker: "no host labelled …", "no host with
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs, preferring one that holds a
