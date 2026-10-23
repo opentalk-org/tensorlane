@@ -217,10 +217,12 @@ depends on timing, batching or placement:
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is recorded in `fg.errors`. Its output cells are NULL,
   and so are the cells computed from them; the row stays in its table and in views over
-  it. A failed 1→N parent has no children. A failed row is sent again after a backoff (100 ms, doubling) that holds no
-  worker process, so the other rows pass the failing one between its attempts, with any
-  `count`. Per-row readers wait at most one attempt (up to `timeout`; set it on slow ops),
-  not `retries × timeout`. Ordered readers wait for the row's last attempt.
+  it. A failed 1→N parent has no children.
+- A failed row is sent again after a backoff (100 ms, doubling, and at least half as long
+  as the failed attempt took) that holds no worker process, so the other rows pass the
+  failing one between its attempts, with any `count`. Per-row readers wait at most one
+  attempt (up to `timeout`; set it on slow ops), not `retries × timeout`. Ordered readers
+  wait for the row's last attempt.
 
 **Versions.**
 - Each commit of a node's output creates a new version. Versions share unchanged data:

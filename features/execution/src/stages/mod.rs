@@ -117,8 +117,9 @@ pub(crate) struct Attempt<R> {
 }
 
 /// Run `attempt` on all rows of `input`, then on the rows that failed, after a backoff (100 ms,
-/// doubling), up to `retries` attempts in all. The backoff holds no worker process, so the
-/// other rows pass a failing one. Returns every attempt, and the errors of the rows that
+/// doubling, and at least half as long as the failed attempt took), up to `retries` attempts
+/// in all. The backoff holds no worker process, so the rows that waited for the failed
+/// attempt pass the failing one. Returns every attempt, and the errors of the rows that
 /// failed all of them (numbered by attempt, rows of `input`).
 pub(crate) async fn with_retries<R, F, Fut>(
     input: &RecordBatch,
@@ -131,6 +132,7 @@ where
     Fut: std::future::Future<Output = Result<R>>,
 {
     let mut rows: Vec<u32> = (0..input.num_rows() as u32).collect();
+    let mut started = std::time::Instant::now();
     let mut resp = attempt(rows.clone(), input.clone()).await?;
     let mut attempts = Vec::new();
     let mut failures: Vec<RowError> = Vec::new();
@@ -156,8 +158,9 @@ where
         if rows.is_empty() || tries >= retries {
             break;
         }
-        tokio::time::sleep(backoff).await;
+        tokio::time::sleep(backoff.max(started.elapsed() / 2)).await;
         backoff *= 2;
+        started = std::time::Instant::now();
         resp = attempt(rows.clone(), crate::util::take_rows(input, &rows)?).await?;
     }
     failures.retain(|e| rows.contains(&e.row));

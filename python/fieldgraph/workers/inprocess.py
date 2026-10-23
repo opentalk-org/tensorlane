@@ -166,6 +166,32 @@ def capture_fds() -> None:
     _fds = _FdCapture()
 
 
+class _Slots:
+    """`n` processes taken in arrival order: a retried row waits behind the rows already
+    waiting (a semaphore lets any waiter take a freed slot)."""
+
+    def __init__(self, n: int) -> None:
+        self.free = n
+        self.waiting: collections.deque[threading.Event] = collections.deque()
+        self.lock = threading.Lock()
+
+    def __enter__(self) -> None:
+        with self.lock:
+            if self.free and not self.waiting:
+                self.free -= 1
+                return
+            turn = threading.Event()
+            self.waiting.append(turn)
+        turn.wait()
+
+    def __exit__(self, *exc: object) -> None:
+        with self.lock:
+            if self.waiting:
+                self.waiting.popleft().set()
+            else:
+                self.free += 1
+
+
 class _Logged:
     def __enter__(self) -> list[tuple[str, str]]:
         self.tees = _install_tees()
@@ -318,7 +344,7 @@ class InProcessWorker:
         # Test mode: per-row requests of an op run at most as many at once as its worker has
         # processes (`count`), as on a cluster, where each process takes one at a time.
         self.processes = processes
-        self.slots: dict[str, threading.Semaphore] = {}
+        self.slots: dict[str, _Slots] = {}
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fg-timeout")
         self.name = f"default@{socket.gethostname()}:{os.getpid()}"
         self.blobs = _BlobPaths()
@@ -413,7 +439,7 @@ class InProcessWorker:
         if self.processes is None:
             return self._call_rows(job, node_id, reader, feed)
         with self.lock:
-            slots = self.slots.setdefault(op, threading.Semaphore(self.processes(op)))
+            slots = self.slots.setdefault(op, _Slots(self.processes(op)))
         with slots:
             return self._call_rows(job, node_id, reader, feed)
 
