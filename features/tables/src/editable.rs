@@ -163,9 +163,18 @@ impl Tables {
     }
 
     pub async fn delete_row(&self, table: &str, id: &str) -> Result<Option<u64>> {
-        let v = self
-            .delete(table, &format!("_id = '{}'", id.replace('\'', "''")))
-            .await?;
+        let predicate = format!("_id = '{}'", id.replace('\'', "''"));
+        let found = match self.latest(table).await? {
+            Some(ds) => ds
+                .count_rows(Some(predicate.clone()))
+                .await
+                .map_err(Error::storage)?,
+            None => 0,
+        };
+        if found == 0 {
+            return Err(Error::NotFound(format!("row {id:?} in {table}")));
+        }
+        let v = self.delete(table, &predicate).await?;
         if let Some(v) = v {
             self.changes.record(table, v, vec![], vec![id.to_string()]);
         }

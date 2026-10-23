@@ -24,6 +24,16 @@ def test_literal_rows_and_edits(p):
     assert [r["_pos"] for r in rows(p, "SELECT _pos FROM labels ORDER BY _pos")] == [[0], [2]]
 
 
+def test_editing_a_missing_row_fails_and_writes_nothing(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    v = p._runtime.table_version("t")
+    with pytest.raises(Exception, match="nope"):
+        t.update("nope", x=2)
+    with pytest.raises(Exception, match="gone"):
+        t.delete("gone")
+    assert p._runtime.table_version("t") == v
+
+
 def test_redefining_unchanged_literal_rows_writes_nothing(p):
     p.table("t", [{"id": "a", "x": 1}])
     v = p._runtime.table_version("t")
