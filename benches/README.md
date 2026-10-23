@@ -514,6 +514,16 @@ optimizes (TLS and S3 client setup per dataset open), not in Fieldgraph's own co
 per-row figure measured over a longer job is smaller, since this cost follows time and
 nodes, not rows.
 
+With one object-store registry per store and its object store held (`fg-store`
+`LanceSession`), the release coordinator reads the CA bundle 0 times in the 3-machine job
+(162 before). Release, 2 runs each: 15.6 and 15.5 µs/row at 1 machine, 13.0 and 13.9 at 3,
+23.5 and 26.2 at 6 (load 4.1–6.8; the second 6-machine run took 15.9 s under that load),
+memory peak 28–34 MB. What remains is spread out: allocation and copies lead the profile
+(`malloc`/`free` about 11%, `memmove` 5%), and there are still 885 `/etc/hosts` reads and
+158 cgroup CPU-quota reads in that job (connections and runtimes made per request; not
+traced further). Per node-second the coordinator spends 15, 11 and 8 ms at 1, 3 and 6
+machines.
+
 #### Projection to 50 and 100 machines
 
 An extrapolation from 4 points on one 6-core host under load, not a measurement.
@@ -525,8 +535,9 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   is not evidence about Fieldgraph.
 - **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
   node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
-  45 750 rows/s and need 0.8–1.5 cores (0.7–1.3 with the release build); 100 machines need 1.6–3.0
-  (1.4–2.6). One core runs out at about 33–60 machines for this 1 ms op (40–70 in release). The cost is per commit log and dataset
+  45 750 rows/s and need 0.8–1.5 cores (0.6–1.2 with the release build and the shared object store);
+  100 machines need 1.6–3.0 (1.2–2.4). One core runs out at about 33–60 machines for this
+  1 ms op (42–84 with the release build and the shared object store). The cost is per commit log and dataset
   open (above), about 17 ms of coordinator CPU per node-second at 3 machines, so it
   scales with machines, not rows.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
@@ -539,7 +550,8 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   requests/s at 50 machines and 3 600 at 100, if it stays linear. Bytes were not
   measured in this run.
 - **First to saturate**: the coordinator's single core, at roughly 33–60 machines for a
-  1 ms op, because its CPU per row grows with the number of nodes committing.
+  1 ms op in debug and 42–84 in release with the shared object store, because its CPU
+  grows with the number of nodes committing.
 
 ## Coordinator CPU per commit
 
