@@ -310,14 +310,24 @@ class Project:
 
     def _worker_specs(self, ops: set[str]) -> list[dict[str, Any]]:
         """Worker definitions, each listing only the ops of this run. A graph listed in
-        `ops=` is fused: the worker serves every op inside it."""
+        `ops=` is fused: the worker serves every op inside it, nested graphs included. An op
+        listed more narrowly on another worker (by name, or through a graph nested inside)
+        runs there instead: the narrowest listing wins."""
         graphs = _graph_ops()
+        owner: dict[str, tuple[int, str]] = {}
+        for w in self._workers.values():
+            for o in w["ops"]:
+                inner = graphs.get(o, {o})
+                for name in inner & ops:
+                    best = owner.get(name)
+                    if best is None or (len(inner), w["name"]) < best:
+                        owner[name] = (len(inner), w["name"])
         out = []
         for w in self._workers.values():
             served: list[str] = []
             for o in w["ops"]:
                 for name in sorted(graphs[o]) if o in graphs else [o]:
-                    if name in ops and name not in served:
+                    if name in ops and owner[name][1] == w["name"] and name not in served:
                         served.append(name)
             out.append({**w, "ops": served, "fused": any(o in graphs for o in w["ops"])})
         return out

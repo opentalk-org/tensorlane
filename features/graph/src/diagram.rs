@@ -79,6 +79,8 @@ struct Builder<'a> {
     result_read: BTreeSet<String>,
     /// Box key → its markers (`store=False`, `by=`, `count=`, `@graph`), the box's second line.
     markers: BTreeMap<String, Vec<String>>,
+    /// Box key → the graphs whose calls made it: (inner nodes, name).
+    graphs: BTreeMap<String, Vec<(usize, String)>>,
     boxes: Vec<NodeBox>,
     by_key: BTreeMap<String, usize>,
     edges: Vec<Edge>,
@@ -516,7 +518,12 @@ impl<'a> Builder<'a> {
                     .and_then(|t| self.table_box.get(t).cloned())
             });
             if let Some(t) = target {
-                self.mark(&t, format!("@graph {name}"));
+                // A graph defined in a function is named `f.<locals>.g`: the box shows `g`.
+                let short = name.rsplit('.').next().unwrap_or(name);
+                self.graphs
+                    .entry(t)
+                    .or_default()
+                    .push((inner.len(), short.to_string()));
             }
         }
     }
@@ -561,6 +568,7 @@ pub fn describe(
             )
             .collect(),
         markers: BTreeMap::new(),
+        graphs: BTreeMap::new(),
         boxes: vec![],
         by_key: BTreeMap::new(),
         edges: vec![],
@@ -580,6 +588,14 @@ pub fn describe(
     }
     for n in &spec.nodes {
         b.graph(n);
+    }
+    // Nested graphs are one marker, the outermost first: a graph holds every node of the
+    // graphs it calls, so it has more inner nodes.
+    for (key, mut graphs) in std::mem::take(&mut b.graphs) {
+        graphs.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| x.1.cmp(&y.1)));
+        graphs.dedup_by(|x, y| x.1 == y.1);
+        let names: Vec<String> = graphs.into_iter().map(|(_, n)| n).collect();
+        b.mark(&key, format!("@graph {}", names.join(" › ")));
     }
     for bx in &mut b.boxes {
         if let Some(m) = b.markers.get(&bx.key) {

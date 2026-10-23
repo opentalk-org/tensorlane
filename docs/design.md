@@ -359,6 +359,15 @@ One rule decides what a listed streaming call does:
 - **Fused.** `p.worker(..., ops=[g])` runs the whole graph in each process of that worker,
   handing data between steps in memory. Fusion is placement only: what is stored and cached
   is the same as unfused. All inner ops must work in that one `env`.
+- **Nested.** A graph may call graphs; it is function composition:
+  - the outer graph's nodes are its own and every node of the graphs it calls, and each
+    graph call is its own node in lineage (`fg.ops` lists both);
+  - table names are project-wide at every depth, and each graph keeps the no-hidden-columns
+    rule for the tables passed to it: an outer graph may name columns on a table an inner
+    graph created and returned;
+  - a worker serving the outer graph fuses everything nested inside it. An inner graph or
+    op listed on another worker runs there instead: the narrowest listing wins;
+  - `fg diagram` marks a box made inside nested graphs `@graph outer › inner`.
 
 ### 3.7 SQL
 

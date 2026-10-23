@@ -98,7 +98,8 @@ class capture:
         return self.nodes
 
     def __exit__(self, *exc: object) -> None:
-        _captures.remove(self.nodes)
+        # By identity: a nested graph's list holds the same nodes as its caller's so far.
+        _captures[:] = [c for c in _captures if c is not self.nodes]
 
 
 class Column:

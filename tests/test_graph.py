@@ -563,6 +563,63 @@ def test_a_graph_returns_dicts_and_tuples_and_is_one_node_in_fg_ops(p):
     assert len(ops) == 1 and ops[0]["doc"] == "Splits documents and counts words."
 
 
+def test_nested_graphs_compose_and_fuse(p):
+    count = fg.op(words)
+    splitter = fg.op(split, key=None)
+
+    @fg.graph
+    def cut(docs):
+        return p.table("parts", splitter(docs.text))
+
+    @fg.graph
+    def prepare(docs):
+        parts = cut(docs)
+        parts["n"] = count(parts.text)
+        return parts
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}, {"id": "b", "text": "Four."}])
+    parts = prepare(docs)
+    p.worker("fused", ops=[prepare])
+    j = p.run(parts.n).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT n FROM parts ORDER BY _pos") == [{"n": 2}, {"n": 1}, {"n": 1}], (
+        "every nested node ran"
+    )
+    names = {r["name"].rsplit(".", 1)[-1] for r in rows(p, "SELECT name FROM fg.ops")}
+    assert {"cut", "prepare"} <= names, "each graph call is its own node"
+    if p._cluster:
+        [served] = rows(p, "SELECT ops FROM fg.workers WHERE name = 'fused' AND alive")
+        assert sorted(served["ops"]) == ["split", "words"], (
+            "the outer graph's worker serves the inner graph's ops"
+        )
+    print(diagram(p))
+    assert "@graph prepare › cut" in diagram(p)
+
+
+def test_an_inner_graph_on_its_own_worker_is_not_fused_into_the_outer(p):
+    count = fg.op(words)
+    splitter = fg.op(split, key=None)
+
+    @fg.graph
+    def cut(docs):
+        return p.table("parts", splitter(docs.text))
+
+    @fg.graph
+    def prepare(docs):
+        parts = cut(docs)
+        parts["n"] = count(parts.text)
+        return parts
+
+    parts = prepare(p.table("docs", [{"id": "a", "text": "One two."}]))
+    p.worker("outer", ops=[prepare])
+    p.worker("inner", ops=[cut])
+    assert p.run(parts.n).wait().status == "succeeded"
+    assert rows(p, "SELECT n FROM parts") == [{"n": 2}]
+    if p._cluster:
+        served = {r["name"]: r["ops"] for r in rows(p, "SELECT name, ops FROM fg.workers WHERE alive")}
+        assert served["outer"] == ["words"] and served["inner"] == ["split"]
+
+
 def run_prepare(p):
     count = fg.op(words)
     splitter = fg.op(split, key=None)
