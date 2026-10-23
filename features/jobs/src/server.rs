@@ -2012,7 +2012,7 @@ mod tests {
             &candidates,
             "a",
             &Default::default(),
-            &[six.clone()],
+            std::slice::from_ref(&six),
             &mut out,
         )
         .unwrap();
@@ -2027,7 +2027,7 @@ mod tests {
             &candidates,
             "a",
             &Default::default(),
-            &[seven.clone()],
+            std::slice::from_ref(&seven),
             &mut out,
         );
         assert!(e.unwrap_err().to_string().contains("needs 7 GPUs"));
