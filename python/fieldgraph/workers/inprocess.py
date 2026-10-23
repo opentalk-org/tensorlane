@@ -1223,7 +1223,13 @@ class _ActorRun:
     order; each reply is one chunk."""
 
     def __init__(
-        self, worker: InProcessWorker, node: CallNode, feed: Any, state: Any, env: dict | None, seed_value: int
+        self,
+        worker: InProcessWorker,
+        node: CallNode,
+        feed: Any,
+        state: Any,
+        env: dict | None,
+        seed_value: int,
     ):
         self.worker, self.node, self.feed, self.state, self.env = worker, node, feed, state, env
         self.seed = seed_value
