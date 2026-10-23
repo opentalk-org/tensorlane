@@ -793,7 +793,7 @@ refers to them). Reading a version GC removed is an error naming the job
 | Evaluate checkpoints | `p.run(tts_ckpts.eval)` (section 3.4) |
 | Finetune from a model | A second training call with `initial_checkpoint=base.result`; `base` unlisted, so it's reused |
 | Finetune on rows the base never saw | SQL view below, then train on it |
-| Audio added after a date | `WHERE _job IN (SELECT id FROM fg.jobs WHERE finished > :since)`: a row's `_job` is the job that committed it |
+| Audio added since a job | `WHERE _id NOT IN (SELECT _id FROM recordings FOR VERSION AS OF :job)`: the rows added after the version `:job` read, whether a job or an `append` wrote them (section 3.3) |
 | Compute a slice first (backfill) | The column on a view of the slice (`recent["asr"] = asr(recent.audio)`); cell keys do not depend on the table, so the full table later hits those rows |
 | Batch plan, then stream it into training | A SQL node or external-SQL op yields plan rows in batch order (one row per sample with `batch_idx`). Per-row `fetch` and `decode` keep that order; a `collate` streaming op (no `by=`, `count=1`) groups consecutive rows by `batch_idx`; the trainer reads batches. Store the plan (`store=True`) or recompute it (`store=False`) |
 | Dedup and quotas while streaming | Streaming functions with `by=` and `resume=` that yield whole rows; they continue over new rows and rewind on edits |

@@ -162,7 +162,9 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 | Different host ids | `tcp` | TLS with the cluster CA; node data ports require client certificates |
 
 - The dialing side lists what it supports in `Hello`; the accepting side answers with the
-  one it chose. `fg.workers.transport` records it per worker process.
+  one it chose. `fg.workers.transport` records it per worker process: the link between
+  the worker and its node runtime. Links between node runtimes (`tcp` across host ids)
+  carry no worker, so they are not rows of `fg.workers`.
 - A receiver maps the sender's arena once; its Arrow arrays point into the region, and
   dropping the last of them sends `Release` so the sender reuses it. The arena file stays
   until the connection closes, so a third process can map a region passed on to it
