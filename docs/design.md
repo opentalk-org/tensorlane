@@ -270,7 +270,7 @@ has `type` and the yields' fields as columns.
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
 - A `store=False` node has no committed version, so it runs as part of whichever node reads
-  it.
+  it, directly or through `t.of(T)` over its yields.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
 
 **Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of

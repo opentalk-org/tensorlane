@@ -467,7 +467,7 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
                 if let Some(p) = self.producer(&input.table)
-                    && !self.stores(p)
+                    && (!self.stores(p) || self.projects_unstored(p))
                     && listed.insert(p.id.clone())
                 {
                     frontier.push(p.id.clone());
@@ -492,6 +492,13 @@ impl<'a> GraphIndex<'a> {
                 (!c.stored || !self.stores(n)).then_some(n)
             })
             .collect()
+    }
+
+    /// A `t.of(T)` over the yields of a `store=False` call: those yields exist only while
+    /// the call runs, so a reader of the projection runs it too.
+    fn projects_unstored(&self, node: &NodeSpec) -> bool {
+        matches!(&node.kind, NodeKind::Of { table, .. }
+            if self.producer(table).is_some_and(|p| !self.stores(p)))
     }
 
     /// Whether a node's output is stored (has a committed version).

@@ -1,5 +1,6 @@
 //! `t.of(T)`: the rows of a yields table whose `type` is `T`, with `T`'s fields as columns.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, BooleanArray, RecordBatch};
@@ -13,13 +14,15 @@ use futures::TryStreamExt;
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{is_user_column, quote, strings};
+use crate::util::{is_user_column, positions, quote, strings};
 
 pub struct OfStage {
     base: String,
     table: String,
     type_name: String,
     fields: Option<Vec<String>>,
+    /// The yields come from a `by=` call: the first `_pos` element is the partition.
+    by: bool,
 }
 
 impl OfStage {
@@ -35,15 +38,23 @@ impl OfStage {
         let out = index
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("{} has no table", node.id)))?;
+        let by = match index.producer(table).map(|n| &n.kind) {
+            Some(NodeKind::Call { op, .. }) => index.op(op)?.options.by.is_some(),
+            _ => false,
+        };
         Ok(OfStage {
             base: table.clone(),
             table: out.to_string(),
             type_name: type_name.clone(),
             fields: fields.clone(),
+            by,
         })
     }
 
     pub async fn run(self, ctx: Arc<Ctx>, mut input: Receiver, out: Option<Sender>) -> Result<()> {
+        // The call that yielded last in each partition: with no stored yields table to
+        // replace them in, the rows of its earlier attempts and earlier runs go at the end.
+        let mut last_call: HashMap<u64, String> = HashMap::new();
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
@@ -70,6 +81,19 @@ impl OfStage {
             if b.num_rows() == 0 {
                 continue;
             }
+            if msg.kind.is_fresh() {
+                let calls = strings(&b, "_call");
+                for (pos, call) in positions(&b).into_iter().zip(calls) {
+                    let part = if self.by {
+                        pos.first().copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    if let Some(call) = call {
+                        last_call.insert(part, call);
+                    }
+                }
+            }
             if msg.kind.is_fresh() || ctx.tables.latest(&self.table).await?.is_none() {
                 ctx.sink(&self.table)
                     .write(Write::Upsert(b.clone()))
@@ -79,8 +103,12 @@ impl OfStage {
                 o.send(Msg::rows(b, msg.kind.is_fresh())).await?;
             }
         }
-        drop(out);
         ctx.sink(&self.table).flush().await?;
+        if ctx.tables.latest(&self.base).await?.is_none() && !last_call.is_empty() {
+            self.drop_other_calls(&ctx, &last_call, out.as_ref())
+                .await?;
+        }
+        drop(out);
         if ctx.plan.limit.is_none()
             && ctx.tables.latest(&self.table).await?.is_some()
             && ctx.tables.latest(&self.base).await?.is_some()
@@ -113,6 +141,47 @@ impl OfStage {
             ctx.sink(&self.table).flush().await?;
         }
         Ok(())
+    }
+
+    /// Delete the rows no call in `last_call` yielded; readers in this job get the deletes.
+    async fn drop_other_calls(
+        &self,
+        ctx: &Arc<Ctx>,
+        last_call: &HashMap<u64, String>,
+        out: Option<&Sender>,
+    ) -> Result<()> {
+        let calls: Vec<String> = last_call.values().map(|c| quote(c)).collect();
+        let columns = match out {
+            Some(_) => "*, _pos, _job, _parent, _call, _cursor",
+            None => "_id",
+        };
+        let sql = format!(
+            "SELECT {columns} FROM \"{}\" WHERE _call IS NULL OR _call NOT IN ({})",
+            self.table.replace('"', "\"\""),
+            calls.join(",")
+        );
+        let mut rows = ctx
+            .sql
+            .query(&sql, &Params::None, &Snapshot::default())
+            .await?;
+        let sink = ctx.sink(&self.table);
+        while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
+            let ids: Vec<String> = strings(&b, "_id")
+                .into_iter()
+                .flatten()
+                .map(|s| quote(&s))
+                .collect();
+            for chunk in ids.chunks(1000) {
+                sink.write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
+                    .await?;
+            }
+            if let Some(o) = out
+                && b.num_rows() > 0
+            {
+                o.send(Msg::deleted_rows(b)).await?;
+            }
+        }
+        sink.flush().await
     }
 
     fn select(&self, b: &RecordBatch) -> Result<RecordBatch> {

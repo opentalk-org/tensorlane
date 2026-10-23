@@ -111,6 +111,49 @@ def test_a_store_false_stream_does_not_run_when_its_reader_hits(p):
     assert again.get("collate", {"done": 0})["done"] == 0, "it runs only inside a reader that computes"
 
 
+def count_steps(ms: Iterable[dict]) -> int:
+    return sum(1 for _ in ms)
+
+
+def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, tmp_path):
+    fails = tmp_path / "fails"
+
+    def flaky(rows: Iterable[dict]) -> Generator[Metric, None, int]:
+        for step in range(200):
+            if step == 60 and fails.exists():
+                n = int(fails.read_text())
+                fails.write_text(str(n - 1)) if n > 1 else fails.unlink()
+                raise RuntimeError("killed")
+            yield Metric(step, loss=1 / (1 + step))
+        return 200
+
+    t = numbered(p, "t", 10)
+    run = fg.op(flaky, store=False, retries=2)(t)
+    metrics = p.table("metrics", run.of(Metric))
+    total_steps = fg.op(count_steps)(metrics)
+
+    # A reader of the yields alone runs the trainer.
+    job = p.run(total_steps).wait()
+    assert job.status == "succeeded", job._error
+    assert p.get(total_steps) == 200
+
+    # A failed attempt restarts from step 0 within the job.
+    fails.write_text("1")
+    job = p.run(metrics, total_steps).wait()
+    assert job.status == "succeeded", job._error
+    assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
+    assert p.get(total_steps) == 200
+
+    # A run that failed left its yields; the next run replaces them.
+    p.table("t").append([{"id": "new", "x": 0}])
+    fails.write_text("2")
+    assert p.run(metrics).wait().status == "failed"
+    assert rows(p, "SELECT count(*) AS n FROM metrics")[0]["n"] > 0
+    job = p.run(metrics).wait()
+    assert job.status == "succeeded", job._error
+    assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
+
+
 def test_stream_marked_by_name_or_per_row(p):
     def count_rows(examples):
         return len(list(examples))
