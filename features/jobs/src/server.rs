@@ -234,6 +234,30 @@ fn partitionable(plan: &JobPlan) -> bool {
     })
 }
 
+/// Ops whose calls run on processes of the job's home node: generator calls (sources,
+/// N→M, N→1, `by=`, DDP) and per-row calls with a stream parameter, directly or inside an
+/// `@fg.graph`.
+fn home_calls(plan: &JobPlan) -> std::collections::BTreeSet<String> {
+    use fg_protocol::{NodeKind, Shape};
+    let at_home = |id: &str| {
+        matches!(
+            plan.graph.node(id).map(|n| &n.kind),
+            Some(NodeKind::Call { shape, .. }) if !matches!(shape, Shape::Row | Shape::Expand)
+        )
+    };
+    plan.graph
+        .nodes
+        .iter()
+        .filter_map(|n| match &n.kind {
+            NodeKind::Call { op, .. } if at_home(&n.id) => Some(op.clone()),
+            NodeKind::Graph { name, inner, .. } if inner.iter().any(|i| at_home(i)) => {
+                Some(name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// What survives a coordinator restart: the jobs not finished yet and the lease generation
 /// counter (`<state dir>/jobs.json`). Everything else lives in the catalogs.
 #[derive(Default, Serialize, Deserialize)]
@@ -884,6 +908,7 @@ impl Server {
         nodes: &[Arc<NodeEntry>],
     ) -> Result<Vec<Placement>> {
         let mut out = Vec::new();
+        let home_calls = home_calls(plan);
         for spec in worker_specs(plan) {
             // Each step runs only on a host whose policy accepts it (design §6).
             let accepting: Vec<&Arc<NodeEntry>> = nodes
@@ -947,12 +972,7 @@ impl Server {
             // of the home node, so a worker serving one keeps them all there when its GPUs
             // fit.
             fits.sort_by_key(|n| (n.id != home.id, n.id.clone()));
-            let generator = plan
-                .graph
-                .ops
-                .iter()
-                .any(|o| o.is_generator && spec.ops.contains(&o.name));
-            if generator
+            if spec.ops.iter().any(|o| home_calls.contains(o))
                 && fits[0].id == home.id
                 && home.resources.gpu >= spec.gpu * f64::from(spec.count)
             {
@@ -1004,13 +1024,7 @@ impl Server {
         homes.sort_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()));
         // Generator calls run on workers of the home node: the least busy node that holds
         // a worker of every generator op is home (with host policies, often the only one).
-        let generators: Vec<&str> = plan
-            .graph
-            .ops
-            .iter()
-            .filter(|o| o.is_generator)
-            .map(|o| o.name.as_str())
-            .collect();
+        let generators: Vec<String> = home_calls(plan).into_iter().collect();
         for home in homes {
             let placement = self.place(plan, home, &nodes)?;
             let holds = |op: &str| {

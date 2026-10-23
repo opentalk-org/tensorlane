@@ -68,9 +68,9 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
   have at least `gpu` GPUs and `memory` RAM. Its `count` processes are dealt over those
   nodes, home node first.
-- A worker serving a generator op (a source, N→M, N→1, a value call, `by=`, DDP) keeps
-  all its processes on the home node when the home node has `count` × `gpu` GPUs:
-  generator calls run there. The home node is one that holds every such worker; when no
+- A worker serving a call that runs on the home node (a source, N→M, N→1, a value call,
+  `by=`, DDP, a per-row op with a stream parameter, or a graph holding one) keeps all its
+  processes on the home node when the home node has `count` × `gpu` GPUs. The home node is one that holds every such worker; when no
   node can, planning fails.
 - No match is a planning error naming the worker: "no host labelled …", "no host with
   gpu …", "no host with memory …".
