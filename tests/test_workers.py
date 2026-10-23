@@ -4,6 +4,7 @@ worker processes speaking FGP, transports, placement, restarts and failures."""
 import json
 import os
 import pathlib
+import re
 import signal
 import subprocess
 import sys
@@ -1265,3 +1266,26 @@ def test_a_node_runs_workers_within_its_memory_limit_and_says_why_one_waits(
         Exception, match=r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB"
     ):
         b.run(tb.d)
+
+
+def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypatch):
+    """A node's deployment mode is no input to planning: the coordinator's `planned` line
+    (op keys, placement) is the same for a `process`, `docker` and `k3s` node. Logged
+    before any worker starts, so no container runtime is needed."""
+    planned = {}
+    for mode in ("process", "docker", "k3s"):
+        c = Cluster(tmp_path / mode, FG_LOG="warn,fg_jobs=info")
+        try:
+            c.node("h1", args=("--runtime", mode))
+            p = c.project(monkeypatch)
+            t = p.table("t", [{"id": "a", "x": 1}])
+            t["y"] = fg.op(double)(t.x)
+            job = p.run(t.y)
+            line = wait_for(lambda: next((ln for ln in c.server.lines if "planned" in ln), None), 60, "plan")
+            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            planned[mode] = re.search(r"ops=(\S+) placement=(\S+)", line).groups()
+            job.cancel()
+        finally:
+            c.close()
+    assert planned["process"] == planned["docker"] == planned["k3s"], planned
+    assert planned["process"][0].startswith("double=")

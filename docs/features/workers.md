@@ -89,6 +89,11 @@ At `p.run` the coordinator places every worker definition before it records the 
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs, preferring one that holds a
   process of every worker serving a generator op.
+- With `FG_LOG=fg_jobs=info` the coordinator logs the decision before any worker starts:
+  `planned job=… home=<host> ops=<name>=<op key>,… placement=<worker>@<host>x<count>,…`.
+  A node's deployment mode is not an input, so the line is the same for `process`,
+  `docker` and `k3s` nodes (`test_the_plan_is_the_same_whatever_mode_the_node_runs_in`).
+  A job split into partition leases over several nodes logs `leased by partition` instead.
 
 ## Starting and restarting workers
 
@@ -184,6 +189,8 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   (below); a node removes the arenas of processes that died without removing their own.
 - A per-row `Batch` carries the op's input columns only; rows' `_id`s stay with the node,
   which matches results by position (a fused graph's router still gets them).
+- `FG_LOG=fgp=trace` logs every message a process sends and receives
+  ([transport.md](transport.md)).
 - QUIC is not implemented.
 
 **Hand-off by reference** (same host id only; across machines bytes are always copied):

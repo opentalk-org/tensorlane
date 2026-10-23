@@ -1204,6 +1204,15 @@ impl Server {
                 .await;
         }
         let (home, placement) = self.plan_placement(&project, &plan)?;
+        // The plan as decided, before any worker starts: a node's deployment mode is no
+        // input to it (C-DEP-004 compares these lines across modes).
+        tracing::info!(
+            job = %job_id,
+            home = %home.host,
+            ops = %plan.graph.ops.iter().map(|o| format!("{}={}", o.name, o.op_key.to_hex())).collect::<Vec<_>>().join(","),
+            placement = %placement.iter().map(|p| format!("{}@{}x{}", p.worker, p.host, p.count)).collect::<Vec<_>>().join(","),
+            "planned"
+        );
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
         if let Some(j) = self.jobs.lock().unwrap().get_mut(job_id) {
             j.redone |= j.generation != 0;
