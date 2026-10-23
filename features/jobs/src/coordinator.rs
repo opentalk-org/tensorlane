@@ -455,26 +455,38 @@ impl Coordinator {
                 );
             }
         }
-        // A fixed table's identity is the version of what its readers take from it: the
-        // cells of its columns listed in this job come from those nodes instead.
+        // A fixed table's identity is that of the nodes whose succeeded run wrote what it
+        // holds (as if they were listed), else the version of what its readers take from it:
+        // the cells of its columns listed in this job come from those nodes instead.
         let mut versions = BTreeMap::new();
+        let mut recorded = BTreeMap::new();
         for (t, v) in &fixed {
-            let listed_columns: Vec<String> = index
+            let ids: BTreeMap<String, Key> = self
+                .catalog
+                .identities(t, *v)
+                .await?
+                .into_iter()
+                .filter_map(|(c, k)| Some((c, Key::from_hex(&k)?)))
+                .collect();
+            let skipped: Vec<String> = index
                 .table(t)
                 .map(|spec| {
                     spec.columns
                         .iter()
-                        .filter(|c| listed.contains(&c.node))
+                        .filter(|c| listed.contains(&c.node) || ids.contains_key(&c.name))
                         .map(|c| c.name.clone())
                         .collect()
                 })
                 .unwrap_or_default();
-            let v = if listed_columns.is_empty() {
+            let v = if skipped.is_empty() {
                 *v
             } else {
-                self.catalog.content_version(t, *v, &listed_columns).await?
+                self.catalog.content_version(t, *v, &skipped).await?
             };
             versions.insert(t.clone(), v);
+            if !ids.is_empty() {
+                recorded.insert(t.clone(), ids);
+            }
         }
         for t in &live_tables {
             let version = self.tables.latest_version(t).await?.unwrap_or(0);
@@ -491,8 +503,15 @@ impl Coordinator {
                 listed: &listed,
                 live_tables: &live_tables,
                 versions: &versions,
+                recorded: &recorded,
             },
         )?;
+        let identities: Vec<(String, String, String)> = streaming
+            .identities
+            .iter()
+            .map(|(t, c, k)| (t.clone(), c.clone(), k.to_hex()))
+            .collect();
+        self.catalog.record_identities(&job_id, &identities).await?;
         self.catalog
             .set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string())
             .await?;

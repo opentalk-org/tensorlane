@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt32Array, new_null_array,
+    Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray, UInt32Array, UInt64Array,
+    new_null_array,
 };
 use arrow::compute::{cast, take};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
@@ -118,6 +119,13 @@ pub fn set_column(
         }
     }
     RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)
+}
+
+/// The `SEED` column of the rows `idx` of a batch whose cell keys are `keys`.
+pub fn seeds(keys: &[fg_core::Key], idx: &[u32]) -> ArrayRef {
+    Arc::new(UInt64Array::from_iter_values(
+        idx.iter().map(|i| fg_protocol::seed(&keys[*i as usize])),
+    ))
 }
 
 pub fn take_rows(batch: &RecordBatch, idx: &[u32]) -> Result<RecordBatch> {

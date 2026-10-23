@@ -168,12 +168,15 @@ impl WorkerPool for PyWorkerPool {
         job_id: &str,
         node: &str,
         op: &str,
+        _call_id: &str,
+        seed: u64,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>> {
         let w = self.worker.clone();
         let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
         Box::pin(async move {
             let call =
-                blocking(move |py| w.call_method1(py, "start_source", (job_id, node, op))).await?;
+                blocking(move |py| w.call_method1(py, "start_source", (job_id, node, op, seed)))
+                    .await?;
             Ok(Box::new(PySource {
                 call: Arc::new(call),
             }) as Box<dyn SourceCall>)
@@ -207,7 +210,9 @@ impl WorkerPool for PyWorkerPool {
                     req.rank,
                     req.ranks,
                 );
-                w.call_method1(py, "start_stream", args)
+                let kwargs = pyo3::types::PyDict::new(py);
+                kwargs.set_item("seed_value", req.seed)?;
+                w.call_method(py, "start_stream", args, Some(&kwargs))
             })
             .await?;
             Ok(Box::new(PyStream {

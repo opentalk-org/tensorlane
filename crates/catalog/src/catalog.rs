@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -368,6 +368,84 @@ impl Catalog {
             }
         }
         Ok(lance_version)
+    }
+
+    /// The node identities a job planned for the tables its listed nodes write: `col` is
+    /// "" for the node producing the table's rows, else a computed column's name.
+    pub async fn record_identities(
+        &self,
+        job: &str,
+        ids: &[(String, String, String)],
+    ) -> Result<()> {
+        for (tbl, col, key) in ids {
+            sqlx::query(
+                "INSERT INTO identities (project, job, tbl, col, key) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&self.project)
+            .bind(job)
+            .bind(tbl)
+            .bind(col)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// The identities `table` at `lance_version` still has from the jobs that wrote it (by
+    /// `col`, as in `record_identities`): the rows', when the last commit of rows came from a
+    /// succeeded job that recorded them, and each column's, when its last commit did.
+    pub async fn identities(
+        &self,
+        table: &str,
+        lance_version: u64,
+    ) -> Result<BTreeMap<String, String>> {
+        let rows = sqlx::query(
+            "SELECT job, columns FROM table_versions WHERE project = $1 AND tbl = $2 AND lance_version <= $3 ORDER BY seq DESC",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(lance_version as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        // The job of each column's last commit; a commit of rows may write any column.
+        let mut last: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut rows_job: Option<Option<String>> = None;
+        for r in rows {
+            let job: Option<String> = r.try_get(0).map_err(err)?;
+            match r.try_get::<Option<String>, _>(1).map_err(err)? {
+                None => {
+                    rows_job = Some(job);
+                    break;
+                }
+                Some(c) => {
+                    for c in serde_json::from_str::<Vec<String>>(&c).unwrap_or_default() {
+                        last.entry(c).or_insert_with(|| job.clone());
+                    }
+                }
+            }
+        }
+        let rows_job = rows_job.flatten();
+        let recorded = sqlx::query(
+            "SELECT i.job, i.col, i.key FROM identities i JOIN jobs j ON j.project = i.project AND j.id = i.job \
+             WHERE i.project = $1 AND i.tbl = $2 AND j.status = 'succeeded'",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut out = BTreeMap::new();
+        for r in recorded {
+            let job: String = r.try_get(0).map_err(err)?;
+            let col: String = r.try_get(1).map_err(err)?;
+            if last.get(&col).unwrap_or(&rows_job).as_deref() == Some(job.as_str()) {
+                out.insert(col, r.try_get(2).map_err(err)?);
+            }
+        }
+        Ok(out)
     }
 
     // ── recipes ────────────────────────────────────────────────────────────────

@@ -822,8 +822,15 @@ impl WorkerPool for JobPool {
         job_id: &str,
         node: &str,
         op: &str,
+        call_id: &str,
+        seed: u64,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>> {
-        let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
+        let (job_id, node, op, call_id) = (
+            job_id.to_string(),
+            node.to_string(),
+            op.to_string(),
+            call_id.to_string(),
+        );
         let this = self.0.clone();
         Box::pin(async move {
             let exec = this.acquire_shared(&op, &Target::Any).await?;
@@ -834,7 +841,14 @@ impl WorkerPool for JobPool {
                 node,
                 mode: BatchMode::Source,
                 process: None,
-                stream: None,
+                stream: Some(StreamStart {
+                    call_id,
+                    seed,
+                    starts: Vec::new(),
+                    rank: 0,
+                    ranks: 1,
+                    group: None,
+                }),
                 feed: false,
             };
             let started = this.run(&exec, msg, None, None).await;
@@ -883,6 +897,7 @@ impl WorkerPool for JobPool {
                 process: None,
                 stream: Some(StreamStart {
                     call_id: req.call_id.clone(),
+                    seed: req.seed,
                     starts: req
                         .starts
                         .iter()

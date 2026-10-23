@@ -74,12 +74,14 @@ pub(crate) async fn loop_cells(
     node: &NodeSpec,
     op: &str,
     input: &RecordBatch,
+    seeds: &[u64],
     logs: &HashMap<String, (Arc<LiveLog>, bool)>,
 ) -> Result<RowsResponse> {
     let streams = stream_args(node);
     let mut calls: JoinSet<Result<RowOutcome>> = JoinSet::new();
     for i in 0..input.num_rows() {
         let row = take_rows(input, &[i as u32])?;
+        let seed = seeds[i];
         let (ctx, node, op) = (ctx.clone(), node.clone(), op.to_string());
         let params = live_params(&ctx, &streams, logs);
         calls.spawn(async move {
@@ -97,6 +99,7 @@ pub(crate) async fn loop_cells(
                     node: node.id.clone(),
                     op,
                     call_id: new_call_id(),
+                    seed,
                     row: Some(row),
                     values: None,
                     resume: None,
@@ -315,6 +318,7 @@ impl LoopRowsStage {
                 node: self.node.id.clone(),
                 op: self.op.name.clone(),
                 call_id: call_id.clone(),
+                seed: fg_protocol::seed(&self.key_base),
                 row: Some(input),
                 values,
                 resume: None,

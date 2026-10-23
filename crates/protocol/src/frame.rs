@@ -74,6 +74,15 @@ pub fn ipc_bytes(batch: &RecordBatch) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Column of a `Rows` or `Expand` batch: each row's RNG seed, derived from its cell key
+/// (`seed`). The worker seeds before it calls the function on the row.
+pub const SEED: &str = "__fg_seed";
+
+/// The RNG seed of a call or cell: the first 8 bytes of its key.
+pub fn seed(key: &fg_core::Key) -> u64 {
+    u64::from_le_bytes(key.0[..8].try_into().expect("a key has 32 bytes"))
+}
+
 /// The body of a `Batch` to a worker: the op's input columns only (design §6). The rows'
 /// `_id`s stay with the node, which matches results to rows by position; only a fused
 /// graph's router, which places rows by root `_id`, gets them.
@@ -325,6 +334,7 @@ mod tests {
                 process: Some(1),
                 stream: Some(crate::StreamStart {
                     call_id: "call-1".into(),
+                    seed: 7,
                     starts: vec![("xs".into(), 1, 5)],
                     rank: 1,
                     ranks: 2,

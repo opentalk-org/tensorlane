@@ -1039,7 +1039,12 @@ impl TableStage {
                         .graph
                         .node(&c.node)
                         .ok_or_else(|| Error::NotFound(format!("node {}", c.node)))?;
-                    super::loop_rows::loop_cells(ctx, node, &c.op.name, &req_input, logs).await?
+                    let seeds: Vec<u64> = misses
+                        .iter()
+                        .map(|i| fg_protocol::seed(&keys[*i as usize]))
+                        .collect();
+                    super::loop_rows::loop_cells(ctx, node, &c.op.name, &req_input, &seeds, logs)
+                        .await?
                 }
                 None => {
                     super::misses::call(
@@ -1047,7 +1052,12 @@ impl TableStage {
                         c,
                         &batch,
                         &misses,
-                        req_input,
+                        crate::util::set_column(
+                            &req_input,
+                            fg_protocol::SEED,
+                            crate::util::seeds(&keys, &misses),
+                            Default::default(),
+                        )?,
                         streams
                             .as_ref()
                             .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),

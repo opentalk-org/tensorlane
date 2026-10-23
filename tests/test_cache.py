@@ -170,6 +170,49 @@ def dyn(name: str) -> int:
     assert any("getattr" in str(x.message) for x in w)
 
 
+def test_module_and_class_state_stay_out_of_the_key(module):
+    src = """
+_MASKS = {{}}
+model = None
+LIMIT = {limit}
+
+
+class Cache:
+    entries = []
+
+
+def load():
+    global model
+    model = object()
+
+
+def masked(n: int) -> int:
+    _MASKS.setdefault(n, n * 2)
+    Cache.entries.append(n)
+    return _MASKS[n] + LIMIT + (model is None)
+"""
+    m = module(src.format(limit=1))
+    first = fg.op(m.masked)._op_key
+    m.masked(3)
+    m.load()
+    assert fg.op(m.masked)._op_key == first, "a filled cache and a rebound global are state"
+    assert fg.op(module(src.format(limit=2)).masked)._op_key != first, "an edited literal is code"
+
+
+def test_a_method_named_eval_does_not_warn(module):
+    m = module("""
+def run(model: str) -> str:
+    model.eval()
+    return eval(model)
+""")
+    with warnings.catch_warnings(record=True) as w:
+        warnings.simplefilter("always")
+        fg.op(m.run)
+    assert [str(x.message) for x in w if "is called" in str(x.message)] == [
+        "op 'run': eval() is called; code reached only this way is invisible to its key"
+    ]
+
+
 def test_typing_aliases_and_callable_objects_in_reached_code(module):
     code = """
 from typing import Iterator

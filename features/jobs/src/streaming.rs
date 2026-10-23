@@ -10,6 +10,8 @@ use fg_protocol::{ArgValue, CallPlan, LoopPlan, NodeKind, NodeSpec, Shape};
 pub(crate) struct StreamingPlan {
     pub calls: BTreeMap<String, CallPlan>,
     pub loops: Vec<LoopPlan>,
+    /// (table, column or "" for its rows, identity) of what this job's listed nodes write.
+    pub identities: Vec<(String, String, Key)>,
 }
 
 pub(crate) struct Inputs<'p> {
@@ -17,6 +19,9 @@ pub(crate) struct Inputs<'p> {
     pub live_tables: &'p BTreeSet<String>,
     /// Versions of unlisted inputs and live tables at job start.
     pub versions: &'p BTreeMap<String, u64>,
+    /// Identities of unlisted inputs that earlier jobs' listed nodes wrote and nothing
+    /// changed since, as `identities` of those jobs' plans recorded them.
+    pub recorded: &'p BTreeMap<String, BTreeMap<String, Key>>,
 }
 
 /// `count` of the worker serving an op (1 on the implicit default worker).
@@ -81,22 +86,27 @@ impl Identities<'_, '_> {
         h.finish()
     }
 
-    /// Identity of a table as read by a listed node: a live editable table or an unlisted
-    /// one by its version at job start; a table computed in this job by its producer's
-    /// identity and those of its listed columns.
+    /// Identity of a table as read by a listed node: a table computed in this job by its
+    /// producer's identity and those of its listed columns; an unlisted one the same way
+    /// when its rows and columns are still what a succeeded run of those nodes wrote
+    /// (`recorded`), else, like a live editable table, by its version at job start.
     /// `columns`: only these columns (a per-row read), else every listed column.
     fn table(&mut self, table: &str, columns: Option<&[String]>) -> Key {
         let mut h = Hasher::new("fg-table");
+        let recorded = self.inputs.recorded.get(table);
         let listed_producer = self
             .index
             .producer(table)
             .filter(|p| self.inputs.listed.contains(&p.id));
-        match listed_producer {
-            Some(p) => {
+        match (listed_producer, recorded.and_then(|r| r.get(""))) {
+            (Some(p), _) => {
                 let id = self.node(&p.id.clone());
                 h.field(b"node").raw(&id.0);
             }
-            None => {
+            (None, Some(id)) => {
+                h.field(b"node").raw(&id.0);
+            }
+            (None, None) => {
                 let v = self.inputs.versions.get(table).copied().unwrap_or(0);
                 let kind: &[u8] = if self.inputs.live_tables.contains(table) {
                     b"live"
@@ -109,15 +119,20 @@ impl Identities<'_, '_> {
             }
         }
         if let Ok(spec) = self.index.table(table) {
-            let cols: Vec<(String, String)> = spec
+            let cols: Vec<(String, Option<Key>, String)> = spec
                 .columns
                 .iter()
-                .filter(|c| self.inputs.listed.contains(&c.node))
                 .filter(|c| columns.is_none_or(|cs| cs.contains(&c.name)))
-                .map(|c| (c.name.clone(), c.node.clone()))
+                .filter_map(|c| {
+                    let id = match self.inputs.listed.contains(&c.node) {
+                        true => None,
+                        false => Some(*recorded?.get(&c.name)?),
+                    };
+                    Some((c.name.clone(), id, c.node.clone()))
+                })
                 .collect();
-            for (name, node) in cols {
-                let id = self.node(&node);
+            for (name, id, node) in cols {
+                let id = id.unwrap_or_else(|| self.node(&node));
                 // An unnamed column is named by its node id, which depends on definition
                 // order in the client; its node's identity names it instead.
                 if !name.starts_with('~') {
@@ -517,7 +532,22 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
             },
         );
     }
-    Ok(StreamingPlan { calls, loops })
+    let mut identities = Vec::new();
+    for t in &index.spec.tables {
+        if let Some(p) = index.producer(&t.name).filter(|p| listed.contains(&p.id)) {
+            identities.push((t.name.clone(), String::new(), ids.node(&p.id)));
+        }
+        for c in &t.columns {
+            if listed.contains(&c.node) && !c.name.starts_with('~') {
+                identities.push((t.name.clone(), c.name.clone(), ids.node(&c.node)));
+            }
+        }
+    }
+    Ok(StreamingPlan {
+        calls,
+        loops,
+        identities,
+    })
 }
 
 /// The op key recorded in `fg.ops`: a DDP group size is part of it (design §4).

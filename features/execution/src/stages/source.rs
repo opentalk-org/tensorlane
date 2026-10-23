@@ -146,7 +146,13 @@ impl SourceStage {
             .await?;
         let mut src = ctx
             .workers
-            .start_source(&ctx.job_id, &self.node, &self.op.name)
+            .start_source(
+                &ctx.job_id,
+                &self.node,
+                &self.op.name,
+                &call_id,
+                fg_protocol::seed(&self.call_key),
+            )
             .await?;
         let limit = ctx.plan.limit;
         let mut produced = 0u64;

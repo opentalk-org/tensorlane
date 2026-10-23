@@ -369,10 +369,10 @@ def main() -> None:
                     run = worker.start_stream(
                         job, node, op, st["call_id"], _part(body, "row"), _part(body, "values"),
                         _part(body, "resume"), [tuple(s) for s in st["starts"]], feed,
-                        st["rank"], st["ranks"], st["group"],
+                        st["rank"], st["ranks"], st["group"], seed_value=st["seed"],
                     )  # fmt: skip
                 else:
-                    run = worker.start_source(job, node, op)
+                    run = worker.start_source(job, node, op, m["stream"]["seed"])
                 calls.start(seq, job, op, run)
                 result(seq, [])
             elif kind == "Read":

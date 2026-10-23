@@ -161,6 +161,37 @@ def test_rerun_is_a_hit_and_a_new_row_is_a_new_call(p, tmp_path):
     assert rows(p, "SELECT n FROM counts") == [{"n": 6}]
 
 
+def test_an_input_hits_listed_or_unlisted(p, tmp_path):
+    log = tmp_path / "calls.txt"
+
+    def count(xs: Iterable[dict]) -> Iterator[dict]:
+        with open(log, "a") as f:
+            f.write("call\n")
+        yield {"n": len(list(xs))}
+
+    def calls():
+        return log.read_text().count("call")
+
+    t = numbered(p, "t", 5)
+    batches = p.table("batches", fg.op(collate)(t, size=2))
+    out = p.table("counts", fg.op(count)(batches))
+    assert p.run(batches, out).wait().status == "succeeded"
+    assert p.run(out).wait().status == "succeeded"
+    assert p.run(batches, out).wait().status == "succeeded"
+    assert calls() == 1, "batches is the same input whether listed or not"
+    t.append([{"id": "new", "x": 1}])
+    p.run(out).wait()
+    assert calls() == 1, "unlisted batches did not change"
+    p.run(batches, out).wait()
+    p.run(out).wait()
+    assert calls() == 2
+    batches["size"] = fg.op(len)(batches.value)
+    p.run(batches["size"]).wait()
+    p.run(out).wait()
+    assert calls() == 3, "a column committed since is new input"
+    assert rows(p, "SELECT n FROM counts") == [{"n": 3}]
+
+
 def test_value_arguments_live_and_committed(p, tmp_path):
     log = tmp_path / "base.txt"
 

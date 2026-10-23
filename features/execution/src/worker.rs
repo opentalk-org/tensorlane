@@ -86,6 +86,8 @@ pub struct StreamRequest {
     pub node: String,
     pub op: String,
     pub call_id: String,
+    /// The worker seeds the call's RNGs with this (from its call key).
+    pub seed: u64,
     /// The row a per-row call runs on (one column per parameter, as in `RowsRequest`).
     pub row: Option<RecordBatch>,
     /// Values of `Value` arguments: one row, one column per parameter.
@@ -151,11 +153,14 @@ pub trait WorkerPool: Send + Sync {
             )))
         })
     }
+    /// `seed`: the call's RNG seed (from its call key).
     fn start_source(
         &self,
         job_id: &str,
         node: &str,
         op: &str,
+        call_id: &str,
+        seed: u64,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
     fn start_stream(&self, req: StreamRequest) -> BoxFuture<'_, Result<Box<dyn StreamCall>>>;
     /// The code version a worker in another language declared for `op` in its `Hello`;

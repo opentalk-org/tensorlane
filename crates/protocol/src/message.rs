@@ -19,11 +19,14 @@ pub enum BatchMode {
     Stream,
 }
 
-/// How a `Stream` batch starts. The body has one row with a struct column for each of
-/// `row`, `values` and `resume` that is present.
+/// How a `Stream` or `Source` batch starts. A `Stream` body has one row with a struct
+/// column for each of `row`, `values` and `resume` that is present.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StreamStart {
     pub call_id: String,
+    /// The worker seeds the generators the call may draw from (Python `random`, NumPy,
+    /// torch) with this, derived from the call key (`seed`), before it starts the call.
+    pub seed: u64,
     /// `(param, pass, offset)` where each stream parameter continues.
     pub starts: Vec<(String, u64, u64)>,
     pub rank: u32,

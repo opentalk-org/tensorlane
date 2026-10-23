@@ -305,8 +305,8 @@ the job.
 set:
 1. **Plan.** Only the eval op runs. Checkpoints and the test set are unlisted, so they are
    read at their versions committed at job start.
-2. **Keys.** For each checkpoint row: row key = hash(eval op key, checkpoint hash, test-set
-   version).
+2. **Keys.** For each checkpoint row: row key = hash(eval op key, checkpoint hash, the test
+   set's identity, section 3.5).
 3. **Probe.** Hits are skipped.
 4. **Run.** Misses run: new checkpoints, changed eval code or config, or a changed test set.
 5. **Empty inputs.** If there are no checkpoint rows, nothing runs and `progress` shows 0
@@ -323,10 +323,12 @@ One rule decides what a listed streaming call does:
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
 | Anything else | A new call |
 
-- **Call key** = hash(op key, plain args, identity of each input). An unlisted input's
-  identity is its committed version; a listed input's identity is its node's key, computed
-  the same way. So the key is known before the run, and rerunning an unchanged pipeline is
-  all hits.
+- **Call key** = hash(op key, plain args, identity of each input). A listed input's
+  identity is its node's key, computed the same way. An unlisted input whose committed
+  rows and columns are still what a succeeded job's listed nodes wrote has those nodes'
+  keys as its identity, the same as when listed; any other unlisted input's identity is
+  its committed version. So the key is known before the run, rerunning an unchanged
+  pipeline is all hits, and a step hits whether its input is listed or not.
 - **Who continues** depends on how the function reads, not on a flag:
 
   | Function | New input rows |
@@ -479,11 +481,16 @@ same thing.
   - **Code the op reaches.** Starting from the function, or the whole body of a class, the
     client follows every global name it uses, including imports inside functions:
     functions and classes of the project and local libraries are followed recursively;
-    module-level constants are hashed by value (a dict of functions is followed into each
-    function); closures, defaults and decorators are followed the same way. Each piece is
-    hashed as normalized syntax, so comments, docstrings, formatting and the names of local
-    variables do not count (parameter names do).
+    module-level and class-level constants are hashed by value (a dict of functions is
+    followed into each function); closures, defaults and decorators are followed the same
+    way. Each piece is hashed as normalized syntax, so comments, docstrings, formatting and
+    the names of local variables do not count (parameter names do).
     Editing code no op reaches changes no key.
+  - **State is not code.** A module- or class-level name assigned a literal
+    (`LIMIT = 2`, `_MASKS = {}`) is keyed by that literal, so a cache the program fills
+    while it runs keeps the key. A name a function rebinds with `global` (`model = None`
+    set by `load()`) is keyed by its module-level assignment only. Values that change
+    results at run time are arguments.
   - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
     the package; its version comes from the env's `uv.lock` and stands for the package's
     code. A package function or class the op reaches directly (an op over
@@ -502,7 +509,7 @@ same thing.
     package versions changed (`packages`) and whether it reaches other functions
     (`reaches`); it does not show which reached function's body changed.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
-  row, the version of each stream parameter). It does not depend on which table or view the row was
+  row, the identity of each stream parameter, section 3.5). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
   - A `store=False` column of the same table enters by its cell key, not its value, so
     making an op `store=False` changes the keys of the cells computed from it. Such a

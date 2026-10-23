@@ -13,6 +13,7 @@ import concurrent.futures
 import contextlib
 import io
 import os
+import random
 import socket
 import sys
 import threading
@@ -33,6 +34,8 @@ if TYPE_CHECKING:
     from fieldgraph.graph.refs import CallNode
     from fieldgraph.project import Project
 
+# Each row's RNG seed in a per-row batch (fg_protocol::SEED).
+SEED = "__fg_seed"
 YIELD_CHUNK = 256
 # A source's chunk is returned this long after its first yield (seconds).
 YIELD_WAIT = 0.05
@@ -224,6 +227,33 @@ class _Failure(Exception):
         return [(i, f.attempt, f.error_type, f.message, f.tb, f.oom) for f in [*self.earlier, self]]
 
 
+def seed(value: int) -> None:
+    """Seed the generators a call may draw from (Python's, NumPy's and torch's, when loaded),
+    so its results depend on its key only, not on what else ran in the process."""
+    random.seed(value)
+    np = sys.modules.get("numpy")
+    if np is not None:
+        np.random.seed(value & 0xFFFFFFFF)
+    torch = sys.modules.get("torch")
+    if torch is not None and hasattr(torch, "default_generator"):
+        torch.default_generator.manual_seed(value)
+        if torch.cuda.is_initialized():
+            torch.cuda.manual_seed_all(value)
+
+
+def _seeds(batch: pa.RecordBatch) -> tuple[pa.RecordBatch, list[int]]:
+    """`batch` without its `SEED` column, and the seeds (0 for every row without one)."""
+    i = batch.schema.get_field_index(SEED)
+    if i < 0:
+        return batch, [0] * batch.num_rows
+    return batch.remove_column(i), batch.column(i).to_pylist()
+
+
+def _seeded(value: int, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
+    seed(value)
+    return fn(**kwargs)
+
+
 def _failure(e: BaseException) -> _Failure:
     oom = type(e).__name__ in ("OutOfMemoryError", "MemoryError") or "out of memory" in str(e).lower()
     return _Failure(type(e).__name__, str(e), "".join(traceback.format_exception(e)), oom)
@@ -345,8 +375,8 @@ class InProcessWorker:
                 raise
             raise _failure(e) from None
 
-    def _call(self, fn: Callable[..., Any], kwargs: dict[str, Any]) -> Any:
-        out = fn(**kwargs)
+    def _call(self, fn: Callable[..., Any], kwargs: dict[str, Any], seed_value: int) -> Any:
+        out = _seeded(seed_value, fn, kwargs)
         if asyncio.iscoroutine(out):
             return asyncio.run(out)
         return out
@@ -366,6 +396,9 @@ class InProcessWorker:
         batch = reader.read_all().combine_chunks().to_batches()
         rows = batch[0] if batch else None
         n = rows.num_rows if rows is not None else 0
+        seeds = [0] * n
+        if rows is not None:
+            rows, seeds = _seeds(rows)
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
         values: list[Any] = [None] * n
@@ -380,7 +413,9 @@ class InProcessWorker:
                 # The node runtime packed this request as one batch (features/batching).
                 kwargs = _batch_kwargs(consts, cols, n)
                 try:
-                    _, out = self._attempts(node, lambda: self._call(fn, kwargs), split_on_oom=n > 1)
+                    _, out = self._attempts(
+                        node, lambda: self._call(fn, kwargs, seeds[0] if n else 0), split_on_oom=n > 1
+                    )
                     out = list(out)
                     if len(out) != n:
                         raise _Failure(
@@ -395,13 +430,13 @@ class InProcessWorker:
                         errors.extend(f.rows(i))
             elif node.op._is_async and node.op._concurrency > 1:
                 consts, fn = setup
-                values, errors = self._async_rows(node, fn, cols, consts, n)
+                values, errors = self._async_rows(node, fn, cols, consts, seeds)
             else:
                 consts, fn = setup
                 for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
                     if node.op._timeout is None:
                         try:
-                            out = fn(**kwargs)
+                            out = _seeded(seeds[i], fn, kwargs)
                             values[i] = asyncio.run(out) if asyncio.iscoroutine(out) else out
                             continue
                         except BaseException as e:  # noqa: BLE001 - user code may raise anything
@@ -412,7 +447,7 @@ class InProcessWorker:
                         first = None
                     try:
                         _, values[i] = self._attempts(
-                            node, lambda kw=kwargs: self._call(fn, kw), failed=first
+                            node, lambda kw=kwargs, s=seeds[i]: self._call(fn, kw, s), failed=first
                         )
                     except _Failure as f:
                         errors.extend(f.rows(i))
@@ -435,7 +470,7 @@ class InProcessWorker:
         batches = reader.read_all().combine_chunks().to_batches()
         if not batches:
             return []
-        cols = codec.decode_batch(batches[0], self._blob_path)
+        cols = codec.decode_batch(_seeds(batches[0])[0], self._blob_path)
         cols.pop("_id", None)
         cost = node.op._batch._cost
         consts = self._resolve(node.consts)
@@ -452,8 +487,9 @@ class InProcessWorker:
         fn: Callable[..., Any],
         cols: dict[str, list[Any]],
         consts: dict[str, Any],
-        n: int,
+        seeds: list[int],
     ):
+        n = len(seeds)
         values: list[Any] = [None] * n
         errors: list[tuple[int, int, str, str, str, bool]] = []
         sem_size = node.op._concurrency
@@ -464,7 +500,7 @@ class InProcessWorker:
                 failures: list[_Failure] = []
                 for attempt in range(1, node.op._retries + 1):
                     try:
-                        coro = fn(**kwargs)
+                        coro = _seeded(seeds[i], fn, kwargs)
                         values[i] = await (
                             asyncio.wait_for(coro, node.op._timeout) if node.op._timeout else coro
                         )
@@ -535,6 +571,9 @@ class InProcessWorker:
         batches = reader.read_all().combine_chunks().to_batches()
         rows = batches[0] if batches else None
         n = rows.num_rows if rows is not None else 0
+        seeds = [0] * n
+        if rows is not None:
+            rows, seeds = _seeds(rows)
         cols = codec.decode_batch(rows, self._blob_path) if rows is not None else {}
         cols.pop("_id", None)
         records: list[dict[str, Any]] = []
@@ -548,7 +587,9 @@ class InProcessWorker:
             for i in range(n):
                 kwargs = {**_annotated(node, _row_kwargs(consts, cols, i), cols), **streams}
                 try:
-                    _, items = self._attempts(node, lambda kw=kwargs: list(self._yields(node, fn(**kw))))
+                    _, items = self._attempts(
+                        node, lambda kw=kwargs, s=seeds[i]: list(self._yields(node, _seeded(s, fn, kw)))
+                    )
                     records.extend(self._records(node, items, i))
                 except _Failure as f:
                     errors.extend(f.rows(i))
@@ -556,9 +597,9 @@ class InProcessWorker:
 
     # ── sources ─────────────────────────────────────────────────────────────
 
-    def start_source(self, job: str, node_id: str, op: str) -> _SourceRun:
+    def start_source(self, job: str, node_id: str, op: str, seed_value: int) -> _SourceRun:
         node = self._node(node_id)
-        return _SourceRun(self, node)
+        return _SourceRun(self, node, seed_value)
 
     # ── streaming calls ─────────────────────────────────────────────────────
 
@@ -576,6 +617,8 @@ class InProcessWorker:
         rank: int,
         ranks: int,
         group: dict | None = None,
+        *,
+        seed_value: int,
     ) -> _StreamRun:
         node = self._node(node_id)
         kwargs = self._resolve(node.consts)
@@ -596,7 +639,7 @@ class InProcessWorker:
                 _one_batch(resume), self._blob_path, _element_type(node, node.op._resume)
             )
         env = _rank_env(rank, ranks, call_id, group) if ranks > 1 else None
-        return _StreamRun(self, node, kwargs, positions, env)
+        return _StreamRun(self, node, kwargs, positions, env, seed_value)
 
     def _row_streams(self, node: CallNode, feed: Any) -> dict[str, _Stream]:
         """Stream parameters of a per-row op: every `iter()`, in any row, is a new full pass."""
@@ -628,9 +671,10 @@ class _SourceRun:
     blocking source (a clock, a poller) hands on each yield instead of waiting for a full
     chunk. At most one yield is computed ahead of the chunks returned."""
 
-    def __init__(self, worker: InProcessWorker, node: CallNode):
+    def __init__(self, worker: InProcessWorker, node: CallNode, seed_value: int):
         self.worker = worker
         self.node = node
+        self.seed = seed_value
         self.index = 0
         self.returned: Any = None
         self.done = False
@@ -649,7 +693,7 @@ class _SourceRun:
         for name, ref in self.node.args:
             if isinstance(ref, Value):
                 kwargs[name] = self.worker.project.get(ref)
-        self.gen = self._wrap(fn(**kwargs))
+        self.gen = self._wrap(_seeded(self.seed, fn, kwargs))
         threading.Thread(target=self._produce, daemon=True).start()
 
     def _wrap(self, gen: Any) -> Iterator[Any]:
@@ -1028,8 +1072,10 @@ class _StreamRun:
         kwargs: dict[str, Any],
         positions: _Positions,
         env: dict[str, str] | None,
+        seed_value: int,
     ):
         self.worker, self.node, self.kwargs, self.positions, self.env = worker, node, kwargs, positions, env
+        self.seed = seed_value
         self.index = 0
         self.returned: Any = None
         self.done = False
@@ -1038,6 +1084,7 @@ class _StreamRun:
 
     def _start(self) -> None:
         fn = self.worker._callable(self.node)
+        seed(self.seed)
         if self.is_generator:
             self.gen = self._wrap(_invoke(fn, self.node, self.kwargs))
         else:

@@ -267,7 +267,8 @@ class _Walker:
                 self.imported(node.module, [a.name for a in node.names])
             if isinstance(node, ast.Call):
                 fn = _dotted(node.func) or []
-                if fn and fn[-1] in _DYNAMIC:
+                # `model.eval()` is a method, not the builtin.
+                if fn and fn[-1] in _DYNAMIC and fn[:-1] in ([], ["builtins"]):
                     self.warn(f"{fn[-1]}() is called")
                 if fn == ["getattr"] and len(node.args) >= 2 and not isinstance(node.args[1], ast.Constant):
                     self.warn("getattr() with a computed name")
@@ -301,9 +302,14 @@ class _Walker:
                 if hasattr(mod, n):
                     self.follow_value(getattr(mod, n), f"{module}.{n}")
 
-    def follow_value(self, v: Any, label: str) -> None:
+    def follow_value(self, v: Any, label: str, owner: Any = None, name: str = "") -> None:
+        """`owner`: the module or class `v` is the attribute `name` of."""
         if callable(v) or isinstance(v, types.ModuleType):
             self.follow(v, label)
+            return
+        source = _assigned(owner, name) if owner is not None else None
+        if source is not None:
+            self.pieces.append(f"const {label}={blake3_hex(source.encode())}")
         elif isinstance(v, dict):
             for k, x in sorted(v.items(), key=lambda kv: repr(kv[0])):
                 self.follow_value(x, f"{label}[{k!r}]")
@@ -313,6 +319,7 @@ class _Walker:
     def globals_of(self, obj: Any, chains: list[list[str]]) -> None:
         fn = obj
         scope: dict[str, Any] = {}
+        closure: set[str] = set()
         if isinstance(obj, type):
             module = sys.modules.get(obj.__module__)
             scope = dict(vars(module)) if module else {}
@@ -323,6 +330,7 @@ class _Walker:
                 for name, cell in zip(code.co_freevars, fn.__closure__, strict=False):
                     try:
                         scope[name] = cell.cell_contents
+                        closure.add(name)
                     except ValueError:
                         pass
         local_names = _local_names(obj)
@@ -331,6 +339,8 @@ class _Walker:
             if root in local_names or root not in scope:
                 continue
             v = scope[root]
+            owner = None if root in closure else sys.modules.get(getattr(obj, "__module__", "") or "")
+            name = root
             label = ".".join(chain)
             for part in chain[1:]:
                 # Names inside packages, the stdlib and builtins are not project code: the
@@ -340,11 +350,61 @@ class _Walker:
                 nxt = getattr(v, part, None) if isinstance(v, types.ModuleType | type) else None
                 if nxt is None:
                     break
-                v = nxt
+                owner, name, v = v, part, nxt
             if isinstance(v, types.ModuleType):
                 self.follow(v, label)
             elif v is not builtins and v is not obj:
-                self.follow_value(v, label)
+                self.follow_value(v, label, owner, name)
+
+
+def _assigned(owner: Any, name: str) -> str | None:
+    """The source a module- or class-level name is keyed by instead of its current value:
+    its literal (`SCALE = 2`, `_MASKS = {}`), or, for a name some function of the module
+    rebinds with `global`, its assignment (`model = None`; no assignment: ""). A literal
+    filled or a global rebound while the program runs is state, not code. None: key the
+    value (`TABLE = build()`)."""
+    if not isinstance(owner, types.ModuleType | type):
+        return None
+    try:
+        src = inspect.getsource(owner)
+    except (OSError, TypeError):
+        return None
+    literals, rebound = _assignments(textwrap.dedent(src), isinstance(owner, type))
+    if name in literals:
+        return literals[name]
+    return "" if name in rebound else None
+
+
+@functools.lru_cache(maxsize=256)
+def _assignments(src: str, is_class: bool) -> tuple[dict[str, str], frozenset[str]]:
+    """Top-level names of a module (or class body) bound to a literal, plus the assignments
+    of names its functions declare `global`, as normalized syntax; and those `global` names."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return {}, frozenset()
+    body = tree.body[0].body if is_class and tree.body and isinstance(tree.body[0], ast.ClassDef) else tree.body
+    rebound = frozenset(
+        () if is_class else (n for node in ast.walk(tree) if isinstance(node, ast.Global) for n in node.names)
+    )
+    literals: dict[str, str] = {}
+    for stmt in body:
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
+        value = getattr(stmt, "value", None)
+        for t in targets:
+            if not isinstance(t, ast.Name):
+                continue
+            literals.pop(t.id, None)
+            if value is None:
+                continue
+            try:
+                ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                if t.id in rebound:
+                    literals[t.id] = ast.dump(value)
+                continue
+            literals[t.id] = ast.dump(value)
+    return literals, rebound
 
 
 def _code_digest(code: types.CodeType) -> str:

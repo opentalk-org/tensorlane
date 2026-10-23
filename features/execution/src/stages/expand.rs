@@ -275,7 +275,12 @@ impl ExpandStage {
                     job_id: ctx.job_id.clone(),
                     node: self.node.clone(),
                     op: self.op.name.clone(),
-                    input: take_rows(&input, &misses)?,
+                    input: set_column(
+                        &take_rows(&input, &misses)?,
+                        fg_protocol::SEED,
+                        crate::util::seeds(&keys, &misses),
+                        Default::default(),
+                    )?,
                 })
                 .await?;
             let miss_ids: Vec<Option<String>> =
