@@ -235,6 +235,13 @@ def test_functions_of_one_installed_package_have_distinct_keys(p, tmp_path, monk
     assert [r["f"] for r in rows(p, "SELECT f FROM nums ORDER BY _pos")] == [1, 2, 3, 4, 5]
 
 
+def test_stdlib_and_builtin_functions_are_named_in_the_key():
+    import json
+
+    assert fg.op(json.dumps)._op_key != fg.op(json.loads)._op_key
+    assert fg.op(len)._op_key != fg.op(abs)._op_key
+
+
 def test_new_rows_compute_alone(p, module):
     m = module(CODE.format(scale=1))
     docs = p.table("docs", [{"id": "a", "text": "aa"}])

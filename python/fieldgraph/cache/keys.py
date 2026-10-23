@@ -208,10 +208,12 @@ class _Walker:
         if isinstance(target, types.FunctionType | type):
             module = sys.modules.get(getattr(target, "__module__", "") or "")
             kind = _module_kind(module)
+            # Code that is not followed is named: two of its functions differ.
             if kind == "package":
                 self.package_name(target)
                 return
             if kind in ("stdlib", "builtin") and module is not None and target.__module__ != "__main__":
+                self.pieces.append(f"ref {target.__module__}.{target.__qualname__}")
                 return
             self.code(target)
             return
@@ -219,6 +221,8 @@ class _Walker:
             mod = getattr(target, "__module__", None)
             if mod and _module_kind(sys.modules.get(mod)) == "package":
                 self.package_name(target)
+            else:
+                self.pieces.append(f"ref {mod}.{getattr(target, '__qualname__', target.__name__)}")
             return
         self.constant(obj, label)
 
