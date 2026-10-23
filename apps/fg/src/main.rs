@@ -339,30 +339,33 @@ async fn node(
         commit_interval: std::time::Duration::from_millis(commit_ms),
         ..fg_core::Config::default()
     };
-    fg_workers::NodeHost::run(fg_workers::NodeOptions {
-        coordinator: fg_transport::Address::parse(&connect)?,
-        mode,
-        run_dir: PathBuf::from(env_or(
-            "FG_NODE_DIR",
-            home()
-                .join(format!(".cache/fieldgraph/node-{host}"))
-                .display()
-                .to_string(),
-        )),
-        host,
-        labels,
-        listen: env_or("FG_NODE_LISTEN", "0.0.0.0:0"),
-        cache_root: fg_workers::cache_root(),
-        python: PathBuf::from(env_or("FG_PYTHON", "python3")),
-        ca_pem: cluster_ca()?,
-        token: std::env::var("FG_TOKEN").ok(),
-        policy,
-        resources: machine_resources(memory_limit),
-        config,
-        worker_idle: std::time::Duration::from_millis(
-            env_or("FG_WORKER_IDLE_MS", "300000").parse()?,
-        ),
-    })
+    fg_workers::NodeHost::run(
+        fg_workers::NodeOptions {
+            coordinator: fg_transport::Address::parse(&connect)?,
+            mode,
+            run_dir: PathBuf::from(env_or(
+                "FG_NODE_DIR",
+                home()
+                    .join(format!(".cache/fieldgraph/node-{host}"))
+                    .display()
+                    .to_string(),
+            )),
+            host,
+            labels,
+            listen: env_or("FG_NODE_LISTEN", "0.0.0.0:0"),
+            cache_root: fg_workers::cache_root(),
+            python: PathBuf::from(env_or("FG_PYTHON", "python3")),
+            ca_pem: cluster_ca()?,
+            token: std::env::var("FG_TOKEN").ok(),
+            policy,
+            resources: machine_resources(memory_limit),
+            config,
+            worker_idle: std::time::Duration::from_millis(
+                env_or("FG_WORKER_IDLE_MS", "300000").parse()?,
+            ),
+        },
+        |line| println!("{line}"),
+    )
     .await?;
     Ok(())
 }

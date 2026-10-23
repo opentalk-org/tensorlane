@@ -380,8 +380,9 @@ fn lower_oom_score() {
 }
 
 impl NodeHost {
-    /// Join the coordinator and serve until it goes away.
-    pub async fn run(opts: NodeOptions) -> Result<()> {
+    /// Join the coordinator and serve until it goes away. `ready` gets one line saying
+    /// where workers and peers connect, once both listen.
+    pub async fn run(opts: NodeOptions, ready: impl FnOnce(&str)) -> Result<()> {
         lower_oom_score();
         let overlay = overlay_paths(&opts.python)?;
         std::fs::create_dir_all(&opts.run_dir)?;
@@ -441,14 +442,14 @@ impl NodeHost {
         node.coord
             .call("ready", json!({"node": node.id, "listen": addr}))
             .await?;
-        println!(
+        ready(&format!(
             "fg node {} on {} ({}): workers connect to unix://{}, peers to {addr}, labels {}",
             node.id,
             node.opts.host,
             node.opts.mode.as_str(),
             node.socket.display(),
             labels.join(",")
-        );
+        ));
 
         loop {
             while let Some(frame) = incoming.recv().await {
