@@ -57,6 +57,8 @@ enum Positions {
 struct Record {
     def: String,
     inputs: BTreeMap<String, u64>,
+    /// The version of the view the run left, when it holds rows (not references).
+    written: Option<u64>,
 }
 
 pub struct ViewStage {
@@ -73,6 +75,8 @@ pub struct ViewStage {
     /// fixed in the job, one input filtered with plain columns, and nothing in the graph reads
     /// it. Whether its rows form long enough runs is decided when it is written.
     refs: Option<RefShape>,
+    /// Columns ops compute on the view's rows: not part of its result.
+    computed: Vec<String>,
 }
 
 /// Inputs of a view that are live in this job (listed producers, listed editable tables,
@@ -168,8 +172,13 @@ impl ViewStage {
             }
             _ => None,
         };
+        let computed = index
+            .table(name)
+            .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
         Ok(ViewStage {
             refs,
+            computed,
             name: name.to_string(),
             def: def.finish(),
             sql,
@@ -375,9 +384,14 @@ impl ViewStage {
         if !self.store {
             return Ok(());
         }
+        let written = match ctx.tables.latest(&self.name).await? {
+            Some(ds) if RefTarget::of(&ds).is_none() => Some(ds.version().version),
+            _ => None,
+        };
         let cursor = serde_json::to_string(&Record {
             def: self.def.to_hex(),
             inputs: versions.clone(),
+            written,
         })
         .map_err(Error::storage)?;
         ctx.control
@@ -462,6 +476,17 @@ impl ViewStage {
             self.progress(ctx, n, 0, n);
             return Ok(());
         }
+        let as_refs = match ctx.tables.latest(&self.name).await? {
+            Some(ds) => RefTarget::of(&ds).is_some(),
+            None => false,
+        };
+        // An earlier run with this key (its parameters switched back): its rows, no query.
+        if !refresh
+            && let Some(rows) = self.earlier(ctx, key).await?
+        {
+            let n = self.commit(ctx, &out, rows, as_refs, true).await?;
+            return self.record(ctx, versions, n).await;
+        }
         let snap = self.snapshot(ctx, &versions);
         if let Some(shape) = &self.refs
             && let Some(n) = self.write_refs(ctx, shape, &versions).await?
@@ -469,10 +494,6 @@ impl ViewStage {
             self.progress(ctx, n, n, 0);
             return self.record(ctx, versions, n).await;
         }
-        let as_refs = match ctx.tables.latest(&self.name).await? {
-            Some(ds) => RefTarget::of(&ds).is_some(),
-            None => false,
-        };
         // References are recomputed in full, never maintained from diffs.
         let previous = if refresh || as_refs {
             None
@@ -516,8 +537,8 @@ impl ViewStage {
                 }
             }
         }
-        let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
         if !self.store {
+            let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
             if let Some(o) = &out {
                 for r in rows {
                     o.send(Msg::rows(r, true)).await?;
@@ -526,6 +547,81 @@ impl ViewStage {
             self.progress(ctx, total, total, 0);
             return Ok(());
         }
+        let total = self.commit(ctx, &out, rows, as_refs, false).await?;
+        self.record(ctx, versions, total).await
+    }
+
+    /// The rows the run with `key` wrote, when it is a succeeded run of this view whose
+    /// version is still stored: the view's own columns, committed again by this job.
+    async fn earlier(&self, ctx: &Ctx, key: Key) -> Result<Option<Vec<RecordBatch>>> {
+        if !self.store || self.reads_system {
+            return Ok(None);
+        }
+        let Some(call) = ctx.control.find_call(key).await? else {
+            return Ok(None);
+        };
+        let written = call
+            .cursor
+            .as_deref()
+            .and_then(|c| serde_json::from_str::<Record>(c).ok())
+            .and_then(|r| r.written);
+        let (CallStatus::Succeeded, true, Some(version)) =
+            (call.status, call.op == self.name, written)
+        else {
+            return Ok(None);
+        };
+        let Ok(old) = ctx.tables.at(&self.name, version).await else {
+            return Ok(None);
+        };
+        if RefTarget::of(&old).is_some() {
+            return Ok(None);
+        }
+        let columns: Vec<String> = old
+            .schema()
+            .fields
+            .iter()
+            .map(|f| f.name.clone())
+            .filter(|n| {
+                n == HASH_COLUMN || (!fg_tables::is_internal(n) && !self.computed.contains(n))
+            })
+            .collect();
+        let mut scan = old.scan();
+        scan.project(&columns).map_err(Error::storage)?;
+        let batches: Vec<RecordBatch> = scan
+            .try_into_stream()
+            .await
+            .map_err(Error::storage)?
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        let job = Arc::new(arrow::array::StringArray::from(vec![ctx.job_id.as_str()]));
+        batches
+            .into_iter()
+            .filter(|b| b.num_rows() > 0)
+            .map(|b| {
+                let jobs = arrow::compute::take(
+                    job.as_ref(),
+                    &arrow::array::UInt32Array::from(vec![0u32; b.num_rows()]),
+                    None,
+                )
+                .map_err(Error::storage)?;
+                set_column(&b, "_job", jobs, Default::default())
+            })
+            .collect::<Result<_>>()
+            .map(Some)
+    }
+
+    /// Make the view hold exactly `rows` and send the changed ones downstream. Returns the
+    /// rows written; `hit`: they are an earlier result, not computed now.
+    async fn commit(
+        &self,
+        ctx: &Arc<Ctx>,
+        out: &Option<Sender>,
+        rows: Vec<RecordBatch>,
+        as_refs: bool,
+        hit: bool,
+    ) -> Result<u64> {
+        let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
         let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
         sink.flush().await?;
@@ -544,9 +640,12 @@ impl ViewStage {
             _ => None,
         };
         let n_changed = changed.as_ref().map(|c| c.len() as u64).unwrap_or(total);
-        self.emit_committed(ctx, &out, changed.as_ref()).await?;
-        self.progress(ctx, total, n_changed, total.saturating_sub(n_changed));
-        self.record(ctx, versions, total).await
+        self.emit_committed(ctx, out, changed.as_ref()).await?;
+        match hit {
+            true => self.progress(ctx, total, 0, total),
+            false => self.progress(ctx, total, n_changed, total.saturating_sub(n_changed)),
+        }
+        Ok(total)
     }
 
     /// Keep the view as references into its input when the rows it selects form runs of at
@@ -1013,6 +1112,7 @@ mod tests {
         let r = Record {
             def: "d".into(),
             inputs: [("t".to_string(), 3)].into_iter().collect(),
+            written: Some(4),
         };
         let back: Record = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back.inputs["t"], 3);

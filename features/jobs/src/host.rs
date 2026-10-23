@@ -14,7 +14,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, Result};
 use fg_protocol::{ControlPlane, JobPlan, RunRequest};
-use fg_sql::{Params, Snapshot, SqlEngine};
+use fg_sql::{Params, SqlEngine};
 use fg_store::{Credentials, Store};
 use fg_system::{ErrorEvent, SystemWriter};
 use fg_tables::Tables;
@@ -560,13 +560,16 @@ impl ProjectHost {
     }
 
     /// A read-only query, streamed. `params`: JSON list, object or null.
+    /// `recipes`: the client's, as `SqlEngine::client_snapshot` takes them.
     pub async fn sql(
         &self,
         query: &str,
         params: Option<&str>,
+        recipes: Option<&str>,
     ) -> Result<SendableRecordBatchStream> {
+        let snap = self.sql.client_snapshot(recipes).await?;
         self.sql
-            .query(query, &Params::from_json(params)?, &Snapshot::default())
+            .query(query, &Params::from_json(params)?, &snap)
             .await
     }
 

@@ -99,6 +99,29 @@ impl SqlEngine {
         &self.catalog
     }
 
+    /// The snapshot of a `p.sql` query: the latest versions, with the recipes the client
+    /// defined (JSON `{"table.column": version}`) over the catalog's current ones, so a column
+    /// no job has computed yet reads as NULL (design §3.3).
+    pub async fn client_snapshot(&self, defined: Option<&str>) -> Result<Snapshot> {
+        let Some(defined) = defined else {
+            return Ok(Snapshot::default());
+        };
+        let defined: HashMap<String, String> = serde_json::from_str(defined)
+            .map_err(|e| Error::Protocol(format!("recipes of a query: {e}")))?;
+        let mut recipes: HashMap<String, String> = self
+            .catalog
+            .current_recipes()
+            .await?
+            .into_iter()
+            .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+            .collect();
+        recipes.extend(defined);
+        Ok(Snapshot {
+            recipes: Some(recipes),
+            ..Snapshot::default()
+        })
+    }
+
     /// Run a query, streamed back.
     pub async fn query(
         &self,

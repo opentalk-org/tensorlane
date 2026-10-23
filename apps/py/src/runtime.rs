@@ -354,11 +354,17 @@ impl Runtime {
     }
 
     /// Run a read-only query; returns a streaming `pyarrow.RecordBatchReader`.
-    #[pyo3(signature = (query, params=None))]
-    fn sql(&self, py: Python<'_>, query: String, params: Option<String>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (query, params=None, recipes=None))]
+    fn sql(
+        &self,
+        py: Python<'_>,
+        query: String,
+        params: Option<String>,
+        recipes: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
         let h = self.host.clone();
         let stream = block(py, &self.rt, async move {
-            h.sql(&query, params.as_deref()).await
+            h.sql(&query, params.as_deref(), recipes.as_deref()).await
         })?;
         let reader = BlockingReader {
             schema: stream.schema(),

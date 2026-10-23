@@ -251,9 +251,9 @@ has `type` and the yields' fields as columns.
 - Recipes are versioned. A job pins the recipe versions it was submitted with, and
   `fg.recipes` records changes. Rows not yet computed under the current recipe read as
   NULL, never as the old recipe's value.
-- The catalog learns a recipe when a job that holds it is planned. From then on SQL reads
-  its column (NULL where not computed); before that the column is unknown to SQL, since the
-  recipe exists only in the client.
+- `p.sql` reads the recipes the client defined: a column no job has computed yet reads as
+  NULL. The catalog learns a recipe when a job that holds it is planned; other readers
+  (`fg sql`, other clients) see the column from then on.
 - Two running jobs may not define different recipes for the same column (`RecipeConflict`).
 
 ### 3.4 What a run computes
@@ -397,6 +397,8 @@ One rule decides what a listed streaming call does:
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
+  Switching back to an earlier value is a hit while that run's version is kept: its rows
+  are committed again, and the query does not run.
 - **Time and unversioned reads.** A view using `now()`, or reading an external table
   without a snapshot, is not reproducible; it must be `store=False`. The planning error
   for a stored view names the external table's current snapshot, to pin it with

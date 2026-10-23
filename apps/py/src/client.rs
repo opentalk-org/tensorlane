@@ -305,8 +305,14 @@ impl Client {
     }
 
     /// A streaming `pyarrow.RecordBatchReader` over the query result.
-    #[pyo3(signature = (query, params=None))]
-    fn sql(&self, py: Python<'_>, query: String, params: Option<String>) -> PyResult<Py<PyAny>> {
+    #[pyo3(signature = (query, params=None, recipes=None))]
+    fn sql(
+        &self,
+        py: Python<'_>,
+        query: String,
+        params: Option<String>,
+        recipes: Option<String>,
+    ) -> PyResult<Py<PyAny>> {
         let peer = self.data(py)?;
         let (replies, schema) = py
             .detach(|| {
@@ -314,7 +320,7 @@ impl Client {
                     let msg = Message::Request {
                         seq: peer.seq(),
                         method: "sql".into(),
-                        args: json!({"query": query, "params": params}),
+                        args: json!({"query": query, "params": params, "recipes": recipes}),
                     };
                     let mut replies = peer.request_stream(Frame::new(msg)).await?;
                     let first = replies.next().await?;

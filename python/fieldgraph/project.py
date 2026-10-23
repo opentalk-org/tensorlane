@@ -434,7 +434,15 @@ class Project:
             if params is None
             else json.dumps(list(params) if isinstance(params, Sequence) else dict(params), default=str)
         )
-        return Result(lambda: self._runtime.sql(query, payload))
+        # The recipes defined here: a column no job has computed yet reads as NULL.
+        recipes = {
+            f"{t.name}.{c}": n.key_base
+            for t in self._all_tables()
+            if t.name is not None and not (isinstance(t._node, ViewNode) and not t._node.store)
+            for c, n in t._columns.items()
+            if isinstance(n, CallNode)
+        }
+        return Result(lambda: self._runtime.sql(query, payload, json.dumps(recipes) if recipes else None))
 
     def get(self, ref: Value | Column | str) -> Any:
         """Bring a value to the client. Blobs inside come back as local Paths."""

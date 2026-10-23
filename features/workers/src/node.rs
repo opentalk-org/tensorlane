@@ -2254,10 +2254,8 @@ async fn client_request(
                         .as_str()
                         .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
                     let params = fg_sql::Params::from_json(args["params"].as_str())?;
-                    let mut stream = pn
-                        .sql
-                        .query(query, &params, &fg_sql::Snapshot::default())
-                        .await?;
+                    let snap = pn.sql.client_snapshot(args["recipes"].as_str()).await?;
+                    let mut stream = pn.sql.query(query, &params, &snap).await?;
                     peer.send(Frame::with_body(
                         Message::SqlRows { seq, end: false },
                         arrow::array::RecordBatch::new_empty(stream.schema()),

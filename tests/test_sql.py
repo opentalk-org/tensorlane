@@ -154,7 +154,7 @@ def test_result_streams_batches(p):
 def test_sql_never_starts_computation(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
-    assert rows(p, "SELECT * FROM t") == [{"_id": "a", "id": "a", "x": 1}], "defining a recipe runs nothing"
+    assert rows(p, "SELECT * FROM t") == [{"_id": "a", "id": "a", "x": 1, "y": None}], "defining a recipe runs nothing"
     assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
 
 
@@ -267,6 +267,15 @@ def test_order_by_gives_positions(p):
     assert scores == sorted(scores, reverse=True)
 
 
+def test_a_column_no_job_computed_yet_reads_as_null(p):
+    # Design 3.3: rows not yet computed read as NULL, before any job too.
+    t = p.table("t", [{"id": "a", "x": 2}])
+    t["y"] = fg.op(double)(t.x)
+    assert rows(p, "SELECT x, y FROM t") == [{"x": 2, "y": None}]
+    p.run(t.y).wait()
+    assert rows(p, "SELECT x, y FROM t") == [{"x": 2, "y": 4}]
+
+
 def test_params_enter_the_key_and_are_values(p):
     p.table("t", [{"id": str(i), "split": "train" if i % 3 else "test"} for i in range(9)])
     v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "train"})
@@ -279,8 +288,10 @@ def test_params_enter_the_key_and_are_values(p):
     j = p.run(v).wait()
     assert j.status == "succeeded" and rows(p, "SELECT _id FROM part") == []
     v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "train"})
-    p.run(v).wait()
+    j = p.run(v).wait()
     assert {r["split"] for r in rows(p, "SELECT split FROM part")} == {"train"}
+    # Design 3.7: switching back to an earlier value is a hit on that run's result.
+    assert (progress_of(j, "part")["done"], progress_of(j, "part")["cached"]) == (0, 6)
 
 
 def test_a_views_leading_comments_are_its_description(p):
