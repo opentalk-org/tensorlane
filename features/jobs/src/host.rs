@@ -565,24 +565,15 @@ impl ProjectHost {
         query: &str,
         params: Option<&str>,
     ) -> Result<SendableRecordBatchStream> {
-        let params = match params.map(serde_json::from_str::<serde_json::Value>) {
-            None => Params::None,
-            Some(Ok(serde_json::Value::Array(a))) => Params::Positional(a),
-            Some(Ok(serde_json::Value::Object(o))) => Params::Named(o),
-            Some(Ok(serde_json::Value::Null)) => Params::None,
-            Some(_) => return Err(Error::Sql("params must be a list or a dict".into())),
-        };
-        self.sql.query(query, &params, &Snapshot::default()).await
+        self.sql
+            .query(query, &Params::from_json(params)?, &Snapshot::default())
+            .await
     }
 
     /// Store a file as a blob; returns its hash. It is durable once the commit or job that
     /// names it starts (`settle`).
     pub async fn put_blob(&self, path: &Path) -> Result<String> {
         self.store.blobs().put_file_later(path).await
-    }
-
-    pub async fn put_blob_bytes(&self, bytes: Vec<u8>) -> Result<String> {
-        self.store.blobs().put_bytes_later(bytes).await
     }
 
     /// A local path holding a blob.
@@ -597,11 +588,6 @@ impl ProjectHost {
         self.blob_path(hash).await
     }
 
-    pub async fn read_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        self.own_blob(hash).await?;
-        self.store.blobs().read(hash).await
-    }
-
     async fn own_blob(&self, hash: &str) -> Result<()> {
         if self.store.blobs().exists(hash).await? {
             Ok(())
@@ -612,14 +598,20 @@ impl ProjectHost {
 
     /// The Arrow IPC bytes of the return value of the call with this key base (`.result`).
     pub async fn call_result(&self, key_base: &str) -> Result<Option<Vec<u8>>> {
-        let base = Key::from_hex(key_base).ok_or_else(|| Error::Definition("bad key".into()))?;
-        let Some(call) = self.coordinator.latest_call(base).await? else {
-            return Ok(None);
-        };
-        match call.result_blob {
+        match self.call_blob(key_base).await? {
             Some(h) => Ok(Some(self.store.blobs().read(&h).await?)),
             None => Ok(None),
         }
+    }
+
+    /// The blob holding the return value of the call with this key base, if it returned one.
+    pub async fn call_blob(&self, key_base: &str) -> Result<Option<String>> {
+        let base = Key::from_hex(key_base).ok_or_else(|| Error::Definition("bad key".into()))?;
+        Ok(self
+            .coordinator
+            .latest_call(base)
+            .await?
+            .and_then(|c| c.result_blob))
     }
 
     pub async fn table_version(&self, table: &str) -> Result<Option<u64>> {

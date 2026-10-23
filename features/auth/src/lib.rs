@@ -7,5 +7,5 @@ mod registry;
 mod sts;
 
 pub use policy::Policy;
-pub use registry::{Access, Grant, Registry};
+pub use registry::{Access, Grant, Registry, random_hex};
 pub use sts::assume_role;

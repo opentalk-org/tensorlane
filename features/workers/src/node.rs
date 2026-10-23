@@ -12,7 +12,7 @@ use std::time::Duration;
 use fg_auth::Policy;
 use fg_catalog::{Catalog, WorkerRow, WorkerStatus, now_micros};
 use fg_core::{Config, Error, PartitionRange, Result};
-use fg_execution::{LogLine, NodeRuntime, StreamFeed};
+use fg_execution::{Inbox, LogLine, Msg, NodeRuntime, Outlet, SplitSide, StreamFeed};
 use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, policy_rejects, worker_specs};
 use fg_protocol::{
     CallRecord, CodeRef, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
@@ -112,6 +112,8 @@ pub(crate) struct JobState {
     placement: Mutex<Vec<Placement>>,
     pub specs: Vec<WorkerSpec>,
     pub cancelled: AtomicBool,
+    /// On the home node of a split job: the rows its partition leases push here.
+    inbox: Option<Arc<Inbox>>,
 }
 
 impl JobState {
@@ -427,7 +429,8 @@ impl NodeHost {
         });
         let data = Listener::tcp(
             &node.opts.listen,
-            server_config(&node.identity, ClientAuth::Required(&node.opts.ca_pem))?,
+            // Peers present node certificates; clients present a data ticket instead.
+            server_config(&node.identity, ClientAuth::Optional(&node.opts.ca_pem))?,
         )
         .await?;
         let addr = data.address(&public_host(&node.opts.listen)?)?.to_string();
@@ -715,6 +718,11 @@ impl NodeHost {
             placement: Mutex::new(placement.clone()),
             specs: specs.clone(),
             cancelled: AtomicBool::new(false),
+            inbox: plan
+                .split
+                .as_ref()
+                .filter(|s| s.home == self.id)
+                .map(|_| Arc::new(Inbox::new(&self.memory))),
         });
         self.jobs
             .lock()
@@ -723,7 +731,10 @@ impl NodeHost {
 
         self.start_share(&job, &pn).await?;
 
-        if home != self.id {
+        // The home node runs the job's steps (all of them, or a split job's non-per-row
+        // ones); partition leases run on every node told so.
+        let whole = home == self.id && (!chunked || plan.split.is_some());
+        if !whole && !chunked {
             return Ok(());
         }
         // Progress goes to the coordinator, all of it before `finished`.
@@ -752,7 +763,9 @@ impl NodeHost {
             job: job.clone(),
             progress,
         });
-        let runtime = |partitions: Option<PartitionRange>, lease: Option<u64>| NodeRuntime {
+        let runtime = |partitions: Option<PartitionRange>,
+                       lease: Option<u64>,
+                       split: Option<SplitSide>| NodeRuntime {
             tables: pn.tables.clone(),
             sql: pn.sql.clone(),
             workers: Arc::new(JobPool::new(self.clone(), job.clone())),
@@ -764,8 +777,14 @@ impl NodeHost {
                 partitions,
                 generation: lease,
             })),
+            split,
         };
-        if chunked {
+        let leases = async {
+            if !chunked {
+                return Ok::<_, Error>(());
+            }
+            // A split job's leases run its per-row part and push its rows to the home node.
+            let part = plan.producer_part().unwrap_or_else(|| plan.clone());
             // Partition leases, one at a time, until the coordinator has none left for us.
             loop {
                 let next = self
@@ -785,11 +804,31 @@ impl NodeHost {
                 let range: PartitionRange =
                     serde_json::from_value(next["range"].clone()).map_err(Error::protocol)?;
                 let lease = next["generation"].as_u64().unwrap_or(0);
-                let mut part = plan.clone();
-                part.partition = Some(range);
-                let r = runtime(Some(range), Some(lease))
-                    .run(part, control.clone())
+                let outlet = plan.split.as_ref().map(|split| {
+                    Arc::new(PushOutlet {
+                        node: self.clone(),
+                        job: job.clone(),
+                        home: split.home.clone(),
+                        home_addr: split.home_addr.clone(),
+                        lo: range.lo,
+                        generation: lease,
+                    })
+                });
+                let mut run = part.clone();
+                run.partition = Some(range);
+                let side = outlet.clone().map(|o| SplitSide::Lease(o as Arc<dyn Outlet>));
+                let mut r = runtime(Some(range), Some(lease), side)
+                    .run(run, control.clone())
                     .await;
+                // Its rows are committed: the home node may count this lease's stream done.
+                if let (Ok(()), Some(o), Some(split)) = (&r, &outlet, &plan.split) {
+                    for t in &split.tables {
+                        if let Err(e) = o.push(t, None).await {
+                            r = Err(e);
+                            break;
+                        }
+                    }
+                }
                 let (status, error) = outcome(&r);
                 self.coord
                     .call(
@@ -804,27 +843,37 @@ impl NodeHost {
                     )
                     .await?;
             }
+            Ok(())
+        };
+        let steps = async {
+            if !whole {
+                return Ok::<_, Error>(());
+            }
+            let side = job.inbox.clone().map(SplitSide::Home);
+            let r = runtime(None, None, side).run(plan.clone(), control.clone()).await;
             flush.send().await;
-            return Ok(());
-        }
-        let r = runtime(None, None).run(plan, control).await;
+            let (status, error) = outcome(&r);
+            self.coord
+                .call(
+                    "finished",
+                    json!({
+                        "project": project,
+                        "job": job_id,
+                        "generation": job.generation.load(Ordering::SeqCst),
+                        "status": status,
+                        "error": error,
+                    }),
+                )
+                .await?;
+            Ok(())
+        };
+        let (a, b) = tokio::join!(leases, steps);
         flush.send().await;
-        let (status, error) = outcome(&r);
-        self.jobs.lock().unwrap().remove(&job_id);
-        self.clone().reap_later(project.clone());
-        self.coord
-            .call(
-                "finished",
-                json!({
-                    "project": project,
-                    "job": job_id,
-                    "generation": job.generation.load(Ordering::SeqCst),
-                    "status": status,
-                    "error": error,
-                }),
-            )
-            .await?;
-        Ok(())
+        if whole {
+            self.jobs.lock().unwrap().remove(&job_id);
+            self.clone().reap_later(project.clone());
+        }
+        a.and(b)
     }
 
     /// Stop a project's worker processes once it has had no job here for `worker_idle`. With
@@ -1699,12 +1748,19 @@ impl NodeHost {
         Ok(peer)
     }
 
-    /// Batches from a peer node for workers placed here.
+    /// Batches from a peer node for workers placed here, or a client's data requests.
     async fn peer_connection(self: Arc<Self>, conn: Conn, h: Message) {
         let from = match &h {
+            Message::Hello { role, .. } if role == "client" => {
+                return self.client_connection(conn, h).await;
+            }
             Message::Hello { host, process, .. } => format!("{host}:{process}"),
             _ => return,
         };
+        if conn.remote.cert.is_none() {
+            tracing::warn!("peer {from}: no node certificate; closing");
+            return;
+        }
         // Mutual TLS: the coordinator says which projects the node behind this certificate
         // serves; batches of other projects' jobs are refused.
         let hex: String = conn
@@ -1753,6 +1809,10 @@ impl NodeHost {
                 } = &frame.message
                 {
                     me.serve_blob(seq, hash, *offset, *len, &serves).await
+                } else if let Message::Request { method, args, .. } = &frame.message
+                    && method == "push"
+                {
+                    me.pushed(seq, args, frame.body.clone(), &serves).await
                 } else if allowed {
                     me.relay(&from, &peer, frame).await
                 } else {
@@ -1771,6 +1831,90 @@ impl NodeHost {
                 let _ = peer.send(reply).await;
             });
         }
+    }
+
+    /// A client's data connection (`data_node` on the coordinator): `p.sql`, uploads and
+    /// downloads of its project's blobs run here, never on the coordinator. The Hello's token
+    /// is the one-time ticket the coordinator gave the client.
+    async fn client_connection(self: Arc<Self>, conn: Conn, h: Message) {
+        let Message::Hello { token, .. } = &h else {
+            return;
+        };
+        let ticket = token.clone().unwrap_or_default();
+        let checked = self
+            .coord
+            .call("check_ticket", json!({"ticket": ticket}))
+            .await;
+        let (peer, mut incoming) = Peer::start(conn, h);
+        let pn = match checked {
+            Ok(v) => {
+                let project = v["project"].as_str().unwrap_or_default().to_string();
+                let store = v["store"].as_str().unwrap_or_default().to_string();
+                let credentials: Option<StoreOptions> =
+                    serde_json::from_value(v["credentials"].clone()).unwrap_or_default();
+                let catalog = v["catalog"].as_str().unwrap_or_default().to_string();
+                self.project(&project, (store, credentials), &catalog)
+                    .await
+                    .map(|pn| (project, pn))
+            }
+            Err(e) => Err(e),
+        };
+        let (project, pn) = match pn {
+            Ok(x) => x,
+            Err(e) => {
+                tracing::warn!("client data connection rejected: {e}");
+                if let Some(seq) = incoming.recv().await.and_then(|f| f.message.request_seq()) {
+                    let _ = peer.reply(seq, Err(e)).await;
+                }
+                peer.close().await;
+                return;
+            }
+        };
+        while let Some(frame) = incoming.recv().await {
+            let (peer, pn, project) = (peer.clone(), pn.clone(), project.clone());
+            tokio::spawn(async move {
+                let seq = frame.message.request_seq().unwrap_or(0);
+                if let Err(e) = client_request(&peer, &pn, &project, frame).await {
+                    let _ = peer.reply(seq, Err(e)).await;
+                }
+            });
+        }
+    }
+
+    /// Rows a partition lease of a split job pushed to this, its home node.
+    async fn pushed(
+        &self,
+        seq: u64,
+        args: &Value,
+        body: Option<arrow::array::RecordBatch>,
+        serves: &str,
+    ) -> Result<Frame> {
+        let job = args["job"].as_str().unwrap_or_default();
+        let j = self
+            .jobs
+            .lock()
+            .unwrap()
+            .get(job)
+            .cloned()
+            .filter(|j| serves == "*" || j.project == serves)
+            .ok_or_else(|| Error::NotFound(format!("job {job} is not running here")))?;
+        let inbox = j
+            .inbox
+            .clone()
+            .ok_or_else(|| Error::Protocol(format!("{job} is not split with this home node")))?;
+        let msg = body.map(|b| Msg::rows(b, args["fresh"].as_bool().unwrap_or(true)));
+        inbox
+            .deliver(
+                args["table"].as_str().unwrap_or_default(),
+                args["lo"].as_u64().unwrap_or(0) as u32,
+                args["generation"].as_u64().unwrap_or(0),
+                msg,
+            )
+            .await?;
+        Ok(Frame::new(Message::Reply {
+            seq,
+            value: Value::Null,
+        }))
     }
 
     /// A blob this node holds, for a peer it announced it to, from the projects that peer
@@ -1870,7 +2014,7 @@ impl NodeHost {
                     .cloned()
                     .ok_or_else(|| Error::NotFound("relayed job".into()))?;
                 let (proc, hold) = match (mode, process) {
-                    (fg_protocol::BatchMode::Stream, Some(k)) => {
+                    (fg_protocol::BatchMode::Stream | fg_protocol::BatchMode::Source, Some(k)) => {
                         let worker = job
                             .workers_of(&op)
                             .into_iter()
@@ -1957,6 +2101,87 @@ impl NodeHost {
             .await?;
         set_reply_seq(&mut reply.message, peer_seq);
         Ok(reply)
+    }
+}
+
+/// One request of a client's data connection; replies are sent here, errors by the caller.
+async fn client_request(
+    peer: &Arc<Peer>,
+    pn: &ProjectNode,
+    project: &str,
+    frame: Frame,
+) -> Result<()> {
+    let blobs = pn.store.blobs();
+    match &frame.message {
+        Message::Fetch {
+            seq,
+            hash,
+            offset,
+            len,
+        } => {
+            if !blobs.exists(hash).await? {
+                return Err(Error::PermissionDenied(format!(
+                    "blob {hash} is not in project {project:?}"
+                )));
+            }
+            let bytes = blobs.read(hash).await?;
+            peer.send(Frame::with_body(
+                Message::Blob {
+                    seq: *seq,
+                    hash: hash.clone(),
+                    offset: *offset,
+                    path: None,
+                },
+                fg_jobs::bytes_batch(fg_jobs::byte_range(&bytes, *offset, *len)),
+            ))
+            .await
+        }
+        Message::Request { seq, method, args } => {
+            let seq = *seq;
+            let v = match method.as_str() {
+                "sql" => {
+                    let query = args["query"]
+                        .as_str()
+                        .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
+                    let params = fg_sql::Params::from_json(args["params"].as_str())?;
+                    let mut stream = pn
+                        .sql
+                        .query(query, &params, &fg_sql::Snapshot::default())
+                        .await?;
+                    peer.send(Frame::with_body(
+                        Message::SqlRows { seq, end: false },
+                        arrow::array::RecordBatch::new_empty(stream.schema()),
+                    ))
+                    .await?;
+                    while let Some(b) = futures::StreamExt::next(&mut stream).await {
+                        let b = b.map_err(Error::sql)?;
+                        peer.send(Frame::with_body(Message::SqlRows { seq, end: false }, b))
+                            .await?;
+                    }
+                    return peer.send_message(Message::SqlRows { seq, end: true }).await;
+                }
+                "has_blob" => json!(
+                    blobs
+                        .exists(args["hash"].as_str().unwrap_or_default())
+                        .await?
+                ),
+                "put_blob_bytes" => {
+                    json!(blobs.put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?).await?)
+                }
+                // Before the client names its uploads in a table write or a job.
+                "settle" => {
+                    blobs.settle().await?;
+                    Value::Null
+                }
+                other => {
+                    return Err(Error::Protocol(format!(
+                        "a node runtime serves no client call {other:?}"
+                    )));
+                }
+            };
+            peer.reply(seq, Ok(v)).await
+        }
+        other => Err(Error::Protocol(format!("client sent {}", other.name()))),
     }
 }
 
@@ -2061,6 +2286,38 @@ struct Leased {
     placement: Vec<Placement>,
     generation: u64,
     chunked: bool,
+}
+
+/// Where a partition lease of a split job sends its rows: its home node's inbox, over the
+/// node-to-node connection unless the home node is this one.
+struct PushOutlet {
+    node: Arc<NodeHost>,
+    job: Arc<JobState>,
+    home: String,
+    home_addr: String,
+    lo: u32,
+    generation: u64,
+}
+
+impl Outlet for PushOutlet {
+    fn push(&self, table: &str, msg: Option<Msg>) -> BoxFuture<'_, Result<()>> {
+        let table = table.to_string();
+        Box::pin(async move {
+            if let Some(inbox) = &self.job.inbox {
+                return inbox.deliver(&table, self.lo, self.generation, msg).await;
+            }
+            let peer = self.node.peer(&self.home, &self.home_addr).await?;
+            let args = json!({
+                "job": self.job.plan.job_id,
+                "table": table,
+                "lo": self.lo,
+                "generation": self.generation,
+                "fresh": msg.as_ref().is_none_or(|m| m.kind.is_fresh()),
+            });
+            peer.call_frame("push", args, msg.map(|m| m.batch)).await?;
+            Ok(())
+        })
+    }
 }
 
 /// How a run ended, as the coordinator records it.

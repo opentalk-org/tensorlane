@@ -539,6 +539,7 @@ impl Coordinator {
             loops: streaming.loops,
             code: req.code,
             partition: None,
+            split: None,
         })
     }
 
