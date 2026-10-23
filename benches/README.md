@@ -483,6 +483,14 @@ each point run 3 times (median in bold):
 - Coordinator memory stays at 28–39 MB from 1 to 6 machines (no per-row state); the
   container's `memory.peak` includes its page cache.
 
+Failure and placement runs on the same 6 containers (`cluster_docker.py by|ddp|kill`):
+- `by=` dedup, 1 200 rows over 60 keys, worker count 6: every machine ran buckets, and
+  `firsts` equals the same job in test mode (load 2.8).
+- DDP with 6 ranks, one per machine: gloo `all_reduce` of the ranks gives 15 on every
+  rank, and rank 0's yield is the call's (load 2.2).
+- `docker kill` of 2 of 6 machines during a 6 000-row job (10 ms per row): 6 000 rows, 6 000
+  distinct, all correct, in 23.5 s (load 2.1).
+
 #### Projection to 50 and 100 machines
 
 An extrapolation from 4 points on one 6-core host under load, not a measurement.

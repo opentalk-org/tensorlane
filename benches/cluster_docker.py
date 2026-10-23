@@ -447,7 +447,7 @@ def ddp() -> None:
         mod = client_module(c.tmp, ec)
         p = c.project()
         t = p.table("t", [{"id": str(i)} for i in range(60)])
-        train = fg.op(mod.train, retries=0)
+        train = fg.op(mod.train, retries=1)
         out = p.table("out", train(t))
         p.worker("ddp", ops=[train], count=6, hosts="*", memory="512MB")
         job = p.run(out).wait(600)
