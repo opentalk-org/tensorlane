@@ -418,10 +418,10 @@ impl TableStage {
     }
 
     /// Chunks are never smaller than what a `batch=` column packs, so its batches fill, nor
-    /// than an async column's `concurrency`, so its calls overlap. A
-    /// column with `timeout=` (a slow op) gets the smallest chunks: a row that hangs then
-    /// holds up no other row, only ordered readers (design §3.3). A table with no column
-    /// to compute keeps its batches whole.
+    /// than an async column's `concurrency`, so its calls overlap. A column with `timeout=`
+    /// (a slow op) gets the smallest chunks: a row that hangs then holds up no other row
+    /// while the worker has a free process (design §3.3). A table with no column to compute
+    /// keeps its batches whole.
     fn chunk_rows(&self, batch_rows: usize) -> ChunkRows {
         if self.columns.is_empty() {
             return ChunkRows::new(batch_rows, batch_rows);

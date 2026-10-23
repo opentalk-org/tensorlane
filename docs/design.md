@@ -213,8 +213,10 @@ depends on timing, batching or placement:
 - `UNION ALL` of independent sources is the one place where timing picks the order. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is absent (recorded in `fg.errors`), and so are its
-  descendants. Retries happen in place, so a slow row delays ordered readers by up to
-  `retries × timeout` (set `timeout` on slow ops); per-row readers never wait.
+  descendants. Retries happen in place, so a slow row delays its readers by up to
+  `retries × timeout` (set `timeout` on slow ops). Ordered readers always wait that long.
+  Per-row readers wait only while no other process of the op's worker is free: with
+  `count=2` or more, the other rows pass the failing one.
 
 **Versions.**
 - Each commit of a node's output creates a new version. Versions share unchanged data:
@@ -353,7 +355,8 @@ One rule decides what a listed streaming call does:
   is a node like any op: stored, cached and versioned. With `store=False`, it is
   recomputed when read.
 - **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
-  `fg.logs`, …), which stream in continuous jobs like any table; and external Iceberg,
+  `fg.logs`, …), of which `fg.calls`, `fg.errors` and `fg.logs` stream in continuous jobs
+  like any table (the others are read once); and external Iceberg,
   Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
   8812`), read through DataFusion table providers with the snapshot id as their version.
 - **Streams:** filter, project, `UNION ALL`, joins on `_parent`, joins on `_id` with an
@@ -368,6 +371,9 @@ One rule decides what a listed streaming call does:
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
 - **Time and unversioned reads.** A view using `now()`, or reading an external table
   without a snapshot, is not reproducible; it must be `store=False`.
+- **`store=False` views have no columns of their own**: they hold no rows to compute cells
+  on, so an op over one of their columns is rejected when it is called. Compute the
+  column on the view's input, or store the view. Streams over them work.
 - **Other engines** (e.g. ClickHouse) run through a plain op that yields rows. The query's
   data version must be one of its arguments (section 4).
 
@@ -843,7 +849,9 @@ Known limits (each explained where it is defined): timing-dependent order across
 `UNION ALL` of live sources and in reads of live inputs (3.3, rule 5); epoch trainers
 retrain on new data, online trainers continue (3.5); a feedback loop is timing-dependent
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
-inputs wait, and set-based SQL waits for complete inputs and recomputes in full when one
+inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
+system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once even in a
+continuous job, a `store=False` view has no computed columns, and set-based SQL waits for complete inputs and recomputes in full when one
 changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
 using `now()` or unversioned external reads are not stored (3.7); code reached only
 dynamically is invisible to keys (4); execution is at-least-once, so external side effects
