@@ -39,7 +39,8 @@ reaches a worker, and what the deployment modes do. The semantics are in
 - A client's data goes to a node runtime too, never through the coordinator: `p.sql`,
   `fg sql`, uploads (`p.table` and `append` with file values, the code bundle) and `p.get`
   of files and values. The client asks the coordinator for a data node (`data_node`: the
-  project's ready nodes in turn, each with a one-time ticket good for 60 s) and dials its
+  project's ready nodes in turn, each with a one-time ticket good for 60 s; with none
+  connected it waits for one up to `FG_REJOIN_GRACE_MS`) and dials its
   data port with TLS, the ticket in its `Hello` instead of a certificate. The node checks
   the ticket with the coordinator (`check_ticket`), which answers with the project's store
   and catalog. Uploads wait in the node's disk cache until the client asks it to `settle`

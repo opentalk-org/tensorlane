@@ -2211,7 +2211,7 @@ impl Server {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
                 json!(host.diagram(job, rows).await?)
             }
-            "data_node" => json!(self.data_node(project)?),
+            "data_node" => json!(self.data_node(project).await?),
             "call_blob" => json!(host.call_blob(arg_str(&args, "key_base")?).await?),
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),
             "register_worker" => {
@@ -2260,13 +2260,22 @@ impl Server {
     /// A node runtime for a client's data requests (`p.sql`, uploads, `p.get` of files and
     /// values), so table and blob bytes never pass through the coordinator: the project's
     /// ready nodes in turn, with a one-time ticket the node checks with `check_ticket`.
-    fn data_node(&self, project: &str) -> Result<Value> {
-        let nodes = self.ready_nodes(project);
-        if nodes.is_empty() {
-            return Err(Error::Planning(format!(
-                "no node runtime serving project {project:?} is connected (start `fg node`): queries and uploads run on one"
-            )));
-        }
+    /// With none connected, it waits for one up to `FG_REJOIN_GRACE_MS` (node runtimes
+    /// rejoin a restarted coordinator within it).
+    async fn data_node(&self, project: &str) -> Result<Value> {
+        let deadline = std::time::Instant::now() + rejoin_grace();
+        let nodes = loop {
+            let nodes = self.ready_nodes(project);
+            if !nodes.is_empty() {
+                break nodes;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Planning(format!(
+                    "no node runtime serving project {project:?} is connected (start `fg node`): queries and uploads run on one"
+                )));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        };
         let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
         let ticket = fg_auth::random_hex(24)?;
         self.tickets.lock().unwrap().insert(

@@ -682,7 +682,7 @@ def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeyp
 
 
 def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, module, counter):
-    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="3000")
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000")
     try:
         c.node("h1")
         m = counted_ops(module, counter.path)
@@ -1413,6 +1413,30 @@ class CountingProxy:
             for m, path in self.requests
             if m in ("GET", "HEAD") and ("/data/" in path or "/blobs.lance/" in path)
         ]
+
+
+def test_a_query_waits_for_a_node_runtime_to_connect(tmp_path, monkeypatch):
+    """`p.sql` runs on a node runtime: with none connected (a restarted coordinator that its
+    nodes have not rejoined yet) it waits up to the rejoin grace for one."""
+    import threading
+    import time
+
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000", FG_LOG="info")
+    try:
+        p = c.project(monkeypatch)
+        p.table("t", [{"id": "a", "x": 1}])
+        start = time.monotonic()
+        with pytest.raises(Exception, match="no node runtime serving project"):
+            rows(p, "SELECT x FROM t")
+        assert time.monotonic() - start >= 5.5, "it waited for the grace"
+        got = []
+        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT x FROM t")))
+        query.start()
+        c.node("a")
+        query.join(30)
+        assert got == [[{"x": 1}]]
+    finally:
+        c.close()
 
 
 def test_the_coordinator_reads_no_table_or_blob_bytes(tmp_path, monkeypatch, module, s3_store):
