@@ -66,6 +66,15 @@ impl DiskCached {
         self.tables.is_empty() && self.columns.is_empty()
     }
 
+    /// Every table holding outputs of `disk_cache=True` ops.
+    pub fn tables(&self) -> BTreeSet<&str> {
+        self.tables
+            .iter()
+            .map(String::as_str)
+            .chain(self.columns.iter().map(|(t, _)| t.as_str()))
+            .collect()
+    }
+
     pub fn of(&self, table: &str) -> Kept<'_> {
         if self.tables.contains(table) {
             return Kept::All;

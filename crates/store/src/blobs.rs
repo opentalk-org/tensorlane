@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{
     ArrayRef, AsArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray, RecordBatch,
@@ -25,6 +24,7 @@ use lance_index::scalar::ScalarIndexParams;
 
 use crate::LanceSession;
 use crate::credentials::Credentials;
+use crate::disk::{DiskCache, temp_name, touch};
 
 /// Bytes of blobs a process keeps waiting for their commit (design §7: "blobs waiting for
 /// upload are bounded, so a slow object store blocks the producer"): past it, a put writes
@@ -66,15 +66,9 @@ pub struct BlobStore {
     writing: Arc<tokio::sync::Mutex<()>>,
     /// The dataset as last opened; reopened when a lookup misses (another process wrote).
     dataset: Arc<tokio::sync::Mutex<Option<Arc<Dataset>>>>,
-    /// Bytes the disk cache may hold (`FG_DISK_CACHE`).
-    cache_limit: u64,
-    /// Bytes in the disk cache as far as this process knows; `u64::MAX` until counted.
-    cache_held: Arc<AtomicU64>,
+    disk: Arc<DiskCache>,
     lance: Arc<LanceSession>,
-    /// Blobs this process cached that no output of a `disk_cache=True` op names: `release`
-    /// drops them, and eviction takes them first.
-    transient: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Blobs named by outputs of `disk_cache=True` ops, kept when cached (until `release`).
+    /// Blobs named by outputs of `disk_cache=True` ops: kept when cached (until `release`).
     keep: Arc<std::sync::Mutex<HashSet<String>>>,
 }
 
@@ -88,22 +82,19 @@ struct Pending {
 impl BlobStore {
     pub(crate) fn new(
         uri: String,
-        cache: PathBuf,
-        cache_limit: u64,
+        disk: Arc<DiskCache>,
         credentials: Option<Arc<Credentials>>,
         lance: Arc<LanceSession>,
     ) -> Self {
         BlobStore {
             uri,
             credentials,
-            cache,
+            cache: disk.dir("blobs"),
             pending: Default::default(),
             writing: Default::default(),
             dataset: Default::default(),
-            cache_limit,
-            cache_held: Arc::new(AtomicU64::new(u64::MAX)),
+            disk,
             lance,
-            transient: Default::default(),
             keep: Default::default(),
         }
     }
@@ -156,9 +147,7 @@ impl BlobStore {
                 std::fs::copy(path, &tmp)?;
             }
             std::fs::rename(&tmp, &cached)?;
-            self.cache_held
-                .fetch_add(std::fs::metadata(&cached)?.len(), Ordering::Relaxed);
-            self.cached_now(&hash);
+            self.cached_now(&hash, std::fs::metadata(&cached)?.len());
         }
         self.wait_for_commit(&hash, std::fs::metadata(&cached)?.len() as usize)
             .await?;
@@ -169,6 +158,7 @@ impl BlobStore {
         let over = {
             let mut p = self.pending.lock().await;
             if p.hashes.insert(hash.to_string()) {
+                self.disk.pin(&self.cache.join(hash));
                 p.blobs.push((hash.to_string(), self.cache.join(hash)));
                 p.bytes += bytes;
             }
@@ -198,58 +188,19 @@ impl BlobStore {
         {
             let mut guard = self.pending.lock().await;
             let p = &mut *guard;
-            for (h, _) in p.blobs.drain(..blobs.len()) {
+            for (h, path) in p.blobs.drain(..blobs.len()) {
                 p.hashes.remove(&h);
+                self.disk.unpin(&path);
             }
             p.bytes -= bytes.min(p.bytes);
         }
         self.evict().await
     }
 
-    /// Past `FG_DISK_CACHE`, delete cached blobs until the cache fits: the ones no
-    /// `disk_cache=True` op named first, then the least recently used (oldest file time
-    /// first; a read touches it). Blobs waiting for their commit stay: they are the only
-    /// copy. An evicted blob is fetched again from the store when read.
+    /// Past `FG_DISK_CACHE`, make room (`DiskCache::evict`). An evicted blob is fetched again
+    /// from the store when read.
     async fn evict(&self) -> Result<()> {
-        if self.cache_held.load(Ordering::Relaxed) <= self.cache_limit {
-            return Ok(());
-        }
-        let keep = self.pending.lock().await.hashes.clone();
-        let mut files = Vec::new();
-        let mut held = 0u64;
-        let Ok(dir) = std::fs::read_dir(&self.cache) else {
-            self.cache_held.store(0, Ordering::Relaxed);
-            return Ok(());
-        };
-        for e in dir.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(meta) = e.metadata() else { continue };
-            if !meta.is_file() || blake3::Hash::from_hex(&name).is_err() {
-                continue;
-            }
-            held += meta.len();
-            if !keep.contains(&name) {
-                files.push((meta.modified()?, meta.len(), name));
-            }
-        }
-        {
-            let transient = self.transient.lock().unwrap();
-            files.sort_by_key(|(t, _, name)| (!transient.contains(name), *t));
-        }
-        for (_, len, name) in files {
-            if held <= self.cache_limit {
-                break;
-            }
-            match std::fs::remove_file(self.cache.join(&name)) {
-                Ok(()) => held -= len,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => held -= len,
-                Err(e) => return Err(e.into()),
-            }
-            // The directory a reader unpacked from it (`fieldgraph.tables.codec`).
-            let _ = std::fs::remove_dir_all(self.cache.join(format!("{name}.d")));
-        }
-        self.cache_held.store(held, Ordering::Relaxed);
-        Ok(())
+        self.disk.evict()
     }
 
     async fn write(&self, blobs: &[(String, PathBuf)]) -> Result<()> {
@@ -472,9 +423,7 @@ impl BlobStore {
         blake3::Hash::from_hex(hash).ok()?;
         let p = self.cache.join(hash);
         // The file time orders eviction: a read makes the blob the most recently used.
-        let f = std::fs::File::options().append(true).open(&p).ok()?;
-        let _ = f.set_modified(std::time::SystemTime::now());
-        Some(p)
+        touch(&p).then_some(p)
     }
 
     /// Keep bytes in the disk cache, checked against their hash.
@@ -489,60 +438,29 @@ impl BlobStore {
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, &dest).await?;
         if new {
-            self.cache_held
-                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            self.cached_now(hash);
+            self.cached_now(hash, bytes.len() as u64);
         }
         Ok(dest)
     }
 
-    fn cached_now(&self, hash: &str) {
-        if !self.keep.lock().unwrap().contains(hash) {
-            self.transient.lock().unwrap().insert(hash.to_string());
-        }
+    fn cached_now(&self, hash: &str, len: u64) {
+        let kept = self.keep.lock().unwrap().contains(hash);
+        self.disk.added(&self.cache.join(hash), len, !kept);
     }
 
     /// Keep these blobs in the disk cache (they are outputs of a `disk_cache=True` op): the
     /// cached ones stay, and the others stay once cached.
     pub fn keep<I: IntoIterator<Item = String>>(&self, hashes: I) {
         let mut keep = self.keep.lock().unwrap();
-        let mut transient = self.transient.lock().unwrap();
         for h in hashes {
-            transient.remove(&h);
+            self.disk.keep(&self.cache.join(&h));
             keep.insert(h);
         }
     }
 
-    /// Drop the cached blobs that no `disk_cache=True` op named, except those waiting for
-    /// their commit. A node calls it when no job of the project runs.
-    pub async fn release(&self) -> Result<()> {
-        let pending = self.pending.lock().await;
-        let gone: Vec<String> = {
-            let mut transient = self.transient.lock().unwrap();
-            let gone = transient
-                .iter()
-                .filter(|h| !pending.hashes.contains(*h))
-                .cloned()
-                .collect::<Vec<_>>();
-            for h in &gone {
-                transient.remove(h);
-            }
-            gone
-        };
+    /// Forget which blobs are kept: the next job names its own.
+    pub(crate) fn clear_keep(&self) {
         self.keep.lock().unwrap().clear();
-        for h in gone {
-            let p = self.cache.join(&h);
-            if let Ok(meta) = std::fs::metadata(&p) {
-                std::fs::remove_file(&p)?;
-                let held = self.cache_held.load(Ordering::Relaxed);
-                if held != u64::MAX {
-                    self.cache_held
-                        .store(held.saturating_sub(meta.len()), Ordering::Relaxed);
-                }
-            }
-            let _ = std::fs::remove_dir_all(self.cache.join(format!("{h}.d")));
-        }
-        Ok(())
     }
 
     /// Every stored blob with the time it was written (microseconds since the epoch),
@@ -820,13 +738,6 @@ impl Iterator for Batches {
     }
 }
 
-/// A temp file name no other writer uses, so concurrent puts of one blob never share it.
-fn temp_name(dir: &Path, hash: &str) -> PathBuf {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    dir.join(format!(".{hash}.{}.{n}", std::process::id()))
-}
-
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -899,13 +810,14 @@ mod tests {
     #[tokio::test]
     async fn the_disk_cache_evicts_the_least_recently_read_committed_blobs() {
         let dir = tempfile::tempdir().unwrap();
-        let cache = dir.path().join("cache");
         let uri = dir
             .path()
             .join("blobs.lance")
             .to_string_lossy()
             .into_owned();
-        let b = BlobStore::new(uri, cache.clone(), 3 << 20, None, Default::default());
+        let disk = Arc::new(DiskCache::new(dir.path().join("cache"), 3 << 20));
+        let cache = disk.dir("blobs");
+        let b = BlobStore::new(uri, disk, None, Default::default());
         let cached_bytes = || -> u64 {
             std::fs::read_dir(&cache)
                 .unwrap()
@@ -1008,10 +920,10 @@ mod tests {
             .unwrap();
         let kept = s.blobs().put_bytes_later(b"kept".to_vec()).await.unwrap();
         s.blobs().keep([kept.clone()]);
-        s.blobs().release().await.unwrap();
+        s.release_disk_cache().unwrap();
         assert!(s.blobs().cached(&once).is_some(), "waiting for its commit");
         s.blobs().settle().await.unwrap();
-        s.blobs().release().await.unwrap();
+        s.release_disk_cache().unwrap();
         assert!(s.blobs().cached(&once).is_none(), "uploaded, then dropped");
         assert!(s.blobs().cached(&kept).is_some());
         assert_eq!(s.blobs().read(&once).await.unwrap(), b"one pass");

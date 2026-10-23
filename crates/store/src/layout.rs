@@ -6,6 +6,7 @@ use object_store::local::LocalFileSystem;
 use object_store::{ObjectStore, ObjectStoreExt};
 
 use crate::credentials::{Credentials, S3Credentials, StoreOptions};
+use crate::disk::{BlockCache, BlockWrap, DiskCache};
 use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
@@ -23,6 +24,10 @@ pub struct Store {
     prefix: object_store::path::Path,
     blobs: BlobStore,
     lance: Arc<LanceSession>,
+    disk: Arc<DiskCache>,
+    /// Lance files of `disk_cache=True` outputs in the disk cache (stores in a bucket only:
+    /// Lance reads a local directory directly).
+    blocks: Option<Arc<BlockCache>>,
     /// Set for a store opened with credentials that are not the process environment's.
     credentials: Option<Arc<Credentials>>,
 }
@@ -105,13 +110,16 @@ impl Store {
             Err(_) => DISK_CACHE,
         };
         let lance = Arc::new(LanceSession::default());
+        let disk = Arc::new(DiskCache::new(cache_dir.to_path_buf(), cache_limit));
         let blobs = BlobStore::new(
             format!("{uri}/blobs.lance"),
-            cache_dir.join("blobs"),
-            cache_limit,
+            disk.clone(),
             credentials.clone(),
             lance.clone(),
         );
+        let blocks = local
+            .is_none()
+            .then(|| Arc::new(BlockCache::new(disk.clone(), prefix.to_string())));
         let store = Store {
             uri,
             local,
@@ -119,6 +127,8 @@ impl Store {
             prefix,
             blobs,
             lance,
+            disk,
+            blocks,
             credentials,
         };
         store.write_contract().await?;
@@ -141,6 +151,59 @@ impl Store {
             Some(c) => Ok(Some(c.options().await?)),
             None => Ok(None),
         }
+    }
+
+    /// Parameters for Lance to open and write this store's datasets with: its own
+    /// credentials, if it has them, and the disk cache of Lance files.
+    pub async fn object_params(&self) -> Result<lance::io::ObjectStoreParams> {
+        let mut params = lance::io::ObjectStoreParams {
+            object_store_wrapper: self
+                .blocks
+                .as_ref()
+                .map(|b| Arc::new(BlockWrap(b.clone())) as Arc<dyn lance::io::WrappingObjectStore>),
+            ..Default::default()
+        };
+        if let Some(o) = self.dataset_options().await? {
+            params.storage_options_accessor = Some(Arc::new(
+                lance::io::StorageOptionsAccessor::with_static_options(o.into_iter().collect()),
+            ));
+        }
+        Ok(params)
+    }
+
+    /// Cache the Lance files this machine writes in these datasets (`disk_cache=True`
+    /// outputs; URIs from `table_uri` and `cache_uri`).
+    pub fn disk_cache_datasets<'a>(&self, uris: impl IntoIterator<Item = &'a str>) {
+        if let Some(b) = &self.blocks {
+            b.datasets(
+                uris.into_iter()
+                    .filter_map(|u| self.rel(u).map(str::to_string)),
+            );
+        }
+    }
+
+    /// Keep these Lance data files (URIs) in the disk cache: cached when read or written.
+    pub fn keep_data_files<I: IntoIterator<Item = String>>(&self, uris: I) {
+        if let Some(b) = &self.blocks {
+            b.keep(
+                uris.into_iter()
+                    .filter_map(|u| self.rel(&u).map(str::to_string)),
+            );
+        }
+    }
+
+    /// Drop what the disk cache holds of outputs that are not `disk_cache=True` (once
+    /// uploaded), and forget which are: a node calls it when no job of the project runs.
+    pub fn release_disk_cache(&self) -> Result<()> {
+        self.blobs.clear_keep();
+        if let Some(b) = &self.blocks {
+            b.clear();
+        }
+        self.disk.release()
+    }
+
+    fn rel<'a>(&self, uri: &'a str) -> Option<&'a str> {
+        uri.strip_prefix(self.uri.as_str())?.strip_prefix('/')
     }
 
     /// The Lance session to open and write this store's datasets with.

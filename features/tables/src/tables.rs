@@ -94,19 +94,12 @@ impl Tables {
         &self.store
     }
 
-    /// Parameters for creating a dataset: with the store's own credentials, if it has them
-    /// (writes to an opened dataset use the store it was opened with).
+    /// Parameters for creating a dataset: with the store's object-store parameters (writes
+    /// to an opened dataset use the store it was opened with).
     pub(crate) async fn create_params(&self) -> Result<WriteParams> {
         let mut params = write_params();
         params.session = Some(self.store.lance().session());
-        if let Some(o) = self.store.dataset_options().await? {
-            params.store_params = Some(lance::io::ObjectStoreParams {
-                storage_options_accessor: Some(Arc::new(
-                    lance::io::StorageOptionsAccessor::with_static_options(o.into_iter().collect()),
-                )),
-                ..Default::default()
-            });
-        }
+        params.store_params = Some(self.store.object_params().await?);
         Ok(params)
     }
 
@@ -131,11 +124,9 @@ impl Tables {
 
     /// The latest version, or `None` if the table has never been written.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
-        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
-            .with_session(self.store.lance().session());
-        if let Some(o) = self.store.dataset_options().await? {
-            open = open.with_storage_options(o.into_iter().collect());
-        }
+        let open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
+            .with_session(self.store.lance().session())
+            .with_store_params(self.store.object_params().await?);
         match open.load().await {
             Ok(ds) => {
                 self.store.lance().hold(&ds).await;
@@ -154,6 +145,30 @@ impl Tables {
                 }
             }
         }
+    }
+
+    /// URIs of the data files of `ds` (table `table`) holding any of `columns`, or `_id`
+    /// (every reader of a row reads it); `None`: all of them.
+    pub fn data_files(&self, table: &str, ds: &Dataset, columns: Option<&[&str]>) -> Vec<String> {
+        let mut wanted: HashSet<i32> = HashSet::new();
+        fn ids(f: &lance::datatypes::Field, out: &mut HashSet<i32>) {
+            out.insert(f.id);
+            for c in &f.children {
+                ids(c, out);
+            }
+        }
+        for f in &ds.schema().fields {
+            if columns.is_none_or(|cs| f.name == "_id" || cs.contains(&f.name.as_str())) {
+                ids(f, &mut wanted);
+            }
+        }
+        let dir = self.uri(table);
+        ds.get_fragments()
+            .iter()
+            .flat_map(|f| f.metadata().files.iter())
+            .filter(|df| df.fields.iter().any(|i| wanted.contains(i)))
+            .map(|df| format!("{dir}/data/{}", df.path))
+            .collect()
     }
 
     pub async fn latest_version(&self, table: &str) -> Result<Option<u64>> {

@@ -474,7 +474,7 @@ impl ProjectHost {
             let _ = std::fs::remove_file(dir.join(job_id));
         }
         if self.owned.lock().unwrap().is_empty() {
-            self.store.blobs().release().await?;
+            self.store.release_disk_cache()?;
         }
         if let Some(tx) = self.ends.lock().unwrap().get(job_id) {
             tx.send_replace(Some(status.to_string()));

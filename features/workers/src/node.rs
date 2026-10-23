@@ -841,7 +841,7 @@ impl NodeHost {
             };
             if idle(&self)
                 && let Ok(pn) = self.project_of(&project).await
-                && let Err(e) = pn.store.blobs().release().await
+                && let Err(e) = pn.store.release_disk_cache()
             {
                 tracing::warn!("dropping cached blobs of {project}: {e}");
             }

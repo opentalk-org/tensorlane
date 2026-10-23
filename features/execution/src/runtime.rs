@@ -74,6 +74,25 @@ impl Ctx {
         Ok(hash)
     }
 
+    /// Tell the disk cache which Lance files hold `disk_cache=True` outputs: the files of
+    /// those datasets this machine writes are cached, and their files as committed are kept.
+    pub(crate) async fn keep_data_files(&self) -> Result<()> {
+        let store = self.tables.store();
+        for table in self.disk_cached.tables() {
+            let uri = self.tables.uri(table);
+            store.disk_cache_datasets([uri.as_str()]);
+            let Some(ds) = self.tables.latest(table).await? else {
+                continue;
+            };
+            let files = match self.disk_cached.of(table) {
+                fg_graph::Kept::Columns(cs) => self.tables.data_files(table, &ds, Some(&cs)),
+                _ => self.tables.data_files(table, &ds, None),
+            };
+            store.keep_data_files(files);
+        }
+        Ok(())
+    }
+
     /// Keep the blobs that writes of `disk_cache=True` outputs name in this machine's disk
     /// cache. Nothing to do (the common case) costs one lookup.
     pub(crate) fn keep_blobs(&self, table: &str, writes: &[crate::commit::Write]) {
@@ -407,6 +426,9 @@ impl NodeRuntime {
             op_caches: Default::default(),
             loop_logs: Mutex::default(),
         });
+        if !ctx.disk_cached.is_empty() {
+            ctx.keep_data_files().await?;
+        }
 
         // Edges: every consumer of a table stage gets its own; producers feed their table.
         let mut table_out: BTreeMap<String, Vec<table::Reader>> = BTreeMap::new();
@@ -599,6 +621,11 @@ impl NodeRuntime {
         }
         if let Err(e) = ctx.system.settle().await {
             first_err.get_or_insert(e);
+        }
+        if !ctx.disk_cached.is_empty()
+            && let Err(e) = ctx.keep_data_files().await
+        {
+            tracing::warn!("disk cache of {}: {e}", ctx.job_id);
         }
         match first_err {
             Some(e) => Err(e),

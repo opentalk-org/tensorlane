@@ -4,6 +4,7 @@
 
 mod blobs;
 mod credentials;
+mod disk;
 mod layout;
 mod refs;
 mod session;
