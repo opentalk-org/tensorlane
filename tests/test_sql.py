@@ -264,6 +264,9 @@ def test_params_enter_the_key_and_are_values(p):
     v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "' OR 1=1 --"})
     j = p.run(v).wait()
     assert j.status == "succeeded" and rows(p, "SELECT _id FROM part") == []
+    v = p.view("part", "SELECT _id, split FROM t WHERE split = :s", params={"s": "train"})
+    p.run(v).wait()
+    assert {r["split"] for r in rows(p, "SELECT split FROM part")} == {"train"}
 
 
 def test_sql_is_read_only(p):

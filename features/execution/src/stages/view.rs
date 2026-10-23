@@ -441,10 +441,11 @@ impl ViewStage {
         let versions = self.input_versions(ctx).await?;
         let key = self.key(&versions);
         let refresh = ctx.refresh(&self.name);
+        // A hit only when the committed rows are this key's: the last call wrote them.
         if self.store
             && !refresh
-            && let Some(prev) = ctx.control.find_call(key).await?
-            && prev.status == CallStatus::Succeeded
+            && let Some(prev) = ctx.sql.catalog().last_succeeded_call(&self.name).await?
+            && prev.call_key == key.to_hex()
             && ctx.tables.latest(&self.name).await?.is_some()
         {
             let n = self
