@@ -299,7 +299,7 @@ def test_sql_is_read_only(p):
 
 def test_store_false_views_are_computed_when_read(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
-    big = p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
+    p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
     v2 = p.view("bigger", "SELECT _id, x FROM big WHERE x >= 4")
     j = p.run(v2).wait()
     assert j.status == "succeeded", j._error
@@ -308,8 +308,6 @@ def test_store_false_views_are_computed_when_read(p):
     t.append([{"id": "9", "x": 9}])
     assert len(rows(p, "SELECT _id FROM big")) == 3, "recomputed when read"
     assert rows(p, "SELECT _id FROM bigger ORDER BY _id") == [{"_id": "4"}]
-    with pytest.raises(ValueError, match="store=False"):
-        fg.op(double)(big.x)
 
 
 def test_duplicate_ids_in_a_view_fail_and_are_recorded(p):

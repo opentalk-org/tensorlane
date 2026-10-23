@@ -317,7 +317,13 @@ def test_a_per_row_call_counts_its_rows_and_hits(p):
     u = p.table("u", [{"id": str(i), "x": i} for i in range(15)])
     u["y"] = fg.op(double)(u.x)
     j = p.run(u.y).wait()
-    calls = rows(p, "SELECT rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ?", [j.id])
+    # One call per request to a worker; how rows are split into requests is speed only.
+    calls = rows(
+        p,
+        "SELECT sum(rows_in) AS rows_in, sum(rows_out) AS rows_out, sum(rows_cached) AS rows_cached "
+        "FROM fg.calls WHERE job = ?",
+        [j.id],
+    )
     assert calls == [{"rows_in": 15, "rows_out": 15, "rows_cached": 10}]
 
 

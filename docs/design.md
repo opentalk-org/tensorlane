@@ -371,9 +371,9 @@ One rule decides what a listed streaming call does:
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
 - **Time and unversioned reads.** A view using `now()`, or reading an external table
   without a snapshot, is not reproducible; it must be `store=False`.
-- **`store=False` views have no columns of their own**: they hold no rows to compute cells
-  on, so an op over one of their columns is rejected when it is called. Compute the
-  column on the view's input, or store the view. Streams over them work.
+- **Columns of a `store=False` view** are computed for the readers in the job that runs
+  them and are not stored: `p.sql` reads the view's own SQL, which has no such column.
+  Store the view to query its columns.
 - **Other engines** (e.g. ClickHouse) run through a plain op that yields rows. The query's
   data version must be one of its arguments (section 4).
 
@@ -851,7 +851,7 @@ retrain on new data, online trainers continue (3.5); a feedback loop is timing-d
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
 inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
 system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once even in a
-continuous job, a `store=False` view has no computed columns, and set-based SQL waits for complete inputs and recomputes in full when one
+continuous job, the computed columns of a `store=False` view are not stored, and set-based SQL waits for complete inputs and recomputes in full when one
 changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
 using `now()` or unversioned external reads are not stored (3.7); code reached only
 dynamically is invisible to keys (4); execution is at-least-once, so external side effects

@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
 from fieldgraph.cache.keys import blake3_hex, reached, value_hash
-from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, ViewNode, capture
+from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, capture
 from fieldgraph.tables import codec
 
 _STREAM_ORIGINS = {
@@ -306,11 +306,6 @@ class Op:
             names = sorted(str(t.name) for t in tables.values())
             raise ValueError(f"op {self.name!r}: all columns of one call come from one table (got {names})")
         row_table = next(iter(tables.values()), None)
-        if row_table is not None and isinstance(row_table._node, ViewNode) and not row_table._node.store:
-            raise ValueError(
-                f"op {self.name!r}: view {row_table.name!r} has store=False, so it has no rows to compute "
-                "cells on: compute the column on its input, or store the view"
-            )
         if self._is_generator:
             shape = (
                 ("expand_stream" if row_table else "stream")

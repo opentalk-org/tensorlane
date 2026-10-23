@@ -853,6 +853,27 @@ impl TableStage {
             if c.op.options.store && started.elapsed() > ctx.config.commit_interval {
                 ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
             }
+        } else if own_hits + cache_hits > 0 {
+            // All hits: no worker ran, but the call's rows and hits still count.
+            let now = fg_catalog_now();
+            ctx.system.call(CallEvent {
+                id: new_call_id(),
+                job: ctx.job_id.clone(),
+                op: c.op.name.clone(),
+                op_key: c.op_key.to_hex(),
+                call_key: None,
+                partition: 0,
+                worker: String::new(),
+                attempt: 1,
+                started: now,
+                finished: Some(now),
+                status: "succeeded".into(),
+                rows_in: n as u64,
+                rows_out: own_hits + cache_hits,
+                rows_cached: own_hits + cache_hits,
+                cursor: None,
+                gpu_seconds: 0.0,
+            });
         }
 
         // Assemble the column from its three sources.
