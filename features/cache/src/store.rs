@@ -437,9 +437,13 @@ mod tests {
         let tables = Tables::new(store);
         let named = || cell_entries(&[Key::of(b"a")], "t", "c", &["x"], "job-1").unwrap();
         let valued = || {
-            RecordBatch::try_from_iter([
-                (CACHE_KEY, key_array([Some(Key::of(b"b"))])),
-                ("value", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+            RecordBatch::try_from_iter_with_nullable([
+                (CACHE_KEY, key_array([Some(Key::of(b"b"))]), false),
+                (
+                    "value",
+                    Arc::new(Int64Array::from(vec![2])) as ArrayRef,
+                    true,
+                ),
             ])
             .unwrap()
         };
