@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow::array::{
     ArrayRef, AsArray, FixedSizeBinaryArray, Int64Array, LargeBinaryArray, RecordBatch,
@@ -64,6 +65,10 @@ pub struct BlobStore {
     writing: Arc<tokio::sync::Mutex<()>>,
     /// The dataset as last opened; reopened when a lookup misses (another process wrote).
     dataset: Arc<tokio::sync::Mutex<Option<Arc<Dataset>>>>,
+    /// Bytes the disk cache may hold (`FG_DISK_CACHE`).
+    cache_limit: u64,
+    /// Bytes in the disk cache as far as this process knows; `u64::MAX` until counted.
+    cache_held: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -74,7 +79,12 @@ struct Pending {
 }
 
 impl BlobStore {
-    pub(crate) fn new(uri: String, cache: PathBuf, credentials: Option<Arc<Credentials>>) -> Self {
+    pub(crate) fn new(
+        uri: String,
+        cache: PathBuf,
+        cache_limit: u64,
+        credentials: Option<Arc<Credentials>>,
+    ) -> Self {
         BlobStore {
             uri,
             credentials,
@@ -82,6 +92,8 @@ impl BlobStore {
             pending: Default::default(),
             writing: Default::default(),
             dataset: Default::default(),
+            cache_limit,
+            cache_held: Arc::new(AtomicU64::new(u64::MAX)),
         }
     }
 
@@ -133,6 +145,8 @@ impl BlobStore {
                 std::fs::copy(path, &tmp)?;
             }
             std::fs::rename(&tmp, &cached)?;
+            self.cache_held
+                .fetch_add(std::fs::metadata(&cached)?.len(), Ordering::Relaxed);
         }
         self.wait_for_commit(&hash, std::fs::metadata(&cached)?.len() as usize)
             .await?;
@@ -169,12 +183,56 @@ impl BlobStore {
             return Ok(());
         }
         self.write(&blobs).await?;
-        let mut guard = self.pending.lock().await;
-        let p = &mut *guard;
-        for (h, _) in p.blobs.drain(..blobs.len()) {
-            p.hashes.remove(&h);
+        {
+            let mut guard = self.pending.lock().await;
+            let p = &mut *guard;
+            for (h, _) in p.blobs.drain(..blobs.len()) {
+                p.hashes.remove(&h);
+            }
+            p.bytes -= bytes.min(p.bytes);
         }
-        p.bytes -= bytes.min(p.bytes);
+        self.evict().await
+    }
+
+    /// Past `FG_DISK_CACHE`, delete the least recently used cached blobs (oldest file time
+    /// first; a read touches it) until the cache fits. Blobs waiting for their commit stay:
+    /// they are the only copy. An evicted blob is fetched again from the store when read.
+    async fn evict(&self) -> Result<()> {
+        if self.cache_held.load(Ordering::Relaxed) <= self.cache_limit {
+            return Ok(());
+        }
+        let keep = self.pending.lock().await.hashes.clone();
+        let mut files = Vec::new();
+        let mut held = 0u64;
+        let Ok(dir) = std::fs::read_dir(&self.cache) else {
+            self.cache_held.store(0, Ordering::Relaxed);
+            return Ok(());
+        };
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = e.metadata() else { continue };
+            if !meta.is_file() || blake3::Hash::from_hex(&name).is_err() {
+                continue;
+            }
+            held += meta.len();
+            if !keep.contains(&name) {
+                files.push((meta.modified()?, meta.len(), name));
+            }
+        }
+        files.sort();
+        for (_, len, name) in files {
+            if held <= self.cache_limit {
+                break;
+            }
+            match std::fs::remove_file(self.cache.join(&name)) {
+                Ok(()) => held -= len,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => held -= len,
+                Err(e) => return Err(e.into()),
+            }
+            // The directory a reader unpacked from it (`fieldgraph.tables.codec`).
+            let _ = std::fs::remove_dir_all(self.cache.join(format!("{name}.d")));
+        }
+        self.cache_held.store(held, Ordering::Relaxed);
         Ok(())
     }
 
@@ -379,7 +437,11 @@ impl BlobStore {
                 continue;
             };
             match read_blob(&ds, *addr).await {
-                Ok(bytes) => return self.cache_bytes(hash, &bytes).await,
+                Ok(bytes) => {
+                    let p = self.cache_bytes(hash, &bytes).await?;
+                    self.evict().await?;
+                    return Ok(p);
+                }
                 Err(e) => last = Some(e),
             }
         }
@@ -390,7 +452,10 @@ impl BlobStore {
     pub fn cached(&self, hash: &str) -> Option<PathBuf> {
         blake3::Hash::from_hex(hash).ok()?;
         let p = self.cache.join(hash);
-        p.exists().then_some(p)
+        // The file time orders eviction: a read makes the blob the most recently used.
+        let f = std::fs::File::options().append(true).open(&p).ok()?;
+        let _ = f.set_modified(std::time::SystemTime::now());
+        Some(p)
     }
 
     /// Keep bytes in the disk cache, checked against their hash.
@@ -403,6 +468,8 @@ impl BlobStore {
         let tmp = temp_name(&self.cache, hash);
         tokio::fs::write(&tmp, bytes).await?;
         tokio::fs::rename(&tmp, &dest).await?;
+        self.cache_held
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
         Ok(dest)
     }
 
@@ -755,6 +822,43 @@ mod tests {
             1,
             "nothing new to write: no fragment"
         );
+    }
+
+    #[tokio::test]
+    async fn the_disk_cache_evicts_the_least_recently_read_committed_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let uri = dir
+            .path()
+            .join("blobs.lance")
+            .to_string_lossy()
+            .into_owned();
+        let b = BlobStore::new(uri, cache.clone(), 3 << 20, None);
+        let cached_bytes = || -> u64 {
+            std::fs::read_dir(&cache)
+                .unwrap()
+                .map(|e| e.unwrap().metadata().unwrap().len())
+                .sum()
+        };
+        let mut hashes = Vec::new();
+        for i in 0..10u8 {
+            if i == 5 {
+                // Read blob 2 of the cached 2, 3, 4: blob 3 is the least recently used now.
+                assert!(b.cached(&hashes[2]).is_some());
+            }
+            let p = file(dir.path(), &format!("f{i}"), &vec![i; 1 << 20]);
+            hashes.push(b.put_file_later(&p).await.unwrap());
+            b.settle().await.unwrap();
+            assert!(cached_bytes() <= 3 << 20, "{} bytes cached", cached_bytes());
+            if i == 5 {
+                assert!(b.cached(&hashes[2]).is_some() && b.cached(&hashes[3]).is_none());
+            }
+        }
+        assert!(b.cached(&hashes[1]).is_none());
+        assert!(b.cached(&hashes[9]).is_some());
+        let again = std::fs::read(b.path(&hashes[1]).await.unwrap()).unwrap();
+        assert_eq!(blake3::hash(&again).to_hex().as_str(), hashes[1]);
+        assert!(cached_bytes() <= 3 << 20);
     }
 
     fn data_files(s: &Store) -> std::collections::BTreeSet<String> {

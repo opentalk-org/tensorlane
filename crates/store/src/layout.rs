@@ -11,6 +11,9 @@ use crate::credentials::{Credentials, S3Credentials, StoreOptions};
 /// Version of the reading contract written to `store/_fieldgraph.json`.
 pub const CONTRACT_VERSION: u32 = 2;
 
+/// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
+const DISK_CACHE: u64 = 64 << 30;
+
 /// Where a project's data lives. Paths follow the reading contract and never change.
 #[derive(Clone)]
 pub struct Store {
@@ -96,9 +99,14 @@ impl Store {
             Some(dir) => dir.to_string_lossy().into_owned(),
             None => uri.trim_end_matches('/').to_string(),
         };
+        let cache_limit = match std::env::var("FG_DISK_CACHE") {
+            Ok(v) => fg_core::parse_size(&v)?,
+            Err(_) => DISK_CACHE,
+        };
         let blobs = BlobStore::new(
             format!("{uri}/blobs.lance"),
             cache_dir.join("blobs"),
+            cache_limit,
             credentials.clone(),
         );
         let store = Store {

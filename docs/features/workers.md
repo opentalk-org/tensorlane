@@ -59,6 +59,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_NODE_DIR` | `fg node` | Socket, unpacked bundles, disk cache | `~/.cache/fieldgraph/node-<host>` |
 | `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed | `python3` |
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
+| `FG_DISK_CACHE` | `fg node`, test mode | Bytes of committed blobs each project's disk cache keeps; past it the least recently read go (fetched again from the store when read) | `64GB` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node` | Commit interval (design §7) | `10000` |
 | `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes stop after it has had no job on the node this long | `300000` |
 | `FG_TRANSPORTS` | any process | Allowed transports (`shm,unix,tcp`); tests use it to force one | all |
