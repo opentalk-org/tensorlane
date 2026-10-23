@@ -1023,8 +1023,11 @@ frozen and versioned like the API:
 **Retention.** GC keeps the latest version, versions within the retention window, the
 versions pinned jobs read or wrote, and the input versions that kept versions of reference
 views point into (compacting the input frees its old files only once no kept view version
-refers to them). Reading a version GC removed is an error naming the job
-(`VersionGone`), never silently another version.
+refers to them). GC compacts each table, rewriting fragments that hold deleted rows; job
+names of the latest version move to the compacted one. With retention 0, no version but
+the latest and the pinned ones stays, so a deleted row's data files are removed. Reading a
+version GC removed is an error naming the job (`VersionGone`), never silently another
+version.
 
 ## 9 Use cases (acceptance: each uses only the rules above)
 

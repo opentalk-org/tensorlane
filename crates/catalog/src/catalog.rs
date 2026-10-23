@@ -472,6 +472,8 @@ impl Catalog {
         rows.iter().map(recipe_row).collect()
     }
 
+    /// Make `version` the column's current recipe; defining an earlier version again (a
+    /// switch back) makes it current again.
     pub async fn define_recipe(
         &self,
         table: &str,
@@ -480,7 +482,7 @@ impl Catalog {
         version: &str,
         job: Option<&str>,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO recipes (project, table_name, column_name, op_key, version, job, defined) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING")
+        sqlx::query("INSERT INTO recipes (project, table_name, column_name, op_key, version, job, defined) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (project, table_name, column_name, version) DO UPDATE SET op_key = excluded.op_key, job = excluded.job, defined = excluded.defined")
             .bind(&self.project)
             .bind(table)
             .bind(column)

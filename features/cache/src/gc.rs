@@ -211,11 +211,26 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             ..CompactionOptions::default()
         };
         compact_files(&mut ds, options, None).await.map_err(lerr)?;
+        // Compaction keeps the rows: the names of the version it replaced move to its result,
+        // so they no longer keep the files that hold deleted rows.
+        if ds.version().version != latest {
+            for (tag, contents) in ds.tags().list().await.map_err(lerr)? {
+                if contents.version == latest {
+                    ds.tags()
+                        .update(&tag, ds.version().version)
+                        .await
+                        .map_err(lerr)?;
+                }
+            }
+        }
+        // With no retention window, the versions this run made before its last one go too.
+        let until = match retention.is_zero() {
+            true => chrono::Utc::now(),
+            false => chrono::DateTime::from_timestamp_micros(cutoff.min(now))
+                .unwrap_or_else(chrono::Utc::now),
+        };
         let policy = CleanupPolicyBuilder::default()
-            .before_timestamp(
-                chrono::DateTime::from_timestamp_micros(cutoff.min(now))
-                    .unwrap_or_else(chrono::Utc::now),
-            )
+            .before_timestamp(until)
             .error_if_tagged_old_versions(false)
             .build();
         let stats = ds.cleanup_with_policy(policy).await.map_err(lerr)?;

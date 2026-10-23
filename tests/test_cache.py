@@ -475,11 +475,14 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
     secret.write_bytes(b"remove me " * 100)
     keep = tmp_path / "keep.bin"
     keep.write_bytes(b"keep me")
-    t = p.table("files", [{"id": "gone", "f": secret}, {"id": "kept", "f": keep}])
+    t = p.table(
+        "files", [{"id": "gone", "f": secret, "note": "SECRETNOTE"}, {"id": "kept", "f": keep, "note": "k"}]
+    )
     t["n"] = fg.op(file_size)(t.f)
-    p.run(t.n).wait()
+    v = p.view("shouts", "SELECT _id, upper(note) AS shout FROM files")
+    p.run(t.n, v).wait()
     t.delete("gone")
-    p.run(t.n).wait()
+    p.run(t.n, v).wait()
     fg_cli(p, "gc", FG_RETENTION="0")
     import lance
 
@@ -497,6 +500,8 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
     assert len(stored_blobs(store)) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
     left = [f for f in store.rglob("*") if f.is_file() and b"remove me remove me" in f.read_bytes()]
     assert left == [], "the deleted blob's bytes are erased, not only hidden by a deletion vector"
+    left = [f for f in (store / "tables").rglob("*") if f.is_file() and b"SECRETNOTE" in f.read_bytes()]
+    assert left == [], "no kept version references a data file that holds the deleted row"
 
 
 def file_size(f: pathlib.Path) -> int:
