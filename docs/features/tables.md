@@ -50,6 +50,7 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   fragments). A type that does not unify (a string meeting an int) fails the commit,
   naming the column, unless one side holds only NULLs where the types differ.
 - Lance stores no Null type. A column None in every row so far is stored as a NULL Utf8
-  column (readers find it), struct fields None in every row are left out, and an empty
-  list is a list of Utf8. Values of another type in a later commit take over those
-  NULL-only parts: the stored column is rewritten at their type.
+  column marked `fg.none` (readers find it), struct fields None in every row are left
+  out, and an empty list is a list of Utf8. Values in a later commit take over those
+  NULL-only parts: the stored column is rewritten at their type, and a marked column also
+  takes their metadata (a blob, a dataclass, a pickle).

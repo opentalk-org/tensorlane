@@ -295,6 +295,34 @@ def test_none_columns_and_datetimes_of_editable_tables(p):
     assert rows(p, "SELECT segment FROM clips ORDER BY _pos") == [{"segment": None}, {"segment": 3}]
 
 
+def kind_of(f, m, s, gaps, first) -> str:
+    return f"{type(f).__name__} {type(m).__name__} {type(s).__name__} {gaps} {first}"
+
+
+def test_values_after_none_keep_what_they_are(p, tmp_path):
+    clip = tmp_path / "clip.wav"
+    clip.write_bytes(b"wav")
+    t = p.table("later", [{"id": "a", "f": None, "m": None, "s": None, "gaps": [], "t1": None}])
+    t.append(
+        [
+            {
+                "id": "b",
+                "f": clip,
+                "m": Metric(1, 0.5),
+                "s": {3, 4},
+                "gaps": [{"x": 1, "gap": 0.5}],
+                "t1": {"x": 2, "extra": None},
+            }
+        ]
+    )
+    t["k"] = fg.op(kind_of)(t.f, t.m, t.s, t.gaps, t.t1)
+    job = p.run(t.k).wait()
+    assert job.status == "succeeded", job._error
+    got = rows(p, "SELECT k FROM later ORDER BY _pos")
+    # A dict key None in every row so far is left out.
+    assert got[1] == {"k": "PosixPath Metric set [{'x': 1, 'gap': 0.5}] {'x': 2}"}
+
+
 def growing(steps: int):
     for s in range(steps):
         yield {"step": s} if s % 2 == 0 else {"step": s, "lr": 0.1 * s}

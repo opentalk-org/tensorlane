@@ -1443,6 +1443,9 @@ fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
     take_rows(b, &keep)
 }
 
+/// Field metadata of a column that has been None in every row so far (stored as Utf8).
+const NO_VALUES: &str = "fg.none";
+
 /// Lance cannot store the type Null. A column None in every row so far is stored as a
 /// NULL Utf8 column, so readers find it; struct fields of type Null are left out (a reader
 /// sees them as NULL); lists of Null (only empty or null lists so far) become lists of
@@ -1454,7 +1457,8 @@ fn drop_null_columns(b: &RecordBatch) -> RecordBatch {
     let mut cols = Vec::new();
     for (f, a) in schema.fields().iter().zip(b.columns()) {
         if f.data_type() == &DataType::Null {
-            fields.push(f.as_ref().clone().with_data_type(DataType::Utf8));
+            let marked = [(NO_VALUES.to_string(), "1".to_string())].into();
+            fields.push(Field::new(f.name(), DataType::Utf8, true).with_metadata(marked));
             cols.push(null_column(&DataType::Utf8, a.len()));
         } else if let Some((nf, na)) = without_nulls(f, a) {
             fields.push(nf);
@@ -1544,6 +1548,15 @@ async fn add_missing_columns(ds: &mut Dataset, batch: &RecordBatch) -> Result<()
         let Ok(stored) = existing.field_with_name(f.name()) else {
             continue;
         };
+        // A column None in every row so far takes the batch's type and metadata (a blob, a
+        // dataclass, a pickle).
+        if stored.metadata().contains_key(NO_VALUES) && !f.metadata().contains_key(NO_VALUES) {
+            if f.data_type() != stored.data_type() {
+                Box::pin(widen_column(ds, stored, f.data_type().clone())).await?;
+            }
+            set_metadata(ds, f.name(), f.metadata().clone()).await?;
+            continue;
+        }
         let t = match unify(stored.data_type(), f.data_type()) {
             Some(t) => t,
             None if adopt(col, stored.data_type()).is_some() => continue,
