@@ -5,8 +5,9 @@
 //!   `<hash of path>.meta` holding the object's size and tag (`BlockCache`).
 //!
 //! Objects of `disk_cache=True` outputs are kept; everything else cached here is transient:
-//! `release` drops it once no job of the project runs, and eviction takes it first. Past the
-//! limit the least recently used go (file times; a read touches its file). Manifests are
+//! `release` drops it once no job of the project runs. Past the limit the least recently
+//! used go (file times; a read touches its file), so a file just handed to a reader stays
+//! while older ones remain. Manifests are
 //! never cached, so a read always sees the latest version.
 
 use std::collections::HashSet;
@@ -120,9 +121,13 @@ impl DiskCache {
         Ok(len)
     }
 
-    /// Past the limit, delete transient files first, then the least recently used, until
-    /// the cache fits.
+    /// Past the limit, delete the least recently used files until the cache fits.
     pub(crate) fn evict(&self) -> Result<()> {
+        self.evict_but(None)
+    }
+
+    /// `evict`, keeping `just` (a file being handed to its reader, however large).
+    pub(crate) fn evict_but(&self, just: Option<&Path>) -> Result<()> {
         if self.held.load(Ordering::Relaxed) <= self.limit {
             return Ok(());
         }
@@ -144,9 +149,8 @@ impl DiskCache {
         }
         {
             let pinned = self.pinned.lock().unwrap();
-            let transient = self.transient.lock().unwrap();
-            files.retain(|(_, _, p)| !pinned.contains(p));
-            files.sort_by_key(|(t, _, p)| (!transient.contains(p), *t));
+            files.retain(|(_, _, p)| !pinned.contains(p) && Some(p.as_path()) != just);
+            files.sort();
         }
         for (_, len, p) in files {
             if held <= self.limit {

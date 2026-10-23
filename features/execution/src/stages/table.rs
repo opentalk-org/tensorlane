@@ -50,6 +50,8 @@ pub(crate) struct ColumnPlan {
     hits_only: std::sync::Mutex<Option<HitsOnly>>,
     /// A `store=False` column whose readers key their cells by its cell key, not its value.
     identity: bool,
+    /// In `refresh=`, or reads a refreshed column by identity: computes every cell.
+    refreshed: bool,
     /// Read only by later columns of this stage: computed for the rows where one misses.
     lazy: bool,
 }
@@ -73,6 +75,8 @@ struct HitsOnly {
 pub struct Reader {
     pub out: Sender,
     pub reads: Option<Vec<String>>,
+    /// The reading node's id.
+    pub node: String,
 }
 
 impl Reader {
@@ -204,6 +208,7 @@ impl TableStage {
                 values: Vec::new(),
                 hits_only: Default::default(),
                 identity: false,
+                refreshed: false,
                 lazy: false,
             });
         }
@@ -274,15 +279,32 @@ impl TableStage {
     /// key. It is lazy when only later columns of this stage read it: an unchanged rerun whose
     /// readers all hit never runs it.
     fn plan_lazy(&mut self, ctx: &Ctx, outs: &[Reader]) {
-        for c in &mut self.columns {
+        for i in 0..self.columns.len() {
+            let c = &self.columns[i];
+            let refreshed = ctx.refresh(&c.op.name)
+                || c.args.iter().any(|a| {
+                    matches!(&a.value, ArgValue::Column { column, .. }
+                        if self.columns[..i].iter().any(|o| &o.name == column && o.identity && o.refreshed))
+                });
+            let c = &mut self.columns[i];
+            c.refreshed = refreshed;
             c.identity = !c.op.options.store
-                && !ctx.refresh(&c.op.name)
                 && ctx.plan.loop_of(&c.node).is_none()
                 && !c
                     .args
                     .iter()
                     .any(|a| matches!(a.value, ArgValue::Stream { .. }));
         }
+        // A view reads the columns its SQL names (any of them, for `*`); other readers say.
+        let read_outside = |column: &str| {
+            outs.iter().any(|r| match &r.reads {
+                Some(rs) => rs.iter().any(|c| c == column),
+                None => match ctx.plan.graph.node(&r.node).map(|n| &n.kind) {
+                    Some(NodeKind::View { sql, .. }) => sql.contains('*') || mentions(sql, column),
+                    _ => true,
+                },
+            })
+        };
         let reads = |c: &ColumnPlan, column: &str| {
             c.args.iter().any(
                 |a| matches!(&a.value, ArgValue::Column { column: x, .. } if x.as_str() == column),
@@ -297,9 +319,7 @@ impl TableStage {
                 c.identity
                     && !readers.is_empty()
                     && readers.iter().all(|r| ctx.plan.loop_of(&r.node).is_none())
-                    && !outs
-                        .iter()
-                        .any(|r| r.reads.as_ref().is_none_or(|rs| rs.contains(&c.name)))
+                    && !read_outside(&c.name)
             })
             .collect();
         for (c, l) in self.columns.iter_mut().zip(lazy) {
@@ -777,6 +797,7 @@ impl TableStage {
             return Ok(Some(msg));
         }
         let mut batch = msg.batch;
+        ctx.keep_read_blobs(&self.table, &batch);
         let n = batch.num_rows();
         // A failed cell skips the columns computed from it, not the row's other columns.
         let mut failed_by: HashMap<&str, Vec<bool>> = HashMap::new();
@@ -905,7 +926,7 @@ impl TableStage {
         };
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
-        let refresh = looped || ctx.refresh(&c.op.name);
+        let refresh = looped || c.refreshed;
         let recipe = ctx.recipe(&self.table, &c.name).and_then(Key::from_hex);
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
@@ -1266,6 +1287,15 @@ impl TableStage {
         let written = (computed_ok > 0 && c.op.options.store) || cache_hits > 0;
         Ok((out, written))
     }
+}
+
+/// Whether `sql` names `word` as an identifier.
+fn mentions(sql: &str, word: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    sql.match_indices(word).any(|(i, _)| {
+        !sql[..i].chars().next_back().is_some_and(ident)
+            && !sql[i + word.len()..].chars().next().is_some_and(ident)
+    })
 }
 
 /// Whether a lazy column `c` reads failed in row `i`.

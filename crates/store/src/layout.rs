@@ -28,6 +28,9 @@ pub struct Store {
     /// Lance files of `disk_cache=True` outputs in the disk cache (stores in a bucket only:
     /// Lance reads a local directory directly).
     blocks: Option<Arc<BlockCache>>,
+    /// The wrapper Lance builds this store's object store with: one allocation, since
+    /// Lance's registry keys object stores by it.
+    wrapper: Option<Arc<dyn lance::io::WrappingObjectStore>>,
     /// Set for a store opened with credentials that are not the process environment's.
     credentials: Option<Arc<Credentials>>,
 }
@@ -128,6 +131,9 @@ impl Store {
             blobs,
             lance,
             disk,
+            wrapper: blocks
+                .clone()
+                .map(|b| Arc::new(BlockWrap(b)) as Arc<dyn lance::io::WrappingObjectStore>),
             blocks,
             credentials,
         };
@@ -157,10 +163,7 @@ impl Store {
     /// credentials, if it has them, and the disk cache of Lance files.
     pub async fn object_params(&self) -> Result<lance::io::ObjectStoreParams> {
         let mut params = lance::io::ObjectStoreParams {
-            object_store_wrapper: self
-                .blocks
-                .as_ref()
-                .map(|b| Arc::new(BlockWrap(b.clone())) as Arc<dyn lance::io::WrappingObjectStore>),
+            object_store_wrapper: self.wrapper.clone(),
             ..Default::default()
         };
         if let Some(o) = self.dataset_options().await? {

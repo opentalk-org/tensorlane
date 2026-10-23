@@ -97,20 +97,36 @@ impl Ctx {
     /// cache. Nothing to do (the common case) costs one lookup.
     pub(crate) fn keep_blobs(&self, table: &str, writes: &[crate::commit::Write]) {
         use crate::commit::Write;
+        self.keep_named(
+            table,
+            writes.iter().filter_map(|w| match w {
+                Write::Upsert(b)
+                | Write::Append(b)
+                | Write::Sync(b)
+                | Write::Cells(b)
+                | Write::Replace(b) => Some(b),
+                _ => None,
+            }),
+        );
+    }
+
+    /// Keep the blobs that rows of `table` read here name in its `disk_cache=True` columns:
+    /// a blob fetched from a peer or the store for them stays.
+    pub(crate) fn keep_read_blobs(&self, table: &str, batch: &arrow::array::RecordBatch) {
+        self.keep_named(table, [batch]);
+    }
+
+    fn keep_named<'a>(
+        &self,
+        table: &str,
+        batches: impl IntoIterator<Item = &'a arrow::array::RecordBatch>,
+    ) {
         let kept = self.disk_cached.of(table);
         if matches!(kept, fg_graph::Kept::None) {
             return;
         }
         let mut named = Vec::new();
-        for w in writes {
-            let (Write::Upsert(b)
-            | Write::Append(b)
-            | Write::Sync(b)
-            | Write::Cells(b)
-            | Write::Replace(b)) = w
-            else {
-                continue;
-            };
+        for b in batches {
             for (i, f) in b.schema().fields().iter().enumerate() {
                 if match &kept {
                     fg_graph::Kept::Columns(cs) => cs.contains(&f.name().as_str()),
@@ -252,8 +268,24 @@ impl Ctx {
                 "the Value of op {op:?} has never been computed: list the call that produces it"
             ))
         })?;
-        call.result_blob
-            .ok_or_else(|| Error::Planning(format!("the call of op {op:?} returned no value")))
+        let blob = call
+            .result_blob
+            .ok_or_else(|| Error::Planning(format!("the call of op {op:?} returned no value")))?;
+        if self
+            .plan
+            .graph
+            .ops
+            .iter()
+            .any(|o| &o.name == op && o.options.disk_cache)
+        {
+            let blobs = self.tables.store().blobs();
+            blobs.keep([blob.clone()]);
+            let value = crate::stages::stream::decode_value(&blobs.read(&blob).await?)?;
+            let mut named = Vec::new();
+            fg_store::batch_blobs(&value, &mut named);
+            blobs.keep(named.iter().map(|k| k.to_hex()));
+        }
+        Ok(blob)
     }
 
     /// The live stream inputs of a 1→1 op inside a feedback loop; `None` outside loops.
@@ -447,6 +479,7 @@ impl NodeRuntime {
                 table_out.entry(t.clone()).or_default().push(table::Reader {
                     out: tx,
                     reads: table::Reader::reads(node, t),
+                    node: c.clone(),
                 });
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }

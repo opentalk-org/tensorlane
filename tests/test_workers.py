@@ -1280,6 +1280,15 @@ def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monke
 
         wait_for(lambda: not (cached() & a), what="the blobs of once to leave the node")
         assert b <= cached(), "disk_cache=True keeps its blobs"
+
+        # A node with a 300 KB disk cache keeps the most recent kept blobs within it.
+        c.nodes["a"].kill()
+        c.node("a2", ["a"], FG_DISK_CACHE="300KB")
+        t["c"] = kept(t.x, tag=3)
+        job = p.run(t.c).wait(120)
+        assert job.status == "succeeded", job._error
+        held = [f for f in tmp_path.glob("node-a2-*/**/blobs/*") if f.is_file()]
+        assert held and sum(f.stat().st_size for f in held) <= 300 << 10, held
     finally:
         c.close()
 
@@ -1311,8 +1320,7 @@ def test_a_node_fetches_a_blob_from_the_peer_that_announced_it(
         )
         p = c.project(monkeypatch)
         t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
-        # make keeps its blobs on its machine, where the peer fetches them.
-        make, size = fg.op(m.make, disk_cache=True), fg.op(m.size)
+        make, size = fg.op(m.make), fg.op(m.size)
         t["f"] = make(t.x)
         t["n"] = size(t.f)
         p.worker("wa", ops=[make], hosts="a")

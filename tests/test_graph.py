@@ -496,7 +496,10 @@ def test_store_false_runs_inside_its_readers(p):
     assert rows(p, "SELECT a FROM t WHERE _id = '4'") == [{"a": 41}]
     j4 = p.run(t.a, t.b, refresh=[norm_op]).wait()
     assert j4.status == "succeeded", j4._error
-    assert sorted(NORMS[5:]) == [0, 1, 2, 3, 4], "refresh= recomputes it and keys its readers by value"
+    assert sorted(NORMS[5:]) == [0, 1, 2, 3, 4]
+    assert progress(j4)["plus_one"]["done"] == 5, "refresh= reaches the cells computed from it"
+    j5 = p.run(t.a, t.b).wait()
+    assert progress(j5)["plus_one"]["cached"] == 5 and len(NORMS) == 10, "same keys: hits again"
 
 
 # ── secrets ─────────────────────────────────────────────────────────────────────

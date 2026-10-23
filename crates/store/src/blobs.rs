@@ -121,6 +121,8 @@ impl BlobStore {
     /// `put_file_later` for bytes in memory.
     pub async fn put_bytes_later(&self, bytes: Vec<u8>) -> Result<String> {
         let hash = blake3::hash(&bytes).to_hex().to_string();
+        // Pinned before it is cached: `release` and eviction never take the only copy.
+        self.disk.pin(&self.cache.join(&hash));
         if self.cached(&hash).is_none() {
             self.cache_bytes(&hash, &bytes).await?;
         }
@@ -140,6 +142,7 @@ impl BlobStore {
         .await
         .map_err(Error::storage)??;
         let cached = self.cache.join(&hash);
+        self.disk.pin(&cached);
         if !cached.exists() {
             std::fs::create_dir_all(&self.cache)?;
             let tmp = temp_name(&self.cache, &hash);
@@ -409,7 +412,7 @@ impl BlobStore {
             match read_blob(&ds, *addr).await {
                 Ok(bytes) => {
                     let p = self.cache_bytes(hash, &bytes).await?;
-                    self.evict().await?;
+                    self.disk.evict_but(Some(&p))?;
                     return Ok(p);
                 }
                 Err(e) => last = Some(e),

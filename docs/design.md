@@ -494,7 +494,8 @@ same thing.
     (validity rule 1).
   - **Options.** `key=`, `stream=` and the function's shape change results and are in the
     key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `store`,
-    `retries`, `timeout`, workers, fusion) are not (rule 5).
+    `disk_cache`, `retries`, `timeout`, workers, fusion) are not in the op's key (rule 5);
+    `store=False` does change the keys of same-table cells computed from it (below).
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
   - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed).
     Comparing two versions of an op shows whether its code changed (`code_hash`), which
@@ -503,10 +504,11 @@ same thing.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the version of each stream parameter). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
-  - A `store=False` column of the same table enters by its cell key, not its value. Such
-    a column computes only for the rows where a reader misses, so an unchanged rerun does
-    not run it. With the op in `refresh=`, it computes for every row and its readers key
-    by its values.
+  - A `store=False` column of the same table enters by its cell key, not its value, so
+    making an op `store=False` changes the keys of the cells computed from it. Such a
+    column computes only for the rows where a reader misses, so an unchanged rerun does
+    not run it; when a SQL node or another node reads it too, it computes for every row.
+    With the op in `refresh=`, the cells computed from it recompute too (no early cutoff).
 - **Streaming and set-based nodes:** call key (section 3.5).
 
 **How changes propagate:**
@@ -526,7 +528,8 @@ same thing.
    matters (e.g. `espeak-ng`), and data files code reads (passed as `Path`s, hashed by
    content). Fieldgraph cannot see changes behind
    a name. Unversioned external inputs must use `refresh=` or a `store=False` SQL node. A
-   `store=False` op is keyed by its inputs, so the per-row cells computed from it still hit.
+   `store=False` op is keyed by its inputs, so the per-row cells computed from it still hit;
+   `refresh=[op]` recomputes them.
 2. **Package versions are part of the op key; system libraries are not** (see packages
    above).
 3. **Deletes and updates propagate.** A version of a derived table contains only rows whose
@@ -669,7 +672,7 @@ changes only how v1 is laid out across machines, never what a user sees.
       through, and the files it reads from the store or a peer are read through. The data
       files kept are those holding the op's columns or the rows' `_id`.
     - Everything else passes through: a blob a node writes waits on local disk for its
-      upload and goes once no job of the project runs there; it is evicted first.
+      upload and goes once no job of the project runs there.
     - `store=False` outputs are never committed, so never cached.
     - Lance reads a local-directory store directly, so test mode caches blobs only.
     - A node asking for its next partition lease gets first a range it last ran, whose

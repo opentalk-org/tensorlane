@@ -1770,6 +1770,15 @@ mod tests {
         let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
             .unwrap();
+        shares_one_object_store(store).await;
+        // A bucket's store has the disk cache's wrapper: it must not make each open new.
+        let store = Store::open("memory:///bucket/root", &tmp.cache())
+            .await
+            .unwrap();
+        shares_one_object_store(store).await;
+    }
+
+    async fn shares_one_object_store(store: Store) {
         let t = Tables::new(store);
         t.upsert_rows("t", vec![rows(&["a"], &[1], 0)])
             .await
