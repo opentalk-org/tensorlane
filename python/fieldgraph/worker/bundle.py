@@ -36,8 +36,11 @@ KEEP_SUFFIXES = {".py", ".pyi"}
 
 def project_root() -> pathlib.Path:
     """The client project: the nearest directory with a `pyproject.toml` above the script
-    (or the working directory), else the working directory itself."""
+    (or the working directory), else the working directory itself. A script inside the
+    Python installation (`python -m pytest`) counts as none."""
     script = pathlib.Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    if script and script.is_relative_to(pathlib.Path(sys.prefix).resolve()):
+        script = None
     start = script.parent if script and script.suffix == ".py" else pathlib.Path.cwd()
     for d in [start, *start.parents]:
         if (d / "pyproject.toml").exists():

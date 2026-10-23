@@ -143,6 +143,9 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 
 ## Code bundles
 
+- The client project is the nearest directory with a `pyproject.toml` above the running
+  script, or above the working directory when there is no script or the script is inside
+  the Python installation (`python -m pytest`, a REPL).
 - At `p.run` the client packs its project's Python source, `pyproject.toml` and `uv.lock`
   files into a tar archive with fixed metadata, so the same source gives the same hash.
   It also pickles the job's call sites (ops and constant arguments). Both are blobs.
