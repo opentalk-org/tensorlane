@@ -349,6 +349,7 @@ mod tests {
         let outs = vec![Reader {
             out: tx.into_ordered(),
             reads: Reads::Rows,
+            node: "reader".into(),
         }];
         let merged = tokio::spawn(merge(inbox.clone(), "t".into(), vec![0, 512], 100, outs));
         inbox.deliver("t", 0, 1, Some(rows(&[0, 3]))).await.unwrap();
