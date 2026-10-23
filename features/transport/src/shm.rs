@@ -1,15 +1,18 @@
-//! One-off shared-memory segments: a frame body that finds no room in its connection's
-//! arena is written into a segment under `/dev/shm`, and only its name crosses the socket.
-//! The receiver reads the segment into its own memory and unlinks it.
+//! The shared-memory arena: frame bodies above a threshold are written once into a
+//! segment under `/dev/shm`, and only its name crosses the socket. The receiver maps the
+//! segment and hands out Arrow arrays that point into the mapping, so a batch crosses
+//! processes with one copy (into the arena) and none through the socket.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_buffer::Buffer;
 use fg_core::{Error, Result};
-use memmap2::MmapMut;
+use memmap2::{Mmap, MmapMut};
 
 /// Bodies at least this large go through shared memory; smaller ones stay inline.
 pub const SHM_MIN_BYTES: usize = 64 << 10;
@@ -59,25 +62,34 @@ pub fn write_segment(dir: &Path, bytes: &[u8]) -> Result<String> {
     Ok(name)
 }
 
-/// Read a segment named by its writer and unlink it. The bytes are copied out: a segment
-/// is the overflow of a full arena, and the pages it holds count against its writer's
-/// memory limit for as long as they are mapped.
+/// Map a segment named by its writer and unlink it; the returned buffer keeps the
+/// mapping alive for as long as any array points into it.
 pub fn read_segment(dir: &Path, name: &str, len: usize) -> Result<Buffer> {
     if name.contains('/') || !name.starts_with("fg-") {
         return Err(Error::Protocol(format!("bad segment name {name:?}")));
     }
     let path = dir.join(name);
-    let bytes = std::fs::read(&path)?;
+    let f = File::open(&path)?;
     let _ = std::fs::remove_file(&path);
-    if bytes.len() < len {
+    if len == 0 {
+        return Ok(Buffer::from_vec(Vec::<u8>::new()));
+    }
+    // SAFETY: the writer finished writing before it sent the segment's name and never
+    // touches the file again; the file is unlinked, so no later writer can open it. The
+    // mapping is read-only.
+    let map = unsafe { Mmap::map(&f)? };
+    if map.len() < len {
         return Err(Error::Protocol(format!(
             "segment {name} holds {} bytes, frame says {len}",
-            bytes.len()
+            map.len()
         )));
     }
-    let mut bytes = bytes;
-    bytes.truncate(len);
-    Ok(Buffer::from_vec(bytes))
+    let ptr = NonNull::new(map.as_ptr() as *mut u8)
+        .ok_or_else(|| Error::Protocol("null mapping".into()))?;
+    let owner: Arc<Mmap> = Arc::new(map);
+    // SAFETY: `ptr` points at `len` readable bytes of the mapping owned by `owner`, which
+    // the buffer keeps alive; the mapping is never written while mapped here.
+    Ok(unsafe { Buffer::from_custom_allocation(ptr, len, owner) })
 }
 
 #[cfg(test)]

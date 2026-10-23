@@ -1042,10 +1042,6 @@ impl NodeHost {
         if self.opts.policy.is_some() {
             vars.insert("FG_HOST_POLICY".into(), "1".into());
         }
-        let memory_bytes = parse_memory(&spec.memory)?;
-        if memory_bytes > 0 {
-            vars.insert("FG_ARENA_BYTES".into(), (memory_bytes / 2).to_string());
-        }
         for k in [
             "FG_TRANSPORTS",
             "FG_SHM_DIR",
@@ -1066,7 +1062,7 @@ impl NodeHost {
             env: vars,
             cpu: spec.cpu,
             gpu: spec.gpu,
-            memory_bytes,
+            memory_bytes: parse_memory(&spec.memory)?,
             uv_cache: self.opts.cache_root.join("uv"),
             envs: self.opts.cache_root.join("envs"),
             socket_dir: self.opts.run_dir.clone(),
