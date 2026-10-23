@@ -474,7 +474,8 @@ def norm(x: int) -> int:
 def test_store_false_runs_inside_its_readers(p):
     NORMS.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
-    n = fg.op(norm, store=False)(t.x)
+    norm_op = fg.op(norm, store=False)
+    n = norm_op(t.x)
     t["a"] = fg.op(lambda v: v + 1, name="plus_one")(n)
     t["b"] = fg.op(lambda v: v + 2, name="plus_two")(n)
     j = p.run(t.a, t.b).wait()
@@ -487,7 +488,15 @@ def test_store_false_runs_inside_its_readers(p):
     assert not (store / "cache" / "norm.lance").exists(), "no cache entry"
     j2 = p.run(t.a, t.b).wait()
     assert progress(j2)["plus_one"]["cached"] == 4
-    assert len(NORMS) == 8, "not stored, so it runs again inside its readers"
+    assert len(NORMS) == 4, "its readers hit, keyed by its cell keys: it does not run"
+    t.append([{"id": "4", "x": 4}])
+    j3 = p.run(t.a, t.b).wait()
+    assert j3.status == "succeeded", j3._error
+    assert NORMS[4:] == [4], "it runs for the rows its readers miss"
+    assert rows(p, "SELECT a FROM t WHERE _id = '4'") == [{"a": 41}]
+    j4 = p.run(t.a, t.b, refresh=[norm_op]).wait()
+    assert j4.status == "succeeded", j4._error
+    assert sorted(NORMS[5:]) == [0, 1, 2, 3, 4], "refresh= recomputes it and keys its readers by value"
 
 
 # ── secrets ─────────────────────────────────────────────────────────────────────

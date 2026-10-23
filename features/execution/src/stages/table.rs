@@ -48,7 +48,19 @@ pub(crate) struct ColumnPlan {
     /// Batches whose cells all hit: one `fg.calls` row for the job, written when the stage
     /// ends, so a rerun adds a row per op, not per batch.
     hits_only: std::sync::Mutex<Option<HitsOnly>>,
+    /// A `store=False` column whose readers key their cells by its cell key, not its value.
+    identity: bool,
+    /// Read only by later columns of this stage: computed for the rows where one misses.
+    lazy: bool,
 }
+
+/// Per lazy column of a batch: the rows computed so far, and the rows that failed.
+struct LazyCells {
+    have: Vec<bool>,
+    failed: Vec<bool>,
+}
+
+type Lazy = HashMap<String, LazyCells>;
 
 #[derive(Clone, Copy)]
 struct HitsOnly {
@@ -191,6 +203,8 @@ impl TableStage {
                 init_values,
                 values: Vec::new(),
                 hits_only: Default::default(),
+                identity: false,
+                lazy: false,
             });
         }
         // Dependency order: a column reading another computed column of this table runs after it.
@@ -255,6 +269,183 @@ impl TableStage {
         Ok(())
     }
 
+    /// A `store=False` column outside a feedback loop and without a stream parameter (or
+    /// one in `refresh=`, whose values may change under the same key) is keyed by its cell
+    /// key. It is lazy when only later columns of this stage read it: an unchanged rerun whose
+    /// readers all hit never runs it.
+    fn plan_lazy(&mut self, ctx: &Ctx, outs: &[Reader]) {
+        for c in &mut self.columns {
+            c.identity = !c.op.options.store
+                && !ctx.refresh(&c.op.name)
+                && ctx.plan.loop_of(&c.node).is_none()
+                && !c
+                    .args
+                    .iter()
+                    .any(|a| matches!(a.value, ArgValue::Stream { .. }));
+        }
+        let reads = |c: &ColumnPlan, column: &str| {
+            c.args.iter().any(
+                |a| matches!(&a.value, ArgValue::Column { column: x, .. } if x.as_str() == column),
+            )
+        };
+        let lazy: Vec<bool> = self
+            .columns
+            .iter()
+            .map(|c| {
+                let readers: Vec<&ColumnPlan> =
+                    self.columns.iter().filter(|o| reads(o, &c.name)).collect();
+                c.identity
+                    && !readers.is_empty()
+                    && readers.iter().all(|r| ctx.plan.loop_of(&r.node).is_none())
+                    && !outs
+                        .iter()
+                        .any(|r| r.reads.as_ref().is_none_or(|rs| rs.contains(&c.name)))
+            })
+            .collect();
+        for (c, l) in self.columns.iter_mut().zip(lazy) {
+            c.lazy = l;
+        }
+    }
+
+    /// The arrays a column's cell keys hash, in parameter order: the values it reads, or the
+    /// cell keys of the `store=False` columns it reads by identity.
+    fn key_arrays(&self, c: &ColumnPlan, batch: &RecordBatch) -> Result<Vec<ArrayRef>> {
+        let mut arrays = Vec::new();
+        for a in &c.args {
+            match &a.value {
+                ArgValue::Column { column, fields, .. }
+                    if self.columns.iter().any(|o| &o.name == column && o.identity) =>
+                {
+                    let keys = batch
+                        .column_by_name(&internal_key_column(column))
+                        .ok_or_else(|| Error::Worker(format!("no cell keys of {column}")))?;
+                    if fields.is_empty() {
+                        arrays.push(keys.clone());
+                    } else {
+                        arrays.push(key_array((0..keys.len()).map(|i| {
+                            let mut h = Hasher::new("fg-field");
+                            h.raw(&key_at(keys.as_ref(), i)?.0);
+                            for f in fields {
+                                h.field(f.as_bytes());
+                            }
+                            Some(h.finish())
+                        })));
+                    }
+                }
+                ArgValue::Column { column, fields, .. } => {
+                    arrays.push(crate::util::extract(batch, column, fields).0)
+                }
+                ArgValue::Rows { .. } => {
+                    arrays.push(crate::util::row_struct(batch, &self.computed)?)
+                }
+                _ => {}
+            }
+        }
+        Ok(arrays)
+    }
+
+    /// Compute the lazy columns `c` reads for `rows` (indices into `batch`).
+    fn fill_args<'a>(
+        &'a self,
+        ctx: &'a Arc<Ctx>,
+        c: &'a ColumnPlan,
+        mut batch: RecordBatch,
+        rows: &'a [u32],
+        lazy: &'a mut Lazy,
+    ) -> futures::future::BoxFuture<'a, Result<RecordBatch>> {
+        Box::pin(async move {
+            for a in &c.args {
+                if let ArgValue::Column { column, .. } = &a.value
+                    && let Some(l) = self.columns.iter().find(|o| &o.name == column && o.lazy)
+                {
+                    batch = self.fill(ctx, l, batch, rows, lazy).await?;
+                }
+            }
+            Ok(batch)
+        })
+    }
+
+    /// Compute lazy column `l` for those of `rows` it has not computed yet.
+    async fn fill(
+        &self,
+        ctx: &Arc<Ctx>,
+        l: &ColumnPlan,
+        batch: RecordBatch,
+        rows: &[u32],
+        lazy: &mut Lazy,
+    ) -> Result<RecordBatch> {
+        let need: Vec<u32> = {
+            let st = &lazy[&l.name];
+            rows.iter()
+                .copied()
+                .filter(|i| !st.have[*i as usize] && !st.failed[*i as usize])
+                .collect()
+        };
+        if need.is_empty() {
+            return Ok(batch);
+        }
+        let batch = self.fill_args(ctx, l, batch, &need, lazy).await?;
+        let mut run = Vec::with_capacity(need.len());
+        for i in need {
+            if lazy_args_failed(&self.columns, l, lazy, i as usize) {
+                lazy.get_mut(&l.name).unwrap().failed[i as usize] = true;
+            } else {
+                run.push(i);
+            }
+        }
+        if run.is_empty() {
+            return Ok(batch);
+        }
+        let mut skip = vec![false; run.len()];
+        let (sub, _) =
+            Box::pin(self.compute(ctx, l, take_rows(&batch, &run)?, &mut skip, None)).await?;
+        let (sub, handles) = fg_protocol::split_handles(&sub);
+        for (h, producer) in handles {
+            ctx.workers.discard(&producer, h).await;
+        }
+        let i = sub.schema().index_of(&l.name).map_err(Error::storage)?;
+        let (values, meta) = (
+            sub.column(i).clone(),
+            sub.schema().field(i).metadata().clone(),
+        );
+        let n = batch.num_rows();
+        let existing = batch
+            .column_by_name(&l.name)
+            .cloned()
+            .unwrap_or_else(|| new_null_array(values.data_type(), n));
+        let dt = common_type(&[&existing, &values]);
+        let (existing, values) = (cast_to(&existing, &dt)?, cast_to(&values, &dt)?);
+        let mut idx: Vec<(usize, usize)> = (0..n).map(|r| (0, r)).collect();
+        let st = lazy.get_mut(&l.name).unwrap();
+        for (j, r) in run.iter().enumerate() {
+            if skip[j] {
+                st.failed[*r as usize] = true;
+            } else {
+                st.have[*r as usize] = true;
+                idx[*r as usize] = (1, j);
+            }
+        }
+        let column =
+            interleave(&[existing.as_ref(), values.as_ref()], &idx).map_err(Error::storage)?;
+        set_column(&batch, &l.name, column, meta)
+    }
+
+    /// A lazy column's cell keys, without computing it.
+    fn with_keys(&self, c: &ColumnPlan, batch: RecordBatch) -> Result<RecordBatch> {
+        let keys = cell_keys(
+            &c.key_base,
+            &self.key_arrays(c, &batch)?,
+            &[],
+            batch.num_rows(),
+        );
+        set_column(
+            &batch,
+            &internal_key_column(&c.name),
+            key_array(keys.into_iter().map(Some)),
+            Default::default(),
+        )
+    }
+
     pub async fn run(
         mut self,
         ctx: Arc<Ctx>,
@@ -262,6 +453,7 @@ impl TableStage {
         outs: Vec<Reader>,
     ) -> Result<()> {
         self.resolve_init_values(&ctx).await?;
+        self.plan_lazy(&ctx, &outs);
         let this = Arc::new(self);
         match input {
             Some(rx) => {
@@ -589,6 +781,7 @@ impl TableStage {
         // A failed cell skips the columns computed from it, not the row's other columns.
         let mut failed_by: HashMap<&str, Vec<bool>> = HashMap::new();
         let mut fresh = msg.kind.is_fresh();
+        let mut lazy: Lazy = HashMap::new();
         for c in &self.columns {
             let mut skip = vec![false; n];
             for a in &c.args {
@@ -600,10 +793,26 @@ impl TableStage {
                     }
                 }
             }
-            let (b, computed) = self.compute(ctx, c, batch, &mut skip).await?;
+            if c.lazy {
+                batch = self.with_keys(c, batch)?;
+                lazy.insert(
+                    c.name.clone(),
+                    LazyCells {
+                        have: vec![false; n],
+                        failed: skip,
+                    },
+                );
+                continue;
+            }
+            let (b, computed) = self
+                .compute(ctx, c, batch, &mut skip, Some(&mut lazy))
+                .await?;
             batch = b;
             fresh |= computed;
             failed_by.insert(c.name.as_str(), skip);
+        }
+        for c in self.columns.iter().filter(|c| c.lazy) {
+            failed_by.insert(c.name.as_str(), lazy.remove(&c.name).unwrap().failed);
         }
         // GPU handles no column of this table read go back to their producers; the batch
         // leaves the stage without them.
@@ -612,7 +821,10 @@ impl TableStage {
             ctx.workers.discard(&producer, h).await;
         }
         let visible: Vec<usize> = (0..batch.num_columns())
-            .filter(|i| !is_internal(batch.schema().field(*i).name()))
+            .filter(|i| {
+                let name = batch.schema().field(*i).name().clone();
+                !is_internal(&name) && !self.columns.iter().any(|c| c.lazy && c.name == name)
+            })
             .collect();
         let mut batch = batch.project(&visible).map_err(Error::storage)?;
         for (column, skip) in failed_by.iter().filter(|(_, s)| s.contains(&true)) {
@@ -673,10 +885,10 @@ impl TableStage {
         c: &ColumnPlan,
         batch: RecordBatch,
         failed: &mut [bool],
+        lazy: Option<&mut Lazy>,
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
-        let (arrays, input) = call_args(&c.node, &c.args, &batch, &self.computed, &c.values)?;
-        let (batch, input, handed) = Self::hand_over_handles(&c.args, batch, input)?;
+        let arrays = self.key_arrays(c, &batch)?;
         // Inside a feedback loop streams are read live, and cells are not cached on their own
         // (the loop is cached as a whole, design §3.10).
         let looped = ctx.plan.loop_of(&c.node).is_some();
@@ -698,7 +910,10 @@ impl TableStage {
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
         let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
-        if !refresh && let Some(k) = batch.column_by_name(&internal_key_column(&c.name)) {
+        if !refresh
+            && c.op.options.store
+            && let Some(k) = batch.column_by_name(&internal_key_column(&c.name))
+        {
             for (i, hit) in merge_probe(&keys, k.as_ref()).into_iter().enumerate() {
                 if hit && !failed[i] {
                     source[i] = Some((0, i));
@@ -738,10 +953,25 @@ impl TableStage {
         let own_hits = source.iter().filter(|s| matches!(s, Some((0, _)))).count() as u64;
         let cache_hits = source.iter().filter(|s| matches!(s, Some((1, _)))).count() as u64;
 
-        // Misses go to a worker.
-        let misses: Vec<u32> = (0..n as u32)
+        // Misses go to a worker, with the lazy columns they read computed for them first.
+        let mut misses: Vec<u32> = (0..n as u32)
             .filter(|i| !failed[*i as usize] && source[*i as usize].is_none())
             .collect();
+        let batch = match lazy {
+            Some(lazy) if !misses.is_empty() => {
+                let batch = self.fill_args(ctx, c, batch, &misses, lazy).await?;
+                for i in &misses {
+                    if lazy_args_failed(&self.columns, c, lazy, *i as usize) {
+                        failed[*i as usize] = true;
+                    }
+                }
+                misses.retain(|i| !failed[*i as usize]);
+                batch
+            }
+            _ => batch,
+        };
+        let (_, input) = call_args(&c.node, &c.args, &batch, &self.computed, &c.values)?;
+        let (batch, input, handed) = Self::hand_over_handles(&c.args, batch, input)?;
         let mut computed_values: Option<(ArrayRef, crate::util::Metadata)> = None;
         let mut computed_handles: Option<(ArrayRef, String)> = None;
         let mut computed_ok = 0u64;
@@ -950,6 +1180,14 @@ impl TableStage {
             None => interleave(&refs, &idx).map_err(Error::storage)?,
         };
         let mut out = set_column(&batch, &c.name, column.clone(), meta.clone())?;
+        if c.identity {
+            out = set_column(
+                &out,
+                &internal_key_column(&c.name),
+                key_array(keys.iter().copied().map(Some)),
+                Default::default(),
+            )?;
+        }
         if let Some((h, producer)) = computed_handles {
             if whole == Some(2) {
                 // The column is the worker's values as they came: its GPU handles go along
@@ -1028,6 +1266,15 @@ impl TableStage {
         let written = (computed_ok > 0 && c.op.options.store) || cache_hits > 0;
         Ok((out, written))
     }
+}
+
+/// Whether a lazy column `c` reads failed in row `i`.
+fn lazy_args_failed(columns: &[ColumnPlan], c: &ColumnPlan, lazy: &Lazy, i: usize) -> bool {
+    c.args.iter().any(|a| {
+        matches!(&a.value, ArgValue::Column { column, .. }
+            if columns.iter().any(|o| &o.name == column && o.lazy)
+                && lazy.get(column).is_some_and(|st| st.failed[i]))
+    })
 }
 
 /// The rows of `b` in partitions `r`: a row's partition follows its root `_id` (its

@@ -503,6 +503,10 @@ same thing.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the version of each stream parameter). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
+  - A `store=False` column of the same table enters by its cell key, not its value. Such
+    a column computes only for the rows where a reader misses, so an unchanged rerun does
+    not run it. With the op in `refresh=`, it computes for every row and its readers key
+    by its values.
 - **Streaming and set-based nodes:** call key (section 3.5).
 
 **How changes propagate:**
@@ -521,7 +525,8 @@ same thing.
    `default.tts2_pool_v1`, scrape snapshot dates, the version of a system tool whose output
    matters (e.g. `espeak-ng`), and data files code reads (passed as `Path`s, hashed by
    content). Fieldgraph cannot see changes behind
-   a name. Unversioned external inputs must use `store=False` or `refresh=`.
+   a name. Unversioned external inputs must use `refresh=` or a `store=False` SQL node. A
+   `store=False` op is keyed by its inputs, so the per-row cells computed from it still hit.
 2. **Package versions are part of the op key; system libraries are not** (see packages
    above).
 3. **Deletes and updates propagate.** A version of a derived table contains only rows whose
