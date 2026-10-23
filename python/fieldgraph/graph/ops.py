@@ -360,7 +360,11 @@ class Op:
 def _site(v: Column | Table) -> str:
     """Which table an argument reads: its name, or for an unnamed op output its call site."""
     t = v._table if isinstance(v, Column) else v
-    where = t.name or getattr(t._node, "key_base", None) or ""
+    from fieldgraph.graph.spec import anonymous_name
+
+    # The name a run gave an unnamed output is derived from its call site: use the site.
+    base = getattr(t._node, "key_base", None)
+    where = base if base is not None and t.name in (None, anonymous_name(t._node)) else t.name or ""
     return f"{where}.{v._name}" if isinstance(v, Column) else where
 
 
