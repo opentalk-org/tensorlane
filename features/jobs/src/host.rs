@@ -472,7 +472,7 @@ impl ProjectHost {
             let _ = std::fs::remove_file(dir.join(job_id));
         }
         if let Some(tx) = self.ends.lock().unwrap().get(job_id) {
-            let _ = tx.send(Some(status.to_string()));
+            tx.send_replace(Some(status.to_string()));
         }
         r
     }

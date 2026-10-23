@@ -256,6 +256,19 @@ def test_cancel(p):
     assert j.wait(30).status == "cancelled"
 
 
+def test_wait_on_a_finished_job_returns_at_once(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    j = p.run(t.y)
+    deadline = time.monotonic() + 60
+    while j.status in ("queued", "running"):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    start = time.monotonic()
+    assert j.wait(30).status == "succeeded"
+    assert time.monotonic() - start < 5
+
+
 def test_progress_reports_per_op(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     t["y"] = fg.op(double)(t.x)
