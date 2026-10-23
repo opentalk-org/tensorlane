@@ -154,7 +154,8 @@ process loads, and its version enters the op key.
 - `batch` combined with yield or stream parameters
 - `by` without a stream parameter
 - `resume=` naming a parameter without a type annotation
-- two different ops with the same `name` (wrap one class twice with distinct `name=`)
+
+Two different ops with the same `name` are rejected when a job is planned (section 3.4).
 
 **Warnings at definition time:** code the op reaches only dynamically (`getattr` with a
 computed name, `importlib.import_module`, `eval`), which its key cannot follow (section 4).
@@ -227,6 +228,10 @@ depends on timing, batching or placement:
 - Literal or empty tables are editable with `append`, `update` and `delete`, from any
   client: a script, a notebook, a labelling app. A change is a new version. Derived nodes
   see it in the next job, or during a job that lists the table (section 3.4).
+- Rows that `p.table`, `append`, `update` and `delete` write outside a job have `_job`
+  NULL. Their commit is still a version of the table (Lance records its time), and
+  `_id NOT IN (SELECT _id FROM t FOR VERSION AS OF :job)` selects the rows added since a
+  job read `t`.
 - Computed tables are never edited directly. Keep corrections in an editable table and
   join them in SQL.
 
@@ -239,6 +244,9 @@ as columns (`dict` yields: their keys). The raw call table has `type` and a stru
 - Recipes are versioned. A job pins the recipe versions it was submitted with, and
   `fg.recipes` records changes. Rows not yet computed under the current recipe read as
   NULL, never as the old recipe's value.
+- The catalog learns a recipe when a job that holds it is planned. From then on SQL reads
+  its column (NULL where not computed); before that the column is unknown to SQL, since the
+  recipe exists only in the client.
 - Two running jobs may not define different recipes for the same column (`RecipeConflict`).
 
 ### 3.4 What a run computes
@@ -270,6 +278,8 @@ at most `timeout` seconds, with the job still running if it has not ended; it ne
 the job.
 
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
+- two different ops with the same `name` in the job (wrap one class twice with distinct
+  `name=`)
 - in a continuous job, a node that waits for complete input (N→1, `.result`, set-based SQL,
   a per-row op with a stream parameter) downstream of a followed node
 - a listed node that reads a listed table's rows both directly and through an unlisted
@@ -336,9 +346,9 @@ One rule decides what a listed streaming call does:
 ### 3.7 SQL
 
 - **Any SQL** in the DataFusion dialect is allowed in `p.view`, plus `FOR VERSION AS OF`
-  and DataFusion's built-in functions. User-defined SQL functions are not implemented:
-  the API has no name to register one. A view is a node like any op: stored, cached and
-  versioned. With `store=False`, it is recomputed when read.
+  and DataFusion's built-in functions (no user-defined SQL functions, section 10). A view
+  is a node like any op: stored, cached and versioned. With `store=False`, it is
+  recomputed when read.
 - **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
   `fg.logs`, …), which stream in continuous jobs like any table; and external Iceberg,
   Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
@@ -430,7 +440,8 @@ same thing.
 
 **Keys.** Caching is per cell: one entry per computed column per row.
 - **Op key** = hash(the code the op reaches, the versions of the packages that code
-  imports, `init` values, plain args, the options that change results). An op's version is
+  imports, `init` values, the options that change results). Plain args are not in it; they
+  enter the call key (section 3.5) and the cell key. An op's version is
   never written by hand: it changes exactly when its code or packages do.
   - **Code the op reaches.** Starting from the function, or the whole body of a class, the
     client follows every global name it uses, including imports inside functions:
@@ -450,8 +461,8 @@ same thing.
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
   - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed),
     so comparing two versions of an op shows which function or package changed.
-- **Per-row nodes:** cell key = hash(op key, the values this op reads from the row, the
-  version of each stream parameter). It does not depend on which table or view the row was
+- **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
+  row, the version of each stream parameter). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
 - **Streaming and set-based nodes:** call key (section 3.5).
 
@@ -812,6 +823,8 @@ Left out:
   them).
 - Special training, metric or checkpoint types.
 - Incremental `GROUP BY` / `DISTINCT` (use a `by=` streaming function).
+- User-defined SQL functions: logic that SQL cannot express is an op, and views read its
+  column (requirement 17).
 - Auto-scaling replicas; `count` is what you define.
 
 Known limits (each explained where it is defined): timing-dependent order across a

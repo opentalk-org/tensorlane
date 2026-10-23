@@ -240,7 +240,8 @@ class Result:
 #              status ("starting" | "running" | "waiting" | "exited"),
 #              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
 # fg.recipes   table_name, column, op_key, job, defined
-# Every table has: _id, _pos (order), _job (job that committed the row).
+# Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
+#   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
 # Errors raised by name: RecipeConflict, VersionGone, PermissionDenied.
 # Stored tables are Lance datasets readable without fieldgraph (docs/design.md 8, reading contract).
