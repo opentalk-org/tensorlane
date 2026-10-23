@@ -95,6 +95,42 @@ def test_callable_constants_are_hashed_by_type_and_state(module):
     assert value_hash(m.Scale(2)) != value_hash(m.Scale(3))
 
 
+def test_partials_are_hashed_by_code_and_arguments(module):
+    import functools
+
+    from fieldgraph.cache.keys import value_hash
+
+    src = """
+        def scale(x, k):
+            # a comment
+            return x * k
+        """
+    first = value_hash(functools.partial(module(src).scale, k=2))
+    assert value_hash(functools.partial(module(src.replace("a comment", "edited")).scale, k=2)) == first
+    assert value_hash(functools.partial(module(src).scale, k=3)) != first
+
+
+def test_path_arguments_are_hashed_by_content(p, tmp_path):
+    import os
+
+    f = tmp_path / "in.bin"
+    f.write_bytes(b"abc")
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(read_size)(t.x, f)
+    assert progress(p.run(t.y).wait())["read_size"]["done"] == 1
+    os.utime(f, ns=(f.stat().st_atime_ns, f.stat().st_mtime_ns + 10**9))
+    t["y"] = fg.op(read_size)(t.x, f)
+    assert progress(p.run(t.y).wait())["read_size"]["cached"] == 1, "touch keeps the key"
+    f.write_bytes(b"abcd")
+    t["y"] = fg.op(read_size)(t.x, f)
+    assert progress(p.run(t.y).wait())["read_size"]["done"] == 1
+    assert rows(p, "SELECT y FROM t") == [{"y": 5}]
+
+
+def read_size(x: int, f: pathlib.Path) -> int:
+    return x + len(f.read_bytes())
+
+
 def test_dynamic_access_warns(module):
     m = module("""
 import importlib

@@ -365,7 +365,7 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
     if v is None or isinstance(v, bool | int | float | str | bytes):
         return blake3_hex(repr((type(v).__name__, v)).encode())
     if isinstance(v, pathlib.PurePath):
-        return "path:" + path_hash(pathlib.Path(v))
+        return blake3_hex(("path:" + path_hash(pathlib.Path(v))).encode())
     canonical = tensors.canonical_bytes(v)
     if canonical is not None:
         return blake3_hex(canonical)
@@ -388,7 +388,7 @@ def value_hash(v: Any, walker: _Walker | None = None) -> str:
             (f"dc:{type(v).__module__}.{type(v).__qualname__}:" + value_hash(fields, walker)).encode()
         )
     if isinstance(v, _CODE):
-        r = reached(v, getattr(v, "__qualname__", repr(v)))
+        r = reached(v, getattr(v, "__qualname__", type(v).__qualname__))
         return blake3_hex(f"fn:{r.code_hash}:{sorted(r.packages.items())}".encode())
     if callable(v):
         # An instance with __call__ (also typing aliases): its class's code plus its state.
