@@ -255,6 +255,36 @@ def test_killed_node_is_replaced_without_duplicates(cluster, monkeypatch, module
     assert all(r["y"] == int(r["_id"]) + 1 for r in got)
 
 
+def test_a_step_runs_next_to_its_producer(cluster, monkeypatch, module, counter):
+    cluster.node("h1")
+    cluster.node("h2")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        def size(word: str) -> int:
+            return len(word)
+
+        def texts(n: int) -> Iterator[dict]:
+            for i in range(n):
+                yield {"id": str(i), "text": f"w{i} v{i}"}
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    # A source makes the job run whole (not split by partition), so placement decides.
+    t = p.table("texts", fg.op(m.texts)(n=20))
+    cut = fg.op(m.split, key=None)
+    words = p.table("words", cut(t.text))
+    asr = fg.op(m.size)
+    words["n"] = asr(words.word)
+    p.worker("cut", ops=[cut])
+    p.worker("asr", ops=[asr], count=2)
+    assert p.run(t, words, words.n).wait(120).status == "succeeded"
+    hosts = {r["host"] for r in rows(p, "SELECT host FROM fg.workers WHERE name IN ('cut', 'default')")}
+    asr_hosts = {r["host"] for r in rows(p, "SELECT host FROM fg.workers WHERE name = 'asr'")}
+    assert len(hosts) == 1 and asr_hosts == hosts, "asr's processes run where its producers do"
+
+
 def test_cancel_stops_a_worker_blocked_in_user_code(cluster, monkeypatch, module, counter):
     cluster.node("h1")
     m = counted_ops(
