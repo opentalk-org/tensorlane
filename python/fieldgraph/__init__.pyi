@@ -238,7 +238,8 @@ class Actor:
         blocks only while the handle's bounded queue of unanswered calls is full."""
     def stop(self) -> None:
         """Stop the actor after the calls already sent and free its processes; a later
-        call restarts it from its last checkpoint."""
+        call restarts it from its last `resume=` value (any user type), replaying the
+        logged calls after it."""
     def __enter__(self) -> "Actor": ...
     def __exit__(self, *exc: Any) -> None:
         """Calls stop()."""

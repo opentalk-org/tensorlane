@@ -614,6 +614,6 @@ to its ranks like any remote `Batch`. Only rank 0's `Result` becomes the `Reply`
                           └──────────────────────────────┘
 ```
 
-**After a crash.** The actor restarts from its last committed checkpoint, replays the
-committed calls after it, and reports its committed position. The client resends the calls
+**After a crash.** The actor restarts from its last committed `resume=` value (any user
+type; without `resume=`, from `__init__`), replays the committed calls after it, and reports its committed position. The client resends the calls
 it kept after that position, in order.

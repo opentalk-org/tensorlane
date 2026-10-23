@@ -495,7 +495,7 @@ with p.actor("lora", lora) as t:
         t.forward_backward(batch)                  # a Future; the call queues on the node
         loss = t.optim_step(lr=1e-4).result()      # waits for this reply only
         if step % 100 == 0:
-            t.save()                               # returns a State: a checkpoint
+            t.save()                               # returns a State, the user's own type
 ```
 
 **An actor is a streaming call over a table.** It adds no rule:
@@ -510,12 +510,14 @@ with p.actor("lora", lora) as t:
 - **Arguments** follow section 3.2: plain values by value, `Path`s by content (uploaded as
   blobs), a `Table` or `Value` resolved on the worker at its committed version, with that
   version in the call's hash.
-- **Checkpoints.** `resume=` on the op names an annotated `__init__` parameter, and a reply
-  of that type is a checkpoint. A checkpoint's row commits before its Future resolves. A
-  restart runs `__init__` with the last checkpoint in place of that `init` value, then runs
-  the logged calls after it again (catch-up), as a streaming call restarts at the read
-  positions of its last yield (section 5). Without `resume=`, catch-up starts at the first
-  call, from `init`. Catch-up rebuilds state only; the logged replies stay.
+- **Recovery** follows the generic resume rule (section 5). `resume=` on the op names an
+  annotated `__init__` parameter; the last reply of that parameter's type replaces it. The
+  type is any user type: model weights, an environment's state, a dict. A row whose reply
+  has that type commits before its Future resolves. A restart runs `__init__` with the
+  last `resume=` value in place of that `init` value, then runs the logged calls after it
+  again, in order (catch-up), as a streaming call restarts at the read positions of its last
+  yield. Without `resume=`, a restart runs `__init__` with `init` and replays every logged
+  call in order. Catch-up rebuilds state only; the logged replies stay.
 
 **Replay.** A handle numbers its calls from 0, and call k is compared with log row k by
 hash(method, args):
@@ -524,7 +526,7 @@ hash(method, args):
 | --- | --- |
 | Equal to row k, same op key as the log | Hit: the logged reply returns, nothing runs |
 | Beyond the end of the log | Runs, after catch-up if the instance is not at k |
-| Different from row k | **Rewind**: rows from k on are dropped (a new version of `<name>`; the old one stays readable with `FOR VERSION AS OF`), the instance restores from the last checkpoint before k, catches up to k−1 and runs the call |
+| Different from row k | **Rewind**: rows from k on are dropped (a new version of `<name>`; the old one stays readable with `FOR VERSION AS OF`), the instance restores from the last `resume=` value before k, catches up to k−1 and runs the call |
 | Any call under a changed op key (code, packages, `init`, `count`) | A rewind at row 0: the log starts over |
 
 A script rerun after a crash therefore fast-forwards through its logged calls and computes
@@ -545,8 +547,8 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   when the actor starts. The connection uses the client's project token over TLS, and the
   project boundary holds as for every message (section 6).
 - The node runs the call at once on every rank (ranks on other machines through their
-  node), and rank 0's reply returns as `Reply` on the same connection. Only a checkpoint
-  reply waits for a commit.
+  node), and rank 0's reply returns as `Reply` on the same connection. Only a reply of the
+  `resume=` type waits for a commit.
 - A client that cannot reach the node (another network, hosted training) sends `Call` and
   receives `Reply` through the coordinator, which relays them; large arguments and replies
   travel as blobs through the store on both paths.
@@ -561,7 +563,7 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   (method and arguments, blobs as hashes) until the node reports its row committed. Those
   bytes are bounded like a commit (64 MB); when they are full, the next method call blocks.
 - When a rank, its process or its machine dies, the coordinator starts the actor again (on
-  another node if needed). It restores from the last committed checkpoint, catches up
+  another node if needed). It restores from the last committed `resume=` value, catches up
   through the committed log, and reports its committed position. The client resends its
   kept calls after that position, in order, and their Futures resolve from the new run.
   The user sees latency, not an error.
@@ -583,7 +585,7 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   calls already sent; at the end of a `with` block; or on `job.cancel()` of its job, which
   fails the calls in flight. Stopping ends its job and exits its processes, which frees
   their GPUs.
-- The next call starts a new job: the instance restores from the last checkpoint and
+- The next call starts a new job: the instance restores from the last `resume=` value and
   catches up (a continue, section 3.5). Without `resume=`, that catch-up reruns every
   logged call.
 - `idle` is placement and is in no key.
@@ -1096,7 +1098,7 @@ dynamically is invisible to keys (4); execution is at-least-once, so external si
 of the rows in flight can repeat after a crash: pass `_id` as an idempotency key or record
 sent effects in an editable table (7); an actor replays by position, so a call inserted
 early in a script rewinds everything after it, and a restart or rewind reruns the calls
-since its last checkpoint (3.11); after a crash, the calls of an actor's durability window
+since its last `resume=` value (3.11); after a crash, the calls of an actor's durability window
 run again, so a non-deterministic method's logged reply can differ from the one the client
 already received, and their side effects can repeat (3.11); outside readers see compacted versions only (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
