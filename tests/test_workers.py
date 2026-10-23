@@ -1281,8 +1281,7 @@ def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypat
             t = p.table("t", [{"id": "a", "x": 1}])
             t["y"] = fg.op(double)(t.x)
             job = p.run(t.y)
-            line = wait_for(lambda: next((ln for ln in c.server.lines if "planned" in ln), None), 60, "plan")
-            line = re.sub(r"\x1b\[[0-9;]*m", "", line)
+            line = re.sub(r"\x1b\[[0-9;]*m", "", c.server.line_containing("planned"))
             planned[mode] = re.search(r"ops=(\S+) placement=(\S+)", line).groups()
             job.cancel()
         finally:

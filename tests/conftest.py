@@ -206,6 +206,13 @@ class Proc:
             f"{prefix!r} from {self.p.args[1]}",
         )
 
+    def line_containing(self, text, timeout=60.0):
+        return wait_for(
+            lambda: next((ln for ln in self.lines if text in ln), None),
+            timeout,
+            f"{text!r} from {self.p.args[1]}",
+        )
+
     def kill(self):
         if self.p.poll() is None:
             try:
