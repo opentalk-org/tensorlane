@@ -4,6 +4,7 @@ user | recomputes" table, counted by a log of real calls (one line per computati
 import collections
 import dataclasses
 import pathlib
+import sys
 from collections.abc import Generator, Iterable, Iterator
 
 import pytest
@@ -394,3 +395,189 @@ def test_8_5_develop_and_debug(p, tmp_path):
     job = p.run(raw, raw.split, raw.n).wait(60)  # [5] the full run: the sample's rows are hits
     assert job.status == "succeeded", job._error
     assert log.counts()["count"] == 40
+
+
+# ── The snippets of the docs, run as written ────────────────────────────────────
+
+DOCS = pathlib.Path(__file__).resolve().parents[1] / "docs"
+
+# The plain-Python libraries the snippets import, at toy scale.
+FAKES = {
+    "mylib/__init__.py": """
+from collections.abc import Generator, Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    name: str
+    step: int = 0
+
+
+@dataclass(frozen=True)
+class Metric:
+    step: int
+    name: str
+    value: float
+
+
+def decode_clip(video: list[Path]) -> list[int]:
+    return [len(Path(v).read_bytes()) for v in video]
+
+
+def train(examples: Iterable[dict], initial: Checkpoint, steps: int) -> Generator[object, None, Checkpoint]:
+    step = initial.step
+    for _ in examples:
+        step += 1
+        yield Metric(step, "loss", 1 / step)
+        yield Checkpoint(initial.name, step)
+    return Checkpoint(initial.name, step)
+""",
+    "library/__init__.py": "",
+    "library/types.py": """
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Model:
+    backend: str
+    location: str
+    revision: str | None = None
+
+
+@dataclass(frozen=True)
+class Checkpoint:
+    model: Model
+    state: str | None = None
+    step: int = 0
+
+
+@dataclass(frozen=True)
+class Metric:
+    step: int
+    name: str
+    value: float
+""",
+    "library/sources.py": """
+from collections.abc import Iterator
+
+
+def hf_rows(dataset: str, revision: str, split: str) -> Iterator[dict]:
+    # Enough rows that each of the 8 trainer ranks gets some.
+    for i in range(96):
+        yield {"id": f"r{i}", "audio": f"{dataset}/{i}", "text": f"text {i}", "speaker": f"s{i % 3}"}
+""",
+    "library/audio.py": """
+def normalize(audio: str, sample_rate: int, channels: int) -> str:
+    return f"{audio}@{sample_rate}x{channels}"
+
+
+def prosody(audio: str) -> float:
+    return float(len(audio))
+""",
+    "library/asr.py": """
+from .types import Model
+
+
+def features(audio: list[str], model: Model) -> list[str]:
+    return [f"{model.location}:{a}" for a in audio]
+""",
+    "library/training.py": """
+from collections.abc import Generator, Iterable
+
+from .types import Checkpoint, Metric
+
+
+def assign_split(group: str, seed: int, train_fraction: float, validation_fraction: float) -> str:
+    return ("train", "validation", "test")[int(group[1:]) % 3]
+
+
+def asr(examples: Iterable[dict], validation: Iterable[dict], initial_checkpoint: Checkpoint,
+        learning_rate: float, steps: int, seed: int) -> Generator[object, None, Checkpoint]:
+    step = initial_checkpoint.step
+    for _ in examples:
+        step += 1
+        yield Metric(step, "loss", learning_rate / step)
+        yield Checkpoint(initial_checkpoint.model, f"state{step}", step)
+    return Checkpoint(initial_checkpoint.model, f"state{step}", step)
+
+
+def evaluate_asr(model: dict, examples: Iterable[dict]) -> int:
+    return sum(1 for _ in examples)
+""",
+}
+
+
+def snippets(doc: pathlib.Path) -> list[tuple[str, str, bool]]:
+    """(section number, code, runnable) of each ```python fence; `python illustrative`
+    fences are sketches."""
+    out, section, code, fence = [], "", None, ""
+    for line in doc.read_text().splitlines():
+        if code is None and line.startswith("#"):
+            section = line.lstrip("#").split()[0]
+        elif code is None and line.startswith("```python"):
+            code, fence = [], line
+        elif code is not None and line.startswith("```"):
+            out.append((section, "\n".join(code), fence.strip() == "```python"))
+            code = None
+        elif code is not None:
+            code.append(line)
+    return out
+
+
+def test_the_runnable_snippets_of_the_docs_run_as_written(tmp_path, monkeypatch):
+    from fieldgraph.project import Project
+
+    for path, src in FAKES.items():
+        (tmp_path / "libs" / path).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "libs" / path).write_text(src)
+    monkeypatch.syspath_prepend(str(tmp_path / "libs"))
+    for name in [m for m in sys.modules if m.split(".")[0] in ("mylib", "library")]:
+        monkeypatch.delitem(sys.modules, name)
+    monkeypatch.setenv("HOME", str(tmp_path))  # fg.project(name) stores under ~/.fieldgraph
+    monkeypatch.chdir(tmp_path)
+    for label in ("cat", "dog"):
+        (tmp_path / "data" / label).mkdir(parents=True)
+        (tmp_path / "data" / label / f"{label}1.mp4").write_bytes(label.encode())
+
+    # A snippet's runs finish before the next snippet reads what they committed.
+    run = Project.run
+
+    def run_and_wait(self, *targets, **kw):
+        job = run(self, *targets, **kw)
+        assert job.wait(120).status == "succeeded", job._error
+        return job
+
+    monkeypatch.setattr(Project, "run", run_and_wait)
+
+    def team_release(ns):
+        team = fg.project("speech")
+        parts = team.table(
+            "parts",
+            [
+                {
+                    "id": f"p{i}",
+                    "clean_audio": f"a{i}",
+                    "mos": 4.5,
+                    "disagreement": 0.0,
+                    "processed": {"transcript": f"t{i}"},
+                }
+                for i in range(4)
+            ],
+        )
+        team.run(parts, name="release-1")
+
+    # Sections whose program continues another's run in its namespace; others start fresh.
+    continues = {"8.4": "8.2", "8.5": "8.2"}
+    setup = {"8.3": team_release}
+    ran, spaces = [], {}
+    for doc in ("architecture.md", "design.md"):
+        for section, code, runnable in snippets(DOCS / doc):
+            if not runnable:
+                continue
+            ns = spaces.setdefault(continues.get(section, section), {})
+            setup.get(section, lambda ns: None)(ns)
+            exec(compile(code, f"{doc} {section}", "exec"), ns)
+            ran.append(section)
+    assert ran == ["8.1", "8.2", "8.3", "8.4", "8.5"]

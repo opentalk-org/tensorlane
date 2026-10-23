@@ -455,7 +455,7 @@ policy that the trainer, downstream of them, yields; self-play; active learning;
 (a sketch: `...` stands for the other arguments; [rl.py](../examples/speech/rl.py) is the
 whole program):
 
-```python
+```python illustrative
 ckpts = p.table("policy_ckpts")                                   # declared, no source
 episodes = p.table("episodes", player(players, checkpoints=ckpts, ...))
 run = trainer(batcher(episodes, size=256), ...)
@@ -494,9 +494,9 @@ calls on simulated machines, DDP groups over 2 nodes). Measured on one machine o
 An actor is a long-lived instance of a class op, driven by method calls from the client,
 outside the graph: a trainer stepped by the client's own loop, an environment an agent
 steps, the tools an LLM agent calls. Signatures are in the stub (`Project.actor`, `Actor`,
-`Future`).
+`Future`). An illustration (`LoRATrainer`, `BASE` and `batches` are the user's):
 
-```python
+```python illustrative
 lora = fg.op(LoRATrainer, init={"base": BASE, "rank": 32}, resume="state")
 p.worker("lora", ops=[lora], gpu=1, count=8, hosts="gpu")
 
@@ -759,6 +759,7 @@ are per job and per call, not per row.
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
 | `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes and `logging` output during a call; in a process worker (not in test mode) also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
 | `Request` `actor_call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
+| `Request` `sql` / `SqlRows` | client ↔ node | a query / its result batches; the client acks each batch (`Ack`), and the node sends at most 8 unacked |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
 

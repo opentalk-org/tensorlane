@@ -440,15 +440,20 @@ A second person uses the team's speech project (`pipeline.py`). The team's table
 already committed. This user doesn't import the team's code or start the team's workers.
 
 ```python
+import fieldgraph as fg
+import mylib                                     # the user's own code, as in 8.1
+from library import audio                        # the team's library package
+
 p = fg.project("speech")                         # the team's project              # [1]
 my_train = fg.op(mylib.train, resume="initial")                                   # [2]
 prosody = fg.op(audio.prosody)                                                    # [3]
 p.worker("mine", ops=[my_train, prosody], gpu=1, hosts="trainer")                 # [4]
 
+team = p.sql("SELECT id FROM fg.jobs WHERE name = 'release-1'").to_pylist()[0]["id"]
 rows = p.view("my_rows", """
     SELECT _id, clean_audio AS audio, processed.transcript AS text
-    FROM parts FOR VERSION AS OF 'job-8f2'
-    WHERE mos >= 4 AND disagreement <= 0.1""")                                    # [5]
+    FROM parts FOR VERSION AS OF :team
+    WHERE mos >= 4 AND disagreement <= 0.1""", params={"team": team})            # [5]
 rows["pitch"] = prosody(rows.audio)              # own preprocessing on top        # [6]
 run = my_train(rows, initial=mylib.Checkpoint("tiny"), steps=20_000)              # [7]
 p.table("my_ckpts", run.of(mylib.Checkpoint))                                     # [8]
@@ -461,7 +466,7 @@ p.run(rows, rows.pitch, run)                                                    
 ╎ recordings ──> parts: clean_audio, mos, disagreement, processed, ...    ╎
 ╎ (YouTube, HF, 3 ASRs, denoiser, MOS, LLM: thousands of GPU hours)       ╎
 ╰╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┬╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╯
-                                    ┆ read at version job-8f2 (fixed)
+                                    ┆ read at the version of the team's job release-1 (fixed)
                                     v
                   ┌──────────────────────────────────┐
                   │ [5] view my_rows                 │  SQL only: filter + rename
@@ -485,8 +490,8 @@ p.run(rows, rows.pitch, run)                                                    
 
 - **None of the team's GPU steps run.** `parts` isn't listed in `[9]`, so it's read as
   committed.
-- **Reproducible.** With `FOR VERSION AS OF 'job-8f2'`, a rerun is all hits even after the
-  team adds data. Without it, `[5]` reads the version committed when the job starts, and
+- **Reproducible.** With `FOR VERSION AS OF` the team's job named `release-1`, a rerun is
+  all hits even after the team adds data. Without it, `[5]` reads the version committed when the job starts, and
   that version is recorded in `fg.jobs.inputs`.
 - **Retention.** The version must survive garbage collection: the team's job, or this
   user's, calls `job.pin()`. Otherwise a later read raises `VersionGone`, never another
@@ -497,6 +502,8 @@ p.run(rows, rows.pitch, run)                                                    
 This continues 8.2. New raw rows arrived; the user finetunes the last model on them only.
 
 ```python
+import dataclasses
+
 fresh = fg.op(dataclasses.replace)                                                # [1]
 last = p.sql("SELECT _call FROM asr_ckpts ORDER BY _pos DESC LIMIT 1").to_pylist()[0]["_call"]  # [2]
 new_rows = p.view("asr_train_new", """
