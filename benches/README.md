@@ -503,9 +503,9 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   `logs` plus one version per table it commits (0.3 versions per node per second here).
 - **Coordinator memory** does not grow with rows or machines over 1–6 (28–39 MB); leases
   and logs are catalog rows, not memory.
-- **Object store**: 36 requests/s per machine at a 2 s interval (215/s at 6), mostly
-  reads of the input table and the log PUTs: 1 800 requests/s at 50 machines and 3 600
-  at 100, within one S3 prefix's 5 500 GET/s, at about 1 KB per row.
+- **Object store**: 36 requests/s per machine at a 2 s interval (215/s at 6): 1 800
+  requests/s at 50 machines and 3 600 at 100, if it stays linear. Bytes were not
+  measured in this run.
 - **First to saturate**: the coordinator's single core, at roughly 33–60 machines for a
   1 ms op, because its CPU per row grows with the number of nodes committing.
 
