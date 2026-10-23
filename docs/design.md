@@ -854,6 +854,8 @@ changes only how v1 is laid out across machines, never what a user sees.
     - Outputs of ops with `disk_cache=True` stay: the files a node commits are written
       through, and the files it reads from the store or a peer are read through. The data
       files kept are those holding the op's columns or the rows' `_id`.
+    - Blobs a client uploads through a node (its code bundles, files in its tables) stay
+      too, so a later job on that node reads them without fetching them back.
     - Everything else passes through: a blob a node writes waits on local disk for its
       upload and goes once no job of the project runs there.
     - `store=False` outputs are never committed, so never cached.

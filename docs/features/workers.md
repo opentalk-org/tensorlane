@@ -329,7 +329,8 @@ Rust serving the per-row op `double`.
 
 - A worker's file goes into its node's disk cache and waits for the node's next commit.
   It stays there only when a `disk_cache=True` op's output names it; otherwise it goes
-  once no job of the project runs on the node (`Store::release_disk_cache`).
+  once no job of the project runs on the node (`Store::release_disk_cache`). A client's
+  upload (`put_blob_bytes` on its data connection) stays too, until evicted.
   At most `UPLOAD_BYTES` (256 MB) wait; past it, a put writes them out first, so a slow
   store blocks the producer.
 - A node writes a commit log, or replies to a peer's batch, only after it has written the

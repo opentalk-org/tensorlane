@@ -2339,12 +2339,14 @@ async fn client_request(
                         .exists(args["hash"].as_str().unwrap_or_default())
                         .await?
                 ),
+                // Kept in this node's disk cache past the job: a later job here reads the
+                // client's uploads (its code bundles first) without fetching them back.
                 "put_blob_bytes" => {
-                    json!(
-                        blobs
-                            .put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?)
-                            .await?
-                    )
+                    let hash = blobs
+                        .put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?)
+                        .await?;
+                    blobs.keep([hash.clone()]);
+                    json!(hash)
                 }
                 // Before the client names its uploads in a table write or a job.
                 "settle" => {
