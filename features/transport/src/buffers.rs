@@ -306,7 +306,8 @@ pub fn decode(region: Buffer, resolve: &dyn Fn(&Ref) -> Result<Buffer>) -> Resul
 }
 
 /// For receivers of bodies that hold no `Ref`s.
-pub fn no_refs(r: &Ref) -> Result<Buffer> {
+#[cfg(test)]
+pub(crate) fn no_refs(r: &Ref) -> Result<Buffer> {
     Err(Error::Protocol(format!(
         "body names shared buffer {} but this connection maps none",
         r.file

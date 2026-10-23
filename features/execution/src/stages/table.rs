@@ -29,11 +29,24 @@ use crate::util::{
     cast_to, common_type, quote, set_column, str_array, strings, take_rows, take_values,
 };
 
+/// Where a column's cells are kept.
+#[derive(Clone, Copy, PartialEq)]
+enum Keep {
+    /// In the table and the cache.
+    Table,
+    /// In the cache only.
+    Cache,
+    /// `store=False`: readers key their cells by its values.
+    Value,
+    /// `store=False`: readers key their cells by its cell key.
+    Identity,
+}
+
 pub(crate) struct ColumnPlan {
     pub(crate) node: String,
     /// Column name in stage batches: the recipe name, or `~<node>` when unnamed.
     pub(crate) name: String,
-    pub(crate) stored: bool,
+    keep: Keep,
     pub(crate) op: OpSpec,
     /// The op key, with the code version a worker in another language declared for it.
     op_key: Key,
@@ -48,8 +61,6 @@ pub(crate) struct ColumnPlan {
     /// Batches whose cells all hit: one `fg.calls` row for the job, written when the stage
     /// ends, so a rerun adds a row per op, not per batch.
     hits_only: std::sync::Mutex<Option<HitsOnly>>,
-    /// A `store=False` column whose readers key their cells by its cell key, not its value.
-    identity: bool,
     /// In `refresh=`, or reads a refreshed column by identity: computes every cell.
     refreshed: bool,
     /// Read only by later columns of this stage: computed for the rows where one misses.
@@ -208,7 +219,11 @@ impl TableStage {
                 name: cs
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| format!("~{id}")),
-                stored: cs.is_some_and(|c| c.stored) && index.op(op)?.options.store,
+                keep: match (index.op(op)?.options.store, cs.is_some_and(|c| c.stored)) {
+                    (false, _) => Keep::Value,
+                    (true, true) => Keep::Table,
+                    (true, false) => Keep::Cache,
+                },
                 op: index.op(op)?.clone(),
                 op_key: index.op(op)?.op_key,
                 key_base: *key_base,
@@ -216,7 +231,6 @@ impl TableStage {
                 init_values,
                 values: Vec::new(),
                 hits_only: Default::default(),
-                identity: false,
                 refreshed: false,
                 lazy: false,
             });
@@ -293,16 +307,19 @@ impl TableStage {
             let refreshed = ctx.refresh(&c.op.name)
                 || c.args.iter().any(|a| {
                     matches!(&a.value, ArgValue::Column { column, .. }
-                        if self.columns[..i].iter().any(|o| &o.name == column && o.identity && o.refreshed))
+                        if self.columns[..i].iter().any(|o| &o.name == column && o.keep == Keep::Identity && o.refreshed))
                 });
             let c = &mut self.columns[i];
             c.refreshed = refreshed;
-            c.identity = !c.op.options.store
+            if matches!(c.keep, Keep::Value)
                 && ctx.plan.loop_of(&c.node).is_none()
                 && !c
                     .args
                     .iter()
-                    .any(|a| matches!(a.value, ArgValue::Stream { .. }));
+                    .any(|a| matches!(a.value, ArgValue::Stream { .. }))
+            {
+                c.keep = Keep::Identity;
+            }
         }
         // A view reads the columns its SQL names (any of them, for `*`); other readers say.
         let read_outside = |column: &str| {
@@ -326,7 +343,7 @@ impl TableStage {
             .map(|c| {
                 let readers: Vec<&ColumnPlan> =
                     self.columns.iter().filter(|o| reads(o, &c.name)).collect();
-                c.identity
+                c.keep == Keep::Identity
                     && !readers.is_empty()
                     && readers.iter().all(|r| ctx.plan.loop_of(&r.node).is_none())
                     && !read_outside(&c.name)
@@ -344,7 +361,10 @@ impl TableStage {
         for a in &c.args {
             match &a.value {
                 ArgValue::Column { column, fields, .. }
-                    if self.columns.iter().any(|o| &o.name == column && o.identity) =>
+                    if self
+                        .columns
+                        .iter()
+                        .any(|o| &o.name == column && o.keep == Keep::Identity) =>
                 {
                     let keys = batch
                         .column_by_name(&internal_key_column(column))
@@ -1126,7 +1146,7 @@ impl TableStage {
                 .filter(|j| !bad[*j as usize])
                 .collect();
             if c.op.options.store && !looped && !ok.is_empty() {
-                let entry = if c.stored {
+                let entry = if c.keep == Keep::Table {
                     let (ok_keys, ok_ids): (Vec<Key>, Vec<&str>) = ok
                         .iter()
                         .filter_map(|j| {
@@ -1221,7 +1241,7 @@ impl TableStage {
             None => interleave(&refs, &idx).map_err(Error::storage)?,
         };
         let mut out = set_column(&batch, &c.name, column.clone(), meta.clone())?;
-        if c.identity {
+        if c.keep == Keep::Identity {
             out = set_column(
                 &out,
                 &internal_key_column(&c.name),
@@ -1246,7 +1266,7 @@ impl TableStage {
         }
 
         // Cells to commit: computed or taken from the cache (the row did not hold them yet).
-        if c.stored {
+        if c.keep == Keep::Table {
             let write: Vec<u32> = (0..n as u32)
                 .filter(|i| matches!(source[*i as usize], Some((1, _)) | Some((2, _))))
                 .collect();
@@ -1287,7 +1307,7 @@ impl TableStage {
         // An op slower than the commit interval commits each batch as it finishes; the cells
         // first, since a stored column's cache entries point at them.
         if slow && c.op.options.store {
-            if c.stored {
+            if c.keep == Keep::Table {
                 ctx.sink(&self.table).flush().await?;
             }
             ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;

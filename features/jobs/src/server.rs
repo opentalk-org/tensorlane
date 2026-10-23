@@ -149,10 +149,18 @@ struct Chunks {
     queue: std::collections::VecDeque<PartitionRange>,
     running: Vec<ChunkLease>,
     left: usize,
-    failed: Option<String>,
-    cancelled: bool,
+    end: LeasesEnd,
     /// The home node's steps of a split job, which stream from the leases.
     home: HomePart,
+}
+
+/// Whether the leases still run: a failed lease wins over a cancel.
+#[derive(Clone, Default)]
+enum LeasesEnd {
+    #[default]
+    Open,
+    Cancelled,
+    Failed(String),
 }
 
 #[derive(Clone, Default)]
@@ -165,21 +173,28 @@ enum HomePart {
 }
 
 impl Chunks {
+    fn stopping(&self) -> bool {
+        !matches!(self.end, LeasesEnd::Open)
+    }
+
+    fn cancel(&mut self) {
+        if let LeasesEnd::Open = self.end {
+            self.end = LeasesEnd::Cancelled;
+        }
+    }
+
     /// How the job ended, once its leases and its home node's steps are over: a failed
     /// lease first, then the home node's failure, then a cancel.
     fn outcome(&self) -> Option<JobOutcome> {
-        let leases_over = self.left == 0
-            || ((self.failed.is_some() || self.cancelled) && self.running.is_empty());
+        let leases_over = self.left == 0 || (self.stopping() && self.running.is_empty());
         if !leases_over || matches!(self.home, HomePart::Running) {
             return None;
         }
-        Some(match (&self.failed, &self.home) {
-            (Some(e), _) => JobOutcome::Failed(e.clone()),
-            (None, HomePart::Ended(o @ (JobOutcome::Failed(_) | JobOutcome::Cancelled))) => {
-                o.clone()
-            }
-            _ if self.cancelled => JobOutcome::Cancelled,
-            _ => JobOutcome::Succeeded,
+        Some(match (&self.end, &self.home) {
+            (LeasesEnd::Failed(e), _) => JobOutcome::Failed(e.clone()),
+            (_, HomePart::Ended(o @ (JobOutcome::Failed(_) | JobOutcome::Cancelled))) => o.clone(),
+            (LeasesEnd::Cancelled, _) => JobOutcome::Cancelled,
+            (LeasesEnd::Open, _) => JobOutcome::Succeeded,
         })
     }
 }
@@ -456,7 +471,7 @@ pub async fn data_peer(coord: &Peer, ca_pem: &str, project: &str) -> Result<Arc<
 }
 
 /// Whether a host with `labels` matches a worker's `hosts=`.
-pub fn host_matches(hosts: &[String], labels: &[String]) -> bool {
+pub(crate) fn host_matches(hosts: &[String], labels: &[String]) -> bool {
     hosts.iter().any(|h| h == "*" || labels.contains(h))
 }
 
@@ -1018,9 +1033,9 @@ impl Server {
             .unwrap()
             .iter()
             .filter(|(_, j)| {
-                j.chunks.as_ref().is_some_and(|c| {
-                    c.failed.is_none() && !c.cancelled && matches!(c.home, HomePart::None)
-                })
+                j.chunks
+                    .as_ref()
+                    .is_some_and(|c| !c.stopping() && matches!(c.home, HomePart::None))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -1716,7 +1731,7 @@ impl Server {
             let Some(c) = j.chunks.as_mut() else {
                 return Ok(None);
             };
-            if c.failed.is_some() || c.cancelled {
+            if c.stopping() {
                 return Ok(None);
             }
             let mut moved = None;
@@ -1823,16 +1838,16 @@ impl Server {
                     held.retain(|(r, _)| !overlap(r, &lease.range));
                     held.push((lease.range, lease.node.clone()));
                 }
-                "cancelled" => c.cancelled = true,
+                "cancelled" => c.cancel(),
                 _ => {
-                    c.failed
-                        .get_or_insert_with(|| error.clone().unwrap_or_default());
+                    if !matches!(c.end, LeasesEnd::Failed(_)) {
+                        c.end = LeasesEnd::Failed(error.clone().unwrap_or_default());
+                    }
                 }
             }
             // The home node's steps of a split job wait for rows of every lease: a lease
             // that will not end stops them.
-            let stop_home =
-                matches!(c.home, HomePart::Running) && (c.failed.is_some() || c.cancelled);
+            let stop_home = matches!(c.home, HomePart::Running) && c.stopping();
             let outcome = c.outcome();
             if outcome.is_some() {
                 jobs.remove(job);
@@ -2041,9 +2056,13 @@ impl Server {
                         .and_then(|j| j.chunks.as_mut())
                         .filter(|c| matches!(c.home, HomePart::Running))
                         .map(|c| {
-                            c.cancelled |= !matches!(outcome, JobOutcome::Succeeded);
+                            let stop = !matches!(outcome, JobOutcome::Succeeded)
+                                || matches!(c.end, LeasesEnd::Cancelled);
+                            if stop {
+                                c.cancel();
+                            }
                             c.home = HomePart::Ended(outcome.clone());
-                            (c.outcome(), c.cancelled)
+                            (c.outcome(), stop)
                         })
                 };
                 let outcome = match split {
@@ -2186,7 +2205,7 @@ impl Server {
                 // A partitioned job with no lease running ends now; else when they stop.
                 let idle = self.jobs.lock().unwrap().get_mut(job).and_then(|j| {
                     let c = j.chunks.as_mut()?;
-                    c.cancelled = true;
+                    c.cancel();
                     Some(c.running.is_empty() && !matches!(c.home, HomePart::Running))
                 });
                 if idle == Some(true) {

@@ -14,7 +14,7 @@ use std::sync::{LazyLock, RwLock};
 use arrow_buffer::Buffer;
 
 /// Buffers smaller than this are copied: naming one costs about as much as copying it.
-pub const REF_MIN_BYTES: usize = 64 << 10;
+pub(crate) const REF_MIN_BYTES: usize = 64 << 10;
 
 struct Entry {
     end: usize,
@@ -65,7 +65,7 @@ pub fn lookup(b: &Buffer) -> Option<(String, u64)> {
 }
 
 /// Whether `name` may be mapped from the shared-memory dir: a plain file name.
-pub fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains('/') && !name.starts_with('.')
 }
 
