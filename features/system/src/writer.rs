@@ -12,6 +12,9 @@ use fg_tables::Tables;
 /// System tables stored as Lance datasets under `store/system/` (`fg.<name>`).
 pub const LANCE_TABLES: [&str; 4] = ["calls", "errors", "logs", "tracebacks"];
 
+/// System tables that only grow: in a continuous job they stream like any live table.
+pub const APPENDED_TABLES: [&str; 3] = ["fg.calls", "fg.errors", "fg.logs"];
+
 #[derive(Clone, Debug)]
 pub struct CallEvent {
     pub id: String,

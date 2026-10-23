@@ -24,6 +24,7 @@ use fg_system::{CATALOG_TABLES, catalog_table, empty_system_table};
 use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
 
+use futures::TryStreamExt;
 use futures::future::BoxFuture;
 
 use crate::external::{self, parse_external};
@@ -160,7 +161,7 @@ impl SqlEngine {
                     continue;
                 }
                 if let Some(sys) = name.strip_prefix("fg.") {
-                    self.register_system(&ctx, sys).await?;
+                    self.register_system(&ctx, sys, 0).await?;
                     continue;
                 }
                 if let Some((table, version)) = split_versioned(name) {
@@ -313,7 +314,46 @@ impl SqlEngine {
         }
     }
 
-    async fn register_system(&self, ctx: &SessionContext, name: &str) -> Result<()> {
+    /// The rows of the Lance-backed system table `fg.<name>` (`calls`, `errors`, `logs`) from
+    /// row `from` on, in append order, as queries see them (with `_id` and `_pos`).
+    pub async fn system_since(&self, name: &str, from: u64) -> Result<Vec<RecordBatch>> {
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
+        ctx.catalog("datafusion")
+            .expect("default catalog")
+            .register_schema("fg", Arc::new(MemorySchemaProvider::new()))
+            .map_err(derr)?;
+        self.register_system(&ctx, name, from).await?;
+        ctx.sql(&format!("SELECT * FROM fg.{name}"))
+            .await
+            .map_err(derr)?
+            .collect()
+            .await
+            .map_err(derr)
+    }
+
+    /// The rows of a Lance-backed system table from row `from` on.
+    async fn system_rows(&self, ds: Dataset, from: u64) -> Result<Arc<dyn TableProvider>> {
+        if from == 0 {
+            return Ok(crate::provider::lance_provider(ds));
+        }
+        let mut sc = ds.scan();
+        sc.limit(None, Some(from as i64)).map_err(Error::storage)?;
+        let batches: Vec<RecordBatch> = sc
+            .try_into_stream()
+            .await
+            .map_err(Error::storage)?
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        let schema = Arc::new(Schema::from(ds.schema()));
+        Ok(Arc::new(
+            MemTable::try_new(schema, vec![batches]).map_err(derr)?,
+        ))
+    }
+
+    /// `from`: the first row of a Lance-backed table to read (positions and row numbers
+    /// count from it).
+    async fn register_system(&self, ctx: &SessionContext, name: &str, from: u64) -> Result<()> {
         let full = format!("fg.{name}");
         let raw = format!("__fg_raw_{name}");
         if CATALOG_TABLES.contains(&name) {
@@ -321,12 +361,12 @@ impl SqlEngine {
             let mem = MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
             ctx.register_table(raw.as_str(), Arc::new(mem))
                 .map_err(derr)?;
-            return with_row_columns(ctx, name, &raw, &full).await;
+            return with_row_columns(ctx, name, &raw, &full, 0).await;
         }
         match name {
             "calls" | "logs" => match self.tables.latest(&full).await? {
                 Some(ds) => {
-                    ctx.register_table(raw.as_str(), crate::provider::lance_provider(ds))
+                    ctx.register_table(raw.as_str(), self.system_rows(ds, from).await?)
                         .map_err(derr)?;
                 }
                 None => {
@@ -342,7 +382,7 @@ impl SqlEngine {
             ) {
                 (Some(e), Some(t)) => {
                     let e = ctx
-                        .read_table(crate::provider::lance_provider(e))
+                        .read_table(self.system_rows(e, from).await?)
                         .map_err(derr)?;
                     let t = ctx
                         .read_table(crate::provider::lance_provider(t))
@@ -398,7 +438,7 @@ impl SqlEngine {
             },
             other => return Err(Error::NotFound(format!("system table fg.{other}"))),
         }
-        with_row_columns(ctx, name, &raw, &full).await
+        with_row_columns(ctx, name, &raw, &full, from).await
     }
 
     /// `FOR VERSION AS OF '<job or call>'`: the dataset, and for a call the number of rows
@@ -523,16 +563,24 @@ pub fn cursor_position(cursor: &str, table: &str) -> Option<ReadPosition> {
 }
 
 /// System tables get `_id` and `_pos` like every table (design §1 rule 1).
-async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &str) -> Result<()> {
+/// `_id` and `_pos` of a system table's rows; the first row is row `from`.
+async fn with_row_columns(
+    ctx: &SessionContext,
+    name: &str,
+    raw: &str,
+    full: &str,
+    from: u64,
+) -> Result<()> {
     let id = match name {
-        "jobs" | "calls" => "id",
-        "ops" => "name || ':' || op_key",
-        "workers" => "name || ':' || process",
+        "jobs" | "calls" => "id".to_string(),
+        "ops" => "name || ':' || op_key".to_string(),
+        "workers" => "name || ':' || process".to_string(),
         "recipes" => {
             "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
+                .to_string()
         }
-        "errors" => "_id",
-        _ => "CAST(row_number() OVER () AS VARCHAR)",
+        "errors" => "_id".to_string(),
+        _ => format!("CAST(row_number() OVER () + {from} AS VARCHAR)"),
     };
     let id = if name == "errors" {
         String::new()
@@ -541,7 +589,7 @@ async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &st
     };
     let df = ctx
         .sql(&format!(
-            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1, 'UInt64')) AS _pos FROM \"{raw}\""
+            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1 + {from}, 'UInt64')) AS _pos FROM \"{raw}\""
         ))
         .await
         .map_err(derr)?;
@@ -600,8 +648,11 @@ fn register_memory(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    ctx.register_table(TableReference::bare(name), view)
-        .map_err(derr)?;
+    let name = match name.strip_prefix("fg.") {
+        Some(sys) => TableReference::partial("fg", sys),
+        None => TableReference::bare(name),
+    };
+    ctx.register_table(name, view).map_err(derr)?;
     Ok(())
 }
 
@@ -675,8 +726,11 @@ fn register_dataset(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    ctx.register_table(TableReference::bare(name), view)
-        .map_err(derr)?;
+    let name = match name.strip_prefix("fg.") {
+        Some(sys) => TableReference::partial("fg", sys),
+        None => TableReference::bare(name),
+    };
+    ctx.register_table(name, view).map_err(derr)?;
     Ok(())
 }
 

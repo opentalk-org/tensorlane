@@ -5,7 +5,8 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
@@ -261,6 +262,7 @@ impl TableStage {
                 .boxed();
                 this.drive(&ctx, msgs, &outs).await?;
             }
+            None if this.table.starts_with("fg.") => this.follow_system(&ctx, &outs).await?,
             None => {
                 let version = ctx.plan.fixed.get(&this.table).copied();
                 let ds = match version {
@@ -323,7 +325,9 @@ impl TableStage {
     /// Run batches `inflight` at a time; they finish out of order. Per-row readers take each
     /// as it finishes; ordered readers get them back in input order through the reorder
     /// buffer. A delete waits for the batches before it, so an updated row's delete never
-    /// overtakes its new version.
+    /// overtakes its new version. Batches are cut into chunks that take about `CHUNK_TIME`
+    /// through all the columns, so the rows of slow ops reach the next column and the
+    /// readers as they finish, not a whole batch later.
     async fn drive(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
@@ -333,10 +337,27 @@ impl TableStage {
         let inflight = ctx.config.inflight_batches.max(1);
         let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
         let (tx, mut done) = tokio::sync::mpsc::unbounded_channel::<(u64, Result<Option<Msg>>)>();
+        let chunk = Arc::new(self.chunk_rows(ctx.config.batch_rows));
         let feeder = async {
             let mut seq = 0u64;
-            while let Some(msg) = msgs.next().await.transpose()? {
+            let mut rest: Option<Msg> = None;
+            loop {
+                let msg = match rest.take() {
+                    Some(m) => m,
+                    None => match msgs.next().await.transpose()? {
+                        Some(m) => m,
+                        None => break,
+                    },
+                };
                 ctx.check_cancelled()?;
+                let n = chunk.rows();
+                let msg = if !msg.deleted && msg.batch.num_rows() > n {
+                    let len = msg.batch.num_rows() - n;
+                    rest = Some(Msg::rows(msg.batch.slice(n, len), msg.fresh));
+                    Msg::rows(msg.batch.slice(0, n), msg.fresh)
+                } else {
+                    msg
+                };
                 if msg.deleted {
                     let all = permits
                         .clone()
@@ -352,8 +373,11 @@ impl TableStage {
                         .await
                         .map_err(Error::worker)?;
                     let (this, ctx, tx) = (self.clone(), ctx.clone(), tx.clone());
+                    let chunk = chunk.clone();
                     tokio::spawn(async move {
+                        let (rows, started) = (msg.batch.num_rows(), Instant::now());
                         let r = this.process(&ctx, msg).await;
+                        chunk.finished(rows, started.elapsed());
                         let _ = tx.send((seq, r));
                         drop(permit);
                     });
@@ -391,6 +415,28 @@ impl TableStage {
         let (a, b) = tokio::join!(feeder, drain);
         a?;
         b
+    }
+
+    /// Chunks are never smaller than what a `batch=` column packs, so its batches fill, nor
+    /// than an async column's `concurrency`, so its calls overlap. A
+    /// column with `timeout=` (a slow op) gets the smallest chunks: a row that hangs then
+    /// holds up no other row, only ordered readers (design §3.3). A table with no column
+    /// to compute keeps its batches whole.
+    fn chunk_rows(&self, batch_rows: usize) -> ChunkRows {
+        if self.columns.is_empty() {
+            return ChunkRows::new(batch_rows, batch_rows);
+        }
+        let min = self
+            .columns
+            .iter()
+            .map(|c| match &c.op.options.batch {
+                Some(b) => b.max_items as usize,
+                None => c.op.options.concurrency as usize,
+            })
+            .max()
+            .unwrap_or(1);
+        let timed = self.columns.iter().any(|c| c.op.options.timeout.is_some());
+        ChunkRows::new(min, if timed { min } else { batch_rows })
     }
 
     /// A listed editable table is read live (design §3.4): edits after the version read at
@@ -450,6 +496,27 @@ impl TableStage {
                 return Ok(());
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await;
+        }
+    }
+
+    /// A growing system table read live in a continuous job (design §3.7): its rows, then
+    /// each row appended later, go to the readers. It is polled every commit interval.
+    async fn follow_system(&self, ctx: &Arc<Ctx>, outs: &[Reader]) -> Result<()> {
+        let name = self.table.trim_start_matches("fg.");
+        let (mut version, mut from) = (None, 0u64);
+        loop {
+            ctx.check_cancelled()?;
+            let now = ctx.tables.latest_version(&self.table).await?;
+            if now != version {
+                for b in ctx.sql.system_since(name, from).await? {
+                    if b.num_rows() > 0 {
+                        from += b.num_rows() as u64;
+                        send(&outs.iter().collect::<Vec<_>>(), &Msg::rows(b, true)).await?;
+                    }
+                }
+                version = now;
+            }
+            tokio::time::sleep(ctx.config.commit_interval).await;
         }
     }
 
@@ -939,4 +1006,59 @@ fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBa
         })
         .collect();
     arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
+}
+
+/// How long a chunk of a stage batch should take through the table's columns.
+const CHUNK_TIME: Duration = Duration::from_millis(100);
+
+/// The rows per chunk: starts at the smallest, at most doubles after each chunk that
+/// finished within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one.
+struct ChunkRows {
+    rows: AtomicUsize,
+    min: usize,
+    max: usize,
+}
+
+impl ChunkRows {
+    fn new(min: usize, max: usize) -> ChunkRows {
+        let min = min.clamp(1, max.max(1));
+        ChunkRows {
+            rows: AtomicUsize::new(min),
+            min,
+            max: max.max(min),
+        }
+    }
+
+    fn rows(&self) -> usize {
+        self.rows.load(Ordering::Relaxed)
+    }
+
+    fn finished(&self, rows: usize, took: Duration) {
+        let fit = (rows as f64 * CHUNK_TIME.as_secs_f64() / took.as_secs_f64().max(1e-6)) as usize;
+        let next = fit.min(2 * self.rows()).clamp(self.min, self.max);
+        self.rows.store(next, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunks_grow_while_fast_and_shrink_to_fit_slow_rows() {
+        let c = ChunkRows::new(1, 1024);
+        c.finished(1, Duration::from_millis(1));
+        assert_eq!(c.rows(), 2, "growth at most doubles");
+        for _ in 0..20 {
+            c.finished(c.rows(), Duration::from_millis(1));
+        }
+        assert_eq!(c.rows(), 1024);
+        c.finished(1024, Duration::from_millis(10 * 1024));
+        assert_eq!(c.rows(), 10, "10 ms per row: 100 ms chunks");
+        c.finished(10, Duration::from_secs(30));
+        assert_eq!(c.rows(), 1);
+        let batched = ChunkRows::new(64, 1024);
+        batched.finished(64, Duration::from_secs(10));
+        assert_eq!(batched.rows(), 64, "never below a batch= max_items");
+    }
 }

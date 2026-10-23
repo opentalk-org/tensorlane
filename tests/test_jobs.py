@@ -12,7 +12,7 @@ from collections.abc import Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import progress, rows
+from conftest import progress, rows, wait_for
 
 
 def double(x: int) -> int:
@@ -45,6 +45,48 @@ def test_listing_a_column_reads_its_unlisted_inputs_as_committed(p):
     j = p.run(t.e).wait()
     assert j.status == "succeeded"
     assert rows(p, "SELECT d, e FROM t") == [{"d": None, "e": None}], "d is unlisted: NULL, so e has no input"
+
+
+def slow_stamp(x: int) -> float:
+    time.sleep(0.01)
+    return time.time()
+
+
+def stamp(t: float) -> float:
+    return time.time()
+
+
+def test_listed_nodes_stream_into_each_other(p):
+    t = p.table("t", [{"id": f"r{i:03d}", "x": i} for i in range(300)])
+    t["up"] = fg.op(slow_stamp)(t.x)
+    t["down"] = fg.op(stamp)(t.up)
+    j = p.run(t.up, t.down).wait()
+    assert j.status == "succeeded", j._error
+    [r] = rows(p, "SELECT max(up) AS last_up, min(down) AS first_down, count(down) AS n FROM t")
+    assert r["n"] == 300
+    assert r["first_down"] < r["last_up"], "the downstream op started before the upstream one finished"
+
+
+def clock(every: float) -> Iterator[dict]:
+    i = 0
+    while True:
+        yield {"id": f"tick{i}", "i": i}
+        i += 1
+        time.sleep(every)
+
+
+def test_a_never_ending_source_runs_downstream_once_per_tick(p):
+    s = p.table("s", fg.op(clock)(every=0.3))
+    s["d"] = fg.op(double)(s.i)
+    job = p.run(s, s.d, follow=True)
+
+    def ticks():
+        return [r for r in rows(p, "SELECT * FROM s") if r.get("d") is not None]
+
+    wait_for(lambda: len(ticks()) >= 3, timeout=30, what="three ticks computed downstream")
+    job.cancel()
+    assert job.wait(30).status == "cancelled"
+    assert all(r["d"] == 2 * r["i"] for r in ticks())
 
 
 def flaky_state():
@@ -114,8 +156,6 @@ def test_a_failed_cell_drops_its_row_only_for_its_readers(p):
 
 
 def test_timeout_counts_as_a_failure(p):
-    import time
-
     def slow(x: int) -> int:
         time.sleep(2)
         return x
@@ -126,6 +166,27 @@ def test_timeout_counts_as_a_failure(p):
     assert rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [j.id]) == [
         {"error_type": "TimeoutError"}
     ]
+
+
+def hangs_on_5(x: int) -> int:
+    if x == 5:
+        time.sleep(30)
+    return x
+
+
+def test_a_hanging_row_holds_up_no_other_row(p):
+    t = p.table("t", [{"id": f"r{i:02d}", "x": i} for i in range(1, 11)])
+    hang = fg.op(hangs_on_5, timeout=1, retries=1)
+    t["y"] = hang(t.x)
+    t["at"] = fg.op(stamp)(t.y)
+    p.worker("two", ops=[hang], count=2)
+    j = p.run(t.y, t.at).wait()
+    assert j.status == "succeeded", j._error
+    [failed] = rows(p, "SELECT time FROM fg.errors WHERE job = ? AND _id = 'r05'", [j.id])
+    got = rows(p, "SELECT x, at FROM t WHERE at IS NOT NULL ORDER BY x")
+    assert [r["x"] for r in got] == [1, 2, 3, 4, 6, 7, 8, 9, 10]
+    late = [r["x"] for r in got if r["at"] >= failed["time"].timestamp()]
+    assert not late, f"rows {late} waited for the hanging row's attempts"
 
 
 def numbers(n: int) -> Iterator[dict]:

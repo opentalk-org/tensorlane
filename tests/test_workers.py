@@ -730,6 +730,59 @@ def test_ddp_group_runs_gloo_and_restarts_whole_when_a_rank_dies(cluster, monkey
     assert steps == sorted(set(steps)) and steps[-1] == 40, steps
 
 
+def test_a_poller_yields_new_files_and_resumes_after_a_node_kill(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    watched = tmp_path / "watched"
+    watched.mkdir()
+    try:
+        first = c.node("h1")
+        m = module(
+            f"""
+            import json, os, time
+            from dataclasses import dataclass, field
+            from typing import Iterator
+
+            @dataclass
+            class Seen:
+                names: list = field(default_factory=list)
+
+            def poll(d: str, seen: Seen) -> Iterator:
+                names = set(seen.names)
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"start": sorted(names)}}) + "\\n")
+                while True:
+                    for name in sorted(os.listdir(d)):
+                        if name not in names:
+                            names.add(name)
+                            yield {{"id": name}}
+                            yield Seen(sorted(names))
+                    time.sleep(0.2)
+            """
+        )
+        p = c.project(monkeypatch)
+        run = fg.op(m.poll, resume="seen")(str(watched), seen=m.Seen())
+        files = p.table("files", run.of(dict))
+        seen = p.table("seen", run.of(m.Seen))
+        job = p.run(run, files, seen, follow=True)
+        for i in range(3):
+            (watched / f"f{i}").write_text("x")
+        wait_for(lambda: rows(p, "SELECT count(*) AS n FROM seen")[0]["n"] == 3, what="the first files")
+        first.kill()
+        for i in range(3, 5):
+            (watched / f"f{i}").write_text("x")
+        c.node("h2")
+        wait_for(lambda: rows(p, "SELECT count(*) AS n FROM files")[0]["n"] == 5, what="files after the kill")
+        assert [r["_id"] for r in rows(p, "SELECT _id FROM files ORDER BY _pos")] == [
+            f"f{i}" for i in range(5)
+        ]
+        starts = [e["start"] for e in counter()]
+        assert starts[0] == [] and starts[-1] == ["f0", "f1", "f2"], "resumed with the names it had seen"
+        job.cancel()
+        assert job.wait(30).status == "cancelled"
+    finally:
+        c.close()
+
+
 def test_continuous_dedup_resumes_from_its_last_yield_after_a_node_kill(
     tmp_path, monkeypatch, module, counter
 ):

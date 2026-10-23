@@ -196,6 +196,25 @@ impl<'a> GraphIndex<'a> {
         }
     }
 
+    /// Whether `table`'s rows are produced, through any chain of nodes, from `ancestor`'s.
+    pub fn derives_from(&self, table: &str, ancestor: &str) -> bool {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        let mut todo = vec![table.to_string()];
+        while let Some(t) = todo.pop() {
+            let Some(p) = self.producer(&t) else { continue };
+            if !seen.insert(p.id.as_str()) {
+                continue;
+            }
+            for i in self.inputs(p) {
+                if i.table == ancestor {
+                    return true;
+                }
+                todo.push(i.table);
+            }
+        }
+        false
+    }
+
     /// The node computing `table.column`, if it is a computed column.
     pub fn column_node(&self, table: &str, column: &str) -> Option<&'a NodeSpec> {
         let t = self.tables.get(table)?;

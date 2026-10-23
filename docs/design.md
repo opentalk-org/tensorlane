@@ -346,12 +346,13 @@ One rule decides what a listed streaming call does:
   `fg.logs`, …), which stream in continuous jobs like any table; and external Iceberg,
   Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
   8812`), read through DataFusion table providers with the snapshot id as their version.
-- **Streams:** filter, project, `UNION ALL`, joins on `_id` / `_parent`, and joins whose
+- **Streams:** filter, project, `UNION ALL`, joins on `_parent`, joins on `_id` with an
+  input upstream of the other (a view of `t` joined back to `t`), and joins whose
   other side is read at a fixed version (an unlisted input, an unlisted editable table, an
   external snapshot, or `FOR VERSION AS OF`), which are lookups.
   `NOT IN (SELECT _id FROM t FOR VERSION AS OF …)` is such a lookup.
 - **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, window functions, `ORDER BY`, and
-  joins of two live inputs. This is rule 5: correct either way, only the start time
+  other joins of two live inputs. This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.

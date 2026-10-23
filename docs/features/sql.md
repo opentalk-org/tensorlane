@@ -34,13 +34,20 @@ listed producer or a listed editable table):
 
 | Kind | Constructs | Runs |
 | --- | --- | --- |
-| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, `<live>._parent = <live>._id` | per input batch, in memory |
+| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, `<live>._parent = <live>._id`, an inner join `<live>._id = <live>._id` where one input is upstream of the other | per input batch, in memory |
 | Set-based | `GROUP BY`, `DISTINCT`, aggregates, windows, `ORDER BY`, `LIMIT`, joins of two live inputs on anything else, subqueries over live inputs | once, after every input is complete |
 
 - **Streaming.** Each `UNION ALL` arm reads at most one live input. A batch of that input
   runs through the arm with the batch as an in-memory table, fixed inputs at their job-start
-  versions, and the parent side of a `_parent` join read as committed (its sink is flushed
-  first, and children are always committed after their parents).
+  versions, and the other side of a join of two live inputs read as committed (its sink is
+  flushed first). That side is the parent of a `_parent` join, or the upstream input of an
+  `_id` join (a view of `t` joined back to `t`): its rows are always committed before the
+  streamed rows made from them. An `_id` join of two independent live inputs waits.
+- **System tables in continuous jobs.** `fg.calls`, `fg.errors` and `fg.logs` only grow. In
+  a `follow=True` job they are live inputs: a table stage polls each one every commit
+  interval and passes on the rows appended since the last poll (`SqlEngine::system_since`),
+  so a row-local view over them streams and a set-based one is rejected at `p.run`. The
+  catalog-backed ones (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once.
 - **Positions.** A row-local view inherits the `_pos` of the row it came from (`__fg_pos` is
   carried through the plan). `UNION ALL` and unordered set-based views number rows in
   commit order from the table's position counter. `ORDER BY` numbers rows in order.

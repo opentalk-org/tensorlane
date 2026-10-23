@@ -229,6 +229,7 @@ enum Next {
     End,
     /// A live input changed where this call read it: where to rewind to.
     Edited(Vec<(String, u64)>),
+    Cancelled,
 }
 
 /// A live input changed under a running call: the `(parameter, offset)` it must rewind to,
@@ -1227,6 +1228,9 @@ impl StreamStage {
                     }
                 }
             };
+            // A call with no streams (a source with `resume=`) may block in user code with
+            // nothing to yield; a cancel stops it there.
+            let unfed = self.streams.is_empty();
             let next = async {
                 tokio::select! {
                     c = lead.next() => c.map(|c| match c {
@@ -1235,6 +1239,7 @@ impl StreamStage {
                     }),
                     Some(c) = fail_rx.recv() => Ok(Next::Chunk(c, false)),
                     r = edited => r.map(Next::Edited),
+                    _ = ctx.cancelled(), if unfed => Ok(Next::Cancelled),
                 }
             };
             let next = match (timeout, feeds.len() > 1) {
@@ -1281,6 +1286,10 @@ impl StreamStage {
                     };
                 }
                 Next::Edited(limits) => break Attempt::Rewound { limits },
+                Next::Cancelled => {
+                    lead.abort().await;
+                    return Err(Error::Cancelled);
+                }
             };
             if let Some(ps) = &chunk.positions
                 && is_lead

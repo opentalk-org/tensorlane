@@ -28,11 +28,21 @@ edges (`edge.rs`):
   cell keys → probe 1 (the row's own `__fg_key_<c>` under the pinned recipe) → probe 2
   (the op cache) → misses to `WorkerPool::call_rows` → cells and cache entries to the sinks.
   Up to `inflight_batches` batches run at once and leave in input order.
+  - **Chunks.** Each batch is cut into chunks that take about 100 ms through all the
+    columns (`ChunkRows`): 1 row at first, at most doubling after each faster chunk,
+    shrinking to fit after a slower one. A column 10 ms per row gets chunks of about 10
+    rows, so the next column and the readers start on the first rows while later ones still
+    compute; cheap columns grow to whole batches. Chunks are never smaller than the largest
+    `batch=` `max_items`, so dynamic batches fill. A table with a `timeout=` column runs
+    1-row chunks: a row that hangs delays only ordered readers.
 - **Expand** (`stages/expand.rs`): a 1→N call per parent row; the cache entry of a parent is
   its children. Stale children of a recomputed parent and children of deleted parents are
   deleted.
 - **Source** (`stages/source.rs`): a generator with no table input. Its call key is
-  `hash(key_base)`; a finished call with that key is a hit and its rows are replayed.
+  `hash(key_base)`; a finished call with that key is a hit and its rows are replayed. The
+  worker runs the generator on its own thread and returns a chunk at 256 yields or 50 ms
+  after the chunk's first yield (`_SourceRun` in `fieldgraph/worker/inprocess.py`), so a
+  clock or a poller hands on each yield as it comes.
 - **View** (`stages/view.rs`): a row-local view over live inputs gets an edge from each
   input it reads row by row and runs per batch; a set-based view, or one over fixed inputs
   only, waits until its inputs are committed and runs once. Details in [sql.md](sql.md).
@@ -80,4 +90,6 @@ machine's memory less headroom.
 
 `WorkerPool` (`worker.rs`) is the only way the runtime reaches user code. Test mode uses
 `apps/py/src/workers.rs`, a direct call into `fieldgraph/worker/inprocess.py`. Process
-workers implement the same trait over FGP messages.
+workers implement the same trait over FGP messages. In test mode an op's per-row requests run at most
+`count` at a time (its worker's processes, 1 for the default worker), as on a cluster,
+where each process takes one request at a time.

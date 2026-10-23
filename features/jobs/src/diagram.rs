@@ -16,8 +16,8 @@ use futures::TryStreamExt;
 /// System columns the boxes leave out (`_id` is shown after the user columns).
 const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor"];
 
-fn set_based(sql: &str, live: &BTreeSet<String>) -> bool {
-    fg_sql::classify(sql, live).is_ok_and(|s| s.is_set_based())
+fn set_based(sql: &str, live: &BTreeSet<String>, upstream: &dyn Fn(&str, &str) -> bool) -> bool {
+    fg_sql::classify(sql, live, upstream).is_ok_and(|s| s.is_set_based())
 }
 
 fn counts(progress: &BTreeMap<String, Progress>) -> Counts {
@@ -82,9 +82,9 @@ pub async fn diagram(
     Ok(fg_graph::render(&d.diagram))
 }
 
-/// Fill each box with its table's columns and first `rows` rows, read as committed: user
-/// columns in definition order, then `_id`. A table nothing has committed yet keeps the
-/// columns its definition names.
+/// Fill each box with its table's columns and first `rows` rows by position, read as
+/// committed: user columns in definition order, then `_id`. A table nothing has committed
+/// yet keeps the columns its definition names.
 async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
     for b in &mut d.diagram.boxes {
         let (table, limit, yields) = match d.samples.get(&b.key) {
@@ -92,7 +92,7 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
             Some(Sample::Columns { table }) => (table, 0, false),
             _ => continue,
         };
-        let query = format!("SELECT * FROM \"{table}\" LIMIT {limit}");
+        let query = format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}");
         let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
             continue;
         };
