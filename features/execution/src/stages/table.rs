@@ -658,8 +658,8 @@ impl TableStage {
                 } else {
                     "failed".into()
                 },
-                rows_in: misses.len() as u64,
-                rows_out: computed_ok,
+                rows_in: n as u64,
+                rows_out: computed_ok + own_hits + cache_hits,
                 rows_cached: own_hits + cache_hits,
                 cursor: None,
                 gpu_seconds: 0.0,

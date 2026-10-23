@@ -941,6 +941,24 @@ impl StreamStage {
                             Some(serde_json::to_string(&positions).unwrap_or_default()),
                         ))
                         .await?;
+                    ctx.system.call(CallEvent {
+                        id: call_id.clone(),
+                        job: ctx.job_id.clone(),
+                        op: self.op.name.clone(),
+                        op_key: self.op.op_key.to_hex(),
+                        call_key: Some(key.to_hex()),
+                        partition: p,
+                        worker: "default".into(),
+                        attempt,
+                        started,
+                        finished: Some(fg_catalog_now()),
+                        status: "failed".into(),
+                        rows_in: 0,
+                        rows_out: 0,
+                        rows_cached: 0,
+                        cursor: None,
+                        gpu_seconds: 0.0,
+                    });
                     if error.out_of_memory && row.is_none() {
                         if oom_at.as_ref() == Some(&positions) {
                             ctx.system.flush().await?;

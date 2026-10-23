@@ -544,7 +544,7 @@ are per job and per call, not per row.
 | `Read` / `Rows` | worker ↔ node | stream arguments: next rows from a position |
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
-| `Log` | worker → node | stdout/stderr lines |
+| `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes during a call, and in a process worker also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
 
@@ -683,6 +683,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   merge, never held in RAM.
 - Coordinator: about 10 commits/s, none per row. `fg.calls` for 1→N ops is per parent row,
   so it lives in Lance like `fg.logs` and `fg.errors`.
+- `fg.calls` rows: a per-row batch is one call (`rows_in` its rows, `rows_cached` its hits,
+  `rows_out` the rows with a value; rows retry in place, so its `attempt` is 1 and failed
+  attempts are in `fg.errors`); a 1→N parent row is one call in that row's partition; each
+  attempt of a streaming call is a row. `gpu_seconds` is 0: GPU time is not measured.
 - Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,
   which fits 25 GbE.
 

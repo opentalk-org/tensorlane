@@ -76,6 +76,26 @@ def test_retries_then_success(p):
     assert STATE["calls"] == 3
 
 
+def flaky_total(rows: Iterable[dict]) -> Iterator[dict]:
+    STATE["calls"] += 1
+    n = 0
+    for r in rows:
+        n += r["x"]
+    if STATE["calls"] == 1:
+        raise RuntimeError("transient")
+    yield {"id": "total", "n": n}
+
+
+@pytest.mark.in_process("counts attempts in this process")
+def test_each_attempt_of_a_streaming_call_is_in_fg_calls(p):
+    STATE["calls"] = 0
+    t = p.table("t", [{"id": "a", "x": 7}])
+    j = p.run(p.table("out", fg.op(flaky_total, retries=1)(t))).wait()
+    assert j.status == "succeeded", j._error
+    calls = rows(p, "SELECT attempt, status FROM fg.calls WHERE job = ? ORDER BY attempt", [j.id])
+    assert calls == [{"attempt": 1, "status": "failed"}, {"attempt": 2, "status": "succeeded"}]
+
+
 def test_failed_rows_are_recorded_and_absent_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
     t["y"] = fg.op(always_fails, retries=1)(t.x)
@@ -141,6 +161,20 @@ def test_logs_are_captured_per_job(p):
     assert rows(p, "SELECT DISTINCT stream FROM fg.logs") == [{"stream": "stdout"}]
 
 
+def test_a_process_worker_logs_what_is_written_to_its_file_descriptors(shared_cluster, monkeypatch):
+    def raw(x: int) -> int:
+        os.write(1, f"fd1 {x}\n".encode())
+        os.write(2, f"fd2 {x}".encode())  # no newline: the call's end ends the line
+        return x
+
+    p = shared_cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(raw)(t.x)
+    j = p.run(t.y).wait()
+    assert sorted(j.logs()) == ["fd1 1", "fd2 1"]
+    assert rows(p, "SELECT stream FROM fg.logs ORDER BY line") == [{"stream": "stdout"}, {"stream": "stderr"}]
+
+
 def test_pin_and_attach(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
@@ -174,6 +208,51 @@ def test_ops_record_the_arguments_of_their_last_run(p):
         t["y"] = fg.op(shifted)(t.x, seed=seed)
         p.run(t.y).wait()
         assert rows(p, "SELECT args FROM fg.ops WHERE name = 'shifted'") == [{"args": f'["seed={seed}"]'}]
+
+
+def count_rows(rows: Iterable[dict]) -> int:
+    return sum(1 for _ in rows)
+
+
+def plus(x: int, n: int) -> int:
+    return x + n
+
+
+def test_value_arguments_are_shown_as_references(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    u = p.table("u", [{"id": "b", "x": 2}])
+    n = fg.op(count_rows)(t)
+    u["y"] = fg.op(plus)(u.x, n)
+    assert p.run(n, u.y).wait().status == "succeeded"
+    [args] = rows(p, "SELECT args FROM fg.ops WHERE name = 'plus'")
+    assert json.loads(args["args"]) == [f"n=Value({n._node.id})"]
+
+
+def test_a_per_row_call_counts_its_rows_and_hits(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(10)])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    u = p.table("u", [{"id": str(i), "x": i} for i in range(15)])
+    u["y"] = fg.op(double)(u.x)
+    j = p.run(u.y).wait()
+    calls = rows(p, "SELECT rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ?", [j.id])
+    assert calls == [{"rows_in": 15, "rows_out": 15, "rows_cached": 10}]
+
+
+def split3(x: int) -> Iterator[dict]:
+    for i in range(3):
+        yield {"id": f"{x}-{i}", "v": i}
+
+
+def test_a_1_to_n_op_has_one_call_per_parent_row(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    kids = p.table("kids", fg.op(split3)(t.x))
+    j = p.run(kids).wait()
+    calls = rows(p, "SELECT status, rows_in, rows_out, partition FROM fg.calls WHERE job = ?", [j.id])
+    assert len(calls) == 4 and {(c["status"], c["rows_in"], c["rows_out"]) for c in calls} == {
+        ("succeeded", 1, 3)
+    }
+    assert len({c["partition"] for c in calls}) > 1, "each parent's call is in its row's partition"
 
 
 def test_a_source_is_one_call(p):

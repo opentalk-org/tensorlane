@@ -84,16 +84,81 @@ def _install_tees() -> list[_Tee]:
     return [sys.stdout, sys.stderr]
 
 
+class _FdCapture:
+    """Bytes written to fds 1 and 2 (C extensions, `os.write`) while calls run join the log
+    lines of the newest running call; other output passes through. Process workers only."""
+
+    MARK = b"\0fg-sync:"
+
+    def __init__(self) -> None:
+        self.active: list[list[tuple[str, str]]] = []
+        self.cond = threading.Condition()
+        self.sent = 0
+        self.seen: dict[int, int] = {}
+        for fd, name in ((1, "stdout"), (2, "stderr")):
+            r, w = os.pipe()
+            out = os.dup(fd)
+            os.dup2(w, fd)
+            os.close(w)
+            self.seen[fd] = 0
+            threading.Thread(target=self._read, args=(fd, r, out, name), daemon=True).start()
+
+    def _read(self, fd: int, r: int, out: int, name: str) -> None:
+        buf = b""
+        while chunk := os.read(r, 65536):
+            buf += chunk
+            *lines, buf = buf.split(b"\n")
+            for line in lines:
+                text, mark, n = line.partition(self.MARK)
+                with self.cond:
+                    if text:
+                        if self.active:
+                            self.active[-1].append((name, text.decode(errors="replace")))
+                        else:
+                            os.write(out, text + b"\n")
+                    if mark:
+                        self.seen[fd] = int(n)
+                        self.cond.notify_all()
+
+    def push(self, lines: list[tuple[str, str]]) -> None:
+        with self.cond:
+            self.active.append(lines)
+
+    def pop(self, lines: list[tuple[str, str]]) -> None:
+        """Wait until the output written so far was read, then stop capturing into `lines`."""
+        with self.cond:
+            self.sent += 1
+            n = self.sent
+        for fd in self.seen:
+            os.write(fd, self.MARK + str(n).encode() + b"\n")
+        with self.cond:
+            self.cond.wait_for(lambda: all(v >= n for v in self.seen.values()), timeout=5)
+            self.active = [a for a in self.active if a is not lines]
+
+
+_fds: _FdCapture | None = None
+
+
+def capture_fds() -> None:
+    """Route fds 1 and 2 into call logs (the worker process calls this once at start)."""
+    global _fds
+    _fds = _FdCapture()
+
+
 class _Logged:
     def __enter__(self) -> list[tuple[str, str]]:
         self.tees = _install_tees()
         self.lines: list[tuple[str, str]] = []
         _capture.lines = self.lines
+        if _fds is not None:
+            _fds.push(self.lines)
         return self.lines
 
     def __exit__(self, *exc: object) -> None:
         for t in self.tees:
             t.flush_partial()
+        if _fds is not None:
+            _fds.pop(self.lines)
         _capture.lines = None
 
 
