@@ -34,7 +34,8 @@ edges (`edge.rs`):
     rows, so the next column and the readers start on the first rows while later ones still
     compute; cheap columns grow to whole batches. Chunks are never smaller than the largest
     `batch=` `max_items`, so dynamic batches fill. A table with a `timeout=` column runs
-    1-row chunks: a row that hangs delays only ordered readers.
+    1-row chunks: a row that hangs holds up no other row while another process of the
+    worker is free (design section 3.3).
 - **Expand** (`stages/expand.rs`): a 1→N call per parent row; the cache entry of a parent is
   its children. Stale children of a recomputed parent and children of deleted parents are
   deleted.
