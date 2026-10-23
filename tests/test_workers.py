@@ -318,6 +318,21 @@ def test_unix_socket_when_shared_memory_is_off(cluster, monkeypatch, module, cou
     assert rows(p, "SELECT d FROM nums ORDER BY _pos")[5]["d"] == 10
 
 
+def test_a_secret_resolves_from_the_node_environment(cluster, monkeypatch, module):
+    cluster.node("h1", FG_TEST_NODE_ONLY="hidden", NODE_ONLY_SECRET="s3cr3t")
+    m = module("""
+        import os
+        def show(x: int, value: str) -> str:
+            return value + "|" + os.environ.get("FG_TEST_NODE_ONLY", "-")
+    """)
+    p = cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["s"] = fg.op(m.show)(t.x, value=fg.secret("NODE_ONLY_SECRET"))
+    j = p.run(t.s).wait(120)
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT s FROM t")[0]["s"] == "s3cr3t|-"
+
+
 def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counter):
     node = cluster.node("h1")
     gate_ops = counted_ops(module, counter.path)

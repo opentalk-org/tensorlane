@@ -1239,8 +1239,11 @@ impl NodeHost {
                     None => argv.extend(l.argv.iter().cloned()),
                 }
                 let mut cmd = tokio::process::Command::new(&argv[0]);
+                // A worker sees the node's environment (`fg.secret` reads it there), less the
+                // node's own `FG_*` settings and credentials.
                 cmd.args(&argv[1..])
                     .env_clear()
+                    .envs(std::env::vars().filter(|(k, _)| !k.starts_with("FG_")))
                     .envs(&l.env)
                     .current_dir(&self.opts.run_dir)
                     .kill_on_drop(true);

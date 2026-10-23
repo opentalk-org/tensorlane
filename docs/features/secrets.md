@@ -7,6 +7,10 @@ How `fg.secret("NAME")` values are stored and resolved (design §3.2). The code 
   variable `NAME` of the worker process first, then the value stored with `fg secret set NAME`
   for the project. An unresolved secret fails every row of that call with `SecretNotSet`,
   recorded in `fg.errors` with the secret's name.
+- **Worker environment.** A `process`-mode worker gets the environment of its `fg node`
+  without the node's `FG_*` variables (its token, catalog and settings), plus the
+  variables the node sets for it. `docker` and `k3s` workers get only the variables the node
+  sets; their secrets come from `fg secret set`.
 - **Keys and history.** Only the name enters op keys, cell keys, `fg.ops` and `fg.jobs`.
   Changing a secret's value keeps every cache entry.
 - **Storage.** `fg secret set NAME` reads the value from stdin (never from the command line)
