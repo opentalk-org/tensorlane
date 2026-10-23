@@ -1064,10 +1064,8 @@ def group_batches(rows: Iterable[dict]) -> Iterator[dict]:
 @pytest.mark.parametrize("plan_store", [True, False])
 @pytest.mark.parametrize("decode_store", [True, False])
 def test_a_batch_plan_streams_into_training_stored_or_recomputed(p, plan_store, decode_store):
-    samples = p.table("samples", [{"id": f"s{i}", "path": f"p{i}", "b": (5 - i) // 2} for i in range(6)])
-    plan = p.view(
-        "plan", "SELECT _id, path, b AS batch_idx FROM samples ORDER BY b, _id", store=plan_store
-    )
+    p.table("samples", [{"id": f"s{i}", "path": f"p{i}", "b": (5 - i) // 2} for i in range(6)])
+    plan = p.view("plan", "SELECT _id, path, b AS batch_idx FROM samples ORDER BY b, _id", store=plan_store)
     plan["dec"] = fg.op(decode, store=decode_store)(plan.path)
     batches = p.table("batches", fg.op(group_batches)(plan))
     stored = [plan, plan.dec] if plan_store else []

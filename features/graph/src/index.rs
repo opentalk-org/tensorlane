@@ -35,9 +35,12 @@ fn whole_rows(node: &NodeSpec) -> Vec<&str> {
     };
     args.iter()
         .filter_map(|a| match &a.value {
-            ArgValue::Rows { table } | ArgValue::Stream { table, column: None, .. } => {
-                Some(table.as_str())
-            }
+            ArgValue::Rows { table }
+            | ArgValue::Stream {
+                table,
+                column: None,
+                ..
+            } => Some(table.as_str()),
             _ => None,
         })
         .collect()
