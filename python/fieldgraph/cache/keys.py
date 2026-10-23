@@ -2,7 +2,8 @@
 
 Starting from the function (or the whole class), every global name it uses is followed:
 project functions and classes recursively, module-level constants by value, installed
-packages by name and version (from `uv.lock`, else the installed version). Each piece of
+packages by version (from `uv.lock`, else the installed version) plus the qualified name of
+each package function or class reached directly. Each piece of
 code is hashed as normalized syntax, so comments, docstrings and formatting never change a key.
 """
 
@@ -182,6 +183,12 @@ class _Walker:
         name, version = package_version(module_name.split(".")[0], self.lock)
         self.packages[name] = version
 
+    def package_name(self, obj: Any) -> None:
+        qual = f"{obj.__module__}.{getattr(obj, '__qualname__', obj.__name__)}"
+        self.package(obj.__module__)
+        self.reaches.append(qual)
+        self.pieces.append(f"package {qual}")
+
     def follow(self, obj: Any, label: str) -> None:
         if isinstance(obj, types.ModuleType):
             kind = _module_kind(obj)
@@ -201,7 +208,7 @@ class _Walker:
             module = sys.modules.get(getattr(target, "__module__", "") or "")
             kind = _module_kind(module)
             if kind == "package":
-                self.package(target.__module__)
+                self.package_name(target)
                 return
             if kind in ("stdlib", "builtin") and module is not None and target.__module__ != "__main__":
                 return
@@ -210,7 +217,7 @@ class _Walker:
         if isinstance(target, types.BuiltinFunctionType | types.BuiltinMethodType):
             mod = getattr(target, "__module__", None)
             if mod and _module_kind(sys.modules.get(mod)) == "package":
-                self.package(mod)
+                self.package_name(target)
             return
         self.constant(obj, label)
 

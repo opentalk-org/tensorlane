@@ -1,6 +1,7 @@
 """Per-cell cache and op keys (design section 4; section 12 step 1 tests)."""
 
 import pathlib
+import sys
 import warnings
 from collections.abc import Iterator
 
@@ -200,6 +201,25 @@ def to_arrow(x: int) -> int:
 """)
     o = fg.op(m.to_arrow)
     assert "pyarrow" in o._packages
+
+
+@pytest.mark.in_process("the installed package is on this process's path only")
+def test_functions_of_one_installed_package_have_distinct_keys(p, tmp_path, monkeypatch):
+    site = tmp_path / "site-packages"
+    site.mkdir()
+    (site / "fgtestlib.py").write_text(
+        "def double(x: int) -> int:\n    return 2 * x\n\n\ndef plus(x: int) -> int:\n    return x + 1\n"
+    )
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.delitem(sys.modules, "fgtestlib", raising=False)
+    import fgtestlib
+
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(5)])
+    t["f"] = fg.op(fgtestlib.double, name="f")(t.x)
+    assert p.run(t.f).wait().status == "succeeded"
+    t["f"] = fg.op(fgtestlib.plus, name="f")(t.x)
+    assert p.run(t.f).wait().status == "succeeded"
+    assert [r["f"] for r in rows(p, "SELECT f FROM nums ORDER BY _pos")] == [1, 2, 3, 4, 5]
 
 
 def test_new_rows_compute_alone(p, module):

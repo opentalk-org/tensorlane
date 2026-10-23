@@ -454,7 +454,10 @@ same thing.
     hashed as normalized syntax, so comments, docstrings and formatting do not count.
     Editing code no op reaches changes no key.
   - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
-    the package; its version comes from the env's `uv.lock`. Unrelated packages, system
+    the package; its version comes from the env's `uv.lock` and stands for the package's
+    code. A package function or class the op reaches directly (an op over
+    `mylib.score`) also records its qualified name, so two functions of one package never
+    share a key. Unrelated packages, system
     libraries, drivers and CUDA are not in the key; their effect on numerics is treated like
     other non-determinism (below). A tool whose version changes results is an argument
     (validity rule 1).
