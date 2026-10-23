@@ -423,7 +423,9 @@ One rule decides what a listed streaming call does:
 Some pipelines feed a node's output back into an earlier node: RL players read the newest
 policy that the trainer, downstream of them, yields; self-play; active learning; agents.
 
-**Writing one.** Declare a table by name, read it, and fill it later with the same name:
+**Writing one.** Declare a table by name, read it, and fill it later with the same name
+(a sketch: `...` stands for the other arguments; [rl.py](../examples/speech/rl.py) is the
+whole program):
 
 ```python
 ckpts = p.table("policy_ckpts")                                   # declared, no source

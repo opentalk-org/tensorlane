@@ -334,6 +334,7 @@ The user prepares an HF speech dataset with library functions and trains Whisper
 preprocessing is still running.
 
 ```python
+import fieldgraph as fg
 from library import asr, audio, sources, training
 from library.types import Checkpoint, Model
 
