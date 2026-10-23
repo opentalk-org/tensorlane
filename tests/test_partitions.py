@@ -4,6 +4,7 @@ commit logs, and the coordinator fences stale lease holders."""
 
 import json
 import os
+import pathlib
 import signal
 import sqlite3
 import subprocess
@@ -557,7 +558,12 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
         job = p.run(t.d, t.e)
         wait_for(lambda: len(counter()) > 20, what="leases under way")
         os.killpg(c.server.p.pid, signal.SIGSTOP)
-        time.sleep(6)  # longer than the hand-off time, with the coordinator stopped (the point of the test)
+        stat = pathlib.Path(f"/proc/{c.server.p.pid}/stat")
+        stopped = wait_for(
+            lambda: stat.read_text().rsplit(")", 1)[1].split()[0] == "T" and time.monotonic(),
+            what="the coordinator stopped",
+        )
+        wait_for(lambda: time.monotonic() - stopped > 6, what="a stop longer than the hand-off time")
         os.killpg(c.server.p.pid, signal.SIGCONT)
         assert job.wait(180).status == "succeeded", job._error
         states = [
@@ -606,6 +612,47 @@ def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypa
         assert all(t_ < first_log for t_ in done_second.values()), "row r went downstream before any commit"
         assert first_log - start > 0  # a log was written (at the end of the job)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE z = (x + 1) * 10")[0]["n"] == 200
+    finally:
+        c.close()
+
+
+def test_outside_readers_see_rows_once_their_log_is_built(tmp_path, monkeypatch, module, counter):
+    # design 8: the second op reads rows as the first makes them; an outside reader of the
+    # Lance dataset sees only the versions the coordinator built from commit logs.
+    import lance
+
+    gate = tmp_path / "gate"
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="60000")
+    try:
+        c.node("a")
+        m = module(
+            f"""
+            import json, os, time
+
+            def first(x: int) -> int:
+                return x + 1
+
+            def second(y: int) -> int:
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"op": "second", "x": y}}) + "\\n")
+                deadline = time.monotonic() + 60
+                while y > 150 and not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                return y * 10
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["y"] = fg.op(m.first)(t.x)
+        t["z"] = fg.op(m.second)(t.y)
+        job = p.run(t.y, t.z)
+        wait_for(lambda: len(counter()) > 100, what="the second op reading rows")
+        outside = lance.dataset(str(pathlib.Path(c.store) / p.name / "tables" / "nums.lance")).to_table()
+        assert "y" not in outside.column_names or outside["y"].null_count == 200
+        gate.touch()
+        assert job.wait(120).status == "succeeded", job._error
+        outside = lance.dataset(str(pathlib.Path(c.store) / p.name / "tables" / "nums.lance")).to_table()
+        assert sorted(outside["y"].to_pylist()) == list(range(1, 201))
     finally:
         c.close()
 

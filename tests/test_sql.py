@@ -239,6 +239,36 @@ def test_id_joins_with_an_upstream_live_input_stream(p):
     assert min(SEEN["downstream"]) < max(SEEN["source"])
 
 
+def test_union_all_of_live_inputs_takes_their_commit_order(p):
+    # design 3.3: timing, not the order of the arms, picks the order of a UNION ALL.
+    late = p.table("late", PRODUCE(n=3))
+    early = p.table("early", [{"id": f"e{i}", "x": i} for i in range(3)])
+    v = p.view(
+        "both", "SELECT 'late:' || _id AS _id FROM late UNION ALL SELECT 'early:' || _id AS _id FROM early"
+    )
+    j = p.run(late, early, v).wait()
+    assert j.status == "succeeded", j._error
+    got = [r["_id"].split(":")[0] for r in rows(p, "SELECT _id FROM both ORDER BY _pos")]
+    assert got == ["early"] * 3 + ["late"] * 3
+
+
+def test_joins_of_two_live_inputs_wait_for_both(p):
+    import lance
+
+    a = p.table("a", PRODUCE(n=3 * 256))
+    b = p.table("b", fg.op(produce, name="produce_b")(n=3 * 256))
+    v = p.view("ab", "SELECT a._id, a.x, b.x AS y FROM a JOIN b ON a.x = b.x")
+    j = p.run(a, b, v).wait()
+    assert j.status == "succeeded", j._error
+    store = pathlib.Path(p._runtime.store_uri) / "tables"
+
+    def stamps(t):
+        return [v["timestamp"] for v in lance.dataset(str(store / f"{t}.lance")).versions()]
+
+    assert min(stamps("ab")) >= max(max(stamps("a")), max(stamps("b")))
+    assert len(rows(p, "SELECT _id FROM ab")) == 3 * 256
+
+
 def test_set_based_views_wait_for_complete_inputs(p):
     import duckdb
     import lance

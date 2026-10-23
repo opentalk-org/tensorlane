@@ -254,6 +254,9 @@ def test_killed_node_is_replaced_without_duplicates(cluster, monkeypatch, module
     got = rows(p, "SELECT _id, y FROM nums ORDER BY _pos")
     assert len(got) == 3000 and len({r["_id"] for r in got}) == 3000
     assert all(r["y"] == int(r["_id"]) + 1 for r in got)
+    # At-least-once (design 7): the side effects of the rows in flight at the kill repeat.
+    noted = [e["x"] for e in counter() if e["op"] == "slow"]
+    assert len(noted) > len(set(noted)) == 3000
 
 
 def test_a_step_runs_next_to_its_producer(cluster, monkeypatch, module, counter):

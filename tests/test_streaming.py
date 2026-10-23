@@ -1194,6 +1194,31 @@ def test_a_call_that_reads_a_few_rows_gets_at_most_one_window_more(p):
     assert len(sent) == 1 and 5 <= sent[0]["rows_in"] <= 8192, sent
 
 
+def test_a_hot_by_key_is_one_process(p, module, request):
+    # design 7: each key is one call; all of a hot key's rows go through one process.
+    m = module(
+        """
+        import os
+        from collections.abc import Iterable, Iterator
+
+        def tag(rows: Iterable[dict]) -> Iterator[dict]:
+            for r in rows:
+                yield {"id": f"r{r['x']}", "key": r["key"], "proc": os.getpid()}
+        """
+    )
+    t = p.table("events", [{"id": f"r{i}", "x": i, "key": "hot" if i < 60 else f"k{i}"} for i in range(80)])
+    tag = fg.op(m.tag, by="key")
+    p.worker("tag", ops=[tag], count=4)
+    run = tag(t)
+    tagged = p.table("tagged", run.of(dict))
+    j = p.run(run, tagged).wait()
+    assert j.status == "succeeded", j._error
+    hot = {r["proc"] for r in rows(p, "SELECT proc FROM tagged WHERE key = 'hot'")}
+    assert len(hot) == 1, hot
+    if request.node.callspec.params["p"] == "lc":
+        assert len({r["proc"] for r in rows(p, "SELECT proc FROM tagged")}) > 1
+
+
 def test_a_follow_job_rewinds_only_the_bucket_whose_row_was_edited(p, tmp_path):
     log = tmp_path / "reads.txt"
     t = keyed(p, 40)
