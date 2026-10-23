@@ -482,7 +482,7 @@ def test_a_rerun_of_a_column_on_children_writes_nothing(p):
 
 
 def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
-    # A store=False column is computed on every run; its values are the same, so the
+    # A store=False column read by a 1→N op is computed on every run; its values are the same, so the
     # children made from it and a join view over them are hits on an unchanged rerun.
     def words(text: str) -> Iterator[dict]:
         for w in text.split():
