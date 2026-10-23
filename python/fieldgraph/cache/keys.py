@@ -171,6 +171,8 @@ class _Walker:
         self.name = name
         self.lock = find_lock()
         self.pieces: list[str] = []
+        # The pieces of each function being walked, innermost last (for `reaches`).
+        self.own: list[list[str]] = []
         self.packages: dict[str, str] = {}
         self.reaches: list[str] = []
         self.seen: set[int] = set()
@@ -184,15 +186,28 @@ class _Walker:
                 f"op {self.name!r}: {what}; code reached only this way is invisible to its key", stacklevel=4
             )
 
-    def package(self, module_name: str) -> None:
+    def package(self, module_name: str) -> str:
         name, version = package_version(module_name.split(".")[0], self.lock)
         self.packages[name] = version
+        return version
+
+    def piece(self, p: str) -> None:
+        self.pieces.append(p)
+        if self.own:
+            self.own[-1].append(p)
+
+    @staticmethod
+    def named(qual: str, pieces: list[str]) -> str:
+        """An entry of `fg.ops.reaches`: a followed name and the hash of what it adds to the
+        key (a function's code and constants, a package function's version)."""
+        h = blake3_hex("\n".join(pieces).encode())
+        return f"{qual}={h[:16]}"
 
     def package_name(self, obj: Any) -> None:
         qual = f"{obj.__module__}.{getattr(obj, '__qualname__', obj.__name__)}"
-        self.package(obj.__module__)
-        self.reaches.append(qual)
-        self.pieces.append(f"package {qual}")
+        version = self.package(obj.__module__)
+        self.reaches.append(self.named(qual, [f"package {qual} {version}"]))
+        self.piece(f"package {qual}")
 
     def follow(self, obj: Any, label: str) -> None:
         if isinstance(obj, types.ModuleType):
@@ -218,7 +233,7 @@ class _Walker:
                 self.package_name(target)
                 return
             if kind in ("stdlib", "builtin") and module is not None and target.__module__ != "__main__":
-                self.pieces.append(f"ref {target.__module__}.{target.__qualname__}")
+                self.piece(f"ref {target.__module__}.{target.__qualname__}")
                 return
             self.code(target)
             return
@@ -228,7 +243,7 @@ class _Walker:
             if mod and _module_kind(sys.modules.get(mod)) == "package":
                 self.package_name(target)
             else:
-                self.pieces.append(f"ref {mod}.{getattr(target, '__qualname__', target.__name__)}")
+                self.piece(f"ref {mod}.{getattr(target, '__qualname__', target.__name__)}")
             return
         self.constant(obj, label)
 
@@ -243,19 +258,27 @@ class _Walker:
                 stacklevel=4,
             )
             h = f"type:{type(v).__module__}.{type(v).__qualname__}"
-        self.pieces.append(f"const {label}={h}")
+        self.piece(f"const {label}={h}")
 
     def code(self, obj: Any) -> None:
         qual = f"{obj.__module__}.{obj.__qualname__}"
+        at = len(self.reaches)
         self.reaches.append(qual)
+        self.own.append([])
+        try:
+            self.walk_code(obj, qual)
+        finally:
+            self.reaches[at] = self.named(qual, self.own.pop())
+
+    def walk_code(self, obj: Any, qual: str) -> None:
         tree = None if getattr(obj, "__name__", "") == "<lambda>" else _source_tree(obj)
         if tree is None:
             # Lambdas and code without source: the bytecode, which ignores comments and layout.
             code = getattr(obj, "__code__", None)
-            self.pieces.append(f"code {qual} {_code_digest(code) if code else qual}")
+            self.piece(f"code {qual} {_code_digest(code) if code else qual}")
             self.globals_of(obj, [[n] for n in _code_names(code)] if code else [])
             return
-        self.pieces.append(
+        self.piece(
             f"code {obj.__qualname__} {ast.dump(_local_names_numbered(tree, obj), include_attributes=False)}"
         )
         chains: list[list[str]] = []
@@ -316,7 +339,7 @@ class _Walker:
             return
         source = _assigned(owner, name) if owner is not None else None
         if source is not None:
-            self.pieces.append(f"const {label}={blake3_hex(source.encode())}")
+            self.piece(f"const {label}={blake3_hex(source.encode())}")
         elif isinstance(v, dict):
             for k, x in sorted(v.items(), key=lambda kv: repr(kv[0])):
                 self.follow_value(x, f"{label}[{k!r}]")

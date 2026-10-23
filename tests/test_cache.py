@@ -56,6 +56,25 @@ def test_code_change_recomputes_only_dependents(p, module):
     assert [r["score"] for r in rows(p, "SELECT score FROM docs ORDER BY _pos")] == [0, 10, 20, 30, 40]
 
 
+def test_reaches_names_each_followed_function_with_its_hash(p, module):
+    def reaches(m):
+        docs = p.table(f"docs_{len(seen)}", [{"id": "a", "text": "x"}])
+        seen.append(docs)
+        docs["score"] = fg.op(m.score)(docs.text)
+        assert p.run(docs.score).wait().status == "succeeded"
+        [op] = rows(p, "SELECT reaches FROM fg.ops WHERE op_key = ?", [fg.op(m.score)._op_key])
+        return dict(r.split("=") for r in op["reaches"])
+
+    seen = []
+    m = module(CODE.format(scale=1))
+    first = reaches(m)
+    assert sorted(first) == [f"{m.__name__}.helper", f"{m.__name__}.score"]
+    m = module(CODE.format(scale=2))  # a constant helper() reads
+    second = reaches(m)
+    assert second[f"{m.__name__}.score"] == first[f"{m.__name__}.score"]
+    assert second[f"{m.__name__}.helper"] != first[f"{m.__name__}.helper"]
+
+
 def test_formatting_and_comments_keep_the_key(module):
     a = fg.op(module(CODE.format(scale=1)).score)
     b = fg.op(

@@ -654,10 +654,12 @@ Limits are in section 10.
     `disk_cache`, `retries`, `timeout`, workers, fusion) are not in the op's key (rule 5);
     `store=False` does change the keys of same-table cells computed from it (below).
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
-  - `fg.ops` records `code_hash`, `packages` and `reaches` (the qualified names followed).
-    Comparing two versions of an op shows whether its code changed (`code_hash`), which
-    package versions changed (`packages`) and whether it reaches other functions
-    (`reaches`); it does not show which reached function's body changed.
+  - `fg.ops` records `code_hash`, `packages` and `reaches`. Each entry of `reaches` is a
+    qualified name followed and the hash of what it adds to the key, as `name=hash`: a
+    function's code and the constants it reads, a package function's version, a graph's
+    inner op key or view SQL. Comparing two versions of an op shows whether its code
+    changed (`code_hash`), which package versions changed (`packages`) and which reached
+    function changed (the entry whose hash differs).
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the identity of each stream parameter, section 3.5). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.

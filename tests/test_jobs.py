@@ -302,7 +302,8 @@ def test_ops_and_recipes_are_recorded(p):
     [op] = rows(
         p, "SELECT name, op_key, code_hash, reaches, defined_in_job FROM fg.ops WHERE name = 'double'"
     )
-    assert op["defined_in_job"] == j.id and f"{__name__}.double" in op["reaches"]
+    assert op["defined_in_job"] == j.id
+    assert [r.split("=")[0] for r in op["reaches"]] == [f"{__name__}.double"]
     assert rows(p, 'SELECT table_name, "column", op_key FROM fg.recipes') == [
         {"table_name": "t", "column": "y", "op_key": op["op_key"]}
     ]

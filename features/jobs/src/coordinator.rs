@@ -282,11 +282,19 @@ impl Coordinator {
             if !inner.iter().any(|i| listed.contains(i)) {
                 continue;
             }
+            // Each inner op and view with the hash of its version, as for a Python op.
             let reaches: Vec<String> = inner
                 .iter()
                 .filter_map(|i| match index.node(i).map(|n| &n.kind) {
-                    Ok(NodeKind::Call { op, .. }) => Some(op.clone()),
-                    Ok(NodeKind::View { .. }) => index.table_of(i).map(str::to_string),
+                    Ok(NodeKind::Call { op, .. }) => {
+                        let key = index.op(op).ok()?.op_key.to_hex();
+                        Some(format!("{op}={}", &key[..16]))
+                    }
+                    Ok(NodeKind::View { sql, params, .. }) => {
+                        let version = format!("{sql}\n{}", serde_json::to_string(params).ok()?);
+                        let hash = fg_core::Key::of(version.as_bytes()).to_hex();
+                        Some(format!("{}={}", index.table_of(i)?, &hash[..16]))
+                    }
                     _ => None,
                 })
                 .collect();

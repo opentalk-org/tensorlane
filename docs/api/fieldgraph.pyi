@@ -280,8 +280,8 @@ class PermissionDenied(Exception):
 #              inputs (list of {node, table/value, version} read from unlisted nodes)
 # fg.calls     id, job, op, op_key, call_key, partition, worker, attempt, started, finished,
 #              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds
-# fg.ops       name, op_key, code_hash, packages, reaches (qualified names followed), init,
-#              args, defined_in_job, doc (from the docstring)
+# fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
+#              followed), init, args, defined_in_job, doc (from the docstring)
 # fg.errors    job, op, call, _id, attempt, error_type, message, traceback, time
 # fg.logs      job, op, worker, process, time, stream ("stdout" | "stderr"), line
 # fg.workers   name, process, host, env, cpu, gpu, memory, ops, transport, started, alive,
