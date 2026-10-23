@@ -531,6 +531,30 @@ def test_failure_with_resume_continues_from_the_last_checkpoint(p, tmp_path, key
     assert p.get(run.result) == Ckpt(50)
 
 
+def test_a_stream_read_in_full_before_the_last_checkpoint_is_read_again_after_resuming(p, tmp_path):
+    flag = tmp_path / "failed"
+
+    def trainer(examples: Iterable[dict], validation: Iterable[dict], initial: Ckpt) -> Iterator:
+        held_out = [r["x"] for r in validation]
+        step = initial.step
+        for r in examples:
+            step += 1
+            if step == 7 and not flag.exists():
+                flag.write_text("1")
+                raise RuntimeError("boom")
+            yield {"step": step, "validation": len(held_out)}
+            if step % 5 == 0:
+                yield Ckpt(step)
+
+    run = fg.op(trainer, resume="initial")(numbered(p, "t", 10), numbered(p, "v", 3), initial=Ckpt(0))
+    metrics = p.table("metrics", run.of(dict))
+    assert p.run(run, metrics).wait().status == "succeeded"
+    assert flag.exists()
+    got = rows(p, "SELECT step, validation FROM metrics ORDER BY _pos")
+    assert [r["step"] for r in got] == list(range(1, 11))
+    assert {r["validation"] for r in got} == {3}
+
+
 def test_failure_without_resume_restarts_and_replaces_yields(p, tmp_path):
     log = tmp_path / "log.txt"
     t = numbered(p, "t", 50)

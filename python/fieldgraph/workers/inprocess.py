@@ -980,16 +980,18 @@ class _Positions:
         self.next_pass: dict[str, int] = {p: ps for p, (ps, _) in starts.items()}
         self.row: str | None = None
 
-    def open_pass(self, param: str) -> tuple[int, int]:
+    def open_pass(self, param: str) -> tuple[int, int, bool]:
+        """The next pass of `param` and where it starts; True when it continues a pass a
+        resumed call had read up to its yield."""
         with self.lock:
-            if param in self.starts:
+            resumed = param in self.starts
+            if resumed:
                 ps, off = self.starts.pop(param)
-                self.next_pass[param] = ps + 1
             else:
                 ps, off = self.next_pass.get(param, 0), 0
-                self.next_pass[param] = ps + 1
+            self.next_pass[param] = ps + 1
             self.current[param] = (ps, off)
-            return ps, off
+            return ps, off, resumed
 
     def consumed(self, param: str, ps: int, off: int, row_id: str | None) -> None:
         with self.lock:
@@ -1029,9 +1031,15 @@ class _Stream:
         self.yield_type = _own(ref, "_fg_yield_type", None) or bundle.yield_type(ref)
 
     def __iter__(self) -> Iterator[Any]:
-        ps, off = self.positions.open_pass(self.param)
+        ps, off, resumed = self.positions.open_pass(self.param)
         while True:
             reader = self.feed.read(self.param, ps, off)
+            if reader is None and resumed and off > 0:
+                # The call had read this pass to its end before its yield: the `iter()`
+                # after resuming is its next pass.
+                ps, off, resumed = self.positions.open_pass(self.param)
+                continue
+            resumed = False
             if reader is None:
                 return
             batch = _one_batch(reader)
