@@ -41,7 +41,7 @@ const CALLS: &str = "calls";
 /// The `type` of the record a rank yields when the method raised (the worker's
 /// `fieldgraph.workers.inprocess:Raised`): `error_type`, `message`, `traceback` and the
 /// pickled `exception`.
-pub const RAISED: &str = "fieldgraph.workers.inprocess:Raised";
+pub(crate) const RAISED: &str = "fieldgraph.workers.inprocess:Raised";
 
 /// One call from a handle.
 pub struct ActorCall {
