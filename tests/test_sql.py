@@ -526,8 +526,11 @@ def test_lookup_against_an_external_snapshot_streams(p, tmp_path, monkeypatch):
 def test_unversioned_external_reads_need_store_false(p, tmp_path):
     d = _parquet_dir(tmp_path, [{"k": "a", "v": 1}])
     v = p.view("live_ev", f'SELECT k AS _id, v FROM parquet."{d}"')
-    with pytest.raises(Exception, match="without a snapshot"):
+    with pytest.raises(Exception, match="without a snapshot") as e:
         p.run(v).wait()
+    snapshot = int(str(e.value).split("its current snapshot is ")[1].split(";")[0])
+    pinned = p.view("pinned", f'SELECT k AS _id, v FROM parquet."{d}" FOR VERSION AS OF {snapshot}')
+    assert p.run(pinned).wait().status == "succeeded"
     v = p.view("live_ev", f'SELECT k AS _id, v FROM parquet."{d}"', store=False)
     v2 = p.view("over", "SELECT _id, v FROM live_ev")
     j = p.run(v2).wait()

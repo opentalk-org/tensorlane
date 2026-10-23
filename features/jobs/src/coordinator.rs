@@ -425,9 +425,11 @@ impl Coordinator {
                         Some(v) => inputs
                             .push(serde_json::json!({"node": id, "table": table, "version": v})),
                         None if *store => {
+                            let current = fg_sql::current_snapshot(&table).await?;
                             return Err(Error::Planning(format!(
                                 "view {}: {table} is read without a snapshot, which is not \
-                                 reproducible; add FOR VERSION AS OF <snapshot> or make the view store=False",
+                                 reproducible: its current snapshot is {current}; add FOR VERSION \
+                                 AS OF {current} or make the view store=False",
                                 index.table_of(id).unwrap_or(id)
                             )));
                         }

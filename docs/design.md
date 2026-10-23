@@ -393,7 +393,9 @@ One rule decides what a listed streaming call does:
   have it yield whole rows instead of joining its output back.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
 - **Time and unversioned reads.** A view using `now()`, or reading an external table
-  without a snapshot, is not reproducible; it must be `store=False`.
+  without a snapshot, is not reproducible; it must be `store=False`. The planning error
+  for a stored view names the external table's current snapshot, to pin it with
+  `FOR VERSION AS OF`.
 - **Columns of a `store=False` view** are computed for the readers in the job that runs
   them and are not stored: `p.sql` reads the view's own SQL, which has no such column.
   Store the view to query its columns.

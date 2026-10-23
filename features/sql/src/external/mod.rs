@@ -139,6 +139,13 @@ pub async fn resolve(t: &ExternalTable, snapshot: Option<u64>) -> Result<Resolve
     }
 }
 
+/// The current snapshot of the external table named `name` in SQL (`parquet."/d"`).
+pub async fn current_snapshot(name: &str) -> Result<u64> {
+    let t =
+        parse_external(name).ok_or_else(|| ext_err(format!("{name} is not an external table")))?;
+    Ok(resolve(&t, None).await?.snapshot)
+}
+
 /// Register an external table under `name` in `ctx`; returns the snapshot read.
 pub async fn register(
     ctx: &SessionContext,

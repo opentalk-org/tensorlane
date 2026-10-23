@@ -92,9 +92,9 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
         d / "0.parquet",
     )
     try:
-        p.sql(f'SELECT * FROM parquet."{d}" FOR VERSION AS OF 0').to_arrow()
-    except Exception as e:  # the message names the current snapshot
-        snapshot = int(str(e).rsplit("current snapshot is ", 1)[1].split()[0].strip(".,)\"'"))
+        p.run(p.view("rates", f'SELECT country AS _id, vat FROM parquet."{d}"')).wait()
+    except Exception as e:  # a stored view needs a snapshot; the error names the current one
+        snapshot = int(str(e).split("its current snapshot is ")[1].split(";")[0])
     rates = p.view("rates", f'SELECT country AS _id, vat FROM parquet."{d}" FOR VERSION AS OF {snapshot}')
     vat = p.view("vat", "SELECT c._id, c.country, r.vat FROM customers c JOIN rates r ON r._id = c.country")
     j = p.run(rates, vat).wait()
