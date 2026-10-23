@@ -242,7 +242,10 @@ async fn query_replies_are_acked_and_a_dropped_reader_stops_the_query() {
         args: serde_json::json!({}),
     };
     let mut replies = pa.request_stream(Frame::new(request)).await.unwrap();
-    assert!(matches!(ib.recv().await.unwrap().message, Message::Request { .. }));
+    assert!(matches!(
+        ib.recv().await.unwrap().message,
+        Message::Request { .. }
+    ));
     for _ in 0..2 {
         pb.send_message(Message::SqlRows { seq, end: false })
             .await

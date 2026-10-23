@@ -399,6 +399,9 @@ One rule decides what a listed streaming call does:
   other joins of two live inputs. This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
+  Not implemented: streaming a stored set-based view's result into its table. The node
+  runtime holds the whole result in memory and writes it as one replace, so such a view
+  is limited by one machine's memory.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
   Switching back to an earlier value is a hit while that run's version is kept: its rows
   are committed again, and the query does not run.
@@ -1116,7 +1119,7 @@ and cached only as a whole (3.10); one hot `by=` key is one process (7); joins o
 inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
 system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once even in a
 continuous job, the computed columns of a `store=False` view are not stored, and set-based SQL waits for complete inputs and recomputes in full when one
-changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
+changes (seconds at millions of rows; early cutoff protects downstream ops), holding its whole result in one machine's memory (3.7); views
 using `now()` or unversioned external reads are not stored (3.7); `t.of(T)` matches the
 exact type, not subclasses (3.3); code reached only
 dynamically is invisible to keys (4); execution is at-least-once, so external side effects

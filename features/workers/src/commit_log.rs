@@ -211,6 +211,8 @@ pub(crate) struct JobLog {
 }
 
 impl CommitLog for JobLog {
+    // Queuing waits for room; the receiver it yields resolves once the log is built.
+    #[allow(clippy::async_yields_async)]
     fn submit(
         &self,
         table: &str,
