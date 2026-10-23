@@ -98,6 +98,7 @@ impl Tables {
     /// (writes to an opened dataset use the store it was opened with).
     pub(crate) async fn create_params(&self) -> Result<WriteParams> {
         let mut params = write_params();
+        params.session = Some(self.store.lance().session());
         if let Some(o) = self.store.dataset_options().await? {
             params.store_params = Some(lance::io::ObjectStoreParams {
                 storage_options_accessor: Some(Arc::new(
@@ -130,12 +131,16 @@ impl Tables {
 
     /// The latest version, or `None` if the table has never been written.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
-        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table));
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
+            .with_session(self.store.lance().session());
         if let Some(o) = self.store.dataset_options().await? {
             open = open.with_storage_options(o.into_iter().collect());
         }
         match open.load().await {
-            Ok(ds) => Ok(Some(ds)),
+            Ok(ds) => {
+                self.store.lance().hold(&ds).await;
+                Ok(Some(ds))
+            }
             Err(lance::Error::DatasetNotFound { .. }) | Err(lance::Error::NotFound { .. }) => {
                 Ok(None)
             }
@@ -1742,6 +1747,35 @@ mod tests {
         let names: Vec<&str> = fs.iter().map(|f| f.name().as_str()).collect();
         assert_eq!(names, ["x", "y"]);
         assert_eq!(ds.count_rows(None).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn opens_of_a_store_share_one_object_store() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.upsert_rows("t", vec![rows(&["a"], &[1], 0)])
+            .await
+            .unwrap();
+        t.upsert_rows("u", vec![rows(&["a"], &[1], 0)])
+            .await
+            .unwrap();
+        t.latest("t").await.unwrap().unwrap();
+        let built = t.store().lance().stores_built();
+        for table in ["t", "u", "t", "u", "t"] {
+            t.latest(table).await.unwrap().unwrap();
+            t.upsert_rows(table, vec![rows(&["b"], &[2], 1)])
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            t.store().lance().stores_built(),
+            built,
+            "no open or write built a store"
+        );
+        assert!(built <= 2, "{built} stores for one store's datasets");
     }
 
     #[tokio::test]

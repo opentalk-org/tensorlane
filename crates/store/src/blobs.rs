@@ -23,6 +23,7 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 
+use crate::LanceSession;
 use crate::credentials::Credentials;
 
 /// Bytes of blobs a process keeps waiting for their commit (design §7: "blobs waiting for
@@ -69,6 +70,7 @@ pub struct BlobStore {
     cache_limit: u64,
     /// Bytes in the disk cache as far as this process knows; `u64::MAX` until counted.
     cache_held: Arc<AtomicU64>,
+    lance: Arc<LanceSession>,
 }
 
 #[derive(Default)]
@@ -84,6 +86,7 @@ impl BlobStore {
         cache: PathBuf,
         cache_limit: u64,
         credentials: Option<Arc<Credentials>>,
+        lance: Arc<LanceSession>,
     ) -> Self {
         BlobStore {
             uri,
@@ -94,6 +97,7 @@ impl BlobStore {
             dataset: Default::default(),
             cache_limit,
             cache_held: Arc::new(AtomicU64::new(u64::MAX)),
+            lance,
         }
     }
 
@@ -268,6 +272,7 @@ impl BlobStore {
                 max_rows_per_file: usize::MAX,
                 max_bytes_per_file: usize::MAX,
                 store_params: self.store_params().await?,
+                session: Some(self.lance.session()),
                 ..Default::default()
             };
             let reader = RecordBatchIterator::new(batches, schema);
@@ -388,12 +393,14 @@ impl BlobStore {
         if let (false, Some(ds)) = (fresh, slot.as_ref()) {
             return Ok(Some(ds.clone()));
         }
-        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(&self.uri);
+        let mut open = lance::dataset::builder::DatasetBuilder::from_uri(&self.uri)
+            .with_session(self.lance.session());
         if let Some(c) = &self.credentials {
             open = open.with_storage_options(c.options().await?.into_iter().collect());
         }
         match open.load().await {
             Ok(ds) => {
+                self.lance.hold(&ds).await;
                 let ds = Arc::new(ds);
                 *slot = Some(ds.clone());
                 Ok(Some(ds))
@@ -833,7 +840,7 @@ mod tests {
             .join("blobs.lance")
             .to_string_lossy()
             .into_owned();
-        let b = BlobStore::new(uri, cache.clone(), 3 << 20, None);
+        let b = BlobStore::new(uri, cache.clone(), 3 << 20, None, Default::default());
         let cached_bytes = || -> u64 {
             std::fs::read_dir(&cache)
                 .unwrap()

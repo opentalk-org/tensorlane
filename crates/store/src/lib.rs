@@ -5,8 +5,10 @@
 mod blobs;
 mod credentials;
 mod layout;
+mod session;
 
 pub(crate) use blobs::BlobStore;
 pub use credentials::{CredentialSource, Credentials, StoreOptions};
 
 pub use layout::Store;
+pub use session::LanceSession;

@@ -5,8 +5,8 @@ use fg_core::{Error, Result};
 use object_store::local::LocalFileSystem;
 use object_store::{ObjectStore, ObjectStoreExt};
 
-use crate::BlobStore;
 use crate::credentials::{Credentials, S3Credentials, StoreOptions};
+use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
 pub const CONTRACT_VERSION: u32 = 2;
@@ -22,6 +22,7 @@ pub struct Store {
     objects: Arc<dyn ObjectStore>,
     prefix: object_store::path::Path,
     blobs: BlobStore,
+    lance: Arc<LanceSession>,
     /// Set for a store opened with credentials that are not the process environment's.
     credentials: Option<Arc<Credentials>>,
 }
@@ -103,11 +104,13 @@ impl Store {
             Ok(v) => fg_core::parse_size(&v)?,
             Err(_) => DISK_CACHE,
         };
+        let lance = Arc::new(LanceSession::default());
         let blobs = BlobStore::new(
             format!("{uri}/blobs.lance"),
             cache_dir.join("blobs"),
             cache_limit,
             credentials.clone(),
+            lance.clone(),
         );
         let store = Store {
             uri,
@@ -115,6 +118,7 @@ impl Store {
             objects,
             prefix,
             blobs,
+            lance,
             credentials,
         };
         store.write_contract().await?;
@@ -137,6 +141,11 @@ impl Store {
             Some(c) => Ok(Some(c.options().await?)),
             None => Ok(None),
         }
+    }
+
+    /// The Lance session to open and write this store's datasets with.
+    pub fn lance(&self) -> &LanceSession {
+        &self.lance
     }
 
     pub fn blobs(&self) -> &BlobStore {
