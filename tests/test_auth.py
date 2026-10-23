@@ -168,6 +168,8 @@ def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkey
         "a process served both projects"
     )
     assert not out["pp_workers"] & out["qq_workers"]
+    caches = {d.name for d in (cluster.tmp).glob("node-shared-*/cache/*")}
+    assert {"pp", "qq"} <= caches, caches
     # Q cannot resolve P's secret.
     q = client(cluster, monkeypatch, "qq", tq)
     assert out["qq"][0]["s"] is None
@@ -282,6 +284,8 @@ def test_host_policies_decide_where_steps_run(cluster, monkeypatch, tmp_path):
     got = rows(p, "SELECT d, tr FROM rows")
     assert {r["d"] for r in got} == {"cpu"}
     assert {r["tr"] for r in got} == {"hostlib:trainer"}, "train ran the client's code, not the host's"
+    served = rows(p, "SELECT host, ops FROM fg.workers")
+    assert {r["host"] for r in served if "fetch" in r["ops"]} == {"cpu"}, served
 
 
 def test_a_policy_host_gives_its_workers_only_the_variables_it_lists(cluster, monkeypatch, tmp_path):
