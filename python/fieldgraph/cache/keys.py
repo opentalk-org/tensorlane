@@ -90,8 +90,11 @@ def _lock_versions(lock: str | None) -> dict[str, str]:
     return {p["name"].lower().replace("_", "-"): p.get("version", "") for p in data.get("package", [])}
 
 
-def find_lock(start: pathlib.Path | None = None) -> str | None:
-    d = (start or pathlib.Path.cwd()).resolve()
+def find_lock() -> str | None:
+    """The client project's `uv.lock`, in its directory or one above (a uv workspace)."""
+    from fieldgraph.worker.bundle import project_root
+
+    d = project_root().resolve()
     for p in [d, *d.parents]:
         if (p / "uv.lock").exists():
             return str(p / "uv.lock")

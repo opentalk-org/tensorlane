@@ -401,7 +401,8 @@ def test_batch_costs_are_computed_by_the_worker(cluster, monkeypatch, module, co
     assert max(e["x"] for e in counter() if e["op"] == "batch") < 50, "max_cost split the rows"
 
 
-def test_a_module_run_from_the_python_installation_finds_the_project_from_the_cwd(tmp_path, monkeypatch):
+def test_the_client_project_and_its_lock_follow_the_script_not_the_cwd(tmp_path, monkeypatch):
+    from fieldgraph.cache.keys import find_lock
     from fieldgraph.worker.bundle import project_root
 
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
@@ -411,6 +412,11 @@ def test_a_module_run_from_the_python_installation_finds_the_project_from_the_cw
     script = tmp_path / "jobs" / "train.py"
     monkeypatch.setattr(sys, "argv", [str(script)])
     assert project_root() == tmp_path
+    (tmp_path / "uv.lock").write_text("version = 1\n")
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "elsewhere" / "uv.lock").write_text("version = 1\n")
+    monkeypatch.chdir(tmp_path / "elsewhere")
+    assert find_lock() == str(tmp_path / "uv.lock"), "op keys read the project's lock, not the cwd's"
 
 
 def uv_project(d: pathlib.Path, deps: list[str]) -> pathlib.Path:
