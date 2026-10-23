@@ -452,6 +452,12 @@ impl BlobStore {
         let mut freed = 0;
         if let Some(ds) = self.open(true).await? {
             let mut ds = (*ds).clone();
+            let now = chrono::Utc::now();
+            let before =
+                chrono::DateTime::from_timestamp_micros(cleanup_before).map_or(now, |t| t.min(now));
+            // When the version this starts from may go, so may the ones this call writes
+            // before its last: the packs they still reference with deleted blobs go too.
+            let collectible = ds.version().timestamp < before;
             for chunk in hashes.chunks(LOOKUP) {
                 let list: Vec<String> = chunk.iter().map(|h| format!("X'{h}'")).collect();
                 ds.delete(&format!("{HASH} IN ({})", list.join(", ")))
@@ -474,9 +480,11 @@ impl BlobStore {
             compact_files_with_planner(&mut ds, None, &PackPlanner)
                 .await
                 .map_err(Error::storage)?;
-            let now = chrono::Utc::now();
-            let before =
-                chrono::DateTime::from_timestamp_micros(cleanup_before).map_or(now, |t| t.min(now));
+            let before = if collectible {
+                ds.version().timestamp
+            } else {
+                before
+            };
             let policy = CleanupPolicyBuilder::default()
                 .before_timestamp(before)
                 .build();
@@ -535,9 +543,9 @@ async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
 /// `fg gc` merges runs of adjacent packs smaller than this into packs of about this size.
 const SMALL_PACK: u64 = 32 << 20;
 
-/// Which packs `fg gc` rewrites: runs of adjacent small packs, by blob bytes. Larger packs
-/// are never rewritten, so pack count stays near bytes stored / `SMALL_PACK` plus the
-/// large packs.
+/// Which packs `fg gc` rewrites: runs of adjacent small packs, by blob bytes, and every pack
+/// holding deleted blobs, so their bytes leave the store. Other large packs are never
+/// rewritten, so pack count stays near bytes stored / `SMALL_PACK` plus the large packs.
 struct PackPlanner;
 
 #[async_trait::async_trait]
@@ -547,6 +555,8 @@ impl CompactionPlanner for PackPlanner {
         let mut tasks = Vec::new();
         let mut run: Vec<Fragment> = Vec::new();
         let mut run_bytes = 0u64;
+        let worth =
+            |run: &[Fragment]| run.len() > 1 || run.iter().any(|f| f.deletion_file.is_some());
         for f in ds.fragments().iter() {
             let bytes = bytes_of.get(&(f.id as u32)).copied().unwrap_or(0);
             if bytes < SMALL_PACK {
@@ -554,7 +564,7 @@ impl CompactionPlanner for PackPlanner {
                 run_bytes += bytes;
             }
             if bytes >= SMALL_PACK || run_bytes >= SMALL_PACK {
-                if run.len() > 1 {
+                if worth(&run) {
                     tasks.push(TaskData {
                         fragments: std::mem::take(&mut run),
                     });
@@ -562,8 +572,13 @@ impl CompactionPlanner for PackPlanner {
                 run.clear();
                 run_bytes = 0;
             }
+            if bytes >= SMALL_PACK && f.deletion_file.is_some() {
+                tasks.push(TaskData {
+                    fragments: vec![f.clone()],
+                });
+            }
         }
-        if run.len() > 1 {
+        if worth(&run) {
             tasks.push(TaskData { fragments: run });
         }
         Ok(CompactionPlan {
@@ -572,6 +587,7 @@ impl CompactionPlanner for PackPlanner {
             options: CompactionOptions {
                 target_rows_per_fragment: usize::MAX,
                 max_bytes_per_file: Some(usize::MAX),
+                materialize_deletions_threshold: 0.0,
                 ..CompactionOptions::default()
             },
         })

@@ -6,6 +6,7 @@ import json
 import os
 import signal
 import sqlite3
+import subprocess
 import time
 
 import pytest
@@ -20,8 +21,42 @@ def partition_of(root: str, count: int = 1024) -> int:
     return int.from_bytes(h[:8], "little") % 65536 % count
 
 
-def catalog(c, p):
-    return sqlite3.connect(c.tmp / "store" / p.name / "_catalog.sqlite")
+CATALOG_TABLES = (
+    "counters tables table_versions recipes ops jobs calls workers secrets views logs leases collected job_graphs"
+).split()
+
+
+def catalog(c, p, sql, params=()):
+    """Rows of project `p` in the coordinator's catalog (`FG_CATALOG`, else the project's
+    SQLite file). The query's first `?` is the project."""
+    params = [p.name, *params]
+    url = c.base.get("FG_CATALOG")
+    if url is None:
+        with sqlite3.connect(c.tmp / "store" / p.name / "_catalog.sqlite") as conn:
+            return conn.execute(sql, params).fetchall()
+    for v in params:
+        sql = sql.replace("?", "'" + str(v).replace("'", "''") + "'", 1)
+    out = subprocess.run(
+        ["psql", url, "-At", "-F", "\t", "-c", sql], capture_output=True, text=True, check=True
+    )
+    return [
+        tuple(int(x) if x.lstrip("-").isdigit() else x for x in ln.split("\t"))
+        for ln in out.stdout.splitlines()
+    ]
+
+
+def drop_catalog(c, p):
+    """Empty project `p`'s catalog, as if it were lost."""
+    url = c.base.get("FG_CATALOG")
+    if url is None:
+        for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
+            f.unlink()
+        return
+    deletes = [f"DELETE FROM {t} WHERE project = '{p.name}'" for t in CATALOG_TABLES]
+    subprocess.run(
+        ["psql", url, "-c", "; ".join([*deletes, f"DELETE FROM projects WHERE name = '{p.name}'"])],
+        check=True,
+    )
 
 
 @pytest.fixture
@@ -86,10 +121,11 @@ def test_per_row_work_splits_by_partition_across_nodes(tmp_path, monkeypatch, mo
         doubled = [e for e in ec if e["op"] == "double"]
         assert sorted(e["x"] for e in doubled) == list(range(600)), "each row computed once"
         assert {e["host"] for e in doubled} == {"a", "b", "c"}
-        leases = (
-            catalog(c, p)
-            .execute("SELECT lo, hi, node, status FROM leases WHERE job = ? AND status = 'done'", [job.id])
-            .fetchall()
+        leases = catalog(
+            c,
+            p,
+            "SELECT lo, hi, node, status FROM leases WHERE project = ? AND job = ? AND status = 'done'",
+            [job.id],
         )
         assert sorted((lo, hi) for lo, hi, _, _ in leases)[0][0] == 0
         assert sum(hi - lo for lo, hi, _, _ in leases) == 1024
@@ -138,8 +174,9 @@ def test_partition_count_is_fixed_per_project(tmp_path, monkeypatch):
         c.node("a")
         p = c.project(monkeypatch)
         p.table("t", [{"id": "a", "x": 1}])
-        conn = catalog(c, p)
-        assert conn.execute("SELECT value FROM counters WHERE name = 'partitions'").fetchone() == (256,)
+        assert catalog(c, p, "SELECT value FROM counters WHERE project = ? AND name = 'partitions'") == [
+            (256,)
+        ]
         c.kill_server()
         c.base["FG_PARTITIONS"] = "512"
         c.start_server()
@@ -162,10 +199,8 @@ def test_a_slow_node_hands_off_its_partitions(tmp_path, monkeypatch, module, cou
         job = p.run(t.d).wait(300)
         took = time.monotonic() - start
         assert job.status == "succeeded", job._error
-        moved = (
-            catalog(c, p)
-            .execute("SELECT node FROM leases WHERE job = ? AND status = 'moved'", [job.id])
-            .fetchall()
+        moved = catalog(
+            c, p, "SELECT node FROM leases WHERE project = ? AND job = ? AND status = 'moved'", [job.id]
         )
         assert moved and all("slow" in n for (n,) in moved)
         got = rows(p, "SELECT _id, d FROM nums")
@@ -274,12 +309,13 @@ def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypa
             assert job.wait(120).status == "succeeded", job._error
         finally:
             os.killpg(stopped.p.pid, signal.SIGCONT)
-        conn = catalog(c, p)
         wait_for(
             lambda: (
-                conn.execute(
-                    "SELECT count(*) FROM logs WHERE node LIKE 'node-b-%' AND rejected > 0"
-                ).fetchone()[0]
+                catalog(
+                    c,
+                    p,
+                    "SELECT count(*) FROM logs WHERE project = ? AND node LIKE 'node-b-%' AND rejected > 0",
+                )[0][0]
                 > 0
             ),
             what="node b's late log to be refused",
@@ -287,7 +323,7 @@ def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypa
         got = rows(p, "SELECT _id, d FROM nums")
         assert len(got) == 800 and len({r["_id"] for r in got}) == 800
         assert all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
-        registered = {path for (path,) in conn.execute("SELECT path FROM logs")}
+        registered = {path for (path,) in catalog(c, p, "SELECT path FROM logs WHERE project = ?")}
         on_disk = {
             str(f.relative_to(c.tmp / "store" / p.name))
             for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog")
@@ -322,7 +358,7 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         per_node = {d.name: len(list(d.glob("*.fglog"))) for d in logs.iterdir()}
         assert set(per_node) and all(n >= 1 for n in per_node.values())
         # One log per interval while committing, plus the logs ending each partition lease.
-        leases = catalog(c, p).execute("SELECT count(*) FROM leases WHERE status = 'done'").fetchone()[0]
+        [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
         for node, n in per_node.items():
             assert n <= seconds / 1.0 + 2 * leases + 2, (node, n, seconds, leases)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 600
@@ -355,7 +391,9 @@ def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypat
         time.sleep(6)  # longer than the hand-off time, with the coordinator stopped (the point of the test)
         os.killpg(c.server.p.pid, signal.SIGCONT)
         assert job.wait(180).status == "succeeded", job._error
-        states = [s for (s,) in catalog(c, p).execute("SELECT status FROM leases WHERE job = ?", [job.id])]
+        states = [
+            s for (s,) in catalog(c, p, "SELECT status FROM leases WHERE project = ? AND job = ?", [job.id])
+        ]
         assert states and set(states) == {"done"}, states
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 300
     finally:
@@ -395,7 +433,7 @@ def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypa
         done_second = {e["x"] - 1: e["t"] for e in ec if e["op"] == "second"}
         lags = [done_second[x] - done_first[x] for x in done_first]
         assert max(lags) < 5, max(lags)
-        first_log = catalog(c, p).execute("SELECT min(time) FROM logs").fetchone()[0] / 1e6
+        first_log = catalog(c, p, "SELECT min(time) FROM logs WHERE project = ?")[0][0] / 1e6
         assert all(t_ < first_log for t_ in done_second.values()), "row r went downstream before any commit"
         assert first_log - start > 0  # a log was written (at the end of the job)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE z = (x + 1) * 10")[0]["n"] == 200
@@ -422,13 +460,12 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
             b = f.read_bytes()
             assert int.from_bytes(b[-16:-8], "little") + 16 == len(b), "a built log keeps its footer only"
         c.kill_server()
-        for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
-            f.unlink()
+        drop_catalog(c, p)
         c.start_server()
         p2 = fg.project(p.name, cluster=c.address)
         assert rows(p2, query) == before
         assert rows(p2, "SELECT status FROM fg.jobs WHERE id = ?", [job.id]) == [{"status": "succeeded"}]
-        logs = catalog(c, p2).execute("SELECT count(*) FROM logs").fetchone()[0]
+        [(logs,)] = catalog(c, p2, "SELECT count(*) FROM logs WHERE project = ?")
         assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
     finally:
         c.close()

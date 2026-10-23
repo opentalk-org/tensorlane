@@ -205,8 +205,10 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 None => {}
             }
         }
+        // Fragments with any deleted row are rewritten, so deleted values leave the store.
         let options = CompactionOptions {
             target_rows_per_fragment: FRAGMENT_ROWS,
+            materialize_deletions_threshold: 0.0,
             ..CompactionOptions::default()
         };
         compact_files(&mut ds, options, None).await.map_err(lerr)?;

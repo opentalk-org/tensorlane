@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fg_core::{Error, Result};
@@ -20,10 +22,32 @@ pub fn now_micros() -> i64 {
 pub struct Catalog {
     pool: AnyPool,
     project: String,
+    sqlite: bool,
 }
 
 fn err(e: sqlx::Error) -> Error {
     Error::catalog(e)
+}
+
+/// Connections to a database server per process: every project's catalog in this process
+/// shares one bounded pool per URL (projects are rows, not connections).
+const SERVER_CONNECTIONS: u32 = 16;
+
+/// The pool of this process for a database server URL. Only the coordinator and node
+/// runtimes open server catalogs; each runs one tokio runtime, which the pool's connections
+/// belong to.
+fn server_pool(url: &str) -> Result<AnyPool> {
+    static POOLS: OnceLock<Mutex<HashMap<String, AnyPool>>> = OnceLock::new();
+    let mut pools = POOLS.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(p) = pools.get(url) {
+        return Ok(p.clone());
+    }
+    let pool = AnyPoolOptions::new()
+        .max_connections(SERVER_CONNECTIONS)
+        .connect_lazy(url)
+        .map_err(err)?;
+    pools.insert(url.to_string(), pool.clone());
+    Ok(pool)
 }
 
 impl Catalog {
@@ -35,12 +59,15 @@ impl Catalog {
         } else {
             url.to_string()
         };
-        let max = if url.starts_with("sqlite:") { 1 } else { 8 };
-        let pool = AnyPoolOptions::new()
-            .max_connections(max)
-            .connect(&url)
-            .await
-            .map_err(err)?;
+        let pool = if url.starts_with("sqlite:") {
+            AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .map_err(err)?
+        } else {
+            server_pool(&url)?
+        };
         if url.starts_with("sqlite:") {
             sqlx::query("PRAGMA journal_mode=WAL")
                 .execute(&pool)
@@ -57,6 +84,7 @@ impl Catalog {
         let cat = Catalog {
             pool,
             project: project.to_string(),
+            sqlite: url.starts_with("sqlite:"),
         };
         sqlx::query("INSERT INTO projects (name, store, created) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING")
             .bind(project)
@@ -70,6 +98,18 @@ impl Catalog {
 
     pub fn project(&self) -> &str {
         &self.project
+    }
+
+    /// Move SQLite's write-ahead log into the database file and empty it, so the file holds
+    /// each page once instead of every version written since the last checkpoint.
+    pub async fn checkpoint(&self) -> Result<()> {
+        if self.sqlite {
+            sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                .execute(&self.pool)
+                .await
+                .map_err(err)?;
+        }
+        Ok(())
     }
 
     /// The next number of a project-wide sequence (`commit`: the one commit sequence).
@@ -244,7 +284,7 @@ impl Catalog {
     }
 
     /// Record a registered commit log: the coordinator's log index, the only way readers
-    /// find logs (a stale node's log is never in it).
+    /// find logs. Entries written under a stale lease count as rejected; nothing applies them.
     pub async fn record_log(
         &self,
         path: &str,
@@ -869,6 +909,100 @@ fn call_row(r: &AnyRow) -> Result<CallRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `(table, column)` of every catalog table, sorted.
+    async fn columns(cat: &Catalog, sql: &'static str) -> Vec<(String, String)> {
+        let rows = sqlx::query(sql).fetch_all(&cat.pool).await.unwrap();
+        let mut out: Vec<(String, String)> = rows
+            .iter()
+            .map(|r| (r.try_get(0).unwrap(), r.try_get(1).unwrap()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// A Postgres server of its own in `dir` (initdb and pg_ctl from PATH), stopped on drop.
+    struct Postgres {
+        dir: std::path::PathBuf,
+        port: u16,
+    }
+
+    /// Run a command quietly; the server pg_ctl starts must not hold our pipes.
+    fn run(cmd: &str, args: &[&str]) -> bool {
+        std::process::Command::new(cmd)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    impl Postgres {
+        fn start(dir: &std::path::Path) -> Option<Postgres> {
+            let data = dir.join("pg");
+            let ok = run(
+                "initdb",
+                &["-D", data.to_str()?, "--auth=trust", "-U", "fg"],
+            );
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .ok()?
+                .local_addr()
+                .ok()?
+                .port();
+            let opts = format!("-h 127.0.0.1 -p {port} -k {}", dir.display());
+            let log = dir.join("pg.log");
+            let started = ok
+                && run(
+                    "pg_ctl",
+                    &[
+                        "-D",
+                        data.to_str()?,
+                        "-o",
+                        &opts,
+                        "-l",
+                        log.to_str()?,
+                        "-w",
+                        "start",
+                    ],
+                );
+            started.then(|| Postgres { dir: data, port })
+        }
+    }
+
+    impl Drop for Postgres {
+        fn drop(&mut self) {
+            run(
+                "pg_ctl",
+                &["-D", self.dir.to_str().unwrap(), "-m", "immediate", "stop"],
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_and_sqlite_migrate_to_the_same_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some(pg) = Postgres::start(dir.path()) else {
+            eprintln!("SKIPPED: no initdb/pg_ctl on PATH to start a Postgres");
+            return;
+        };
+        let url = format!("postgres://fg@127.0.0.1:{}/postgres", pg.port);
+        let on_pg = Catalog::open(&url, "p", "/s").await.unwrap();
+        let sqlite = format!("sqlite://{}", dir.path().join("c.db").display());
+        let on_sqlite = Catalog::open(&sqlite, "p", "/s").await.unwrap();
+        let pg_columns = columns(
+            &on_pg,
+            "SELECT table_name::text, column_name::text FROM information_schema.columns WHERE table_schema = 'public'",
+        )
+        .await;
+        let sqlite_columns = columns(
+            &on_sqlite,
+            "SELECT m.name, c.name FROM sqlite_master m JOIN pragma_table_info(m.name) c WHERE m.type = 'table'",
+        )
+        .await;
+        assert!(!pg_columns.is_empty());
+        assert_eq!(pg_columns, sqlite_columns);
+    }
 
     #[tokio::test]
     async fn content_version_skips_commits_of_excepted_columns() {
