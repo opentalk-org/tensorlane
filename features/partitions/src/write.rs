@@ -166,19 +166,15 @@ pub async fn apply(
     let mut version = None;
     for g in groups {
         let v = match g {
-            Write::Upsert(b) if rows_are == Rows::New => append(tables, table, b).await?,
-            Write::Upsert(b) => tables.upsert_rows(table, vec![b]).await?,
-            Write::Append(b) => append(tables, table, b).await?,
             Write::Prepared(p) => Some(tables.commit_prepared(table, *p).await?),
-            Write::Sync(b) => tables.sync_rows(table, vec![b]).await?,
-            Write::Cells(b) => {
-                tables
-                    .write_cells(table, vec![fg_tables::CellWrite { batch: b }])
-                    .await?
-            }
-            Write::Delete(p) => tables.delete(table, &p).await?,
-            Write::Replace(b) => tables.replace_rows(table, vec![b]).await?,
-            Write::Refs { runs, target } => Some(tables.write_refs(table, runs, &target).await?),
+            // Another commit to the table since this one read it: nothing was written, so
+            // it commits again on the latest version (every write here is idempotent).
+            g => loop {
+                match commit(tables, table, &g, rows_are).await {
+                    Err(e) if fg_tables::is_stale(&e) => continue,
+                    r => break r?,
+                }
+            },
         };
         if v.is_some() {
             version = v;
@@ -189,6 +185,27 @@ pub async fn apply(
         rows,
         columns,
     })
+}
+
+/// Commit one write that is not prepared.
+async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Result<Option<u64>> {
+    match w {
+        Write::Upsert(b) if rows_are == Rows::New => append(tables, table, b.clone()).await,
+        Write::Upsert(b) => tables.upsert_rows(table, vec![b.clone()]).await,
+        Write::Append(b) => append(tables, table, b.clone()).await,
+        Write::Sync(b) => tables.sync_rows(table, vec![b.clone()]).await,
+        Write::Cells(b) => {
+            tables
+                .write_cells(table, vec![fg_tables::CellWrite { batch: b.clone() }])
+                .await
+        }
+        Write::Delete(p) => tables.delete(table, p).await,
+        Write::Replace(b) => tables.replace_rows(table, vec![b.clone()]).await,
+        Write::Refs { runs, target } => {
+            Ok(Some(tables.write_refs(table, runs.clone(), target).await?))
+        }
+        Write::Prepared(_) => unreachable!("prepared writes commit once"),
+    }
 }
 
 /// Consecutive writes of one kind and schema joined, and cells of rows an earlier write
