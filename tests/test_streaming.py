@@ -249,7 +249,6 @@ def test_results_do_not_depend_on_draws_of_other_ops(p):
     u["j"] = jitter_op(u.x)
 
     def run():
-        # One op per job: ops running at the same time in one process share its generators.
         for target, op in ((samples, sample_op), (u.j, jitter_op)):
             job = p.run(target, refresh=[op]).wait()
             assert job.status == "succeeded", job._error
@@ -268,6 +267,42 @@ def test_results_do_not_depend_on_draws_of_other_ops(p):
     assert len({r["r"] for r in first[0]}) == 6, "each draw within a call differs"
     # Seeding costs a per-row op nothing unless its code reaches `random` or a package.
     assert jitter_op._draws and fg.op(draw)._draws and not fg.op(size)._draws
+
+
+def slow_draw(x: int) -> float:
+    import random
+    import time
+
+    a = random.random()
+    time.sleep(0.002)
+    return x + a + random.random()
+
+
+def other_draws(x: int) -> float:
+    import random
+    import time
+
+    s = 0.0
+    for _ in range(5):
+        s += random.random()
+        time.sleep(0.001)
+    return s
+
+
+def test_per_row_ops_drawing_at_the_same_time_keep_their_results(p):
+    t = numbered(p, "t", 20)
+    a, b = fg.op(slow_draw), fg.op(other_draws)
+    t["a"], t["b"] = a(t.x), b(t.x)
+
+    def run(*targets):
+        job = p.run(*targets, refresh=[a, b][: len(targets)]).wait()
+        assert job.status == "succeeded", job._error
+        assert progress(job)["slow_draw"]["done"] == 20
+        return [r["a"] for r in rows(p, "SELECT a FROM t ORDER BY _pos")]
+
+    alone = run(t.a)
+    for i in range(20):
+        assert run(t.a, t.b) == alone, f"run {i}"
 
 
 def test_value_arguments_live_and_committed(p, tmp_path):

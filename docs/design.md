@@ -706,8 +706,10 @@ NumPy's global generator and torch's default generators from that call's or cell
 (NumPy and torch also when the call imports them). Seeding costs about 5 µs per row
 (`benches/row_cost.py`); other per-row ops skip it. So a
 rerun draws the same numbers, whatever else ran in the process before. A batched op
-(`fg.Batch`) is seeded once per batch, from its first row. Ops running at the same time
-in one process (test mode runs every op in the client process) share these generators.
+(`fg.Batch`) is seeded once per batch, from its first row. Test mode runs every op in the
+client process: there, requests of per-row and 1→N ops that seed take turns, one at a
+time. Streaming calls running at the same time in test mode still share the generators,
+so their draws can depend on each other.
 
 **Controlling what is stored:**
 

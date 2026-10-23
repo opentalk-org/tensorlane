@@ -313,6 +313,11 @@ class _SeedOnImport(importlib.abc.MetaPathFinder):
         return spec
 
 
+# Test mode: requests of ops that may draw random numbers take turns, so each call's seed
+# holds on the process-wide generators while it runs.
+_DRAWS = threading.RLock()
+
+
 def _seeds(batch: pa.RecordBatch, draws: bool) -> tuple[pa.RecordBatch, list[int | None]]:
     """`batch` without its `SEED` column, and each row's seed: None when the op reaches no
     code that may draw random numbers (`Reached.draws`), so it pays nothing."""
@@ -440,8 +445,13 @@ class InProcessWorker:
             return self._call_rows(job, node_id, reader, feed)
         with self.lock:
             slots = self.slots.setdefault(op, _Slots(self.processes(op)))
-        with slots:
+        with slots, self._drawing(node_id):
             return self._call_rows(job, node_id, reader, feed)
+
+    def _drawing(self, node_id: str) -> contextlib.AbstractContextManager[Any]:
+        if self.processes is not None and self._node(node_id).op._draws:
+            return _DRAWS
+        return contextlib.nullcontext()
 
     def _call_rows(self, job: str, node_id: str, reader: pa.RecordBatchReader, feed: Any):
         node = self._node(node_id)
@@ -594,6 +604,10 @@ class InProcessWorker:
         return codec.encode_records(records, self._put_blob, first, hints)
 
     def call_expand(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
+        with self._drawing(node_id):
+            return self._call_expand(node_id, reader, feed)
+
+    def _call_expand(self, node_id: str, reader: pa.RecordBatchReader, feed: Any):
         node = self._node(node_id)
         batches = reader.read_all().combine_chunks().to_batches()
         rows = batches[0] if batches else None
