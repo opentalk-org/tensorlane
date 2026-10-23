@@ -15,11 +15,11 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   | Command | Token | Allows |
   | --- | --- | --- |
   | `fg token create --project P` | project | a client of P: define, run, query |
-  | `fg token create --node --project P --hosts H` | node | a node runtime for P only, with host labels H |
+  | `fg token create --node --project P --hosts H` | node | a node runtime for P only, with host labels H; a worker of P started by hand (`fg worker --connect fg://`) |
   | `fg token create --node --hosts H [--policy F]` | operator node | a node runtime for every project, labels H, within policy F |
 
 - Clients read `FG_TOKEN`, else `token` in `~/.fieldgraph/credentials` (JSON, with the
-  cluster CA as `ca`). Nodes read `FG_TOKEN`.
+  cluster CA as `ca`). Nodes and `fg worker` read `FG_TOKEN`.
 - `fg token create` and `fg store set` run on the coordinator's machine. They write
   `$FG_STATE_DIR/auth.json` (mode 0600), which `fg server` reads at every check. The file
   holds BLAKE3 hashes of token secrets, never the secrets.
@@ -34,6 +34,10 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
 - A node's data port requires a certificate from the cluster CA (mutual TLS). It asks the
   coordinator which projects the node behind that certificate serves and refuses batches of
   other projects' jobs.
+- A worker started by hand on another machine (`fg worker NAME --connect fg://host:port`)
+  authenticates like a node: it gets a certificate for its node token from the
+  coordinator, then dials the node's data port with it. The node takes it only for a
+  project that token serves. A project token gets no certificate.
 
 ## The project boundary
 

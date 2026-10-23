@@ -1,6 +1,8 @@
 //! A worker process's connection to its node runtime (`python -m fieldgraph.workers`):
 //! FGP over the shared-memory arena or the Unix socket. Bodies arrive as Arrow arrays that
 //! point into the arena and reach pyarrow through the C stream interface, without copies.
+//! A worker started by hand on another machine connects to the node's data port over TCP
+//! with mutual TLS; blobs and values then travel as bytes, kept in a local cache.
 
 use std::sync::{Arc, Mutex};
 
@@ -28,19 +30,32 @@ pub struct WorkerLink {
 
 #[pymethods]
 impl WorkerLink {
-    /// Connect to the node runtime at `socket` (a Unix socket path) as a process of
-    /// `worker` in `project`.
+    /// Connect to the node runtime at `address` (a Unix socket path, or `fg://host:port`
+    /// with `identity`: JSON with the worker's `cert`, `key` and the cluster `ca`) as a
+    /// process of `worker` in `project`.
     #[new]
-    #[pyo3(signature = (socket, project, worker, token, host, ops))]
+    #[pyo3(signature = (address, project, worker, token, host, ops, identity=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
-        socket: String,
+        address: String,
         project: String,
         worker: String,
         token: Option<String>,
         host: String,
         ops: Vec<String>,
+        identity: Option<String>,
     ) -> PyResult<WorkerLink> {
+        let (address, tls) = match identity {
+            None => (Address::Unix(address.into()), None),
+            Some(id) => {
+                let v: Value = serde_json::from_str(&id).map_err(|e| to_py(Error::protocol(e)))?;
+                let ca = v["ca"].as_str().unwrap_or_default();
+                let id = fg_jobs::identity_from(&v).map_err(to_py)?;
+                let tls = fg_transport::tls::client_config(ca, Some(&id)).map_err(to_py)?;
+                (Address::parse(&address).map_err(to_py)?, Some(tls))
+            }
+        };
         let rt = new_tokio()?;
         let hello = Message::Hello {
             process: std::process::id().to_string(),
@@ -61,7 +76,7 @@ impl WorkerLink {
         let (peer, frames) = py
             .detach(|| {
                 rt.block_on(async {
-                    let (conn, h) = dial(&Address::Unix(socket.into()), hello, None).await?;
+                    let (conn, h) = dial(&address, hello, tls).await?;
                     let (peer, mut incoming) = Peer::start(conn, h);
                     let (tx, rx) = mpsc::channel(64);
                     let running = running.clone();
@@ -142,12 +157,43 @@ impl WorkerLink {
         fg_transport::body_bytes()
     }
 
-    /// A control call to the node (`put_blob`, `secret`); returns the reply value as JSON.
+    /// A control call to the node (`put_blob`, `secret`, `value`); returns the reply value
+    /// as JSON. Over TCP, `put_blob` sends the file's bytes, and a `value` reply's bytes
+    /// land in the local cache, whose path replaces the node's.
     fn request(&self, py: Python<'_>, method: String, args: String) -> PyResult<String> {
         let args: Value = serde_json::from_str(&args).map_err(|e| to_py(Error::protocol(e)))?;
         let peer = self.peer.clone();
+        let remote = peer.kind == fg_transport::TransportKind::Tcp;
         let v = py
-            .detach(|| self.rt.block_on(peer.call(&method, args)))
+            .detach(|| {
+                self.rt.block_on(async move {
+                    if !remote {
+                        return peer.call(&method, args).await;
+                    }
+                    let body = match method.as_str() {
+                        "put_blob" => {
+                            let path = args["path"].as_str().unwrap_or_default();
+                            Some(fg_jobs::bytes_batch(&tokio::fs::read(path).await?))
+                        }
+                        _ => None,
+                    };
+                    let f = peer.call_frame(&method, args, body).await?;
+                    let Message::Reply { value, .. } = f.message else {
+                        return Err(Error::Protocol(format!(
+                            "{method}: got {}",
+                            f.message.name()
+                        )));
+                    };
+                    match f.body {
+                        Some(b) => {
+                            let bytes = fg_jobs::batch_bytes(Some(&b))?;
+                            let name = blake3::hash(&bytes).to_hex().to_string();
+                            Ok(Value::String(cache_file(&name, &bytes)?))
+                        }
+                        None => Ok(value),
+                    }
+                })
+            })
             .map_err(to_py)?;
         Ok(v.to_string())
     }
@@ -163,8 +209,12 @@ impl WorkerLink {
                     offset: 0,
                     len: None,
                 };
-                match peer.request(Frame::new(msg)).await?.message {
+                let f = peer.request(Frame::new(msg)).await?;
+                match f.message {
                     Message::Blob { path: Some(p), .. } => Ok(p),
+                    Message::Blob { path: None, .. } => {
+                        cache_file(&hash, &fg_jobs::batch_bytes(f.body.as_ref())?)
+                    }
                     other => Err(Error::Protocol(format!(
                         "Fetch of {hash}: got {}",
                         other.name()
@@ -218,4 +268,23 @@ impl WorkerLink {
     fn running(&self, job: Option<String>) {
         *self.running.lock().unwrap() = job;
     }
+}
+
+/// `bytes` as file `name` of this machine's worker cache (blobs and values a node sent over
+/// TCP); a file already there is kept.
+fn cache_file(name: &str, bytes: &[u8]) -> fg_core::Result<String> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::Path::new(&std::env::var("HOME").unwrap_or_default()).join(".cache")
+        });
+    let dir = base.join("fieldgraph/worker-blobs");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    if !path.exists() {
+        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path.display().to_string())
 }

@@ -47,7 +47,8 @@ enum Command {
         #[arg(long)]
         memory: Option<String>,
     },
-    /// Start one worker process by hand.
+    /// Start one worker process by hand: `--connect fg://host:port` (a node's data port,
+    /// with `FG_CLUSTER`, `FG_TOKEN` and `FG_CA`) or `unix:///…/node.sock`.
     Worker {
         name: String,
         #[arg(long)]
@@ -170,7 +171,16 @@ fn state_dir() -> PathBuf {
 
 /// A client connection to the cluster at `address`, for `project` (else `FG_PROJECT`).
 async fn cluster_client(address: &str, project: Option<String>) -> Result<Arc<fg_transport::Peer>> {
-    let project = project_name(project)?;
+    coordinator(address, "client", project_name(project)?).await
+}
+
+/// A connection to the coordinator at `address` in `role`, with `FG_TOKEN` (else the
+/// token in `~/.fieldgraph/credentials`).
+async fn coordinator(
+    address: &str,
+    role: &str,
+    project: String,
+) -> Result<Arc<fg_transport::Peer>> {
     let token = std::env::var("FG_TOKEN").ok().or_else(|| {
         let creds = std::fs::read(home().join(".fieldgraph/credentials")).ok()?;
         let v: serde_json::Value = serde_json::from_slice(&creds).ok()?;
@@ -178,7 +188,7 @@ async fn cluster_client(address: &str, project: Option<String>) -> Result<Arc<fg
     });
     let hello = fg_protocol::Message::Hello {
         process: std::process::id().to_string(),
-        role: "client".into(),
+        role: role.into(),
         project,
         worker: None,
         ops: vec![],
@@ -373,22 +383,34 @@ async fn node(
     Ok(())
 }
 
-/// `fg worker NAME --connect unix:///…/node.sock`: one worker process of `NAME` for the
-/// project `FG_PROJECT`, started by hand. It adds a process to that worker on the node
-/// runtime it connects to (the runtime's own `count` processes keep running).
-fn worker(name: String, connect: String) -> Result<()> {
-    let path = connect.strip_prefix("unix://").context(
-        "fg worker connects to its node runtime's socket: --connect unix:///path/node.sock",
-    )?;
+/// `fg worker NAME --connect fg://host:port`: one worker process of `NAME` for the project
+/// `FG_PROJECT`, started by hand. It adds a process to that worker on the node runtime it
+/// connects to (the runtime's own `count` processes keep running). `fg://host:port` is the
+/// node's data port, on this machine or another: the worker presents a certificate the
+/// coordinator `FG_CLUSTER` issues once to its node token `FG_TOKEN` (mutual TLS, with
+/// the cluster CA `FG_CA`). `unix:///…/node.sock` is the node's socket on this machine.
+async fn worker(name: String, connect: String) -> Result<()> {
     let project = std::env::var("FG_PROJECT").context("set FG_PROJECT to the worker's project")?;
     let python = env_or("FG_PYTHON", "python3");
-    let err = std::os::unix::process::CommandExt::exec(
-        std::process::Command::new(&python)
-            .args(["-m", "fieldgraph.workers"])
-            .env("FG_NODE_SOCKET", path)
-            .env("FG_WORKER_NAME", &name)
-            .env("FG_PROJECT", project),
-    );
+    let mut cmd = std::process::Command::new(&python);
+    cmd.args(["-m", "fieldgraph.workers"])
+        .env("FG_WORKER_NAME", &name)
+        .env("FG_PROJECT", &project);
+    if let Some(path) = connect.strip_prefix("unix://") {
+        cmd.env("FG_NODE_SOCKET", path);
+    } else {
+        fg_transport::Address::parse(&connect)?;
+        let cluster = std::env::var("FG_CLUSTER")
+            .context("set FG_CLUSTER to the coordinator, which issues the worker's certificate")?;
+        let mut identity = coordinator(&cluster, "worker", project)
+            .await?
+            .call("worker_cert", serde_json::json!({"worker": name}))
+            .await?;
+        identity["ca"] = cluster_ca()?.into();
+        cmd.env("FG_NODE_ADDRESS", &connect)
+            .env("FG_WORKER_IDENTITY", identity.to_string());
+    }
+    let err = std::os::unix::process::CommandExt::exec(&mut cmd);
     bail!("starting {python}: {err}")
 }
 
@@ -479,7 +501,7 @@ async fn main() -> Result<()> {
             policy,
             memory,
         } => node(connect, runtime, policy, memory).await?,
-        Command::Worker { name, connect } => worker(name, connect)?,
+        Command::Worker { name, connect } => worker(name, connect).await?,
         Command::Token {
             action:
                 TokenAction::Create {

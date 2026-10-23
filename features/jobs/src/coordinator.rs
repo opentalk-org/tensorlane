@@ -427,7 +427,9 @@ impl Coordinator {
                         None if *store => {
                             // The coordinator may not reach the external store.
                             let pin = match fg_sql::current_snapshot(&table).await {
-                                Ok(s) => format!("its current snapshot is {s}; add FOR VERSION AS OF {s}"),
+                                Ok(s) => format!(
+                                    "its current snapshot is {s}; add FOR VERSION AS OF {s}"
+                                ),
                                 Err(_) => "add FOR VERSION AS OF <snapshot>".into(),
                             };
                             return Err(Error::Planning(format!(

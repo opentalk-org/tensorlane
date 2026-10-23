@@ -205,6 +205,59 @@ def test_node_certificates_are_bound_to_their_token(cluster, monkeypatch, tmp_pa
     assert peers
 
 
+STAMP = """
+    import os
+    from pathlib import Path
+
+    def stamp(f: Path) -> Path:
+        out = Path(os.environ.get("TMPDIR", "/tmp")) / f"fg-stamp-{os.getpid()}-{f.name}"
+        out.write_text(f.read_text() + f" by {os.getpid()}")
+        return out
+"""
+
+
+def test_a_worker_started_by_hand_connects_over_tcp_with_a_node_token(cluster, monkeypatch, tmp_path):
+    node_tok = token(cluster, "--node", "--project", "pp", "--hosts", "cpu")
+    node = cluster.node("h1", [], FG_TOKEN=node_tok)
+    data_port = node.line("fg node ").split("peers to ")[1].split(",")[0]
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "stampops.py", STAMP).parent, "stampops")
+    stamp = fg.op(m.stamp)
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
+    p.worker("w", ops=[stamp])
+    env = {
+        "FG_PROJECT": "pp",
+        "FG_CLUSTER": cluster.address,
+        "FG_CA": cluster.ca,
+        "PYTHONPATH": os.pathsep.join(sys.path),
+    }
+    argv = [str(FG), "worker", "w", "--connect", data_port]
+
+    # A project token is no worker's credential: the coordinator issues no certificate.
+    refused = cluster._start(argv, {**env, "FG_TOKEN": token(cluster, "--project", "pp")})
+    wait_for(lambda: refused.p.poll() is not None, 60, "the worker with a project token to exit")
+    assert refused.p.returncode != 0 and any("cannot connect as a worker" in ln for ln in refused.lines)
+
+    hand = cluster._start(argv, {**env, "FG_TOKEN": node_tok})
+    wait_for(
+        lambda: rows(p, f"SELECT transport FROM fg.workers WHERE process = '{hand.p.pid}' AND alive"),
+        what="the hand-started worker to connect",
+    )
+    assert rows(p, f"SELECT transport FROM fg.workers WHERE process = '{hand.p.pid}'")[0]["transport"] == "tcp"
+    files = tmp_path / "in"
+    files.mkdir()
+    for i in range(400):
+        (files / f"{i}.txt").write_text(f"row {i}")
+    t = p.table("docs", [{"id": str(i), "f": files / f"{i}.txt"} for i in range(400)])
+    t["s"] = stamp(t.f)
+    assert p.run(t.s).wait(180).status == "succeeded"
+    by = {}
+    for r in rows(p, "SELECT id, s FROM docs"):
+        text = pathlib.Path(p.get(r["s"])).read_text()
+        assert text.startswith(f"row {r['id']} by ")
+        by.setdefault(int(text.rsplit(" ", 1)[1]), 0)
+    assert hand.p.pid in by, "the hand-started worker read and wrote blobs over TCP"
+
+
 LIB = """
     import os
     import pathlib

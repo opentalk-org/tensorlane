@@ -29,8 +29,10 @@ reaches a worker, and what the deployment modes do. The semantics are in
             └────────────────────┘                     └────────────────────┘
 ```
 
-- Workers connect only to their node runtime's Unix socket. They never connect to the
-  coordinator; blobs, secrets and log lines go through the node.
+- Workers connect only to their node runtime: its Unix socket, or, started by hand on
+  another machine, its data port. Blobs, secrets and log lines go through the node. The
+  only call a worker makes to the coordinator is the certificate request of `fg worker
+  --connect fg://`.
 - A job runs on one node runtime, its home node. Batches for ops whose workers are placed
   on other machines go to that machine's node runtime, which relays them to its workers.
 
@@ -52,7 +54,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_CATALOG` | `fg server`, `fg gc`, `fg sql` | Postgres URL of the catalog | SQLite in each project's store |
 | `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`) | `~/.fieldgraph/server` |
 | `FG_CA` | client, `fg node` | The cluster CA (PEM file) | `~/.fieldgraph/ca.pem` |
-| `FG_TOKEN` | client, `fg node` | Credentials | `~/.fieldgraph/credentials` |
+| `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker --connect fg://`: a node token) | `~/.fieldgraph/credentials` |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
 | `FG_HOST_LABELS` | `fg node` | Comma-separated labels `hosts=` matches | none |
 | `FG_NODE_LISTEN` | `fg node` | Data port for peer nodes; peers dial its IP, or the machine's host name when it binds `0.0.0.0` | `0.0.0.0:0` |
@@ -68,6 +70,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_DOCKER_SOCKET` | `fg node --runtime docker` | Docker Engine API socket | `/var/run/docker.sock` |
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command | none |
+| `FG_CLUSTER` | `fg worker --connect fg://`, `fg sql`, `fg diagram` | The coordinator | none |
 
 ## Placement
 
@@ -101,9 +104,17 @@ At `p.run` the coordinator places every worker definition before it records the 
   process outlives jobs: the next job of the project sends it `Assign` and reuses it.
   When a project has had no job on the node for `FG_WORKER_IDLE_MS`, its processes stop.
 - A process that exits while still wanted is started again, after 0.1 s doubling to 5 s.
-- `fg worker NAME --connect unix://<node dir>/node.sock` starts one more process of
-  `NAME` by hand. It adds to the `count` processes the node runtime starts; it is not
-  restarted.
+- `fg worker NAME --connect fg://host:port` starts one more process of `NAME` by hand.
+  It adds to the `count` processes the node runtime starts; it is not restarted.
+  - `fg://host:port` is a node's data port (the `peers to` address `fg node` prints), on
+    this machine or another. The process gets a certificate from the coordinator
+    `FG_CLUSTER` for its node token `FG_TOKEN`, once at start, as `fg node` does when it
+    joins. Then it dials the data port with mutual TLS (cluster CA `FG_CA`); the node
+    takes it if the token serves `FG_PROJECT`.
+  - Over TCP the node sends blobs and `Value`s as bytes, which the process keeps in
+    `~/.cache/fieldgraph/worker-blobs`, and it sends the files it returns as bytes.
+  - `unix://<node dir>/node.sock` connects to the node's socket on its own machine,
+    without credentials.
 - In `process` mode each worker runs in its own cgroup (`systemd-run --user --scope` with
   `CPUQuota` and `MemoryMax` from `cpu=` and `memory=`), inside the node's slice
   `fg-node-<pid>.slice`, whose `MemoryMax` is the node limit. A machine that gives the user

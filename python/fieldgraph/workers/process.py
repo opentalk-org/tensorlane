@@ -280,13 +280,17 @@ def main() -> None:
     capture_fds()
     worker_name = os.environ.get("FG_WORKER_NAME", "default")
     host = os.environ.get("FG_HOST_ID") or socket.gethostname()
+    # A worker started by hand on another machine (`fg worker --connect fg://`) dials the
+    # node's data port with its certificate; one the node starts, its Unix socket.
+    identity = os.environ.pop("FG_WORKER_IDENTITY", None)
     link = _native.WorkerLink(
-        os.environ["FG_NODE_SOCKET"],
+        os.environ["FG_NODE_ADDRESS"] if identity else os.environ["FG_NODE_SOCKET"],
         os.environ["FG_PROJECT"],
         worker_name,
         os.environ.get("FG_WORKER_TOKEN"),
         host,
         [],
+        identity,
     )
     services = _NodeServices(link)
     worker = InProcessWorker(services)  # type: ignore[arg-type]

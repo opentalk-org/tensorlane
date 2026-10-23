@@ -748,6 +748,9 @@ impl Server {
                         .node_call(&access, &method, &frame.message_args())
                         .await
                         .map(|v| Some((v, None))),
+                    "worker" if method == "worker_cert" => me
+                        .worker_cert(&access, &frame.message_args())
+                        .map(|v| Some((v, None))),
                     other => Err(Error::PermissionDenied(format!(
                         "role {other:?} may not call the coordinator"
                     ))),
@@ -769,6 +772,25 @@ impl Server {
     }
 
     // ── nodes ───────────────────────────────────────────────────────────────
+
+    /// A worker started by hand on another machine (`fg worker --connect fg://`) gets the
+    /// certificate it presents to a node's data port, bound to its node token: the only
+    /// call a worker makes to the coordinator.
+    fn worker_cert(&self, access: &Access, args: &Value) -> Result<Value> {
+        let name = arg_str(args, "worker")?;
+        let identity = self
+            .authority
+            .issue(&format!("worker-{name}"), &local_names(&[]))?;
+        if let Some(token) = access.token_id() {
+            self.registry
+                .bind_cert(&cert_der(&identity.cert_pem)?, token)?;
+        }
+        Ok(json!({
+            "cert": identity.cert_pem,
+            "key": identity.key_pem,
+            "ca": self.authority.cert_pem,
+        }))
+    }
 
     async fn join(&self, peer: &Arc<Peer>, args: &Value, access: &Access) -> Result<Value> {
         let j: Join = parse(args)?;
@@ -1695,8 +1717,8 @@ impl Server {
                 Ok(json!(host.store.dataset_options().await?))
             }
             "check_peer" => {
-                // A node's data port asks which projects the node behind a certificate
-                // serves (`"*"`: every project).
+                // A node's data port asks which projects the node (or hand-started worker)
+                // behind a certificate serves (`"*"`: every project).
                 let der = arg_str(args, "cert")?;
                 let der: Vec<u8> = (0..der.len())
                     .step_by(2)
@@ -1707,20 +1729,12 @@ impl Server {
                 Ok(match self.registry.cert_token(&der)? {
                     _ if open => json!({"projects": "*"}),
                     None => json!({"projects": null}),
-                    Some(token) => {
-                        let nodes = self.nodes.lock().unwrap();
-                        let grant = nodes
-                            .values()
-                            .find(|n| n.access.token_id() == Some(token.as_str()))
-                            .map(|n| n.access.clone());
-                        match grant {
-                            Some(Access::Token {
-                                grant: Grant::Node { project, .. },
-                                ..
-                            }) => json!({"projects": project.unwrap_or_else(|| "*".into())}),
-                            _ => json!({"projects": null}),
+                    Some(token) => match self.registry.grant(&token)? {
+                        Some(Grant::Node { project, .. }) => {
+                            json!({"projects": project.unwrap_or_else(|| "*".into())})
                         }
-                    }
+                        _ => json!({"projects": null}),
+                    },
                 })
             }
             other => Err(Error::Protocol(format!("unknown node call {other:?}"))),

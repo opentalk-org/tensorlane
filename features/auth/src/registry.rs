@@ -59,7 +59,8 @@ impl Access {
         }
     }
 
-    /// Whether it may connect in `role` ("client" or "node").
+    /// Whether it may connect in `role` ("client", "node", or "worker": a hand-started
+    /// worker holds a node token).
     pub fn check_role(&self, role: &str) -> Result<()> {
         let ok = matches!(
             (self, role),
@@ -76,7 +77,7 @@ impl Access {
                         grant: Grant::Node { .. },
                         ..
                     },
-                    "node"
+                    "node" | "worker"
                 )
         );
         if ok {
@@ -228,6 +229,11 @@ impl Registry {
             s.certs.insert(fp, token_id.to_string());
             Ok(())
         })
+    }
+
+    /// The grant of the token with id `token_id`.
+    pub fn grant(&self, token_id: &str) -> Result<Option<Grant>> {
+        Ok(self.read()?.tokens.get(token_id).map(|t| t.grant.clone()))
     }
 
     /// The token a node certificate was issued to.

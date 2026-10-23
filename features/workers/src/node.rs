@@ -419,7 +419,8 @@ impl NodeHost {
             opts,
         });
 
-        // Workers dial the Unix socket; peers dial the data port.
+        // Workers dial the Unix socket; peers, and workers started by hand on other
+        // machines, dial the data port.
         let me = node.clone();
         Listener::unix(socket)?.serve(hello(&node.opts, "node", None), move |c, h| {
             let me = me.clone();
@@ -1478,6 +1479,9 @@ impl NodeHost {
             }),
         );
         let transport = peer.kind.as_str();
+        // A worker on another machine (`fg worker --connect fg://`) cannot open the node's
+        // files: blobs and values travel as bytes both ways.
+        let remote = peer.kind == fg_transport::TransportKind::Tcp;
         proc.assigned.lock().unwrap().clear();
         *proc.peer.lock().unwrap() = Some(peer.clone());
         self.report_worker(&proc, transport, WorkerStatus::Running, None)
@@ -1509,11 +1513,36 @@ impl NodeHost {
                         .await;
                 });
             } else if let Message::Request { seq, method, args } = &frame.message {
-                let r = self.worker_request(&proc, method, args).await;
-                let _ = peer.reply(*seq, r).await;
+                let r = match remote {
+                    false => self
+                        .worker_request(&proc, method, args)
+                        .await
+                        .map(|v| (v, None)),
+                    true => {
+                        self.remote_worker_request(&proc, method, args, frame.body.as_ref())
+                            .await
+                    }
+                };
+                let _ = peer.reply_frame(*seq, r).await;
             } else if let Message::Fetch { seq, hash, .. } = &frame.message {
                 let r = self.fetch_for_worker(&proc, hash).await;
                 let reply = match r {
+                    Ok(path) if remote => match tokio::fs::read(&path).await {
+                        Ok(bytes) => Frame::with_body(
+                            Message::Blob {
+                                seq: *seq,
+                                hash: hash.clone(),
+                                offset: 0,
+                                path: None,
+                            },
+                            fg_jobs::bytes_batch(&bytes),
+                        ),
+                        Err(e) => Frame::new(Message::Error {
+                            seq: *seq,
+                            kind: "Storage".into(),
+                            message: format!("blob {hash}: {e}"),
+                        }),
+                    },
                     Ok(path) => Frame::new(Message::Blob {
                         seq: *seq,
                         hash: hash.clone(),
@@ -1617,6 +1646,44 @@ impl NodeHost {
                 Some((p.node.clone(), p.addr.clone()?))
             })
             .collect()
+    }
+
+    /// `worker_request` for a worker on another machine: `put_blob` carries the file's
+    /// bytes, and a `value` reply carries the value's bytes (its path is the node's).
+    async fn remote_worker_request(
+        &self,
+        proc: &Proc,
+        method: &str,
+        args: &Value,
+        body: Option<&arrow_array::RecordBatch>,
+    ) -> Result<(Value, Option<arrow_array::RecordBatch>)> {
+        match method {
+            "put_blob" => {
+                let bytes = fg_jobs::batch_bytes(body)?;
+                let dir = self.opts.run_dir.join("uploads");
+                std::fs::create_dir_all(&dir)?;
+                let tmp = dir.join(fg_core::new_call_id());
+                tokio::fs::write(&tmp, &bytes).await?;
+                let pn = self.project_of(&proc.project).await;
+                let hashed = match pn {
+                    Ok(pn) => pn.store.blobs().put_file_later(&tmp).await,
+                    Err(e) => Err(e),
+                };
+                let _ = std::fs::remove_file(&tmp);
+                Ok((json!(hashed?), None))
+            }
+            "value" => {
+                let v = self.worker_request(proc, method, args).await?;
+                match v.as_str() {
+                    Some(path) => {
+                        let bytes = tokio::fs::read(path).await?;
+                        Ok((v.clone(), Some(fg_jobs::bytes_batch(&bytes))))
+                    }
+                    None => Ok((v, None)),
+                }
+            }
+            _ => Ok((self.worker_request(proc, method, args).await?, None)),
+        }
     }
 
     async fn worker_request(&self, proc: &Proc, method: &str, args: &Value) -> Result<Value> {
@@ -1725,6 +1792,15 @@ impl NodeHost {
             tracing::warn!("peer {from}: its certificate belongs to no node token; closing");
             return;
         };
+        if let Message::Hello { role, project, .. } = &h
+            && role == "worker"
+        {
+            if serves == "*" || &serves == project {
+                return self.worker_connection(conn, h).await;
+            }
+            tracing::warn!("worker {from}: its token does not serve project {project}; closing");
+            return;
+        }
         let (peer, mut incoming) = Peer::start(conn, h);
         while let Some(frame) = incoming.recv().await {
             let me = self.clone();
