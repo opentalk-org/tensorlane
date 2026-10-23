@@ -7,17 +7,20 @@ use serde::{Deserialize, Serialize};
 /// What a host accepts (`fg node --policy FILE`, `fg token create --node --policy FILE`):
 ///
 /// ```json
-/// {"ops": {"train": ["<op key>"], "decode": []}, "envs": [null, "envs/hf"]}
+/// {"ops": {"train": ["<op key>"], "decode": []}, "envs": [null, "envs/hf"], "variables": ["HF_TOKEN"]}
 /// ```
 ///
 /// `ops` maps op names to the op keys accepted for them; an empty list accepts any version
 /// of that op. `envs` lists the `p.worker(env=...)` values accepted; `null` is `env=None`.
+/// `variables` names the variables of the node's environment its workers get.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {
     pub ops: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     pub envs: BTreeSet<Option<String>>,
+    #[serde(default)]
+    pub variables: BTreeSet<String>,
 }
 
 impl Policy {

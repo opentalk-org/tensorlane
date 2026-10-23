@@ -219,6 +219,9 @@ LIB = """
 
     def fetch(x: int) -> int:
         return x * 10
+
+    def env_of(x: int) -> str:
+        return ",".join(os.environ.get(k, "-") for k in ("LISTED_VAR", "UNLISTED_VAR"))
 """
 
 
@@ -279,6 +282,33 @@ def test_host_policies_decide_where_steps_run(cluster, monkeypatch, tmp_path):
     got = rows(p, "SELECT d, tr FROM rows")
     assert {r["d"] for r in got} == {"cpu"}
     assert {r["tr"] for r in got} == {"hostlib:trainer"}, "train ran the client's code, not the host's"
+
+
+def test_a_policy_host_gives_its_workers_only_the_variables_it_lists(cluster, monkeypatch, tmp_path):
+    lib, _ = policy_cluster(cluster, tmp_path, monkeypatch)
+    policy = write(
+        tmp_path / "vars.json",
+        json.dumps({"ops": {"env_of": []}, "envs": [None], "variables": ["LISTED_VAR"]}),
+    )
+    node = cluster._start(
+        [str(FG), "node", "--connect", cluster.address, "--policy", str(policy)],
+        {
+            "FG_HOST_ID": "trainer",
+            "FG_HOST_LABELS": "trainer",
+            "FG_NODE_DIR": str(tmp_path / f"node-trainer-{uuid.uuid4().hex[:6]}"),
+            "PYTHONPATH": str(tmp_path / "hostlib"),
+            "LISTED_VAR": "listed",
+            "UNLISTED_VAR": "unlisted",
+        },
+    )
+    node.line("fg node ")
+    p = client(cluster, monkeypatch, "pv", None)
+    env_of = fg.op(lib.env_of)
+    t = p.table("rows", [{"id": "a", "x": 1}])
+    t["e"] = env_of(t.x)
+    p.worker("w", ops=[env_of], hosts="trainer")
+    assert p.run(t.e).wait(120).status == "succeeded"
+    assert rows(p, "SELECT e FROM rows")[0]["e"] == "listed,-"
 
 
 def test_a_policy_host_says_why_it_refuses_an_op_shipped_by_value(cluster, monkeypatch, tmp_path):

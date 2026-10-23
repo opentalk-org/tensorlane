@@ -1240,10 +1240,15 @@ impl NodeHost {
                 }
                 let mut cmd = tokio::process::Command::new(&argv[0]);
                 // A worker sees the node's environment (`fg.secret` reads it there), less the
-                // node's own `FG_*` settings and credentials.
+                // node's own `FG_*` settings and credentials; on a policy host, only the
+                // variables the policy names.
+                let policy = self.opts.policy.as_ref();
                 cmd.args(&argv[1..])
                     .env_clear()
-                    .envs(std::env::vars().filter(|(k, _)| !k.starts_with("FG_")))
+                    .envs(std::env::vars().filter(|(k, _)| match policy {
+                        Some(p) => p.variables.contains(k),
+                        None => !k.starts_with("FG_"),
+                    }))
                     .envs(&l.env)
                     .current_dir(&self.opts.run_dir)
                     .kill_on_drop(true);

@@ -9,7 +9,8 @@ How `fg.secret("NAME")` values are stored and resolved (design §3.2). The code 
   recorded in `fg.errors` with the secret's name.
 - **Worker environment.** A `process`-mode worker gets the environment of its `fg node`
   without the node's `FG_*` variables (its token, catalog and settings), plus the
-  variables the node sets for it. `docker` and `k3s` workers get only the variables the node
+  variables the node sets for it. On a host with a policy it gets only the variables the
+  policy names ([auth.md](auth.md#host-policies)). `docker` and `k3s` workers get only the variables the node
   sets; their secrets come from `fg secret set`.
 - **Keys and history.** Only the name enters op keys, cell keys, `fg.ops` and `fg.jobs`.
   Changing a secret's value keeps every cache entry.

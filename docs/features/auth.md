@@ -50,11 +50,14 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
 `fg node --policy FILE` (or the policy of an operator node's token, which wins) is JSON:
 
 ```json
-{"ops": {"train_tts": ["<op key>"], "decode": []}, "envs": [null, "envs/hf"]}
+{"ops": {"train_tts": ["<op key>"], "decode": []}, "envs": [null, "envs/hf"], "variables": ["HF_TOKEN"]}
 ```
 
 - `ops` maps op names to the op keys the host accepts; an empty list accepts any version.
 - `envs` lists the accepted `p.worker(env=...)` values; `null` is `env=None`.
+- `variables` names the variables of the node's environment that its workers get (an
+  `fg.secret` resolves from them). Workers on a host without a policy get the node's whole
+  environment except its `FG_*` variables.
 - Unknown fields are errors.
 - The coordinator places each worker only on hosts that accept all its ops and its env.
   Unplaced ops (the `default` worker), `store=False` steps and fused graphs follow the same
