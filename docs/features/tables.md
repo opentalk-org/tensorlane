@@ -48,4 +48,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   elements unify the same way.
 - When a commit brings a wider type, the stored column is rewritten at it (in place, in its
   fragments). A type that does not unify (a string meeting an int) fails the commit,
-  naming the column.
+  naming the column, unless one side holds only NULLs where the types differ.
+- Lance stores no Null type. A column None in every row so far is stored as a NULL Utf8
+  column (readers find it), struct fields None in every row are left out, and an empty
+  list is a list of Utf8. Values of another type in a later commit take over those
+  NULL-only parts: the stored column is rewritten at their type.
