@@ -481,9 +481,7 @@ impl ViewStage {
             None => false,
         };
         // An earlier run with this key (its parameters switched back): its rows, no query.
-        if !refresh
-            && let Some(rows) = self.earlier(ctx, key).await?
-        {
+        if !refresh && let Some(rows) = self.earlier(ctx, key).await? {
             let n = self.commit(ctx, &out, rows, as_refs, true).await?;
             return self.record(ctx, versions, n).await;
         }
