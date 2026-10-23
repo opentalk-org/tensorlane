@@ -31,6 +31,15 @@ pub enum Write {
     Prepared(Box<Prepared>),
 }
 
+/// Bytes of a batch's rows: not the spare capacity of its buffers, nor the parts of them
+/// that other slices hold.
+pub fn batch_bytes(b: &RecordBatch) -> usize {
+    b.columns()
+        .iter()
+        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
+        .sum()
+}
+
 impl Write {
     pub fn bytes(&self) -> usize {
         match self {
@@ -39,7 +48,7 @@ impl Write {
             | Write::Sync(b)
             | Write::Cells(b)
             | Write::Replace(b)
-            | Write::Refs { runs: b, .. } => b.get_array_memory_size(),
+            | Write::Refs { runs: b, .. } => batch_bytes(b),
             Write::Delete(p) => p.len(),
             Write::Prepared(_) => 0,
         }

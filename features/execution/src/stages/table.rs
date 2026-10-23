@@ -746,6 +746,7 @@ impl TableStage {
         let mut computed_handles: Option<(ArrayRef, String)> = None;
         let mut computed_ok = 0u64;
         let mut errors_n = 0u64;
+        let mut slow = false;
         if !handed.is_empty() {
             // GPU handles of rows that do not run (hits, failed rows) reach no reader.
             let idle: Vec<u32> = (0..n as u32)
@@ -880,9 +881,7 @@ impl TableStage {
                     .await?;
             }
             computed_values = Some((values, meta));
-            if c.op.options.store && started.elapsed() > ctx.config.commit_interval {
-                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
-            }
+            slow = started.elapsed() > ctx.config.commit_interval;
         } else if own_hits + cache_hits > 0 {
             // All hits: no worker ran, but the rows and hits still count.
             let mut h = c.hits_only.lock().unwrap();
@@ -1005,6 +1004,14 @@ impl TableStage {
                     Default::default(),
                 )?;
             }
+        }
+        // An op slower than the commit interval commits each batch as it finishes; the cells
+        // first, since a stored column's cache entries point at them.
+        if slow && c.op.options.store {
+            if c.stored {
+                ctx.sink(&self.table).flush().await?;
+            }
+            ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
         }
         ctx.control.progress(
             &ctx.job_id,
