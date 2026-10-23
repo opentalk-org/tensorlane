@@ -1,6 +1,7 @@
 """The built package exposes exactly the frozen API (docs/api/fieldgraph.pyi)."""
 
 import ast
+import importlib
 import inspect
 import pathlib
 
@@ -69,8 +70,8 @@ def test_public_names_match_stub():
     expected = set(funcs) | set(classes) | errors
     exported = set(fg.__all__)
     assert exported == expected, f"extra: {exported - expected}, missing: {expected - exported}"
-    import fieldgraph.cache, fieldgraph.tables, fieldgraph.worker  # noqa: E401, F401
-
+    for feature in ("cache", "tables", "worker"):
+        importlib.import_module(f"fieldgraph.{feature}")
     assert {n for n in dir(fg) if not n.startswith("_")} == expected
 
 
