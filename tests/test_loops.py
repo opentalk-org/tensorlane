@@ -3,6 +3,12 @@ readers; the loop runs as one node, reads live, ends when its returning calls re
 is cached as a whole."""
 
 import dataclasses
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 from collections.abc import Iterable, Iterator
@@ -69,7 +75,7 @@ def batches(rows: Iterable[dict], size: int) -> Iterator[list]:
 def make_train(log):
     def train(batches: Iterable[list], initial: Policy, learning_rate: float, steps: int):
         with open(log, "a") as f:
-            f.write("start\n")
+            f.write(f"start {initial.step}\n")
         step = initial.step
         for batch in batches:
             step += 1
@@ -82,7 +88,7 @@ def make_train(log):
     return train
 
 
-def rl(p, log, learning_rate=0.1):
+def rl(p, log, learning_rate=0.1, steps=10):
     player = fg.op(play)
     adv = fg.op(advantage)
     batcher = fg.op(batches, store=False)
@@ -92,7 +98,7 @@ def rl(p, log, learning_rate=0.1):
     episodes = p.table("episodes", player(players, checkpoints=ckpts, initial=Policy(0)))
     episodes["adv"] = adv(episodes.rewards)
     view = p.view("train_rows", "SELECT _id, adv, policy_step FROM episodes")
-    run = trainer(batcher(view, size=2), initial=Policy(0), learning_rate=learning_rate, steps=10)
+    run = trainer(batcher(view, size=2), initial=Policy(0), learning_rate=learning_rate, steps=steps)
     p.table("policy_ckpts", run.of(Policy))
     metrics = p.table("metrics", run.of(Loss))
     return run, ckpts, episodes, metrics
@@ -128,6 +134,45 @@ def test_listing_any_node_of_the_loop_runs_it_and_a_rerun_is_a_hit(tmp_path):
     job = p2.run(run2).wait(60)
     assert job.status == "succeeded", job._error
     assert log.read_text().count("start") == 2
+
+
+def test_a_killed_loop_resumes_the_trainer_from_a_checkpoint(tmp_path):
+    store, log = tmp_path / "store", tmp_path / "train.txt"
+    client = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {str(pathlib.Path(__file__).parent)!r})
+        import fieldgraph as fg
+        from test_loops import rl
+
+        p = fg.project("resumed", store={str(store)!r})
+        run, _, _, _ = rl(p, {str(log)!r}, steps=300)
+        p.run(run).wait()
+    """)
+    proc = subprocess.Popen([sys.executable, "-c", client])
+
+    def checkpoints():
+        try:
+            return rows(fg.project("resumed", store=str(store)), "SELECT step FROM policy_ckpts")
+        except Exception:  # the table does not exist before the first checkpoint
+            return []
+
+    deadline = time.monotonic() + 120
+    while len(checkpoints()) < 2:
+        assert proc.poll() is None and time.monotonic() < deadline, "no checkpoints"
+        time.sleep(0.05)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.wait()
+    p = fg.project("resumed", store=str(store))
+    steps = {r["step"] for r in rows(p, "SELECT step FROM policy_ckpts")}
+    episodes = {r["_id"] for r in rows(p, "SELECT _id FROM episodes")}
+    run, _, _, _ = rl(p, str(log), steps=300)  # a str: a Path argument is hashed by content
+    job = p.run(run).wait(120)
+    assert job.status == "succeeded", job._error
+    first, again = log.read_text().split("\n")[:2]
+    assert first == "start 0"
+    assert again != "start 0" and int(again.split()[1]) in steps, "resumed from a checkpoint"
+    assert p.get(run.result) == Policy(300)
+    assert episodes <= {r["_id"] for r in rows(p, "SELECT _id FROM episodes")}
 
 
 def test_waits_inside_a_loop_are_rejected(p):

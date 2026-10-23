@@ -535,7 +535,8 @@ impl StreamStage {
         };
         let key = derive(self.plan.call_key, p, parts);
         let base = derive(self.plan.base, p, parts);
-        let cacheable = !self.in_loop && !ctx.refresh(&self.op.name);
+        let refresh = ctx.refresh(&self.op.name);
+        let cacheable = !self.in_loop && !refresh;
         if cacheable
             && self.stored_or_value()
             && let Some(prev) = ctx.control.find_call(key).await?
@@ -567,8 +568,9 @@ impl StreamStage {
         }
         // The same call was running when its node runtime went away (a re-lease): it goes
         // on from its last committed yield, as after a failed attempt (design §3.4, §5).
+        // Inside a loop too: resuming is not a cache hit (§3.10).
         if matches!(start, Start::Fresh)
-            && cacheable
+            && !refresh
             && let Some(prev) = ctx.control.find_call(key).await?
             && prev.status == CallStatus::Running
             && let Some(r) = self.last_resume(ctx, p, &Start::Fresh).await?
