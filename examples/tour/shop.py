@@ -173,9 +173,14 @@ REVIEWS = [
 # ── the graph ─────────────────────────────────────────────────────────────────────────
 
 
+@fg.graph  # graphs nest: an inner stage is fused with the stage that calls it
+def batches(reviews, size):
+    return fg.op(collate, store=False)(reviews, size=size)
+
+
 @fg.graph  # a stage: several ops as one node
 def prepare(reviews, size):
-    return fg.op(collate, store=False)(reviews, size=size)
+    return batches(reviews, size)
 
 
 def build(p: fg.Project) -> SimpleNamespace:
