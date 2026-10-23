@@ -458,12 +458,17 @@ impl ActorStage {
         };
         flusher.abort();
         ctx.actors.unregister(&self.table, &ctx.job_id);
-        // Calls that came after the end fail: their handle starts the actor again.
+        // Calls queued behind the end: after an idle stop or `stop()` their handle starts
+        // the actor again; after a cancel or a failure they fail with it.
         rx.close();
+        let ended = |table: &str| match &outcome {
+            Ok(_) => gone(table),
+            Err(e) => Error::from_wire(e.kind(), &e.text()),
+        };
         while let Ok(m) = rx.try_recv() {
             match m {
                 ActorMsg::Call(c) => {
-                    let _ = c.reply.send(Err(gone(&self.table)));
+                    let _ = c.reply.send(Err(ended(&self.table)));
                 }
                 ActorMsg::Stop { reply, .. } => {
                     let _ = reply.send(Ok(()));

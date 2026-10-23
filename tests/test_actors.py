@@ -12,6 +12,7 @@ import sys
 import textwrap
 import threading
 import time
+from collections.abc import Iterable
 
 import pytest
 
@@ -158,6 +159,18 @@ class WithEnter:
         return self
 
 
+class Callable_:
+    """A class `fg.op` takes `by=` and `stream=` on (its `__call__` reads a stream)."""
+
+    def __call__(self, rows: Iterable[dict]) -> int:
+        return 0
+
+
+class AsyncCallable:
+    async def __call__(self, x: int) -> int:
+        return x
+
+
 def plain(x):
     return x
 
@@ -165,20 +178,19 @@ def plain(x):
 @pytest.mark.parametrize(
     "make, match",
     [
-        (lambda ec: fg.op(plain), "wraps a class"),
-        (lambda ec: counter(ec, batch=fg.Batch()), "batch"),
-        (lambda ec: fg.op(Gen), "walk is a generator"),
-        (lambda ec: fg.op(WithStop), "defines stop"),
-        (lambda ec: fg.op(WithEnter), "defines __enter__"),
-        (lambda ec: counter(ec, store=False), "store=False"),
+        (lambda: fg.op(plain), "wraps a class"),
+        (lambda: fg.op(AsyncCallable, batch=fg.Batch(), name="ab"), "batch="),
+        (lambda: fg.op(Callable_, by="k", name="cb"), "by="),
+        (lambda: fg.op(Callable_, stream=["rows"], name="cs"), "stream="),
+        (lambda: fg.op(AsyncCallable, store=False, name="as"), "store=False"),
+        (lambda: fg.op(AsyncCallable, concurrency=2, name="ac"), "concurrency"),
+        (lambda: fg.op(Gen), "walk is a generator"),
+        (lambda: fg.op(WithStop), "defines stop"),
+        (lambda: fg.op(WithEnter), "defines __enter__"),
     ],
 )
 def test_definition_errors_at_p_actor(p, ec, make, match):
-    try:
-        op = make(ec)
-    except ValueError as e:  # fg.op itself rejects some (batch= on a class without __call__)
-        assert match in str(e) or "batch" in str(e)
-        return
+    op = make()
     with pytest.raises(ValueError, match=match):
         p.actor("bad", op)
     assert ec_lines(ec) == []
@@ -463,13 +475,17 @@ def test_cancel_fails_the_calls_in_flight(p, ec):
     p.job(job).cancel()
     p.job(job).wait()
     assert p.job(job).status == "cancelled"
-    failed = 0
+    outcomes = []
     for f in fs:
         try:
             f.result(timeout=30)
+            outcomes.append("ok")
         except Exception:  # noqa: BLE001 - cancelled calls fail
-            failed += 1
-    assert failed > 0
+            outcomes.append("failed")
+    # The calls answered before the cancel stand; every later one fails, and none runs again.
+    first = outcomes.index("failed")
+    assert first <= 2 and outcomes[first:] == ["failed"] * (10 - first), outcomes
+    assert len(jobs_of(p, "cn")) == 1
 
 
 def test_idle_is_in_no_key(p, ec):
@@ -975,3 +991,14 @@ def test_a_client_holds_bounded_memory(cluster, tmp_path, monkeypatch, ec):
         assert proc.returncode == 0
         peaks.append(int(out.split()[-1]))
     assert peaks[1] < 1.5 * peaks[0], peaks
+
+
+def test_calls_go_straight_to_the_node(cluster, monkeypatch, ec):
+    """A handle that reaches the node calls it directly: with the coordinator gone, calls
+    still run and answer."""
+    c = cluster()
+    p = c.project(monkeypatch)
+    t = p.actor("direct", counter(ec))
+    assert t.add(1).result() == 1
+    c.kill_server()
+    assert [t.add(1).result(timeout=30) for _ in range(5)] == [2, 3, 4, 5, 6]
