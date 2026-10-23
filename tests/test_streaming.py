@@ -541,7 +541,7 @@ def test_a_stream_read_in_full_before_the_last_checkpoint_is_read_again_after_re
     def trainer(examples: Iterable[dict], validation: Iterable[dict], initial: Ckpt) -> Iterator:
         held_out = [r["x"] for r in validation]
         step = initial.step
-        for r in examples:
+        for _ in examples:
             step += 1
             if step == 7 and not flag.exists():
                 flag.write_text("1")
