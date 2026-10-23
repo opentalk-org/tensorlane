@@ -174,7 +174,8 @@ description in the catalog (`fg.ops.doc`, `fg.recipes`); there is no separate pa
 | `fg.secret("NAME")` | Resolved on the worker; never stored, logged or hashed |
 
 **Hashing.**
-- `Path`s are hashed by content (cached per path/size/mtime).
+- `Path`s are hashed by content, cached per path, size and mtime within the client process:
+  a file rewritten with its size and mtime restored keeps its old hash.
 - Callables passed as values are hashed by their code plus constructor values. Objects that
   need a model should be ops or `init` values, so nothing loads on the client.
 - External things must carry their version in an argument (section 4).

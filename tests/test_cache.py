@@ -121,6 +121,11 @@ def test_path_arguments_are_hashed_by_content(p, tmp_path):
     os.utime(f, ns=(f.stat().st_atime_ns, f.stat().st_mtime_ns + 10**9))
     t["y"] = fg.op(read_size)(t.x, f)
     assert progress(p.run(t.y).wait())["read_size"]["cached"] == 1, "touch keeps the key"
+    st = f.stat()
+    f.write_bytes(b"xyz")
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    t["y"] = fg.op(read_size)(t.x, f)
+    assert progress(p.run(t.y).wait())["read_size"]["cached"] == 1, "same path, size and mtime"
     f.write_bytes(b"abcd")
     t["y"] = fg.op(read_size)(t.x, f)
     assert progress(p.run(t.y).wait())["read_size"]["done"] == 1
