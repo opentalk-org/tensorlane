@@ -145,6 +145,33 @@ def test_per_row_work_splits_by_partition_across_nodes(tmp_path, monkeypatch, mo
         c.close()
 
 
+def test_a_node_leases_again_the_partitions_it_last_ran(tmp_path, monkeypatch, module, counter):
+    # Its disk cache likely holds their data (design §7): a tie-breaker, never a condition.
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h)
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t, _ = pipeline(p, m, 600)
+        double = fg.op(m.double)
+        holders = []
+        for refresh in ([], [double]):
+            job = p.run(t.d, refresh=refresh).wait(180)
+            assert job.status == "succeeded", job._error
+            done = catalog(
+                c,
+                p,
+                "SELECT lo, hi, node FROM leases WHERE project = ? AND job = ? AND status = 'done'",
+                [job.id],
+            )
+            holders.append({(lo, hi): node for lo, hi, node in done})
+        same = sum(holders[1].get(r) == n for r, n in holders[0].items())
+        assert same >= len(holders[0]) * 3 // 4, (same, holders)
+    finally:
+        c.close()
+
+
 def test_scale_out_gives_what_one_node_gives(tmp_path, monkeypatch, module, counter):
     results = []
     for n_nodes in (1, 3):

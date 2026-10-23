@@ -40,6 +40,9 @@ side).
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
   back; nothing means the job is over for that node.
+- **Locality.** A node asking `next_chunk` gets first a queued range overlapping one it
+  last finished in that project, whose data its disk cache likely holds (design §7);
+  else the front of the queue. The coordinator remembers one holder per range, in memory.
 - **Hand-off.** When the queue is empty, an idle node gets the oldest lease that has run
   longer than `FG_HANDOFF_MS` (default 30 s) on another node, under a new generation. The
   old holder's commits are refused from then on; its `chunk_done` does not count.

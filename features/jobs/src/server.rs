@@ -252,12 +252,19 @@ pub struct Server {
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectHost>>>,
     nodes: Mutex<BTreeMap<String, Arc<NodeEntry>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
+    /// Per project, the node that last finished each partition range: its disk cache likely
+    /// holds that range's data, so its next lease prefers it.
+    held: Mutex<HashMap<String, Vec<(PartitionRange, String)>>>,
     generation: AtomicU64,
     next_node: AtomicU64,
     /// Jobs reloaded at start wait this long for the node runtimes still running them to
     /// rejoin before they are leased again.
     rejoin_until: std::time::Instant,
     clock: std::sync::OnceLock<Arc<LeaseClock>>,
+}
+
+fn overlap(a: &PartitionRange, b: &PartitionRange) -> bool {
+    a.count == b.count && a.lo < b.hi && b.lo < a.hi
 }
 
 /// How long reloaded jobs wait for their node runtimes to rejoin (`FG_REJOIN_GRACE_MS`).
@@ -496,6 +503,7 @@ impl Server {
             projects: Default::default(),
             nodes: Mutex::default(),
             jobs: Mutex::new(durable.jobs),
+            held: Mutex::default(),
             generation: AtomicU64::new(durable.generation.max(1)),
             next_node: AtomicU64::new(1),
             rejoin_until: std::time::Instant::now() + rejoin_grace(),
@@ -1367,7 +1375,16 @@ impl Server {
                 return Ok(None);
             }
             let mut moved = None;
-            let (range, handoffs) = match c.queue.pop_front() {
+            let mine = self.held.lock().unwrap().get(&project).and_then(|held| {
+                c.queue
+                    .iter()
+                    .position(|r| held.iter().any(|(h, n)| n == node && overlap(h, r)))
+            });
+            let next = match mine {
+                Some(i) => c.queue.remove(i),
+                None => c.queue.pop_front(),
+            };
+            let (range, handoffs) = match next {
                 Some(r) => (r, 0),
                 None => {
                     let after = handoff_after();
@@ -1453,7 +1470,13 @@ impl Server {
             };
             let lease = c.running.remove(i);
             match status {
-                "succeeded" => c.left -= 1,
+                "succeeded" => {
+                    c.left -= 1;
+                    let mut held = self.held.lock().unwrap();
+                    let held = held.entry(project.clone()).or_default();
+                    held.retain(|(r, _)| !overlap(r, &lease.range));
+                    held.push((lease.range, lease.node.clone()));
+                }
                 "cancelled" => c.cancelled = true,
                 _ => {
                     c.failed

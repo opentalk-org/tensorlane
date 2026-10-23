@@ -672,6 +672,8 @@ changes only how v1 is laid out across machines, never what a user sees.
       upload and goes once no job of the project runs there; it is evicted first.
     - `store=False` outputs are never committed, so never cached.
     - Lance reads a local-directory store directly, so test mode caches blobs only.
+    - A node asking for its next partition lease gets first a range it last ran, whose
+      data its cache likely holds ([partitions.md](features/partitions.md)).
   - **Order.** Workers finish out of order; results are committed as they finish, with
     their position stored. Only ordered readers sort, at delivery, through a reorder
     buffer that spills to disk.
