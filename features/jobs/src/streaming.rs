@@ -1,7 +1,7 @@
 //! Planning streaming calls and feedback loops (design §3.4, §3.5, §3.10): call keys known
 //! before the run, DDP group sizes, loops as one node, and the plans rejected up front.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fg_core::{Error, Hasher, Key, Result};
 use fg_graph::{GraphIndex, InputKind};
@@ -56,6 +56,7 @@ struct Identities<'a, 'p> {
     inputs: &'p Inputs<'p>,
     loops: &'p [LoopPlan],
     nodes: HashMap<String, Key>,
+    visiting: HashSet<String>,
 }
 
 impl Identities<'_, '_> {
@@ -151,6 +152,11 @@ impl Identities<'_, '_> {
         let Ok(node) = self.index.node(id) else {
             return Key::of(id.as_bytes());
         };
+        // A column taking a Value computed from its own table reaches itself through that
+        // table (`own_table_values`): inside the cycle it is named by its id.
+        if !self.visiting.insert(id.to_string()) {
+            return Key::of(id.as_bytes());
+        }
         let key = if let Some(l) = self.loops.iter().find(|l| l.nodes.contains(id)) {
             let mut h = Hasher::new("fg-in-loop");
             h.raw(&l.key.0).raw(&self.self_key(node).0);
@@ -177,6 +183,7 @@ impl Identities<'_, '_> {
             }
             h.finish()
         };
+        self.visiting.remove(id);
         self.nodes.insert(id.to_string(), key);
         key
     }
@@ -475,6 +482,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
         inputs,
         loops: &[],
         nodes: HashMap::new(),
+        visiting: HashSet::new(),
     };
     let mut loops = Vec::new();
     for l in loops_nodes {
@@ -486,6 +494,7 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
         inputs,
         loops: &loops,
         nodes: HashMap::new(),
+        visiting: HashSet::new(),
     };
     let mut calls = BTreeMap::new();
     for id in listed {
