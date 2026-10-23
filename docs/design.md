@@ -550,6 +550,13 @@ same thing.
 change GPU numerics): the cache records what ran; it does not prove a rerun would match.
 Use `refresh=[op]` or change an argument.
 
+**Random generators.** Before each call, and before each row of a per-row or 1→N op, the
+worker seeds Python's `random`, NumPy's global generator and torch's default generators
+from that call's or cell's key (NumPy and torch also when the call imports them). So a
+rerun draws the same numbers, whatever else ran in the process before. A batched op
+(`fg.Batch`) is seeded once per batch, from its first row. Ops running at the same time
+in one process (test mode runs every op in the client process) share these generators.
+
 **Controlling what is stored:**
 
 | You want | Control |

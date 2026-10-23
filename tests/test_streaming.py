@@ -161,6 +161,10 @@ def test_rerun_is_a_hit_and_a_new_row_is_a_new_call(p, tmp_path):
     assert rows(p, "SELECT n FROM counts") == [{"n": 6}]
 
 
+def size(value: list) -> int:
+    return len(value)
+
+
 def test_an_input_hits_listed_or_unlisted(p, tmp_path):
     log = tmp_path / "calls.txt"
 
@@ -185,11 +189,63 @@ def test_an_input_hits_listed_or_unlisted(p, tmp_path):
     p.run(batches, out).wait()
     p.run(out).wait()
     assert calls() == 2
-    batches["size"] = fg.op(len)(batches.value)
+    batches["size"] = fg.op(size)(batches.value)
     p.run(batches["size"]).wait()
     p.run(out).wait()
     assert calls() == 3, "a column committed since is new input"
     assert rows(p, "SELECT n FROM counts") == [{"n": 3}]
+
+
+def sample(xs: Iterable[dict]) -> Iterator[dict]:
+    import random
+
+    import numpy as np
+    import torch
+
+    for r in xs:
+        yield {"x": r["x"], "r": random.random(), "n": float(np.random.rand()), "t": torch.rand(1).item()}
+
+
+def jitter(x: int) -> float:
+    import random
+
+    import numpy as np
+
+    return x + random.random() + float(np.random.rand())
+
+
+def draw(x: int) -> float:
+    import random
+
+    import numpy as np
+    import torch
+
+    return random.random() + float(np.random.rand()) + torch.rand(1).item()
+
+
+def test_results_do_not_depend_on_draws_of_other_ops(p):
+    t = numbered(p, "t", 6)
+    sample_op, jitter_op = fg.op(sample), fg.op(jitter)
+    samples = p.table("samples", sample_op(t))
+    u = numbered(p, "u", 6)
+    u["j"] = jitter_op(u.x)
+
+    def run():
+        # One op per job: ops running at the same time in one process share its generators.
+        for target, op in ((samples, sample_op), (u.j, jitter_op)):
+            job = p.run(target, refresh=[op]).wait()
+            assert job.status == "succeeded", job._error
+        return rows(p, "SELECT x, r, n, t FROM samples ORDER BY _pos"), rows(p, "SELECT j FROM u ORDER BY _pos")
+
+    first = run()
+    other = numbered(p, "other", 3)
+    other["d"] = fg.op(draw)(other.x)
+    assert p.run(other.d).wait().status == "succeeded"
+    import random
+
+    random.random()
+    assert run() == first
+    assert len({r["r"] for r in first[0]}) == 6, "each draw within a call differs"
 
 
 def test_value_arguments_live_and_committed(p, tmp_path):

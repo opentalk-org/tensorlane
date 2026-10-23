@@ -11,6 +11,8 @@ import asyncio
 import collections.abc
 import concurrent.futures
 import contextlib
+import importlib.abc
+import importlib.machinery
 import io
 import os
 import random
@@ -228,17 +230,48 @@ class _Failure(Exception):
 
 
 def seed(value: int) -> None:
-    """Seed the generators a call may draw from (Python's, NumPy's and torch's, when loaded),
-    so its results depend on its key only, not on what else ran in the process."""
+    """Seed the generators a call may draw from (Python's, NumPy's and torch's), so its
+    results depend on its key only, not on what else ran in the process. NumPy and torch
+    are seeded when loaded: a call that imports them gets them seeded too."""
+    if not isinstance(sys.meta_path[0], _SeedOnImport):
+        sys.meta_path.insert(0, _SeedOnImport())
+    _SeedOnImport.value = value
     random.seed(value)
-    np = sys.modules.get("numpy")
-    if np is not None:
-        np.random.seed(value & 0xFFFFFFFF)
-    torch = sys.modules.get("torch")
-    if torch is not None and hasattr(torch, "default_generator"):
-        torch.default_generator.manual_seed(value)
-        if torch.cuda.is_initialized():
-            torch.cuda.manual_seed_all(value)
+    for name in _SeedOnImport.MODULES:
+        module = sys.modules.get(name)
+        if module is not None:
+            _seed_module(name, module, value)
+
+
+def _seed_module(name: str, module: Any, value: int) -> None:
+    if name == "numpy":
+        module.random.seed(value & 0xFFFFFFFF)
+    elif hasattr(module, "default_generator"):
+        module.default_generator.manual_seed(value)
+        if module.cuda.is_initialized():
+            module.cuda.manual_seed_all(value)
+
+
+class _SeedOnImport(importlib.abc.MetaPathFinder):
+    """Seeds NumPy or torch with the running call's seed once their import finishes."""
+
+    MODULES = ("numpy", "torch")
+    value = 0
+
+    def find_spec(self, name: str, path: Any, target: Any = None) -> Any:
+        if name not in self.MODULES:
+            return None
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        if spec is None or spec.loader is None:
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def run(module: Any) -> None:
+            exec_module(module)
+            _seed_module(name, module, self.value)
+
+        spec.loader.exec_module = run  # type: ignore[method-assign]
+        return spec
 
 
 def _seeds(batch: pa.RecordBatch) -> tuple[pa.RecordBatch, list[int]]:
