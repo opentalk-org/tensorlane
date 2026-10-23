@@ -255,6 +255,12 @@ def test_reading_contract(p):
     tbl = ds.to_table()
     assert tbl.column("y").to_pylist() == [2]
     assert {"_id", "_pos", "_job", "_parent", "_call", "_cursor"} <= set(tbl.column_names)
+    # Signed integers only: readers without unsigned types (Spark) load the table.
+    import pyarrow as pa
+
+    assert tbl.schema.field("_pos").type == pa.list_(pa.int64())
+    cursor = tbl.schema.field("_cursor").type.value_type
+    assert [cursor.field(n).type for n in ("version", "pass", "offset")] == [pa.int64()] * 3
     t.append([{"id": "b", "x": 5}])
     assert lance.dataset(str(store / "tables" / "t.lance"), version=j.id).count_rows() == 1
 

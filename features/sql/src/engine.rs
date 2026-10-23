@@ -624,7 +624,7 @@ async fn with_row_columns(
     };
     let df = ctx
         .sql(&format!(
-            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1 + {from}, 'UInt64')) AS _pos FROM \"{raw}\""
+            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1 + {from}, 'Int64')) AS _pos FROM \"{raw}\""
         ))
         .await
         .map_err(derr)?;

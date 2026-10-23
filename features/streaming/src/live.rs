@@ -376,10 +376,9 @@ fn positions(b: &RecordBatch) -> Vec<Vec<u64>> {
     let l = c.as_list::<i32>();
     (0..l.len())
         .map(|i| {
-            l.value(i)
-                .as_primitive::<arrow::datatypes::UInt64Type>()
-                .values()
-                .to_vec()
+            let v = l.value(i);
+            let v = v.as_primitive::<arrow::datatypes::Int64Type>();
+            v.values().iter().map(|p| *p as u64).collect()
         })
         .collect()
 }
@@ -487,9 +486,9 @@ mod tests {
     }
 
     fn rows_at(ids: &[(&str, u64)]) -> RecordBatch {
-        let mut pos = arrow::array::ListBuilder::new(arrow::array::UInt64Builder::new());
+        let mut pos = arrow::array::ListBuilder::new(arrow::array::Int64Builder::new());
         for (_, p) in ids {
-            pos.values().append_value(*p);
+            pos.values().append_value(*p as i64);
             pos.append(true);
         }
         RecordBatch::try_from_iter([

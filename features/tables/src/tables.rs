@@ -1190,9 +1190,7 @@ fn take_rows(b: &RecordBatch, rows: &[u32]) -> Result<RecordBatch> {
 /// `_pos` of a row as a list of positions.
 fn pos_of(b: &RecordBatch, i: usize) -> Option<Vec<u64>> {
     let p = b.column_by_name("_pos")?.as_list::<i32>();
-    let v = p.value(i);
-    let v = v.as_primitive::<arrow::datatypes::UInt64Type>();
-    Some(v.values().to_vec())
+    Some(crate::columns::pos_values(p.value(i).as_ref()))
 }
 
 fn job_of(b: &RecordBatch, i: usize) -> Option<String> {

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, ListBuilder, RecordBatch, StringBuilder, StructBuilder, UInt64Builder,
+    Array, ArrayRef, AsArray, Int64Builder, ListBuilder, RecordBatch, StringBuilder, StructBuilder,
 };
 use arrow::datatypes::{DataType, Schema};
 use arrow_ipc::reader::StreamReader;
@@ -1553,15 +1553,15 @@ fn cursor_array(rows: &[Vec<CursorEntry>]) -> ArrayRef {
             s.field_builder::<StringBuilder>(1)
                 .unwrap()
                 .append_value(table);
-            s.field_builder::<UInt64Builder>(2)
+            s.field_builder::<Int64Builder>(2)
                 .unwrap()
-                .append_value(*version);
-            s.field_builder::<UInt64Builder>(3)
+                .append_value(*version as i64);
+            s.field_builder::<Int64Builder>(3)
                 .unwrap()
-                .append_value(q.pass);
-            s.field_builder::<UInt64Builder>(4)
+                .append_value(q.pass as i64);
+            s.field_builder::<Int64Builder>(4)
                 .unwrap()
-                .append_value(q.offset);
+                .append_value(q.offset as i64);
             s.append(true);
         }
         b.append(true);
@@ -1581,17 +1581,17 @@ pub(crate) fn cursor_entries(col: &ArrayRef, row: usize) -> Vec<CursorEntry> {
     let s = items.as_struct();
     let param = s.column(0).as_string::<i32>();
     let table = s.column(1).as_string::<i32>();
-    let version = s.column(2).as_primitive::<arrow::datatypes::UInt64Type>();
-    let pass = s.column(3).as_primitive::<arrow::datatypes::UInt64Type>();
-    let offset = s.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
+    let version = s.column(2).as_primitive::<arrow::datatypes::Int64Type>();
+    let pass = s.column(3).as_primitive::<arrow::datatypes::Int64Type>();
+    let offset = s.column(4).as_primitive::<arrow::datatypes::Int64Type>();
     (0..s.len())
         .map(|i| {
             let q = Position {
                 param: param.value(i).to_string(),
-                pass: pass.value(i),
-                offset: offset.value(i),
+                pass: pass.value(i) as u64,
+                offset: offset.value(i) as u64,
             };
-            (q, table.value(i).to_string(), version.value(i))
+            (q, table.value(i).to_string(), version.value(i) as u64)
         })
         .collect()
 }

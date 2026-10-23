@@ -35,11 +35,7 @@ pub fn positions(batch: &RecordBatch) -> Vec<Vec<u64>> {
     };
     let l = c.as_list::<i32>();
     (0..l.len())
-        .map(|i| {
-            let v = l.value(i);
-            let v = v.as_primitive::<arrow::datatypes::UInt64Type>();
-            v.values().to_vec()
-        })
+        .map(|i| fg_tables::pos_values(l.value(i).as_ref()))
         .collect()
 }
 

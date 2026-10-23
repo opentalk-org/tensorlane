@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, FixedSizeBinaryArray, ListBuilder, RecordBatch, StringArray,
-    UInt64Builder, new_null_array,
+    Array, ArrayRef, AsArray, FixedSizeBinaryArray, Int64Builder, ListBuilder, RecordBatch,
+    StringArray, new_null_array,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_core::{Error, Key, Result};
@@ -62,9 +62,19 @@ pub fn is_internal(name: &str) -> bool {
     name.starts_with("__fg_")
 }
 
-/// `_pos`: a lexicographically ordered list of positions.
+/// `_pos`: a lexicographically ordered list of positions. Signed, as readers without
+/// unsigned types (Spark) need; positions are never negative.
 pub fn pos_type() -> DataType {
-    DataType::List(Arc::new(Field::new("item", DataType::UInt64, true)))
+    DataType::List(Arc::new(Field::new("item", DataType::Int64, true)))
+}
+
+/// The positions in one `_pos` cell.
+pub fn pos_values(cell: &dyn Array) -> Vec<u64> {
+    cell.as_primitive::<arrow::datatypes::Int64Type>()
+        .values()
+        .iter()
+        .map(|v| *v as u64)
+        .collect()
 }
 
 /// `_cursor`: the read position of each stream parameter.
@@ -74,9 +84,9 @@ pub fn cursor_type() -> DataType {
         DataType::Struct(Fields::from(vec![
             Field::new("param", DataType::Utf8, true),
             Field::new("table", DataType::Utf8, true),
-            Field::new("version", DataType::UInt64, true),
-            Field::new("pass", DataType::UInt64, true),
-            Field::new("offset", DataType::UInt64, true),
+            Field::new("version", DataType::Int64, true),
+            Field::new("pass", DataType::Int64, true),
+            Field::new("offset", DataType::Int64, true),
         ])),
         true,
     )))
@@ -95,14 +105,14 @@ pub fn system_fields() -> Vec<Field> {
 }
 
 pub fn pos_array<I: IntoIterator<Item = Vec<u64>>>(positions: I) -> ArrayRef {
-    let mut b = ListBuilder::new(UInt64Builder::new()).with_field(Arc::new(Field::new(
+    let mut b = ListBuilder::new(Int64Builder::new()).with_field(Arc::new(Field::new(
         "item",
-        DataType::UInt64,
+        DataType::Int64,
         true,
     )));
     for p in positions {
         for v in p {
-            b.values().append_value(v);
+            b.values().append_value(v as i64);
         }
         b.append(true);
     }

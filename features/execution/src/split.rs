@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, new_null_array};
-use arrow::datatypes::{Field, Schema, UInt64Type};
+use arrow::datatypes::{Field, Schema};
 use fg_core::{Budget, Error, Result};
 use futures::future::BoxFuture;
 use tokio::sync::Notify;
@@ -306,7 +306,7 @@ fn positions(b: &RecordBatch) -> Result<Vec<Vec<u64>>> {
         .ok_or_else(|| Error::Storage("a pushed batch has no _pos".into()))?;
     let l = c.as_list::<i32>();
     Ok((0..l.len())
-        .map(|i| l.value(i).as_primitive::<UInt64Type>().values().to_vec())
+        .map(|i| fg_tables::pos_values(l.value(i).as_ref()))
         .collect())
 }
 
@@ -320,23 +320,17 @@ pub(crate) async fn push(outlet: Arc<dyn Outlet>, table: String, mut rx: Receive
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ListArray, UInt64Array};
+    use arrow::array::UInt64Array;
     use arrow::datatypes::UInt64Type;
 
     use super::*;
     use crate::stages::table::Reads;
 
     fn rows(pos: &[u64]) -> Msg {
-        let p = ListArray::from_iter_primitive::<UInt64Type, _, _>(
-            pos.iter().map(|x| Some(vec![Some(*x)])),
-        );
+        let p = fg_tables::pos_array(pos.iter().map(|x| vec![*x]));
         let x = UInt64Array::from(pos.to_vec());
         Msg::rows(
-            RecordBatch::try_from_iter([
-                ("_pos", Arc::new(p) as ArrayRef),
-                ("x", Arc::new(x) as ArrayRef),
-            ])
-            .unwrap(),
+            RecordBatch::try_from_iter([("_pos", p), ("x", Arc::new(x) as ArrayRef)]).unwrap(),
             true,
         )
     }
