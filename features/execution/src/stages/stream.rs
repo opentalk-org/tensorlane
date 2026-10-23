@@ -774,6 +774,8 @@ impl StreamStage {
             Start::Fresh => HashSet::new(),
         };
         let mut fails: HashMap<Option<String>, u32> = HashMap::new();
+        // Read positions where the call's process was last killed by its memory limit.
+        let mut oom_at: Option<Vec<Position>> = None;
         let mut run_calls: Vec<String>;
         let mut attempt = 0u32;
         // Readers in this job saw the yields an in-job rewind replaces; they get deletes.
@@ -939,6 +941,17 @@ impl StreamStage {
                             Some(serde_json::to_string(&positions).unwrap_or_default()),
                         ))
                         .await?;
+                    if error.out_of_memory && row.is_none() {
+                        if oom_at.as_ref() == Some(&positions) {
+                            ctx.system.flush().await?;
+                            return Err(Error::Worker(format!(
+                                "{}: OutOfMemory: call {call_id} was killed by its memory limit \
+                                 twice at the same read positions: {}",
+                                self.op.name, error.message
+                            )));
+                        }
+                        oom_at = Some(positions.clone());
+                    }
                     let n = fails.entry(row.clone()).or_default();
                     *n += 1;
                     let give_up = match &row {
@@ -1403,13 +1416,14 @@ fn resume_from(r: ResumeState, skipped: Vec<String>) -> Start {
 
 /// The failure of a DDP rank whose process went away (killed, crashed).
 fn process_died(e: &Error) -> crate::worker::RowError {
+    let oom = e.to_string().contains("OutOfMemory");
     crate::worker::RowError {
         row: 0,
         attempt: 1,
-        error_type: "WorkerDied".into(),
+        error_type: if oom { "OutOfMemory" } else { "WorkerDied" }.into(),
         message: format!("the call's worker process died ({e})"),
         traceback: String::new(),
-        out_of_memory: false,
+        out_of_memory: oom,
     }
 }
 

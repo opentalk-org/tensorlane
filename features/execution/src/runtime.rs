@@ -233,6 +233,7 @@ impl NodeRuntime {
     /// Run a job to its end. Errors from any stage cancel the others.
     pub async fn run(&self, plan: JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
         let plan = self.skip_finished_loops(plan, &control).await?;
+        let plan = skip_unread(plan, &control).await?;
         let result = self.run_plan(&plan, control.clone()).await;
         if result.is_ok() && !plan.follow {
             for l in &plan.loops {
@@ -767,4 +768,63 @@ impl Wiring {
     fn stored(&self, index: &GraphIndex<'_>, node: &str) -> bool {
         index.node(node).map(|n| index.stores(n)).unwrap_or(true)
     }
+}
+
+/// A `store=False` node runs inside the nodes that read it (design §3.4): when every listed
+/// reader is a call that hits the cache, or is skipped itself, it does not run.
+async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Result<JobPlan> {
+    if plan.follow {
+        return Ok(plan);
+    }
+    let index = GraphIndex::new(&plan.graph)?;
+    let mut hits = BTreeSet::new();
+    for (id, call) in &plan.calls {
+        let node = index.node(id)?;
+        let refreshed = index
+            .op_of(node)
+            .is_some_and(|o| plan.refresh.contains(&o.name));
+        if plan.listed.contains(id)
+            && (index.stores(node) || index.table_of(id).is_none())
+            && call.by.is_none()
+            && plan.loop_of(id).is_none()
+            && !refreshed
+            && control
+                .find_call(call.call_key)
+                .await?
+                .is_some_and(|c| c.status == fg_protocol::CallStatus::Succeeded)
+        {
+            hits.insert(id.clone());
+        }
+    }
+    let mut skipped: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let before = skipped.len();
+        for id in &plan.listed {
+            let node = index.node(id)?;
+            if index.stores(node) || skipped.contains(id) {
+                continue;
+            }
+            let Some(out) = index.table_of(id) else {
+                continue;
+            };
+            let mut readers = plan
+                .listed
+                .iter()
+                .filter(|r| {
+                    index
+                        .node(r)
+                        .is_ok_and(|n| index.inputs(n).iter().any(|i| i.table == out))
+                })
+                .peekable();
+            if readers.peek().is_some() && readers.all(|r| hits.contains(r) || skipped.contains(r))
+            {
+                skipped.insert(id.clone());
+            }
+        }
+        if skipped.len() == before {
+            break;
+        }
+    }
+    plan.listed.retain(|id| !skipped.contains(id));
+    Ok(plan)
 }

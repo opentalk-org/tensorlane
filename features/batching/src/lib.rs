@@ -20,6 +20,10 @@ use tokio::time::Instant;
 /// A window holds this many batches' worth of rows before it is packed without waiting.
 const WINDOW_BATCHES: usize = 4;
 
+/// After running out of memory, the queue allows one more batch in flight per this many
+/// batches that fit.
+const GROW_AFTER: usize = 8;
+
 #[derive(Clone, Debug)]
 pub struct Policy {
     pub max_items: usize,
@@ -117,12 +121,15 @@ struct Queue<O> {
     /// Rows sent again after an out-of-memory split: the first attempt may have opened
     /// their GPU handles, so they go without them.
     resent: HashSet<Row>,
+    /// Batches allowed in flight: `policy.inflight`, halved by each out-of-memory outcome
+    /// and grown back by one per `GROW_AFTER` batches that fit.
+    limit: usize,
+    fitted: usize,
 }
 
 impl<O: Outcome> Queue<O> {
     fn new(policy: Policy, dispatch: Dispatch<O>) -> Queue<O> {
         Queue {
-            policy,
             dispatch,
             next_sub: 0,
             subs: HashMap::new(),
@@ -130,6 +137,9 @@ impl<O: Outcome> Queue<O> {
             oldest: None,
             ready: VecDeque::new(),
             resent: HashSet::new(),
+            limit: policy.inflight.max(1),
+            fitted: 0,
+            policy,
         }
     }
 
@@ -144,7 +154,7 @@ impl<O: Outcome> Queue<O> {
             if !self.pending.is_empty() && (!open || due || self.pending.len() >= window) {
                 self.pack();
             }
-            while inflight.len() < self.policy.inflight.max(1)
+            while inflight.len() < self.limit
                 && let Some(chunk) = self.ready.pop_front()
             {
                 match self.input_of(&chunk) {
@@ -248,6 +258,16 @@ impl<O: Outcome> Queue<O> {
             Ok(o) => o,
             Err(e) => return self.fail(&chunk, e),
         };
+        if outcome.out_of_memory() {
+            self.limit = (self.limit / 2).max(1);
+            self.fitted = 0;
+        } else {
+            self.fitted += 1;
+            if self.fitted >= GROW_AFTER && self.limit < self.policy.inflight.max(1) {
+                self.limit += 1;
+                self.fitted = 0;
+            }
+        }
         if outcome.out_of_memory() && chunk.len() > 1 {
             self.resent.extend(chunk.iter().copied());
             let mut first = chunk;
@@ -419,6 +439,49 @@ mod tests {
         sizes.sort();
         let expected: Vec<usize> = [vec![4; 8], vec![8; 4], vec![16; 2], vec![32]].concat();
         assert_eq!(sizes, expected, "each half is retried until it fits");
+    }
+
+    #[tokio::test]
+    async fn out_of_memory_halves_batches_in_flight_and_grows_back() {
+        // Batches of one row; the first batch runs out of memory once.
+        let now = Arc::new(Mutex::new((0usize, Vec::<usize>::new())));
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (n, f) = (now.clone(), first.clone());
+        let d: Dispatch<Echo> = Arc::new(move |b: RecordBatch| {
+            let values: Vec<i64> = b.column(0).as_primitive::<Int64Type>().values().to_vec();
+            let (n, oom) = (
+                n.clone(),
+                f.swap(false, std::sync::atomic::Ordering::SeqCst),
+            );
+            Box::pin(async move {
+                {
+                    let mut g = n.lock().unwrap();
+                    g.0 += 1;
+                    let c = g.0;
+                    g.1.push(c);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                n.lock().unwrap().0 -= 1;
+                Ok(Echo { values, oom })
+            })
+        });
+        let b = Batcher::spawn(
+            Policy {
+                max_items: 1,
+                max_cost: None,
+                max_wait: Duration::from_millis(1),
+                inflight: 4,
+            },
+            d,
+        );
+        let input: Vec<i64> = (0..80).collect();
+        let parts = b.submit(rows(&input), vec![0.0; 80]).await.unwrap();
+        assert_eq!(values_of(80, &parts).iter().flatten().count(), 80);
+        let seen = now.lock().unwrap().1.clone();
+        assert_eq!(seen.iter().copied().max(), Some(4));
+        let after_oom = &seen[4..12];
+        assert!(after_oom.iter().all(|c| *c <= 2), "halved: {seen:?}");
+        assert_eq!(seen[40..].iter().max(), Some(&4), "grown back: {seen:?}");
     }
 
     #[tokio::test]
