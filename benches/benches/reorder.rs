@@ -1,7 +1,7 @@
 //! The reorder buffer in front of ordered readers (checklist C-PERF-011, C-EXEC-018).
 //! In memory: batches finish in swapped pairs (1, 0, 3, 2, ...), the common case of a few
 //! batches in flight. Spilled: batch 0 finishes last, so every other batch waits; past the
-//! 64 MB bound (`Config::reorder_bytes`) they go to disk and come back in order.
+//! 64 MB node budget the batches delivered last go to disk and come back in order.
 //!
 //! `cargo bench -p fg-benches --bench reorder` (`FG_BENCH_ROWS`, default 2000000).
 
@@ -64,7 +64,7 @@ fn main() {
     let mut spill_mb = Vec::new();
     for _ in 0..RUNS {
         let (_, s) = time(|| {
-            let mut rb = ReorderBuffer::new(BOUND);
+            let mut rb = ReorderBuffer::new(&fg_core::Budget::new(BOUND));
             let mut next = 0u64;
             for pair in (0..batches.len()).step_by(2) {
                 for i in [pair + 1, pair] {
@@ -77,7 +77,7 @@ fn main() {
         });
         mem_rows.push(n as f64 / s / 1e6);
         let (_, s) = time(|| {
-            let mut rb = ReorderBuffer::new(BOUND);
+            let mut rb = ReorderBuffer::new(&fg_core::Budget::new(BOUND));
             let mut next = 0u64;
             for (i, b) in batches.iter().enumerate().skip(1) {
                 rb.insert(i as u64, Some(Msg::rows(b.clone(), true)))
@@ -111,7 +111,7 @@ fn main() {
         spill_mb,
     );
     println!(
-        "reorder    {:<44} peak RSS {:.0} MB (the rows themselves: {:.0} MB, bound {} MB)",
+        "reorder    {:<44} peak RSS {:.0} MB (the rows themselves: {:.0} MB, budget {} MB)",
         input,
         peak_rss_mb(),
         bytes as f64 / 1e6,

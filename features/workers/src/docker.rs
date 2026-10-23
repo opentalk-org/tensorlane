@@ -142,6 +142,7 @@ pub(crate) mod tests {
             image: None,
             rootfs: None,
             binds: vec![],
+            slice: None,
         };
         let id = run_at(sock.to_str().unwrap(), &docker_create(&launch))
             .await

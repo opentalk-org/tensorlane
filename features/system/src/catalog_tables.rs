@@ -204,6 +204,8 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("transport", DataType::Utf8, true),
                 Field::new("started", ts(), true),
                 Field::new("alive", DataType::Boolean, false),
+                Field::new("status", DataType::Utf8, false),
+                Field::new("reason", DataType::Utf8, true),
             ]);
             RecordBatch::try_new(
                 Arc::new(schema),
@@ -225,6 +227,12 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     Arc::new(BooleanArray::from(
                         ws.iter().map(|w| w.alive).collect::<Vec<_>>(),
                     )),
+                    strings(
+                        ws.iter()
+                            .map(|w| Some(w.status.as_str().to_string()))
+                            .collect(),
+                    ),
+                    strings(ws.iter().map(|w| w.reason.clone()).collect()),
                 ],
             )
             .map_err(Error::storage)

@@ -372,21 +372,8 @@ pub fn worker_specs(plan: &JobPlan) -> Vec<WorkerSpec> {
 
 /// Bytes in a memory string like `4GB` or `512MB`.
 pub fn parse_memory(s: &str) -> Result<u64> {
-    let t = s.trim().to_ascii_uppercase();
-    let (num, mult) = [
-        ("TB", 1u64 << 40),
-        ("GB", 1 << 30),
-        ("MB", 1 << 20),
-        ("KB", 1 << 10),
-        ("B", 1),
-    ]
-    .iter()
-    .find_map(|(suf, m)| t.strip_suffix(suf).map(|n| (n.trim().to_string(), *m)))
-    .unwrap_or((t.clone(), 1));
-    let n: f64 = num
-        .parse()
-        .map_err(|_| Error::Definition(format!("memory={s:?} is not like \"4GB\"")))?;
-    Ok((n * mult as f64) as u64)
+    fg_core::parse_size(s)
+        .map_err(|_| Error::Definition(format!("memory={s:?} is not like \"4GB\"")))
 }
 
 impl Server {
@@ -961,11 +948,23 @@ impl Server {
                     spec.name, spec.gpu, spec.hosts
                 )));
             }
+            let limits: Vec<String> = fits
+                .iter()
+                .map(|n| {
+                    format!(
+                        "{} {:.1} GB",
+                        n.host,
+                        n.resources.memory_bytes as f64 / (1u64 << 30) as f64
+                    )
+                })
+                .collect();
             fits.retain(|n| n.resources.memory_bytes == 0 || n.resources.memory_bytes >= memory);
             if fits.is_empty() {
                 return Err(Error::Planning(format!(
-                    "p.worker({:?}): no host with memory >= {}",
-                    spec.name, spec.memory
+                    "p.worker({:?}): memory={} is more than the memory limit of every node it may run on ({})",
+                    spec.name,
+                    spec.memory,
+                    limits.join(", ")
                 )));
             }
             // The home node first, then the others in turn. Generator calls run on processes

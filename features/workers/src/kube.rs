@@ -87,6 +87,7 @@ mod tests {
             image: None,
             rootfs: None,
             binds: vec![],
+            slice: None,
         };
         create_pod_at(&base, &k3s_pod(&launch, "box-1", "fieldgraph"))
             .await

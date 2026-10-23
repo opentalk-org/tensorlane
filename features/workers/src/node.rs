@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use fg_auth::Policy;
-use fg_catalog::{Catalog, WorkerRow, now_micros};
+use fg_catalog::{Catalog, WorkerRow, WorkerStatus, now_micros};
 use fg_core::{Config, Error, PartitionRange, Result};
 use fg_execution::{LogLine, NodeRuntime, StreamFeed};
 use fg_jobs::{DEFAULT_WORKER, identity_from, parse_memory, policy_rejects, worker_specs};
@@ -74,6 +74,8 @@ pub(crate) struct Proc {
     /// Still wanted: a crash restarts it.
     pub wanted: AtomicBool,
     pub hand_started: bool,
+    /// Bytes of the node limit this process holds while it runs (its `memory=`).
+    pub admitted: AtomicU64,
     /// The job whose batch runs now (a `Cancel` of it stops the process).
     pub running: Mutex<Option<String>>,
     /// How the last process of this slot ended: its pid, and its peak memory when its scope
@@ -130,6 +132,11 @@ struct ProjectNode {
 
 pub struct NodeHost {
     pub(crate) opts: NodeOptions,
+    /// Memory for the buffered batches of every job on this node: the node limit less its
+    /// worker processes' `memory=` and headroom (`rebudget`).
+    memory: fg_core::Budget,
+    /// The parent cgroup of its process workers (`launch::node_slice`).
+    slice: Option<String>,
     pub(crate) id: String,
     identity: Identity,
     pub(crate) coord: Arc<CoordLink>,
@@ -345,6 +352,10 @@ impl NodeHost {
         let labels: Vec<String> =
             serde_json::from_value(joined["labels"].clone()).unwrap_or_default();
         let socket = opts.run_dir.join("node.sock");
+        let slice = match opts.mode {
+            Mode::Process => crate::launch::node_slice(opts.resources.memory_bytes)?,
+            _ => None,
+        };
         let node = Arc::new(NodeHost {
             id,
             identity,
@@ -361,6 +372,8 @@ impl NodeHost {
             overlay,
             relayed: Mutex::default(),
             announcers: Mutex::default(),
+            memory: fg_core::Budget::new(buffers(opts.resources.memory_bytes, 0) as usize),
+            slice,
             opts,
         });
 
@@ -689,6 +702,7 @@ impl NodeHost {
             sql: pn.sql.clone(),
             workers: Arc::new(JobPool::new(self.clone(), job.clone())),
             config: self.opts.config.clone(),
+            memory: self.memory.clone(),
             log: Some(Arc::new(JobLog {
                 log: pn.log.clone(),
                 job: job.clone(),
@@ -937,6 +951,7 @@ impl NodeHost {
                 hand_started: false,
                 running: Mutex::new(None),
                 exit: tokio::sync::watch::Sender::new(None),
+                admitted: AtomicU64::new(0),
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
@@ -1005,6 +1020,7 @@ impl NodeHost {
             image: spec.env.as_deref().map(docker_image).transpose()?.flatten(),
             rootfs: env.rootfs.clone(),
             binds: self.image_binds(&overlay),
+            slice: self.slice.clone(),
         })
     }
 
@@ -1038,12 +1054,20 @@ impl NodeHost {
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(100);
             while proc.wanted.load(Ordering::SeqCst) {
+                if !self.admit(&proc, launch.memory_bytes).await {
+                    return;
+                }
                 let started = tokio::time::Instant::now();
                 match self.start_process(&launch).await {
                     Ok(Some(mut child)) => {
                         let pid = child.id().unwrap_or(0);
                         proc.pid.store(pid, Ordering::SeqCst);
+                        self.report_worker(&proc, "", WorkerStatus::Starting, None)
+                            .await;
                         let status = child.wait().await;
+                        proc.admitted.store(0, Ordering::SeqCst);
+                        self.rebudget();
+                        self.notify.notify_waiters();
                         tracing::warn!(worker = %proc.id, ?status, "worker process exited");
                         // Read while the scope still holds its result (`reset_unit` below
                         // clears it; its cgroup and memory.events are already gone).
@@ -1066,6 +1090,58 @@ impl NodeHost {
                 }
             }
         });
+    }
+
+    /// Wait until `bytes` of the node limit are free next to the running workers and the
+    /// minimum for buffers, then hold them; reports the process as waiting meanwhile.
+    /// `false`: the process is no longer wanted.
+    async fn admit(&self, proc: &Proc, bytes: u64) -> bool {
+        let limit = self.opts.resources.memory_bytes;
+        let mut reported = false;
+        loop {
+            if !proc.wanted.load(Ordering::SeqCst) {
+                return false;
+            }
+            let notified = self.notify.notified();
+            let free = {
+                let procs = self.procs.lock().unwrap();
+                let held: u64 = procs
+                    .values()
+                    .map(|p| p.admitted.load(Ordering::SeqCst))
+                    .sum();
+                limit.saturating_sub(held + fg_core::headroom(limit as usize) as u64 + MIN_BUFFERS)
+            };
+            if bytes <= free {
+                proc.admitted.store(bytes.max(1), Ordering::SeqCst);
+                self.rebudget();
+                return true;
+            }
+            if !reported {
+                let reason = format!(
+                    "memory: needs {}, {} free on {}",
+                    gigabytes(bytes),
+                    gigabytes(free),
+                    self.opts.host
+                );
+                self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason))
+                    .await;
+                reported = true;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
+        }
+    }
+
+    /// Set the buffer budget from the memory the running workers hold.
+    fn rebudget(&self) {
+        let held: u64 = self
+            .procs
+            .lock()
+            .unwrap()
+            .values()
+            .map(|p| p.admitted.load(Ordering::SeqCst))
+            .sum();
+        self.memory
+            .set_limit(buffers(self.opts.resources.memory_bytes, held) as usize);
     }
 
     /// Launch one process in this machine's mode. Container modes return `None`: the
@@ -1167,7 +1243,13 @@ impl NodeHost {
         Ok(())
     }
 
-    async fn report_worker(&self, p: &Proc, transport: &str, alive: bool) {
+    async fn report_worker(
+        &self,
+        p: &Proc,
+        transport: &str,
+        status: WorkerStatus,
+        reason: Option<String>,
+    ) {
         let spec = p.spec.lock().unwrap().clone();
         let row = WorkerRow {
             name: p.worker.clone(),
@@ -1180,7 +1262,9 @@ impl NodeHost {
             ops: serde_json::to_string(&spec.ops).unwrap_or_default(),
             transport: transport.into(),
             started: now_micros(),
-            alive,
+            alive: status == WorkerStatus::Running,
+            status,
+            reason,
         };
         if let Err(e) = self
             .coord
@@ -1254,6 +1338,7 @@ impl NodeHost {
                     hand_started: true,
                     running: Mutex::new(None),
                     exit: tokio::sync::watch::Sender::new(None),
+                    admitted: AtomicU64::new(0),
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                     declared: Mutex::default(),
@@ -1285,7 +1370,8 @@ impl NodeHost {
         let transport = peer.kind.as_str();
         proc.assigned.lock().unwrap().clear();
         *proc.peer.lock().unwrap() = Some(peer.clone());
-        self.report_worker(&proc, transport, true).await;
+        self.report_worker(&proc, transport, WorkerStatus::Running, None)
+            .await;
         let jobs: Vec<Arc<JobState>> = self.jobs.lock().unwrap().values().cloned().collect();
         for j in jobs.iter().filter(|j| j.project == proc.project) {
             if let Err(e) = self.assign(&proc, j).await {
@@ -1353,7 +1439,12 @@ impl NodeHost {
         }
         *proc.peer.lock().unwrap() = None;
         proc.busy.store(false, Ordering::SeqCst);
-        self.report_worker(&proc, transport, false).await;
+        let reason = match *proc.exit.borrow() {
+            Some((_, Some(_))) => "out of memory: killed at its memory= limit",
+            _ => "process exited",
+        };
+        self.report_worker(&proc, transport, WorkerStatus::Exited, Some(reason.into()))
+            .await;
         if proc.hand_started {
             self.procs.lock().unwrap().remove(&proc.id);
         }
@@ -1829,6 +1920,23 @@ impl ControlPlane for RemoteControl {
     fn is_cancelled(&self, _job_id: &str) -> bool {
         self.job.cancelled.load(Ordering::SeqCst)
     }
+}
+
+/// Bytes of the node limit no worker may take: the buffers' minimum, enough for the floors
+/// of a node's edges.
+const MIN_BUFFERS: u64 = 256 << 20;
+
+/// The buffer budget of a node: its limit less the memory its workers hold and headroom,
+/// never under `MIN_BUFFERS`.
+fn buffers(limit: u64, workers: u64) -> u64 {
+    limit
+        .saturating_sub(workers)
+        .saturating_sub(fg_core::headroom(limit as usize) as u64)
+        .max(MIN_BUFFERS)
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 #[cfg(test)]

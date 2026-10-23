@@ -30,6 +30,8 @@ pub struct Ctx {
     pub system: Arc<SystemWriter>,
     pub workers: Arc<dyn WorkerPool>,
     pub config: Config,
+    /// The node's memory budget (`NodeRuntime::memory`).
+    pub memory: fg_core::Budget,
     /// The commit log on a cluster; `None` commits straight into Lance (test mode).
     pub log: Option<Arc<dyn CommitLog>>,
     sinks: Mutex<HashMap<String, Arc<CommitSink>>>,
@@ -227,6 +229,8 @@ pub struct NodeRuntime {
     pub workers: Arc<dyn WorkerPool>,
     pub config: Config,
     pub log: Option<Arc<dyn CommitLog>>,
+    /// The node's memory for buffered batches, shared by its jobs.
+    pub memory: fg_core::Budget,
 }
 
 impl NodeRuntime {
@@ -318,6 +322,7 @@ impl NodeRuntime {
             )),
             workers: self.workers.clone(),
             config: self.config.clone(),
+            memory: self.memory.clone(),
             log: self.log.clone(),
             sinks: Mutex::default(),
             batchers: Mutex::default(),
@@ -350,7 +355,7 @@ impl NodeRuntime {
                 } else {
                     EdgeKind::Bounded
                 };
-                let (tx, rx) = edge(kind, self.config.edge);
+                let (tx, rx) = edge(kind, &self.memory);
                 let ordered = index
                     .node(c)
                     .is_ok_and(|n| stream::stream_args(n).iter().any(|a| &a.table == t));
@@ -363,7 +368,7 @@ impl NodeRuntime {
         let mut producer_out: HashMap<String, Sender> = HashMap::new();
         for t in &wiring.tables {
             if let Some(p) = wiring.listed_producer.get(t) {
-                let (tx, rx) = edge(EdgeKind::Stored, self.config.edge);
+                let (tx, rx) = edge(EdgeKind::Stored, &self.memory);
                 producer_out.insert(p.clone(), tx);
                 table_in.insert(t.clone(), rx);
             }
@@ -547,7 +552,7 @@ impl NodeRuntime {
             let Some(mut rx) = consumer_in.remove(&format!("{}<{}", node.id, arg.table)) else {
                 continue;
             };
-            let log = Arc::new(fg_streaming::LiveLog::new(self.config.edge));
+            let log = Arc::new(fg_streaming::LiveLog::new(&self.memory));
             // Later passes read the committed version, unless the rows or the column are
             // not stored: then every pass reads the log.
             let column_stored = arg

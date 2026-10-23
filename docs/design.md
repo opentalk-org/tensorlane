@@ -97,8 +97,8 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Op` | call, `name` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create`, `fg store set` |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create`, `fg store set` |
 | Errors | `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -585,8 +585,12 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Buffering between steps.** A stored output is its own buffer: the producer commits
     at full speed and each reader reads the committed table at its own pace, so a fast
     download runs ahead of a slow trainer on disk, not in RAM. A `store=False` output
-    goes through a bounded in-memory queue (rows and bytes); when it is full the sender
+    goes through an in-memory queue; when the node's memory budget has no room the sender
     blocks, and the stall travels upstream until it reaches a stored step.
+  - **Memory.** One limit per node (`fg node --memory`, default its cgroup limit or RAM)
+    covers its workers and its buffers; the kernel enforces each worker's `memory=` and
+    the total. Every queue keeps its next 4 batches in memory and shares the rest of the
+    limit; past it, stored queues spill to local disk and `store=False` queues block.
   - **Bounded resources.** Every in-memory queue is bounded; a worker gets its next
     `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
     waiting for upload are bounded, so a slow object store blocks the producer; the disk

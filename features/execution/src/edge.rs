@@ -1,17 +1,27 @@
-//! Edges between stages. A stored edge never blocks its producer: past its in-memory
-//! capacity it spills batches to a local Arrow IPC file and the reader drains them in order.
-//! A `store=False` edge is a bounded queue: a full queue blocks the sender, and the stall
-//! travels upstream until it reaches a stored step (design §7).
+//! Edges between stages, drawing on the node's memory budget (`fg_core::Budget`, design
+//! §7). Each edge keeps the next `FLOOR_BATCHES` batches at its read head in memory whatever
+//! their size; the rest it takes from the budget while there is room.
+//!
+//! - A stored edge never blocks its producer: past the budget it writes the batches that
+//!   will be read last (each new batch at its tail) to a local Arrow IPC file, and the
+//!   reader reads them back in order, the next spilled batch ahead of time.
+//! - A `store=False` edge blocks its sender when the budget has no room past its floor.
+//!   The stall travels upstream until it reaches a stored step.
+//!
+//! No cycle of stages can deadlock on memory: every edge can always take its floor, so a
+//! reader that runs always gets a batch, and only `store=False` edges ever wait. A cycle made
+//! only of `store=False` edges does not exist: feedback loops close through live logs and
+//! stored tables.
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Error, QueueBound, Result};
+use fg_core::{Budget, Error, FLOOR_BATCHES, Holder, Result};
 use tokio::sync::Notify;
 
 /// One message: a batch of rows in table order. `fresh` is false when the rows were
@@ -65,36 +75,38 @@ pub enum EdgeKind {
     Bounded,
 }
 
-struct Spill {
-    file: File,
-    write_pos: u64,
-    read_pos: u64,
-    count: usize,
+/// Where a queued batch is.
+enum Place {
+    Memory(Msg),
+    Disk {
+        at: u64,
+        len: u64,
+    },
+    /// Being read back from the spill file.
+    Loading,
+}
+
+struct Slot {
+    place: Place,
+    bytes: usize,
 }
 
 struct State {
-    mem: VecDeque<Msg>,
-    mem_rows: usize,
-    mem_bytes: usize,
-    spill: Option<Spill>,
+    queue: VecDeque<Slot>,
+    /// The sequence number of `queue[0]`.
+    front: u64,
+    file: Option<Arc<File>>,
+    file_len: u64,
+    /// Read-backs running.
+    loading: usize,
     senders: usize,
-}
-
-impl State {
-    fn pop(&mut self) -> Option<Msg> {
-        let m = self.mem.pop_front()?;
-        self.mem_rows -= m.batch.num_rows();
-        self.mem_bytes -= m.batch.get_array_memory_size();
-        Some(m)
-    }
 }
 
 struct Inner {
     kind: EdgeKind,
-    bound: QueueBound,
+    holder: Holder,
     state: Mutex<State>,
     readable: Notify,
-    writable: Notify,
 }
 
 pub struct Sender {
@@ -110,19 +122,19 @@ pub struct Receiver {
     held: Option<Msg>,
 }
 
-pub fn edge(kind: EdgeKind, bound: QueueBound) -> (Sender, Receiver) {
+pub fn edge(kind: EdgeKind, budget: &Budget) -> (Sender, Receiver) {
     let inner = Arc::new(Inner {
         kind,
-        bound,
+        holder: budget.holder(),
         state: Mutex::new(State {
-            mem: VecDeque::new(),
-            mem_rows: 0,
-            mem_bytes: 0,
-            spill: None,
+            queue: VecDeque::new(),
+            front: 0,
+            file: None,
+            file_len: 0,
+            loading: 0,
             senders: 1,
         }),
         readable: Notify::new(),
-        writable: Notify::new(),
     });
     (
         Sender {
@@ -152,41 +164,28 @@ impl Drop for Sender {
 }
 
 fn encode(msg: &Msg) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
+    let mut body = vec![msg.fresh as u8 | (msg.deleted as u8) << 1];
     {
         let mut w =
             StreamWriter::try_new(&mut body, &msg.batch.schema()).map_err(Error::storage)?;
         w.write(&msg.batch).map_err(Error::storage)?;
         w.finish().map_err(Error::storage)?;
     }
-    let mut out = Vec::with_capacity(body.len() + 9);
-    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    out.push(msg.fresh as u8 | (msg.deleted as u8) << 1);
-    out.extend_from_slice(&body);
-    Ok(out)
+    Ok(body)
 }
 
-fn read_spilled(sp: &mut Spill) -> Result<Msg> {
-    sp.file.seek(SeekFrom::Start(sp.read_pos))?;
-    let mut r = BufReader::new(&sp.file);
-    let mut len = [0u8; 8];
-    r.read_exact(&mut len)?;
-    let mut fresh = [0u8; 1];
-    r.read_exact(&mut fresh)?;
-    let n = u64::from_le_bytes(len) as usize;
-    let mut body = vec![0u8; n];
-    r.read_exact(&mut body)?;
-    sp.read_pos += 9 + n as u64;
-    sp.count -= 1;
-    let mut sr = StreamReader::try_new(std::io::Cursor::new(body), None).map_err(Error::storage)?;
+fn decode(bytes: Vec<u8>) -> Result<Msg> {
+    let flags = bytes[0];
+    let mut sr =
+        StreamReader::try_new(std::io::Cursor::new(&bytes[1..]), None).map_err(Error::storage)?;
     let batch = sr
         .next()
         .ok_or_else(|| Error::Storage("empty spill record".into()))?
         .map_err(Error::storage)?;
     Ok(Msg {
         batch,
-        fresh: fresh[0] & 1 != 0,
-        deleted: fresh[0] & 2 != 0,
+        fresh: flags & 1 != 0,
+        deleted: flags & 2 != 0,
     })
 }
 
@@ -201,49 +200,113 @@ impl Sender {
     }
 
     pub async fn send(&self, msg: Msg) -> Result<()> {
+        let bytes = msg.batch.get_array_memory_size();
+        let inner = &self.inner;
         loop {
+            let room = inner.holder.room();
             {
-                let mut st = self.inner.state.lock().unwrap();
-                let spilling = st.spill.as_ref().is_some_and(|s| s.count > 0);
-                let (rows, bytes) = (msg.batch.num_rows(), msg.batch.get_array_memory_size());
-                if !spilling
-                    && self
-                        .inner
-                        .bound
-                        .admits(st.mem_rows, st.mem_bytes, rows, bytes)
-                {
-                    st.mem_rows += rows;
-                    st.mem_bytes += bytes;
-                    st.mem.push_back(msg);
+                let mut st = inner.state.lock().unwrap();
+                let in_memory = if st.queue.len() < FLOOR_BATCHES {
+                    inner.holder.take_floor(bytes);
+                    true
+                } else {
+                    inner.holder.try_take(bytes)
+                };
+                if in_memory {
+                    st.queue.push_back(Slot {
+                        place: Place::Memory(msg),
+                        bytes,
+                    });
                     drop(st);
-                    self.inner.readable.notify_one();
+                    inner.readable.notify_one();
                     return Ok(());
                 }
-                if self.inner.kind == EdgeKind::Stored {
-                    if st.spill.is_none() {
-                        st.spill = Some(Spill {
-                            file: tempfile::tempfile()?,
-                            write_pos: 0,
-                            read_pos: 0,
-                            count: 0,
-                        });
+                if inner.kind == EdgeKind::Stored {
+                    // The new batch is read last: it goes to disk.
+                    if st.file.is_none() {
+                        st.file = Some(Arc::new(tempfile::tempfile()?));
                     }
-                    let sp = st.spill.as_mut().unwrap();
-                    let bytes = encode(&msg)?;
-                    sp.file.seek(SeekFrom::Start(sp.write_pos))?;
-                    let mut w = BufWriter::new(&sp.file);
-                    w.write_all(&bytes)?;
-                    w.flush()?;
-                    drop(w);
-                    sp.write_pos += bytes.len() as u64;
-                    sp.count += 1;
+                    let body = encode(&msg)?;
+                    let at = st.file_len;
+                    st.file.as_ref().unwrap().write_all_at(&body, at)?;
+                    st.file_len += body.len() as u64;
+                    st.queue.push_back(Slot {
+                        place: Place::Disk {
+                            at,
+                            len: body.len() as u64,
+                        },
+                        bytes,
+                    });
                     drop(st);
-                    self.inner.readable.notify_one();
+                    inner.readable.notify_one();
                     return Ok(());
                 }
             }
-            self.inner.writable.notified().await;
+            room.await;
         }
+    }
+}
+
+impl Inner {
+    /// Take the head batch if it is in memory, and read back the next spilled batch ahead of
+    /// the reader. `Err(true)`: the edge is drained and closed.
+    fn take(self: &Arc<Self>) -> Result<std::result::Result<Msg, bool>> {
+        let mut st = self.state.lock().unwrap();
+        let out = match st.queue.front().map(|s| &s.place) {
+            Some(Place::Memory(_)) => {
+                let slot = st.queue.pop_front().unwrap();
+                st.front += 1;
+                self.holder.release(slot.bytes);
+                let Place::Memory(m) = slot.place else {
+                    unreachable!()
+                };
+                Ok(m)
+            }
+            _ => Err(st.queue.is_empty() && st.senders == 0),
+        };
+        if st.queue.is_empty() && st.loading == 0 {
+            st.file = None;
+            st.file_len = 0;
+        }
+        // The head, and the batch after it, come back from disk ahead of the reader.
+        for i in 0..st.queue.len().min(2) {
+            if let Place::Disk { at, len } = st.queue[i].place {
+                st.queue[i].place = Place::Loading;
+                st.loading += 1;
+                let seq = st.front + i as u64;
+                let file = st.file.clone().expect("a spilled batch has a file");
+                let me = self.clone();
+                tokio::spawn(async move {
+                    let read = tokio::task::spawn_blocking(move || -> Result<Msg> {
+                        let mut buf = vec![0u8; len as usize];
+                        file.read_exact_at(&mut buf, at)?;
+                        decode(buf)
+                    })
+                    .await
+                    .map_err(Error::worker)
+                    .and_then(|r| r);
+                    let mut st = me.state.lock().unwrap();
+                    st.loading -= 1;
+                    let i = (seq - st.front) as usize;
+                    let slot = &mut st.queue[i];
+                    match read {
+                        Ok(m) => {
+                            // Read-backs are floor batches: the reader is about to take them.
+                            me.holder.take_floor(slot.bytes);
+                            slot.place = Place::Memory(m);
+                        }
+                        Err(e) => {
+                            tracing::warn!("edge read-back: {e}");
+                            slot.place = Place::Disk { at, len };
+                        }
+                    }
+                    drop(st);
+                    me.readable.notify_waiters();
+                    me.readable.notify_one();
+                });
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -255,53 +318,20 @@ impl Receiver {
         }
         loop {
             let notified = self.inner.readable.notified();
-            {
-                let mut st = self.inner.state.lock().unwrap();
-                if let Some(m) = st.pop() {
-                    drop(st);
-                    self.inner.writable.notify_one();
-                    return Ok(Some(m));
-                }
-                if let Some(sp) = st.spill.as_mut()
-                    && sp.count > 0
-                {
-                    let m = read_spilled(sp)?;
-                    if sp.count == 0 {
-                        st.spill = None;
-                    }
-                    return Ok(Some(m));
-                }
-                if st.senders == 0 {
-                    return Ok(None);
-                }
+            match self.inner.take()? {
+                Ok(m) => return Ok(Some(m)),
+                Err(true) => return Ok(None),
+                Err(false) => notified.await,
             }
-            notified.await;
         }
     }
-}
 
-impl Receiver {
-    /// The next message already queued (in memory or spilled), without waiting.
+    /// The next message already queued and in memory, without waiting.
     fn try_next(&mut self) -> Result<Option<Msg>> {
         if let Some(m) = self.held.take() {
             return Ok(Some(m));
         }
-        let mut st = self.inner.state.lock().unwrap();
-        if let Some(m) = st.pop() {
-            drop(st);
-            self.inner.writable.notify_one();
-            return Ok(Some(m));
-        }
-        if let Some(sp) = st.spill.as_mut()
-            && sp.count > 0
-        {
-            let m = read_spilled(sp)?;
-            if sp.count == 0 {
-                st.spill = None;
-            }
-            return Ok(Some(m));
-        }
-        Ok(None)
+        Ok(self.inner.take()?.ok())
     }
 
     /// The next message, with the row messages queued right behind it appended (same
@@ -356,17 +386,11 @@ pub async fn broadcast(outs: &[Sender], msg: Msg) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use arrow::array::{ArrayRef, Int64Array};
 
     use super::*;
-
-    fn rows(n: usize) -> QueueBound {
-        QueueBound {
-            rows: n,
-            bytes: usize::MAX,
-        }
-    }
 
     fn big(mb: usize) -> Msg {
         Msg::rows(
@@ -379,39 +403,6 @@ mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn bytes_bound_memory_whatever_the_row_count() {
-        let bound = QueueBound {
-            rows: 1 << 30,
-            bytes: 8 << 20,
-        };
-        // Stored: 16 batches of 4 MB; what exceeds 8 MB spills.
-        let (tx, mut rx) = edge(EdgeKind::Stored, bound);
-        for _ in 0..16 {
-            tx.send(big(4)).await.unwrap();
-        }
-        {
-            let st = tx.inner.state.lock().unwrap();
-            assert!(st.mem_bytes <= 8 << 20, "{} bytes in memory", st.mem_bytes);
-            assert_eq!(st.mem.len() + st.spill.as_ref().unwrap().count, 16);
-            assert!(st.spill.as_ref().unwrap().count >= 14);
-        }
-        drop(tx);
-        let mut n = 0;
-        while rx.recv().await.unwrap().is_some() {
-            n += 1;
-        }
-        assert_eq!(n, 16);
-        // store=False: a batch over the bound alone still moves; a second one waits.
-        let (tx, mut rx) = edge(EdgeKind::Bounded, bound);
-        tx.send(big(16)).await.unwrap();
-        let blocked =
-            tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(big(1))).await;
-        assert!(blocked.is_err(), "over the byte bound: the sender waits");
-        assert!(rx.recv().await.unwrap().is_some());
-        tx.send(big(1)).await.unwrap();
-    }
-
     fn msg(v: i64) -> Msg {
         Msg::rows(
             RecordBatch::try_from_iter([("x", Arc::new(Int64Array::from(vec![v])) as ArrayRef)])
@@ -420,9 +411,73 @@ mod tests {
         )
     }
 
+    fn value(m: &Msg) -> i64 {
+        m.batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    #[tokio::test]
+    async fn a_stored_edge_spills_its_tail_past_the_budget_and_reads_in_order() {
+        let one = big(4).batch.get_array_memory_size();
+        let budget = Budget::new(6 * one);
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
+        for i in 0..16 {
+            tx.send(Msg::rows(big(4).batch, i % 2 == 0)).await.unwrap();
+        }
+        // 4 floor batches and 2 more fit; the rest, read last, are on disk.
+        assert_eq!(budget.used(), 6 * one);
+        {
+            let st = tx.inner.state.lock().unwrap();
+            assert!(matches!(st.queue[5].place, Place::Memory(_)));
+            assert!(matches!(st.queue[6].place, Place::Disk { .. }));
+        }
+        drop(tx);
+        let mut fresh = Vec::new();
+        while let Some(m) = rx.recv().await.unwrap() {
+            fresh.push(m.fresh);
+        }
+        assert_eq!(fresh, (0..16).map(|i| i % 2 == 0).collect::<Vec<_>>());
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn big_batches_flow_through_memory_when_the_budget_has_room() {
+        let budget = Budget::new(1 << 30);
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
+        for _ in 0..3 {
+            tx.send(big(64)).await.unwrap();
+        }
+        assert!(
+            tx.inner.state.lock().unwrap().file.is_none(),
+            "nothing spilled"
+        );
+        drop(tx);
+        for _ in 0..3 {
+            assert!(rx.recv().await.unwrap().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn store_false_edges_hold_four_batches_then_wait_for_room() {
+        let budget = Budget::new(10);
+        let (tx, mut rx) = edge(EdgeKind::Bounded, &budget);
+        for i in 0..FLOOR_BATCHES as i64 {
+            tx.send(msg(i)).await.unwrap();
+        }
+        let blocked = tokio::time::timeout(Duration::from_millis(50), tx.send(msg(9))).await;
+        assert!(blocked.is_err(), "past its floor the edge waits");
+        assert_eq!(value(&rx.recv().await.unwrap().unwrap()), 0);
+        tx.send(msg(4)).await.unwrap();
+    }
+
     #[tokio::test]
     async fn recv_batch_joins_queued_rows_in_order_and_stops_at_deletes() {
-        let (tx, mut rx) = edge(EdgeKind::Stored, rows(16));
+        let budget = Budget::new(1 << 30);
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
         for i in 0..3 {
             tx.send(msg(i)).await.unwrap();
         }
@@ -443,48 +498,5 @@ mod tests {
             1
         );
         assert!(rx.recv_batch(100).await.unwrap().is_none());
-
-        // Messages that spilled to disk join too.
-        let (tx, mut rx) = edge(EdgeKind::Stored, rows(2));
-        for i in 0..10 {
-            tx.send(msg(i)).await.unwrap();
-        }
-        drop(tx);
-        assert_eq!(
-            rx.recv_batch(100).await.unwrap().unwrap().batch.num_rows(),
-            10
-        );
-    }
-
-    #[tokio::test]
-    async fn stored_edge_spills_in_order_without_blocking() {
-        let (tx, mut rx) = edge(EdgeKind::Stored, rows(2));
-        for i in 0..10 {
-            tx.send(msg(i)).await.unwrap();
-        }
-        drop(tx);
-        let mut got = Vec::new();
-        while let Some(m) = rx.recv().await.unwrap() {
-            got.push(
-                m.batch
-                    .column(0)
-                    .as_any()
-                    .downcast_ref::<Int64Array>()
-                    .unwrap()
-                    .value(0),
-            );
-        }
-        assert_eq!(got, (0..10).collect::<Vec<_>>());
-    }
-
-    #[tokio::test]
-    async fn bounded_edge_blocks_until_read() {
-        let (tx, mut rx) = edge(EdgeKind::Bounded, rows(1));
-        tx.send(msg(1)).await.unwrap();
-        let blocked =
-            tokio::time::timeout(std::time::Duration::from_millis(50), tx.send(msg(2))).await;
-        assert!(blocked.is_err(), "a full bounded edge blocks the sender");
-        assert!(rx.recv().await.unwrap().is_some());
-        tx.send(msg(3)).await.unwrap();
     }
 }

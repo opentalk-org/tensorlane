@@ -59,6 +59,8 @@ pub struct Launch {
     /// with the host paths it sees.
     pub rootfs: Option<PathBuf>,
     pub binds: Vec<PathBuf>,
+    /// The node's parent cgroup (`node_slice`) its process scope goes in.
+    pub slice: Option<String>,
 }
 
 /// The small image container and pod workers start from when their env is a uv lockfile:
@@ -225,6 +227,9 @@ pub fn cgroup_wrapper(l: &Launch) -> Option<Vec<String>> {
         format!("--unit={}", cgroup_unit(l)),
         format!("--property=CPUQuota={}%", (l.cpu * 100.0).round() as i64),
     ];
+    if let Some(slice) = &l.slice {
+        w.push(format!("--slice={slice}"));
+    }
     if l.memory_bytes > 0 {
         w.push(format!("--property=MemoryMax={}", l.memory_bytes));
         w.push("--property=MemorySwapMax=0".into());
@@ -248,6 +253,86 @@ pub fn oom_score_wrapper() -> Vec<String> {
             "--".into(),
         ],
         None => Vec::new(),
+    }
+}
+
+/// The parent cgroup of this node's process workers, its memory capped at the node limit,
+/// so the kernel enforces the total while each worker keeps its own `memory=` limit.
+/// `FG_NO_CGROUP` runs workers without limits (`None`); otherwise a machine that gives the
+/// user no cgroups is an error, rather than workers running unlimited.
+pub fn node_slice(limit: u64) -> Result<Option<String>> {
+    if std::env::var_os("FG_NO_CGROUP").is_some() {
+        return Ok(None);
+    }
+    let no_limits = |why: String| {
+        Error::Worker(format!(
+            "fg node: worker processes cannot get memory limits ({why}); set FG_NO_CGROUP=1 to run them without"
+        ))
+    };
+    if !cgroups_delegated() {
+        return Err(no_limits("`systemd-run --user --scope` fails".into()));
+    }
+    stop_dead_slices();
+    let slice = format!("fg-node-{}.slice", std::process::id());
+    let ok = |args: &[&str]| {
+        std::process::Command::new(args[0])
+            .args(&args[1..])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let created = ok(&[
+        "systemd-run",
+        "--user",
+        &format!("--slice={slice}"),
+        "--scope",
+        "--quiet",
+        "true",
+    ]);
+    let max = format!("MemoryMax={limit}");
+    if !(created
+        && ok(&[
+            "systemctl",
+            "--user",
+            "set-property",
+            "--runtime",
+            &slice,
+            &max,
+            "MemorySwapMax=0",
+        ]))
+    {
+        return Err(no_limits(format!("cannot create {slice}")));
+    }
+    Ok(Some(slice))
+}
+
+/// Stop the slices of node runtimes that died without stopping theirs.
+fn stop_dead_slices() {
+    let Ok(out) = std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "list-units",
+            "fg-node-*.slice",
+            "--plain",
+            "--no-legend",
+            "--all",
+        ])
+        .output()
+    else {
+        return;
+    };
+    for unit in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+        let dead = unit
+            .strip_prefix("fg-node-")
+            .and_then(|r| r.strip_suffix(".slice"))
+            .and_then(|pid| pid.parse::<u32>().ok())
+            .is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists());
+        if dead {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "stop", unit])
+                .status();
+        }
     }
 }
 
@@ -346,6 +431,7 @@ mod tests {
             image: None,
             rootfs: None,
             binds: vec![],
+            slice: None,
         }
     }
 

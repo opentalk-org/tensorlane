@@ -73,6 +73,10 @@ impl Runtime {
             workers: Arc::new(PyWorkerPool::new(worker)),
             config: Config::test_mode(),
             log: None,
+            memory: {
+                let machine = fg_core::machine_memory();
+                fg_core::Budget::new(machine - fg_core::headroom(machine))
+            },
         });
         Ok(Runtime { rt, host, node })
     }
@@ -273,6 +277,8 @@ impl Runtime {
                 transport,
                 started: fg_catalog::now_micros(),
                 alive: true,
+                status: fg_catalog::WorkerStatus::Running,
+                reason: None,
             })
             .await
         })

@@ -1,6 +1,7 @@
 //! Edges between stages (checklist C-PERF-011): rows a stage hands to the next, in table
-//! order. In memory, a reader keeping up with its producer; spilled, a reader that lags, so
-//! the stored edge writes batches to its local Arrow IPC file and reads them back in order.
+//! order, on a 64 MB node budget. In memory, a reader keeping up with its producer; spilled,
+//! a reader that lags, so the stored edge writes the batches past the budget to a local
+//! Arrow IPC file and the reader reads them back in order.
 //! Reordering for ordered readers is measured by the `reorder` bench.
 //!
 //! `cargo bench -p fg-benches --bench edge` (`FG_BENCH_ROWS`, default 2000000).
@@ -12,9 +13,9 @@ use fg_benches::{RUNS, header, peak_rss_mb, report_rate, time};
 use fg_execution::{EdgeKind, Msg, edge};
 
 const BATCH_ROWS: u64 = 1024;
-/// In-memory capacity of an edge (`Config::edge`).
-fn capacity() -> fg_core::QueueBound {
-    fg_core::Config::default().edge
+/// The node budget the edge draws on: 64 MB, so the lagging reader's edge spills.
+fn budget() -> fg_core::Budget {
+    fg_core::Budget::new(64 << 20)
 }
 
 /// A batch of rows of about 100 bytes: an `_id` and a 64-byte payload.
@@ -57,7 +58,7 @@ fn main() {
     for _ in 0..RUNS {
         let (_, s) = time(|| {
             rt.block_on(async {
-                let (tx, mut rx) = edge(EdgeKind::Stored, capacity());
+                let (tx, mut rx) = edge(EdgeKind::Stored, &budget());
                 let send = {
                     let batches = batches.clone();
                     tokio::spawn(async move {
@@ -77,7 +78,7 @@ fn main() {
         mem_rows.push(n as f64 / s / 1e6);
         let (_, s) = time(|| {
             rt.block_on(async {
-                let (tx, mut rx) = edge(EdgeKind::Stored, capacity());
+                let (tx, mut rx) = edge(EdgeKind::Stored, &budget());
                 for b in &batches {
                     tx.send(Msg::rows(b.clone(), true)).await.unwrap();
                 }

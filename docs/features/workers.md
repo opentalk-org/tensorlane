@@ -38,6 +38,14 @@ reaches a worker, and what the deployment modes do. The semantics are in
 
 The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment variable.
 
+| `fg node` flag | Meaning | Default |
+| --- | --- | --- |
+| `--connect fg://host:port` | The coordinator | required |
+| `--runtime process\|docker\|k3s` | How workers run (below) | `process` |
+| `--policy FILE` | What this host accepts (`docs/features/auth.md`) | none |
+| `--memory SIZE\|PERCENT` | Memory for everything on the node, its workers included: `64GB`, `512MB`, `80%` | the node's cgroup `memory.max`, else `MemTotal` |
+
+
 | Variable | Read by | Meaning | Default |
 | --- | --- | --- | --- |
 | `FG_LISTEN` | `fg server` | Bind address for clients and nodes | `0.0.0.0:7333` |
@@ -55,7 +63,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes stop after it has had no job on the node this long | `300000` |
 | `FG_TRANSPORTS` | any process | Allowed transports (`shm,unix,tcp`); tests use it to force one | all |
 | `FG_SHM_DIR` | any process | Where shared-memory segments live | `/dev/shm` |
-| `FG_NO_CGROUP` | `fg node` | Do not wrap process workers in a cgroup | unset |
+| `FG_NO_CGROUP` | `fg node` | Run process workers without cgroups, so without memory or CPU limits | unset |
 | `FG_DOCKER_SOCKET` | `fg node --runtime docker` | Docker Engine API socket | `/var/run/docker.sock` |
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command | none |
@@ -66,14 +74,14 @@ At `p.run` the coordinator places every worker definition before it records the 
 - The implicit `default` worker serves the ops no `p.worker` names. It runs one process
   on the home node.
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
-  have at least `gpu` GPUs and `memory` RAM. Its `count` processes are dealt over those
+  have at least `gpu` GPUs and a memory limit of at least `memory`. Its `count` processes are dealt over those
   nodes, home node first.
 - A worker serving a call that runs on the home node (a source, N→M, N→1, a value call,
   `by=`, DDP, a per-row op with a stream parameter, or a graph holding one) keeps all its
   processes on the home node when the home node has `count` × `gpu` GPUs. The home node is one that holds every such worker; when no
   node can, planning fails.
 - No match is a planning error naming the worker: "no host labelled …", "no host with
-  gpu …", "no host with memory …".
+  gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs.
 
 ## Starting and restarting workers
@@ -85,9 +93,25 @@ At `p.run` the coordinator places every worker definition before it records the 
 - `fg worker NAME --connect unix://<node dir>/node.sock` starts one more process of
   `NAME` by hand. It adds to the `count` processes the node runtime starts; it is not
   restarted.
-- In `process` mode each worker runs in its own cgroup when the machine delegates cgroups
-  to the user (`systemd-run --user --scope` with `CPUQuota` and `MemoryMax` from `cpu=`
-  and `memory=`). Without that, the limits are not enforced.
+- In `process` mode each worker runs in its own cgroup (`systemd-run --user --scope` with
+  `CPUQuota` and `MemoryMax` from `cpu=` and `memory=`), inside the node's slice
+  `fg-node-<pid>.slice`, whose `MemoryMax` is the node limit. A machine that gives the user
+  no cgroups makes `fg node` fail at start, unless `FG_NO_CGROUP` is set.
+
+## Memory
+
+The node limit (`--memory`) covers the node's buffers and every worker process it runs:
+- **The kernel enforces both limits:** each worker's cgroup at its `memory=`, the node's
+  slice at the node limit.
+- **Admission.** A worker process starts only when its `memory=` fits next to the running
+  workers, min(10%, 4 GB) of headroom and 256 MB for buffers. Until then it waits, and
+  `fg.workers` shows `status` `waiting` with a `reason` like "memory: needs 24.0 GB,
+  10.0 GB free on gpu-1". A worker whose `memory=` is more than every node's limit is a
+  planning error naming it and the nodes.
+- **Buffers.** The edges, live logs and reorder buffers of the node's jobs share what is
+  left: the node limit less the running workers' `memory=` and the headroom, set again
+  whenever a worker starts or stops (`docs/features/execution.md`).
+
 
 ## Environments
 

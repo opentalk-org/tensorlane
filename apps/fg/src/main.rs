@@ -38,6 +38,11 @@ enum Command {
         runtime: Option<String>,
         #[arg(long)]
         policy: Option<PathBuf>,
+        /// Memory for everything on this node, its worker processes included: a size
+        /// (`64GB`, `512MB`) or a percent of the machine's (`80%`). Default: the node's
+        /// cgroup limit, else all of the machine's memory.
+        #[arg(long)]
+        memory: Option<String>,
     },
     /// Start one worker process by hand.
     Worker {
@@ -284,7 +289,8 @@ fn cluster_ca() -> Result<String> {
         .with_context(|| format!("reading the cluster CA {} (set FG_CA)", path.display()))
 }
 
-fn machine_resources() -> fg_protocol::Resources {
+/// This machine's CPUs and GPUs, and the node's memory limit.
+fn machine_resources(memory_bytes: u64) -> fg_protocol::Resources {
     let cpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
     let gpu = std::fs::read_dir("/dev")
         .map(|d| {
@@ -297,14 +303,6 @@ fn machine_resources() -> fg_protocol::Resources {
                 .count()
         })
         .unwrap_or(0) as f64;
-    let memory_bytes = std::fs::read_to_string("/proc/meminfo")
-        .ok()
-        .and_then(|m| {
-            m.lines()
-                .find_map(|l| l.strip_prefix("MemTotal:"))
-                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-        })
-        .map_or(0, |kb| kb * 1024);
     fg_protocol::Resources {
         cpu,
         gpu,
@@ -319,7 +317,13 @@ async fn node(
     connect: Option<String>,
     runtime: Option<String>,
     policy: Option<PathBuf>,
+    memory: Option<String>,
 ) -> Result<()> {
+    let machine = fg_core::machine_memory() as u64;
+    let memory_limit = match memory {
+        Some(m) => fg_core::parse_limit(&m, machine)?,
+        None => machine,
+    };
     let policy = policy.map(|p| fg_auth::Policy::load(&p)).transpose()?;
     let connect = connect.context("fg node needs --connect fg://host:port")?;
     let mode = fg_workers::Mode::parse(runtime.as_deref().unwrap_or("process"))?;
@@ -356,7 +360,7 @@ async fn node(
         ca_pem: cluster_ca()?,
         token: std::env::var("FG_TOKEN").ok(),
         policy,
-        resources: machine_resources(),
+        resources: machine_resources(memory_limit),
         config,
         worker_idle: std::time::Duration::from_millis(
             env_or("FG_WORKER_IDLE_MS", "300000").parse()?,
@@ -470,7 +474,8 @@ async fn main() -> Result<()> {
             connect,
             runtime,
             policy,
-        } => node(connect, runtime, policy).await?,
+            memory,
+        } => node(connect, runtime, policy, memory).await?,
         Command::Worker { name, connect } => worker(name, connect)?,
         Command::Token {
             action:

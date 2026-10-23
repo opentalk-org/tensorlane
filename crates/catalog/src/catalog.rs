@@ -732,8 +732,8 @@ impl Catalog {
     // ── workers and secrets ────────────────────────────────────────────────────
 
     pub async fn upsert_worker(&self, w: &WorkerRow) -> Result<()> {
-        sqlx::query("INSERT INTO workers (project, name, process, host, env, cpu, gpu, memory, ops, transport, started, alive) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
-                     ON CONFLICT (project, name, process) DO UPDATE SET alive = excluded.alive, ops = excluded.ops, transport = excluded.transport")
+        sqlx::query("INSERT INTO workers (project, name, process, host, env, cpu, gpu, memory, ops, transport, started, alive, status, reason) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) \
+                     ON CONFLICT (project, name, process) DO UPDATE SET alive = excluded.alive, ops = excluded.ops, transport = excluded.transport, status = excluded.status, reason = excluded.reason")
             .bind(&self.project)
             .bind(&w.name)
             .bind(&w.process)
@@ -746,6 +746,8 @@ impl Catalog {
             .bind(&w.transport)
             .bind(w.started)
             .bind(w.alive as i64)
+            .bind(w.status.as_str())
+            .bind(&w.reason)
             .execute(&self.pool)
             .await
             .map_err(err)?;
@@ -753,7 +755,7 @@ impl Catalog {
     }
 
     pub async fn workers(&self) -> Result<Vec<WorkerRow>> {
-        let rows = sqlx::query("SELECT name, process, host, env, cpu, gpu, memory, ops, transport, started, alive FROM workers WHERE project = $1 ORDER BY started")
+        let rows = sqlx::query("SELECT name, process, host, env, cpu, gpu, memory, ops, transport, started, alive, status, reason FROM workers WHERE project = $1 ORDER BY started")
             .bind(&self.project)
             .fetch_all(&self.pool)
             .await
@@ -772,6 +774,9 @@ impl Catalog {
                     transport: r.try_get(8).map_err(err)?,
                     started: r.try_get(9).map_err(err)?,
                     alive: r.try_get::<i64, _>(10).map_err(err)? != 0,
+                    status: crate::WorkerStatus::parse(&r.try_get::<String, _>(11).map_err(err)?)
+                        .ok_or_else(|| Error::Storage("unknown worker status".into()))?,
+                    reason: r.try_get(12).map_err(err)?,
                 })
             })
             .collect()
