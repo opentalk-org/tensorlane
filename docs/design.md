@@ -642,8 +642,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   is loaded into a hash table.
 - **`by=` routing.** Keys hash to 4096 fixed buckets. Each bucket is one call with its own
   state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
-  another process with its state from its last yield. Changing `count` moves buckets and
-  recomputes nothing. A single hot key is still one process.
+  another process with its state from its last yield. Changing `count` is placement
+  (section 4): it moves buckets and recomputes nothing. A single hot key is still one
+  process.
 
 **Deployment modes.** A machine's node runtime launches workers in one of three modes
 (`fg node --runtime …`); a cluster can mix them, and pipeline code never changes:
