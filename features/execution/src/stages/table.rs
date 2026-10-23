@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow::array::{Array, ArrayRef, RecordBatch, new_null_array};
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
 use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
@@ -21,7 +21,7 @@ use futures::{StreamExt, TryStreamExt};
 
 use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
 use crate::commit::Write;
-use crate::edge::{Msg, Receiver, Sender, broadcast};
+use crate::edge::{Msg, Receiver, Sender};
 use crate::reorder::ReorderBuffer;
 use crate::runtime::Ctx;
 use crate::util::{
@@ -45,6 +45,92 @@ pub(crate) struct ColumnPlan {
     /// `Value` arguments, resolved when the stage starts.
     values: Vec<ResolvedValue>,
 }
+
+/// A reader of a table stage's rows and the columns it reads (`None`: whole rows). A row
+/// whose cell failed reaches only the readers that do not read that cell.
+pub struct Reader {
+    pub out: Sender,
+    pub reads: Option<Vec<String>>,
+}
+
+impl Reader {
+    /// The columns of `table` that `node` reads, `None` when it reads whole rows.
+    pub fn reads(node: &fg_protocol::NodeSpec, table: &str) -> Option<Vec<String>> {
+        let NodeKind::Call { args, .. } = &node.kind else {
+            return None;
+        };
+        let mut reads = Vec::new();
+        for a in args {
+            match &a.value {
+                ArgValue::Column {
+                    table: t, column, ..
+                }
+                | ArgValue::Stream {
+                    table: t,
+                    column: Some(column),
+                    ..
+                } if t == table => reads.push(column.clone()),
+                ArgValue::Rows { table: t } | ArgValue::Stream { table: t, .. } if t == table => {
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        Some(reads)
+    }
+
+    /// This reader's part of a message: without the rows whose read cells failed.
+    fn part(&self, msg: &Msg) -> Result<Option<Msg>> {
+        let schema = msg.batch.schema();
+        let failed: Vec<usize> = (0..schema.fields().len())
+            .filter(|i| schema.field(*i).name().starts_with(FAILED))
+            .collect();
+        if msg.deleted || failed.is_empty() {
+            return Ok(Some(msg.clone()));
+        }
+        let mut drop = vec![false; msg.batch.num_rows()];
+        for i in &failed {
+            let column = &schema.field(*i).name()[FAILED.len()..];
+            if self
+                .reads
+                .as_ref()
+                .is_some_and(|r| !r.iter().any(|c| c == column))
+            {
+                continue;
+            }
+            let f = msg.batch.column(*i).as_boolean();
+            for (d, j) in drop.iter_mut().zip(0..f.len()) {
+                *d |= f.value(j);
+            }
+        }
+        let keep: Vec<u32> = (0..drop.len() as u32)
+            .filter(|j| !drop[*j as usize])
+            .collect();
+        if keep.is_empty() {
+            return Ok(None);
+        }
+        let visible: Vec<usize> = (0..schema.fields().len())
+            .filter(|i| !failed.contains(i))
+            .collect();
+        let batch = take_rows(&msg.batch, &keep)?
+            .project(&visible)
+            .map_err(Error::storage)?;
+        Ok(Some(Msg::rows(batch, msg.fresh)))
+    }
+}
+
+/// Deliver a table stage's message to each reader, as its part.
+async fn send(readers: &[&Reader], msg: &Msg) -> Result<()> {
+    for r in readers {
+        if let Some(m) = r.part(msg)? {
+            r.out.send(m).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Per computed column with failed cells: which rows failed (`__fg_failed:<column>`).
+const FAILED: &str = "__fg_failed:";
 
 pub struct TableStage {
     table: String,
@@ -162,7 +248,7 @@ impl TableStage {
         mut self,
         ctx: Arc<Ctx>,
         input: Option<Receiver>,
-        outs: Vec<Sender>,
+        outs: Vec<Reader>,
     ) -> Result<()> {
         self.resolve_init_values(&ctx).await?;
         let this = Arc::new(self);
@@ -242,7 +328,7 @@ impl TableStage {
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
         mut msgs: futures::stream::BoxStream<'static, Result<Msg>>,
-        outs: &[Sender],
+        outs: &[Reader],
     ) -> Result<()> {
         let inflight = ctx.config.inflight_batches.max(1);
         let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
@@ -277,19 +363,19 @@ impl TableStage {
             drop(tx);
             Ok::<_, Error>(())
         };
-        let (ordered, unordered): (Vec<Sender>, Vec<Sender>) =
-            outs.iter().cloned().partition(|o| o.is_ordered());
+        let (ordered, unordered): (Vec<&Reader>, Vec<&Reader>) =
+            outs.iter().partition(|r| r.out.is_ordered());
         let drain = async {
             let mut reorder = ReorderBuffer::new(&ctx.memory);
             while let Some((seq, r)) = done.recv().await {
                 let m = r?;
                 if let Some(m) = &m {
-                    broadcast(&unordered, m.clone()).await?;
+                    send(&unordered, m).await?;
                 }
                 if !ordered.is_empty() {
                     reorder.insert(seq, m)?;
                     while let Some(m) = reorder.pop()? {
-                        broadcast(&ordered, m).await?;
+                        send(&ordered, &m).await?;
                     }
                 }
             }
@@ -314,7 +400,7 @@ impl TableStage {
     async fn follow_edits(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
-        outs: &[Sender],
+        outs: &[Reader],
         mut version: u64,
     ) -> Result<()> {
         let mut rx = ctx.tables.subscribe(&self.table);
@@ -337,7 +423,8 @@ impl TableStage {
                     .cloned()
                     .collect();
                 if !gone.is_empty() {
-                    broadcast(outs, Msg::deleted(gone)).await?;
+                    let readers: Vec<&Reader> = outs.iter().collect();
+                    send(&readers, &Msg::deleted(gone)).await?;
                 }
                 if !changes.written.is_empty()
                     && let Some(ds) = ctx.tables.latest(&self.table).await?
@@ -352,7 +439,7 @@ impl TableStage {
                         {
                             let b = self.mask_stale(ctx, b)?;
                             if let Some(m) = self.process(ctx, Msg::rows(b, true)).await? {
-                                broadcast(outs, m).await?;
+                                send(&outs.iter().collect::<Vec<_>>(), &m).await?;
                             }
                         }
                     }
@@ -402,7 +489,6 @@ impl TableStage {
         }
         let mut batch = msg.batch;
         let n = batch.num_rows();
-        let mut failed = vec![false; n];
         // A failed cell skips the columns computed from it, not the row's other columns.
         let mut failed_by: HashMap<&str, Vec<bool>> = HashMap::new();
         let mut fresh = msg.fresh;
@@ -420,9 +506,6 @@ impl TableStage {
             let (b, computed) = self.compute(ctx, c, batch, &mut skip).await?;
             batch = b;
             fresh |= computed;
-            for (a, s) in failed.iter_mut().zip(&skip) {
-                *a |= *s;
-            }
             failed_by.insert(c.name.as_str(), skip);
         }
         // GPU handles no column of this table read go back to their producers; the batch
@@ -431,14 +514,19 @@ impl TableStage {
         for (h, producer) in unread {
             ctx.workers.discard(&producer, h).await;
         }
-        let keep: Vec<u32> = (0..batch.num_rows() as u32)
-            .filter(|i| !failed[*i as usize])
-            .collect();
-        let batch = take_rows(&batch, &keep)?;
         let visible: Vec<usize> = (0..batch.num_columns())
             .filter(|i| !is_internal(batch.schema().field(*i).name()))
             .collect();
-        let batch = batch.project(&visible).map_err(Error::storage)?;
+        let mut batch = batch.project(&visible).map_err(Error::storage)?;
+        for (column, skip) in failed_by.iter().filter(|(_, s)| s.contains(&true)) {
+            let mask = Arc::new(BooleanArray::from(skip.clone())) as ArrayRef;
+            batch = set_column(
+                &batch,
+                &format!("{FAILED}{column}"),
+                mask,
+                Default::default(),
+            )?;
+        }
         Ok((batch.num_rows() > 0).then_some(Msg::rows(batch, fresh)))
     }
 
@@ -632,7 +720,7 @@ impl TableStage {
                     source[*i as usize] = Some((2, j));
                 }
             }
-            errors_n = resp.errors.len() as u64;
+            errors_n = bad.iter().filter(|b| **b).count() as u64;
             computed_ok = misses.len() as u64 - errors_n;
             let vi = resp
                 .values

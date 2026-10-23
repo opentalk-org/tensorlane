@@ -382,7 +382,7 @@ def test_8_5_develop_and_debug(p, tmp_path):
     log = Log(tmp_path / "log.txt")
     lp = str(log.path)
     raw = p.table("raw", fg.op(source)(n=40, log=lp))
-    raw["split"] = fg.op(flaky_split, retries=0)(raw.speaker)
+    raw["split"] = fg.op(flaky_split, retries=1)(raw.speaker)
     raw["n"] = fg.op(make_count(lp), name="count")(raw.text)
     job = p.run(raw, raw.split, raw.n, limit=8).wait(60)  # [1]
     assert job.status == "succeeded", job._error

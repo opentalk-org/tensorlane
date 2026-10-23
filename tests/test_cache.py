@@ -362,7 +362,7 @@ def fail_always(x: int) -> int:
 
 def test_each_distinct_traceback_is_stored_once(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(2000)])
-    t["y"] = fg.op(fail_always, retries=0)(t.x)
+    t["y"] = fg.op(fail_always, retries=1)(t.x)
     p.run(t.y).wait()
     tb = rows(p, "SELECT traceback FROM fg.errors LIMIT 1")[0]["traceback"]
     assert len(rows(p, "SELECT _id FROM fg.errors")) == 2000

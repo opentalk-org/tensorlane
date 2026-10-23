@@ -114,7 +114,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     )
 
     tiny = p.table("tiny", [{"id": "a", "v": 1}])
-    tiny["late"] = fg.op(slow, timeout=0.2, retries=0)(tiny.v)
+    tiny["late"] = fg.op(slow, timeout=0.2, retries=1)(tiny.v)
     nums["tripled"] = fg.op(
         lambda v: [3 * x for x in v],
         name="tripled",

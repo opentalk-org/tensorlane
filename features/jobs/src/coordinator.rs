@@ -81,6 +81,29 @@ fn defined_recipes(
     Ok(recipes)
 }
 
+/// The op key of a column's recipe, as `fg.ops` records it.
+fn recipe_op_key(
+    index: &GraphIndex,
+    graph: &fg_protocol::GraphSpec,
+    table: &str,
+    column: &str,
+) -> Result<String> {
+    let node = index
+        .column_node(table, column)
+        .ok_or_else(|| Error::Planning(format!("{table}.{column} is not a computed column")))?;
+    let NodeKind::Call { op, .. } = &node.kind else {
+        return Err(Error::Planning(format!(
+            "{table}.{column} is not an op call"
+        )));
+    };
+    let spec = graph
+        .ops
+        .iter()
+        .find(|o| &o.name == op)
+        .ok_or_else(|| Error::Planning(format!("unknown op {op:?}")))?;
+    Ok(crate::streaming::recorded_op_key(index, op, spec.op_key).to_hex())
+}
+
 impl Coordinator {
     /// Take back a job an earlier coordinator process planned and that still runs (a
     /// restart): its recipes count for conflicts again, and its outputs get tagged when it
@@ -121,6 +144,18 @@ impl Coordinator {
         let index = GraphIndex::new(&req.graph)?;
         let (listed, live_tables) = index.listed(&req.targets)?;
         crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
+        for op in &req.refresh {
+            // store=False ops run inside whoever reads them and have no cache to ignore.
+            let runs = index.op(op).is_ok_and(|o| !o.options.store)
+                || listed.iter().any(|id| {
+                    matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { op: o, .. }) if o == op)
+                });
+            if !runs {
+                return Err(Error::Planning(format!(
+                    "refresh= names op {op:?}, which this job does not run"
+                )));
+            }
+        }
         for w in &req.graph.workers {
             for op in &w.ops {
                 if index.op(op).is_err() {
@@ -186,8 +221,9 @@ impl Coordinator {
         for (col, v) in &recipes {
             if current.get(col) != Some(v) {
                 let (t, c) = col.split_once('.').unwrap();
+                let op_key = recipe_op_key(&index, &req.graph, t, c)?;
                 self.catalog
-                    .define_recipe(t, c, v, v, Some(&job_id))
+                    .define_recipe(t, c, &op_key, v, Some(&job_id))
                     .await?;
             }
         }

@@ -121,8 +121,8 @@ class Op:
             raise ValueError(f"op {self.name!r}: init= is only for classes")
         if batch is not None and not isinstance(batch, Batch):
             raise TypeError("batch= takes an fg.Batch")
-        if concurrency < 1 or retries < 0 or (timeout is not None and timeout <= 0):
-            raise ValueError("concurrency >= 1, retries >= 0 and timeout > 0 are required")
+        if concurrency < 1 or retries < 1 or (timeout is not None and timeout <= 0):
+            raise ValueError("concurrency >= 1, retries >= 1 (attempts) and timeout > 0 are required")
         if isinstance(stream, str):
             raise TypeError("stream= is a sequence of parameter names, e.g. stream=['rows']")
         sig = inspect.signature(target)

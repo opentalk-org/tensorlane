@@ -487,7 +487,7 @@ impl Inner {
             .plan
             .graph
             .op(op)
-            .map(|o| o.options.retries + 1)
+            .map(|o| o.options.retries)
             .unwrap_or(1)
             .max(2)
     }

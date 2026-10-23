@@ -21,8 +21,8 @@ calls (design §7). The code is `features/batching` (the queue) and
   `MemoryError`, or whose message contains "out of memory" (CUDA errors), or when its
   worker process is killed by its cgroup's memory limit (`memory=` in `p.worker`). The
   batch is not sent again whole: the queue splits it in half and sends both halves. These
-  splits do not use up `retries`. A single row that runs out of memory is retried `retries`
-  times like any failure, then recorded in `fg.errors` as `OutOfMemory`.
+  splits do not use up `retries`. A single row that runs out of memory gets `retries`
+  attempts like any failure, then each attempt is recorded in `fg.errors` as `OutOfMemory`.
 - **In flight after out of memory.** Each out-of-memory outcome halves the batches the
   queue keeps in flight (at least 1). Every 8 batches that fit add one back, up to
   `count × concurrency`. This changes placement only.

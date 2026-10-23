@@ -78,20 +78,39 @@ def test_retries_then_success(p):
 
 def test_failed_rows_are_recorded_and_absent_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
-    t["y"] = fg.op(always_fails, retries=1)(t.x)
+    t["y"] = fg.op(always_fails, retries=2)(t.x)
     j = p.run(t.y).wait()
     assert j.status == "succeeded"
     errs = rows(
         p,
-        "SELECT _id, error_type, message, attempt, traceback FROM fg.errors WHERE job = ? ORDER BY _id",
+        "SELECT _id, error_type, message, attempt, traceback FROM fg.errors WHERE job = ? ORDER BY _id, attempt",
         [j.id],
     )
     assert [(e["_id"], e["error_type"], e["attempt"]) for e in errs] == [
+        ("a", "ValueError", 1),
         ("a", "ValueError", 2),
+        ("b", "ValueError", 1),
         ("b", "ValueError", 2),
     ]
     assert "bad row 1" in errs[0]["message"] and "Traceback" in errs[0]["traceback"]
     assert progress(j)["always_fails"]["failed"] == 2
+
+
+def two_children(x: int | None) -> Iterator[dict]:
+    yield {"v": x}
+    yield {"v": x}
+
+
+def test_a_failed_cell_drops_its_row_only_for_its_readers(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    t["f"] = fg.op(always_fails, retries=1)(t.x)
+    of_x = p.table("of_x", fg.op(two_children)(t.x))
+    of_f = p.table("of_f", fg.op(two_children, name="children_of_f")(t.f))
+    j = p.run(t.f, of_x, of_f).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, f FROM t ORDER BY _pos") == [{"_id": "a", "f": None}, {"_id": "b", "f": None}]
+    assert [r["v"] for r in rows(p, "SELECT v FROM of_x ORDER BY _pos")] == [1, 1, 2, 2]
+    assert rows(p, "SELECT count(*) AS n FROM of_f") == [{"n": 0}]
 
 
 def test_timeout_counts_as_a_failure(p):
@@ -102,7 +121,7 @@ def test_timeout_counts_as_a_failure(p):
         return x
 
     t = p.table("t", [{"id": "a", "x": 1}])
-    t["y"] = fg.op(slow, timeout=0.1, retries=0)(t.x)
+    t["y"] = fg.op(slow, timeout=0.1, retries=1)(t.x)
     j = p.run(t.y).wait()
     assert rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [j.id]) == [
         {"error_type": "TimeoutError"}
@@ -159,7 +178,9 @@ def test_ops_and_recipes_are_recorded(p):
         p, "SELECT name, op_key, code_hash, reaches, defined_in_job FROM fg.ops WHERE name = 'double'"
     )
     assert op["defined_in_job"] == j.id and f"{__name__}.double" in op["reaches"]
-    assert rows(p, 'SELECT table_name, "column" FROM fg.recipes') == [{"table_name": "t", "column": "y"}]
+    assert rows(p, 'SELECT table_name, "column", op_key FROM fg.recipes') == [
+        {"table_name": "t", "column": "y", "op_key": op["op_key"]}
+    ]
     calls = rows(p, "SELECT op, status, rows_in FROM fg.calls WHERE job = ?", [j.id])
     assert calls == [{"op": "double", "status": "succeeded", "rows_in": 1}]
 
@@ -181,6 +202,16 @@ def test_a_source_is_one_call(p):
     j = p.run(src).wait()
     calls = rows(p, "SELECT op, status, rows_out FROM fg.calls WHERE job = ?", [j.id])
     assert calls == [{"op": "numbers", "status": "succeeded", "rows_out": 5}]
+
+
+def test_refreshing_an_op_the_job_does_not_run_is_an_error(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    other = fg.op(plus_one)
+    t["z"] = other(t.x)
+    with pytest.raises(Exception, match="plus_one"):
+        p.run(t.y, refresh=[other])
+    assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
 
 
 def test_changing_a_recipe_hides_stale_cells(p):

@@ -563,7 +563,7 @@ def test_rows_added_after_a_date(p):
 def test_cost_report_and_alert_views(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     t["y"] = fg.op(double)(t.x)
-    t["bad"] = fg.op(fail_always, retries=0)(t.x)
+    t["bad"] = fg.op(fail_always, retries=1)(t.x)
     j = p.run(t.y, t.bad).wait()
     cost = p.view(
         "cost",

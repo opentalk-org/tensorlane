@@ -346,7 +346,7 @@ impl NodeRuntime {
         });
 
         // Edges: every consumer of a table stage gets its own; producers feed their table.
-        let mut table_out: BTreeMap<String, Vec<Sender>> = BTreeMap::new();
+        let mut table_out: BTreeMap<String, Vec<table::Reader>> = BTreeMap::new();
         let mut consumer_in: HashMap<String, Receiver> = HashMap::new();
         for (t, consumers) in &wiring.consumers {
             for c in consumers {
@@ -356,11 +356,13 @@ impl NodeRuntime {
                     EdgeKind::Bounded
                 };
                 let (tx, rx) = edge(kind, &self.memory);
-                let ordered = index
-                    .node(c)
-                    .is_ok_and(|n| stream::stream_args(n).iter().any(|a| &a.table == t));
+                let node = index.node(c)?;
+                let ordered = stream::stream_args(node).iter().any(|a| &a.table == t);
                 let tx = if ordered { tx.into_ordered() } else { tx };
-                table_out.entry(t.clone()).or_default().push(tx);
+                table_out.entry(t.clone()).or_default().push(table::Reader {
+                    out: tx,
+                    reads: table::Reader::reads(node, t),
+                });
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }
         }

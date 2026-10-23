@@ -923,6 +923,9 @@ impl StreamStage {
                     row,
                     error,
                 } => {
+                    let n = fails.entry(row.clone()).or_default();
+                    *n += 1;
+                    let tries = *n;
                     report_errors(
                         ctx,
                         &self.op.name,
@@ -930,6 +933,7 @@ impl StreamStage {
                         std::slice::from_ref(&row),
                         &[crate::worker::RowError {
                             row: 0,
+                            attempt: tries,
                             ..error.clone()
                         }],
                     );
@@ -952,16 +956,14 @@ impl StreamStage {
                         }
                         oom_at = Some(positions.clone());
                     }
-                    let n = fails.entry(row.clone()).or_default();
-                    *n += 1;
                     let give_up = match &row {
                         // A row that keeps failing is skipped (design §3.5).
-                        Some(id) if *n >= retries.max(1) => {
+                        Some(id) if tries >= retries => {
                             skipped.insert(id.clone());
                             false
                         }
                         Some(_) => false,
-                        None => *n > retries,
+                        None => tries >= retries,
                     };
                     if give_up || attempt > 64 {
                         ctx.system.flush().await?;

@@ -386,7 +386,7 @@ class Ckpt:
     step: int
 
 
-def make_trainer(log, fail_at, resumable):
+def make_trainer(log, fail_at, resumable, keyed=False):
     def trainer(rows: Iterable[dict], initial: Ckpt) -> Generator[object, None, Ckpt]:
         step = initial.step
         with open(log, "a") as f:
@@ -399,7 +399,7 @@ def make_trainer(log, fail_at, resumable):
             if step == fail_at and not (log.parent / "failed").exists():
                 (log.parent / "failed").write_text("1")
                 raise RuntimeError("boom")
-            yield Metric(step, 0.0)
+            yield {"id": f"m{step}", "step": step} if keyed else Metric(step, 0.0)
             if step % 10 == 0:
                 yield Ckpt(step)
         return Ckpt(step)
@@ -408,11 +408,13 @@ def make_trainer(log, fail_at, resumable):
     return trainer
 
 
-def test_failure_with_resume_continues_from_the_last_checkpoint(p, tmp_path):
+@pytest.mark.parametrize("keyed", [False, True])
+def test_failure_with_resume_continues_from_the_last_checkpoint(p, tmp_path, keyed):
     log = tmp_path / "log.txt"
     t = numbered(p, "t", 50)
-    run = fg.op(make_trainer(log, 37, True), name="trainer", resume="initial")(t, initial=Ckpt(0))
-    metrics = p.table("metrics", run.of(Metric))
+    trainer = make_trainer(log, 37, True, keyed)
+    run = fg.op(trainer, name="trainer", resume="initial")(t, initial=Ckpt(0))
+    metrics = p.table("metrics", run.of(dict if keyed else Metric))
     job = p.run(run, metrics).wait()
     assert job.status == "succeeded", job._error
     starts = [line for line in log.read_text().splitlines() if line.startswith("start")]
@@ -565,7 +567,7 @@ def test_count_without_by_is_one_ddp_call(p):
     assert len(got) == 1
     r = got[0]
     assert (r["rank"], r["world"], r["local"]) == (0, "3", "0")
-    assert r["xs"] == list(range(0, 99, 3))
+    assert r["xs"] == list(range(0, 99, 3))  # row 99 is the remainder of 100 over 3: no rank gets it
     assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'ranked'")) == 1
 
 
@@ -694,7 +696,7 @@ def test_a_failing_gate_stops_the_trainer(p, tmp_path):
         return len(list(rows))
 
     data = p.table("data", [{"id": f"r{i}", "x": -1 if i < 6 else i} for i in range(100)])
-    ok = fg.op(gate, retries=0)(data)
+    ok = fg.op(gate, retries=1)(data)
     model = fg.op(fit)(data, ok=ok)
     job = p.run(ok, model).wait()
     assert job.status == "failed"

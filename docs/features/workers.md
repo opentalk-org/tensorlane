@@ -245,7 +245,7 @@ Rust serving the per-row op `double`.
   flight, and a 10 s limit on dials (`features/transport/src/liveness.rs`). A stopped
   process (SIGSTOP) is not detected this way: its kernel still answers for it.
 - A batch whose worker dies is sent again to another process, or to the same slot once
-  restarted, up to `retries + 1` times (at least twice). After that its rows are recorded
+  restarted, up to `retries` times (at least twice). After that its rows are recorded
   in `fg.errors` as `WorkerDied`, or `OutOfMemory` when the worker's cgroup recorded an
   OOM kill.
 - A batch of a `batch=` op whose worker is OOM-killed is split by the op's queue instead

@@ -375,14 +375,6 @@ impl Receiver {
 /// Batches are joined in `recv_batch` until they hold this many bytes.
 const COALESCE_MAX_BYTES: usize = 1 << 20;
 
-/// Deliver one message to every reader of an output.
-pub async fn broadcast(outs: &[Sender], msg: Msg) -> Result<()> {
-    for o in outs {
-        o.send(msg.clone()).await?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

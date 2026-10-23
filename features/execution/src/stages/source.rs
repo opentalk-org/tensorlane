@@ -86,7 +86,7 @@ impl SourceStage {
             attempt += 1;
             match self.call(ctx, out.as_ref(), attempt).await {
                 Ok(()) => return Ok(()),
-                Err(Error::Worker(e)) if attempt <= self.op.options.retries => {
+                Err(Error::Worker(e)) if attempt < self.op.options.retries => {
                     tracing::warn!("source {} attempt {attempt} failed: {e}", self.op.name);
                 }
                 Err(e) => return Err(e),
@@ -154,12 +154,20 @@ impl SourceStage {
             ctx.check_cancelled()?;
             report_logs(ctx, &self.op.name, "default", &chunk.logs);
             if !chunk.errors.is_empty() {
-                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &chunk.errors);
+                let errors: Vec<_> = chunk
+                    .errors
+                    .iter()
+                    .map(|e| crate::worker::RowError {
+                        attempt,
+                        ..e.clone()
+                    })
+                    .collect();
+                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &errors);
                 let e = &chunk.errors[0];
                 ctx.control
                     .record_call(record(CallStatus::Failed, produced, None))
                     .await?;
-                if attempt > self.op.options.retries {
+                if attempt >= self.op.options.retries {
                     return Err(Error::Worker(format!(
                         "{}: {}: {}",
                         self.op.name, e.error_type, e.message

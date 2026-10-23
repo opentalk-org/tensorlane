@@ -186,7 +186,7 @@ def build(p: fg.Project) -> SimpleNamespace:
 
     band = fg.op(price_band)
     P["band"] = band(P.price)
-    ORD["discount"] = fg.op(coupon, retries=1)(ORD.code)
+    ORD["discount"] = fg.op(coupon, retries=2)(ORD.code)
     streak = p.table("streaks", fg.op(streaks, by="customer")(ORD))
 
     cleaned = fg.op(clean, store=False)(R.text)
@@ -261,7 +261,7 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     )
     check(
         "1→1 with retries: bad coupons in fg.errors",
-        p.sql("SELECT n FROM errors WHERE _id = 'coupon'").to_pylist() == [{"n": 9}],
+        p.sql("SELECT n FROM errors WHERE _id = 'coupon'").to_pylist() == [{"n": 18}],
     )
     langs = p.sql("SELECT language, count(*) AS n FROM reviews GROUP BY 1 ORDER BY 1").to_pylist()
     check("async op with a secret", langs == [{"language": "en", "n": 36}, {"language": "pl", "n": 4}], langs)

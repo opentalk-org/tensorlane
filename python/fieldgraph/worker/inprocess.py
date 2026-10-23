@@ -1,7 +1,7 @@
 """The worker loop: calls user functions on batches. In test mode the node runtime calls this
 object directly (the direct-call transport); process workers run the same code behind FGP.
 
-Per-row calls retry in place up to `retries` times; a timed-out attempt is abandoned (its
+Per-row calls make up to `retries` attempts in place; a timed-out attempt is abandoned (its
 thread is left to finish) and counts as a failure.
 """
 
@@ -148,6 +148,12 @@ class SecretNotSet(LookupError):
 class _Failure(Exception):
     def __init__(self, error_type: str, message: str, tb: str, oom: bool):
         self.error_type, self.message, self.tb, self.oom = error_type, message, tb, oom
+        self.attempt = 1
+        self.earlier: list[_Failure] = []
+
+    def rows(self, i: int) -> list[tuple[int, int, str, str, str, bool]]:
+        """One fg.errors entry per failed attempt of row `i`."""
+        return [(i, f.attempt, f.error_type, f.message, f.tb, f.oom) for f in [*self.earlier, self]]
 
 
 def _failure(e: BaseException) -> _Failure:
@@ -234,21 +240,20 @@ class InProcessWorker:
         split_on_oom: bool = False,
         failed: _Failure | None = None,
     ) -> Any:
-        """Run `fn` up to retries+1 times; raise the last failure. With `split_on_oom`, an
-        out-of-memory failure is raised at once: the node runtime splits the batch instead.
-        `failed`: the failure of an attempt 1 the caller already made."""
-        last: _Failure | None = failed
-        if failed is not None:
-            failed.attempt = 1  # type: ignore[attr-defined]
-        for attempt in range(2 if failed is not None else 1, node.op._retries + 2):
+        """Run `fn` up to `retries` times; raise the last failure, holding the earlier ones.
+        With `split_on_oom`, an out-of-memory failure is raised at once: the node runtime
+        splits the batch instead. `failed`: the failure of an attempt 1 the caller already made."""
+        failures: list[_Failure] = [] if failed is None else [failed]
+        for attempt in range(len(failures) + 1, node.op._retries + 1):
             try:
                 return attempt, self._timed(node, fn)
             except _Failure as f:
-                last = f
-                last.attempt = attempt  # type: ignore[attr-defined]
+                f.attempt = attempt
+                failures.append(f)
                 if f.oom and split_on_oom:
                     break
-        assert last is not None
+        last = failures[-1]
+        last.earlier = failures[:-1]
         raise last
 
     def _timed(self, node: CallNode, fn: Callable[[], Any]) -> Any:
@@ -307,7 +312,7 @@ class InProcessWorker:
                     values = out
                 except _Failure as f:
                     for i in range(n):
-                        errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
+                        errors.extend(f.rows(i))
             elif node.op._is_async and node.op._concurrency > 1:
                 consts, fn = setup
                 values, errors = self._async_rows(node, fn, cols, consts, n)
@@ -330,7 +335,7 @@ class InProcessWorker:
                             node, lambda kw=kwargs: self._call(fn, kw), failed=first
                         )
                     except _Failure as f:
-                        errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
+                        errors.extend(f.rows(i))
         bad = {e[0] for e in errors}
         with tensors.exporting():
             field, arr = codec.encode(
@@ -376,7 +381,8 @@ class InProcessWorker:
         async def one(i: int, sem: asyncio.Semaphore) -> None:
             kwargs = _row_kwargs(consts, cols, i)
             async with sem:
-                for attempt in range(1, node.op._retries + 2):
+                failures: list[_Failure] = []
+                for attempt in range(1, node.op._retries + 1):
                     try:
                         coro = fn(**kwargs)
                         values[i] = await (
@@ -384,9 +390,11 @@ class InProcessWorker:
                         )
                         return
                     except Exception as e:  # noqa: BLE001
-                        if attempt == node.op._retries + 1:
-                            f = _failure(e)
-                            errors.append((i, attempt, f.error_type, f.message, f.tb, f.oom))
+                        f = _failure(e)
+                        f.attempt = attempt
+                        failures.append(f)
+                failures[-1].earlier = failures[:-1]
+                errors.extend(failures[-1].rows(i))
 
         async def main() -> None:
             sem = asyncio.Semaphore(sem_size)
@@ -463,7 +471,7 @@ class InProcessWorker:
                     _, items = self._attempts(node, lambda kw=kwargs: list(self._yields(node, fn(**kw))))
                     records.extend(self._records(node, items, i))
                 except _Failure as f:
-                    errors.append((i, getattr(f, "attempt", 1), f.error_type, f.message, f.tb, f.oom))
+                    errors.extend(f.rows(i))
         return self._yield_batch(records), errors, logs
 
     # ── sources ─────────────────────────────────────────────────────────────

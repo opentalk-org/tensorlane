@@ -748,7 +748,7 @@ def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
     s = sim(2)
     p = s.project()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(20)])
-    train = fg.op(m.train, retries=0)
+    train = fg.op(m.train, retries=1)
     out = p.table("out", train(t))
     p.worker("ddp", ops=[train], count=2, hosts="*")
     job = p.run(out).wait(180)

@@ -240,7 +240,7 @@ def fits_five(x: list[int]) -> list[int]:
 def test_out_of_memory_splits_the_batch_in_half(p):
     BATCHES.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(32)])
-    t["y"] = fg.op(fits_five, batch=fg.Batch(max_items=32), retries=0)(t.x)
+    t["y"] = fg.op(fits_five, batch=fg.Batch(max_items=32), retries=1)(t.x)
     j = p.run(t.y).wait()
     assert j.status == "succeeded", j._error
     assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [i * 2 for i in range(32)]
@@ -257,7 +257,7 @@ def alone_too_big(x: list[int]) -> list[int]:
 
 def test_a_row_that_does_not_fit_alone_is_an_error(p):
     t = p.table("t", [{"id": str(i), "x": v} for i, v in enumerate([1, 2, 99, 4])])
-    t["y"] = fg.op(alone_too_big, batch=fg.Batch(max_items=4), retries=1)(t.x)
+    t["y"] = fg.op(alone_too_big, batch=fg.Batch(max_items=4), retries=2)(t.x)
     j = p.run(t.y).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == [
@@ -266,8 +266,11 @@ def test_a_row_that_does_not_fit_alone_is_an_error(p):
         {"_id": "2", "y": None},
         {"_id": "3", "y": 4},
     ]
-    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors")
-    assert errs == [{"_id": "2", "attempt": 2, "error_type": "MemoryError"}]
+    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors ORDER BY attempt")
+    assert errs == [
+        {"_id": "2", "attempt": 1, "error_type": "MemoryError"},
+        {"_id": "2", "attempt": 2, "error_type": "MemoryError"},
+    ]
 
 
 CALLS = []
