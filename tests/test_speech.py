@@ -118,6 +118,10 @@ def test_speech_pipeline_runs_entries_and_recomputes_only_what_section_9_says(sp
     _, ran = speech.run("all")
     assert set(ran) <= {"normalize"}, ran
 
+    # stage 2 alone reads the ingest tables unlisted: still what "all" trained on, so it hits
+    _, ran = speech.run("classifiers")
+    assert not {"train_voice:call", "train_style:call"} & set(ran), ran
+
     # a) new audio: only the new recordings are processed; training is a new call on all data
     speech.settings.CONFIG["queries"] = ["long interviews", "audiobooks"]
     speech.load()

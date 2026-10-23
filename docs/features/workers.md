@@ -187,8 +187,10 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   dropping the last of them sends `Release` so the sender reuses it. The arena file stays
   until the connection closes, so a third process can map a region passed on to it
   (below); a node removes the arenas of processes that died without removing their own.
-- A per-row `Batch` carries the op's input columns only; rows' `_id`s stay with the node,
-  which matches results by position (a fused graph's router still gets them).
+- A per-row `Batch` carries the op's input columns only, plus `__fg_seed`, each row's RNG
+  seed from its cell key; rows' `_id`s stay with the node, which matches results by
+  position (a fused graph's router still gets them). A `Stream` or `Source` batch carries
+  the call's seed in `stream.seed`.
 - `FG_LOG=fgp=trace` logs every message a process sends and receives
   ([transport.md](transport.md)).
 - QUIC is not implemented.

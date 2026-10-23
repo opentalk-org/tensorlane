@@ -104,7 +104,8 @@ Design:
 19. Every worker is a process speaking one shared protocol. Under it, each connection
     picks the network or a more efficient local transport.
 20. Workers are defined in code, not one per GPU or CPU slot.
-21. The client never materializes data; `p.get` is the only explicit exception.
+21. The client never materializes data; `p.get` and an actor's `Future.result` are the
+    explicit exceptions.
 22. Functions are 1→1, 1→N, N→M and N→1, from their signature.
 23. Nodes group into one input → output node.
 24. A run computes only what is asked: new audio before finetuning needs the processing
@@ -153,10 +154,13 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 ```
 
 - **Client** (`python/fieldgraph`): builds graphs from the API, computes op keys from the
-  code each op reaches, sends graphs, receives status, logs and `p.sql` results.
+  code each op reaches, sends graphs, receives status, logs and `p.sql` results. It sends
+  actor calls straight to the actor's node (actors are not implemented).
 - **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
-  the next number in one sequence. It stores nothing per row.
+  the next number in one sequence. It stores nothing per row. It is control only, plus one
+  relay: actor calls of clients that cannot reach the actor's node. Table data never goes
+  through it.
 - **Node runtime** (`apps/fg node`; `features/execution`, `cache`, `batching`,
   `streaming`, `workers`, `transport`): runs each node as a pipeline of bounded queues,
   starts workers in the machine's deployment mode, commits outputs, cache entries and read

@@ -604,7 +604,7 @@ are per job and per call, not per row.
 | --- | --- | --- |
 | `Hello` | both | process id, role, project, worker name, ops served, language, resources, transports, host id |
 | `Assign` | node → worker | op key, code bundle hash and entry point, `init` args, batch policy, for each op it serves |
-| `Batch` / `Result` | node ↔ worker | Arrow batch of input columns (blobs as hashes) / outputs or per-row errors |
+| `Batch` / `Result` | node ↔ worker | Arrow batch of input columns (blobs as hashes) plus each row's RNG seed, or a call's seed (section 4) / outputs or per-row errors |
 | `Read` / `Rows` | worker ↔ node | stream arguments: next rows from a position |
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
