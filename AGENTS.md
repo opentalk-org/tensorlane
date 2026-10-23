@@ -24,7 +24,10 @@ leases across node runtimes, commits through per-machine commit logs that the co
 fences by lease generation, and an empty catalog is rebuilt from those logs
 (`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
 with its state. Blobs are packed into `store/blobs.lance`, one fragment per commit.
-Scale-out is measured on one machine only. The layout below is
+Scale-out is measured on up to 4 simulated machines on one 6-core host (network, mount and
+UTS namespaces with shaped links, `benches/cluster_sim.py`); never on separate hardware,
+and never at 10–100 machines. Generator calls (DDP ranks, `by=`, streams) run on the home
+node only. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 

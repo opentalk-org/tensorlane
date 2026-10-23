@@ -35,6 +35,7 @@ uv run --project python python benches/wide_cluster.py 3 64       # 64 MB cells,
 uv run --project python python benches/first_row.py 10000
 uv run --project python python benches/rerun.py 1000000
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
+uv run --project python python benches/cluster_sim.py 20000 1,2,4  # simulated machines
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 ```
 
@@ -409,6 +410,40 @@ Not reached: 3 nodes are slower than 1 on the full per-row job. Each node writes
 of `d` into every fragment of `nums` (hash partitions cut across fragments), so a fragment
 gets one column patch per node instead of one. The coordinator still writes every row
 (the logs carry rows, not pre-written fragments).
+
+## Simulated machines
+
+`benches/cluster_sim.py [rows] [machines]`, dev build: `fg server`, Postgres and moto S3
+plus 1, 2 or 4 `fg node` machines, each in its own network, mount and UTS namespace with
+its own cores, over links of 0.5 ms RTT and 10 Gbit (`docs/features/partitions.md`,
+"Simulating machines"). The op burns 1 ms of CPU per row; 20 000 rows. Machine:
+AMD EPYC 4244P 6-Core Processor, 6 cores, Python 3.12.13. The coordinator, the store
+and the client share core 0; machines get cores 1–4. Other agents' builds shared the
+machine; the load column is the 1-minute load average. The first three rows come from an
+earlier run of the same op and links (load 4.8 at its start), the last three from
+`cluster_sim.py` as committed.
+
+| Machines | Wall | Speedup | Coordinator CPU per row | Coordinator peak RSS | Store requests/s | Node bytes per row | Load |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 29.3 s | 1.00 | 35 µs | 130 MB | 23 | 292 | 4.8 |
+| 2 | 13.9 s | 2.11 | 42 µs | 130 MB | 61 | 336 | 4.8 |
+| 4 | 12.5 s | 2.34 | 48 µs | 126 MB | 79 | 620 | 4.8 |
+| 1 | 50.3 s | 1.00 | 46 µs | 116 MB | 15 | 290 | 13.4 |
+| 2 | 25.4 s | 1.98 | 66 µs | 116 MB | 44 | 402 | 12.8 |
+| 4 | 23.3 s | 2.16 | 101 µs | 91 MB | 72 | 659 | 19.6 |
+
+- One machine runs the job whole; two or more split it into one partition lease each.
+- 4 machines are not 2x faster than 2. Unexplained; each run is one sample on a loaded
+  machine, so this is not a measurement of the limit.
+- Coordinator peak RSS stays at 90–130 MB, with 2 000 and 20 000 rows alike (119–122 MB
+  for 2 000 rows in a smaller run), as it holds no per-row state. Its CPU per row grows
+  with machines: commit logs (one per node per 2 s interval here) are built into Lance by
+  the coordinator.
+- Node bytes per row count every byte through the machines' links: commit logs, reads of
+  the input from S3, and control messages. Bytes between the coordinator and the store
+  are not counted.
+- 8 machines and other latencies are not reported: 6 cores cannot give 8 machines a core
+  each.
 
 ## Known limits these numbers show
 

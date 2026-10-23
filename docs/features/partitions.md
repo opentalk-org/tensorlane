@@ -146,7 +146,7 @@ real hosts, on one Linux box without root:
   shared disk.
 
 ```sh
-uv run --project python python benches/cluster_sim.py 8000 1,2,4,8
+uv run --project python python benches/cluster_sim.py 20000 1,2,4
 uv run --project python pytest tests/test_partitions.py -m sim
 ```
 

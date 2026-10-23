@@ -10,12 +10,11 @@ coordinator through a relay as a client on the internet would.
 Faults: `Machine.kill()` (kill -9 of every process on it), `stop()` / `cont()` (SIGSTOP and
 SIGCONT), `cut(*others)` (drop every packet to and from them, or all) and `heal()`.
 
-The benchmark runs a CPU-bound per-row op (about 1 ms per row) and an I/O-ish op (a 64 KiB
-blob in, a blob out) on 1, 2, 4 and 8 machines at two link latencies, and reports wall
-time, speedup, coordinator CPU per row and peak RSS, object-store requests per second and
-bytes over the network per row.
+The benchmark runs a CPU-bound per-row op (1 ms per row) on 1, 2 and 4 machines over
+0.5 ms links and reports wall time, speedup, coordinator CPU per row and peak RSS,
+object-store requests per second and bytes over the network per row.
 
-    uv run --project python python benches/cluster_sim.py [rows, default 8000] [machines, default 1,2,4,8]
+    uv run --project python python benches/cluster_sim.py [rows, default 20000] [machines, default 1,2,4]
 """
 
 from __future__ import annotations
@@ -269,6 +268,7 @@ class Machine:
                 f"mount --bind {fabric.tmp / 'hosts'} /etc/hosts",
                 f"mount --bind {nss} /etc/nsswitch.conf",
                 f"mount -t tmpfs -o mode=0755 tmpfs {self.root}",
+                f"mkdir {self.root}/home {self.root}/tmp",
                 "ip link set lo up",
                 "echo up",
                 "exec sleep infinity",
@@ -432,7 +432,6 @@ class Sim:
         tmp: pathlib.Path,
         machines: int = 0,
         link: Link | None = None,
-        catalog: str = "postgres",
         **env: str,
     ):
         self.tmp = tmp
@@ -461,10 +460,7 @@ class Sim:
         wait_for(lambda: self._store_answers(), 30, "the object store")
         self.boto().create_bucket(Bucket="fgsim")
         self.store = "s3://fgsim/root"
-        self.catalog = None
-        if catalog == "postgres":
-            self._start_postgres()
-            self.catalog = f"postgres://fg@coord:{PG_PORT}/postgres"
+        self._start_postgres()
         self.start_server()
         self.client_port = self.fabric.relay(self.coord, COORD_PORT)
         self.address = f"fg://127.0.0.1:{self.client_port}"
@@ -500,7 +496,6 @@ class Sim:
     def _start_postgres(self):
         data = self.coord.root / "pg"
         env = self._env(self.coord)
-        self.coord.run("mkdir", "-p", str(m_tmp(self.coord)), str(self.coord.root / "home"))
         init = self.coord.start(["initdb", "-D", str(data), "--auth=trust", "-U", "fg"], env, user=True)
         init.p.wait()
         if init.p.returncode:
@@ -521,9 +516,8 @@ class Sim:
             self.coord,
             FG_STATE_DIR=str(self.coord.root / "state"),
             FG_LISTEN=f"0.0.0.0:{COORD_PORT}",
-            **({"FG_CATALOG": self.catalog} if self.catalog else {}),
+            FG_CATALOG=f"postgres://fg@coord:{PG_PORT}/postgres",
         )
-        self.coord.run("mkdir", "-p", str(m_tmp(self.coord)), str(self.coord.root / "home"))
         self.server = self.coord.start([str(FG), "server", "--store", self.store], env)
         self.server.line("fg server on ")
         ca = self.coord.run("cat", str(self.coord.root / "state" / "tls" / "ca.pem"))
@@ -553,7 +547,6 @@ class Sim:
         return m
 
     def start_node(self, m: Machine, **env: str) -> Proc:
-        m.run("mkdir", "-p", str(m_tmp(m)), str(m.root / "home"))
         n = m.start(
             [str(FG), "node", "--connect", f"fg://coord:{COORD_PORT}"],
             self._env(
@@ -583,14 +576,10 @@ class Sim:
         self.fabric.close()
 
 
-def m_tmp(m: Machine) -> pathlib.Path:
-    return m.root / "tmp"
-
-
 # The benchmark.
 
 OPS = """
-import hashlib, pathlib, tempfile, time
+import time
 
 def burn(x: int) -> int:
     end = time.thread_time() + 0.001
@@ -598,16 +587,6 @@ def burn(x: int) -> int:
     while time.thread_time() < end:
         h = (h * 1103515245 + 12345) % 2**31
     return h
-
-def blob(x: int) -> pathlib.Path:
-    f = pathlib.Path(tempfile.mkdtemp()) / "in.bin"
-    f.write_bytes(x.to_bytes(8, "little") * 8192)
-    return f
-
-def digest(f: pathlib.Path) -> pathlib.Path:
-    out = pathlib.Path(tempfile.mkdtemp()) / "out.bin"
-    out.write_bytes(hashlib.blake2b(f.read_bytes()).digest() * 1024)
-    return out
 """
 
 
@@ -625,42 +604,29 @@ def client_project(tmp: pathlib.Path, source: str, name: str):
     return importlib.import_module(name)
 
 
-def measure(n: int, machines: int, link: Link, m, workload: str) -> dict:
+def measure(n: int, machines: int, m) -> dict:
     import fieldgraph as fg
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-sim-"))
-    sim = Sim(tmp, machines, link, FG_COMMIT_INTERVAL_MS="2000")
+    sim = Sim(tmp, machines, Link(0.5, "10gbit"), FG_COMMIT_INTERVAL_MS="2000")
     try:
         p = sim.project()
         t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(n)])
-        if workload == "cpu":
-            t["y"] = fg.op(m.burn)(t.x)
-            outputs = [t.y]
-        else:
-            t["f"] = fg.op(m.blob)(t.x)
-            t["g"] = fg.op(m.digest)(t.f)
-            outputs = [t.f, t.g]
-        before_bytes, before_cpu, before_req = (
-            sim.fabric.bytes(),
-            sim.server.cpu_seconds(),
-            sim.store_requests(),
-        )
+        t["y"] = fg.op(m.burn)(t.x)
+        net, cpu, req = sim.fabric.bytes(), sim.server.cpu_seconds(), sim.store_requests()
         start = time.monotonic()
-        job = p.run(*outputs).wait(3600)
+        job = p.run(t.y).wait(3600)
         wall = time.monotonic() - start
         assert job.status == "succeeded", job._error
-        after_bytes, after_cpu, after_req = sim.fabric.bytes(), sim.server.cpu_seconds(), sim.store_requests()
-        got = p.sql("SELECT count(*) AS n FROM nums").to_pylist()[0]["n"]
+        got = p.sql("SELECT count(*) AS n FROM nums WHERE y IS NOT NULL").to_pylist()[0]["n"]
         assert got == n, got
-        requests = sum(after_req.values()) - sum(before_req.values())
-        node_bytes = sum(after_bytes[k] - before_bytes.get(k, 0) for k in after_bytes if k.startswith("m"))
+        net2 = sim.fabric.bytes()
         return {
             "wall": wall,
-            "rows_per_s": n / wall,
-            "coord_cpu_us_per_row": (after_cpu - before_cpu) / n * 1e6,
-            "coord_rss_mb": sim.server.peak_rss_mb(),
-            "store_req_per_s": requests / wall,
-            "net_bytes_per_row": node_bytes / n,
+            "coord_us_per_row": (sim.server.cpu_seconds() - cpu) / n * 1e6,
+            "coord_mb": sim.server.peak_rss_mb(),
+            "store_req_per_s": (sum(sim.store_requests().values()) - sum(req.values())) / wall,
+            "net_bytes_per_row": sum(net2[k] - net.get(k, 0) for k in net2 if k.startswith("m")) / n,
         }
     finally:
         sim.close()
@@ -675,27 +641,22 @@ def main(n: int, counts: list[int]) -> None:
     if why:
         sys.exit(why)
     m = client_project(pathlib.Path(tempfile.mkdtemp(prefix="fg-sim-client-")), OPS, "sim_ops")
-    print(f"machine: {hardware()}; load average {os.getloadavg()[0]:.1f}; {n} rows")
+    print(f"machine: {hardware()}; {n} rows of a 1 ms CPU op; links 0.5 ms RTT, 10 Gbit")
     print(
-        f"{'workload':8} {'rtt':>6} {'machines':>8} {'wall s':>8} {'rows/s':>8} {'speedup':>7} "
-        f"{'coord us/row':>12} {'coord MB':>8} {'store req/s':>11} {'net B/row':>10}"
+        f"{'machines':>8} {'wall s':>7} {'speedup':>7} {'coord us/row':>12} {'coord MB':>8} {'store req/s':>11} {'net B/row':>9} {'load':>5}"
     )
-    for workload in ("cpu", "blob"):
-        for link in (Link(0.5, "10gbit"), Link(5.0, "1gbit")):
-            one = None
-            for k in counts:
-                r = measure(n, k, link, m, workload)
-                one = r["wall"] if k == 1 else one
-                speedup = one / r["wall"] if one else float("nan")
-                print(
-                    f"{workload:8} {link.rtt_ms:5.1f}ms {k:8} {r['wall']:8.1f} {r['rows_per_s']:8.0f} {speedup:7.2f} "
-                    f"{r['coord_cpu_us_per_row']:12.1f} {r['coord_rss_mb']:8.0f} {r['store_req_per_s']:11.1f} "
-                    f"{r['net_bytes_per_row']:10.0f}",
-                    flush=True,
-                )
+    one = None
+    for k in counts:
+        r = measure(n, k, m)
+        one = r["wall"] if k == 1 else one
+        print(
+            f"{k:8} {r['wall']:7.1f} {one / r['wall'] if one else float('nan'):7.2f} {r['coord_us_per_row']:12.1f} "
+            f"{r['coord_mb']:8.0f} {r['store_req_per_s']:11.1f} {r['net_bytes_per_row']:9.0f} {os.getloadavg()[0]:5.1f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
-    rows = int(sys.argv[1]) if len(sys.argv) > 1 else 8000
-    machines = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [1, 2, 4, 8]
+    rows = int(sys.argv[1]) if len(sys.argv) > 1 else 20000
+    machines = [int(x) for x in sys.argv[2].split(",")] if len(sys.argv) > 2 else [1, 2, 4]
     main(rows, machines)
