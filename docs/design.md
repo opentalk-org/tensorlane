@@ -102,7 +102,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
 | CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create`, `fg store set` |
-| Errors | `RecipeConflict`, `VersionGone`, `PermissionDenied` |
+| Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
 - Names and meanings are frozen. Changes are additive only: new keyword-only options, new
@@ -215,8 +215,9 @@ depends on timing, batching or placement:
   that version.
 - `UNION ALL` of independent sources is the one place where timing picks the order. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
-- A row that fails all its attempts is absent (recorded in `fg.errors`), and so are its
-  descendants. A failed row is sent again after a backoff (100 ms, doubling) that holds no
+- A row that fails all its attempts is recorded in `fg.errors`. Its output cells are NULL,
+  and so are the cells computed from them; the row stays in its table and in views over
+  it. A failed 1→N parent has no children. A failed row is sent again after a backoff (100 ms, doubling) that holds no
   worker process, so the other rows pass the failing one between its attempts, with any
   `count`. Per-row readers wait at most one attempt (up to `timeout`; set it on slow ops),
   not `retries × timeout`. Ordered readers wait for the row's last attempt.
@@ -961,11 +962,11 @@ frozen and versioned like the API:
   files in the same fragments.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
-- System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<uint64>` (not
+- System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<int64>` (not
   null; one element for rows of a source or an editable table, the parent's `_pos` plus
   the yield index for 1→N children, so `ORDER BY _pos` is table order), `_job`, `_parent`
   and `_call` `utf8`, `_cursor`
-  `list<struct<param: utf8, table: utf8, version: uint64, pass: uint64, offset: uint64>>`:
+  `list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>`:
   the call's read positions, each in its stream parameter's table. A position in a
   `store=False` input (a batcher) is followed by the entries its producer's `_cursor` had
   at that row, so a yield points at the stored rows it was computed from.

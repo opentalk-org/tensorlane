@@ -261,6 +261,18 @@ class Result:
     def to_pylist(self) -> list[dict]: ...
 
 
+class RecipeConflict(Exception):
+    """Two running jobs define different recipes for one column."""
+
+
+class VersionGone(Exception):
+    """The version a query or view names was removed by retention and `fg gc`."""
+
+
+class PermissionDenied(Exception):
+    """The token does not give access to that project, job, table or blob."""
+
+
 # ── system tables (SQL), columns frozen; new columns may be added ───────────────
 #
 # fg.jobs      id, name, status, submitted, started, finished, git_commit, git_dirty_hash,
@@ -279,7 +291,6 @@ class Result:
 # Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
 #   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
-# Errors raised by name: RecipeConflict, VersionGone, PermissionDenied.
 # Stored tables are Lance datasets readable without fieldgraph (docs/design.md 8, reading contract).
 #
 # ── CLI ─────────────────────────────────────────────────────────────────────────
