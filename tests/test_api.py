@@ -69,6 +69,9 @@ def test_public_names_match_stub():
     expected = set(funcs) | set(classes) | errors
     exported = set(fg.__all__)
     assert exported == expected, f"extra: {exported - expected}, missing: {expected - exported}"
+    import fieldgraph.cache, fieldgraph.tables, fieldgraph.worker  # noqa: E401, F401
+
+    assert {n for n in dir(fg) if not n.startswith("_")} == expected
 
 
 def test_functions_match_stub():

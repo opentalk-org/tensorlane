@@ -25,3 +25,8 @@ __all__ = [
     "project",
     "secret",
 ]
+
+
+def __dir__() -> list[str]:
+    # Importing a feature subpackage (`fieldgraph.cache`, ...) binds it on this module.
+    return __all__
