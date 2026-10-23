@@ -13,8 +13,8 @@ import subprocess
 import pyarrow as pa
 
 import fieldgraph as fg
-from fieldgraph import _native
 from conftest import FG, Cluster, rows
+from fieldgraph import _native
 
 TRACE = re.compile(r"fgp: conn=(\d+) (send|recv) (\w+) (.*)")
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -67,12 +67,23 @@ class RawClient:
         ctx = ssl.create_default_context(cafile=ca)
         self.sock = ctx.wrap_socket(socket.create_connection((host, int(port))), server_hostname=host)
         self.seq = 0
-        self.send({
-            "type": "Hello", "process": str(os.getpid()), "role": "client", "project": project,
-            "worker": None, "ops": [], "language": "python",
-            "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0}, "transports": ["tcp"],
-            "host": socket.gethostname(), "labels": [], "listen": None, "token": token,
-        })
+        self.send(
+            {
+                "type": "Hello",
+                "process": str(os.getpid()),
+                "role": "client",
+                "project": project,
+                "worker": None,
+                "ops": [],
+                "language": "python",
+                "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0},
+                "transports": ["tcp"],
+                "host": socket.gethostname(),
+                "labels": [],
+                "listen": None,
+                "token": token,
+            }
+        )
         assert self.recv()[0]["type"] == "Hello"
 
     def send(self, msg):
@@ -108,7 +119,9 @@ def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, m
         c.node("h1")
 
         def token(*args):
-            out = subprocess.run([str(FG), "token", "create", *args], env=c.base, capture_output=True, text=True)
+            out = subprocess.run(
+                [str(FG), "token", "create", *args], env=c.base, capture_output=True, text=True
+            )
             assert out.returncode == 0, out.stderr
             return out.stdout.strip()
 
@@ -131,4 +144,3 @@ def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, m
         assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied" and body is None
     finally:
         c.close()
-
