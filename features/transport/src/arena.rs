@@ -91,7 +91,9 @@ impl Arena {
             (None, _) | (_, None) => (want <= self.len).then_some(0),
             (Some(&(head, _, _)), Some(&(o, l, _))) => {
                 let tail = o + l;
-                if tail >= head {
+                // Unwrapped while the newest region starts at or after the oldest; a wrapped
+                // ring may end exactly at the oldest region, and is then full.
+                if o >= head {
                     if self.len - tail >= want {
                         Some(tail)
                     } else if head >= want {
@@ -328,6 +330,18 @@ mod tests {
             Some(0),
             "both released: from the start"
         );
+    }
+
+    #[test]
+    fn a_ring_wrapped_up_to_its_oldest_region_is_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Arena::create(dir.path()).unwrap();
+        let q = ARENA_BYTES / 4;
+        let r: Vec<usize> = (0..4).map(|_| a.reserve(q).unwrap()).collect();
+        a.release(r[0]);
+        assert_eq!(a.reserve(q), Some(0), "wraps into the released start");
+        // The ring now ends where its oldest live region starts.
+        assert_eq!(a.reserve(q), None, "the regions at q.. are still read");
     }
 
     #[test]
