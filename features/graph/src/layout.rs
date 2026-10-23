@@ -525,79 +525,136 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
         }
     }
 
-    // Edges spanning rows: one lane, a column clear of the boxes of the rows it passes and
-    // of the other lanes in those rows and in the channels it crosses (band `2r + 1` is
-    // row `r`, band `2r + 2` the channel below it). Lanes keep a blank column beside a
-    // box when they can; with `share`, a lane may be another edge's.
+    // Edges spanning rows run down lanes: a column clear of the boxes of the rows it
+    // passes and of the other lanes in those rows and in the channels it crosses (band
+    // `2r + 1` is row `r`, band `2r + 2` the channel below it). The edges of one box share
+    // one lane, a trunk each leaves above its target; an edge closing a loop has its own.
+    // Lanes keep a blank column beside a box when they can; with `share`, a lane may be
+    // another edge's.
     let mut nodes: Vec<Node> = (0..n).map(Node::Box).collect();
     let mut used: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut groups: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (i, &(a, b)) in layout.iter().enumerate() {
+        if layer[b] > layer[a] + 1 {
+            let key = if back.contains(&i) {
+                (n + i, 0)
+            } else {
+                (a, 0)
+            };
+            groups.entry(key).or_default().push(i);
+        }
+    }
+    // (group, row) → its lane node.
+    let mut lane_at: BTreeMap<((usize, usize), usize), usize> = BTreeMap::new();
+    for (key, edges) in &groups {
+        let a = layout[edges[0]].0;
+        let ra = layer[a];
+        let rb = edges
+            .iter()
+            .map(|&i| layer[layout[i].1])
+            .max()
+            .unwrap_or(ra);
+        let bands = 2 * ra + 2..=2 * rb;
+        let clear = |c: usize, margin: usize, shared: bool| {
+            (ra + 1..rb).all(|r| {
+                rows[r]
+                    .iter()
+                    .filter(|&&v| matches!(nodes[v], Node::Box(_)))
+                    .all(|&v| c + margin < x[v] || c >= x[v] + BOX + margin)
+            }) && (shared || bands.clone().all(|band| !used.contains(&(band, c))))
+        };
+        let ends: Vec<usize> = std::iter::once(a)
+            .chain(edges.iter().map(|&i| layout[i].1))
+            .collect();
+        let target = ends.iter().map(|&v| x[v] + BOX / 2).sum::<usize>() / ends.len();
+        let tries: &[(usize, bool)] = if share {
+            &[(1, false), (0, false), (0, true)]
+        } else {
+            &[(1, false), (0, false)]
+        };
+        let lane = tries.iter().find_map(|&(margin, shared)| {
+            (0..WIDTH)
+                .filter(|&c| clear(c, margin, shared))
+                .min_by_key(|&c| (c.abs_diff(target), c))
+        });
+        let Some(lane) = lane else {
+            return Err((ra + 1..rb).map(|r| row_layer[r]).collect());
+        };
+        for band in bands {
+            used.insert((band, lane));
+        }
+        for (r, row) in rows.iter_mut().enumerate().take(rb).skip(ra + 1) {
+            nodes.push(Node::Lane);
+            x.push(lane);
+            layer.push(r);
+            row.push(nodes.len() - 1);
+            lane_at.insert((*key, r), nodes.len() - 1);
+        }
+    }
     let mut segs: Vec<Seg> = vec![];
+    let mut trunk_drawn: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (i, &(a, b)) in layout.iter().enumerate() {
         let (ra, rb) = (layer[a], layer[b]);
-        let mut chain = vec![a];
-        if rb > ra + 1 {
-            let bands = 2 * ra + 2..=2 * rb;
-            let clear = |c: usize, margin: usize, shared: bool| {
-                (ra + 1..rb).all(|r| {
-                    rows[r]
-                        .iter()
-                        .filter(|&&v| matches!(nodes[v], Node::Box(_)))
-                        .all(|&v| c + margin < x[v] || c >= x[v] + BOX + margin)
-                }) && (shared || bands.clone().all(|band| !used.contains(&(band, c))))
-            };
-            let target = x[a] + x[b] + BOX;
-            let tries: &[(usize, bool)] = if share {
-                &[(1, false), (0, false), (0, true)]
-            } else {
-                &[(1, false), (0, false)]
-            };
-            let lane = tries.iter().find_map(|&(margin, shared)| {
-                (0..WIDTH)
-                    .filter(|&c| clear(c, margin, shared))
-                    .min_by_key(|&c| ((2 * c).abs_diff(target), c))
-            });
-            let Some(lane) = lane else {
-                return Err((ra + 1..rb).map(|r| row_layer[r]).collect());
-            };
-            for band in bands {
-                used.insert((band, lane));
-            }
-            for (r, row) in rows.iter_mut().enumerate().take(rb).skip(ra + 1) {
-                nodes.push(Node::Lane);
-                x.push(lane);
-                layer.push(r);
-                row.push(nodes.len() - 1);
-                chain.push(nodes.len() - 1);
-            }
-        }
-        chain.push(b);
         let is_back = back.contains(&i);
-        let k = chain.len() - 1;
-        for (j, w) in chain.windows(2).enumerate() {
-            let mut label = vec![];
-            if j == 0 {
-                if is_back {
-                    label.push("loop".to_string());
-                }
-                label.extend(
-                    resolved[i]
-                        .2
-                        .label
-                        .iter()
-                        .filter(|l| !l.is_empty())
-                        .cloned(),
-                );
-            }
-            segs.push(Seg {
-                edge: i,
-                from: w[0],
-                to: w[1],
-                label,
-                back: is_back,
-                first: j == 0,
-                last: j + 1 == k,
-            });
+        let mut label: Vec<String> = vec![];
+        if is_back {
+            label.push("loop".to_string());
         }
+        label.extend(
+            resolved[i]
+                .2
+                .label
+                .iter()
+                .filter(|l| !l.is_empty())
+                .cloned(),
+        );
+        let seg = |from: usize, to: usize, label: Vec<String>, first: bool, last: bool| Seg {
+            edge: i,
+            from,
+            to,
+            label,
+            back: is_back,
+            first,
+            last,
+        };
+        if rb == ra + 1 {
+            segs.push(seg(a, b, label, true, true));
+            continue;
+        }
+        let key = if is_back { (n + i, 0) } else { (a, 0) };
+        if is_back {
+            // The arrowhead and the label go where the loop's edge points: its start.
+            segs.push(seg(a, lane_at[&(key, ra + 1)], label, true, false));
+            for r in ra + 1..rb - 1 {
+                segs.push(seg(
+                    lane_at[&(key, r)],
+                    lane_at[&(key, r + 1)],
+                    vec![],
+                    false,
+                    false,
+                ));
+            }
+            segs.push(seg(lane_at[&(key, rb - 1)], b, vec![], false, true));
+            continue;
+        }
+        if trunk_drawn.insert(key) {
+            let last_row = groups[&key]
+                .iter()
+                .map(|&e| layer[layout[e].1])
+                .max()
+                .unwrap_or(rb);
+            segs.push(seg(a, lane_at[&(key, ra + 1)], vec![], true, false));
+            for r in ra + 1..last_row - 1 {
+                segs.push(seg(
+                    lane_at[&(key, r)],
+                    lane_at[&(key, r + 1)],
+                    vec![],
+                    false,
+                    false,
+                ));
+            }
+        }
+        segs.push(seg(lane_at[&(key, rb - 1)], b, label, false, true));
     }
     let drawn: Vec<Vec<String>> = d.boxes.iter().map(box_lines).collect();
     let width = |v: usize| match nodes[v] {
@@ -620,7 +677,7 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
                 NetKind::FanOut => seg.from,
                 _ => seg.to,
             };
-            if matches!(nodes[end], Node::Box(_)) {
+            if kind == NetKind::FanOut || matches!(nodes[end], Node::Box(_)) {
                 groups.entry((layer[seg.from], end)).or_default().push(s);
             }
         }

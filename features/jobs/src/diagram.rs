@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use datafusion::arrow::array::{Array, ArrayRef, Int64Array, ListArray, StringArray, StructArray};
-use datafusion::arrow::datatypes::Field;
+use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use fg_catalog::Catalog;
 use fg_core::{Error, Result};
@@ -107,8 +107,19 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
                 && !(yields && name == "type")
         };
         let id = schema.index_of("_id").ok();
-        let keep: Vec<usize> = (0..schema.fields().len())
+        // The first two user columns, then arrays, tensors and blobs (which a box shows
+        // differently from plain values), then the others, then `_id`.
+        let user: Vec<usize> = (0..schema.fields().len())
             .filter(|i| shown(i) && Some(*i) != id)
+            .collect();
+        let (first, rest) = user.split_at(user.len().min(2));
+        let (typed, plain): (Vec<usize>, Vec<usize>) =
+            rest.iter().partition(|&&i| is_typed(schema.field(i)));
+        let keep: Vec<usize> = first
+            .iter()
+            .copied()
+            .chain(typed)
+            .chain(plain)
             .chain(id)
             .collect();
         b.columns = keep
@@ -126,6 +137,17 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
             }
         }
     }
+}
+
+/// A tensor (a struct of `data`, `shape`, `dtype`) or a blob column.
+fn is_typed(field: &Field) -> bool {
+    let tensor = match field.data_type() {
+        DataType::Struct(fields) => ["data", "shape", "dtype"]
+            .iter()
+            .all(|n| fields.iter().any(|f| f.name() == n)),
+        _ => false,
+    };
+    tensor || field.metadata().contains_key("fg.blob")
 }
 
 /// One column's cells as text: tensors as dtype and shape (`f32[2×4]`), blobs as
@@ -192,7 +214,7 @@ fn short_dtype(dtype: &str) -> String {
 mod tests {
     use std::sync::Arc;
 
-    use datafusion::arrow::datatypes::{DataType, Fields, Float32Type, Int64Type};
+    use datafusion::arrow::datatypes::{Fields, Float32Type, Int64Type};
 
     use super::*;
 

@@ -16,33 +16,33 @@ Status: partly implemented; test mode runs in one process. What works and what d
 
 `fg diagram` prints a project's pipeline as a box drawing: one box per table, view and
 Value with its columns and first rows, and one edge per input labelled with its shape,
-call and placement ([docs/features/graph.md](docs/features/graph.md)). The tour prints it after its first section;
-these are the first 25 of its rows:
+call and placement ([docs/features/graph.md](docs/features/graph.md)). The tour prints it after its first section,
+one fence per connected part; these are the first 25 rows of the first part:
 
 ```text
 ┌────────────────────────────────┐         ┌────────────────────────────────┐         ┌────────────────────────────────┐
-│ editable table `products`      │         │ editable table `orders`        │         │ editable table `reviews`       │
-│ band = price_band(price)       │         │ discount = coupon(code)        │         │ words = word_count(~clean)     │
-│   1→1 (return) · on default    │         │   1→1 (return) · on default    │         │   1→1 (return) · on default    │
-│ id │ title  │ category │ +3    │         │ id   │ customer │ product │ +4 │         │ ~clean = clean(text)           │
-│ p1 │ item 1 │ games    │       │         │ o000 │ c0       │ p1      │    │         │   1→1 (return) · on default    │
-└────────────────┬───────────────┘         └────────────────┬───────────────┘         │ language = language(~clean, k… │
-                 │                                          │                         │   1→1 (return) · on default    │
-                 │                                          │                         │ id  │ product │ customer │ +5  │
-                 │                                          │                         │ r00 │ p1      │ c0       │     │
-                 │                                          │                         └───────┬────────┬───────┬───────┘
-                 │                                          │                       ┌─────────┬────────┘       │
-                 │                                          │                       │ 1→N (y… │                │
-                 │                                          │                       │ senten… │                │
-                 │                                          │                       │ on def… │                │
-                 │                                          │                       │         │        ┌───────┘
-                 │                                          │                       │         │        │ N→1 (return)
-                 │                                          │                       │         │        │ vocabulary(re…
-                 │                                          │                       │         │        │ on default
-                 │                                          │                    ┌──┼─────────┘        │
-                 │                                          │                    │  │                  │
-                 │                                          │ N→M (yield)        │  │                  │
-                 │                                          │ streaks(orders)    │  │                  │
-                 │                                          │ on default         │  │                  │
-                 │                                          └─────────────────┐  │  │                  │
+│ editable table `products`      │         │ editable table `reviews`       │         │ editable table `customers`     │
+│ band = price_band(price)       │         │ words = word_count(~clean)     │         │ id │ name       │ country │ +1 │
+│   1→1 (return) · on default    │         │   1→1 (return) · on default    │         │ c0 │ customer 0 │ PL      │    │
+│ id │ title  │ category │ +3    │         │ ~clean = clean(text)           │         └────────────────┬───────────────┘
+│ p1 │ item 1 │ games    │       │         │   1→1 (return) · on default    │                          │
+└────────────────┬───────────────┘         │ language = language(~clean, k… │                          │
+                 │                         │   1→1 (return) · on default    │                          │
+                 │                         │ id  │ product │ customer │ +5  │                          │
+                 │                         │ r00 │ p1      │ c0       │     │                          │
+                 │                         └────────────────┬───────────────┘                          │
+                 │                                          ├─────────────────┐                        │
+                 │                                          │ N→1 (return)    │                        │
+                 │                                          │ vocabulary(     │                        │
+                 │                                          │ reviews.text)   │                        │
+                 │                                          │ on default      │                        │
+                 │                                          │                 │  ┌─────────────────────┘
+                 └────────────────────┐                     │                 │  │
+                                      │                     v                 │  │
+                                      │    ┌────────────────────────────────┐ │  │
+                                      │    │ value `vocabulary`             │ │  │
+                                      │    └────────────────┬───────────────┘ │  │
+                                      │                     │    ┌────────────┤  │
+                                      │                     │    │ 1→N (      │  │
+                                      │                     │    │ yield)     │  │
 ```

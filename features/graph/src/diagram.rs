@@ -207,10 +207,6 @@ impl<'a> Builder<'a> {
 
     fn arg(&self, a: &ArgSpec) -> String {
         match &a.value {
-            ArgValue::Const { repr, .. } if repr.chars().count() > 12 => {
-                let repr: String = repr.chars().take(11).collect();
-                format!("{}={repr}…", a.param)
-            }
             ArgValue::Const { repr, .. } => format!("{}={repr}", a.param),
             ArgValue::Column { column, fields, .. } => std::iter::once(self.column(column))
                 .chain(fields.iter().cloned())
@@ -248,26 +244,35 @@ impl<'a> Builder<'a> {
                 table: t.name.clone(),
                 yields: false,
             };
+            let mut marks: Vec<String> = vec![];
             let (title, sample) = match (&t.source, producer) {
                 (TableSource::Editable, _) => (format!("editable table `{}`", t.name), rows),
                 (TableSource::Existing, _) => (format!("table `{}`", t.name), rows),
-                (_, Some(NodeKind::View { store: false, .. })) => (
-                    format!("view (store=False) `{}`", t.name),
-                    Sample::Columns {
-                        table: t.name.clone(),
-                    },
-                ),
-                (_, Some(NodeKind::View { sql, inputs, .. })) => {
+                (
+                    _,
+                    Some(NodeKind::View {
+                        sql, inputs, store, ..
+                    }),
+                ) => {
                     let live: BTreeSet<String> = inputs
                         .iter()
                         .filter(|i| self.ix.producer(i).is_some())
                         .cloned()
                         .collect();
-                    let kind = match (self.set_based)(sql, &live) {
-                        true => "stored view",
-                        false => "view",
+                    marks.push(match (self.set_based)(sql, &live) {
+                        true => "set-based".to_string(),
+                        false => "row-local".to_string(),
+                    });
+                    let sample = match store {
+                        true => rows,
+                        false => {
+                            marks.push("store=False".into());
+                            Sample::Columns {
+                                table: t.name.clone(),
+                            }
+                        }
                     };
-                    (format!("{kind} `{}`", t.name), rows)
+                    (format!("view `{}`", t.name), sample)
                 }
                 (_, Some(NodeKind::Call { op, shape, .. })) => {
                     let name = if t.named {
@@ -302,6 +307,9 @@ impl<'a> Builder<'a> {
                 false => self.anonymous(title.clone()),
             };
             let key = self.add(key, title, sample);
+            for m in marks {
+                self.mark(&key, m);
+            }
             let columns: Vec<String> = t
                 .columns
                 .iter()

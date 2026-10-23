@@ -1,3 +1,5 @@
+From `docs`:
+
 ```text
                                            ┌────────────────────────────────┐
                                            │ editable table `docs`          │
@@ -21,6 +23,7 @@
                                                             v
                                            ┌────────────────────────────────┐
                                            │ view `long`                    │
+                                           │ row-local                      │
                                            │ text    │ _id                  │
                                            │ one two │ a:0                  │
                                            │ three   │ a:1                  │
