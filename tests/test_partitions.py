@@ -792,3 +792,117 @@ def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, 
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] >= 2
     finally:
         c.close()
+
+
+SIM_DEDUP = """
+import json, os, time
+from dataclasses import dataclass, field
+from typing import Iterable, Iterator
+
+
+@dataclass
+class Seen:
+    keys: list = field(default_factory=list)
+
+
+def note(**kv):
+    with open({ec!r}, "a") as f:
+        f.write(json.dumps({{**kv, "host": os.environ.get("FG_HOST_ID")}}) + "\\n")
+
+
+def dedup(rows: Iterable[dict], seen: Seen) -> Iterator[object]:
+    keys = set(seen.keys)
+    note(start=len(keys))
+    for i, r in enumerate(rows):
+        note(row=r["id"], key=r["k"])
+        if os.environ.get("FG_HOST_ID"):
+            time.sleep(0.02)
+        if r["k"] not in keys:
+            keys.add(r["k"])
+            yield {{"id": r["k"], "first": r["id"]}}
+        if i % 3 == 2:
+            yield Seen(sorted(keys))
+"""
+
+
+def sim_dedup(p, m):
+    t = p.table("events", [{"id": f"e{i:04d}", "k": f"k{i % 24}"} for i in range(720)])
+    dedup = fg.op(m.dedup, by="k", resume="seen", retries=5)
+    out = dedup(t, seen=m.Seen())
+    firsts = p.table("firsts", out.of(dict))
+    p.worker("dedup", ops=[dedup], count=3, hosts="*")
+    return p.run(out, firsts)
+
+
+@pytest.mark.sim
+def test_sim_by_buckets_run_on_every_machine_and_move_when_one_dies(sim, tmp_path, module, counter):
+    m = module(SIM_DEDUP.format(ec=str(counter.path)))
+    ref = fg.project(f"t{os.urandom(4).hex()}", store=str(tmp_path / "tm"))
+    assert sim_dedup(ref, m).wait(300).status == "succeeded"
+    want = rows(ref, "SELECT _id, first FROM firsts ORDER BY _id")
+    open(counter.path, "w").close()
+    s = sim(3)
+    p = s.project()
+    job = sim_dedup(p, m)
+    wait_for(lambda: {e["host"] for e in counter() if "row" in e} == {"m1", "m2", "m3"}, 120, "all 3")
+    wait_for(lambda: sum(e["host"] == "m3" for e in counter() if "row" in e) > 30, 120, "m3 under way")
+    s.machines["m3"].kill()
+    assert job.wait(600).status == "succeeded", job._error
+    seen = counter()
+    on_m3 = {e["key"] for e in seen if "row" in e and e["host"] == "m3"}
+    later = {e["key"] for e in seen if "row" in e and e["host"] != "m3"}
+    assert on_m3 and on_m3 <= later, "m3's buckets went on elsewhere"
+    assert any("start" in e and e["start"] > 0 and e["host"] != "m3" for e in seen), "resumed"
+    assert rows(p, "SELECT _id, first FROM firsts ORDER BY _id") == want and len(want) == 24
+
+
+@pytest.mark.sim
+def test_sim_a_ddp_group_restarts_whole_when_a_machine_dies(sim, module, counter):
+    m = module(
+        f"""
+        import json, os, time
+        from dataclasses import dataclass
+        from typing import Iterable, Iterator
+
+        import torch
+        import torch.distributed as dist
+
+        @dataclass
+        class State:
+            step: int
+
+        def train(rows: Iterable[dict], state: State) -> Iterator[State]:
+            dist.init_process_group("gloo")
+            rank = dist.get_rank()
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"rank": rank, "host": os.environ["FG_HOST_ID"],
+                                     "start": state.step}}) + "\\n")
+            step = state.step
+            for r in rows:
+                step += 1
+                one = torch.tensor([1.0])
+                dist.all_reduce(one)
+                time.sleep(0.05)
+                if step % 5 == 0:
+                    yield State(step)
+            dist.destroy_process_group()
+        """
+    )
+    s = sim(3)
+    p = s.project()
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(160)])
+    train = fg.op(m.train, resume="state", retries=5)
+    run = train(t, state=m.State(0))
+    states = p.table("states", run.of(m.State))
+    p.worker("ddp", ops=[train], count=2, hosts="*")
+    job = p.run(run, states)
+    wait_for(lambda: rows(p, "SELECT count(*) AS n FROM states")[0]["n"] > 0, 180, "a checkpoint")
+    first = {e["rank"]: e["host"] for e in counter()}
+    assert first == {0: "m1", 1: "m2"}, first
+    s.machines["m2"].kill()
+    assert job.wait(600).status == "succeeded", job._error
+    again = [e for e in counter()][2:]
+    assert {e["rank"] for e in again} >= {0, 1} and "m2" not in {e["host"] for e in again}, again
+    assert any(e["rank"] == 0 and e["start"] > 0 for e in again), "rank 0 resumed from a checkpoint"
+    steps = [r["step"] for r in rows(p, "SELECT step FROM states ORDER BY _pos")]
+    assert steps == sorted(set(steps)) and steps[-1] == 80, steps
