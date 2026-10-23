@@ -228,3 +228,34 @@ async fn buffers_already_in_shared_memory_are_lent_not_copied() {
     }
     let _ = std::fs::remove_file(shm.join(&name));
 }
+
+/// A query's replies are acked one by one, and dropping them unread tells the sender to stop.
+#[tokio::test]
+async fn query_replies_are_acked_and_a_dropped_reader_stops_the_query() {
+    let (a, b) = fg_transport::direct_pair(16);
+    let (pa, _ia) = Peer::start(a, hello("a", "h"));
+    let (pb, mut ib) = Peer::start(b, hello("b", "h"));
+    let seq = pa.seq();
+    let request = Message::Request {
+        seq,
+        method: "sql".into(),
+        args: serde_json::json!({}),
+    };
+    let mut replies = pa.request_stream(Frame::new(request)).await.unwrap();
+    assert!(matches!(ib.recv().await.unwrap().message, Message::Request { .. }));
+    for _ in 0..2 {
+        pb.send_message(Message::SqlRows { seq, end: false })
+            .await
+            .unwrap();
+    }
+    replies.next().await.unwrap();
+    replies.next().await.unwrap();
+    for _ in 0..2 {
+        assert!(matches!(ib.recv().await.unwrap().message, Message::Ack { seq: s } if s == seq));
+    }
+    drop(replies);
+    assert!(matches!(
+        ib.recv().await.unwrap().message,
+        Message::SqlRows { seq: s, end: true } if s == seq
+    ));
+}
