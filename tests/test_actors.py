@@ -964,33 +964,46 @@ def test_a_client_that_cannot_reach_the_node_is_relayed(sim, ec):
     assert len(rows(p, "SELECT _id FROM relayed")) == 100
 
 
+def client_peak_kb(c, p, tmp_path, ec, n, size):
+    """Peak RSS of a client sending `n` calls with `size`-byte arguments."""
+    proc = client_script(
+        c,
+        p.name,
+        f"""
+        t = p.actor("bm{n}x{size}", counter({ec!r}))
+        arg = "x" * {size}
+        for i in range({n}):
+            f = t.length(arg)
+            if i % 1000 == 999:
+                f.result()
+        f.result()
+        t.stop()
+        print(next(l for l in open("/proc/self/status") if l.startswith("VmHWM")).split()[1], flush=True)
+        """,
+        tmp_path,
+    )
+    out, _ = proc.communicate(timeout=900)
+    assert proc.returncode == 0
+    return int(out.split()[-1])
+
+
 def test_a_client_holds_bounded_memory(cluster, tmp_path, monkeypatch, ec):
+    """300 and 3000 calls of 64 KB under 10-minute commits: unbounded, the larger run would
+    keep 170 MB more; the kept calls are bounded (64 MB)."""
+    c = cluster(FG_COMMIT_INTERVAL_MS="600000")
+    p = c.project(monkeypatch)
+    small, large = (client_peak_kb(c, p, tmp_path, ec, n, 64 << 10) for n in (300, 3000))
+    assert large - small < 96 << 10, (small, large)
+
+
+@pytest.mark.sim
+def test_a_client_holds_bounded_memory_over_many_calls(cluster, tmp_path, monkeypatch, ec):
     """Peak RSS of a client sending 5k and 50k calls of 1 KB under 10-minute commits: the
     kept calls are bounded (64 MB), so the larger run peaks within 1.5x of the smaller."""
     c = cluster(FG_COMMIT_INTERVAL_MS="600000")
     p = c.project(monkeypatch)
-    peaks = []
-    for n in (5_000, 50_000):
-        proc = client_script(
-            c,
-            p.name,
-            f"""
-            t = p.actor("bm{n}", counter({ec!r}))
-            arg = "x" * 1000
-            for i in range({n}):
-                f = t.length(arg)
-                if i % 1000 == 999:
-                    f.result()
-            f.result()
-            t.stop()
-            print(next(l for l in open("/proc/self/status") if l.startswith("VmHWM")).split()[1], flush=True)
-            """,
-            tmp_path,
-        )
-        out, _ = proc.communicate(timeout=900)
-        assert proc.returncode == 0
-        peaks.append(int(out.split()[-1]))
-    assert peaks[1] < 1.5 * peaks[0], peaks
+    small, large = (client_peak_kb(c, p, tmp_path, ec, n, 1000) for n in (5_000, 50_000))
+    assert large < 1.5 * small, (small, large)
 
 
 def test_calls_go_straight_to_the_node(cluster, monkeypatch, ec):
