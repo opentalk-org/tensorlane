@@ -12,8 +12,8 @@ use fg_core::{Error, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
-use fg_tables::{KEY_COLUMN, key_array, key_at};
 use fg_system::CallEvent;
+use fg_tables::{KEY_COLUMN, key_array, key_at};
 use futures::TryStreamExt;
 
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
