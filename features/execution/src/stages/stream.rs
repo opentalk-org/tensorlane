@@ -31,7 +31,7 @@ use fg_tables::{KEY_COLUMN, cursor_type};
 use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
-use super::feed::{CallFeed, Param, Pushed, Select, Source, bucket_of, prefix};
+use super::feed::{CallFeed, Kept, Param, Pushed, Select, Source, bucket_of, prefix};
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
@@ -303,16 +303,16 @@ impl StreamStage {
         self.op.options.store && self.table.is_some()
     }
 
-    fn sources(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, bool)>) -> Vec<Param> {
+    fn sources(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, Kept)>) -> Vec<Param> {
         self.streams
             .iter()
             .map(|s| Param {
                 name: s.param.clone(),
                 source: match logs.get(&s.table) {
-                    Some((log, stored)) => Source::Live {
+                    Some((log, kept)) => Source::Live {
                         table: s.table.clone(),
                         log: log.clone(),
-                        stored: *stored,
+                        kept: *kept,
                     },
                     None => Source::Fixed {
                         table: s.table.clone(),
@@ -327,7 +327,7 @@ impl StreamStage {
     pub async fn run(
         self,
         ctx: Arc<Ctx>,
-        logs: HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: HashMap<String, (Arc<LiveLog>, Kept)>,
         out: Option<Sender>,
     ) -> Result<()> {
         let values = resolve_values(&ctx, &self.node).await?;
@@ -359,7 +359,7 @@ impl StreamStage {
     async fn buckets(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
-        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         values: Option<RecordBatch>,
         out: Option<Sender>,
     ) -> Result<()> {
@@ -523,7 +523,7 @@ impl StreamStage {
         &self,
         ctx: &Arc<Ctx>,
         p: u32,
-        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         values: Option<RecordBatch>,
         out: Option<Sender>,
         pushed: Option<Pushed>,
@@ -637,12 +637,26 @@ impl StreamStage {
                     is_resume_type: self.resume_type.is_some() && types[i] == self.resume_type,
                     positions: cursors
                         .as_ref()
-                        .map(|c| decode_cursor(c, i))
+                        .map(|c| self.own_positions(c, i))
                         .unwrap_or_default(),
                 });
             }
         }
         Ok(out)
+    }
+
+    /// This call's read positions in one `_cursor` cell, without the entries that a
+    /// `store=False` input's producer had read (`cursor_rows`).
+    fn own_positions(&self, col: &ArrayRef, row: usize) -> Vec<Position> {
+        cursor_entries(col, row)
+            .into_iter()
+            .filter(|(q, table, _)| {
+                self.streams
+                    .iter()
+                    .any(|s| s.param == q.param && s.table == *table)
+            })
+            .map(|(q, _, _)| q)
+            .collect()
     }
 
     /// The yielded value at `index` of this partition, as one row of its columns.
@@ -680,7 +694,7 @@ impl StreamStage {
         &self,
         ctx: &Arc<Ctx>,
         p: u32,
-        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         cursor: &CallCursor,
     ) -> Result<Start> {
         let skipped: HashSet<String> = cursor.skipped.iter().cloned().collect();
@@ -766,7 +780,7 @@ impl StreamStage {
         p: u32,
         key: Key,
         base: Key,
-        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         values: Option<RecordBatch>,
         mut start: Start,
         out: Option<Sender>,
@@ -1408,7 +1422,9 @@ impl StreamStage {
     }
 }
 
-/// The `_cursor` column of yields from the positions the worker sent with each.
+/// The `_cursor` column of yields from the positions the worker sent with each. A position
+/// in a `store=False` input is followed by the positions its producer had read at that row,
+/// so every yield points at stored rows.
 pub(crate) async fn cursor_rows(
     cursors: &[Option<String>],
     streams: &[StreamArg],
@@ -1418,6 +1434,7 @@ pub(crate) async fn cursor_rows(
     for c in cursors {
         let ps = c.as_deref().map(parse_positions).unwrap_or_default();
         let mut with_versions = Vec::new();
+        let mut upstream = Vec::new();
         for q in ps {
             let v = feed.pass_version(&q.param, q.pass).await;
             let table = streams
@@ -1425,8 +1442,10 @@ pub(crate) async fn cursor_rows(
                 .find(|s| s.param == q.param)
                 .map(|s| s.table.clone())
                 .unwrap_or_default();
+            upstream.extend(feed.upstream(&q.param, q.offset).await);
             with_versions.push((q, table, v));
         }
+        with_versions.extend(upstream);
         positions.push(with_versions);
     }
     cursor_array(&positions)
@@ -1514,7 +1533,10 @@ fn failed_row(s: &str) -> Option<String> {
     serde_json::from_str::<Report>(s).ok().and_then(|r| r.row)
 }
 
-fn cursor_array(rows: &[Vec<(Position, String, u64)>]) -> ArrayRef {
+/// One entry of a `_cursor` cell: the position, its table and the version read.
+pub(crate) type CursorEntry = (Position, String, u64);
+
+fn cursor_array(rows: &[Vec<CursorEntry>]) -> ArrayRef {
     let DataType::List(item) = cursor_type() else {
         unreachable!()
     };
@@ -1547,8 +1569,8 @@ fn cursor_array(rows: &[Vec<(Position, String, u64)>]) -> ArrayRef {
     Arc::new(b.finish())
 }
 
-/// Positions of one `_cursor` cell.
-pub(crate) fn decode_cursor(col: &ArrayRef, row: usize) -> Vec<Position> {
+/// The entries of one `_cursor` cell.
+pub(crate) fn cursor_entries(col: &ArrayRef, row: usize) -> Vec<CursorEntry> {
     let Some(list) = col.as_list_opt::<i32>() else {
         return Vec::new();
     };
@@ -1558,13 +1580,18 @@ pub(crate) fn decode_cursor(col: &ArrayRef, row: usize) -> Vec<Position> {
     let items = list.value(row);
     let s = items.as_struct();
     let param = s.column(0).as_string::<i32>();
+    let table = s.column(1).as_string::<i32>();
+    let version = s.column(2).as_primitive::<arrow::datatypes::UInt64Type>();
     let pass = s.column(3).as_primitive::<arrow::datatypes::UInt64Type>();
     let offset = s.column(4).as_primitive::<arrow::datatypes::UInt64Type>();
     (0..s.len())
-        .map(|i| Position {
-            param: param.value(i).to_string(),
-            pass: pass.value(i),
-            offset: offset.value(i),
+        .map(|i| {
+            let q = Position {
+                param: param.value(i).to_string(),
+                pass: pass.value(i),
+                offset: offset.value(i),
+            };
+            (q, table.value(i).to_string(), version.value(i))
         })
         .collect()
 }

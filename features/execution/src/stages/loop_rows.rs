@@ -17,7 +17,7 @@ use fg_tables::KEY_COLUMN;
 use tokio::task::JoinSet;
 
 use super::call_args;
-use super::feed::{CallFeed, Param, Select, Source};
+use super::feed::{CallFeed, Kept, Param, Select, Source};
 use super::stream::{CURSOR, StreamArg, cursor_rows, resolve_values, stream_args};
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
@@ -41,17 +41,17 @@ pub struct LoopRowsStage {
 fn live_params(
     ctx: &Ctx,
     streams: &[StreamArg],
-    logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+    logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
 ) -> Vec<Param> {
     streams
         .iter()
         .map(|s| Param {
             name: s.param.clone(),
             source: match logs.get(&s.table) {
-                Some((log, stored)) => Source::Live {
+                Some((log, kept)) => Source::Live {
                     table: s.table.clone(),
                     log: log.clone(),
-                    stored: *stored,
+                    kept: *kept,
                 },
                 None => Source::Fixed {
                     table: s.table.clone(),
@@ -75,7 +75,7 @@ pub(crate) async fn loop_cells(
     op: &str,
     input: &RecordBatch,
     seeds: &[u64],
-    logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+    logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
 ) -> Result<RowsResponse> {
     let streams = stream_args(node);
     let mut calls: JoinSet<Result<RowOutcome>> = JoinSet::new();
@@ -217,7 +217,7 @@ impl LoopRowsStage {
         })
     }
 
-    fn params(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, bool)>) -> Vec<Param> {
+    fn params(&self, ctx: &Ctx, logs: &HashMap<String, (Arc<LiveLog>, Kept)>) -> Vec<Param> {
         live_params(ctx, &self.streams, logs)
     }
 
@@ -225,7 +225,7 @@ impl LoopRowsStage {
         self,
         ctx: Arc<Ctx>,
         mut input: Receiver,
-        logs: HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: HashMap<String, (Arc<LiveLog>, Kept)>,
         out: Option<Sender>,
     ) -> Result<()> {
         let values = resolve_values(&ctx, &self.node).await?;
@@ -278,7 +278,7 @@ impl LoopRowsStage {
         &self,
         ctx: &Arc<Ctx>,
         row: RecordBatch,
-        logs: &HashMap<String, (Arc<LiveLog>, bool)>,
+        logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         values: Option<RecordBatch>,
         out: Option<Sender>,
     ) -> Result<()> {

@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 use crate::commit::{CommitLog, CommitSink};
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
 use crate::stages::actor::{self, Actors};
+use crate::stages::feed::Kept;
 use crate::stages::{expand, loop_rows, of, source, stream, table, view};
 use crate::worker::{RowsResponse, WorkerPool};
 use fg_batching::Batcher;
@@ -55,7 +56,7 @@ pub struct Ctx {
     loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
 
-pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, bool)>;
+pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, Kept)>;
 
 impl Ctx {
     /// Store a call's return value as a blob; a `disk_cache=True` op's stays cached here,
@@ -365,9 +366,9 @@ pub enum SplitSide {
 impl NodeRuntime {
     /// Run a job to its end. Errors from any stage cancel the others.
     pub async fn run(&self, plan: JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
-        let plan = self.skip_finished_loops(plan, &control).await?;
+        let (plan, hits) = self.skip_finished_loops(plan, &control).await?;
         let plan = skip_unread(plan, &control).await?;
-        let result = self.run_plan(&plan, control.clone()).await;
+        let result = self.run_plan(&plan, &hits, control.clone()).await;
         if result.is_ok() && !plan.follow {
             for l in &plan.loops {
                 control
@@ -390,13 +391,15 @@ impl NodeRuntime {
     }
 
     /// A feedback loop is cached as a whole (design §3.10): with the same key and finished,
-    /// none of its nodes run, and readers outside it read its committed tables.
+    /// none of its nodes run, and readers outside it read its committed tables. Returns the
+    /// keys of the loops skipped.
     async fn skip_finished_loops(
         &self,
         mut plan: JobPlan,
         control: &Arc<dyn ControlPlane>,
-    ) -> Result<JobPlan> {
+    ) -> Result<(JobPlan, Vec<fg_core::Key>)> {
         let mut keep = Vec::new();
+        let mut hits = Vec::new();
         for l in std::mem::take(&mut plan.loops) {
             let refreshed = plan
                 .graph
@@ -413,6 +416,7 @@ impl NodeRuntime {
                 keep.push(l);
                 continue;
             }
+            hits.push(l.key);
             for n in &l.nodes {
                 plan.listed.remove(n);
                 let table = plan
@@ -427,10 +431,16 @@ impl NodeRuntime {
             }
         }
         plan.loops = keep;
-        Ok(plan)
+        Ok((plan, hits))
     }
 
-    async fn run_plan(&self, plan: &JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
+    /// `hits`: keys of the loops `skip_finished_loops` skipped.
+    async fn run_plan(
+        &self,
+        plan: &JobPlan,
+        hits: &[fg_core::Key],
+        control: Arc<dyn ControlPlane>,
+    ) -> Result<()> {
         let plan = plan.clone();
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
@@ -717,6 +727,35 @@ impl NodeRuntime {
                 tracing::warn!("cache index for {op}: {e}");
             }
         }
+        // A loop is one call in `fg.calls` (design §3.10), its key the call key; a hit too.
+        let ran = plan
+            .loops
+            .iter()
+            .filter(|_| first_err.is_none() && !plan.follow);
+        for (key, hit) in ran
+            .map(|l| (l.key, false))
+            .chain(hits.iter().map(|k| (*k, true)))
+        {
+            let now = crate::stages::fg_catalog_now();
+            ctx.system.call(fg_system::CallEvent {
+                id: fg_core::new_call_id(),
+                job: ctx.job_id.clone(),
+                op: "loop".into(),
+                op_key: String::new(),
+                call_key: Some(key.to_hex()),
+                partition: 0,
+                worker: String::new(),
+                attempt: 1,
+                started: now,
+                finished: Some(now),
+                status: "succeeded".into(),
+                rows_in: 1,
+                rows_out: u64::from(!hit),
+                rows_cached: u64::from(hit),
+                cursor: None,
+                gpu_seconds: 0.0,
+            });
+        }
         if let Err(e) = ctx.system.settle().await {
             first_err.get_or_insert(e);
         }
@@ -755,9 +794,15 @@ impl NodeRuntime {
                     .is_none_or(|n| index.stores(n)),
                 None => index.unstored_columns(&arg.table).is_empty(),
             };
-            let stored =
-                column_stored && index.producer(&arg.table).is_none_or(|p| index.stores(p));
-            logs.insert(arg.table.clone(), (log.clone(), stored));
+            let kept = match (
+                index.producer(&arg.table).is_none_or(|p| index.stores(p)),
+                column_stored,
+            ) {
+                (false, _) => Kept::Nothing,
+                (true, false) => Kept::Rows,
+                (true, true) => Kept::All,
+            };
+            logs.insert(arg.table.clone(), (log.clone(), kept));
             set.spawn(async move {
                 let r = async {
                     while let Some(m) = rx.recv().await? {

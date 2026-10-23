@@ -293,6 +293,8 @@ the job.
   grows with the number of ops and reruns, never with the rows.
 - a 1→N parent row, in that row's partition.
 - each attempt of a streaming call, and a source call.
+- a feedback loop, as one row with `op` `loop` and the loop's key as `call_key` (section
+  3.10): `rows_out` 1 when it ran, `rows_cached` 1 when it was a hit.
 - `gpu_seconds` is 0: GPU time is not measured.
 
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
@@ -457,7 +459,8 @@ p.table("policy_ckpts", run.of(Checkpoint))                       # fills it: cl
 
 A table declared without a source is editable until a source is assigned; then it is that
 node's output. A loop needs no other syntax, and a loop written through SQL names is the
-same thing.
+same thing: a view that passes a table through unchanged (`SELECT * FROM policy_ckpts`)
+adds nothing to the loop's key.
 
 **Rules.** The nodes on a loop are one node:
 - **Run.** Listing any node of a loop runs the whole loop. Inside it, stream reads are live,
@@ -960,7 +963,10 @@ frozen and versioned like the API:
   null; one element for rows of a source or an editable table, the parent's `_pos` plus
   the yield index for 1→N children, so `ORDER BY _pos` is table order), `_job`, `_parent`
   and `_call` `utf8`, `_cursor`
-  `list<struct<param: utf8, table: utf8, version: uint64, pass: uint64, offset: uint64>>`.
+  `list<struct<param: utf8, table: utf8, version: uint64, pass: uint64, offset: uint64>>`:
+  the call's read positions, each in its stream parameter's table. A position in a
+  `store=False` input (a batcher) is followed by the entries its producer's `_cursor` had
+  at that row, so a yield points at the stored rows it was computed from.
   Internal columns (cache keys) are named `__fg_*` and are ignored by readers.
 - Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
   of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,

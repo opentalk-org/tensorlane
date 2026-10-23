@@ -208,7 +208,9 @@ impl Identities<'_, '_> {
             let Ok(node) = self.index.node(id) else {
                 continue;
             };
-            own.push(self.self_key(node));
+            if !passes_through(node) {
+                own.push(self.self_key(node));
+            }
             for d in self.index.deps(node) {
                 if nodes.contains(d) {
                     continue;
@@ -238,6 +240,18 @@ impl Identities<'_, '_> {
             h.raw(&k.0);
         }
         h.finish()
+    }
+}
+
+/// A view that is its input unchanged (`SELECT * FROM t`): a loop closed through it by name
+/// is the loop closed by a reference to `t` (design §3.10), so it adds nothing to the key.
+fn passes_through(node: &NodeSpec) -> bool {
+    match &node.kind {
+        NodeKind::View { sql, params, .. } => {
+            params.is_empty()
+                && fg_sql::ref_shape(sql).is_some_and(|r| r.columns.is_none() && r.filter.is_none())
+        }
+        _ => false,
     }
 }
 

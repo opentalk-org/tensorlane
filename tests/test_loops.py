@@ -88,14 +88,15 @@ def make_train(log):
     return train
 
 
-def rl(p, log, learning_rate=0.1, steps=10):
+def rl(p, log, learning_rate=0.1, steps=10, by_name=False):
     player = fg.op(play)
     adv = fg.op(advantage)
     batcher = fg.op(batches, store=False)
     trainer = fg.op(make_train(log), name="train", resume="initial")
     ckpts = p.table("policy_ckpts")
     players = p.table("players", [{"id": i} for i in range(2)])
-    episodes = p.table("episodes", player(players, checkpoints=ckpts, initial=Policy(0)))
+    read = p.view("ckpts_by_name", "SELECT * FROM policy_ckpts") if by_name else ckpts
+    episodes = p.table("episodes", player(players, checkpoints=read, initial=Policy(0)))
     episodes["adv"] = adv(episodes.rewards)
     view = p.view("train_rows", "SELECT _id, adv, policy_step FROM episodes")
     run = trainer(batcher(view, size=2), initial=Policy(0), learning_rate=learning_rate, steps=steps)
@@ -117,6 +118,9 @@ def test_rl_loop_runs_as_one_node_and_ends_when_the_trainer_returns(p, tmp_path)
     assert len(players) == 2 and {r["status"] for r in players} <= {"cancelled", "succeeded"}
     cursors = rows(p, "SELECT _cursor FROM metrics LIMIT 1")
     assert cursors[0]["_cursor"][0]["param"] == "batches"
+    # Design 8: past the store=False batcher, the cursor points at the rows trained on.
+    last = rows(p, "SELECT _cursor FROM metrics ORDER BY _pos")[-1]["_cursor"]
+    assert [(e["table"], e["offset"]) for e in last[1:]] == [("train_rows", 20)]
 
 
 def test_listing_any_node_of_the_loop_runs_it_and_a_rerun_is_a_hit(tmp_path):
@@ -134,6 +138,23 @@ def test_listing_any_node_of_the_loop_runs_it_and_a_rerun_is_a_hit(tmp_path):
     job = p2.run(run2).wait(60)
     assert job.status == "succeeded", job._error
     assert log.read_text().count("start") == 2
+
+
+def test_a_loop_closed_through_sql_by_name_has_the_same_key(tmp_path):
+    # Design 3.10: "a loop written through SQL names is the same thing"; fg.calls shows its key.
+    store = str(tmp_path / "store")
+    log = str(tmp_path / "train.txt")  # a Path would be hashed by content, which training changes
+    p = fg.project("loops", store=store)
+    run, _, _, _ = rl(p, log)
+    assert p.run(run).wait(60).status == "succeeded"
+    p2 = fg.project("loops", store=store)
+    run2, _, _, _ = rl(p2, log, by_name=True)
+    job = p2.run(run2).wait(60)
+    assert job.status == "succeeded", job._error
+    assert open(log).read().count("start") == 1
+    loops = rows(p2, "SELECT call_key, rows_cached FROM fg.calls WHERE op = 'loop' ORDER BY started")
+    assert [r["rows_cached"] for r in loops] == [0, 1]
+    assert loops[0]["call_key"] == loops[1]["call_key"]
 
 
 def test_a_killed_loop_resumes_the_trainer_from_a_checkpoint(tmp_path):

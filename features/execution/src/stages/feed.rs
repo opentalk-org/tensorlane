@@ -17,6 +17,7 @@ use fg_streaming::{LiveLog, PassRead, StreamRead};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 
+use super::stream::CursorEntry;
 use crate::runtime::Ctx;
 use crate::util::{extract, strings};
 use crate::worker::StreamFeed;
@@ -30,9 +31,20 @@ pub(crate) enum Source {
     Live {
         table: String,
         log: Arc<LiveLog>,
-        /// `store=False`: no committed version, so every pass reads the log.
-        stored: bool,
+        kept: Kept,
     },
+}
+
+/// What of a live input is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Rows and columns: later passes read the committed version.
+    All,
+    /// A column read is `store=False`: every pass reads the log.
+    Rows,
+    /// The rows are `store=False` (a batcher): every pass reads the log, and a position in it
+    /// stands for the read positions its producer had when it emitted that row.
+    Nothing,
 }
 
 impl Source {
@@ -255,6 +267,35 @@ impl CallFeed {
         Ok(selected)
     }
 
+    /// For a position `offset` rows into a `store=False` input (`Kept::Nothing`): the
+    /// `_cursor` entries of the last row read, which point at stored rows. Empty for any
+    /// other input, before the first row, and for a selection (DDP, `by=`, skipped rows),
+    /// where offsets in the call's rows are not offsets in the log.
+    pub async fn upstream(&self, param: &str, offset: u64) -> Vec<CursorEntry> {
+        let Ok(Param {
+            source:
+                Source::Live {
+                    log,
+                    kept: Kept::Nothing,
+                    ..
+                },
+            ..
+        }) = self.param(param)
+        else {
+            return Vec::new();
+        };
+        if offset == 0 || !matches!(self.select, Select::All) || !self.skipped.is_empty() {
+            return Vec::new();
+        }
+        match log.read(offset - 1).await {
+            Ok(Some(b)) => b
+                .column_by_name("_cursor")
+                .map(|c| super::stream::cursor_entries(c, 0))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The version each pass read, for the `_cursor` of yields.
     pub async fn pass_version(&self, param: &str, pass: u64) -> u64 {
         let info = self.info.lock().unwrap();
@@ -271,7 +312,7 @@ impl CallFeed {
         };
         let (version, reader) = match &p.source {
             _ if let Some(rows) = pushed => (None, Reader::Pushed(rows)),
-            Source::Live { log, stored, .. } if pass == 0 || !*stored => {
+            Source::Live { log, kept, .. } if pass == 0 || *kept != Kept::All => {
                 (None, Reader::Log(log.clone()))
             }
             Source::Live { table, .. } => {
