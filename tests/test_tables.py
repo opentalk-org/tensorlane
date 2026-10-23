@@ -169,6 +169,33 @@ def test_paths_are_blobs(p, tmp_path):
     assert isinstance(path, pathlib.Path) and path.read_text() == "HELLO"
 
 
+def make_dir(name: str) -> pathlib.Path:
+    import tempfile
+
+    out = pathlib.Path(tempfile.mkdtemp()) / name
+    (out / "sub").mkdir(parents=True)
+    (out / "config.json").write_text(f'{{"name": "{name}"}}')
+    (out / "sub" / "weights.bin").write_bytes(b"\0\1" * 1000)
+    return out
+
+
+def list_dir(d: pathlib.Path) -> str:
+    return ",".join(f"{q.relative_to(d)}:{q.stat().st_size}" for q in sorted(d.rglob("*")) if q.is_file())
+
+
+def test_a_directory_path_is_one_blob(p):
+    t = p.table("t", [{"id": "a", "label": "m1"}, {"id": "b", "label": "m1"}])
+    t["model"] = fg.op(make_dir)(t.label)
+    t["files"] = fg.op(list_dir)(t.model)
+    j = p.run(t.model, t.files).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT model, files FROM t ORDER BY _pos")
+    assert [r["files"] for r in got] == ["config.json:14,sub/weights.bin:2000"] * 2
+    assert got[0]["model"] == got[1]["model"]
+    [d, _] = p.get(t.model)
+    assert d.is_dir() and (d / "config.json").read_text() == '{"name": "m1"}'
+
+
 def test_dataclass_values_round_trip(p):
     pts = p.table("pts", [{"id": "a", "n": 3}])
     pts["m"] = fg.op(lambda n: Metric(n, n / 2), name="mk")(pts.n)

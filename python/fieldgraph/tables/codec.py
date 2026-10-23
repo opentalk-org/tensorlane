@@ -1,7 +1,8 @@
 """Python values <-> Arrow columns.
 
 Dataclasses become structs (field metadata `fg.class` names the class), `Path`s become blob
-hashes (`fg.blob`), dicts become structs over the union of their keys (a dataclass field
+hashes (`fg.blob`; a directory is one blob, a tar archive whose first member is
+`.fieldgraph-directory`, unpacked next to the blob when read), dicts become structs over the union of their keys (a dataclass field
 annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg.map`), lists
 become Arrow lists, NumPy arrays, torch tensors and pyarrow arrays are stored natively
 (`tensors.py`), and anything else is pickled into a binary column (`fg.pickle`). Fields
@@ -13,7 +14,11 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import os
 import pathlib
+import shutil
+import tarfile
+import tempfile
 import types
 import typing
 from collections.abc import Callable, Mapping
@@ -248,7 +253,7 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
     if tag == "pickle":
         return cloudpickle.dumps(v)
     if tag == "path":
-        return put_blob(pathlib.Path(v))
+        return _put_path(pathlib.Path(v), put_blob)
     if tag == "float":
         return float(v)
     if tag in ("bool", "int", "str"):
@@ -429,6 +434,54 @@ def as_record(v: Any) -> tuple[str, dict[str, Any]]:
 _classes: dict[str, Any] = {}
 
 
+DIRECTORY = ".fieldgraph-directory"
+
+
+def _put_path(p: pathlib.Path, put_blob: Callable[[pathlib.Path], str]) -> str:
+    """A file as it is; a directory packed as one archive with fixed owners and times, so
+    the same contents give the same blob."""
+    if not p.is_dir():
+        return put_blob(p)
+
+    def fixed(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.mtime, info.uid, info.gid, info.uname, info.gname = 0, 0, 0, "", ""
+        return info
+
+    with tempfile.TemporaryDirectory() as tmp:
+        packed = pathlib.Path(tmp) / "directory.tar"
+        with tarfile.open(packed, "w", format=tarfile.USTAR_FORMAT) as tar:
+            tar.addfile(fixed(tarfile.TarInfo(DIRECTORY)))
+            for q in sorted(p.rglob("*")):
+                info = fixed(tar.gettarinfo(q, arcname=q.relative_to(p).as_posix()))
+                if info.isfile():
+                    with open(q, "rb") as f:
+                        tar.addfile(info, f)
+                else:
+                    tar.addfile(info)
+        return put_blob(packed)
+
+
+def _local_path(p: pathlib.Path) -> pathlib.Path:
+    """The blob's file, or the directory it packs, unpacked once beside it."""
+    with open(p, "rb") as f:
+        head = f.read(512)
+    if not head.startswith(DIRECTORY.encode() + b"\0") or head[257:262] != b"ustar":
+        return p
+    out = p.with_name(p.name + ".d")
+    if not out.exists():
+        tmp = pathlib.Path(tempfile.mkdtemp(dir=p.parent, prefix=f".{p.name}."))
+        with tarfile.open(p) as tar:
+            tar.extractall(tmp, filter="data")
+        (tmp / DIRECTORY).unlink()
+        try:
+            os.rename(tmp, out)
+        except OSError:
+            shutil.rmtree(tmp, ignore_errors=True)
+            if not out.exists():
+                raise
+    return out
+
+
 def _load_class(name: str) -> Any:
     if name not in _classes:
         module, _, qual = name.partition(":")
@@ -495,7 +548,7 @@ def _rebuilder(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], 
     if PICKLE in meta:
         return cloudpickle.loads
     if BLOB in meta:
-        return lambda v: pathlib.Path(blob_path(v))
+        return lambda v: _local_path(pathlib.Path(blob_path(v)))
     t = f.type
     if MAP in meta:
         sub = _optional(t.value_type.field("value"), blob_path)
