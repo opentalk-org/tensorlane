@@ -647,7 +647,10 @@ def xstream() -> None:
 
     for kill in (False, True):
         r = run(kill)
-        print(f"xstream{' with kill of m2' if kill else ''}: {json.dumps(r)}; load {os.getloadavg()[0]:.1f}", flush=True)
+        print(
+            f"xstream{' with kill of m2' if kill else ''}: {json.dumps(r)}; load {os.getloadavg()[0]:.1f}",
+            flush=True,
+        )
 
 
 INGEST_FILES, INGEST_BYTES, INGEST_CLIENTS = 60, 1 << 20, 3

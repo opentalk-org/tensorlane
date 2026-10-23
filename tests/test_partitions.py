@@ -423,7 +423,9 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
         assert consumed[0]["t"] - start < 5, "the first row reached the consumer before any commit"
         assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(600)]
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 600
-        leases = catalog(c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id])
+        leases = catalog(
+            c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+        )
         assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
     finally:
         c.close()
@@ -439,8 +441,10 @@ def test_a_killed_producer_leaves_the_consumer_no_duplicates_or_gaps(tmp_path, m
         t, out = split_job(p, m, 1500)
         job = p.run(t.d, out)
         wait_for(
-            lambda: sum(e["op"] == "consume" for e in counter()) > 100
-            and sum(e["host"] == "b" for e in counter()) > 50,
+            lambda: (
+                sum(e["op"] == "consume" for e in counter()) > 100
+                and sum(e["host"] == "b" for e in counter()) > 50
+            ),
             90,
             "rows from node b at the consumer",
         )

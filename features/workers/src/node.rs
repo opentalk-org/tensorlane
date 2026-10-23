@@ -816,7 +816,9 @@ impl NodeHost {
                 });
                 let mut run = part.clone();
                 run.partition = Some(range);
-                let side = outlet.clone().map(|o| SplitSide::Lease(o as Arc<dyn Outlet>));
+                let side = outlet
+                    .clone()
+                    .map(|o| SplitSide::Lease(o as Arc<dyn Outlet>));
                 let mut r = runtime(Some(range), Some(lease), side)
                     .run(run, control.clone())
                     .await;
@@ -850,7 +852,9 @@ impl NodeHost {
                 return Ok::<_, Error>(());
             }
             let side = job.inbox.clone().map(SplitSide::Home);
-            let r = runtime(None, None, side).run(plan.clone(), control.clone()).await;
+            let r = runtime(None, None, side)
+                .run(plan.clone(), control.clone())
+                .await;
             flush.send().await;
             let (status, error) = outcome(&r);
             self.coord
@@ -2166,7 +2170,11 @@ async fn client_request(
                         .await?
                 ),
                 "put_blob_bytes" => {
-                    json!(blobs.put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?).await?)
+                    json!(
+                        blobs
+                            .put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?)
+                            .await?
+                    )
                 }
                 // Before the client names its uploads in a table write or a job.
                 "settle" => {

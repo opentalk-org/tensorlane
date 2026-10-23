@@ -166,8 +166,8 @@ impl Chunks {
     /// How the job ended, once its leases and its home node's steps are over: a failed
     /// lease first, then the home node's failure, then a cancel.
     fn outcome(&self) -> Option<JobOutcome> {
-        let leases_over =
-            self.left == 0 || ((self.failed.is_some() || self.cancelled) && self.running.is_empty());
+        let leases_over = self.left == 0
+            || ((self.failed.is_some() || self.cancelled) && self.running.is_empty());
         if !leases_over || matches!(self.home, HomePart::Running) {
             return None;
         }
@@ -273,10 +273,7 @@ fn partitionable(plan: &JobPlan) -> bool {
 /// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
 fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     use fg_protocol::{NodeKind, Shape};
-    if plan.follow
-        || !plan.loops.is_empty()
-        || !plan.live_tables.is_empty()
-        || plan.limit.is_some()
+    if plan.follow || !plan.loops.is_empty() || !plan.live_tables.is_empty() || plan.limit.is_some()
     {
         return None;
     }
@@ -451,7 +448,8 @@ pub async fn data_peer(coord: &Peer, ca_pem: &str, project: &str) -> Result<Arc<
         code: Default::default(),
     };
     let tls = fg_transport::tls::client_config(ca_pem, None)?;
-    let (conn, h) = fg_transport::dial(&fg_transport::Address::parse(addr)?, hello, Some(tls)).await?;
+    let (conn, h) =
+        fg_transport::dial(&fg_transport::Address::parse(addr)?, hello, Some(tls)).await?;
     Ok(Peer::start(conn, h).0)
 }
 
@@ -1087,7 +1085,8 @@ impl Server {
             tracing::warn!(job = %id, %node, "the home node of a split job was lost");
             let _ = self.save();
             if let Ok(host) = self.project(&project).await {
-                let lost = format!("the node runtime running its non-per-row steps ({node}) was lost");
+                let lost =
+                    format!("the node runtime running its non-per-row steps ({node}) was lost");
                 let _ = host.finish(&id, JobOutcome::Failed(lost)).await;
             }
             self.job_done(&id).await;
@@ -1774,8 +1773,8 @@ impl Server {
             }
             // The home node's steps of a split job wait for rows of every lease: a lease
             // that will not end stops them.
-            let stop_home = matches!(c.home, HomePart::Running)
-                && (c.failed.is_some() || c.cancelled);
+            let stop_home =
+                matches!(c.home, HomePart::Running) && (c.failed.is_some() || c.cancelled);
             let outcome = c.outcome();
             if outcome.is_some() {
                 jobs.remove(job);
@@ -1993,8 +1992,11 @@ impl Server {
                     None => outcome,
                     Some((None, stop)) => {
                         if stop {
-                            let nodes: Vec<String> =
-                                self.project_nodes(project()?).iter().map(|n| n.id.clone()).collect();
+                            let nodes: Vec<String> = self
+                                .project_nodes(project()?)
+                                .iter()
+                                .map(|n| n.id.clone())
+                                .collect();
                             self.cancel_on(&nodes, job).await;
                         }
                         return Ok(Value::Null);
@@ -2030,9 +2032,7 @@ impl Server {
                     tickets.retain(|_, (_, until)| *until > std::time::Instant::now());
                     tickets.remove(ticket).map(|(p, _)| p)
                 }
-                .ok_or_else(|| {
-                    Error::PermissionDenied("unknown or expired data ticket".into())
-                })?;
+                .ok_or_else(|| Error::PermissionDenied("unknown or expired data ticket".into()))?;
                 access.check(&project)?;
                 let host = self.project(&project).await?;
                 Ok(json!({

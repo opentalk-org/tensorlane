@@ -38,7 +38,9 @@ side).
   (streaming calls, N→1 and value calls, views) and no 1→N op, splits too: its 1→1 ops run in
   partition leases, the rest on its home node, which reads their rows as they come
   ("Streaming into the home node" below). Its leases go to the nodes that can host the
-  per-row ops' workers. It needs a node other than the home node that can.
+  per-row ops' workers, and each such node runs them on its own share of those workers'
+  processes (at least one each), so a lost node loses no other node's rows. It needs a
+  node other than the home node that can.
 - Everything else runs whole on one node runtime.
 - The coordinator cuts the P partitions into one range per node runtime and sends every
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with

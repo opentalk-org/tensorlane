@@ -550,8 +550,13 @@ impl NodeRuntime {
                 let ranges = split.ranges.iter().map(|r| r.lo).collect();
                 let (ctx2, table, inbox) = (ctx.clone(), t.clone(), inbox.clone());
                 set.spawn(async move {
-                    let merged =
-                        crate::split::merge(inbox, table.clone(), ranges, ctx2.config.batch_rows, outs);
+                    let merged = crate::split::merge(
+                        inbox,
+                        table.clone(),
+                        ranges,
+                        ctx2.config.batch_rows,
+                        outs,
+                    );
                     let r = tokio::select! {
                         r = merged => r,
                         _ = ctx2.cancelled() => Err(Error::Cancelled),

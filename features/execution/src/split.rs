@@ -115,7 +115,10 @@ impl Inbox {
     fn state(&self, table: &str, lo: u32, generation: u64) -> (bool, bool) {
         let ranges = self.ranges.lock().unwrap();
         match ranges.get(&(table.to_string(), lo)) {
-            Some(r) => (r.generation == generation, r.generation == generation && r.ended),
+            Some(r) => (
+                r.generation == generation,
+                r.generation == generation && r.ended,
+            ),
             None => (false, false),
         }
     }
@@ -181,17 +184,14 @@ pub(crate) async fn merge(
         // Take rows in position order while every open stream has a head.
         let mut picks: Vec<(usize, usize)> = Vec::new();
         let mut fresh = None;
-        loop {
-            let Some(i) = (0..streams.len())
-                .filter(|i| streams[*i].head.is_some())
-                .min_by(|a, b| {
-                    let pa = streams[*a].head.as_ref().unwrap().pos();
-                    let pb = streams[*b].head.as_ref().unwrap().pos();
-                    pa.cmp(pb)
-                })
-            else {
-                break;
-            };
+        while let Some(i) = (0..streams.len())
+            .filter(|i| streams[*i].head.is_some())
+            .min_by(|a, b| {
+                let pa = streams[*a].head.as_ref().unwrap().pos();
+                let pb = streams[*b].head.as_ref().unwrap().pos();
+                pa.cmp(pb)
+            })
+        {
             let h = streams[i].head.as_mut().unwrap();
             let f = h.msg.kind.is_fresh();
             if fresh.is_some_and(|x| x != f) || picks.len() >= batch_rows {
@@ -282,7 +282,9 @@ fn interleave(streams: &[Stream], picks: &[(usize, usize)]) -> Result<RecordBatc
                 .iter()
                 .map(|f| match b.column_by_name(f.name()) {
                     Some(c) if c.data_type() == f.data_type() => Ok(c.clone()),
-                    Some(c) if c.data_type().is_null() => Ok(new_null_array(f.data_type(), c.len())),
+                    Some(c) if c.data_type().is_null() => {
+                        Ok(new_null_array(f.data_type(), c.len()))
+                    }
                     Some(c) => arrow::compute::cast(c, f.data_type()).map_err(Error::storage),
                     None => Ok(new_null_array(f.data_type(), b.num_rows())),
                 })
@@ -314,4 +316,69 @@ pub(crate) async fn push(outlet: Arc<dyn Outlet>, table: String, mut rx: Receive
         outlet.push(&table, Some(m)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{ListArray, UInt64Array};
+    use arrow::datatypes::UInt64Type;
+
+    use super::*;
+    use crate::stages::table::Reads;
+
+    fn rows(pos: &[u64]) -> Msg {
+        let p = ListArray::from_iter_primitive::<UInt64Type, _, _>(
+            pos.iter().map(|x| Some(vec![Some(*x)])),
+        );
+        let x = UInt64Array::from(pos.to_vec());
+        Msg::rows(
+            RecordBatch::try_from_iter([
+                ("_pos", Arc::new(p) as ArrayRef),
+                ("x", Arc::new(x) as ArrayRef),
+            ])
+            .unwrap(),
+            true,
+        )
+    }
+
+    #[tokio::test]
+    async fn leases_merge_in_order_and_a_rerun_lease_adds_no_row_twice() {
+        let budget = Budget::new(1 << 30);
+        let inbox = Arc::new(Inbox::new(&budget));
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
+        let outs = vec![Reader {
+            out: tx.into_ordered(),
+            reads: Reads::Rows,
+        }];
+        let merged = tokio::spawn(merge(inbox.clone(), "t".into(), vec![0, 512], 100, outs));
+        inbox.deliver("t", 0, 1, Some(rows(&[0, 3]))).await.unwrap();
+        inbox
+            .deliver("t", 512, 2, Some(rows(&[1, 2, 4])))
+            .await
+            .unwrap();
+        // Range 0's node is lost: generation 3 runs it again from the start, and a late
+        // push of generation 1 is fenced off.
+        inbox
+            .deliver("t", 0, 3, Some(rows(&[0, 3, 5])))
+            .await
+            .unwrap();
+        inbox.deliver("t", 0, 1, Some(rows(&[7]))).await.unwrap();
+        inbox.deliver("t", 0, 3, Some(rows(&[6]))).await.unwrap();
+        inbox.deliver("t", 0, 3, None).await.unwrap();
+        inbox.deliver("t", 512, 2, Some(rows(&[8]))).await.unwrap();
+        inbox.deliver("t", 512, 2, None).await.unwrap();
+        merged.await.unwrap().unwrap();
+        drop(inbox);
+        let mut got = Vec::new();
+        while let Some(m) = rx.recv().await.unwrap() {
+            let x = m
+                .batch
+                .column_by_name("x")
+                .unwrap()
+                .as_primitive::<UInt64Type>()
+                .clone();
+            got.extend(x.values().iter().copied());
+        }
+        assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 8]);
+    }
 }

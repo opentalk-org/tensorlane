@@ -105,7 +105,9 @@ impl Client {
     }
 
     fn upload(&self, py: Python<'_>, hash: String, bytes: &[u8]) -> PyResult<String> {
-        let have: bool = de(self.data_call(py, "has_blob", json!({"hash": hash}), None)?.0)?;
+        let have: bool = de(self
+            .data_call(py, "has_blob", json!({"hash": hash}), None)?
+            .0)?;
         if have {
             return Ok(hash);
         }
@@ -368,7 +370,8 @@ impl Client {
         py: Python<'py>,
         key_base: String,
     ) -> PyResult<Option<Bound<'py, PyBytes>>> {
-        let hash: Option<String> = de(self.call(py, "call_blob", json!({"key_base": key_base}))?)?;
+        let hash: Option<String> =
+            de(self.call(py, "call_blob", json!({"key_base": key_base}))?)?;
         match hash {
             Some(h) => Ok(Some(PyBytes::new(py, &self.fetch(py, &h)?))),
             None => Ok(None),
