@@ -177,6 +177,37 @@ def test_a_slow_node_hands_off_its_partitions(tmp_path, monkeypatch, module, cou
         c.close()
 
 
+def test_leases_longer_than_the_hand_off_time_still_end(tmp_path, monkeypatch, module, counter):
+    # Every lease takes ~3 s, longer than the hand-off time; a killed node's lease goes
+    # back to the queue, and idle nodes must not take it from each other forever.
+    c = Cluster(tmp_path, FG_HANDOFF_MS="1000")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h)
+        m = module(
+            f"""
+            import json, os, time
+
+            def double(x: int) -> int:
+                with open({counter.path!r}, "a") as f:
+                    f.write(json.dumps({{"host": os.environ.get("FG_HOST_ID")}}) + "\\n")
+                time.sleep(0.01)
+                return 2 * x
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(900)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d)
+        wait_for(lambda: sum(e["host"] == "c" for e in counter()) > 30, what="node c under way")
+        c.nodes["c"].kill()
+        assert job.wait(120).status == "succeeded", job._error
+        got = rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS u FROM nums WHERE d = 2 * x")
+        assert got == [{"n": 900, "u": 900}]
+    finally:
+        c.close()
+
+
 def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path, FG_HANDOFF_MS="1500", FG_COMMIT_INTERVAL_MS="200")
     try:
@@ -484,7 +515,7 @@ SIM_QUERIES = [
 
 
 def sim_results(p):
-    return [p.sql(q) for q in SIM_QUERIES]
+    return [p.sql(q).to_arrow().combine_chunks() for q in SIM_QUERIES]
 
 
 def reference_in_test_mode(tmp_path, m, n):
@@ -542,7 +573,7 @@ def test_sim_a_lost_machine_leases_move_and_rows_commit_once(sim, tmp_path, modu
     rt["d"] = fg.op(m.double)(rt.x)
     assert ref.run(rt.d).wait(300).status == "succeeded"
     q = "SELECT _id, _pos, x, d FROM nums ORDER BY _id"
-    assert p.sql(q).equals(ref.sql(q))
+    assert p.sql(q).to_arrow().combine_chunks().equals(ref.sql(q).to_arrow().combine_chunks())
 
 
 def sim_late_logs_refused(s, p, host):

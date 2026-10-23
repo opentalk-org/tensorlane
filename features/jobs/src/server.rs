@@ -156,6 +156,8 @@ struct ChunkLease {
     generation: u64,
     /// `LeaseClock` time when it was issued.
     started: std::time::Duration,
+    /// How often its range moved to another node by hand-off.
+    handoffs: u32,
 }
 
 /// The time lease ages are measured in: it advances only while the coordinator runs, so a
@@ -1139,16 +1141,23 @@ impl Server {
                 return Ok(None);
             }
             let mut moved = None;
-            let range = match c.queue.pop_front() {
-                Some(r) => r,
+            let (range, handoffs) = match c.queue.pop_front() {
+                Some(r) => (r, 0),
                 None => {
                     let after = handoff_after();
                     let now = self.lease_time();
+                    // Each hand-off of a range doubles the time before the next one: a lease
+                    // longer than the hand-off time would otherwise move between idle
+                    // nodes forever, each holder's work refused before it ends.
                     let Some(i) = c
                         .running
                         .iter()
                         .enumerate()
-                        .filter(|(_, l)| l.node != node && now.saturating_sub(l.started) >= after)
+                        .filter(|(_, l)| {
+                            l.node != node
+                                && now.saturating_sub(l.started)
+                                    >= after.saturating_mul(1 << l.handoffs.min(16))
+                        })
                         .min_by_key(|(_, l)| l.started)
                         .map(|(i, _)| i)
                     else {
@@ -1157,7 +1166,7 @@ impl Server {
                     };
                     let old = c.running.remove(i);
                     j.redone = true;
-                    let r = old.range;
+                    let r = (old.range, old.handoffs + 1);
                     moved = Some(old);
                     r
                 }
@@ -1168,6 +1177,7 @@ impl Server {
                 node: node.to_string(),
                 generation,
                 started: self.lease_time(),
+                handoffs,
             });
             (project, (range, generation), moved)
         };

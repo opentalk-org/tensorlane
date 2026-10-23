@@ -43,6 +43,8 @@ side).
 - **Hand-off.** When the queue is empty, an idle node gets the oldest lease that has run
   longer than `FG_HANDOFF_MS` (default 30 s) on another node, under a new generation. The
   old holder's commits are refused from then on; its `chunk_done` does not count.
+  Each hand-off of a range doubles the time before it can move again, so a lease longer
+  than the hand-off time ends instead of moving between idle nodes forever.
 - **Lost node.** Its running leases go back to the front of the queue.
 - **Lease clock.** Lease ages advance only while the coordinator runs (a 100 ms tick that
   adds at most two ticks per step), so a stopped coordinator hands no lease off when it

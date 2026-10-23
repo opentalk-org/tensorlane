@@ -47,7 +47,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_TOKEN` | client, `fg node` | Credentials | `~/.fieldgraph/credentials` |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
 | `FG_HOST_LABELS` | `fg node` | Comma-separated labels `hosts=` matches | none |
-| `FG_NODE_LISTEN` | `fg node` | Data port for peer nodes | `0.0.0.0:0` |
+| `FG_NODE_LISTEN` | `fg node` | Data port for peer nodes; peers dial its IP, or the machine's host name when it binds `0.0.0.0` | `0.0.0.0:0` |
 | `FG_NODE_DIR` | `fg node` | Socket, unpacked bundles, disk cache | `~/.cache/fieldgraph/node-<host>` |
 | `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed | `python3` |
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
@@ -200,6 +200,10 @@ Rust serving the per-row op `double`.
 ## Failures
 
 - A dropped connection fails every request waiting on it.
+- A TCP peer that stops answering (a power cut, a network partition) counts as dropped
+  after 10 s: keepalive probes on idle connections, `TCP_USER_TIMEOUT` with data in
+  flight, and a 10 s limit on dials (`features/transport/src/liveness.rs`). A stopped
+  process (SIGSTOP) is not detected this way: its kernel still answers for it.
 - A batch whose worker dies is sent again to another process, or to the same slot once
   restarted, up to `retries + 1` times (at least twice). After that its rows are recorded
   in `fg.errors` as `WorkerDied`, or `OutOfMemory` when the worker's cgroup recorded an
