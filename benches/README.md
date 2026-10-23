@@ -460,6 +460,64 @@ earlier run of the same op and links (load 4.8 at its start), the last three fro
 - 8 machines and other latencies are not reported: 6 cores cannot give 8 machines a core
   each.
 
+### 6 × 1 vCPU containers
+
+`benches/cluster_docker.py`, dev build at `2124b7a`: each machine is a rootless Docker
+container with `--cpus=1 --memory=1500m`, its own disk volume, `/dev/shm`, host name and
+address, running `fg node --memory 1GB` with workers at `memory="256MB"`. The coordinator,
+Postgres and moto S3 are containers too, without a CPU limit; all share the host's 6
+cores (AMD EPYC 4244P), and so do other agents' builds. A 1 ms CPU op over 30 000 rows,
+each point run 3 times (median in bold):
+
+| Machines | Wall (s) | Rows/s | Speedup | Coordinator CPU per row | Coordinator memory peak | Store requests/s | Commit logs/s | Load (1 min) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 32.5, **32.7**, 32.7 | **919** | 1.00 | 29 µs | 31–34 MB | 56 | 1.3 | 1.4–1.9 |
+| 2 | 16.8, **19.0**, 19.0 | **1 583** | 1.72 | 18 µs | 28–36 MB | 60 | 1.3 | 2.1–2.7 |
+| 3 | 12.2, **12.4**, 12.4 | **2 425** | 2.64 | 21 µs | 31–34 MB | 120 | 2.9 | 2.8–3.0 |
+| 6 | 11.9, **12.0**, 12.7 | **2 499** | 2.72 | 33 µs | 36–39 MB | 215 | 5.1 | 3.1–3.8 |
+
+- From 1 to 3 machines the wall time fits `2.1 s + rows / (N × 985 rows/s)`: a fixed
+  2.1 s per job (planning, leases, the last 2 s commit interval) plus one machine's rate.
+  At 6 machines that predicts 7.2 s; 12 s was measured. Six 1-vCPU machines plus the
+  coordinator, Postgres, moto and the client exceed the host's 6 cores, so the 6-machine
+  point is limited by this host, not measured for Fieldgraph.
+- Coordinator memory stays at 28–39 MB from 1 to 6 machines (no per-row state); the
+  container's `memory.peak` includes its page cache.
+
+Failure and placement runs on the same 6 containers (`cluster_docker.py by|ddp|kill`):
+- `by=` dedup, 1 200 rows over 60 keys, worker count 6: every machine ran buckets, and
+  `firsts` equals the same job in test mode (load 2.8).
+- DDP with 6 ranks, one per machine: gloo `all_reduce` of the ranks gives 15 on every
+  rank, and rank 0's yield is the call's (load 2.2).
+- `docker kill` of 2 of 6 machines during a 6 000-row job (10 ms per row): 6 000 rows, 6 000
+  distinct, all correct, in 23.5 s (load 2.1).
+
+#### Projection to 50 and 100 machines
+
+An extrapolation from 4 points on one 6-core host under load, not a measurement.
+
+- **USL fit** of the medians, `X(N) = λN / (1 + σ(N−1) + κN(N−1))`: λ = 915 rows/s,
+  σ = 0.000, κ = 0.0375, RMS error 5.6%. It projects 2 091 rows/s at 10 machines, 492 at
+  50 and 246 at 100 (speedup 2.28, 0.54, 0.27). The κ term comes from the 6-machine point,
+  which this host limits (above): the fit describes the host, and its 50/100 projection
+  is not evidence about Fieldgraph.
+- **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
+  node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
+  45 750 rows/s and need 0.8–1.5 cores; 100 machines need 1.6–3.0 cores. One core runs
+  out at about 33–60 machines for this 1 ms op; ops slower per row move it out in
+  proportion.
+- **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
+  interval (5.1/s at 6). At the default 10 s interval that is about 0.2 per node per
+  second: 10/s at 50 machines and 20/s at 100. Each log is one Postgres insert into
+  `logs` plus one version per table it commits (0.3 versions per node per second here).
+- **Coordinator memory** does not grow with rows or machines over 1–6 (28–39 MB); leases
+  and logs are catalog rows, not memory.
+- **Object store**: 36 requests/s per machine at a 2 s interval (215/s at 6): 1 800
+  requests/s at 50 machines and 3 600 at 100, if it stays linear. Bytes were not
+  measured in this run.
+- **First to saturate**: the coordinator's single core, at roughly 33–60 machines for a
+  1 ms op, because its CPU per row grows with the number of nodes committing.
+
 ## Coordinator CPU per commit
 
 `benches/coordinator_cpu.py 1,3,6 20` (`fg server` and N `fg node` over TCP+TLS; an async
