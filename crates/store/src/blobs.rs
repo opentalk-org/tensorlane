@@ -12,9 +12,12 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
-use lance::dataset::optimize::{CompactionOptions, compact_files};
+use lance::dataset::optimize::{
+    CompactionOptions, CompactionPlan, CompactionPlanner, TaskData, compact_files_with_planner,
+};
 use lance::dataset::{WriteMode, WriteParams};
 use lance::index::DatasetIndexExt;
+use lance::table::format::Fragment;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
@@ -440,8 +443,8 @@ impl BlobStore {
         .boxed()
     }
 
-    /// Erase blobs from the store and from this machine's disk cache. Packs that are then
-    /// at least half deleted are rewritten; other packs stay as they are. Versions of
+    /// Erase blobs from the store and from this machine's disk cache, then merge runs of
+    /// small packs (`PackPlanner`), which drops their deleted blobs. Versions of
     /// `blobs.lance` older than `cleanup_before` (microseconds) are removed, which frees the
     /// bytes of deleted blobs.
     pub async fn remove_many(&self, hashes: &[String], cleanup_before: i64) -> Result<u64> {
@@ -455,13 +458,20 @@ impl BlobStore {
                     .await
                     .map_err(Error::storage)?;
             }
-            let options = CompactionOptions {
-                // No pack is too small to keep: only deletions make one worth rewriting.
-                target_rows_per_fragment: 1,
-                materialize_deletions_threshold: 0.5,
-                ..CompactionOptions::default()
-            };
-            compact_files(&mut ds, options, None)
+            // Lance rewrites a run of packs only when each index segment covers all or none
+            // of it: fold every segment and unindexed pack into one index first.
+            if ds
+                .load_indices()
+                .await
+                .map_err(Error::storage)?
+                .iter()
+                .any(|i| i.name == HASH_INDEX)
+            {
+                ds.optimize_indices(&OptimizeOptions::merge(usize::MAX))
+                    .await
+                    .map_err(Error::storage)?;
+            }
+            compact_files_with_planner(&mut ds, None, &PackPlanner)
                 .await
                 .map_err(Error::storage)?;
             let now = chrono::Utc::now();
@@ -522,6 +532,76 @@ async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
     Ok(file.read().await.map_err(Error::storage)?.to_vec())
 }
 
+/// `fg gc` merges runs of adjacent packs smaller than this into packs of about this size.
+const SMALL_PACK: u64 = 32 << 20;
+
+/// Which packs `fg gc` rewrites: runs of adjacent small packs, by blob bytes. Larger packs
+/// are never rewritten, so pack count stays near bytes stored / `SMALL_PACK` plus the
+/// large packs.
+struct PackPlanner;
+
+#[async_trait::async_trait]
+impl CompactionPlanner for PackPlanner {
+    async fn plan(&self, ds: &Dataset) -> lance::Result<CompactionPlan> {
+        let bytes_of = pack_bytes(ds).await?;
+        let mut tasks = Vec::new();
+        let mut run: Vec<Fragment> = Vec::new();
+        let mut run_bytes = 0u64;
+        for f in ds.fragments().iter() {
+            let bytes = bytes_of.get(&(f.id as u32)).copied().unwrap_or(0);
+            if bytes < SMALL_PACK {
+                run.push(f.clone());
+                run_bytes += bytes;
+            }
+            if bytes >= SMALL_PACK || run_bytes >= SMALL_PACK {
+                if run.len() > 1 {
+                    tasks.push(TaskData {
+                        fragments: std::mem::take(&mut run),
+                    });
+                }
+                run.clear();
+                run_bytes = 0;
+            }
+        }
+        if run.len() > 1 {
+            tasks.push(TaskData { fragments: run });
+        }
+        Ok(CompactionPlan {
+            tasks,
+            read_version: ds.manifest.version,
+            options: CompactionOptions {
+                target_rows_per_fragment: usize::MAX,
+                max_bytes_per_file: Some(usize::MAX),
+                ..CompactionOptions::default()
+            },
+        })
+    }
+}
+
+/// Blob bytes per pack (fragment id), from the blob descriptors: no blob is read.
+async fn pack_bytes(ds: &Dataset) -> lance::Result<HashMap<u32, u64>> {
+    let mut scan = ds.scan();
+    scan.project(&[BYTES])?;
+    scan.with_row_address();
+    let mut rows = scan.try_into_stream().await?;
+    let mut out: HashMap<u32, u64> = HashMap::new();
+    while let Some(b) = rows.try_next().await? {
+        let desc = b.column_by_name(BYTES).expect("bytes").as_struct();
+        let size = desc
+            .column_by_name("size")
+            .expect("a blob descriptor has a size")
+            .as_primitive::<arrow::datatypes::UInt64Type>();
+        let addr = b
+            .column_by_name("_rowaddr")
+            .expect("row addresses")
+            .as_primitive::<arrow::datatypes::UInt64Type>();
+        for i in 0..b.num_rows() {
+            *out.entry((addr.value(i) >> 32) as u32).or_default() += size.value(i);
+        }
+    }
+    Ok(out)
+}
+
 fn schema() -> SchemaRef {
     let blob = HashMap::from([(BLOB_ENCODING.to_string(), "true".to_string())]);
     Arc::new(Schema::new(vec![
@@ -543,28 +623,42 @@ impl Iterator for Batches {
     type Item = std::result::Result<RecordBatch, arrow::error::ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let io = |e: std::io::Error| arrow::error::ArrowError::ExternalError(Box::new(e));
         let mut hashes: Vec<[u8; 32]> = Vec::new();
-        let mut bytes: Vec<Vec<u8>> = Vec::new();
-        let mut size = 0usize;
-        while size < BATCH_BYTES {
+        // Every blob of the batch read straight into the array's one value buffer.
+        let mut data: Vec<u8> = Vec::new();
+        let mut offsets: Vec<i64> = vec![0];
+        while data.len() < BATCH_BYTES {
             let Some((h, path)) = self.blobs.next() else {
                 break;
             };
-            let b = match std::fs::read(&path) {
-                Ok(b) => b,
-                Err(e) => return Some(Err(arrow::error::ArrowError::ExternalError(Box::new(e)))),
-            };
-            size += b.len();
+            let read = std::fs::File::open(&path).and_then(|mut f| {
+                let len = f.metadata()?.len() as usize;
+                data.reserve(len);
+                std::io::Read::read_to_end(&mut f, &mut data)
+            });
+            if let Err(e) = read {
+                return Some(Err(io(e)));
+            }
+            offsets.push(data.len() as i64);
             hashes.push(*blake3::Hash::from_hex(&h).expect("a blob hash").as_bytes());
-            bytes.push(b);
         }
         if hashes.is_empty() {
             return None;
         }
         let n = hashes.len();
+        let values = LargeBinaryArray::try_new(
+            arrow::buffer::OffsetBuffer::new(offsets.into()),
+            arrow::buffer::Buffer::from_vec(data),
+            None,
+        );
+        let values = match values {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
         let cols: Vec<ArrayRef> = vec![
             Arc::new(FixedSizeBinaryArray::try_from_iter(hashes.iter()).expect("32 bytes")),
-            Arc::new(LargeBinaryArray::from_iter_values(bytes.iter())),
+            Arc::new(values),
             Arc::new(Int64Array::from(vec![self.written; n])),
         ];
         Some(RecordBatch::try_new(self.schema.clone(), cols))
@@ -655,51 +749,60 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn removed_blobs_are_gone_and_only_dead_packs_are_rewritten() {
+    async fn gc_merges_small_packs_and_keeps_large_live_ones() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path(), "cache").await;
-        let mut packs = Vec::new();
         let mut hashes = Vec::new();
-        for round in 0..3u8 {
-            for i in 0..10u8 {
-                let p = file(
-                    dir.path(),
-                    &format!("r{round}-{i}"),
-                    &vec![round * 16 + i; 4096],
-                );
-                hashes.push(s.blobs().put_file_later(&p).await.unwrap());
+        let put = |name: String, bytes: Vec<u8>| {
+            let p = file(dir.path(), &name, &bytes);
+            let s = s.clone();
+            async move {
+                let h = s.blobs().put_file_later(&p).await.unwrap();
+                s.blobs().settle().await.unwrap();
+                h
             }
-            s.blobs().settle().await.unwrap();
-            packs.push(data_files(&s));
+        };
+        // One large pack between small ones: the small runs on either side merge.
+        // 40 packs: past `UNINDEXED_PACKS`, so the run spans index segments.
+        for i in 0..40u8 {
+            hashes.push(put(format!("a{i}"), vec![i; 4096]).await);
         }
-        let first = packs[0].clone();
-        let second: Vec<_> = packs[1].difference(&packs[0]).cloned().collect();
-        let third: Vec<_> = packs[2].difference(&packs[1]).cloned().collect();
-        // Pack 1 loses every blob, pack 2 loses 7 of 10, pack 3 loses 2 of 10.
-        let mut gone: Vec<String> = hashes[..17].to_vec();
-        gone.extend(hashes[20..22].iter().cloned());
+        let small = data_files(&s);
+        let large = put("large".into(), vec![9; (SMALL_PACK + 1) as usize]).await;
+        let large_pack: Vec<String> = data_files(&s).difference(&small).cloned().collect();
+        for i in 0..5u8 {
+            hashes.push(put(format!("b{i}"), vec![100 + i; 4096]).await);
+        }
+        let ds = Dataset::open(s.blobs().uri()).await.unwrap();
+        assert_eq!(ds.get_fragments().len(), 46, "one pack per settle");
+        let gone = vec![hashes[0].clone(), hashes[41].clone()];
         let freed = s.blobs().remove_many(&gone, i64::MAX).await.unwrap();
-        assert!(freed >= 17 * 4096, "deleted bytes leave the store: {freed}");
+        assert!(freed >= 2 * 4096, "deleted bytes leave the store: {freed}");
+        let ds = Dataset::open(s.blobs().uri()).await.unwrap();
+        assert_eq!(
+            ds.get_fragments().len(),
+            3,
+            "two merged runs and the large pack"
+        );
         let now = data_files(&s);
         assert!(
-            first.iter().all(|f| !now.contains(f)),
-            "a dead pack is gone"
+            large_pack.iter().all(|f| now.contains(f)),
+            "the large pack is not rewritten"
         );
-        assert!(!now.contains(&second[0]), "a mostly dead pack is rewritten");
-        assert!(now.contains(&third[0]), "a mostly live pack stays as it is");
         let fresh = store(dir.path(), "cache-2").await;
         assert!(!fresh.blobs().exists(&gone[0]).await.unwrap());
-        assert!(fresh.blobs().read(&gone[3]).await.is_err());
+        assert!(fresh.blobs().read(&gone[1]).await.is_err());
+        assert_eq!(fresh.blobs().read(&hashes[3]).await.unwrap(), vec![3; 4096]);
         assert_eq!(
-            fresh.blobs().read(&hashes[18]).await.unwrap(),
-            vec![24; 4096]
+            fresh.blobs().read(&hashes[43]).await.unwrap(),
+            vec![103; 4096]
         );
         assert_eq!(
-            fresh.blobs().read(&hashes[25]).await.unwrap(),
-            vec![37; 4096]
+            fresh.blobs().read(&large).await.unwrap().len(),
+            (SMALL_PACK + 1) as usize
         );
         let listed: Vec<_> = fresh.blobs().list_stream().try_collect().await.unwrap();
-        assert_eq!(listed.len(), 11);
+        assert_eq!(listed.len(), 44);
     }
 
     #[tokio::test]

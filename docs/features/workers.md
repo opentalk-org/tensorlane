@@ -245,9 +245,12 @@ Rust serving the per-row op `double`.
 - A blob whose hash `blobs.lance` already holds is not written again. Two nodes settling
   the same new hash at the same moment can each write it: the lookup and the append are
   not one transaction. Reads take either row; GC removes both.
-- `fg gc` deletes unreferenced hashes. A pack at least half deleted is rewritten; other
-  packs stay as they are. Versions of `blobs.lance` older than the retention cutoff are
-  removed, which frees the deleted bytes.
+- `fg gc` deletes unreferenced hashes and merges runs of adjacent packs under 32 MB of
+  blob bytes (read from the blob descriptors) into packs of about 32 MB. Larger packs are
+  never rewritten: a pack whose blobs are all deleted goes away, a partly deleted one keeps
+  its deleted bytes. Pack count stays near bytes stored / 32 MB plus the large packs.
+  Versions of `blobs.lance` older than the retention cutoff are removed, which frees the
+  deleted bytes.
 - Every node commits its packs to `blobs.lance` directly. Lance commits a version with a
   conditional put on `s3://`, `gs://` and local stores, and appends never conflict; a
   store without conditional puts cannot hold `blobs.lance` safely.

@@ -27,7 +27,7 @@ cargo bench -p fg-benches --bench reorder   # FG_BENCH_ROWS=2000000
 cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
-cargo bench -p fg-benches --bench blobs     # FG_BENCH_EACH=1000 FG_BENCH_BIG=100
+cargo bench -p fg-benches --bench blobs     # FG_BENCH_PHASES=durable,small,big,read,packs
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -361,6 +361,18 @@ What the numbers show:
 - Large blobs pay a copy: 363 MB/s against 1.3 GB/s for the disk.
 - The read row opens a fresh `Store` per read: it measures opening `blobs.lance`, the hash
   lookup and the ranged read. The 49 ms maximum is a dataset open, not a warm node's read.
+- Since these figures, a settle reads each file once, straight into the Arrow value
+  buffer (one copy fewer); the table is not re-measured.
+
+`FG_BENCH_PHASES=packs FG_BENCH_PACKS=1000 cargo bench --profile dev -p fg-benches --bench
+blobs` (dev build, one run, other builds on the machine): the median cost of committing
+one 1 KB blob in each quarter of 1 000 commits.
+
+| commits so far | 250 | 500 | 750 | 1 000 |
+| --- | --- | --- | --- | --- |
+| no gc | 14.3 ms | 12.5 ms | 17.8 ms | 22.3 ms |
+| `fg gc` merging small packs every 250 commits | 6.2 ms | 7.0 ms | 17.4 ms | 7.7 ms |
+
 
 ## Scale-out on one machine
 
@@ -409,9 +421,8 @@ gets one column patch per node instead of one. The coordinator still writes ever
 - **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
   the 200k target was met idle before and is not re-measured idle.
 - The coordinator's CPU at 10 commits/s has no bench yet.
-- **Pack count** grows by one per commit of a node and per durable put: about 864 000
-  packs a day at 100 machines committing every 10 s. Each Lance commit of `blobs.lance`
-  writes a manifest that lists every pack, and `fg gc` rewrites only packs at least half
-  deleted, so nothing merges small live packs yet.
+- **Pack count** grows by one per commit of a node and per durable put (about 864 000 a
+  day at 100 machines committing every 10 s) until `fg gc` merges small packs; between
+  two GCs, commit cost grows with the packs added (`packs` phase above).
 - **Stored views as references** are kept only when their rows form runs of 4096+ input
   rows on average (`views` bench above); every other stored view is materialized.

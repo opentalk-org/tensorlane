@@ -700,6 +700,20 @@ frozen and versioned like the API:
   data = blob.read()
   ```
 
+  DuckDB joins a table's file column with the hashes; the bytes still come from
+  `take_blobs`, since a SQL scan of `bytes` sees only blob descriptors:
+
+  ```python
+  import duckdb
+
+  files = lance.dataset(f"{store}/tables/files.lance").scanner(columns=["_id", "f"]).to_reader()
+  index = blobs.scanner(columns=["hash"], with_row_address=True).to_reader()
+  [(addr,)] = duckdb.sql(
+      "SELECT _rowaddr FROM files JOIN index ON index.hash = from_hex(files.f) WHERE _id = 'a'"
+  ).fetchall()
+  [blob] = blobs.take_blobs("bytes", addresses=[addr])
+  ```
+
   A blob's hash may appear in two rows (two nodes storing it at once); both hold the same
   bytes.
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
