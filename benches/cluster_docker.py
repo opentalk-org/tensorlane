@@ -10,8 +10,9 @@ of the Universal Scalability Law projected to 10, 50 and 100 machines; (2) a `by
 on 6 machines; (3) a DDP group of 6 ranks, one per machine; (4) `docker kill` of 2 of 6
 machines mid-job.
 
-    DOCKER_HOST=unix:///run/user/1000/docker.sock \\
-        uv run --project python python benches/cluster_docker.py [rows, default 30000]
+    export DOCKER_HOST=unix:///run/user/1000/docker.sock
+    uv run --project python python benches/cluster_docker.py speedup [rows, default 30000]
+    uv run --project python python benches/cluster_docker.py by|ddp|kill
 
 It starts only with 6 GB available, and a watchdog removes every container of the run as
 soon as less than 2 GB is available.
@@ -23,6 +24,7 @@ import contextlib
 import json
 import os
 import pathlib
+import shutil
 import statistics
 import subprocess
 import sys
@@ -101,6 +103,13 @@ class Cluster:
         self.stopped = threading.Event()
         docker("network", "create", self.net)
         threading.Thread(target=self._watchdog, daemon=True).start()
+        try:
+            self._start_services()
+        except BaseException:
+            self.close()
+            raise
+
+    def _start_services(self):
         env = {
             "AWS_ACCESS_KEY_ID": "fg",
             "AWS_SECRET_ACCESS_KEY": "fg",
@@ -108,6 +117,8 @@ class Cluster:
             "AWS_ALLOW_HTTP": "true",
             "AWS_ENDPOINT_URL": f"http://{self.run}-s3:{S3_PORT}",
             "FG_PYTHON": sys.executable,
+            # The image has no CA bundle; HTTP clients refuse to build without one.
+            "SSL_CERT_FILE": os.path.realpath("/etc/ssl/certs/ca-certificates.crt"),
             "FG_NO_CGROUP": "1",
             "FG_COMMIT_INTERVAL_MS": "2000",
             "FG_LOG": "warn",
@@ -128,9 +139,10 @@ class Cluster:
         ).create_bucket(Bucket="fgsim")
         # Postgres refuses to run as root: the container's root prepares /m/pg for uid 1000.
         as_pg = "setpriv --reuid=1000 --regid=100 --clear-groups"
-        pg = (f"mkdir -p /m/pg && chown 1000:100 /m/pg && {as_pg} initdb -D /m/pg --auth=trust -U fg >/dev/null"
+        initdb, postgres = (os.path.realpath(shutil.which(b)) for b in ("initdb", "postgres"))
+        pg = (f"echo 'pg:x:1000:100::/m:/bin/sh' >> /etc/passwd && mkdir -p /m/pg && chown 1000:100 /m/pg && {as_pg} {initdb} -D /m/pg --auth=trust -U fg >/dev/null"
               f" && echo 'host all all 0.0.0.0/0 trust' >> /m/pg/pg_hba.conf"
-              f" && exec {as_pg} postgres -D /m/pg -k '' -h 0.0.0.0")  # fmt: skip
+              f" && exec {as_pg} {postgres} -D /m/pg -k '' -h 0.0.0.0")  # fmt: skip
         self._start("pg", ["sh", "-c", pg], cpus=None)
         wait_for(lambda: "ready to accept" in docker("logs", f"{self.run}-pg", check=False), what="postgres")
         self.start_server()
@@ -202,6 +214,16 @@ class Cluster:
         os.environ["FG_CA"] = str(self.ca)
         os.environ["FG_TOKEN"] = self.token("--project", name)
         return fg.project(name, cluster=self.address)
+
+    def catalog_rows(self) -> dict[str, int]:
+        """Rows of the catalog tables that grow with commits."""
+        psql = os.path.realpath(shutil.which("psql"))
+        q = "SELECT (SELECT count(*) FROM logs), (SELECT count(*) FROM table_versions), (SELECT count(*) FROM leases)"
+        out = docker(
+            "exec", f"{self.run}-pg", psql, "-h", "127.0.0.1", "-U", "fg", "-d", "postgres", "-tA", "-c", q
+        )
+        logs, versions, leases = (int(x) for x in out.strip().split("|"))
+        return {"logs": logs, "versions": versions, "leases": leases}
 
     def store_requests(self) -> int:
         url = f"http://127.0.0.1:{self.s3_port}/_sim/stats"
@@ -279,12 +301,13 @@ def client_module(tmp: pathlib.Path, ec: pathlib.Path):
     import importlib
 
     root = tmp / "client"
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     (root / "pyproject.toml").write_text('[project]\nname = "client"\nversion = "0"\n')
-    (root / "dock_ops.py").write_text(textwrap.dedent(OPS.format(ec=str(ec))))
+    name = f"dock_ops_{uuid.uuid4().hex[:6]}"
+    (root / f"{name}.py").write_text(textwrap.dedent(OPS.format(ec=str(ec))))
     os.chdir(root)
     sys.path.insert(0, str(root))
-    return importlib.import_module("dock_ops")
+    return importlib.import_module(name)
 
 
 def with_cluster(machines: int, run):
@@ -317,15 +340,18 @@ def throughput(m, n: int, machines: int) -> dict:
         t["y"] = burn(t.x)
         p.worker("burn", ops=[burn], memory=WORKER_MEMORY, count=1, hosts="*")
         cpu, _ = c.coord_stats()
-        req = c.store_requests()
+        req, cat = c.store_requests(), c.catalog_rows()
         start = time.monotonic()
         job = p.run(t.y).wait(3600)
         wall = time.monotonic() - start
         assert job.status == "succeeded", job._error
         assert p.sql("SELECT count(*) AS n FROM nums WHERE y IS NOT NULL").to_pylist()[0]["n"] == n
         cpu2, rss = c.coord_stats()
+        cat2 = c.catalog_rows()
         return {"wall": wall, "rows_s": n / wall, "coord_us_row": (cpu2 - cpu) / n * 1e6, "coord_mb": rss,
-                "store_rps": (c.store_requests() - req) / wall, "load": os.getloadavg()[0]}  # fmt: skip
+                "store_rps": (c.store_requests() - req) / wall, "load": os.getloadavg()[0],
+                "logs_s": (cat2["logs"] - cat["logs"]) / wall,
+                "versions_s": (cat2["versions"] - cat["versions"]) / wall}  # fmt: skip
 
     return with_cluster(machines, run)
 
@@ -347,11 +373,9 @@ def fit_usl(points: dict[int, float]) -> tuple[float, float, float, float]:
     return best
 
 
-def main(n: int) -> None:
+def speedup(n: int) -> None:
     sys.path.insert(0, str(ROOT / "benches"))
     from _common import hardware
-
-    import fieldgraph as fg
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-dock-client-"))
     m = client_module(tmp, tmp / "unused.jsonl")
@@ -364,36 +388,41 @@ def main(n: int) -> None:
             runs[k].append(r)
             print(f"  {k} machine(s): {r['wall']:.1f} s, {r['rows_s']:.0f} rows/s, coordinator "
                   f"{r['coord_us_row']:.1f} us/row {r['coord_mb']:.0f} MB, store {r['store_rps']:.1f} req/s, "
-                  f"load {r['load']:.1f}", flush=True)  # fmt: skip
-    med = {k: statistics.median(r["rows_s"] for r in v) for k, v in runs.items()}
-    lam, s, kap, err = fit_usl(med)
+                  f"logs {r['logs_s']:.2f}/s, versions {r['versions_s']:.2f}/s, load {r['load']:.1f}",
+                  flush=True)  # fmt: skip
+    med = {k: {f: statistics.median(r[f] for r in v) for f in v[0]} for k, v in runs.items()}
+    lam, s, kap, err = fit_usl({k: v["rows_s"] for k, v in med.items()})
     print(f"USL: lambda {lam:.0f} rows/s, sigma {s:.3f}, kappa {kap:.5f}, RMS error {err:.1%}")
+
+    def usl(k: int) -> float:
+        return lam * k / (1 + s * (k - 1) + kap * k * (k - 1))
+
     for k in (1, 2, 3, 6, 10, 50, 100):
-        x = lam * k / (1 + s * (k - 1) + kap * k * (k - 1))
-        print(f"  N={k:3}: {'measured ' + format(med[k], '.0f') if k in med else 'projected'} -> "
-              f"fit {x:.0f} rows/s, speedup {x / med[1]:.2f}")  # fmt: skip
-    us = statistics.median(r["coord_us_row"] for r in runs[6])
-    rps = statistics.median(r["store_rps"] for r in runs[6]) / 6
-    for k in (50, 100):
-        x = lam * k / (1 + s * (k - 1) + kap * k * (k - 1))
-        print(f"  N={k}: coordinator {us * x / 1e6:.2f} cores at {us:.1f} us/row; store {rps * k:.0f} req/s")
-
-    ec_scenarios(n)
+        seen = f"measured {med[k]['rows_s']:.0f}" if k in med else "projected"
+        print(f"  N={k:3}: {seen} -> fit {usl(k):.0f} rows/s, speedup {usl(k) / med[1]['rows_s']:.2f}")
+    six = med[6]
+    for k in (10, 50, 100):
+        print(f"  N={k}: coordinator {six['coord_us_row'] * usl(k) / 1e6:.2f} cores at {six['coord_us_row']:.1f} us/row;"
+              f" commit logs {six['logs_s'] / 6 * k:.1f}/s; versions {six['versions_s'] / 6 * k:.1f}/s;"
+              f" store {six['store_rps'] / 6 * k:.0f} req/s")  # fmt: skip
 
 
-def ec_scenarios(n: int) -> None:
+def dedup_job(p, mod):
     import fieldgraph as fg
 
-    # (2) by= dedup on 6 machines against test mode.
-    def dedup_job(p, mod):
-        t = p.table("events", [{"id": f"e{i:04d}", "k": f"k{i % 60}"} for i in range(1200)])
-        op = fg.op(mod.dedup, by="k", resume="seen", retries=5)
-        out = op(t, seen=mod.Seen())
-        firsts = p.table("firsts", out.of(dict))
-        p.worker("dedup", ops=[op], count=6, hosts="*", memory=WORKER_MEMORY)
-        return p.run(out, firsts)
+    t = p.table("events", [{"id": f"e{i:04d}", "k": f"k{i % 60}"} for i in range(1200)])
+    op = fg.op(mod.dedup, by="k", resume="seen", retries=5)
+    out = op(t, seen=mod.Seen())
+    firsts = p.table("firsts", out.of(dict))
+    p.worker("dedup", ops=[op], count=6, hosts="*", memory=WORKER_MEMORY)
+    return p.run(out, firsts)
 
-    def dedup(c, ec):
+
+def by_dedup() -> None:
+    """(2) A `by=` dedup on 6 machines against the same job in test mode."""
+    import fieldgraph as fg
+
+    def run(c, ec):
         mod = client_module(c.tmp, ec)
         ref = fg.project("ref", store=str(c.tmp / "tm"))
         assert dedup_job(ref, mod).wait(600).status == "succeeded"
@@ -406,13 +435,15 @@ def ec_scenarios(n: int) -> None:
         hosts = sorted({e["host"] for e in events(ec) if e["op"] == "dedup"})
         return got == want and len(want) == 60, hosts
 
-    equal, hosts = with_cluster(6, dedup)
-    print(
-        f"by= dedup on 6: output equals test mode: {equal}; machines used: {hosts}; load {os.getloadavg()[0]:.1f}"
-    )
+    equal, hosts = with_cluster(6, run)
+    print(f"by= dedup on 6: equals test mode {equal}; machines used {hosts}; load {os.getloadavg()[0]:.1f}")
 
-    # (3) DDP count=6, one rank per machine.
-    def ddp(c, ec):
+
+def ddp() -> None:
+    """(3) A DDP group of 6 ranks, one per machine; gloo all_reduce of the ranks."""
+    import fieldgraph as fg
+
+    def run(c, ec):
         mod = client_module(c.tmp, ec)
         p = c.project()
         t = p.table("t", [{"id": str(i)} for i in range(60)])
@@ -424,11 +455,15 @@ def ec_scenarios(n: int) -> None:
         ranks = {e["rank"]: (e["host"], e["sum"]) for e in events(ec) if e["op"] == "rank"}
         return ranks, p.sql("SELECT n, sum FROM out").to_pylist()
 
-    ranks, out = with_cluster(6, ddp)
-    print(f"DDP count=6: ranks {ranks}; out {out}; load {os.getloadavg()[0]:.1f}")
+    ranks, out = with_cluster(6, run)
+    print(f"DDP count=6: ranks {ranks}; out {out} (sum 0+..+5 = 15); load {os.getloadavg()[0]:.1f}")
 
-    # (4) docker kill of 2 of 6 mid-job.
-    def kill(c, ec):
+
+def kill() -> None:
+    """(4) `docker kill` of 2 of 6 machines mid-job."""
+    import fieldgraph as fg
+
+    def run(c, ec):
         mod = client_module(c.tmp, ec)
         p = c.project()
         rows_n = 6000
@@ -447,9 +482,13 @@ def ec_scenarios(n: int) -> None:
         ).to_pylist()[0]
         return got, time.monotonic() - start
 
-    got, took = with_cluster(6, kill)
-    print(f"kill of 2 of 6: {got} in {took:.1f} s; load {os.getloadavg()[0]:.1f}")
+    got, took = with_cluster(6, run)
+    print(f"kill of 2 of 6: {got} (of 6000) in {took:.1f} s; load {os.getloadavg()[0]:.1f}")
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 30000)
+    what = sys.argv[1] if len(sys.argv) > 1 else "speedup"
+    if what == "speedup":
+        speedup(int(sys.argv[2]) if len(sys.argv) > 2 else 30000)
+    else:
+        {"by": by_dedup, "ddp": ddp, "kill": kill}[what]()
