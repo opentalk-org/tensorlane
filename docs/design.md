@@ -580,7 +580,9 @@ are per job and per call, not per row.
   same arguments, except:
   - the argument named by `resume=` is replaced by its last yielded value of that
     argument's annotated type
-  - stream arguments restart at the read positions recorded with that yield
+  - stream arguments restart at the read positions recorded with that yield; a stream
+    the call had read to its end before that yield, and that has no new rows, starts its
+    next pass (a validation set read in full before training is read in full again)
 
   This resumes a trainer from its last checkpoint, a crawler or poller from its last page,
   or a dedup from its last yielded state.
