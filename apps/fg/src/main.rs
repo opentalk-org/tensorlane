@@ -133,7 +133,7 @@ fn project_name(project: Option<String>) -> Result<String> {
 }
 
 /// A local project (`project`, else `FG_PROJECT`) in `store`, else `FG_STORE`, else
-/// `~/.fieldgraph/<project>`.
+/// `~/.fieldgraph/<project>`; its catalog at `FG_CATALOG`, else SQLite in the store.
 async fn local_project(project: Option<String>, store: Option<String>) -> Result<(Store, Catalog)> {
     let project = project_name(project)?;
     let store = match store.or_else(|| std::env::var("FG_STORE").ok()) {
@@ -151,12 +151,9 @@ async fn local_project(project: Option<String>, store: Option<String>) -> Result
         .local_dir()
         .context("fg sql against a remote store needs a cluster")?
         .to_path_buf();
-    let catalog = Catalog::open(
-        &format!("sqlite://{}", dir.join("_catalog.sqlite").display()),
-        &project,
-        store.uri(),
-    )
-    .await?;
+    let url = std::env::var("FG_CATALOG")
+        .unwrap_or_else(|_| format!("sqlite://{}", dir.join("_catalog.sqlite").display()));
+    let catalog = Catalog::open(&url, &project, store.uri()).await?;
     Ok((store, catalog))
 }
 

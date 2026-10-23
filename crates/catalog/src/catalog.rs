@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fg_core::{Error, Result};
@@ -27,6 +29,27 @@ fn err(e: sqlx::Error) -> Error {
     Error::catalog(e)
 }
 
+/// Connections to a database server per process: every project's catalog in this process
+/// shares one bounded pool per URL (projects are rows, not connections).
+const SERVER_CONNECTIONS: u32 = 16;
+
+/// The pool of this process for a database server URL. Only the coordinator and node
+/// runtimes open server catalogs; each runs one tokio runtime, which the pool's connections
+/// belong to.
+fn server_pool(url: &str) -> Result<AnyPool> {
+    static POOLS: OnceLock<Mutex<HashMap<String, AnyPool>>> = OnceLock::new();
+    let mut pools = POOLS.get_or_init(Mutex::default).lock().unwrap();
+    if let Some(p) = pools.get(url) {
+        return Ok(p.clone());
+    }
+    let pool = AnyPoolOptions::new()
+        .max_connections(SERVER_CONNECTIONS)
+        .connect_lazy(url)
+        .map_err(err)?;
+    pools.insert(url.to_string(), pool.clone());
+    Ok(pool)
+}
+
 impl Catalog {
     /// `url`: `sqlite://<path>` (created if missing) or `postgres://…`.
     pub async fn open(url: &str, project: &str, store: &str) -> Result<Catalog> {
@@ -36,12 +59,15 @@ impl Catalog {
         } else {
             url.to_string()
         };
-        let max = if url.starts_with("sqlite:") { 1 } else { 8 };
-        let pool = AnyPoolOptions::new()
-            .max_connections(max)
-            .connect(&url)
-            .await
-            .map_err(err)?;
+        let pool = if url.starts_with("sqlite:") {
+            AnyPoolOptions::new()
+                .max_connections(1)
+                .connect(&url)
+                .await
+                .map_err(err)?
+        } else {
+            server_pool(&url)?
+        };
         if url.starts_with("sqlite:") {
             sqlx::query("PRAGMA journal_mode=WAL")
                 .execute(&pool)
