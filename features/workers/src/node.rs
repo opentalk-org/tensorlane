@@ -21,7 +21,7 @@ use fg_protocol::{
 use fg_sql::SqlEngine;
 use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
 use fg_tables::Tables;
-use fg_transport::tls::{ClientAuth, Identity, client_config, server_config};
+use fg_transport::tls::{ClientAuth, Identity, client_config, hostname, server_config};
 use fg_transport::{Address, Conn, Listener, Peer, dial};
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -230,6 +230,7 @@ async fn join_coordinator(
                 "policy": opts.policy,
                 "node": node,
                 "jobs": jobs,
+                "names": [public_host(&opts.listen)?],
             }),
         )
         .await?;
@@ -255,6 +256,17 @@ fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
         .lines()
         .map(PathBuf::from)
         .collect())
+}
+
+/// The name peers dial this node's data port by, and its certificate is valid for: the
+/// address it binds, or the machine's host name when it binds every address.
+fn public_host(listen: &str) -> Result<String> {
+    let host = listen.rsplit_once(':').map_or(listen, |(h, _)| h);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_unspecified() => hostname(),
+        _ => Ok(host.to_string()),
+    }
 }
 
 /// The certificate a node got when it last joined, kept in its run directory: it presents
@@ -363,7 +375,7 @@ impl NodeHost {
             server_config(&node.identity, ClientAuth::Required(&node.opts.ca_pem))?,
         )
         .await?;
-        let addr = data.address("127.0.0.1")?.to_string();
+        let addr = data.address(&public_host(&node.opts.listen)?)?.to_string();
         let me = node.clone();
         data.serve(
             hello(&node.opts, "node", Some(addr.clone())),
@@ -1815,5 +1827,19 @@ impl ControlPlane for RemoteControl {
 
     fn is_cancelled(&self, _job_id: &str) -> bool {
         self.job.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peers_dial_the_bound_address_or_the_host_name() {
+        assert_eq!(public_host("10.0.0.7:0").unwrap(), "10.0.0.7");
+        assert_eq!(public_host("[fd00::7]:9000").unwrap(), "fd00::7");
+        assert_eq!(public_host("gpu-3:0").unwrap(), "gpu-3");
+        assert_eq!(public_host("0.0.0.0:0").unwrap(), hostname().unwrap());
+        assert_eq!(public_host("[::]:0").unwrap(), hostname().unwrap());
     }
 }

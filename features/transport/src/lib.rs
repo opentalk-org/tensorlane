@@ -8,6 +8,8 @@
 mod arena;
 pub mod buffers;
 mod conn;
+#[allow(unsafe_code)]
+mod liveness;
 mod net;
 mod peer;
 pub mod shareable;

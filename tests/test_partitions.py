@@ -418,3 +418,262 @@ def test_small_blobs_are_packed_one_fragment_per_commit(tmp_path, monkeypatch, m
             assert b.read() == x.to_bytes(8, "little") * 128
     finally:
         c.close()
+
+
+# Simulated machines (benches/cluster_sim.py): each node runtime on its own network, disk,
+# /dev/shm, host name and cores, with S3 and Postgres across the shaped network.
+
+SIM_OPS = """
+import json, os, pathlib, tempfile, time
+from typing import Iterable, Iterator
+
+def note(what, x):
+    with open({ec!r}, "a") as f:
+        f.write(json.dumps({{"op": what, "x": x, "host": os.environ.get("FG_HOST_ID")}}) + "\\n")
+
+def double(x: int) -> int:
+    note("double", x)
+    if os.environ.get("FG_HOST_ID"):
+        time.sleep({delay})
+    return 2 * x
+
+def parts(text: str) -> Iterator[dict]:
+    for i, w in enumerate(text.split()):
+        yield {{"w": w, "n": i}}
+
+def length(w: str) -> int:
+    return len(w)
+
+def first_per_key(rows: Iterable[dict]) -> Iterator[dict]:
+    seen = set()
+    for r in rows:
+        if r["k"] not in seen:
+            seen.add(r["k"])
+            yield {{"id": r["k"], "first": r["id"]}}
+
+def make(x: int) -> pathlib.Path:
+    f = pathlib.Path(tempfile.mkdtemp()) / f"{{x}}.bin"
+    f.write_bytes(bytes([x % 256]) * 4096)
+    return f
+
+def size(f: pathlib.Path) -> int:
+    note("size", str(f))
+    return f.stat().st_size
+"""
+
+
+def sim_ops(module, ec, delay=0.0):
+    return module(SIM_OPS.format(ec=ec, delay=delay))
+
+
+def sim_pipeline(p, m, n):
+    t = p.table("nums", [{"id": f"r{i}", "x": i, "k": f"k{i % 37}", "text": f"a{i} bb{i}"} for i in range(n)])
+    t["d"] = fg.op(m.double)(t.x)
+    words = p.table("words", fg.op(m.parts, key=None)(t.text))
+    words["len"] = fg.op(m.length)(words.w)
+    firsts = p.table("firsts", fg.op(m.first_per_key, by="k")(t))
+    return t, words, firsts
+
+
+SIM_QUERIES = [
+    "SELECT _id, _pos, x, k, d FROM nums ORDER BY _id",
+    "SELECT _id, _pos, _parent, w, n, len FROM words ORDER BY _id",
+    "SELECT _id, _pos, first FROM firsts ORDER BY _id",
+    "SELECT name, op_key FROM fg.ops ORDER BY name",
+]
+
+
+def sim_results(p):
+    return [p.sql(q) for q in SIM_QUERIES]
+
+
+def reference_in_test_mode(tmp_path, m, n):
+    p = fg.project(f"t{os.urandom(4).hex()}", store=str(tmp_path / "tm"))
+    t, words, firsts = sim_pipeline(p, m, n)
+    assert p.run(t.d, words, words.len).wait(300).status == "succeeded"
+    assert p.run(firsts).wait(300).status == "succeeded"
+    return sim_results(p)
+
+
+@pytest.mark.sim
+def test_sim_four_machines_give_the_tables_test_mode_gives(sim, tmp_path, module, counter):
+    m = sim_ops(module, counter.path)
+    expected = reference_in_test_mode(tmp_path, m, 1200)
+    s = sim(4)
+    p = s.project()
+    t, words, firsts = sim_pipeline(p, m, 1200)
+    job = p.run(t.d, words, words.len).wait(300)
+    assert job.status == "succeeded", job._error
+    hosts = {e["host"] for e in counter() if e["op"] == "double" and e["host"]}
+    assert hosts == {"m1", "m2", "m3", "m4"}, hosts
+    job = p.run(firsts).wait(300)
+    assert job.status == "succeeded", job._error
+    for q, want, got in zip(SIM_QUERIES, expected, sim_results(p), strict=True):
+        assert got.equals(want), q
+
+
+def sim_rows_are_right(p, n):
+    got = rows(
+        p, "SELECT count(*) AS n, count(DISTINCT _id) AS u, sum(CAST(d = 2 * x AS INT)) AS ok FROM nums"
+    )
+    assert got == [{"n": n, "u": n, "ok": n}], got
+
+
+@pytest.mark.sim
+@pytest.mark.parametrize("fault", ["kill", "power_cut"])
+def test_sim_a_lost_machine_leases_move_and_rows_commit_once(sim, tmp_path, module, counter, fault):
+    """kill -9: the kernel closes the dead node's connections. A power cut: the machine
+    drops off the network first, so nothing tells the coordinator; hand-off moves its
+    leases."""
+    m = sim_ops(module, counter.path, delay=0.01)
+    s = sim(4, FG_HANDOFF_MS="2000")
+    p = s.project()
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(2000)])
+    t["d"] = fg.op(m.double)(t.x)
+    job = p.run(t.d)
+    wait_for(lambda: sum(e["host"] == "m4" for e in counter()) > 50, what="m4 under way")
+    if fault == "power_cut":
+        s.machines["m4"].cut()
+    s.machines["m4"].kill()
+    assert job.wait(300).status == "succeeded", job._error
+    sim_rows_are_right(p, 2000)
+    ref = fg.project(f"t{os.urandom(4).hex()}", store=str(tmp_path / "tm"))
+    rt = ref.table("nums", [{"id": f"r{i}", "x": i} for i in range(2000)])
+    rt["d"] = fg.op(m.double)(rt.x)
+    assert ref.run(rt.d).wait(300).status == "succeeded"
+    q = "SELECT _id, _pos, x, d FROM nums ORDER BY _id"
+    assert p.sql(q).equals(ref.sql(q))
+
+
+def sim_late_logs_refused(s, p, host):
+    """Commit logs of `host` the coordinator refused, from the Postgres catalog."""
+    out = s.coord.run(
+        "psql",
+        "-h",
+        "coord",
+        "-U",
+        "fg",
+        "-d",
+        "postgres",
+        "-tA",
+        "-c",
+        f"SELECT count(*) FROM logs WHERE project = '{p.name}' AND node LIKE 'node-{host}-%' AND rejected > 0",
+    )
+    return int(out.strip())
+
+
+@pytest.mark.sim
+@pytest.mark.parametrize("fault", ["partition", "sigstop"])
+def test_sim_a_cut_off_or_stopped_machine_is_fenced(sim, module, counter, fault):
+    m = sim_ops(module, counter.path, delay=0.01)
+    s = sim(3, FG_HANDOFF_MS="2000")
+    # m4 holds what it computed until its lease ends, so it has commits to make late.
+    late = s.add_machine("m4", FG_COMMIT_INTERVAL_MS="600000", FG_WORKER_IDLE_MS="600000")
+    p = s.project()
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(2000)])
+    t["d"] = fg.op(m.double)(t.x)
+    job = p.run(t.d)
+    wait_for(lambda: sum(e["host"] == "m4" for e in counter()) > 20, what="m4 under way")
+    late.cut(s.coord) if fault == "partition" else late.stop()
+    try:
+        assert job.wait(300).status == "succeeded", job._error
+    finally:
+        late.heal() if fault == "partition" else late.cont()
+    wait_for(lambda: sim_late_logs_refused(s, p, "m4") > 0, 120, "m4's late log to be refused")
+    sim_rows_are_right(p, 2000)
+
+
+@pytest.mark.sim
+def test_sim_blobs_come_from_the_peer_then_from_the_store_when_it_is_cut_off(sim, module, counter):
+    m = sim_ops(module, counter.path)
+    s = sim(2, FG_LOG="fg_workers=info")
+    p = s.project()
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(6)])
+    make, size = fg.op(m.make), fg.op(m.size)
+    t["f"] = make(t.x)
+    t["n"] = size(t.f)
+    # m1 is home (idle nodes tie, and the first id wins): it reads blobs m2 made.
+    p.worker("wa", ops=[make], hosts="m2")
+    p.worker("wb", ops=[size], hosts="m1")
+    job = p.run(t.f, t.n).wait(120)
+    assert job.status == "succeeded", job._error
+    assert [r["n"] for r in rows(p, "SELECT n FROM nums ORDER BY _pos")] == [4096] * 6
+    assert {e["host"] for e in counter() if e["op"] == "size"} == {"m1"}
+    hashes = [r["f"] for r in rows(p, "SELECT f FROM nums")]
+    home = s.nodes["m1"]
+
+    def fetched(lines, source):
+        return {h for h in hashes for ln in lines if source in ln and h in ln}
+
+    assert fetched(home.lines, "blob from the peer that announced it") == set(hashes)
+    assert not fetched(home.lines, "blob from the object store")
+    # m2 drops off m1's network (not the coordinator's or the store's), and m1 forgets
+    # its copies: the fetch from m2 times out, and the store has every blob.
+    s.machines["m2"].cut(s.machines["m1"])
+    for h in hashes:
+        s.machines["m1"].run("find", str(s.machines["m1"].root), "-name", h, "-delete")
+    before = len(home.lines)
+    job = p.run(t.n, refresh=[size]).wait(180)
+    assert job.status == "succeeded", job._error
+    assert fetched(home.lines[before:], "blob from the object store") == set(hashes)
+    assert [r["n"] for r in rows(p, "SELECT n FROM nums ORDER BY _pos")] == [4096] * 6
+
+
+@pytest.mark.sim
+def test_sim_a_follow_job_survives_a_coordinator_restart(sim, module, counter):
+    m = sim_ops(module, counter.path)
+    s = sim(2, FG_REJOIN_GRACE_MS="3000")
+    p = s.project()
+    src = p.table("src")
+    src["d"] = fg.op(m.double)(src.x)
+    job = p.run(src, src["d"], follow=True)
+    src.append([{"id": "a", "x": 1}])
+    wait_for(lambda: rows(p, "SELECT d FROM src") == [{"d": 2}], what="the first row")
+    s.kill_server()
+    s.start_server()
+    p2 = fg.project(p.name, cluster=s.address)
+    assert p2.job(job.id).status == "running"
+    p2.table("src").append([{"id": "b", "x": 5}])
+    wait_for(
+        lambda: sorted(r["d"] or 0 for r in rows(p2, "SELECT d FROM src")) == [2, 10],
+        what="a row appended after the restart",
+    )
+    assert sorted(e["x"] for e in counter() if e["op"] == "double") == [1, 5]
+    p2.job(job.id).cancel()
+    assert p2.job(job.id).wait(60).status == "cancelled"
+
+
+@pytest.mark.sim
+def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
+    m = module(
+        f"""
+        import json, os
+        from typing import Iterable, Iterator
+
+        import torch
+        import torch.distributed as dist
+
+        def train(rows: Iterable[dict]) -> Iterator[dict]:
+            dist.init_process_group("gloo")
+            total = torch.tensor([float(dist.get_rank())])
+            dist.all_reduce(total)
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"rank": dist.get_rank(), "host": os.environ["FG_HOST_ID"],
+                                     "sum": total.item()}}) + "\\n")
+            n = sum(1 for _ in rows)
+            dist.destroy_process_group()
+            yield {{"n": n, "sum": total.item()}}
+        """
+    )
+    s = sim(2)
+    p = s.project()
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(20)])
+    train = fg.op(m.train, retries=0)
+    out = p.table("out", train(t))
+    p.worker("ddp", ops=[train], count=2, hosts="*")
+    job = p.run(out).wait(180)
+    assert job.status == "succeeded", job._error
+    ranks = {e["rank"]: e for e in counter()}
+    assert sorted(ranks) == [0, 1] and {e["host"] for e in ranks.values()} == {"m1", "m2"}
+    assert all(e["sum"] == 1.0 for e in ranks.values()), "gloo all_reduce of 0+1"
+    assert rows(p, "SELECT n FROM out") == [{"n": 20}]

@@ -26,6 +26,11 @@ def pytest_configure(config):
         "in_process(reason): the test observes this process (counters in its memory, its "
         "environment, objects that cannot leave it), so it runs in test mode only",
     )
+    config.addinivalue_line(
+        "markers",
+        "sim: runs on simulated machines (benches/cluster_sim.py) and takes minutes; "
+        "selected only by `-m sim`",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
@@ -35,6 +40,11 @@ def pytest_collection_modifyitems(config, items):
     for item in items:
         mode = getattr(getattr(item, "callspec", None), "params", {}).get("p")
         (drop if mode == "lc" and item.get_closest_marker("in_process") else keep).append(item)
+    if "sim" not in (config.option.markexpr or ""):
+        skip = pytest.mark.skip(reason="simulated machines run only with -m sim")
+        for item in keep:
+            if item.get_closest_marker("sim"):
+                item.add_marker(skip)
     if drop:
         config.hook.pytest_deselected(items=drop)
         items[:] = keep
@@ -73,6 +83,33 @@ def module(tmp_path, monkeypatch):
         return importlib.import_module(name)
 
     return write
+
+
+@pytest.fixture
+def sim(tmp_path, monkeypatch):
+    """Simulated machines: `sim(machines, link=..., **env)` starts a cluster of them
+    (`benches/cluster_sim.py`). `tmp_path` is the client project, so the code bundle
+    carries the test's modules to every machine."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "benches"))
+    import cluster_sim
+
+    why = cluster_sim.available()
+    if why:
+        pytest.skip(why)
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "client"\nversion = "0"\n')
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("FG_CA", "")
+    monkeypatch.setenv("FG_TOKEN", "")
+    made = []
+
+    def make(machines=4, **kw):
+        made.append(cluster_sim.Sim(tmp_path / f"sim{len(made)}", machines, **kw))
+        return made[-1]
+
+    make.Link = cluster_sim.Link
+    yield make
+    for s in made:
+        s.close()
 
 
 def rows(p, sql, params=None):

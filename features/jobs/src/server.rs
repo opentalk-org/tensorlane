@@ -272,6 +272,8 @@ struct Join {
     resources: Resources,
     #[serde(default)]
     policy: Option<Policy>,
+    /// Names peers dial the node's data port by.
+    names: Vec<String>,
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a Value> {
@@ -701,9 +703,10 @@ impl Server {
                     .await?;
             }
         }
-        let identity = self
-            .authority
-            .issue(&id, &local_names(std::slice::from_ref(&j.host)))?;
+        let identity = self.authority.issue(
+            &id,
+            &local_names(&[j.names.as_slice(), std::slice::from_ref(&j.host)].concat()),
+        )?;
         if let Some(token) = access.token_id() {
             self.registry
                 .bind_cert(&cert_der(&identity.cert_pem)?, token)?;

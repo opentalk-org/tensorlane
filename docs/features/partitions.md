@@ -108,6 +108,46 @@ coordinator records.
 `<FG_STATE_DIR>/jobs.json`. Node runtimes keep running when the coordinator goes away and
 dial it again; see `docs/features/workers.md` ("Failures").
 
+## Simulating machines
+
+`benches/cluster_sim.py` runs a cluster whose machines are as isolated from each other as
+real hosts, on one Linux box without root:
+
+```
+┌─ fabric: one user namespace, bridge br0 (10.77.0.1) ─────────────────────────────────────┐
+│                                                                                          │
+│  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐  │
+│  │ s3               │  │ coord            │  │ m1               │  │ mN               │  │
+│  │ moto S3          │  │ fg server        │  │ fg node          │  │ fg node          │  │
+│  │ core 0           │  │ Postgres, core 0 │  │ core 1           │  │ cores 1-5        │  │
+│  └─────────┬────────┘  └─────────┬────────┘  └─────────┬────────┘  └─────────┬────────┘  │
+│            └─────────────────────┴─────────────────────┴─────────────────────┘           │
+│            veth pairs to br0, tc netem on both ends of each                              │
+└─────────────────────────────────────────────┬────────────────────────────────────────────┘
+                                              │ relay: 127.0.0.1:P on the host
+                                    ┌─────────┴────────┐
+                                    │ client: pytest   │
+                                    │ or the bench     │
+                                    └──────────────────┘
+```
+
+- Each machine is a network, mount and UTS namespace: its own IP, host name, `/etc/hosts`
+  (every machine's name), `/dev/shm` and disk (a tmpfs over its root directory), and
+  `taskset` cores. Processes reach each other only over TCP through the bridge.
+- `tc netem` shapes both ends of every machine's link (`Link(rtt_ms, rate)`); the same
+  qdisc drops packets to and from chosen machines for a cut.
+- Faults: `Machine.kill()` (kill -9 of every process on it), `stop()` / `cont()`
+  (SIGSTOP), `cut(*others)` and `heal()`; `Sim.kill_server()` and `start_server()`.
+- Nodes and clients use tokens and the cluster CA, as on a shared cluster.
+- Not simulated: separate kernels and page caches, clock skew, disk failures, the uv
+  cache (shared, as with a package mirror), and test counter files, which live on the
+  shared disk.
+
+```sh
+uv run --project python python benches/cluster_sim.py 8000 1,2,4,8
+uv run --project python pytest tests/test_partitions.py -m sim
+```
+
 ## Not implemented
 
 - Pre-written fragments: logs carry rows, and the coordinator writes them into Lance.

@@ -151,7 +151,11 @@ class Fabric:
 
     def __init__(self, tmp: pathlib.Path, link: Link):
         self.tmp, self.link = tmp, link
-        self.holder = Proc(["unshare", "-r", "-n", "-m", "sh", "-c", "echo up; exec sleep infinity"], os.environ)
+        # Machine roots stay short: Unix socket paths inside them have a 107-byte limit.
+        self.roots = pathlib.Path(tempfile.mkdtemp(prefix="fgm-"))
+        self.holder = Proc(
+            ["unshare", "-r", "-n", "-m", "sh", "-c", "echo up; exec sleep infinity"], os.environ
+        )
         self.holder.line("up")
         self.pid = self.holder.p.pid
         self.machines: dict[str, Machine] = {}
@@ -213,6 +217,7 @@ class Fabric:
             m.kill()
             m.holder.kill()
         self.holder.kill()
+        subprocess.run(["rm", "-rf", str(self.roots)])
 
 
 RELAY = """
@@ -251,8 +256,8 @@ class Machine:
 
     def __init__(self, fabric: Fabric, name: str, ip: str, cores: str):
         self.fabric, self.name, self.ip, self.cores = fabric, name, ip, cores
-        self.root = fabric.tmp / "machines" / name
-        self.root.mkdir(parents=True)
+        self.root = fabric.roots / name
+        self.root.mkdir()
         nss = fabric.tmp / "nsswitch.conf"
         nss.write_text("hosts: files\n")
         setup = "; ".join(
@@ -275,15 +280,43 @@ class Machine:
         self.pid = self.holder.p.pid
         self.netns = _netns(self.pid)
         self.veth = f"v-{name}"
-        fabric.run("ip", "link", "add", self.veth, "type", "veth", "peer", "name", "eth0", "netns", str(self.pid))
+        fabric.run(
+            "ip", "link", "add", self.veth, "type", "veth", "peer", "name", "eth0", "netns", str(self.pid)
+        )
         fabric.run("ip", "link", "set", self.veth, "master", "br0", "up")
         self.run("ip", "addr", "add", f"{ip}/24", "dev", "eth0")
         self.run("ip", "link", "set", "eth0", "up")
         for dev, run in (("eth0", self.run), (self.veth, fabric.run)):
             # Band 1:2 carries traffic through the link's netem; band 1:1 drops (cuts).
-            run("tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "prio", "bands", "3", "priomap", *["1"] * 16)
+            run(
+                "tc",
+                "qdisc",
+                "add",
+                "dev",
+                dev,
+                "root",
+                "handle",
+                "1:",
+                "prio",
+                "bands",
+                "3",
+                "priomap",
+                *["1"] * 16,
+            )
             run("tc", "qdisc", "add", "dev", dev, "parent", "1:1", "handle", "10:", "netem", "loss", "100%")
-            run("tc", "qdisc", "add", "dev", dev, "parent", "1:2", "handle", "20:", "netem", *fabric.link.netem())
+            run(
+                "tc",
+                "qdisc",
+                "add",
+                "dev",
+                dev,
+                "parent",
+                "1:2",
+                "handle",
+                "20:",
+                "netem",
+                *fabric.link.netem(),
+            )
         self.procs: list[Proc] = []
 
     def enter(self) -> list[str]:
@@ -329,9 +362,33 @@ class Machine:
         others = others or tuple(m for m in self.fabric.machines.values() if m is not self)
         for o in others:
             match = ["protocol", "ip", "prio", "1", "u32", "match", "ip"]
-            self.run("tc", "filter", "add", "dev", "eth0", "parent", "1:", *match, "dst", f"{o.ip}/32", "flowid", "1:1")
+            self.run(
+                "tc",
+                "filter",
+                "add",
+                "dev",
+                "eth0",
+                "parent",
+                "1:",
+                *match,
+                "dst",
+                f"{o.ip}/32",
+                "flowid",
+                "1:1",
+            )
             self.fabric.run(
-                "tc", "filter", "add", "dev", self.veth, "parent", "1:", *match, "src", f"{o.ip}/32", "flowid", "1:1"
+                "tc",
+                "filter",
+                "add",
+                "dev",
+                self.veth,
+                "parent",
+                "1:",
+                *match,
+                "src",
+                f"{o.ip}/32",
+                "flowid",
+                "1:1",
             )
 
     def heal(self):
@@ -374,12 +431,13 @@ class Sim:
         self,
         tmp: pathlib.Path,
         machines: int = 0,
-        link: Link = Link(),
+        link: Link | None = None,
         catalog: str = "postgres",
         **env: str,
     ):
         self.tmp = tmp
-        self.fabric = Fabric(tmp, link)
+        tmp.mkdir(parents=True, exist_ok=True)
+        self.fabric = Fabric(tmp, link or Link())
         self.cores = list(range(os.cpu_count() or 1))
         self.base = {
             **{k: v for k, v in os.environ.items() if not k.startswith(("FG_", "AWS_"))},
@@ -582,7 +640,11 @@ def measure(n: int, machines: int, link: Link, m, workload: str) -> dict:
             t["f"] = fg.op(m.blob)(t.x)
             t["g"] = fg.op(m.digest)(t.f)
             outputs = [t.f, t.g]
-        before_bytes, before_cpu, before_req = sim.fabric.bytes(), sim.server.cpu_seconds(), sim.store_requests()
+        before_bytes, before_cpu, before_req = (
+            sim.fabric.bytes(),
+            sim.server.cpu_seconds(),
+            sim.store_requests(),
+        )
         start = time.monotonic()
         job = p.run(*outputs).wait(3600)
         wall = time.monotonic() - start
@@ -620,11 +682,11 @@ def main(n: int, counts: list[int]) -> None:
     )
     for workload in ("cpu", "blob"):
         for link in (Link(0.5, "10gbit"), Link(5.0, "1gbit")):
-            base = None
+            one = None
             for k in counts:
                 r = measure(n, k, link, m, workload)
-                base = base or r["wall"] * k if k == 1 else base or None
-                speedup = (base / r["wall"]) if base else float("nan")
+                one = r["wall"] if k == 1 else one
+                speedup = one / r["wall"] if one else float("nan")
                 print(
                     f"{workload:8} {link.rtt_ms:5.1f}ms {k:8} {r['wall']:8.1f} {r['rows_per_s']:8.0f} {speedup:7.2f} "
                     f"{r['coord_cpu_us_per_row']:12.1f} {r['coord_rss_mb']:8.0f} {r['store_req_per_s']:11.1f} "

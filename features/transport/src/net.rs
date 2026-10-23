@@ -11,6 +11,7 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::conn::{Conn, Remote, TransportKind};
+use crate::liveness::{DEAD_PEER, watch};
 
 /// Where a process listens: `unix:///path/to.sock` or `fg://host:port` (TCP with TLS).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,10 +101,14 @@ pub async fn dial(
             let tls = tls.ok_or_else(|| {
                 Error::Protocol(format!("{addr} needs TLS: no cluster certificate known"))
             })?;
-            let tcp = TcpStream::connect((host.as_str(), *port))
+            let tcp = tokio::time::timeout(DEAD_PEER, TcpStream::connect((host.as_str(), *port)))
                 .await
+                .map_err(|_| {
+                    Error::Protocol(format!("connecting to {addr}: no answer in {DEAD_PEER:?}"))
+                })?
                 .map_err(|e| Error::Protocol(format!("connecting to {addr}: {e}")))?;
             tcp.set_nodelay(true)?;
+            watch(&tcp)?;
             let stream = TlsConnector::from(tls)
                 .connect(crate::tls::server_name(host)?, tcp)
                 .await
@@ -219,6 +224,7 @@ async fn handshake(p: Pending, hello: Message) -> Result<(Conn, Message)> {
         Pending::Unix(s) => Conn::over_stream(s, TransportKind::Unix),
         Pending::Tcp(s, acc) => {
             s.set_nodelay(true)?;
+            watch(&s)?;
             let addr = s.peer_addr().ok();
             let tls = acc
                 .accept(s)
