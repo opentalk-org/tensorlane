@@ -151,8 +151,15 @@ impl SourceStage {
         let limit = ctx.plan.limit;
         let mut produced = 0u64;
         let mut stopped_early = false;
-        while let Some(chunk) = src.next().await? {
-            ctx.check_cancelled()?;
+        loop {
+            let chunk = tokio::select! {
+                c = src.next() => c?,
+                _ = ctx.cancelled() => {
+                    src.abort().await;
+                    return Err(Error::Cancelled);
+                }
+            };
+            let Some(chunk) = chunk else { break };
             report_logs(ctx, &self.op.name, "default", &chunk.logs);
             if !chunk.errors.is_empty() {
                 let errors: Vec<_> = chunk

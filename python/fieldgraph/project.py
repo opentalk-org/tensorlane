@@ -163,7 +163,7 @@ class Project:
             if store is not None:  # a client-owned bucket (`fg store set`)
                 self._runtime.use_store(store)
         else:
-            self._worker = InProcessWorker(self)
+            self._worker = InProcessWorker(self, self._processes)
             self._runtime = _native.Runtime(name, store, str(cache), self._worker)
         self._tables: dict[str, Table] = {}
         self._anonymous: list[Table] = []
@@ -259,6 +259,10 @@ class Project:
         t = Table(self, name=name, node=ViewNode(sql, params or {}, store, inputs))
         self._tables[name] = t
         return t
+
+    def _processes(self, op: str) -> int:
+        """Processes of the worker serving `op` (1 for the implicit default worker)."""
+        return next((w["count"] for w in self._workers.values() if op in w["ops"]), 1)
 
     def worker(
         self,

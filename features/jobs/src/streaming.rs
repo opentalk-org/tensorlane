@@ -64,6 +64,9 @@ impl Identities<'_, '_> {
             NodeKind::View { sql, params, .. } => {
                 h.field(sql.as_bytes());
                 h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
+                if fg_sql::reads_unversioned(sql) {
+                    h.field(fg_core::new_call_id().as_bytes());
+                }
             }
             NodeKind::Of {
                 type_name, fields, ..
@@ -259,7 +262,9 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
             let params = fg_sql::Params::Named(params.clone().into_iter().collect());
             let shape = fg_sql::bind(sql, &params)
                 .and_then(|s| fg_sql::rewrite_versions(&s))
-                .and_then(|(s, _)| fg_sql::classify(&s, &live_inputs));
+                .and_then(|(s, _)| {
+                    fg_sql::classify(&s, &live_inputs, &|a, b| index.derives_from(a, b))
+                });
             match shape {
                 Ok(fg_sql::ViewShape::SetBased { reason }) => {
                     Some(format!("set-based SQL ({reason}) needs complete inputs"))
@@ -347,9 +352,11 @@ pub(crate) fn check(
         .collect();
 
     // A node is live for its readers when it runs in this job; a table when its producer
-    // runs in this job or it is a listed editable table.
+    // runs in this job, it is a listed editable table, or a growing system table followed.
     let produced_live = |t: &str| {
-        live_tables.contains(t) || index.producer(t).is_some_and(|p| listed.contains(&p.id))
+        live_tables.contains(t)
+            || (follow && fg_system::APPENDED_TABLES.contains(&t))
+            || index.producer(t).is_some_and(|p| listed.contains(&p.id))
     };
     let live = |name: &str| listed.contains(name) || produced_live(name);
 
@@ -477,10 +484,14 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
         else {
             continue;
         };
-        if !(shape.is_single_call() || matches!(shape, Shape::RowStream | Shape::ExpandStream)) {
+        let o = index.op(op)?;
+        let resumed_source = *shape == Shape::Source && o.options.resume.is_some();
+        if !(shape.is_single_call()
+            || resumed_source
+            || matches!(shape, Shape::RowStream | Shape::ExpandStream))
+        {
             continue;
         }
-        let o = index.op(op)?;
         let by = o.options.by.is_some().then(|| worker_count(index, op));
         let NodeKind::Call { args, .. } = &node.kind else {
             unreachable!()

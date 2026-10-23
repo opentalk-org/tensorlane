@@ -4,12 +4,12 @@ import dataclasses
 import json
 import pathlib
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, rows
+from conftest import fg_cli, rows, wait_for
 
 
 def double(x: int) -> int:
@@ -220,6 +220,20 @@ def test_parent_joins_between_live_inputs_stream(p):
     assert j.status == "succeeded", j._error
     assert len(rows(p, "SELECT _id FROM joined")) == 3 * 256
     assert rows(p, "SELECT word, x FROM joined WHERE _id = 'r0005:0'") == [{"word": "5", "x": 5}]
+    assert min(SEEN["downstream"]) < max(SEEN["source"])
+
+
+@pytest.mark.in_process("records call order in this process")
+def test_id_joins_with_an_upstream_live_input_stream(p):
+    SEEN.clear()
+    src = p.table("src", PRODUCE(n=3 * 256))
+    evens = p.view("evens", "SELECT _id, x FROM src WHERE x % 2 = 0")
+    v = p.view("back", "SELECT s._id, s.x FROM src s JOIN evens e ON e._id = s._id")
+    v["y"] = fg.op(noted)(v.x)
+    j = p.run(src, evens, v, v.y).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM back")) == 3 * 128
+    assert rows(p, "SELECT y FROM back WHERE _id = 'r0010'") == [{"y": 100}]
     assert min(SEEN["downstream"]) < max(SEEN["source"])
 
 
@@ -586,6 +600,27 @@ def test_cost_report_and_alert_views(p):
     assert posted == ["fail_always: 4 errors"]
 
 
+def alert(message: str) -> str:
+    return f"ALERT {message}"
+
+
+def test_views_over_system_tables_stream_in_continuous_jobs(p):
+    errs = p.view("errs", "SELECT _id, message FROM fg.errors WHERE op = 'fail_always'")
+    errs["sent"] = fg.op(alert)(errs.message)
+    job = p.run(errs, errs.sent, follow=True)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["bad"] = fg.op(fail_always, retries=1)(t.x)
+    assert p.run(t.bad).wait().status == "succeeded"
+    wait_for(
+        lambda: rows(p, "SELECT * FROM errs") == [{"_id": "a", "message": "bad 1", "sent": "ALERT bad 1"}],
+        timeout=30,
+        what="the alert of an error committed after the job started",
+    )
+    assert job.status == "running"
+    job.cancel()
+    assert job.wait(30).status == "cancelled"
+
+
 def test_freshness_view_compares_with_now(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
@@ -596,6 +631,29 @@ def test_freshness_view_compares_with_now(p):
         store=False,
     )
     assert rows(p, "SELECT fresh FROM freshness") == [{"fresh": True}]
+
+
+def count_stale(rows: Iterable[dict]) -> int:
+    return sum(1 for r in rows if r["stale"])
+
+
+def test_an_alert_over_the_clock_is_never_a_cache_hit(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    fr = p.view(
+        "freshness",
+        "SELECT 't' AS _id, (SELECT max(finished) FROM fg.jobs) < now() - INTERVAL '2 seconds' AS stale",
+        store=False,
+    )
+    alert = fg.op(count_stale)(fr)
+    assert p.run(alert).wait().status == "succeeded"
+    assert p.get(alert) == 0
+    wait_for(
+        lambda: rows(p, "SELECT stale FROM freshness") == [{"stale": True}], what="the view to turn stale"
+    )
+    assert p.run(alert).wait().status == "succeeded"
+    assert p.get(alert) == 1, "the view changed with the clock, so its reader ran again"
 
 
 def test_human_labelling_review_queue(p):

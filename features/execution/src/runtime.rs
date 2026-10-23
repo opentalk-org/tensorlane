@@ -116,6 +116,14 @@ impl Ctx {
         }
     }
 
+    /// Resolves once the job is cancelled: a call blocked in user code that yields nothing
+    /// (a poller with no new items) is stopped by the stage instead of waited for.
+    pub async fn cancelled(&self) {
+        while !self.control.is_cancelled(&self.job_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+    }
+
     /// The recipe version this job pinned for a column.
     pub fn recipe(&self, table: &str, column: &str) -> Option<&str> {
         self.plan.recipe(table, column)
@@ -455,7 +463,7 @@ impl NodeRuntime {
                 NodeKind::Call {
                     shape: Shape::Source,
                     ..
-                } => {
+                } if index.op_of(node).is_none_or(|o| o.options.resume.is_none()) => {
                     let stage = source::SourceStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
                     set.spawn(async move { stage.run(ctx2, out).await });
@@ -464,7 +472,11 @@ impl NodeRuntime {
                     shape: Shape::Row | Shape::RowStream,
                     ..
                 } => {}
-                NodeKind::Call { shape, .. } if shape.is_single_call() => {
+                // A source with `resume=` runs as a streaming call with no streams, which
+                // restarts from its last yield of the resume type (design §5).
+                NodeKind::Call { shape, .. }
+                    if shape.is_single_call() || *shape == Shape::Source =>
+                {
                     let stage = stream::StreamStage::new(&ctx, &index, node)?;
                     let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
                     let ctx2 = ctx.clone();

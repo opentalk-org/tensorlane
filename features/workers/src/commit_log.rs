@@ -108,8 +108,10 @@ async fn run(
     }
 }
 
-/// How often a node runtime prepares a write again after the coordinator found it stale (a
-/// cell write whose fragment another node rewrote since it was prepared).
+/// How often in a row a node runtime prepares a write again after the coordinator found it
+/// stale (a cell write whose fragment another commit rewrote since it was prepared) while
+/// none of its writes commits. Writes of one table prepared on the same version commit one
+/// per log, so a log in which one of them commits does not count.
 const RETRIES: usize = 10;
 
 /// Write one log and register it; the result of each pending commit, in order. Prepared
@@ -135,7 +137,8 @@ async fn flush(
         }
     }
     let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
-    for round in 0.. {
+    let mut idle = 0;
+    loop {
         *seq = (*seq).max(fg_catalog::now_micros() as u64);
         let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
         *seq += 1;
@@ -175,9 +178,11 @@ async fn flush(
         let entries = reply["entries"]
             .as_array()
             .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+        let committed = entries.iter().any(|e| e["version"].as_u64().is_some());
+        idle = if committed { 0 } else { idle + 1 };
         for (e, (i, source)) in entries.iter().zip(sources) {
             if let (Some(_), Some(source)) = (e["stale"].as_str(), source)
-                && round < RETRIES
+                && idle <= RETRIES
             {
                 let table = &batch[i].table;
                 for (w, source) in fg_partitions::prepare(tables, table, vec![source]).await? {

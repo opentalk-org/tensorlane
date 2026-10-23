@@ -213,8 +213,23 @@ fn group(writes: Vec<Write>) -> Result<Vec<Write>> {
             (Some(Write::Sync(a)), Write::Sync(b)) if a.schema() == b.schema() => {
                 *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
             }
-            (Some(Write::Cells(a)), Write::Cells(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+            (_, Write::Cells(b)) => {
+                // Cells of other columns commute: chunks computing several columns of a
+                // table (cells of `y`, of `z`, of `y` again) give one write per column.
+                let same = groups
+                    .iter_mut()
+                    .rev()
+                    .take_while(|g| matches!(g, Write::Cells(_)))
+                    .find_map(|g| match g {
+                        Write::Cells(a) if a.schema() == b.schema() => Some(a),
+                        _ => None,
+                    });
+                match same {
+                    Some(a) => {
+                        *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+                    }
+                    None => groups.push(Write::Cells(b)),
+                }
             }
             (_, w) => groups.push(w),
         }
@@ -384,5 +399,20 @@ mod tests {
         assert_eq!((y.value(0), y.is_null(1), y.value(2)), (10, true, 30));
         let only = batch(&[("_id", vec!["b"])], &[("y", vec![20])]);
         assert!(fold_cells(&mut groups, only).unwrap().is_none());
+    }
+
+    #[test]
+    fn interleaved_cells_of_two_columns_give_one_write_per_column() {
+        let y = |id: &str| Write::Cells(batch(&[("_id", vec![id])], &[("y", vec![1])]));
+        let z = |id: &str| Write::Cells(batch(&[("_id", vec![id])], &[("z", vec![2])]));
+        let groups = group(vec![y("a"), z("a"), y("b"), z("b")]).unwrap();
+        let rows: Vec<usize> = groups
+            .iter()
+            .map(|g| match g {
+                Write::Cells(b) => b.num_rows(),
+                _ => panic!(),
+            })
+            .collect();
+        assert_eq!(rows, vec![2, 2]);
     }
 }

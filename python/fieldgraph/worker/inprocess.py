@@ -32,8 +32,9 @@ if TYPE_CHECKING:
     from fieldgraph.project import Project
 
 YIELD_CHUNK = 256
-# A slow source's yields reach the node runtime at least this often (seconds).
-YIELD_WAIT = 0.5
+# A source's chunk is returned this long after its first yield (seconds).
+YIELD_WAIT = 0.05
+_END = object()
 
 
 class _Capture(threading.local):
@@ -229,10 +230,14 @@ def _failure(e: BaseException) -> _Failure:
 class InProcessWorker:
     """Serves every op of a project in this process (the implicit `default` worker)."""
 
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, processes: Callable[[str], int] | None = None):
         self.project = project
         self.instances: dict[str, Any] = {}
         self.lock = threading.Lock()
+        # Test mode: per-row requests of an op run at most as many at once as its worker has
+        # processes (`count`), as on a cluster, where each process takes one at a time.
+        self.processes = processes
+        self.slots: dict[str, threading.Semaphore] = {}
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fg-timeout")
         self.name = f"default@{socket.gethostname()}:{os.getpid()}"
         self.blobs = _BlobPaths()
@@ -347,6 +352,14 @@ class InProcessWorker:
     # ── 1→1 ─────────────────────────────────────────────────────────────────
 
     def call_rows(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
+        if self.processes is None:
+            return self._call_rows(job, node_id, reader, feed)
+        with self.lock:
+            slots = self.slots.setdefault(op, threading.Semaphore(self.processes(op)))
+        with slots:
+            return self._call_rows(job, node_id, reader, feed)
+
+    def _call_rows(self, job: str, node_id: str, reader: pa.RecordBatchReader, feed: Any):
         node = self._node(node_id)
         batch = reader.read_all().combine_chunks().to_batches()
         rows = batch[0] if batch else None
@@ -606,7 +619,12 @@ class InProcessWorker:
 
 
 class _SourceRun:
-    """One running source call: yields are pulled in chunks by the node runtime."""
+    """One running source call: yields are pulled in chunks by the node runtime.
+
+    The generator runs on its own thread while a chunk is asked for. A chunk is returned
+    once it has `YIELD_CHUNK` yields, or `YIELD_WAIT` after its first yield, so a slow or
+    blocking source (a clock, a poller) hands on each yield instead of waiting for a full
+    chunk. At most one yield is computed ahead of the chunks returned."""
 
     def __init__(self, worker: InProcessWorker, node: CallNode):
         self.worker = worker
@@ -615,6 +633,13 @@ class _SourceRun:
         self.returned: Any = None
         self.done = False
         self.gen: Iterator[Any] | None = None
+        self.cond = threading.Condition()
+        self.items: list[Any] = []
+        self.failure: _Failure | None = None
+        self.finished = False
+        self.wanted = False
+        self.closed = False
+        self.lines: list[tuple[str, str]] = []
 
     def _start(self) -> None:
         fn = self.worker._callable(self.node)
@@ -623,9 +648,37 @@ class _SourceRun:
             if isinstance(ref, Value):
                 kwargs[name] = self.worker.project.get(ref)
         self.gen = self._wrap(fn(**kwargs))
+        threading.Thread(target=self._produce, daemon=True).start()
 
     def _wrap(self, gen: Any) -> Iterator[Any]:
         self.returned = yield from self.worker._yields(self.node, gen)
+
+    def _produce(self) -> None:
+        assert self.gen is not None
+        with _Logged() as lines:
+            self.lines = lines
+            while True:
+                with self.cond:
+                    self.cond.wait_for(lambda: self.wanted or self.closed)
+                    if self.closed:
+                        break
+                try:
+                    item = next(self.gen)
+                except StopIteration:
+                    item = _END
+                except Exception as e:  # noqa: BLE001
+                    item = _failure(e)
+                with self.cond:
+                    if isinstance(item, _Failure):
+                        self.failure, self.finished = item, True
+                    elif item is _END:
+                        self.finished = True
+                    else:
+                        self.items.append(item)
+                    self.cond.notify_all()
+                    if self.finished:
+                        return
+            self.gen.close()
 
     def next_chunk(self):
         if self.done:
@@ -636,18 +689,30 @@ class _SourceRun:
             try:
                 if self.gen is None:
                     self._start()
-                assert self.gen is not None
-                deadline = time.monotonic() + YIELD_WAIT
-                while len(items) < YIELD_CHUNK and time.monotonic() < deadline:
-                    try:
-                        items.append(next(self.gen))
-                    except StopIteration:
-                        self.done = True
-                        break
             except Exception as e:  # noqa: BLE001
                 f = _failure(e)
                 errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
                 self.done = True
+        if not self.done:
+            with self.cond:
+                self.wanted = True
+                self.cond.notify_all()
+                self.cond.wait_for(lambda: self.items or self.finished)
+                deadline = time.monotonic() + YIELD_WAIT
+                self.cond.wait_for(
+                    lambda: len(self.items) >= YIELD_CHUNK or self.finished,
+                    timeout=deadline - time.monotonic(),
+                )
+                self.wanted = False
+                items, self.items = self.items[:YIELD_CHUNK], self.items[YIELD_CHUNK:]
+                if self.finished and not self.items:
+                    self.done = True
+                    if self.failure is not None:
+                        f = self.failure
+                        errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
+        n = len(self.lines)
+        logs.extend(self.lines[:n])
+        del self.lines[:n]
         if not items and not errors and self.done:
             return None
         records = self.worker._records(self.node, items, 0)
@@ -663,8 +728,9 @@ class _SourceRun:
         return pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
 
     def close(self) -> None:
-        if self.gen is not None:
-            self.gen.close()
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
         self.done = True
 
 
@@ -1001,6 +1067,9 @@ class _StreamRun:
                     except StopIteration:
                         self.gen = None
                         self.done = True
+                    if self.done and self.gen is not None:
+                        self.gen.close()  # closed by another thread while it ran
+                        self.gen = None
             except Exception as e:  # noqa: BLE001
                 f = _failure(e)
                 errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
@@ -1023,10 +1092,13 @@ class _StreamRun:
         return pa.RecordBatch.from_arrays([arr], schema=pa.schema([field]))
 
     def close(self) -> None:
-        if self.gen is not None:
-            self.gen.close()
-        self.gen = None
         self.done = True
+        if self.gen is not None:
+            try:
+                self.gen.close()
+            except ValueError:
+                return  # running on another thread: closed when its next yield comes back
+        self.gen = None
 
 
 @contextlib.contextmanager

@@ -75,12 +75,14 @@ pub struct ViewStage {
     refs: Option<RefShape>,
 }
 
-/// Inputs of a view that are live in this job (listed producers, listed editable tables).
+/// Inputs of a view that are live in this job (listed producers, listed editable tables,
+/// and in a continuous job the growing system tables).
 fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTreeSet<String> {
     inputs
         .iter()
         .filter(|t| {
             plan.live_tables.contains(*t)
+                || (plan.follow && fg_system::APPENDED_TABLES.contains(&t.as_str()))
                 || index
                     .producer(t)
                     .is_some_and(|p| plan.listed.contains(&p.id))
@@ -111,7 +113,9 @@ fn bound_sql(node: &NodeSpec) -> Result<(String, bool, Vec<String>)> {
 pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
     let (sql, _, inputs) = bound_sql(node)?;
     let (rewritten, _) = rewrite_versions(&sql)?;
-    let shape = classify(&rewritten, &live_inputs(index, plan, &inputs))?;
+    let shape = classify(&rewritten, &live_inputs(index, plan, &inputs), &|a, b| {
+        index.derives_from(a, b)
+    })?;
     let mut out: Vec<String> = Vec::new();
     if let ViewShape::RowLocal { arms, .. } = &shape {
         for s in arms.iter().filter_map(|a| a.stream.clone()) {
@@ -130,7 +134,11 @@ impl ViewStage {
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("view {} has no name", node.id)))?;
         let (rewritten, _) = rewrite_versions(&sql)?;
-        let shape = classify(&rewritten, &live_inputs(index, &ctx.plan, &inputs))?;
+        let shape = classify(
+            &rewritten,
+            &live_inputs(index, &ctx.plan, &inputs),
+            &|a, b| index.derives_from(a, b),
+        )?;
         let positions = match &shape {
             ViewShape::RowLocal { union: false, .. } => Positions::Inherit,
             ViewShape::RowLocal { union: true, .. } => Positions::Sequence,

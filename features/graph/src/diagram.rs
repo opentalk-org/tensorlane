@@ -74,7 +74,7 @@ struct Builder<'a> {
     spec: &'a GraphSpec,
     counts: &'a Counts,
     current: Option<&'a BTreeSet<String>>,
-    set_based: &'a dyn Fn(&str, &BTreeSet<String>) -> bool,
+    set_based: &'a SetBased,
     /// Calls whose return value something reads (`.result`, `init=`).
     result_read: BTreeSet<String>,
     /// Box key → its markers (`store=False`, `by=`, `count=`, `@graph`), the box's second line.
@@ -259,10 +259,12 @@ impl<'a> Builder<'a> {
                         .filter(|i| self.ix.producer(i).is_some())
                         .cloned()
                         .collect();
-                    marks.push(match (self.set_based)(sql, &live) {
-                        true => "set-based".to_string(),
-                        false => "row-local".to_string(),
-                    });
+                    marks.push(
+                        match (self.set_based)(sql, &live, &|a, b| self.ix.derives_from(a, b)) {
+                            true => "set-based".to_string(),
+                            false => "row-local".to_string(),
+                        },
+                    );
                     let sample = match store {
                         true => rows,
                         false => {
@@ -520,12 +522,16 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// The diagram of one job's definitions. `set_based(sql, live inputs)` says whether a view
+/// Whether a view waits for complete inputs: `(sql, live inputs, upstream(a, b))`, as
+/// `fg_sql::classify` decides.
+pub type SetBased = dyn Fn(&str, &BTreeSet<String>, &dyn Fn(&str, &str) -> bool) -> bool;
+
+/// The diagram of one job's definitions. `set_based(sql, live inputs, upstream)` says whether a view
 /// waits for complete inputs; `counts` adds per-op progress; `current` (`table.column`),
 /// if given, keeps only the named columns whose recipes are current.
 pub fn describe(
     spec: &GraphSpec,
-    set_based: &dyn Fn(&str, &BTreeSet<String>) -> bool,
+    set_based: &SetBased,
     counts: &Counts,
     current: Option<&BTreeSet<String>>,
 ) -> Result<Described> {

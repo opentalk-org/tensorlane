@@ -156,8 +156,8 @@ fn set_based(reason: impl Into<String>) -> Result<ViewShape> {
     })
 }
 
-/// `a._parent = b._id` (either order): returns (child alias, parent alias).
-fn parent_join(on: &Expr) -> Option<(String, String)> {
+/// `a.<l> = b.<r>`: returns ((a, l), (b, r)).
+fn column_eq(on: &Expr) -> Option<((String, String), (String, String))> {
     let Expr::BinaryOp {
         left,
         op: BinaryOperator::Eq,
@@ -172,7 +172,12 @@ fn parent_join(on: &Expr) -> Option<(String, String)> {
         }
         _ => None,
     };
-    let (l, r) = (side(left)?, side(right)?);
+    Some((side(left)?, side(right)?))
+}
+
+/// `a._parent = b._id` (either order): returns (child alias, parent alias).
+fn parent_join(on: &Expr) -> Option<(String, String)> {
+    let (l, r) = column_eq(on)?;
     match (l.1.as_str(), r.1.as_str()) {
         ("_parent", "_id") => Some((l.0, r.0)),
         ("_id", "_parent") => Some((r.0, l.0)),
@@ -180,7 +185,18 @@ fn parent_join(on: &Expr) -> Option<(String, String)> {
     }
 }
 
-fn arm_of(select: &Select, live: &BTreeSet<String>, monotone: &mut bool) -> Result<ArmOrWait> {
+/// `a._id = b._id`: returns the two aliases.
+fn id_join(on: &Expr) -> Option<(String, String)> {
+    let (l, r) = column_eq(on)?;
+    (l.1 == "_id" && r.1 == "_id").then_some((l.0, r.0))
+}
+
+fn arm_of(
+    select: &Select,
+    live: &BTreeSet<String>,
+    upstream: &dyn Fn(&str, &str) -> bool,
+    monotone: &mut bool,
+) -> Result<ArmOrWait> {
     if select.distinct.is_some() {
         return Ok(ArmOrWait::Wait("DISTINCT".into()));
     }
@@ -220,7 +236,8 @@ fn arm_of(select: &Select, live: &BTreeSet<String>, monotone: &mut bool) -> Resu
 
     // (name, alias) of every relation in FROM / JOIN, and the join constraints.
     let mut factors: Vec<(String, String)> = Vec::new();
-    let mut ons: Vec<&Expr> = Vec::new();
+    // Each join constraint, and whether its join is outer.
+    let mut ons: Vec<(&Expr, bool)> = Vec::new();
     for twj in &select.from {
         let mut all = vec![&twj.relation];
         for j in &twj.joins {
@@ -245,7 +262,7 @@ fn arm_of(select: &Select, live: &BTreeSet<String>, monotone: &mut bool) -> Resu
             };
             *monotone &= !outer;
             if let Some(JoinConstraint::On(e)) = constraint {
-                ons.push(e);
+                ons.push((e, outer));
             }
         }
         for f in all {
@@ -279,16 +296,30 @@ fn arm_of(select: &Select, live: &BTreeSet<String>, monotone: &mut bool) -> Resu
         [] => (None, vec![]),
         [one] => (Some(one.0.clone()), vec![]),
         [a, b] if a.0 != b.0 => {
-            let found = ons.iter().find_map(|e| parent_join(e)).and_then(|(c, p)| {
-                let by_alias =
-                    |x: &str| live_factors.iter().find(|f| f.1 == x).map(|f| f.0.clone());
+            let by_alias = |x: &str| live_factors.iter().find(|f| f.1 == x).map(|f| f.0.clone());
+            // The streamed side's rows are always committed after the rows of the side
+            // read as committed: a `_parent` join's parents, or an upstream input of the
+            // same `_id`s (an inner join only: an outer join needs the upstream rows that
+            // never match).
+            let parent = ons.iter().find_map(|(e, _)| {
+                let (c, p) = parent_join(e)?;
                 Some((by_alias(&c)?, by_alias(&p)?))
             });
-            match found {
+            let same_id = ons.iter().filter(|(_, outer)| !outer).find_map(|(e, _)| {
+                let (x, y) = id_join(e)?;
+                let (x, y) = (by_alias(&x)?, by_alias(&y)?);
+                match (upstream(&x, &y), upstream(&y, &x)) {
+                    (true, _) => Some((x, y)),
+                    (_, true) => Some((y, x)),
+                    _ => None,
+                }
+            });
+            match parent.or(same_id) {
                 Some((child, parent)) => (Some(child), vec![parent]),
                 None => {
                     return Ok(ArmOrWait::Wait(format!(
-                        "a join of two live inputs ({} and {}) not on _parent = _id",
+                        "a join of two live inputs ({} and {}) not on _parent = _id, nor on \
+                         _id with an input upstream of the other",
                         a.0, b.0
                     )));
                 }
@@ -338,7 +369,12 @@ fn union_arms<'a>(s: &'a SetExpr, out: &mut Vec<&'a SetExpr>) -> std::result::Re
 }
 
 /// Classify a view's SQL (parameters bound, versions rewritten) given its live inputs.
-pub fn classify(sql: &str, live: &BTreeSet<String>) -> Result<ViewShape> {
+/// `upstream(a, b)`: input `a`'s rows are produced from input `b`'s.
+pub fn classify(
+    sql: &str,
+    live: &BTreeSet<String>,
+    upstream: &dyn Fn(&str, &str) -> bool,
+) -> Result<ViewShape> {
     let stmts = Parser::parse_sql(&GenericDialect {}, sql).map_err(Error::sql)?;
     let [Statement::Query(q)] = stmts.as_slice() else {
         return Err(Error::Sql("a view is one SELECT query".into()));
@@ -372,7 +408,7 @@ pub fn classify(sql: &str, live: &BTreeSet<String>) -> Result<ViewShape> {
             }
             continue;
         };
-        match arm_of(sel, live, &mut monotone)? {
+        match arm_of(sel, live, upstream, &mut monotone)? {
             ArmOrWait::Arm(a) => arms.push(a),
             ArmOrWait::Wait(reason) => return set_based(reason),
         }
@@ -393,6 +429,47 @@ pub fn classify(sql: &str, live: &BTreeSet<String>) -> Result<ViewShape> {
         union,
         monotone,
     })
+}
+
+/// Whether a query's result can change while every table it reads keeps its version: it
+/// reads a system table, an external table without a snapshot, or the clock (`now()`).
+/// Readers of such a view never reuse an earlier result.
+pub fn reads_unversioned(sql: &str) -> bool {
+    struct Clock(bool);
+    impl Visitor for Clock {
+        type Break = ();
+        fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
+            if let Expr::Function(f) = e {
+                let name = object_name(&f.name.0).to_ascii_lowercase();
+                self.0 |= CLOCK.contains(&name.as_str());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    const CLOCK: &[&str] = &[
+        "now",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "random",
+        "uuid",
+    ];
+    let Ok((rewritten, _)) = crate::rewrite_versions(sql) else {
+        return false;
+    };
+    let Ok(stmts) = Parser::parse_sql(&GenericDialect {}, &rewritten) else {
+        return false;
+    };
+    let mut clock = Clock(false);
+    let _ = stmts.visit(&mut clock);
+    let unversioned = |t: &String| {
+        t.starts_with("fg.") || (!t.contains("@@") && crate::parse_external(t).is_some())
+    };
+    clock.0
+        || stmts.iter().any(|s| match s {
+            Statement::Query(q) => relations_of_query(q).iter().any(unversioned),
+            _ => false,
+        })
 }
 
 /// Whether every arm of a view's query selects an `_id` column (`*` includes it). `None`
@@ -431,6 +508,42 @@ mod tests {
         names.iter().map(|s| s.to_string()).collect()
     }
 
+    fn unrelated(_: &str, _: &str) -> bool {
+        false
+    }
+
+    #[test]
+    fn unversioned_reads() {
+        assert!(reads_unversioned("SELECT _id FROM t WHERE ts < now()"));
+        assert!(reads_unversioned(
+            "SELECT j.id AS _id FROM t JOIN fg.jobs j ON t._job = j.id"
+        ));
+        assert!(!reads_unversioned("SELECT _id, x FROM t WHERE x > 1"));
+    }
+
+    #[test]
+    fn id_join_streams_the_downstream_input() {
+        let f_from_t = |a: &str, b: &str| a == "f" && b == "t";
+        for sql in [
+            "SELECT t._id, t.x FROM t JOIN f ON f._id = t._id",
+            "SELECT t._id, t.x FROM f JOIN t ON t._id = f._id",
+        ] {
+            let ViewShape::RowLocal { arms, .. } =
+                classify(sql, &live(&["t", "f"]), &f_from_t).unwrap()
+            else {
+                panic!("{sql}")
+            };
+            assert_eq!(arms[0].stream.as_deref(), Some("f"), "{sql}");
+            assert_eq!(arms[0].parents, vec!["t".to_string()], "{sql}");
+        }
+        let outer = "SELECT t._id FROM t LEFT JOIN f ON f._id = t._id";
+        assert!(
+            classify(outer, &live(&["t", "f"]), &f_from_t)
+                .unwrap()
+                .is_set_based()
+        );
+    }
+
     #[test]
     fn row_local_and_set_based() {
         let l = live(&["t", "u"]);
@@ -441,7 +554,7 @@ mod tests {
             "SELECT t._id, f.y FROM t JOIN fixed f ON t._id = f._id",
             "SELECT * FROM t WHERE _id NOT IN (SELECT _id FROM \"t@@call-1\")",
         ] {
-            let s = classify(sql, &l).unwrap();
+            let s = classify(sql, &l, &unrelated).unwrap();
             assert!(!s.is_set_based(), "{sql}: {s:?}");
         }
         for (sql, reason) in [
@@ -460,7 +573,7 @@ mod tests {
                 "subquery",
             ),
         ] {
-            match classify(sql, &l).unwrap() {
+            match classify(sql, &l, &unrelated).unwrap() {
                 ViewShape::SetBased { reason: r } => assert!(r.contains(reason), "{sql}: {r}"),
                 other => panic!("{sql}: {other:?}"),
             }
@@ -476,6 +589,7 @@ mod tests {
         } = classify(
             "SELECT c._id FROM t c JOIN u r ON c._parent = r._id UNION ALL SELECT _id FROM f",
             &live(&["t", "u"]),
+            &unrelated,
         )
         .unwrap()
         else {
@@ -489,6 +603,7 @@ mod tests {
         let ViewShape::RowLocal { monotone, .. } = classify(
             "SELECT _id FROM t WHERE _id NOT IN (SELECT _id FROM f)",
             &live(&["t"]),
+            &unrelated,
         )
         .unwrap() else {
             panic!()
