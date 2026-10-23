@@ -28,6 +28,21 @@ pub struct Input {
     pub columns: Vec<String>,
 }
 
+/// Tables a call reads as whole rows: `Iterable[dict]` and table arguments.
+fn whole_rows(node: &NodeSpec) -> Vec<&str> {
+    let NodeKind::Call { args, .. } = &node.kind else {
+        return Vec::new();
+    };
+    args.iter()
+        .filter_map(|a| match &a.value {
+            ArgValue::Rows { table } | ArgValue::Stream { table, column: None, .. } => {
+                Some(table.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// A validated `GraphSpec` with lookups used by planning and execution.
 pub struct GraphIndex<'a> {
     pub spec: &'a GraphSpec,
@@ -334,6 +349,15 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
+            // A function reading whole rows reads every named column, those without a
+            // committed version included.
+            for t in whole_rows(node) {
+                for cn in self.unstored_columns(t) {
+                    if listed.insert(cn.id.clone()) {
+                        frontier.push(cn.id.clone());
+                    }
+                }
+            }
             for input in self.inputs(node) {
                 for c in &input.columns {
                     if let Some(cn) = self.column_node(&input.table, c) {
@@ -357,6 +381,22 @@ impl<'a> GraphIndex<'a> {
         }
         listed.retain(|id| !matches!(self.nodes[id.as_str()].kind, NodeKind::Graph { .. }));
         Ok((listed, live_tables))
+    }
+
+    /// The nodes of `table`'s named columns that have no committed version: columns of a
+    /// view that stores no rows, and of `store=False` ops.
+    pub fn unstored_columns(&self, table: &str) -> Vec<&'a NodeSpec> {
+        let Some(spec) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        spec.columns
+            .iter()
+            .filter(|c| !c.name.starts_with('~'))
+            .filter_map(|c| {
+                let n = *self.nodes.get(c.node.as_str())?;
+                (!c.stored || !self.stores(n)).then_some(n)
+            })
+            .collect()
     }
 
     /// Whether a node's output is stored (has a committed version).

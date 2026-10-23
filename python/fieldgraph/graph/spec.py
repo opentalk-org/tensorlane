@@ -69,8 +69,10 @@ class Builder:
         self.table_objs[name] = t
         if t._node is not None:
             self.add_node(t._node)
+        # A store=False view keeps no rows, so its columns are cached like unnamed ones.
+        stored = not (isinstance(t._node, ViewNode) and not t._node.store)
         for col, node in t._columns.items():
-            self.tables[name]["columns"].append({"name": col, "node": node.id, "stored": True})
+            self.tables[name]["columns"].append({"name": col, "node": node.id, "stored": stored})
             self.add_node(node)
         return name
 

@@ -245,8 +245,8 @@ pub enum TableSource {
 pub struct ColumnSpec {
     pub name: String,
     pub node: String,
-    /// Named columns (`t["c"] = …`) are recipes stored in the table; unnamed ones live
-    /// only in their op's cache.
+    /// Named columns (`t["c"] = …`) are recipes stored in the table; unnamed ones, and
+    /// those of a view that stores no rows, live only in their op's cache.
     pub stored: bool,
 }
 
