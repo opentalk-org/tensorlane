@@ -11,7 +11,8 @@ on 6 machines; (3) a DDP group of 6 ranks, one per machine; (4) `docker kill` of
 machines mid-job.
 
     export DOCKER_HOST=unix:///run/user/1000/docker.sock
-    uv run --project python python benches/cluster_docker.py speedup [rows, default 30000]
+    uv run --project python python benches/cluster_docker.py speedup [rows] [machines] [repeats]
+    # FG_BIN=target/release/fg runs a release fg server and fg node
     uv run --project python python benches/cluster_docker.py by|ddp|kill
 
 It starts only with 6 GB available, and a watchdog removes every container of the run as
@@ -36,7 +37,7 @@ import urllib.request
 import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-FG = ROOT / "target" / "debug" / "fg"
+FG = pathlib.Path(os.environ.get("FG_BIN") or ROOT / "target" / "debug" / "fg")
 IMAGE = "docker.io/library/debian:trixie-slim"
 UV_PYTHON = pathlib.Path.home() / ".local" / "share" / "uv" / "python"
 START_MB, FLOOR_MB = 6000, 2000
@@ -373,17 +374,17 @@ def fit_usl(points: dict[int, float]) -> tuple[float, float, float, float]:
     return best
 
 
-def speedup(n: int) -> None:
+def speedup(n: int, counts: tuple[int, ...] = (1, 2, 3, 6), repeats: int = 3) -> None:
     sys.path.insert(0, str(ROOT / "benches"))
     from _common import hardware
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-dock-client-"))
     m = client_module(tmp, tmp / "unused.jsonl")
-    print(f"machine: {hardware()}; containers with 1 vCPU each; {n} rows of a 1 ms CPU op", flush=True)
+    print(f"machine: {hardware()}; {FG}; containers with 1 vCPU each; {n} rows of a 1 ms CPU op", flush=True)
     runs: dict[int, list[dict]] = {}
-    for k in (1, 2, 3, 6):
+    for k in counts:
         runs[k] = []
-        for _ in range(3):
+        for _ in range(repeats):
             r = throughput(m, n, k)
             runs[k].append(r)
             print(f"  {k} machine(s): {r['wall']:.1f} s, {r['rows_s']:.0f} rows/s, coordinator "
@@ -391,6 +392,8 @@ def speedup(n: int) -> None:
                   f"logs {r['logs_s']:.2f}/s, versions {r['versions_s']:.2f}/s, load {r['load']:.1f}",
                   flush=True)  # fmt: skip
     med = {k: {f: statistics.median(r[f] for r in v) for f in v[0]} for k, v in runs.items()}
+    if set(counts) != {1, 2, 3, 6}:
+        return
     lam, s, kap, err = fit_usl({k: v["rows_s"] for k, v in med.items()})
     print(f"USL: lambda {lam:.0f} rows/s, sigma {s:.3f}, kappa {kap:.5f}, RMS error {err:.1%}")
 
@@ -489,6 +492,8 @@ def kill() -> None:
 if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else "speedup"
     if what == "speedup":
-        speedup(int(sys.argv[2]) if len(sys.argv) > 2 else 30000)
+        rows = int(sys.argv[2]) if len(sys.argv) > 2 else 30000
+        counts = tuple(int(k) for k in sys.argv[3].split(",")) if len(sys.argv) > 3 else (1, 2, 3, 6)
+        speedup(rows, counts, int(sys.argv[4]) if len(sys.argv) > 4 else 3)
     else:
         {"by": by_dedup, "ddp": ddp, "kill": kill}[what]()

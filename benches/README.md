@@ -505,6 +505,15 @@ committing nodes. No per-row work showed up in the profile. Per row, the coordin
 `(CPU per node-second × nodes × seconds) / rows`, so the µs/row figures above fall for ops
 slower than 1 ms.
 
+Release build of `fg server` and `fg node` (`FG_BIN=target/release/fg`, the Python side
+still the dev build), same 30 000 rows, 2 runs each: coordinator 22.0 and 21.9 µs/row at 1
+machine, 14.9 and 16.3 at 3, 23.1 and 28.0 at 6 (debug: 29, 21, 33), memory peak
+27–33 MB, wall times as in debug (32.3 s, 12.0–12.3 s, 12.0–13.0 s; load 2.9–3.7). The
+release build saves about a quarter: the cost is in dependencies the dev profile already
+optimizes (TLS and S3 client setup per dataset open), not in Fieldgraph's own code. A
+per-row figure measured over a longer job is smaller, since this cost follows time and
+nodes, not rows.
+
 #### Projection to 50 and 100 machines
 
 An extrapolation from 4 points on one 6-core host under load, not a measurement.
@@ -516,8 +525,8 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   is not evidence about Fieldgraph.
 - **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
   node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
-  45 750 rows/s and need 0.8–1.5 cores; 100 machines need 1.6–3.0 cores. One core runs
-  out at about 33–60 machines for this 1 ms op. The cost is per commit log and dataset
+  45 750 rows/s and need 0.8–1.5 cores (0.7–1.3 with the release build); 100 machines need 1.6–3.0
+  (1.4–2.6). One core runs out at about 33–60 machines for this 1 ms op (40–65 in release). The cost is per commit log and dataset
   open (above), about 17 ms of coordinator CPU per node-second at 3 machines, so it
   scales with machines, not rows.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
