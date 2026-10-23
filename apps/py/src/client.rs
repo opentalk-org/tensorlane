@@ -408,6 +408,11 @@ impl Client {
         Ok(ActorLink::new(self.rt.clone(), route, handle, client))
     }
 
+    /// Make this client's uploads durable: an actor call that names them is sent next.
+    fn settle_uploads(&self, py: Python<'_>) -> PyResult<()> {
+        self.settle(py)
+    }
+
     fn table_kind(&self, py: Python<'_>, table: String) -> PyResult<Option<String>> {
         de(self.call(py, "table_kind", json!({"table": table}))?)
     }

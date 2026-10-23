@@ -550,8 +550,9 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
 
 **Execute first, log behind.**
 - The client sends `Call` to the node holding rank 0, whose address the coordinator gives
-  when the actor starts. The connection uses the client's project token over TLS, and the
-  project boundary holds as for every message (section 6).
+  when the actor starts, with a one-time data ticket for the client's project (as for the
+  client's data connection, section 6). The connection is TLS, and the project boundary
+  holds as for every message.
 - The node runs the call at once on every rank (ranks on other machines through their
   node), and rank 0's reply returns as `Reply` on the same connection. Only a reply of the
   `resume=` type, or one holding files (which the client reads from the store), waits for a

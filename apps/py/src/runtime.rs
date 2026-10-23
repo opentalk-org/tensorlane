@@ -412,6 +412,9 @@ impl Runtime {
         block(py, &self.rt, async move { h.table_version(&table).await })
     }
 
+    /// Uploads in test mode are durable at once (the cluster client settles them here).
+    fn settle_uploads(&self) {}
+
     /// What made a table (`editable`, `view`, `actor`, ...), if it exists.
     fn table_kind(&self, py: Python<'_>, table: String) -> PyResult<Option<String>> {
         let h = self.host.clone();

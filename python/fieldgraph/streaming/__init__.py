@@ -111,6 +111,7 @@ class Actor:
         self._next += 1
         if self._link is None:
             self._link = self._project._actor_link(self._name, self._request(), self._handle)
+        self._project._runtime.settle_uploads()  # its code bundle and Path arguments
         return Future(self, self._link.call(index, method, batch, h))
 
     def _request(self) -> str:
