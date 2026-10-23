@@ -384,7 +384,7 @@ fn worker(name: String, connect: String) -> Result<()> {
     let python = env_or("FG_PYTHON", "python3");
     let err = std::os::unix::process::CommandExt::exec(
         std::process::Command::new(&python)
-            .args(["-m", "fieldgraph.worker"])
+            .args(["-m", "fieldgraph.workers"])
             .env("FG_NODE_SOCKET", path)
             .env("FG_WORKER_NAME", &name)
             .env("FG_PROJECT", project),

@@ -1,5 +1,5 @@
 //! The in-process worker (test mode, direct-call transport): requests go straight to the
-//! Python worker object (`fieldgraph.worker.InProcessWorker`), which calls user functions.
+//! Python worker object (`fieldgraph.workers.InProcessWorker`), which calls user functions.
 
 use std::sync::Arc;
 

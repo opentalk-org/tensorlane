@@ -96,7 +96,7 @@ def python_under_spy(tmp: pathlib.Path) -> str:
     wrapper = tmp / "python"
     wrapper.write_text(
         "#!/bin/sh\n"
-        'case "$*" in *fieldgraph.worker*)\n'
+        'case "$*" in *fieldgraph.workers*)\n'
         f'  exec py-spy record --format raw --rate 500 --output "{tmp}/spy-$$.txt" -- {sys.executable} "$@";;\n'
         "esac\n"
         f'exec {sys.executable} "$@"\n'

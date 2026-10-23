@@ -1,4 +1,4 @@
-//! A worker process's connection to its node runtime (`python -m fieldgraph.worker`):
+//! A worker process's connection to its node runtime (`python -m fieldgraph.workers`):
 //! FGP over the shared-memory arena or the Unix socket. Bodies arrive as Arrow arrays that
 //! point into the arena and reach pyarrow through the C stream interface, without copies.
 

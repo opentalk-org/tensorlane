@@ -27,7 +27,7 @@ import pyarrow as pa
 from fieldgraph.graph.ops import fill
 from fieldgraph.graph.refs import Value
 from fieldgraph.tables import codec, tensors
-from fieldgraph.worker import bundle
+from fieldgraph.workers import bundle
 
 if TYPE_CHECKING:
     from fieldgraph.graph.refs import CallNode

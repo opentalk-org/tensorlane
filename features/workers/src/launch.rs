@@ -367,7 +367,7 @@ mod tests {
             argv: vec![
                 "/envs/abc/bin/python".into(),
                 "-m".into(),
-                "fieldgraph.worker".into(),
+                "fieldgraph.workers".into(),
             ],
             env: [("FG_WORKER_NAME".to_string(), "asr".to_string())].into(),
             cpu: 2.0,
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(c["HostConfig"]["DeviceRequests"][0]["Count"], 1);
         assert_eq!(c["Image"], BASE_IMAGE);
         assert!(docker_create(&launch(0.0))["HostConfig"]["DeviceRequests"].is_null());
-        assert_eq!(c["Cmd"][2], "fieldgraph.worker");
+        assert_eq!(c["Cmd"][2], "fieldgraph.workers");
     }
 
     #[test]

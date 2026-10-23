@@ -1,4 +1,4 @@
-"""A worker process (`python -m fieldgraph.worker`): speaks FGP to its node runtime and
+"""A worker process (`python -m fieldgraph.workers`): speaks FGP to its node runtime and
 calls user functions through the same worker loop the in-process runtime uses. It never
 talks to the coordinator; blobs, secrets and logs go through the node."""
 
@@ -21,7 +21,7 @@ import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph.tables import codec, tensors
-from fieldgraph.worker.inprocess import InProcessWorker, _rank_env, capture_fds
+from fieldgraph.workers.inprocess import InProcessWorker, _rank_env, capture_fds
 
 
 class _NodeServices:

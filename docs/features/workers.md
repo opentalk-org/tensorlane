@@ -25,7 +25,7 @@ reaches a worker, and what the deployment modes do. The semantics are in
                       │ shm arena + Unix socket                  │
             ┌─────────v──────────┐                     ┌─────────v──────────┐
             │ python -m          │                     │ worker processes   │
-            │ fieldgraph.worker  │                     │                    │
+            │ fieldgraph.workers │                     │                    │
             └────────────────────┘                     └────────────────────┘
 ```
 

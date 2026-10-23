@@ -506,7 +506,7 @@ def test_cell_keys_do_not_depend_on_the_encoding_path(p, tmp_path, monkeypatch):
 
 
 def test_a_worker_reuses_the_hash_of_a_blob_file_it_was_handed_only_while_unchanged(tmp_path):
-    from fieldgraph.worker.inprocess import _BlobPaths
+    from fieldgraph.workers.inprocess import _BlobPaths
 
     f = tmp_path / "blob"
     f.write_bytes(b"one")

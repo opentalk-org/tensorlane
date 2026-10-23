@@ -27,7 +27,7 @@ from _common import hardware, project
 
 import fieldgraph as fg
 from fieldgraph.tables import codec
-from fieldgraph.worker import inprocess
+from fieldgraph.workers import inprocess
 
 
 @dataclasses.dataclass

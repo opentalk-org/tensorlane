@@ -45,7 +45,7 @@ edges (`edge.rs`):
 - **Source** (`stages/source.rs`): a generator with no table input. Its call key is
   `hash(key_base)`; a finished call with that key is a hit and its rows are replayed. The
   worker runs the generator on its own thread and returns a chunk at 256 yields or 50 ms
-  after the chunk's first yield (`_SourceRun` in `fieldgraph/worker/inprocess.py`), so a
+  after the chunk's first yield (`_SourceRun` in `fieldgraph/workers/inprocess.py`), so a
   clock or a poller hands on each yield as it comes.
 - **View** (`stages/view.rs`): a row-local view over live inputs gets an edge from each
   input it reads row by row and runs per batch; a set-based view, or one over fixed inputs
@@ -93,7 +93,7 @@ machine's memory less headroom.
 ## Workers
 
 `WorkerPool` (`worker.rs`) is the only way the runtime reaches user code. Test mode uses
-`apps/py/src/workers.rs`, a direct call into `fieldgraph/worker/inprocess.py`. Process
+`apps/py/src/workers.rs`, a direct call into `fieldgraph/workers/inprocess.py`. Process
 workers implement the same trait over FGP messages. In test mode an op's per-row requests run at most
 `count` at a time (its worker's processes, 1 for the default worker), as on a cluster,
 where each process takes one request at a time.

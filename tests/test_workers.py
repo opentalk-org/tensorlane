@@ -471,7 +471,7 @@ def test_batch_costs_are_computed_by_the_worker(cluster, monkeypatch, module, co
 
 def test_the_client_project_and_its_lock_follow_the_script_not_the_cwd(tmp_path, monkeypatch):
     from fieldgraph.cache.keys import find_lock
-    from fieldgraph.worker.bundle import project_root
+    from fieldgraph.workers.bundle import project_root
 
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
     monkeypatch.chdir(tmp_path)

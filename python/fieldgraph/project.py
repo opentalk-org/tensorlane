@@ -23,8 +23,8 @@ from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
 from fieldgraph.graph.spec import Builder
 from fieldgraph.tables import codec
-from fieldgraph.worker import bundle as _bundle
-from fieldgraph.worker.inprocess import InProcessWorker
+from fieldgraph.workers import bundle as _bundle
+from fieldgraph.workers.inprocess import InProcessWorker
 
 
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> Project:

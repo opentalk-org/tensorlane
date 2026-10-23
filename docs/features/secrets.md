@@ -1,7 +1,7 @@
 # Secrets
 
 How `fg.secret("NAME")` values are stored and resolved (design §3.2). The code is
-`features/secrets` and `python/fieldgraph/worker`.
+`features/secrets` and `python/fieldgraph/workers`.
 
 - **Resolution.** The worker resolves a secret when it calls the op: the environment
   variable `NAME` of the worker process first, then the value stored with `fg secret set NAME`

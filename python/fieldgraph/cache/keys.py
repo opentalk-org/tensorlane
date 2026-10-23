@@ -94,7 +94,7 @@ def _lock_versions(lock: str | None) -> dict[str, str]:
 
 def find_lock() -> str | None:
     """The client project's `uv.lock`, in its directory or one above (a uv workspace)."""
-    from fieldgraph.worker.bundle import project_root
+    from fieldgraph.workers.bundle import project_root
 
     d = project_root().resolve()
     for p in [d, *d.parents]:

@@ -59,7 +59,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
-  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `worker/` (the worker loop calling user functions, generators and classes; the worker process `python -m fieldgraph.worker`; code bundles)
+  - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes; the worker process `python -m fieldgraph.workers`; code bundles)
   - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
@@ -161,7 +161,7 @@ Processes, each speaking FGP (Fieldgraph Protocol):
   `streaming`, `workers`, `transport`): runs each node as a pipeline of bounded queues,
   starts workers in the machine's deployment mode, commits outputs, cache entries and read
   positions to Lance.
-- **Workers** (`python/fieldgraph/worker`, or any process speaking FGP): call user
+- **Workers** (`python/fieldgraph/workers`, or any process speaking FGP): call user
   functions on batches. They never talk to the coordinator.
 - **Storage** (`crates/store`, `features/tables`): Lance datasets at
   `store/tables/<t>.lance`, blobs by hash, readable by other tools under the reading
@@ -221,6 +221,8 @@ uv run --project python ruff check . && uv run --project python ruff format --ch
   feature.
 - Acceptance tests run in test mode (`fg.project(store=<tmp dir>)`), the same semantics as
   production, in one process.
+- Tests marked `sim` run on simulated machines (`benches/cluster_sim.py`) and take
+  minutes. They are skipped by default; `pytest -m sim tests` runs them.
 - The speech example's tests: `cd examples/speech && python -m unittest discover -s tests`.
 
 ## Worktrees and shared caches

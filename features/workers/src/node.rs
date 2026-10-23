@@ -1041,7 +1041,7 @@ impl NodeHost {
             .map(|p| p.display().to_string())
             .collect();
         let boot = format!(
-            "import sys; sys.path.extend({}); from fieldgraph.worker.process import main; main()",
+            "import sys; sys.path.extend({}); from fieldgraph.workers.process import main; main()",
             serde_json::to_string(&overlay).unwrap_or_default()
         );
         let mut vars = BTreeMap::new();
