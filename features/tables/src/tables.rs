@@ -263,7 +263,10 @@ impl Tables {
                     ..self.create_params().await?
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
-                    Ok(ds) => Ok(Some(ds.version().version)),
+                    Ok(ds) => {
+                        Box::pin(self.maintain_id_index(table)).await?;
+                        Ok(Some(ds.version().version))
+                    }
                     // Another process (a node runtime) created it first: write into it.
                     Err(e) if e.to_string().contains("already exists") => {
                         drop(_guard);

@@ -286,6 +286,15 @@ def triple(x: int) -> int:
     return 3 * x
 
 
+def test_the_first_append_to_a_large_table_stores_only_its_rows(p):
+    path = pathlib.Path(p._runtime.store_uri) / "tables" / "big.lance"
+    t = p.table("big", [{"id": f"r{i}", "x": i} for i in range(60_000)])
+    before = dataset_bytes(path)
+    t.append([{"id": f"a{i}", "x": i} for i in range(1_000)])
+    grown = dataset_bytes(path) - before
+    assert grown < 0.02 * before + 64 * 1024, (grown, before)
+
+
 def test_storage_layout_and_version_cost(p, tmp_path):
     """Design section 8: computed columns are data files in their rows' fragments; an
     append stores only the new rows; an edit or a recomputed column rewrites only what it
