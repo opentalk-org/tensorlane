@@ -1545,7 +1545,7 @@ impl Server {
         }
         let mut leasing: Vec<Arc<NodeEntry>> = Vec::new();
         for n in nodes {
-            match self.place_serving(&one, n, &[n.clone()], Some(&ops)) {
+            match self.place_serving(&one, n, std::slice::from_ref(n), Some(&ops)) {
                 Ok(_) => leasing.push(n.clone()),
                 Err(e) => tracing::info!(job = %job_id, node = %n.id, "runs no lease: {e}"),
             }
