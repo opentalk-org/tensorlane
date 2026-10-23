@@ -526,7 +526,7 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
 - **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
   node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
   45 750 rows/s and need 0.8–1.5 cores (0.7–1.3 with the release build); 100 machines need 1.6–3.0
-  (1.4–2.6). One core runs out at about 33–60 machines for this 1 ms op (40–65 in release). The cost is per commit log and dataset
+  (1.4–2.6). One core runs out at about 33–60 machines for this 1 ms op (40–70 in release). The cost is per commit log and dataset
   open (above), about 17 ms of coordinator CPU per node-second at 3 machines, so it
   scales with machines, not rows.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
