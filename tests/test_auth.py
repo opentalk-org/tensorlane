@@ -242,7 +242,9 @@ def test_a_worker_started_by_hand_connects_over_tcp_with_a_node_token(cluster, m
         lambda: rows(p, f"SELECT transport FROM fg.workers WHERE process = '{hand.p.pid}' AND alive"),
         what="the hand-started worker to connect",
     )
-    assert rows(p, f"SELECT transport FROM fg.workers WHERE process = '{hand.p.pid}'")[0]["transport"] == "tcp"
+    assert (
+        rows(p, f"SELECT transport FROM fg.workers WHERE process = '{hand.p.pid}'")[0]["transport"] == "tcp"
+    )
     files = tmp_path / "in"
     files.mkdir()
     for i in range(400):

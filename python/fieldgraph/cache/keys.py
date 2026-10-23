@@ -390,13 +390,21 @@ def _assignments(src: str, is_class: bool) -> tuple[dict[str, str], frozenset[st
         tree = ast.parse(src)
     except SyntaxError:
         return {}, frozenset()
-    body = tree.body[0].body if is_class and tree.body and isinstance(tree.body[0], ast.ClassDef) else tree.body
+    body = (
+        tree.body[0].body if is_class and tree.body and isinstance(tree.body[0], ast.ClassDef) else tree.body
+    )
     rebound = frozenset(
         () if is_class else (n for node in ast.walk(tree) if isinstance(node, ast.Global) for n in node.names)
     )
     literals: dict[str, str] = {}
     for stmt in body:
-        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target] if isinstance(stmt, ast.AnnAssign) else []
+        targets = (
+            stmt.targets
+            if isinstance(stmt, ast.Assign)
+            else [stmt.target]
+            if isinstance(stmt, ast.AnnAssign)
+            else []
+        )
         value = getattr(stmt, "value", None)
         for t in targets:
             if not isinstance(t, ast.Name):

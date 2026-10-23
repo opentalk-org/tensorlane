@@ -253,7 +253,9 @@ def test_results_do_not_depend_on_draws_of_other_ops(p):
         for target, op in ((samples, sample_op), (u.j, jitter_op)):
             job = p.run(target, refresh=[op]).wait()
             assert job.status == "succeeded", job._error
-        return rows(p, "SELECT x, r, n, t FROM samples ORDER BY _pos"), rows(p, "SELECT j FROM u ORDER BY _pos")
+        return rows(p, "SELECT x, r, n, t FROM samples ORDER BY _pos"), rows(
+            p, "SELECT j FROM u ORDER BY _pos"
+        )
 
     first = run()
     other = numbered(p, "other", 3)

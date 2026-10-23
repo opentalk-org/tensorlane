@@ -79,9 +79,8 @@ pub(crate) async fn loop_cells(
 ) -> Result<RowsResponse> {
     let streams = stream_args(node);
     let mut calls: JoinSet<Result<RowOutcome>> = JoinSet::new();
-    for i in 0..input.num_rows() {
+    for (i, &seed) in seeds.iter().enumerate().take(input.num_rows()) {
         let row = take_rows(input, &[i as u32])?;
-        let seed = seeds[i];
         let (ctx, node, op) = (ctx.clone(), node.clone(), op.to_string());
         let params = live_params(&ctx, &streams, logs);
         calls.spawn(async move {
