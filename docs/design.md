@@ -336,8 +336,9 @@ One rule decides what a listed streaming call does:
 ### 3.7 SQL
 
 - **Any SQL** in the DataFusion dialect is allowed in `p.view`, plus `FOR VERSION AS OF`
-  and UDFs. A view is a node like any op: stored, cached and versioned. With `store=False`,
-  it is recomputed when read.
+  and DataFusion's built-in functions. User-defined SQL functions are not implemented:
+  the API has no name to register one. A view is a node like any op: stored, cached and
+  versioned. With `store=False`, it is recomputed when read.
 - **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
   `fg.logs`, …), which stream in continuous jobs like any table; and external Iceberg,
   Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
