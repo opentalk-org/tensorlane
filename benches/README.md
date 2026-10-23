@@ -488,7 +488,8 @@ One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
 | first row, 5 stages, 10 000 source rows | 2 s | 0.528 s | 0.827 s | ≤ 2 s + interval; ≤ 1 s with same-machine uncommitted reads: met |
 | first row, same | 10 s | 0.492 s | 0.759 s | met: the first row does not wait for a commit |
 | all-hit rerun, 20 000 rows, 5 ops | 2 s | 0.141 s | 0.228 s | (first run 5.66 s) |
-| all-hit rerun, 1 000 000 rows | 2 s | not measured | | ≤ 10 s (C-PERF-009): the first run fails (limits below) |
+| all-hit rerun, 200 000 rows, 5 ops | 2 s | 0.153 s | 0.164 s | (first run 14.75 s, 1 000 000 cells) |
+| all-hit rerun, 1 000 000 rows | 2 s | not measured | | ≤ 10 s (C-PERF-009) |
 
 ## Known limits these numbers show
 
@@ -503,9 +504,6 @@ One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
 - **Coordinator CPU** at about 10 commits/s is 6.5–12% of a core with the debug `fg`
   (10–15 ms of CPU per commit), above the 5% target; the release build is not measured
   yet (see "Coordinator CPU per commit").
-- **A 200 000-row first run of `rerun.py` on a local cluster fails** with "Retryable commit
-  conflict … DataReplacement transaction was preempted by concurrent transaction
-  DataReplacement", reported as `PermissionDenied`. 20 000 rows succeed. Not fixed.
 - **Pack count** grows by one per commit of a node and per durable put (about 864 000 a
   day at 100 machines committing every 10 s) until `fg gc` merges small packs; between
   two GCs, commit cost grows with the packs added (`packs` phase above).
