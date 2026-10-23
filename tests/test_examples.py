@@ -128,3 +128,4 @@ def test_the_tour_checks_every_feature(tmp_path, mode):
     assert out.returncode == 0, out.stdout[-4000:] + out.stderr[-4000:]
     assert f"({mode} mode)" in out.stdout.splitlines()[-1]
     assert out.stdout.count("```text") == 3, "fg diagram after the first section and twice at the end"
+    assert max(len(line) for line in out.stdout.splitlines()) <= 120, "diagrams fit 120 columns"

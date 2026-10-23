@@ -187,3 +187,39 @@ fn short_dtype(dtype: &str) -> String {
     }
     d.to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use datafusion::arrow::datatypes::{DataType, Fields, Float32Type, Int64Type};
+
+    use super::*;
+
+    #[test]
+    fn tensors_show_dtype_and_shape_and_blobs_their_hash() {
+        let data = ListArray::from_iter_primitive::<Float32Type, _, _>([Some(
+            (0..8).map(|v| Some(v as f32)).collect::<Vec<_>>(),
+        )]);
+        let shape =
+            ListArray::from_iter_primitive::<Int64Type, _, _>([Some(vec![Some(2), Some(4)])]);
+        let dtype = StringArray::from(vec!["float32"]);
+        let fields = Fields::from(vec![
+            Field::new("data", data.data_type().clone(), true),
+            Field::new("shape", shape.data_type().clone(), true),
+            Field::new("dtype", DataType::Utf8, true),
+        ]);
+        let tensor: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(data), Arc::new(shape), Arc::new(dtype)],
+            None,
+        ));
+        let field = Field::new("gram", DataType::Struct(fields), true);
+        assert_eq!(cells(&field, &tensor), ["f32[2×4]"]);
+
+        let blob = Field::new("invoice", DataType::Utf8, true)
+            .with_metadata([("fg.blob".to_string(), String::new())].into());
+        let hashes: ArrayRef = Arc::new(StringArray::from(vec![Some("0123456789abcdef"), None]));
+        assert_eq!(cells(&blob, &hashes), ["blob:01234567", ""]);
+    }
+}

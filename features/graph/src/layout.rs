@@ -9,10 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Columns a diagram fits in.
 pub const WIDTH: usize = 120;
 /// Width of every box, borders included.
-pub const BOX: usize = 36;
+pub const BOX: usize = 34;
 const INNER: usize = BOX - 4;
-/// Gutter between two boxes of a row: room for two lanes.
-const GUTTER: usize = 6;
+/// Gutter between two boxes of a row: room for lanes.
+const GUTTER: usize = 9;
 const PER_ROW: usize = (WIDTH + GUTTER) / (BOX + GUTTER);
 const SLOT: usize = BOX + GUTTER;
 /// Narrowest column of a box's table; columns that do not fit become a `+k` cell.
@@ -107,19 +107,27 @@ fn table_lines(columns: &[String], rows: &[Vec<String>], max: usize) -> Vec<Stri
         spare -= grow;
     }
     let line = |cells: Vec<String>| {
-        let mut parts: Vec<String> = cells
+        cells
             .iter()
             .zip(&w)
             .map(|(c, &w)| pad(&fit(c, w), w))
-            .collect();
-        if n < all {
-            parts.push(format!("+{}", all - n));
-        }
-        parts.join(" │ ").trim_end().to_string()
+            .collect::<Vec<_>>()
+            .join(" │ ")
     };
+    let hidden = format!(" │ +{}", all - n);
     let mut out = vec![line(columns[..n].to_vec())];
     for r in rows {
         out.push(line((0..n).map(|i| cell(r, i)).collect()));
+    }
+    for (k, l) in out.iter_mut().enumerate() {
+        if n < all {
+            l.push_str(&if k == 0 {
+                hidden.clone()
+            } else {
+                format!(" │ {}", " ".repeat(len(&hidden) - 3))
+            });
+        }
+        *l = l.trim_end().to_string();
     }
     out
 }
@@ -357,34 +365,38 @@ pub fn render(d: &Diagram) -> String {
         }
     }
 
-    // Edges spanning rows: one lane, a column free of boxes in the rows it passes and of
-    // other lanes from its first row to its last.
+    // Edges spanning rows: one lane, a column clear of the boxes of the rows it passes and
+    // of the other lanes in those rows and in the channels it crosses (band `2r + 1` is
+    // row `r`, band `2r + 2` the channel below it). Lanes keep a blank column beside a
+    // box when they can.
     let mut nodes: Vec<Node> = (0..n).map(Node::Box).collect();
-    let mut used: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); depth];
-    let mut overflow = WIDTH;
+    let mut used: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut segs: Vec<Seg> = vec![];
     for (i, &(a, b)) in layout.iter().enumerate() {
         let (ra, rb) = (layer[a], layer[b]);
         let mut chain = vec![a];
         if rb > ra + 1 {
-            let clear = |c: usize| {
+            let bands = 2 * ra + 2..=2 * rb;
+            let clear = |c: usize, margin: usize, shared: bool| {
                 (ra + 1..rb).all(|r| {
                     rows[r]
                         .iter()
                         .filter(|&&v| matches!(nodes[v], Node::Box(_)))
-                        .all(|&v| c + 1 < x[v] || c > x[v] + BOX)
-                }) && (ra..=rb).all(|r| !used[r].contains(&c))
+                        .all(|&v| c + margin < x[v] || c >= x[v] + BOX + margin)
+                }) && (shared || bands.clone().all(|band| !used.contains(&(band, c))))
             };
             let target = x[a] + x[b] + BOX;
-            let lane = (0..WIDTH)
-                .filter(|&c| clear(c))
-                .min_by_key(|&c| ((2 * c).abs_diff(target), c))
-                .unwrap_or_else(|| {
-                    overflow += 1;
-                    overflow
-                });
-            for u in &mut used[ra..=rb] {
-                u.insert(lane);
+            // Last, a lane another edge also uses: the drawing stays within `WIDTH`.
+            let lane = [(1, false), (0, false), (0, true)]
+                .into_iter()
+                .find_map(|(margin, shared)| {
+                    (0..WIDTH)
+                        .filter(|&c| clear(c, margin, shared))
+                        .min_by_key(|&c| ((2 * c).abs_diff(target), c))
+                })
+                .unwrap_or(WIDTH - 1);
+            for band in bands {
+                used.insert((band, lane));
             }
             for (r, row) in rows.iter_mut().enumerate().take(rb).skip(ra + 1) {
                 nodes.push(Node::Lane);
