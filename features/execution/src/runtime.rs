@@ -315,20 +315,27 @@ struct SystemLog {
 }
 
 impl fg_system::SystemSink for SystemLog {
-    fn write(&self, table: &str, rows: RecordBatch, upsert: bool) {
-        let w = if upsert {
-            crate::Write::Upsert(rows)
-        } else {
-            crate::Write::Append(rows)
-        };
-        let done = self.log.submit(table, vec![w], false);
-        self.pending.lock().unwrap().push(done);
+    fn write<'a>(
+        &'a self,
+        table: &'a str,
+        rows: RecordBatch,
+        upsert: bool,
+    ) -> futures::future::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let w = if upsert {
+                crate::Write::Upsert(rows)
+            } else {
+                crate::Write::Append(rows)
+            };
+            let done = self.log.submit(table, vec![w], false).await;
+            self.pending.lock().unwrap().push(done);
+        })
     }
 
     fn settle(&self) -> futures::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             // An urgent empty commit writes the log now, with everything queued before it.
-            let now = self.log.submit("fg.calls", Vec::new(), true);
+            let now = self.log.submit("fg.calls", Vec::new(), true).await;
             let pending = std::mem::take(&mut *self.pending.lock().unwrap());
             for rx in pending.into_iter().chain([now]) {
                 rx.await

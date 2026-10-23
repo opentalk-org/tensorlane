@@ -26,7 +26,7 @@ pub trait CommitLog: Send + Sync {
         table: &str,
         writes: Vec<Write>,
         urgent: bool,
-    ) -> oneshot::Receiver<Result<Option<u64>>>;
+    ) -> futures::future::BoxFuture<'_, oneshot::Receiver<Result<Option<u64>>>>;
 }
 
 enum Cmd {
@@ -181,7 +181,7 @@ async fn apply(
     ctx.keep_blobs(table, &writes);
     if let Some(log) = &ctx.log {
         let rows = writes.iter().map(Write::rows).sum();
-        pending.push(log.submit(table, writes, urgent));
+        pending.push(log.submit(table, writes, urgent).await);
         ctx.system.flush().await?;
         return Ok(rows);
     }

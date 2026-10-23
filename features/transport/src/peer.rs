@@ -16,7 +16,10 @@ use crate::conn::{Conn, TransportKind, Tx};
 /// Incoming frames that are not replies; bounded, so a slow handler slows the peer.
 const INCOMING: usize = 256;
 
-type Waiters = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Frame>>>>;
+type Waiters = Arc<Mutex<HashMap<u64, mpsc::Sender<Frame>>>>;
+
+/// Replies one request may have in flight: a query's window and its end.
+const REPLIES: usize = fg_protocol::SQL_WINDOW + 1;
 
 pub struct Peer {
     tx: Tx,
@@ -30,7 +33,20 @@ pub struct Peer {
 
 /// Replies to one request that streams several (`SqlRows` until `end`).
 pub struct Replies {
-    rx: mpsc::UnboundedReceiver<Frame>,
+    rx: mpsc::Receiver<Frame>,
+    seq: u64,
+    tx: Tx,
+    state: Stream,
+    /// Where the drop of an unfinished query sends its end (readers drop off the runtime).
+    rt: tokio::runtime::Handle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Stream {
+    Waiting,
+    /// Some `SqlRows` came and more follow.
+    Rows,
+    Done,
 }
 
 impl Replies {
@@ -40,10 +56,26 @@ impl Replies {
             .recv()
             .await
             .ok_or_else(|| Error::Protocol("peer closed".into()))?;
+        self.state = if is_last(&f.message) {
+            Stream::Done
+        } else {
+            self.tx.send_message(Message::Ack { seq: self.seq }).await?;
+            Stream::Rows
+        };
         if let Message::Error { kind, message, .. } = &f.message {
             return Err(Error::from_wire(kind, message));
         }
         Ok(f)
+    }
+}
+
+impl Drop for Replies {
+    fn drop(&mut self) {
+        if self.state == Stream::Rows {
+            let (tx, seq) = (self.tx.clone(), self.seq);
+            self.rt
+                .spawn(async move { tx.send_message(Message::SqlRows { seq, end: true }).await });
+        }
     }
 }
 
@@ -112,7 +144,7 @@ impl Peer {
                         }
                     };
                     if let Some(w) = w {
-                        let _ = w.send(frame);
+                        let _ = w.send(frame).await;
                         continue;
                     }
                 }
@@ -142,7 +174,7 @@ impl Peer {
             .message
             .request_seq()
             .ok_or_else(|| Error::Protocol(format!("{} is not a request", frame.message.name())))?;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(REPLIES);
         self.waiting.lock().unwrap().insert(seq, tx);
         if *self.closed.borrow() {
             self.waiting.lock().unwrap().remove(&seq);
@@ -152,7 +184,13 @@ impl Peer {
             self.waiting.lock().unwrap().remove(&seq);
             return Err(e);
         }
-        Ok(Replies { rx })
+        Ok(Replies {
+            rx,
+            seq,
+            tx: self.tx.clone(),
+            state: Stream::Waiting,
+            rt: tokio::runtime::Handle::current(),
+        })
     }
 
     /// A control call: `Request{method, args}` → the `Reply` value.

@@ -20,4 +20,4 @@ pub use graph::{
     WorkerSpec,
 };
 
-pub use message::{BatchMode, Message, RankPlace, Resources, StreamStart, WireError};
+pub use message::{BatchMode, Message, RankPlace, Resources, SQL_WINDOW, StreamStart, WireError};

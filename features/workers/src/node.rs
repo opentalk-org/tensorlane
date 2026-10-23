@@ -1973,20 +1973,56 @@ impl NodeHost {
             }
         };
         let mut handles = Vec::new();
+        // Each query's credit: batches it may send before the client acks more.
+        let windows: Arc<Mutex<HashMap<u64, Arc<tokio::sync::Semaphore>>>> = Arc::default();
         while let Some(frame) = incoming.recv().await {
-            if let Message::Request { method, .. } = &frame.message
-                && Self::is_actor_request(method)
-            {
-                handles.extend(self.client_actor_request(&peer, &project, &frame).await);
-                continue;
+            match &frame.message {
+                Message::Request { method, .. } if Self::is_actor_request(method) => {
+                    handles.extend(self.client_actor_request(&peer, &project, &frame).await);
+                    continue;
+                }
+                Message::Ack { seq } => {
+                    if let Some(w) = windows.lock().unwrap().get(seq) {
+                        w.add_permits(1);
+                    }
+                    continue;
+                }
+                // The client dropped the query's reader.
+                Message::SqlRows { seq, end: true } => {
+                    if let Some(w) = windows.lock().unwrap().remove(seq) {
+                        w.close();
+                    }
+                    continue;
+                }
+                _ => {}
             }
-            let (peer, pn, project) = (peer.clone(), pn.clone(), project.clone());
+            let seq = frame.message.request_seq().unwrap_or(0);
+            let window =
+                matches!(&frame.message, Message::Request { method, .. } if method == "sql").then(
+                    || {
+                        let w = Arc::new(tokio::sync::Semaphore::new(fg_protocol::SQL_WINDOW));
+                        windows.lock().unwrap().insert(seq, w.clone());
+                        w
+                    },
+                );
+            let (peer, pn, project, windows) =
+                (peer.clone(), pn.clone(), project.clone(), windows.clone());
             tokio::spawn(async move {
-                let seq = frame.message.request_seq().unwrap_or(0);
-                if let Err(e) = client_request(&peer, &pn, &project, frame).await {
+                let r = match (&frame.message, window) {
+                    (Message::Request { args, .. }, Some(w)) => {
+                        let r = client_sql(&peer, &pn, seq, args, &w).await;
+                        windows.lock().unwrap().remove(&seq);
+                        r
+                    }
+                    _ => client_request(&peer, &pn, &project, frame).await,
+                };
+                if let Err(e) = r {
                     let _ = peer.reply(seq, Err(e)).await;
                 }
             });
+        }
+        for w in windows.lock().unwrap().values() {
+            w.close();
         }
         self.detach_all(&project, handles).await;
     }
@@ -2214,6 +2250,38 @@ impl NodeHost {
     }
 }
 
+/// A client's query: result batches as DataFusion yields them, at most `SQL_WINDOW` ahead
+/// of the client's acks.
+async fn client_sql(
+    peer: &Peer,
+    pn: &ProjectNode,
+    seq: u64,
+    args: &Value,
+    window: &tokio::sync::Semaphore,
+) -> Result<()> {
+    let query = args["query"]
+        .as_str()
+        .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
+    let params = fg_sql::Params::from_json(args["params"].as_str())?;
+    let snap = pn.sql.client_snapshot(args["recipes"].as_str()).await?;
+    let mut stream = pn.sql.query(query, &params, &snap).await?;
+    let mut batch = Some(arrow::array::RecordBatch::new_empty(stream.schema()));
+    while let Some(b) = batch {
+        window
+            .acquire()
+            .await
+            .map_err(|_| Error::Cancelled)?
+            .forget();
+        peer.send(Frame::with_body(Message::SqlRows { seq, end: false }, b))
+            .await?;
+        batch = futures::StreamExt::next(&mut stream)
+            .await
+            .transpose()
+            .map_err(Error::sql)?;
+    }
+    peer.send_message(Message::SqlRows { seq, end: true }).await
+}
+
 /// One request of a client's data connection; replies are sent here, errors by the caller.
 async fn client_request(
     peer: &Arc<Peer>,
@@ -2249,25 +2317,6 @@ async fn client_request(
         Message::Request { seq, method, args } => {
             let seq = *seq;
             let v = match method.as_str() {
-                "sql" => {
-                    let query = args["query"]
-                        .as_str()
-                        .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
-                    let params = fg_sql::Params::from_json(args["params"].as_str())?;
-                    let snap = pn.sql.client_snapshot(args["recipes"].as_str()).await?;
-                    let mut stream = pn.sql.query(query, &params, &snap).await?;
-                    peer.send(Frame::with_body(
-                        Message::SqlRows { seq, end: false },
-                        arrow::array::RecordBatch::new_empty(stream.schema()),
-                    ))
-                    .await?;
-                    while let Some(b) = futures::StreamExt::next(&mut stream).await {
-                        let b = b.map_err(Error::sql)?;
-                        peer.send(Frame::with_body(Message::SqlRows { seq, end: false }, b))
-                            .await?;
-                    }
-                    return peer.send_message(Message::SqlRows { seq, end: true }).await;
-                }
                 "has_blob" => json!(
                     blobs
                         .exists(args["hash"].as_str().unwrap_or_default())

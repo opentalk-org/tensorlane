@@ -64,6 +64,9 @@ pub struct Resources {
     pub memory_bytes: u64,
 }
 
+/// Batches of a query result the node sends ahead of the client's acks.
+pub const SQL_WINDOW: usize = 8;
+
 /// FGP messages (design §6). Row data never travels in the JSON header: messages that carry
 /// rows (`Batch`, `Result`, `Rows`, `Yield`, `Return`, `Blob`, `SqlRows`, `Reply`) carry an
 /// Arrow body in the frame. Requests carry a `seq`; their reply carries the same `seq`.
@@ -218,7 +221,9 @@ pub enum Message {
         seq: u64,
         record: CallRecord,
     },
-    /// Body: one batch of a query result; `end` closes the stream of `seq`.
+    /// Body: one batch of a query result; `end` closes the stream of `seq`. The client
+    /// acks each batch with `Ack`; the node sends at most `SQL_WINDOW` unacked. A client
+    /// that drops the result sends `SqlRows { end: true }` and the node stops the query.
     SqlRows {
         seq: u64,
         end: bool,

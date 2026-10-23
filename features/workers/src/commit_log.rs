@@ -14,10 +14,14 @@ use fg_execution::{CommitLog, Write};
 use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
 use fg_store::Store;
 use fg_tables::Tables;
+use futures::future::BoxFuture;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::node::{CoordLink, JobState};
+
+/// Commits queued for the log task; a full queue makes submitters wait.
+const QUEUE: usize = 256;
 
 /// How long an urgent commit waits for others to share its log.
 const URGENT_WINDOW: Duration = Duration::from_millis(20);
@@ -34,7 +38,7 @@ struct Pending {
 
 /// The commit log of one project on this machine.
 pub(crate) struct NodeLog {
-    tx: mpsc::UnboundedSender<Pending>,
+    tx: mpsc::Sender<Pending>,
 }
 
 impl NodeLog {
@@ -47,7 +51,7 @@ impl NodeLog {
         interval: Duration,
         max_bytes: usize,
     ) -> Arc<NodeLog> {
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = mpsc::channel(QUEUE);
         tokio::spawn(run(
             project, node, store, tables, coord, interval, max_bytes, rx,
         ));
@@ -64,7 +68,7 @@ async fn run(
     coord: Arc<CoordLink>,
     interval: Duration,
     max_bytes: usize,
-    mut rx: mpsc::UnboundedReceiver<Pending>,
+    mut rx: mpsc::Receiver<Pending>,
 ) {
     let mut seq = fg_catalog::now_micros() as u64;
     while let Some(first) = rx.recv().await {
@@ -212,7 +216,7 @@ impl CommitLog for JobLog {
         table: &str,
         writes: Vec<Write>,
         urgent: bool,
-    ) -> oneshot::Receiver<Result<Option<u64>>> {
+    ) -> BoxFuture<'_, oneshot::Receiver<Result<Option<u64>>>> {
         let (done, rx) = oneshot::channel();
         let p = Pending {
             job: self.job.plan.job_id.clone(),
@@ -225,11 +229,13 @@ impl CommitLog for JobLog {
             urgent,
             done,
         };
-        if let Err(mpsc::error::SendError(p)) = self.log.tx.send(p) {
-            let _ = p
-                .done
-                .send(Err(Error::Storage("the commit log stopped".into())));
-        }
-        rx
+        Box::pin(async move {
+            if let Err(mpsc::error::SendError(p)) = self.log.tx.send(p).await {
+                let _ = p
+                    .done
+                    .send(Err(Error::Storage("the commit log stopped".into())));
+            }
+            rx
+        })
     }
 }
