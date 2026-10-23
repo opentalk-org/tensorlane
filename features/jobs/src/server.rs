@@ -2079,6 +2079,8 @@ mod tests {
         deal(&asr, &candidates, "a", &near, &specs, &mut out).unwrap();
         assert_eq!(out[1].node, "b");
         assert_eq!(out[1].count, 2);
+    }
+}
 
 #[cfg(test)]
 mod range_tests {
