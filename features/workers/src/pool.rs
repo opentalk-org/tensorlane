@@ -822,7 +822,6 @@ impl WorkerPool for JobPool {
         job_id: &str,
         node: &str,
         op: &str,
-        resume: Option<RecordBatch>,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>> {
         let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
         let this = self.0.clone();
@@ -838,7 +837,7 @@ impl WorkerPool for JobPool {
                 stream: None,
                 feed: false,
             };
-            let started = this.run(&exec, msg, resume, None).await;
+            let started = this.run(&exec, msg, None, None).await;
             let (f, _) = match started {
                 Ok(x) => x,
                 Err(e) => {

@@ -27,8 +27,20 @@ use crate::buffers::{BodyHandle, Ref, RegionWriter};
 use memmap2::{Mmap, MmapMut};
 use tokio::sync::mpsc;
 
-/// Size of each connection's arena.
+/// Size of each connection's arena, unless `FG_ARENA_BYTES` sets it: a node runtime gives
+/// a worker with `memory=` half of it, since the pages a worker's arena holds count against
+/// its limit. A batch that finds no room goes as a one-off segment the receiver copies.
 pub const ARENA_BYTES: usize = 512 << 20;
+
+fn arena_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("FG_ARENA_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(ARENA_BYTES)
+    })
+}
 
 const ALIGN: usize = 64;
 
@@ -69,7 +81,8 @@ impl Arena {
             .create_new(true)
             .open(dir.join(&name))?;
         f.lock_shared()?;
-        f.set_len(ARENA_BYTES as u64)?;
+        let len = arena_bytes();
+        f.set_len(len as u64)?;
         // SAFETY: the file was just created by this process; only this arena writes it,
         // and only into regions it owns (see `alloc`).
         let mut map = unsafe { MmapMut::map_mut(&f)? };
@@ -78,7 +91,7 @@ impl Arena {
         Ok(Arena {
             name,
             base,
-            len: ARENA_BYTES,
+            len,
             _map: map,
             _owner: f,
             regions: Mutex::default(),

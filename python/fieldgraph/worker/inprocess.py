@@ -243,8 +243,6 @@ class InProcessWorker:
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="fg-timeout")
         self.name = f"default@{socket.gethostname()}:{os.getpid()}"
         self.blobs = _BlobPaths()
-        # One batch of an async op at a time, as in a worker process: `concurrency` is per process.
-        self.async_ops: collections.defaultdict[str, threading.Lock] = collections.defaultdict(threading.Lock)
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
@@ -397,8 +395,7 @@ class InProcessWorker:
                         errors.extend(f.rows(i))
             elif node.op._is_async and node.op._concurrency > 1:
                 consts, fn = setup
-                with self.async_ops[node.op.name]:
-                    values, errors = self._async_rows(node, fn, cols, consts, n)
+                values, errors = self._async_rows(node, fn, cols, consts, n)
             else:
                 consts, fn = setup
                 for i, kwargs in enumerate(_rows_kwargs(node, consts, cols, streams, n)):
@@ -559,14 +556,9 @@ class InProcessWorker:
 
     # ── sources ─────────────────────────────────────────────────────────────
 
-    def start_source(
-        self, job: str, node_id: str, op: str, resume: pa.RecordBatchReader | None = None
-    ) -> _SourceRun:
+    def start_source(self, job: str, node_id: str, op: str) -> _SourceRun:
         node = self._node(node_id)
-        value = None
-        if resume is not None:
-            value = _record_value(_one_batch(resume), self._blob_path, _element_type(node, node.op._resume))
-        return _SourceRun(self, node, value)
+        return _SourceRun(self, node)
 
     # ── streaming calls ─────────────────────────────────────────────────────
 
@@ -636,10 +628,9 @@ class _SourceRun:
     blocking source (a clock, a poller) hands on each yield instead of waiting for a full
     chunk. At most one yield is computed ahead of the chunks returned."""
 
-    def __init__(self, worker: InProcessWorker, node: CallNode, resume: Any = None):
+    def __init__(self, worker: InProcessWorker, node: CallNode):
         self.worker = worker
         self.node = node
-        self.resume = resume
         self.index = 0
         self.returned: Any = None
         self.done = False
@@ -658,8 +649,6 @@ class _SourceRun:
         for name, ref in self.node.args:
             if isinstance(ref, Value):
                 kwargs[name] = self.worker.project.get(ref)
-        if self.resume is not None:
-            kwargs[self.node.op._resume] = self.resume
         self.gen = self._wrap(fn(**kwargs))
         threading.Thread(target=self._produce, daemon=True).start()
 

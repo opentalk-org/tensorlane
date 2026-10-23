@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use arrow::array::{RecordBatch, UInt32Array};
+use arrow::array::RecordBatch;
 use arrow_ipc::writer::StreamWriter;
 use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
@@ -17,7 +17,7 @@ use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Sender};
 use crate::runtime::Ctx;
-use crate::util::{quote, set_column, strings, u32s};
+use crate::util::{quote, u32s};
 
 pub struct SourceStage {
     node: String,
@@ -26,18 +26,6 @@ pub struct SourceStage {
     key_base: Key,
     call_key: Key,
     table: String,
-    /// `resume=`: the annotated type (`module:qualname`) whose last yield a retry resumes from.
-    resume_type: Option<String>,
-}
-
-/// Where the next attempt of a source call starts (design §5): from scratch, or with
-/// `resume=` from the last yield of the resume type, the yields after it deleted.
-#[derive(Default)]
-struct Resume {
-    value: Option<RecordBatch>,
-    next_index: u32,
-    /// `_id`s yielded after `value`.
-    after: Vec<String>,
 }
 
 /// The call key of a source call: the record holding its `.result`.
@@ -57,21 +45,13 @@ impl SourceStage {
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
         let call_key = result_call_key(key_base);
-        let op = index.op(op)?.clone();
-        let resume_type = op.options.resume.as_ref().and_then(|r| {
-            op.params
-                .iter()
-                .find(|p| &p.name == r)
-                .and_then(|p| p.annotation.clone())
-        });
         Ok(SourceStage {
             node: node.id.clone(),
-            op,
+            op: index.op(op)?.clone(),
             args: args.clone(),
             key_base: *key_base,
             call_key,
             table: table.to_string(),
-            resume_type,
         })
     }
 
@@ -102,16 +82,10 @@ impl SourceStage {
         {
             return self.replay(ctx, &prev.id, out).await;
         }
-        // Attempts share the call: a retry's yields replace the failed attempt's.
-        let call_id = new_call_id();
-        let mut resume = Resume::default();
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self
-                .call(ctx, out.as_ref(), attempt, &call_id, &mut resume)
-                .await
-            {
+            match self.call(ctx, out.as_ref(), attempt).await {
                 Ok(()) => return Ok(()),
                 Err(Error::Worker(e)) if attempt < self.op.options.retries => {
                     tracing::warn!("source {} attempt {attempt} failed: {e}", self.op.name);
@@ -152,15 +126,8 @@ impl SourceStage {
         Ok(())
     }
 
-    async fn call(
-        &self,
-        ctx: &Arc<Ctx>,
-        out: Option<&Sender>,
-        attempt: u32,
-        call_id: &str,
-        resume: &mut Resume,
-    ) -> Result<()> {
-        let call_id = call_id.to_string();
+    async fn call(&self, ctx: &Arc<Ctx>, out: Option<&Sender>, attempt: u32) -> Result<()> {
+        let call_id = new_call_id();
         let record = |status, rows_out, result_blob| CallRecord {
             id: call_id.clone(),
             job_id: ctx.job_id.clone(),
@@ -179,9 +146,8 @@ impl SourceStage {
             .await?;
         let mut src = ctx
             .workers
-            .start_source(&ctx.job_id, &self.node, &self.op.name, resume.value.clone())
+            .start_source(&ctx.job_id, &self.node, &self.op.name)
             .await?;
-        let base = resume.next_index;
         let limit = ctx.plan.limit;
         let mut produced = 0u64;
         let mut stopped_early = false;
@@ -195,7 +161,29 @@ impl SourceStage {
             };
             let Some(chunk) = chunk else { break };
             report_logs(ctx, &self.op.name, "default", &chunk.logs);
-            let mut rows = chunk.rows.clone();
+            if !chunk.errors.is_empty() {
+                let errors: Vec<_> = chunk
+                    .errors
+                    .iter()
+                    .map(|e| crate::worker::RowError {
+                        attempt,
+                        ..e.clone()
+                    })
+                    .collect();
+                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &errors);
+                let e = &chunk.errors[0];
+                ctx.control
+                    .record_call(record(CallStatus::Failed, produced, None))
+                    .await?;
+                if attempt >= self.op.options.retries {
+                    return Err(Error::Worker(format!(
+                        "{}: {}: {}",
+                        self.op.name, e.error_type, e.message
+                    )));
+                }
+                return Err(Error::Worker(e.message.clone()));
+            }
+            let mut rows = chunk.rows;
             if let Some(l) = limit {
                 let room = l.saturating_sub(produced) as usize;
                 if rows.num_rows() > room {
@@ -204,15 +192,6 @@ impl SourceStage {
                 }
             }
             if rows.num_rows() > 0 {
-                if base > 0 {
-                    let idx = u32s(&rows, INDEX).into_iter().map(|i| i.map(|i| i + base));
-                    rows = set_column(
-                        &rows,
-                        INDEX,
-                        Arc::new(UInt32Array::from_iter(idx)),
-                        Default::default(),
-                    )?;
-                }
                 let idx = u32s(&rows, INDEX);
                 let pos: Vec<Vec<u64>> = idx.iter().map(|_| Vec::new()).collect();
                 let owners: Vec<Owner<'_>> = (0..rows.num_rows())
@@ -225,9 +204,6 @@ impl SourceStage {
                     .collect();
                 let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(&call_id))?;
                 let batch = drop_key(batch)?;
-                if let Some(t) = &self.resume_type {
-                    self.track(t, &rows, &batch, resume)?;
-                }
                 let n = batch.num_rows() as u64;
                 produced += n;
                 ctx.control.progress(
@@ -246,33 +222,6 @@ impl SourceStage {
                 if let Some(o) = out {
                     o.send(Msg::rows(batch, true)).await?;
                 }
-            }
-            // Yields before the failure count: the last of the resume type is where a retry
-            // starts.
-            if !chunk.errors.is_empty() {
-                let errors: Vec<_> = chunk
-                    .errors
-                    .iter()
-                    .map(|e| crate::worker::RowError {
-                        attempt,
-                        ..e.clone()
-                    })
-                    .collect();
-                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &errors);
-                if attempt < self.op.options.retries {
-                    self.forget_failed(ctx, &call_id, resume).await?;
-                }
-                let e = &chunk.errors[0];
-                ctx.control
-                    .record_call(record(CallStatus::Failed, produced, None))
-                    .await?;
-                if attempt >= self.op.options.retries {
-                    return Err(Error::Worker(format!(
-                        "{}: {}: {}",
-                        self.op.name, e.error_type, e.message
-                    )));
-                }
-                return Err(Error::Worker(e.message.clone()));
             }
             if stopped_early || limit.is_some_and(|l| produced >= l) {
                 stopped_early = true;
@@ -326,60 +275,6 @@ impl SourceStage {
         ctx.control
             .record_call(record(status, produced, result_blob))
             .await?;
-        Ok(())
-    }
-}
-
-impl SourceStage {
-    /// Remember the newest yield of the resume type and the `_id`s yielded since.
-    fn track(
-        &self,
-        resume_type: &str,
-        entries: &RecordBatch,
-        rows: &RecordBatch,
-        resume: &mut Resume,
-    ) -> Result<()> {
-        let types = strings(entries, "type");
-        let idx = u32s(entries, INDEX);
-        let ids = strings(rows, "_id");
-        let fields: Vec<usize> = (0..entries.num_columns())
-            .filter(|c| !entries.schema().field(*c).name().starts_with("__fg_"))
-            .collect();
-        for i in 0..entries.num_rows() {
-            if types[i].as_deref() == Some(resume_type) {
-                let value = entries
-                    .slice(i, 1)
-                    .project(&fields)
-                    .map_err(Error::storage)?;
-                resume.value = Some(value);
-                resume.next_index = idx[i].unwrap_or(0) + 1;
-                resume.after.clear();
-            } else if let Some(id) = &ids[i] {
-                resume.after.push(id.clone());
-            }
-        }
-        Ok(())
-    }
-
-    /// A failed attempt's yields that the next attempt yields again: those after the resume
-    /// point, or all of them.
-    async fn forget_failed(
-        &self,
-        ctx: &Arc<Ctx>,
-        call_id: &str,
-        resume: &mut Resume,
-    ) -> Result<()> {
-        let sink = ctx.sink(&self.table);
-        if resume.value.is_none() {
-            return sink
-                .write(Write::Delete(format!("_call = {}", quote(call_id))))
-                .await;
-        }
-        for chunk in std::mem::take(&mut resume.after).chunks(1000) {
-            let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
-            sink.write(Write::Delete(format!("_id IN ({})", list.join(","))))
-                .await?;
-        }
         Ok(())
     }
 }

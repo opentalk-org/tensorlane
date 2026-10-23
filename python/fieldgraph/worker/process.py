@@ -372,7 +372,7 @@ def main() -> None:
                         st["rank"], st["ranks"], st["group"],
                     )  # fmt: skip
                 else:
-                    run = worker.start_source(job, node, op, body)
+                    run = worker.start_source(job, node, op)
                 calls.start(seq, job, op, run)
                 result(seq, [])
             elif kind == "Read":

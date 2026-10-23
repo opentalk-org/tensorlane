@@ -151,14 +151,11 @@ pub trait WorkerPool: Send + Sync {
             )))
         })
     }
-    /// `resume`: the value of the `resume=` parameter for a retried call (one row, `type`
-    /// and the record's fields, as yielded).
     fn start_source(
         &self,
         job_id: &str,
         node: &str,
         op: &str,
-        resume: Option<RecordBatch>,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>>;
     fn start_stream(&self, req: StreamRequest) -> BoxFuture<'_, Result<Box<dyn StreamCall>>>;
     /// The code version a worker in another language declared for `op` in its `Hello`;

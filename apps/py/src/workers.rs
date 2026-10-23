@@ -168,16 +168,12 @@ impl WorkerPool for PyWorkerPool {
         job_id: &str,
         node: &str,
         op: &str,
-        resume: Option<RecordBatch>,
     ) -> BoxFuture<'_, Result<Box<dyn SourceCall>>> {
         let w = self.worker.clone();
         let (job_id, node, op) = (job_id.to_string(), node.to_string(), op.to_string());
         Box::pin(async move {
-            let call = blocking(move |py| {
-                let resume = resume.map(|b| batch_to_reader(py, b)).transpose()?;
-                w.call_method1(py, "start_source", (job_id, node, op, resume))
-            })
-            .await?;
+            let call =
+                blocking(move |py| w.call_method1(py, "start_source", (job_id, node, op))).await?;
             Ok(Box::new(PySource {
                 call: Arc::new(call),
             }) as Box<dyn SourceCall>)
