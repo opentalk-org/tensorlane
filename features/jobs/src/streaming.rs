@@ -595,10 +595,5 @@ pub(crate) fn recorded_op_key(index: &GraphIndex<'_>, op: &str, op_key: Key) -> 
         .map(|n| ranks(index, n))
         .max()
         .unwrap_or(1);
-    if group <= 1 {
-        return op_key;
-    }
-    let mut h = Hasher::new("fg-group");
-    h.raw(&op_key.0).field(&group.to_le_bytes());
-    h.finish()
+    fg_protocol::group_op_key(op_key, group)
 }

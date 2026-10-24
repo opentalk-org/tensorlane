@@ -404,6 +404,17 @@ pub struct CallPlan {
     pub streams: Vec<Key>,
 }
 
+/// The key `fg.ops` and `fg.calls` show for an op whose calls run as groups of `ranks`: a
+/// DDP group size is part of it (design §1 rule 5).
+pub fn group_op_key(op_key: Key, ranks: u32) -> Key {
+    if ranks <= 1 {
+        return op_key;
+    }
+    let mut h = fg_core::Hasher::new("fg-group");
+    h.raw(&op_key.0).field(&ranks.to_le_bytes());
+    h.finish()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LoopPlan {
     /// hash(the loop's op keys and args, identities of its inputs from outside the loop).

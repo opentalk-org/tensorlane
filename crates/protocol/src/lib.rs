@@ -17,7 +17,7 @@ pub use frame::{
 pub use graph::{
     ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, GraphSpec, JobPlan, LoopPlan,
     NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SplitPlan, TableSource, TableSpec, Target,
-    WorkerSpec,
+    WorkerSpec, group_op_key,
 };
 
 pub use message::{BatchMode, Message, RankPlace, Resources, SQL_WINDOW, StreamStart, WireError};

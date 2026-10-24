@@ -23,6 +23,7 @@ use fg_core::{Error, Hasher, Key, Result, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
     ArgValue, BY_BUCKETS, CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress,
+    group_op_key,
 };
 use fg_sql::{Params, Snapshot};
 use fg_streaming::{CallCursor, LiveLog, Position, YieldPoint, resume_point};
@@ -1083,7 +1084,7 @@ impl StreamStage {
                         id: call_id.clone(),
                         job: ctx.job_id.clone(),
                         op: self.op.name.clone(),
-                        op_key: self.op.op_key.to_hex(),
+                        op_key: group_op_key(self.op.op_key, self.plan.ranks).to_hex(),
                         call_key: Some(key.to_hex()),
                         partition: p,
                         worker: "default".into(),
@@ -1143,7 +1144,7 @@ impl StreamStage {
                         id: call_id.clone(),
                         job: ctx.job_id.clone(),
                         op: self.op.name.clone(),
-                        op_key: self.op.op_key.to_hex(),
+                        op_key: group_op_key(self.op.op_key, self.plan.ranks).to_hex(),
                         call_key: Some(key.to_hex()),
                         partition: p,
                         worker: "default".into(),

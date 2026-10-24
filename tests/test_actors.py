@@ -531,6 +531,11 @@ def test_a_ddp_actor_runs_every_call_on_every_rank(p, ec):
     assert sorted(ln[0] for ln in inits) == ["0", "1", "2", "3"]
     for r in "0123":
         assert [ln[2] for ln in ec_lines(ec, "add") if ln[0] == r] == ["0", "1", "2", "3", "4", "0"]
+    # `count` is in the op key (design §1 rule 5): fg.calls shows the key fg.ops records.
+    name = op_name(ec)
+    calls = {r["op_key"] for r in rows(p, "SELECT op_key FROM fg.calls WHERE op = ?", [name])}
+    ops = {r["op_key"] for r in rows(p, "SELECT op_key FROM fg.ops WHERE name = ?", [name])}
+    assert len(calls) == 1 and calls == ops, (calls, ops)
 
 
 def test_methods_with_replies_of_different_types_replay(p, ec):

@@ -581,7 +581,7 @@ impl Session<'_> {
             id: self.call_id.clone(),
             job: self.ctx.job_id.clone(),
             op: self.op().name.clone(),
-            op_key: self.op().op_key.to_hex(),
+            op_key: fg_protocol::group_op_key(self.op().op_key, self.stage.plan.ranks).to_hex(),
             call_key: Some(self.stage.plan.call_key.to_hex()),
             partition: 0,
             worker: "default".into(),
