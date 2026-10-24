@@ -1089,6 +1089,24 @@ def log_entries(c, p) -> list[dict]:
     return out
 
 
+def test_a_run_ends_with_one_commit_log(tmp_path, monkeypatch, module, counter):
+    # No log is due within the run: every stored output's last writes share one log.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="600000")
+    try:
+        c.node("a")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["d"] = fg.op(m.double)(t.x)
+        assert p.run(t.d).wait(180).status == "succeeded"
+        logs = sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"))
+        assert len(logs) == 1, [f.name for f in logs]
+        assert {e["table"] for e in log_entries(c, p)} >= {"nums", "cache:double", "fg.calls"}
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 200
+    finally:
+        c.close()
+
+
 def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:

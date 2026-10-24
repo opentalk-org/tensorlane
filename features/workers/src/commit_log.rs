@@ -92,6 +92,13 @@ async fn run(
                 Ok(None) | Err(_) => break,
             }
         }
+        // An urgent commit with nothing queued (a run's last settle) writes no log.
+        if batch.iter().all(|p| p.writes.is_empty()) {
+            for p in batch {
+                let _ = p.done.send(Ok(None));
+            }
+            continue;
+        }
         let results = flush(
             &project, &node, &store, &tables, &coord, &mut seq, &mut batch,
         )
