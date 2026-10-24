@@ -628,6 +628,17 @@ def test_one_handle_drives_an_actor(cluster, tmp_path, monkeypatch, ec):
     t2.stop()
 
 
+def test_a_client_that_reaches_the_node_never_relays(cluster, monkeypatch, ec):
+    """The code bundle upload, the actor's calls and a query all go straight to the node."""
+    c = cluster(FG_LOG="warn,fg_jobs=info")
+    p = c.project(monkeypatch)
+    t = p.actor("near", counter(ec))
+    assert t.add(1).result() == 1
+    t.stop()
+    assert len(rows(p, "SELECT _id FROM near")) == 1
+    assert not [ln for ln in c.server.lines if "relaying" in ln]
+
+
 def _try(f):
     try:
         return f()

@@ -1,13 +1,11 @@
 //! Actors on a cluster (design §3.11): a handle opens its actor here, which starts the
-//! actor's job when none runs and names the node holding rank 0, with a data ticket for it. Clients that cannot reach
-//! that node send their calls here, and the coordinator relays them in order.
+//! actor's job when none runs and names the node holding rank 0, with a data ticket for it.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fg_core::{Error, Result};
-use fg_protocol::{Frame, Message, RunRequest};
-use fg_transport::Peer;
+use fg_protocol::RunRequest;
 use serde_json::{Value, json};
 
 use super::{NodeEntry, Server, arg, arg_str, parse};
@@ -18,14 +16,6 @@ const PLACED: Duration = Duration::from_secs(120);
 
 /// Opens are one at a time, so two handles never start two jobs for one actor.
 static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-/// Client requests the coordinator relays to an actor's node.
-pub(super) fn relayed(method: &str) -> bool {
-    matches!(
-        method,
-        "actor_call" | "actor_stop" | "actor_flush" | "actor_detach"
-    )
-}
 
 impl Server {
     /// `actor_open`: the actor's job (started now if none runs) and its node's address.
@@ -59,11 +49,7 @@ impl Server {
                 && let Some(addr) = &n.addr
             {
                 // The node takes the client with this one-time ticket (`check_ticket`).
-                let ticket = fg_auth::random_hex(24)?;
-                self.tickets.lock().unwrap().insert(
-                    ticket.clone(),
-                    (project.to_string(), Instant::now() + super::TICKET_TTL),
-                );
+                let ticket = self.ticket(project, addr)?;
                 return Ok(json!({"job": job, "addr": addr, "ticket": ticket}));
             }
             if Instant::now() > until {
@@ -88,78 +74,5 @@ impl Server {
     fn home_of(&self, job: &str) -> Option<Arc<NodeEntry>> {
         let home = self.jobs.lock().unwrap().get(job)?.home.clone()?;
         self.nodes.lock().unwrap().get(&home).cloned()
-    }
-
-    /// Relay a client's actor request to the actor's node. It is sent before the next
-    /// request of the connection is read, so calls keep their order. Returns the
-    /// `(actor, handle)` a call came from: its handle detaches when the client goes.
-    pub(super) async fn relay_actor(
-        &self,
-        client: &Arc<Peer>,
-        project: &str,
-        frame: &Frame,
-    ) -> Option<(String, String)> {
-        let Message::Request { seq, method, args } = &frame.message else {
-            return None;
-        };
-        let handle = args["handle"].as_str().unwrap_or_default();
-        let driver = (method == "actor_call").then(|| {
-            (
-                args["name"].as_str().unwrap_or_default().to_string(),
-                handle.to_string(),
-            )
-        });
-        let name = args["name"].as_str().unwrap_or_default();
-        let node = self
-            .actor_job(project, name)
-            .and_then(|job| self.home_of(&job));
-        let Some(node) = node else {
-            let gone = Error::NotFound(format!("actor {name:?} is not running"));
-            let _ = client.reply(*seq, Err(gone)).await;
-            return driver;
-        };
-        let mut args = args.clone();
-        args["project"] = json!(project);
-        let out = Frame {
-            message: Message::Request {
-                seq: node.peer.seq(),
-                method: method.clone(),
-                args,
-            },
-            body: frame.body.clone(),
-        };
-        let (client, seq) = (client.clone(), *seq);
-        match node.peer.request_stream(out).await {
-            Ok(mut replies) => {
-                tokio::spawn(async move {
-                    let r = replies.next().await.and_then(|f| match f.message {
-                        Message::Reply { value, .. } => Ok((value, f.body)),
-                        other => Err(Error::Protocol(format!("unexpected {}", other.name()))),
-                    });
-                    let _ = client.reply_frame(seq, r).await;
-                });
-            }
-            Err(e) => {
-                let _ = client.reply(seq, Err(e)).await;
-            }
-        }
-        driver
-    }
-
-    /// A client whose calls were relayed went away: its handles detach.
-    pub(super) async fn detach_relayed(&self, project: &str, handles: Vec<(String, String)>) {
-        for (name, handle) in handles {
-            let node = self
-                .actor_job(project, &name)
-                .and_then(|j| self.home_of(&j));
-            if let Some(node) = node {
-                let detach = Message::Request {
-                    seq: 0,
-                    method: "actor_detach".into(),
-                    args: json!({"project": project, "name": name, "handle": handle}),
-                };
-                let _ = node.peer.send_message(detach).await;
-            }
-        }
     }
 }

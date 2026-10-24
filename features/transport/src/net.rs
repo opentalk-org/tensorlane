@@ -5,9 +5,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use arrow_buffer::Buffer;
 use fg_core::{Error, Result};
-use fg_protocol::Message;
+use fg_protocol::{BodyKind, Message, decode_raw, encode_raw};
 use rustls::{ClientConfig, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -70,13 +72,8 @@ fn with_transports(mut m: Message, list: Vec<String>) -> Message {
     m
 }
 
-/// Dial `addr`, introduce this process with `hello` and settle the transport. Returns the
-/// connection and the peer's `Hello`.
-pub async fn dial(
-    addr: &Address,
-    hello: Message,
-    tls: Option<Arc<ClientConfig>>,
-) -> Result<(Conn, Message)> {
+/// The transports this process offers a peer at `addr`.
+fn offered(addr: &Address) -> Result<Vec<String>> {
     let offered: Vec<String> = crate::conn::supported()
         .into_iter()
         .filter(|k| match addr {
@@ -90,50 +87,152 @@ pub async fn dial(
             "no transport allowed for {addr} (FG_TRANSPORTS)"
         )));
     }
-    let hello = with_transports(hello, offered);
-    let mut conn = match addr {
+    Ok(offered)
+}
+
+/// Dial `addr`, introduce this process with `hello` and settle the transport. Returns the
+/// connection and the peer's `Hello`.
+pub async fn dial(
+    addr: &Address,
+    hello: Message,
+    tls: Option<Arc<ClientConfig>>,
+) -> Result<(Conn, Message)> {
+    let offered = offered(addr)?;
+    let stream = match addr {
         Address::Unix(path) => {
             let s = UnixStream::connect(path)
                 .await
                 .map_err(|e| Error::Protocol(format!("connecting to {}: {e}", addr)))?;
-            Conn::over_stream(s, TransportKind::Unix)
+            Box::new(s) as Stream
         }
-        Address::Tcp { host, port } => {
+        Address::Tcp { host, .. } => {
             let tls = tls.ok_or_else(|| {
                 Error::Protocol(format!("{addr} needs TLS: no cluster certificate known"))
             })?;
-            let tcp = tokio::time::timeout(DEAD_PEER, TcpStream::connect((host.as_str(), *port)))
-                .await
-                .map_err(|_| {
-                    Error::Protocol(format!("connecting to {addr}: no answer in {DEAD_PEER:?}"))
-                })?
-                .map_err(|e| Error::Protocol(format!("connecting to {addr}: {e}")))?;
-            tcp.set_nodelay(true)?;
-            watch(&tcp)?;
-            let stream = TlsConnector::from(tls)
-                .connect(crate::tls::server_name(host)?, tcp)
-                .await
-                .map_err(|e| Error::Protocol(format!("TLS with {addr}: {e}")))?;
-            Conn::over_stream(stream, TransportKind::Tcp)
+            let tcp = connect_tcp(addr).await?;
+            secure(tcp, host, tls, addr).await?
         }
     };
-    conn.tx.send_message(hello).await?;
-    let reply = conn
-        .rx
-        .recv()
+    introduce(stream, addr, with_transports(hello, offered)).await
+}
+
+/// Dial `to` through the relay at `relay` (the coordinator), which passes the bytes of the
+/// connection to `to` once it accepts `relay_hello`. TLS with `to` runs inside the relayed
+/// bytes, so the relay reads none of them.
+pub async fn dial_through(
+    relay: &Address,
+    relay_hello: Message,
+    to: &Address,
+    hello: Message,
+    tls: Arc<ClientConfig>,
+) -> Result<(Conn, Message)> {
+    let Address::Tcp { host, .. } = to else {
+        return Err(Error::Protocol(format!(
+            "{to} is not reached through a relay"
+        )));
+    };
+    let mut stream = match relay {
+        Address::Unix(path) => Box::new(
+            UnixStream::connect(path)
+                .await
+                .map_err(|e| Error::Protocol(format!("connecting to {relay}: {e}")))?,
+        ) as Stream,
+        Address::Tcp { host, .. } => {
+            secure(connect_tcp(relay).await?, host, tls.clone(), relay).await?
+        }
+    };
+    let relay_hello = with_transports(relay_hello, offered(relay)?);
+    write_message(&mut stream, &relay_hello).await?;
+    match read_message(&mut stream).await? {
+        Some(Message::Error { kind, message, .. }) => {
+            return Err(Error::from_wire(&kind, &message));
+        }
+        Some(Message::Hello { .. }) => {}
+        Some(other) => {
+            return Err(Error::Protocol(format!(
+                "relay {relay} answered {}",
+                other.name()
+            )));
+        }
+        None => return Err(Error::Protocol(format!("{relay} closed during Hello"))),
+    }
+    let stream = secure(stream, host, tls, to).await?;
+    introduce(stream, to, with_transports(hello, offered(to)?)).await
+}
+
+async fn connect_tcp(addr: &Address) -> Result<TcpStream> {
+    let Address::Tcp { host, port } = addr else {
+        return Err(Error::Protocol(format!("{addr} is not a TCP address")));
+    };
+    let tcp = tokio::time::timeout(DEAD_PEER, TcpStream::connect((host.as_str(), *port)))
+        .await
+        .map_err(|_| Error::Protocol(format!("connecting to {addr}: no answer in {DEAD_PEER:?}")))?
+        .map_err(|e| Error::Protocol(format!("connecting to {addr}: {e}")))?;
+    tcp.set_nodelay(true)?;
+    watch(&tcp)?;
+    Ok(tcp)
+}
+
+async fn secure<S>(s: S, host: &str, tls: Arc<ClientConfig>, addr: &Address) -> Result<Stream>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    let stream = TlsConnector::from(tls)
+        .connect(crate::tls::server_name(host)?, s)
+        .await
+        .map_err(|e| Error::Protocol(format!("TLS with {addr}: {e}")))?;
+    Ok(Box::new(stream))
+}
+
+/// Send `hello` on a fresh stream and settle the transport the peer chose.
+async fn introduce(mut stream: Stream, addr: &Address, hello: Message) -> Result<(Conn, Message)> {
+    write_message(&mut stream, &hello).await?;
+    let reply = read_message(&mut stream)
         .await?
         .ok_or_else(|| Error::Protocol(format!("{addr} closed during Hello")))?;
-    if let Message::Error { kind, message, .. } = &reply.message {
+    if let Message::Error { kind, message, .. } = &reply {
         return Err(Error::from_wire(kind, message));
     }
-    let (chosen, _) = hello_parts(&reply.message)?;
+    let (chosen, _) = hello_parts(&reply)?;
     let kind = chosen
         .first()
         .and_then(|s| TransportKind::parse(s))
         .ok_or_else(|| Error::Protocol("peer chose no transport".into()))?;
-    conn.settle(kind);
     tracing::debug!(%addr, transport = kind.as_str(), "FGP connection");
-    Ok((conn, reply.message))
+    Ok((Conn::over_stream(stream, kind), reply))
+}
+
+/// A connection's bytes before its transport is settled.
+type Stream = Box<dyn ByteStream>;
+
+trait ByteStream: AsyncRead + AsyncWrite + Send + Unpin {}
+
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ByteStream for T {}
+
+/// The largest `Hello` read: it arrives before the peer is checked.
+const HELLO_MAX: usize = 1 << 20;
+
+/// One message without a body, read byte-exact so nothing after it is consumed.
+async fn read_message(s: &mut Stream) -> Result<Option<Message>> {
+    let mut len = [0u8; 4];
+    match s.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_le_bytes(len) as usize;
+    if len > HELLO_MAX {
+        return Err(Error::Protocol(format!("a {len}-byte Hello")));
+    }
+    let mut bytes = vec![0; len];
+    s.read_exact(&mut bytes).await?;
+    Ok(Some(decode_raw(Buffer::from_vec(bytes))?.message))
+}
+
+async fn write_message(s: &mut Stream, m: &Message) -> Result<()> {
+    s.write_all(&encode_raw(m, BodyKind::None, &[])?).await?;
+    s.flush().await?;
+    Ok(())
 }
 
 /// A listening socket.
@@ -223,7 +322,8 @@ enum Pending {
 
 /// An accepted connection whose peer sent its `Hello` and has not been answered yet.
 pub struct Incoming {
-    conn: Conn,
+    stream: Stream,
+    remote: Remote,
     peer: Message,
     reply: Message,
     chosen: TransportKind,
@@ -236,35 +336,53 @@ impl Incoming {
     }
 
     pub fn remote(&self) -> &Remote {
-        &self.conn.remote
+        &self.remote
     }
 
     /// Answer with this process's `Hello` and settle the transport. Returns the connection
     /// and the peer's `Hello`.
     pub async fn accept(mut self) -> Result<(Conn, Message)> {
-        self.conn.tx.send_message(self.reply).await?;
-        self.conn.settle(self.chosen);
+        write_message(&mut self.stream, &self.reply).await?;
+        let mut conn = Conn::over_stream(self.stream, self.chosen);
+        conn.remote = self.remote;
         tracing::debug!(transport = self.chosen.as_str(), "FGP connection accepted");
-        Ok((self.conn, self.peer))
+        Ok((conn, self.peer))
     }
 
     /// Answer with `e` alone and close: the peer learns nothing about this process.
-    pub async fn refuse(self, e: Error) {
-        let _ = self
-            .conn
-            .tx
-            .send_message(Message::Error {
-                seq: 0,
-                kind: e.kind().into(),
-                message: e.text(),
-            })
-            .await;
+    pub async fn refuse(mut self, e: Error) {
+        let refusal = Message::Error {
+            seq: 0,
+            kind: e.kind().into(),
+            message: e.text(),
+        };
+        let _ = write_message(&mut self.stream, &refusal).await;
+    }
+
+    /// Relay the connection to `to`: once `to` answers TCP, this process's `Hello` goes back
+    /// and every later byte passes unread both ways until either side closes.
+    pub async fn pass_through(mut self, to: &Address) -> Result<()> {
+        let mut node = match connect_tcp(to).await {
+            Ok(s) => s,
+            Err(e) => {
+                let text = e.to_string();
+                self.refuse(e).await;
+                return Err(Error::Protocol(text));
+            }
+        };
+        write_message(&mut self.stream, &self.reply).await?;
+        tokio::io::copy_bidirectional(&mut self.stream, &mut node).await?;
+        Ok(())
     }
 }
 
 async fn handshake(p: Pending, hello: Message) -> Result<Incoming> {
-    let mut conn = match p {
-        Pending::Unix(s) => Conn::over_stream(s, TransportKind::Unix),
+    let (mut stream, kind, remote) = match p {
+        Pending::Unix(s) => (
+            Box::new(s) as Stream,
+            TransportKind::Unix,
+            Remote::default(),
+        ),
         Pending::Tcp(s, acc) => {
             s.set_nodelay(true)?;
             watch(&s)?;
@@ -279,20 +397,20 @@ async fn handshake(p: Pending, hello: Message) -> Result<Incoming> {
                 .peer_certificates()
                 .and_then(|c| c.first())
                 .map(|c| c.to_vec());
-            let mut c = Conn::over_stream(tls, TransportKind::Tcp);
-            c.remote = Remote { addr, cert };
-            c
+            (
+                Box::new(tls) as Stream,
+                TransportKind::Tcp,
+                Remote { addr, cert },
+            )
         }
     };
-    let first = conn
-        .rx
-        .recv()
+    let first = read_message(&mut stream)
         .await?
         .ok_or_else(|| Error::Protocol("closed before Hello".into()))?;
-    let (offered, peer_host) = hello_parts(&first.message)?;
+    let (offered, peer_host) = hello_parts(&first)?;
     let (_, our_host) = hello_parts(&hello)?;
     let ours = crate::conn::supported();
-    let chosen = if conn.kind == TransportKind::Tcp {
+    let chosen = if kind == TransportKind::Tcp {
         TransportKind::Tcp
     } else if peer_host == our_host
         && ours.contains(&TransportKind::Shm)
@@ -308,8 +426,9 @@ async fn handshake(p: Pending, hello: Message) -> Result<Incoming> {
         )));
     }
     Ok(Incoming {
-        conn,
-        peer: first.message,
+        stream,
+        remote,
+        peer: first,
         reply: with_transports(hello, vec![chosen.as_str().to_string()]),
         chosen,
     })

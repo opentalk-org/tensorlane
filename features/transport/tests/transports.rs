@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use fg_protocol::{Frame, Message, Resources};
 use fg_transport::tls::{Authority, ClientAuth, client_config, local_names, server_config};
-use fg_transport::{Address, Listener, Peer, TransportKind, dial};
+use fg_transport::{Address, Listener, Peer, TransportKind, dial, dial_through};
 
 fn hello(role: &str, host: &str) -> Message {
     Message::Hello {
@@ -121,6 +121,78 @@ async fn tcp_uses_tls_and_refuses_plaintext() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn a_relay_passes_a_tls_session_through_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca = Authority::load_or_create(dir.path()).unwrap();
+    let id = ca.issue("server", &local_names(&[])).unwrap();
+    let config = server_config(&id, ClientAuth::None).unwrap();
+    let node = Listener::tcp("127.0.0.1:0", config.clone()).await.unwrap();
+    let to = node.address("127.0.0.1").unwrap();
+    echo(node, "node");
+    let relay = Listener::tcp("127.0.0.1:0", config).await.unwrap();
+    let relay_addr = relay.address("127.0.0.1").unwrap();
+    // A port nothing listens on.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Address::Tcp {
+            host: "127.0.0.1".into(),
+            port: l.local_addr().unwrap().port(),
+        }
+    };
+    let (target, gone) = (to.clone(), closed.clone());
+    relay.serve(hello("relay", "coord"), move |incoming| {
+        let to = match incoming.hello() {
+            Message::Hello { token, .. } if token.as_deref() == Some("gone") => gone.clone(),
+            _ => target.clone(),
+        };
+        async move {
+            let _ = incoming.pass_through(&to).await;
+        }
+    });
+    let tls = client_config(&ca.cert_pem, None).unwrap();
+    let (conn, node_hello) = dial_through(
+        &relay_addr,
+        hello("relay", "client"),
+        &to,
+        hello("client", "client"),
+        tls.clone(),
+    )
+    .await
+    .unwrap();
+    let Message::Hello { role, .. } = &node_hello else {
+        panic!()
+    };
+    assert_eq!(
+        role, "server",
+        "the Hello comes from the node, not the relay"
+    );
+    let (peer, _incoming) = Peer::start(conn, node_hello);
+    let reply = peer
+        .call_frame("echo", serde_json::Value::Null, Some(batch(100_000)))
+        .await
+        .unwrap();
+    assert_eq!(reply.body.unwrap(), batch(100_000));
+
+    // A node the relay cannot reach: the relay's error comes back.
+    let mut relay_hello = hello("relay", "client");
+    if let Message::Hello { token, .. } = &mut relay_hello {
+        *token = Some("gone".into());
+    }
+    let Err(err) = dial_through(
+        &relay_addr,
+        relay_hello,
+        &closed,
+        hello("client", "client"),
+        tls,
+    )
+    .await
+    else {
+        panic!("a relay that cannot reach its node answers with an error")
+    };
+    assert!(err.to_string().contains("connecting to"), "{err}");
 }
 
 #[tokio::test]

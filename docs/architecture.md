@@ -44,7 +44,8 @@ and writes a table or a column of one. The shape of a Python node comes from its
 
 Every box is a process that speaks FGP, the fieldgraph protocol (section 6). The
 coordinator handles control only and never sees row data: a client's queries, uploads and
-downloads go to a node runtime the coordinator picks.
+downloads go to a node runtime the coordinator picks. A client that cannot reach that node
+connects through the coordinator's relay, which passes the encrypted bytes on unread.
 
 ```
 ┌──────────────┐  plans, status, data_node   ┌──────────────┐
@@ -582,7 +583,7 @@ rank at once and returns rank 0's reply on the same connection. The call log com
 behind the calls.
 
 ```
-┌───────────────────────────┐   Call: method, args (blobs as hashes)  ┌──────────────────────────┐
+┌───────────────────────────┐ actor_call: method, args (blob hashes)  ┌──────────────────────────┐
 │ client (Python)           ├────────────────────────────────────────>│ node A (rank 0's node)   │
 │ f = t.forward_backward(b) │<────────────────────────────────────────┤ calls run in order,      │
 │ f.result()                │   Reply: rank 0's return value          │ one at a time            │
@@ -590,7 +591,7 @@ behind the calls.
 │ log rows commit           │                                            │ Rows   │ Rows   │ Rows
 └─────────────┬─────────────┘                                            │(1 call)│(1 call)│(1 call)
               ┆ only when node A is unreachable:                         v        v        v
-              ┆ the coordinator relays Call and Reply                 ┌────────┐┌────────┐┌────────┐
+              ┆ the same connection, through the coordinator's relay  ┌────────┐┌────────┐┌────────┐
               v                                                       │ rank 0 ││ rank 1 ││ ...    │
 ┌───────────────────────────┐                                         │ Yield  ││ Yield  ││        │
 │ coordinator               │                                         │ = Reply││ dropped││        │
@@ -609,7 +610,7 @@ node A over the node-to-node TCP connection, like the stream of any remote call.
 done when every rank ran it, and only rank 0's `Yield` becomes the `Reply`.
 
 ```
-┌────────┐  Call / Reply  ┌──────────────────────────────┐ Read / Rows ┌──────────────────────────────┐
+┌────────┐actor_call/Reply┌──────────────────────────────┐ Read / Rows ┌──────────────────────────────┐
 │ client ├───────────────>│ node A                       ├────────────>│ node B                       │
 │        │<───────────────┤ ranks 0–3, one per GPU       │   (TCP,     │ ranks 4–7, one per GPU       │
 └────────┘                │ rank 0 replies               │    TLS)     │ Yields dropped               │

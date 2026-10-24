@@ -17,7 +17,7 @@ use fg_protocol::{
 };
 use fg_store::{CredentialSource, Credentials, StoreOptions};
 use fg_transport::tls::{Authority, ClientAuth, Identity, cert_der, local_names, server_config};
-use fg_transport::{Incoming, Listener, Peer, Remote};
+use fg_transport::{Address, Incoming, Listener, Peer, Remote};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -363,10 +363,18 @@ pub struct Server {
     /// rejoin before they are leased again.
     rejoin_until: std::time::Instant,
     clock: std::sync::OnceLock<Arc<LeaseClock>>,
-    /// Data tickets handed to clients (`data_node`): ticket → project and when it expires.
-    tickets: Mutex<HashMap<String, (String, std::time::Instant)>>,
+    /// Data tickets handed to clients (`data_node`, `actor_open`).
+    tickets: Mutex<HashMap<String, Ticket>>,
     /// Picks the node runtime of the next client's data connection, in turn.
     next_data_node: AtomicU64,
+}
+
+/// A client's one-time pass to a node runtime's data port.
+struct Ticket {
+    project: String,
+    /// The data port of the node it is for: a relayed connection goes only there.
+    node: String,
+    until: std::time::Instant,
 }
 
 fn overlap(a: &PartitionRange, b: &PartitionRange) -> bool {
@@ -439,17 +447,38 @@ pub fn batch_bytes(body: Option<&RecordBatch>) -> Result<Vec<u8>> {
     Ok(col.value(0).to_vec())
 }
 
-/// A client's data connection: the node runtime the coordinator at `coord` picks for
-/// `project` (`data_node`), dialed with the cluster CA and the one-time ticket it handed out.
-/// Queries, uploads and blob downloads go over it, never through the coordinator.
-pub async fn data_peer(coord: &Peer, ca_pem: &str, project: &str) -> Result<Arc<Peer>> {
-    let v = coord.call("data_node", json!({})).await?;
-    let addr = v["addr"]
-        .as_str()
-        .ok_or_else(|| Error::Protocol("data_node without an address".into()))?;
-    let hello = Message::Hello {
+/// How long a client tries a node runtime's data port before it goes through the
+/// coordinator's relay.
+const DIRECT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A client's data connection: the node runtime the coordinator at `coord` (dialed at
+/// `coord_addr`) picks for `project` (`data_node`).
+pub async fn data_peer(
+    coord: &Peer,
+    coord_addr: &Address,
+    ca_pem: &str,
+    project: &str,
+) -> Result<Arc<Peer>> {
+    node_peer(coord, coord_addr, ca_pem, project, "data_node", json!({})).await
+}
+
+/// A client's connection to the node runtime the coordinator names when asked `method`
+/// (`data_node`, `actor_open`), with the cluster CA and the one-time ticket it hands out.
+/// Queries, uploads, blob downloads and actor calls go over it. It dials the node directly;
+/// a client the node does not answer goes through the coordinator's relay, which passes the
+/// connection's bytes on without reading them.
+pub async fn node_peer(
+    coord: &Peer,
+    coord_addr: &Address,
+    ca_pem: &str,
+    project: &str,
+    method: &str,
+    args: Value,
+) -> Result<Arc<Peer>> {
+    let tls = fg_transport::tls::client_config(ca_pem, None)?;
+    let hello = |role: &str, grant: &Value| Message::Hello {
         process: std::process::id().to_string(),
-        role: "client".into(),
+        role: role.into(),
         project: project.to_string(),
         worker: None,
         ops: vec![],
@@ -459,12 +488,37 @@ pub async fn data_peer(coord: &Peer, ca_pem: &str, project: &str) -> Result<Arc<
         host: fg_transport::tls::hostname().unwrap_or_default(),
         labels: vec![],
         listen: None,
-        token: v["ticket"].as_str().map(str::to_string),
+        token: grant["ticket"].as_str().map(str::to_string),
         code: Default::default(),
     };
-    let tls = fg_transport::tls::client_config(ca_pem, None)?;
-    let (conn, h) =
-        fg_transport::dial(&fg_transport::Address::parse(addr)?, hello, Some(tls)).await?;
+    let node = |grant: &Value| {
+        grant["addr"]
+            .as_str()
+            .ok_or_else(|| Error::Protocol(format!("{method} without an address")))
+            .and_then(Address::parse)
+    };
+    let grant = coord.call(method, args.clone()).await?;
+    let addr = node(&grant)?;
+    let direct = fg_transport::dial(&addr, hello("client", &grant), Some(tls.clone()));
+    match tokio::time::timeout(DIRECT, direct).await {
+        Ok(Ok((conn, h))) => return Ok(Peer::start(conn, h).0),
+        Ok(Err(e @ Error::PermissionDenied(_))) => return Err(e),
+        Ok(Err(e)) => tracing::info!(%addr, "relaying through the coordinator: {e}"),
+        Err(_) => {
+            tracing::info!(%addr, "relaying through the coordinator: no answer in {DIRECT:?}")
+        }
+    }
+    // The direct attempt may have spent the ticket.
+    let grant = coord.call(method, args).await?;
+    let addr = node(&grant)?;
+    let (conn, h) = fg_transport::dial_through(
+        coord_addr,
+        hello("relay", &grant),
+        &addr,
+        hello("client", &grant),
+        tls,
+    )
+    .await?;
     Ok(Peer::start(conn, h).0)
 }
 
@@ -821,6 +875,10 @@ impl Server {
             return;
         };
         let (role, project) = (role.clone(), project.clone());
+        if role == "relay" {
+            let ticket = token.clone().unwrap_or_default();
+            return self.relay(incoming, &project, &ticket).await;
+        }
         let auth = self.authenticate(incoming.remote(), &role, &project, token.as_deref());
         let access = match auth {
             Ok(a) => a,
@@ -834,7 +892,6 @@ impl Server {
         };
         let (peer, mut incoming) = Peer::start(conn, hello);
         let mut node_id = None;
-        let mut relayed = Vec::new();
         while let Some(frame) = incoming.recv().await {
             if let Message::Fetch {
                 seq,
@@ -860,10 +917,6 @@ impl Server {
                 continue;
             };
             let (seq, method) = (*seq, method.clone());
-            if role == "client" && actors::relayed(&method) {
-                relayed.extend(self.relay_actor(&peer, &project, &frame).await);
-                continue;
-            }
             let me = self.clone();
             let peer2 = peer.clone();
             if role == "node" && method == "join" {
@@ -897,9 +950,45 @@ impl Server {
         if let Some(id) = node_id {
             self.node_left(&id).await;
         }
-        relayed.sort();
-        relayed.dedup();
-        self.detach_relayed(&project, relayed).await;
+    }
+
+    /// A client that cannot reach a node runtime's data port reaches it through here: the
+    /// connection goes to the node its data ticket is for, and its bytes, encrypted end to
+    /// end with the node, pass both ways unread. The node checks the ticket as usual.
+    async fn relay(&self, incoming: Incoming, project: &str, ticket: &str) {
+        let node = self
+            .tickets
+            .lock()
+            .unwrap()
+            .get(ticket)
+            .filter(|t| t.project == project && t.until > std::time::Instant::now())
+            .map(|t| t.node.clone());
+        let Some(node) = node else {
+            let e = Error::PermissionDenied("unknown or expired data ticket".into());
+            return incoming.refuse(e).await;
+        };
+        let to = match Address::parse(&node) {
+            Ok(a) => a,
+            Err(e) => return incoming.refuse(e).await,
+        };
+        tracing::info!(%project, %to, "relaying a client's data connection");
+        if let Err(e) = incoming.pass_through(&to).await {
+            tracing::debug!(%to, "relayed connection ended: {e}");
+        }
+    }
+
+    /// A one-time ticket for a client of `project` to the node runtime at `node`.
+    fn ticket(&self, project: &str, node: &str) -> Result<String> {
+        let ticket = fg_auth::random_hex(24)?;
+        self.tickets.lock().unwrap().insert(
+            ticket.clone(),
+            Ticket {
+                project: project.to_string(),
+                node: node.to_string(),
+                until: std::time::Instant::now() + TICKET_TTL,
+            },
+        );
+        Ok(ticket)
     }
 
     // ── nodes ───────────────────────────────────────────────────────────────
@@ -2154,8 +2243,8 @@ impl Server {
                 let ticket = arg_str(args, "ticket")?;
                 let project = {
                     let mut tickets = self.tickets.lock().unwrap();
-                    tickets.retain(|_, (_, until)| *until > std::time::Instant::now());
-                    tickets.remove(ticket).map(|(p, _)| p)
+                    tickets.retain(|_, t| t.until > std::time::Instant::now());
+                    tickets.remove(ticket).map(|t| t.project)
                 }
                 .ok_or_else(|| Error::PermissionDenied("unknown or expired data ticket".into()))?;
                 access.check(&project)?;
@@ -2338,12 +2427,8 @@ impl Server {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
         let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
-        let ticket = fg_auth::random_hex(24)?;
-        self.tickets.lock().unwrap().insert(
-            ticket.clone(),
-            (project.to_string(), std::time::Instant::now() + TICKET_TTL),
-        );
-        Ok(json!({"addr": n.addr, "ticket": ticket}))
+        let addr = n.addr.as_deref().unwrap_or_default();
+        Ok(json!({"addr": addr, "ticket": self.ticket(project, addr)?}))
     }
 
     async fn submit(

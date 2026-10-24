@@ -223,7 +223,8 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
         return Ok(stream.try_collect().await?);
     };
     let coord = cluster_client(&address, None).await?;
-    let peer = fg_jobs::data_peer(&coord, &cluster_ca()?, &project_name(None)?).await?;
+    let addr = fg_transport::Address::parse(&address)?;
+    let peer = fg_jobs::data_peer(&coord, &addr, &cluster_ca()?, &project_name(None)?).await?;
     let msg = fg_protocol::Message::Request {
         seq: peer.seq(),
         method: "sql".into(),

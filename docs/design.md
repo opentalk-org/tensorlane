@@ -565,7 +565,7 @@ every rank, in the same order. Each rank takes its share of the arguments
 is the reply. A rank that dies restarts the whole group (section 3.5).
 
 **Execute first, log behind.**
-- The client sends `Call` to the node holding rank 0, whose address the coordinator gives
+- The client sends `Request actor_call` to the node holding rank 0, whose address the coordinator gives
   when the actor starts, with a one-time data ticket for the client's project (as for the
   client's data connection, section 6). The connection is TLS, and the project boundary
   holds as for every message.
@@ -573,9 +573,9 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   node), and rank 0's reply returns as `Reply` on the same connection. Only a reply of the
   `resume=` type, or one holding files (which the client reads from the store), waits for a
   commit.
-- A client that cannot reach the node (another network, hosted training) sends `Call` and
-  receives `Reply` through the coordinator, which relays them; large arguments and replies
-  travel as blobs through the store on both paths.
+- A client that cannot reach the node (another network, hosted training) opens the same
+  connection through the coordinator's relay (section 6, "Client data"); large arguments
+  and replies travel as blobs through the store on both paths.
 - The node appends each call with its reply to the log and commits it with its other
   outputs (section 7: every ~10 s or 64 MB).
 - A method call returns its Future at once, and the node runs calls one at a time in order.
@@ -771,7 +771,7 @@ are per job and per call, not per row.
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
 | `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
 | `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes and `logging` output during a call; in a process worker (not in test mode) also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
-| `Request` `actor_call` / `Reply` | client ↔ node, or relayed by the coordinator | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
+| `Request` `actor_call` / `Reply` | client ↔ node, directly or through the coordinator's relay | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
 | `Request` `sql` / `SqlRows` | client ↔ node | a query / its result batches; the client acks each batch (`Ack`), and the node sends at most 8 unacked |
 | `Commit` / `Ack` | node → storage/coordinator | durable commit of outputs + read positions |
 | `Lease` / `Heartbeat` / `Cancel` | coordinator ↔ node ↔ worker | liveness and ownership |
@@ -806,7 +806,11 @@ least-loaded remote one. Only the op's input columns travel.
 
 **Client data.** `p.sql`, `fg sql`, uploads and `p.get` of files and values run on a node
 runtime the coordinator picks for the client, which connects to it with a one-time
-ticket. Table and blob bytes never pass through the coordinator.
+ticket. A client the node does not answer within 3 s connects through the coordinator's
+relay instead: a `Hello` with role `relay` and the same ticket, after which the coordinator
+connects to the node the ticket is for and passes the bytes both ways. TLS runs end to end
+between client and node inside them, so the coordinator reads none of them and never opens
+the store. A client that reaches the node never uses the relay.
 
 **Failure.** A dropped connection is a dead peer. Unacknowledged batches are re-sent, and
 idempotent commits by row key absorb duplicates.

@@ -573,11 +573,6 @@ impl NodeHost {
 
     async fn handle_coordinator(self: Arc<Self>, frame: Frame) {
         let node = self;
-        if let Message::Request { method, .. } = &frame.message
-            && Self::is_actor_request(method)
-        {
-            return node.relay_actor_request(frame);
-        }
         {
             match frame.message {
                 Message::Lease {

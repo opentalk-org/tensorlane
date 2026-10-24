@@ -36,7 +36,7 @@ reaches a worker, and what the deployment modes do. The semantics are in
 - A job runs on one node runtime, its home node, unless it splits by partition
   ([partitions.md](partitions.md)). Batches for ops whose workers are placed on other
   machines go to that machine's node runtime, which relays them to its workers.
-- A client's data goes to a node runtime too, never through the coordinator: `p.sql`,
+- A client's data goes to a node runtime too: `p.sql`,
   `fg sql`, uploads (`p.table` and `append` with file values, the code bundle) and `p.get`
   of files and values. The client asks the coordinator for a data node (`data_node`: the
   project's ready nodes in turn, each with a one-time ticket good for 60 s; with none
@@ -46,6 +46,11 @@ reaches a worker, and what the deployment modes do. The semantics are in
   and catalog. Uploads wait in the node's disk cache until the client asks it to `settle`
   them, which it does before the table write or `p.run` that names them. The coordinator
   answers a client's `Fetch` with `PermissionDenied`.
+- A client the data node does not answer within 3 s (another network) dials the
+  coordinator with a `Hello` of role `relay` and a fresh ticket. The coordinator connects to
+  the node that ticket is for and copies bytes both ways (`Incoming::pass_through`); the
+  client's TLS session with the node runs inside them. Actor handles open their connection
+  the same way (`fg_jobs::node_peer`).
 - Edits of editable tables (`p.table` rows, `append`, `update`, `delete`) run on the data
   node in two phases, as a job's commits do. The node writes the rows as files (an
   uncommitted Lance transaction; an upsert also deletes the rows it replaces in the same

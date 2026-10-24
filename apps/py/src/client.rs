@@ -30,6 +30,8 @@ use crate::to_py;
 pub struct Client {
     rt: Arc<tokio::runtime::Runtime>,
     peer: Arc<Peer>,
+    /// Where the coordinator listens: a client that cannot reach a node relays through it.
+    address: Address,
     cache: PathBuf,
     project: String,
     ca_pem: String,
@@ -59,11 +61,14 @@ impl Client {
         if let Some(p) = data.as_ref().filter(|p| !p.is_closed()) {
             return Ok(p.clone());
         }
-        let (coord, ca, project) = (self.peer.clone(), self.ca_pem.clone(), self.project.clone());
         let p = py
             .detach(|| {
-                self.rt
-                    .block_on(async move { fg_jobs::data_peer(&coord, &ca, &project).await })
+                self.rt.block_on(fg_jobs::data_peer(
+                    &self.peer,
+                    &self.address,
+                    &self.ca_pem,
+                    &self.project,
+                ))
             })
             .map_err(to_py)?;
         *data = Some(p.clone());
@@ -160,6 +165,7 @@ impl Client {
         cache_dir: String,
     ) -> PyResult<Client> {
         let rt = new_tokio()?;
+        let address = Address::parse(&address).map_err(to_py)?;
         let hello = Message::Hello {
             process: std::process::id().to_string(),
             role: "client".into(),
@@ -179,7 +185,7 @@ impl Client {
             .detach(|| {
                 rt.block_on(async {
                     let tls = client_config(&ca_pem, None)?;
-                    let (conn, h) = dial(&Address::parse(&address)?, hello, Some(tls)).await?;
+                    let (conn, h) = dial(&address, hello, Some(tls)).await?;
                     Ok::<_, Error>(Peer::start(conn, h).0)
                 })
             })
@@ -187,6 +193,7 @@ impl Client {
         Ok(Client {
             rt,
             peer,
+            address,
             cache: PathBuf::from(cache_dir),
             project,
             ca_pem,
@@ -411,6 +418,7 @@ impl Client {
             serde_json::from_str(&request).map_err(|e| to_py(Error::protocol(e)))?;
         let route = Arc::new(Cluster {
             coord: self.peer.clone(),
+            address: self.address.clone(),
             project: self.project.clone(),
             ca_pem: self.ca_pem.clone(),
             rt: self.rt.handle().clone(),
@@ -487,21 +495,19 @@ impl RecordBatchReader for RemoteReader {
     }
 }
 
-/// An actor on a cluster: the client calls its node directly, or through the coordinator
-/// when the node does not answer it (another network).
+/// An actor on a cluster: the client calls its node over a data connection
+/// (`fg_jobs::node_peer`).
 struct Cluster {
     coord: Arc<Peer>,
+    address: Address,
     project: String,
     ca_pem: String,
     rt: tokio::runtime::Handle,
     name: String,
     request: Value,
-    /// The connection calls go over: the node's, or the coordinator's (relayed).
+    /// The data connection to the actor's node.
     path: tokio::sync::Mutex<Option<Arc<Peer>>>,
 }
-
-/// How long a handle tries its actor's node before it relays through the coordinator.
-const DIRECT: std::time::Duration = std::time::Duration::from_secs(3);
 
 impl Cluster {
     async fn peer(&self) -> fg_core::Result<Arc<Peer>> {
@@ -542,43 +548,15 @@ impl Cluster {
 impl Route for Cluster {
     fn open(&self) -> BoxFuture<'_, fg_core::Result<()>> {
         Box::pin(async move {
-            let v = self
-                .coord
-                .call(
-                    "actor_open",
-                    json!({"name": self.name, "request": self.request}),
-                )
-                .await?;
-            let addr = v["addr"].as_str().unwrap_or_default().to_string();
-            // The node takes the one-time ticket the coordinator gave for this project.
-            let hello = Message::Hello {
-                process: std::process::id().to_string(),
-                role: "client".into(),
-                project: self.project.clone(),
-                worker: None,
-                ops: vec![],
-                language: "python".into(),
-                resources: Resources::default(),
-                transports: vec![],
-                host: fg_transport::tls::hostname().unwrap_or_default(),
-                labels: vec![],
-                listen: None,
-                token: v["ticket"].as_str().map(str::to_string),
-                code: Default::default(),
-            };
-            let direct = async {
-                let tls = client_config(&self.ca_pem, None)?;
-                let (conn, h) = dial(&Address::parse(&addr)?, hello, Some(tls)).await?;
-                Ok::<_, Error>(Peer::start(conn, h).0)
-            };
-            let peer = match tokio::time::timeout(DIRECT, direct).await {
-                Ok(Ok(p)) => p,
-                Ok(Err(e)) if matches!(e, Error::PermissionDenied(_)) => return Err(e),
-                _ => {
-                    tracing::info!(actor = %self.name, %addr, "the actor's node does not answer; relaying through the coordinator");
-                    self.coord.clone()
-                }
-            };
+            let peer = fg_jobs::node_peer(
+                &self.coord,
+                &self.address,
+                &self.ca_pem,
+                &self.project,
+                "actor_open",
+                json!({"name": self.name, "request": self.request}),
+            )
+            .await?;
             *self.path.lock().await = Some(peer);
             Ok(())
         })

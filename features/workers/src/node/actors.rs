@@ -1,6 +1,6 @@
-//! Actor calls reaching this node (design §3.11): straight from a client over its data
-//! connection, or relayed by the coordinator. Each request goes to its actor before the next one
-//! of the connection is read, so calls run in the order they were sent.
+//! Actor calls reaching this node (design §3.11) over a client's data connection, direct or
+//! through the coordinator's relay. Each request goes to its actor before the next one of the
+//! connection is read, so calls run in the order they were sent.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -165,43 +165,5 @@ impl NodeHost {
                 let _ = tx.send(ActorMsg::Detach { handle }).await;
             }
         }
-    }
-
-    /// An actor request the coordinator relayed: queued for one task that takes them in
-    /// order, so the coordinator's other messages never wait behind an actor starting.
-    pub(super) fn relay_actor_request(self: &Arc<Self>, frame: Frame) {
-        static RELAYED: std::sync::OnceLock<mpsc::UnboundedSender<Frame>> =
-            std::sync::OnceLock::new();
-        let tx = RELAYED.get_or_init(|| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
-            let me = self.clone();
-            tokio::spawn(async move {
-                while let Some(f) = rx.recv().await {
-                    me.relayed_actor_request(f).await;
-                }
-            });
-            tx
-        });
-        let _ = tx.send(frame);
-    }
-
-    /// One relayed request; the reply goes back to the coordinator.
-    async fn relayed_actor_request(&self, frame: Frame) {
-        let Message::Request { seq, args, .. } = &frame.message else {
-            return;
-        };
-        let (seq, project) = (
-            *seq,
-            args["project"].as_str().unwrap_or_default().to_string(),
-        );
-        let answer = self.actor_request(&project, &frame).await;
-        if seq == 0 {
-            return;
-        }
-        let coord = self.coord.current();
-        tokio::spawn(async move {
-            let r = answer.await;
-            let _ = coord.reply_frame(seq, r).await;
-        });
     }
 }

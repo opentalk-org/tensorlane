@@ -167,8 +167,9 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 - **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
   the next number in one sequence. It stores nothing per row. It is control only, plus one
-  relay: actor calls of clients that cannot reach the actor's node. Table data never goes
-  through it.
+  relay: the data connection (queries, uploads, blobs, actor calls) of a client that cannot
+  reach a node runtime. It passes that connection's bytes on, TLS-encrypted end to end with
+  the node, without reading them or opening the store.
 - **Node runtime** (`apps/fg node`; `features/execution`, `cache`, `batching`,
   `streaming`, `workers`, `transport`): runs each node as a pipeline of bounded queues,
   starts workers in the machine's deployment mode, commits outputs, cache entries and read

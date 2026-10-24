@@ -15,5 +15,5 @@ pub use diagram::diagram;
 pub use host::ProjectHost;
 pub use server::{
     DEFAULT_WORKER, Server, ServerOptions, batch_bytes, byte_range, bytes_batch, data_peer,
-    identity_from, parse_memory, policy_rejects, worker_specs,
+    identity_from, node_peer, parse_memory, policy_rejects, worker_specs,
 };
