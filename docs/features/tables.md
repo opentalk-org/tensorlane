@@ -11,8 +11,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   rows (read only when some rows have no new cell), and NULL for deleted rows; one Lance
   `DataReplacement` swaps the files in, or, for a column's first cells, one `Merge` adds the
   column with its files. Nothing is joined. Rows never move, so a table
-  read with its columns is a sequential scan, and recomputing a column writes one new copy
-  of it in each fragment it touches.
+  read with its columns is a sequential scan, and recomputing a column writes new files for
+  the column and its cell keys (`__fg_key_c`) in each fragment it touches.
 - A fragment holds at most 65 536 rows, so a commit of a few cells rewrites one small file.
 - An edit of an editable table's row (`t.update`) writes its columns the same way. A
   `t.delete` marks the row deleted in its fragment.
