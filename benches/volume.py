@@ -3,9 +3,9 @@ op, a 1→N op, a row-local view and a `by=` dedup over 64 keys, on 3 local node
 (`--memory 4GB`, the default commit interval). Reports each process's peak RSS (anonymous
 and file-backed), partition leases, catalog size and an all-hit rerun on fresh nodes.
 
-    uv run --project python python benches/volume.py N [first]
+    uv run --project python python benches/volume.py N [first] [NODES]
 
-`first` stops after the first run. `FG_BENCH_PRELOAD=<lib>` preloads an allocator into
+`first` stops after the first run; NODES (default 3) node runtimes run it. `FG_BENCH_PRELOAD=<lib>` preloads an allocator into
 `fg server` and `fg node` (the allocator comparison in README.md).
 """
 
@@ -111,7 +111,7 @@ def show(label: str, took: float, peaks: dict) -> None:
         )
 
 
-def main(n: int, first_only: bool) -> None:
+def main(n: int, first_only: bool, hosts: list[str]) -> None:
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-volume-"))
     (tmp / "ops_volume.py").write_text(textwrap.dedent(OPS))
     sys.path.insert(0, str(tmp))
@@ -121,11 +121,11 @@ def main(n: int, first_only: bool) -> None:
     if preload:
         start = Cluster._start
         Cluster._start = lambda self, argv, env: start(self, argv, {**env, "LD_PRELOAD": preload})
-    print(f"machine: {hardware()}; {n} rows, 3 node runtimes; preload {preload or 'none'}")
+    print(f"machine: {hardware()}; {n} rows, {len(hosts)} node runtimes; preload {preload or 'none'}")
     c = Cluster(tmp / "c")
     c.base.pop("FG_COMMIT_INTERVAL_MS")
     try:
-        nodes = {h: c.node(h, args=("--memory", "4GB")) for h in ("a", "b", "c")}
+        nodes = {h: c.node(h, args=("--memory", "4GB")) for h in hosts}
         os.environ["FG_CA"] = c.ca
         p = fg.project("vol", cluster=c.address)
         source = fg.op(m.events)
@@ -160,7 +160,7 @@ def main(n: int, first_only: bool) -> None:
             return
         for x in nodes.values():
             x.kill()
-        nodes = {h: c.node(h, args=("--memory", "4GB")) for h in ("a", "b", "c")}
+        nodes = {h: c.node(h, args=("--memory", "4GB")) for h in hosts}
         show("all-hit rerun", *run(p, targets, procs()))
     finally:
         c.close()
@@ -168,4 +168,5 @@ def main(n: int, first_only: bool) -> None:
 
 
 if __name__ == "__main__":
-    main(int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000, sys.argv[2:3] == ["first"])
+    count = int(sys.argv[3]) if len(sys.argv) > 3 else 3
+    main(int(sys.argv[1]) if len(sys.argv) > 1 else 1_000_000, sys.argv[2:3] == ["first"], "abcdefgh"[:count])

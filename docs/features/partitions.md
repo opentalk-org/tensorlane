@@ -37,10 +37,10 @@ side).
 - A job whose listed 1→1 ops are over committed tables, next to other listed steps
   (1→N ops, streaming calls, N→1 and value calls, views), splits too: its 1→1 ops run in
   partition leases, the rest on its home node, which reads their rows as they come
-  ("Streaming into the home node" below). Its leases go to the nodes that can host the
-  per-row ops' workers, and each such node runs them on its own share of those workers'
-  processes (at least one each), so a lost node loses no other node's rows. It needs a
-  node other than the home node that can.
+  ("Streaming into the home node" below). Its leases go to the nodes other than the home
+  node that can host the per-row ops' workers (the home node runs every other step and
+  the merge), and each such node runs them on its own share of those workers' processes
+  (at least one each), so a lost node loses no other node's rows. It needs such a node.
 - Everything else runs whole on one node runtime.
 - The coordinator cuts the P partitions into four ranges per node runtime, so a slow node
   holds a small share when the others finish (one per node for a split job: the home node

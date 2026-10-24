@@ -1600,6 +1600,8 @@ impl Server {
             tracing::info!(job = %job_id, "not split: no node but the home node runs its per-row part");
             return Ok(false);
         }
+        // The home node runs every other step and merges the leases' rows: it runs no lease.
+        leasing.retain(|n| n.id != home.id);
         let Some(home_addr) = home.addr.clone() else {
             return Ok(false);
         };

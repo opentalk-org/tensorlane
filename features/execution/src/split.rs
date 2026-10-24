@@ -199,11 +199,13 @@ pub(crate) async fn merge(
             }
             fresh = Some(f);
             picks.push((i, h.at));
-            passed = Some(h.pos().to_vec());
             h.at += 1;
             if h.at == h.pos.len() {
                 break;
             }
+        }
+        if let Some(&(i, row)) = picks.last() {
+            passed = Some(streams[i].head.as_ref().unwrap().pos[row].clone());
         }
         if !picks.is_empty() {
             let batch = interleave(&streams, &picks)?;
