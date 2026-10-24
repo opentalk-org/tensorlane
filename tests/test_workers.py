@@ -1461,13 +1461,12 @@ def test_a_query_waits_for_a_node_runtime_to_connect(tmp_path, monkeypatch):
     c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000", FG_LOG="info")
     try:
         p = c.project(monkeypatch)
-        p.table("t", [{"id": "a", "x": 1}])
         start = time.monotonic()
         with pytest.raises(Exception, match="no node runtime serving project"):
-            rows(p, "SELECT x FROM t")
+            rows(p, "SELECT 1 AS x")
         assert time.monotonic() - start >= 5.5, "it waited for the grace"
         got = []
-        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT x FROM t")))
+        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT 1 AS x")))
         query.start()
         c.node("a")
         query.join(30)
@@ -1510,6 +1509,34 @@ def test_the_coordinator_reads_no_table_or_blob_bytes(tmp_path, monkeypatch, mod
         proxy.requests.clear()
         assert p.get(total) == 1
         assert proxy.data_reads() == [], proxy.data_reads()
+    finally:
+        c.close()
+
+
+def test_uploads_write_and_read_no_table_data_on_the_coordinator(tmp_path, monkeypatch, s3_store):
+    """The data node writes an edit's rows as files; the coordinator only commits them."""
+    direct = os.environ["AWS_ENDPOINT_URL"]
+    proxy = CountingProxy(direct)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        c.node("a", AWS_ENDPOINT_URL=direct)
+        p = c.project(monkeypatch)
+        proxy.requests.clear()
+        t = p.table("nums", [{"id": str(i), "x": i} for i in range(50)])
+        t.append([{"id": "50", "x": 50}])
+        t.append([{"id": "0", "x": -1}, {"id": "51", "x": 51}])
+        t.update("1", x=-2)
+        t.delete("2")
+        p.table("nums", [{"id": str(i), "x": i} for i in range(3, 60)])
+        data = [(m, path) for m, path in proxy.requests if "/tables/" in path and "/data/" in path]
+        assert data == [], data
+        assert any(path.endswith(".manifest") for _, path in proxy.requests), "the proxy saw the coordinator"
+        got = rows(p, "SELECT _id, x FROM nums ORDER BY _pos")
+        assert [(r["_id"], r["x"]) for r in got] == [(str(i), i) for i in range(3, 60)]
+        t.append([{"id": "0", "x": 0}])
+        assert rows(p, "SELECT count(*) AS n FROM nums")[0]["n"] == 58
+        assert [r["_id"] for r in rows(p, "SELECT _id FROM nums ORDER BY _pos")][-1] == "0"
     finally:
         c.close()
 

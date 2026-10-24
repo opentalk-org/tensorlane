@@ -2707,6 +2707,7 @@ dependencies = [
  "fg-jobs",
  "fg-protocol",
  "fg-sql",
+ "fg-tables",
  "fg-transport",
  "futures",
  "pyo3",

@@ -175,7 +175,11 @@ pub async fn apply(
     let mut version = None;
     for g in groups {
         let v = match g {
-            Write::Prepared(p) => Some(tables.commit_prepared(table, *p).await?),
+            Write::Prepared(p) => {
+                let v = tables.commit_prepared(table, *p).await?;
+                Box::pin(tables.maintain_id_index(table)).await?;
+                Some(v)
+            }
             // Another commit to the table since this one read it: nothing was written, so
             // it commits again on the latest version (every write here is idempotent).
             g => loop {
@@ -270,7 +274,11 @@ async fn append(tables: &Tables, table: &str, rows: RecordBatch) -> Result<Optio
         .prepare_append(table, std::slice::from_ref(&rows))
         .await?
     {
-        Some(p) => Ok(Some(tables.commit_prepared(table, p).await?)),
+        Some(p) => {
+            let v = tables.commit_prepared(table, p).await?;
+            Box::pin(tables.maintain_id_index(table)).await?;
+            Ok(Some(v))
+        }
         None => tables.append_rows(table, vec![rows]).await,
     }
 }

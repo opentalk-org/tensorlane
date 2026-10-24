@@ -640,8 +640,9 @@ impl StreamStage {
     }
 
     /// One of `SETUP_SLOTS` buckets of this op that may look up or record its call at once
-    /// (with the queries finding where to resume): thousands of `by=` buckets start and end
-    /// together. Never held while a call reads its rows or waits for a commit.
+    /// (with the queries of its own output and of where to resume): thousands of `by=`
+    /// buckets start and end together. Never held while a call reads its rows or waits for
+    /// a commit.
     async fn slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
         self.slots.acquire().await.map_err(Error::worker)
     }
@@ -1215,6 +1216,7 @@ impl StreamStage {
             t.replace('"', "\"\""),
             conds.join(" AND ")
         );
+        let slot = self.slot().await?;
         let mut rows = ctx.sql.query(&sql, &Params::None, &own_rows(ctx)).await?;
         let mut gone = Vec::new();
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
@@ -1230,6 +1232,7 @@ impl StreamStage {
                 o.send(Msg::deleted_rows(b)).await?;
             }
         }
+        drop(slot);
         for chunk in gone.chunks(1000) {
             sink.write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
                 .await?;

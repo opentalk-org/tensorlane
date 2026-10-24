@@ -233,6 +233,24 @@ impl CoordLink {
         }
     }
 
+    /// A request with a body, sent once: a commit that is not idempotent fails, rather
+    /// than repeating, when the connection drops.
+    pub(crate) async fn call_once(
+        &self,
+        method: &str,
+        args: Value,
+        body: Option<arrow::array::RecordBatch>,
+    ) -> Result<Value> {
+        let f = self.current().call_frame(method, args, body).await?;
+        match f.message {
+            Message::Reply { value, .. } => Ok(value),
+            other => Err(Error::Protocol(format!(
+                "{method}: unexpected {}",
+                other.name()
+            ))),
+        }
+    }
+
     /// A request to the coordinator; retried on the next connection when this one drops.
     /// Every coordinator call is idempotent (records are upserts, commits keyed by version).
     pub(crate) async fn call(&self, method: &str, args: Value) -> Result<Value> {
@@ -2048,8 +2066,13 @@ impl NodeHost {
                         w
                     },
                 );
-            let (peer, pn, project, windows) =
-                (peer.clone(), pn.clone(), project.clone(), windows.clone());
+            let (peer, pn, project, windows, coord) = (
+                peer.clone(),
+                pn.clone(),
+                project.clone(),
+                windows.clone(),
+                self.coord.clone(),
+            );
             tokio::spawn(async move {
                 let r = match (&frame.message, window) {
                     (Message::Request { args, .. }, Some(w)) => {
@@ -2057,7 +2080,7 @@ impl NodeHost {
                         windows.lock().unwrap().remove(&seq);
                         r
                     }
-                    _ => client_request(&peer, &pn, &project, frame).await,
+                    _ => client_request(&peer, &pn, &coord, &project, frame).await,
                 };
                 if let Err(e) = r {
                     let _ = peer.reply(seq, Err(e)).await;
@@ -2340,6 +2363,7 @@ async fn client_sql(
 async fn client_request(
     peer: &Arc<Peer>,
     pn: &ProjectNode,
+    coord: &Arc<CoordLink>,
     project: &str,
     frame: Frame,
 ) -> Result<()> {
@@ -2390,6 +2414,30 @@ async fn client_request(
                     blobs.settle().await?;
                     Value::Null
                 }
+                // Edits of editable tables: written here, committed by the coordinator.
+                "sync_literal" | "append" | "update" | "delete" => {
+                    let table = args["table"].as_str().unwrap_or_default();
+                    let body = || {
+                        frame
+                            .body
+                            .clone()
+                            .ok_or_else(|| Error::Protocol(format!("{method} needs a body")))
+                    };
+                    let req = match method.as_str() {
+                        "sync_literal" => fg_tables::EditRequest::Literal {
+                            rows: body()?,
+                            hash: args["hash"].as_str().unwrap_or_default().to_string(),
+                        },
+                        "append" => fg_tables::EditRequest::Append(body()?),
+                        "update" => fg_tables::EditRequest::Update(body()?),
+                        _ => fg_tables::EditRequest::Delete(
+                            args["row_id"].as_str().unwrap_or_default().to_string(),
+                        ),
+                    };
+                    blobs.settle().await?;
+                    let edits = RemoteEdits { coord, project };
+                    json!(pn.tables.edit(&edits, table, req).await?)
+                }
                 other => {
                     return Err(Error::Protocol(format!(
                         "a node runtime serves no client call {other:?}"
@@ -2399,6 +2447,35 @@ async fn client_request(
             peer.reply(seq, Ok(v)).await
         }
         other => Err(Error::Protocol(format!("client sent {}", other.name()))),
+    }
+}
+
+/// The coordinator's side of a client's edit run on this node.
+struct RemoteEdits<'a> {
+    coord: &'a CoordLink,
+    project: &'a str,
+}
+
+impl fg_tables::EditCommitter for RemoteEdits<'_> {
+    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<u64>> {
+        Box::pin(async move {
+            let args = json!({"project": self.project, "table": table, "n": n});
+            let v = self.coord.call("edit_reserve", args).await?;
+            v.as_u64()
+                .ok_or_else(|| Error::Protocol("edit_reserve: no position".into()))
+        })
+    }
+
+    fn commit(&self, edit: fg_tables::Edit) -> BoxFuture<'_, Result<fg_tables::Committed>> {
+        Box::pin(async move {
+            let (wire, body) = edit.into_wire();
+            let args = json!({"project": self.project, "edit": wire});
+            let v = self.coord.call_once("edit_commit", args, body).await?;
+            Ok(match v["stale"].as_bool() {
+                Some(true) => fg_tables::Committed::Stale,
+                _ => fg_tables::Committed::Version(v["version"].as_u64()),
+            })
+        })
     }
 }
 

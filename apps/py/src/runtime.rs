@@ -266,7 +266,14 @@ impl Runtime {
         let batch = batch_from_py(py, rows)?;
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.sync_literal(&table, &batch, &content_hash).await
+            h.edit(
+                &table,
+                fg_tables::EditRequest::Literal {
+                    rows: batch,
+                    hash: content_hash,
+                },
+            )
+            .await
         })
     }
 
@@ -278,7 +285,9 @@ impl Runtime {
     ) -> PyResult<Option<u64>> {
         let batch = batch_from_py(py, rows)?;
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.append(&table, &batch).await })
+        block(py, &self.rt, async move {
+            h.edit(&table, fg_tables::EditRequest::Append(batch)).await
+        })
     }
 
     fn update(
@@ -289,12 +298,16 @@ impl Runtime {
     ) -> PyResult<Option<u64>> {
         let batch = batch_from_py(py, values)?;
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.update(&table, &batch).await })
+        block(py, &self.rt, async move {
+            h.edit(&table, fg_tables::EditRequest::Update(batch)).await
+        })
     }
 
     fn delete(&self, py: Python<'_>, table: String, row_id: String) -> PyResult<Option<u64>> {
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.delete(&table, &row_id).await })
+        block(py, &self.rt, async move {
+            h.edit(&table, fg_tables::EditRequest::Delete(row_id)).await
+        })
     }
 
     /// Plan and start a job; returns its id at once.

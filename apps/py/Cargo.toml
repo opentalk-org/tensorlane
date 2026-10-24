@@ -15,6 +15,7 @@ fg-catalog.workspace = true
 fg-jobs.workspace = true
 fg-execution.workspace = true
 fg-sql.workspace = true
+fg-tables.workspace = true
 fg-transport.workspace = true
 blake3.workspace = true
 serde.workspace = true
