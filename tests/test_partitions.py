@@ -387,6 +387,11 @@ def streaming_ops(module, ec, slow=0.0):
             for r in rows:
                 note(op="consume", x=r["x"])
                 yield {{"x": r["x"], "d": r["d"]}}
+
+        def split(d: int) -> Iterator[dict]:
+            note(op="split", x=d)
+            yield {{"part": 0, "v": d}}
+            yield {{"part": 1, "v": -d}}
         """
     )
 
@@ -429,6 +434,38 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
             c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
         )
         assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+    finally:
+        c.close()
+
+
+def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t, out = split_job(p, m, 600)
+        split = fg.op(m.split, key=None)
+        parts = p.table("parts", split(t.d))
+        p.worker("splitter", ops=[split], hosts="trainer", memory="1GB")
+        pos = p.view("pos", "SELECT _id, v FROM parts WHERE part = 0")
+        job = p.run(t.d, parts, pos, out).wait(180)
+        assert job.status == "succeeded", job._error
+        ec = counter()
+        doubled = [e for e in ec if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(600)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b", "c"}
+        assert {e["host"] for e in ec if e["op"] == "split"} == {"t"}
+        leases = catalog(
+            c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+        )
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        got = sorted(r["v"] for r in rows(p, "SELECT v FROM parts"))
+        assert got == sorted([2 * i for i in range(600)] + [-2 * i for i in range(600)])
+        assert sorted(r["v"] for r in rows(p, "SELECT v FROM pos")) == [2 * i for i in range(600)]
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(600)]
     finally:
         c.close()
 

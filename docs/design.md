@@ -932,7 +932,7 @@ changes only how v1 is laid out across machines, never what a user sees.
   one commit are one object, not 10 000. A hash the store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
-  other listed steps (streaming calls, views) on the home node, each lease pushes its rows
+  other listed steps (1→N ops, streaming calls, views) on the home node, each lease pushes its rows
   to the home node over node-to-node TCP as they are computed, and commits behind them.
   The home node merges the leases' streams by `_pos`; a lease run again under a newer
   generation replaces the older one's rows, and rows already passed on are dropped, so its
