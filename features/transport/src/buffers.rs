@@ -34,7 +34,7 @@ pub fn body_bytes() -> (u64, u64) {
 
 /// A buffer that already lives in a shared-memory file: the receiver maps it there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ref {
+pub(crate) struct Ref {
     pub file: String,
     pub offset: u64,
     pub len: u64,
@@ -44,14 +44,14 @@ pub struct Ref {
 
 /// Where a body was written: a region of the sender's arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BodyHandle {
+pub(crate) struct BodyHandle {
     pub arena: String,
     pub offset: u64,
     pub len: u64,
 }
 
 /// Hands out writable regions of one arena.
-pub trait RegionWriter {
+pub(crate) trait RegionWriter {
     /// The arena's file name (under the shared-memory dir).
     fn arena(&self) -> &str;
     /// A free region of `len` bytes, 64-byte aligned: its offset and bytes. `None` when
@@ -162,7 +162,7 @@ fn schema_from_hex(hex: &str) -> Result<Schema> {
 
 /// Write `batch` into a region from `out`. Buffers `can_ref` names stay where they are;
 /// the rest are copied once into the region. `None` when the arena has no room.
-pub fn encode(
+pub(crate) fn encode(
     batch: &RecordBatch,
     out: &dyn RegionWriter,
     can_ref: &dyn Fn(&Buffer) -> Option<Ref>,
@@ -274,7 +274,10 @@ fn build(
 
 /// Rebuild a batch from its region; `resolve` maps each `Ref` buffer. The arrays point
 /// into `region` and into what `resolve` returns: nothing is copied.
-pub fn decode(region: Buffer, resolve: &dyn Fn(&Ref) -> Result<Buffer>) -> Result<RecordBatch> {
+pub(crate) fn decode(
+    region: Buffer,
+    resolve: &dyn Fn(&Ref) -> Result<Buffer>,
+) -> Result<RecordBatch> {
     if region.len() < 4 {
         return Err(Error::Protocol("short body region".into()));
     }

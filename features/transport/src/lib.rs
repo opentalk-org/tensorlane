@@ -6,7 +6,7 @@
 
 #[allow(unsafe_code)]
 mod arena;
-pub mod buffers;
+mod buffers;
 mod conn;
 #[allow(unsafe_code)]
 mod liveness;

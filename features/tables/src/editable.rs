@@ -72,7 +72,7 @@ pub enum EditRequest {
 
 /// Rows an edit could not write as files (they add or widen columns): the commit writes
 /// them as rows.
-pub enum Unprepared {
+pub(crate) enum Unprepared {
     Upsert(RecordBatch),
     Cells(RecordBatch),
 }
@@ -81,7 +81,7 @@ pub enum Unprepared {
 pub struct Edit {
     pub table: String,
     /// Committed first.
-    pub unprepared: Option<Unprepared>,
+    pub(crate) unprepared: Option<Unprepared>,
     /// Committed in order.
     pub prepared: Vec<Prepared>,
     pub written: Vec<String>,

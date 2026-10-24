@@ -16,7 +16,7 @@ pub use columns::{
     system_fields, with_system_columns,
 };
 pub use diff::diff_versions;
-pub use editable::{Committed, Edit, EditCommitter, EditRequest, Unprepared};
+pub use editable::{Committed, Edit, EditCommitter, EditRequest};
 
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 

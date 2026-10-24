@@ -53,7 +53,7 @@ pub fn register(start: usize, len: usize, file: &str, file_offset: u64) -> Regis
 }
 
 /// `(file, offset)` where `b` lives, when it lies wholly inside a known mapping.
-pub fn lookup(b: &Buffer) -> Option<(String, u64)> {
+pub(crate) fn lookup(b: &Buffer) -> Option<(String, u64)> {
     let ptr = b.as_ptr() as usize;
     let end = ptr + b.len();
     let known = KNOWN.read().unwrap();
