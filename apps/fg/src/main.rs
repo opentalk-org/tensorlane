@@ -421,8 +421,31 @@ async fn worker(name: String, connect: String) -> Result<()> {
     bail!("starting {python}: {err}")
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// Bytes a Lance index build sorts in memory before it spills to local disk. Lance reads
+/// `LANCE_MEM_POOL_SIZE` when it builds an index, and its default (150 MB per core) made
+/// a node's peak grow with the rows of the op cache it indexes.
+const LANCE_SORT_BYTES: &str = "67108864";
+
+fn main() -> Result<()> {
+    if std::env::var_os("LANCE_MEM_POOL_SIZE").is_none() {
+        use std::os::unix::process::CommandExt;
+        let err = std::process::Command::new("/proc/self/exe")
+            .args(std::env::args_os().skip(1))
+            .env("LANCE_MEM_POOL_SIZE", LANCE_SORT_BYTES)
+            .exec();
+        bail!("restarting fg with LANCE_MEM_POOL_SIZE set: {err}");
+    }
+    // Each thread keeps memory it freed for reuse; blocking threads (Lance's local IO) are
+    // capped at one per core so that kept memory does not grow with a run's length.
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .max_blocking_threads(cores)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<()> {
     fg_core::init_logging();
     match Cli::parse().command {
         Command::Sql { query: sql } => {

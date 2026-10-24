@@ -1617,3 +1617,11 @@ def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypat
             c.close()
     assert planned["process"] == planned["docker"] == planned["k3s"], planned
     assert planned["process"][0].startswith("double=")
+
+
+def test_fg_bounds_the_memory_of_lance_index_builds(shared_cluster):
+    # An index build of a cache or `_id` column sorts in 64 MB and spills the rest.
+    procs = [shared_cluster.server, *shared_cluster.nodes.values()]
+    for proc in procs:
+        env = pathlib.Path(f"/proc/{proc.p.pid}/environ").read_bytes().split(b"\0")
+        assert b"LANCE_MEM_POOL_SIZE=67108864" in env

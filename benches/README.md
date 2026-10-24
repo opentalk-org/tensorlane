@@ -771,9 +771,14 @@ handed off, so the table supports the coordinator's figures only.
   The home node runs the 1→N op, the view, the dedup and the merge of the leases' rows.
 - **The all-hit rerun of the whole volume job** grows faster than the rows: 36 s at 1M,
   389 s at 4M. It is not profiled.
-- **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 542-581
-  MiB at 1M rows and 858-863 MiB at 4M (1.48-1.59x for 4x the rows), with commits waiting
-  for their log capped at two logs' worth; without the cap it was 746 and 1680 MiB.
+- **One node's per-row job** (`benches/node_memory.py N`, debug: a source and a batched 1→1
+  op on one `fg node`) peaks at 556 MiB (node) and 362 MiB (coordinator) at 1M rows, and
+  658 and 437 MiB at 10M (1.18x and 1.21x for 10x the rows). Before index builds sorted in
+  64 MB and blocking threads were capped at one per core, the same job peaked at 540 / 353
+  MiB at 1M and 1465 / 630 MiB at 10M: Lance's default sort pool (150 MB per core) held
+  the cache index build of all keys at the run's end, and each of up to 56 blocking IO
+  threads kept memory it had freed. The all-hit rerun at 10M takes 6.2 s and peaks at 164
+  MiB on a fresh node.
 - **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;

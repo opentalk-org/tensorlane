@@ -861,7 +861,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Bounded resources.** Every in-memory queue is bounded; a worker gets its next
     `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
     waiting for upload are bounded, so a slow object store blocks the producer; the disk
-    cache evicts committed blobs. Storage of stored outputs is not bounded: it is the
+    cache evicts committed blobs; index builds (`_id`, cache keys) sort in 64 MB and spill
+    the rest to local disk; blocking IO threads are one per core. Storage of stored outputs is not bounded: it is the
     data you asked to keep.
   - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
     used first. The bound is soft: blobs waiting for their commit (256 MB, plus one blob
