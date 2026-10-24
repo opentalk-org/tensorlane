@@ -877,6 +877,10 @@ def test_count_without_by_is_one_ddp_call(p):
     assert (r["rank"], r["world"], r["local"]) == (0, "3", "0")
     assert r["xs"] == list(range(0, 99, 3))  # row 99 is the remainder of 100 over 3: no rank gets it
     assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'ranked'")) == 1
+    few = p.table("few_ranks", op(numbered(p, "few", 2)))
+    job = p.run(few).wait()
+    assert job.status == "succeeded", job._error
+    assert [r["xs"] for r in rows(p, "SELECT xs FROM few_ranks")] == [[]], "fewer rows than ranks: none"
 
 
 def test_group_size_is_part_of_the_op_key(p):

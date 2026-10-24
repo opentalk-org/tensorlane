@@ -354,7 +354,8 @@ One rule decides what a listed streaming call does:
   - Without `by=`, `count=N` makes one call with N ranks (a DDP group). Rows are dealt to
     ranks in stream order (rank r gets rows r, r+N, r+2N, …). Every rank gets the same
     number of rows per pass, so the last `rows mod N` rows of a pass go to no rank (as
-    with `drop_last`). Rank 0's yields are the call's yields, and one cursor covers the
+    with `drop_last`): a pass of fewer rows than ranks gives every rank, rank 0 included,
+    no rows. Rank 0's yields are the call's yields, and one cursor covers the
     group. Ranks get `torch.distributed`
     env vars. If the group stops making progress, the whole group restarts from its last
     yield.
