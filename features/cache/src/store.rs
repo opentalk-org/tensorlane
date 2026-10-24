@@ -337,6 +337,32 @@ pub async fn index(tables: &Tables, table: &str) -> Result<()> {
     }
 }
 
+/// Build the key index of `cache:<op>` again from its entries: after GC deleted entries, the
+/// old index still holds their keys.
+pub(crate) async fn reindex(tables: &Tables, table: &str) -> Result<()> {
+    let Some(mut ds) = tables.latest(table).await? else {
+        return Ok(());
+    };
+    match create(&mut ds).await {
+        // A job appended entries meanwhile; its end brings the index up to date.
+        Err(e) if fg_tables::is_commit_conflict(&e) => Ok(()),
+        r => r,
+    }
+}
+
+async fn create(ds: &mut Dataset) -> Result<()> {
+    ds.create_index(
+        &[CACHE_KEY],
+        IndexType::BTree,
+        Some(CACHE_INDEX.to_string()),
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .map_err(Error::storage)?;
+    Ok(())
+}
+
 async fn index_now(tables: &Tables, table: &str) -> Result<()> {
     let Some(mut ds) = tables.latest(table).await? else {
         return Ok(());
@@ -355,20 +381,12 @@ async fn index_now(tables: &Tables, table: &str) -> Result<()> {
         )
         .map_err(Error::storage)?;
         if stats["num_unindexed_rows"].as_u64().unwrap_or(0) > 0 {
-            ds.optimize_indices(&OptimizeOptions::default())
+            ds.optimize_indices(&OptimizeOptions::new().index_names(vec![CACHE_INDEX.to_string()]))
                 .await
                 .map_err(Error::storage)?;
         }
     } else {
-        ds.create_index(
-            &[CACHE_KEY],
-            IndexType::BTree,
-            Some(CACHE_INDEX.to_string()),
-            &ScalarIndexParams::default(),
-            true,
-        )
-        .await
-        .map_err(Error::storage)?;
+        create(&mut ds).await?;
     }
     Ok(())
 }

@@ -1057,18 +1057,26 @@ impl Wiring {
 }
 
 /// A `store=False` node runs inside the nodes that read it (design §3.4): when every listed
-/// reader is a call that hits the cache, or is skipped itself, it does not run.
+/// reader is a call that hits the cache, or is skipped itself, it does not run, unless
+/// `refresh=` names its op.
 async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Result<JobPlan> {
     if plan.follow {
         return Ok(plan);
     }
     let index = GraphIndex::new(&plan.graph)?;
+    let refreshed = |node: &NodeSpec| {
+        let producer = match &node.kind {
+            NodeKind::Of { table, .. } => index.producer(table),
+            _ => Some(node),
+        };
+        producer
+            .and_then(|n| index.op_of(n))
+            .is_some_and(|o| plan.refresh.contains(&o.name))
+    };
     let mut hits = BTreeSet::new();
     for (id, call) in &plan.calls {
         let node = index.node(id)?;
-        let refreshed = index
-            .op_of(node)
-            .is_some_and(|o| plan.refresh.contains(&o.name));
+        let refreshed = refreshed(node);
         if plan.listed.contains(id)
             && (index.stores(node) || index.table_of(id).is_none())
             && call.by.is_none()
@@ -1088,7 +1096,7 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
         for id in &plan.listed {
             let node = index.node(id)?;
             let unstored = !index.stores(node) || index.projects_unstored(node);
-            if !unstored || skipped.contains(id) {
+            if !unstored || skipped.contains(id) || refreshed(node) {
                 continue;
             }
             let Some(out) = index.table_of(id) else {

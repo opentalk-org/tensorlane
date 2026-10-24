@@ -497,6 +497,30 @@ def test_reruns_do_not_store_copies(p):
     assert size() - base < base / 10, "a new row stores the row, not another copy of the table"
 
 
+def test_gc_shrinks_a_recomputed_columns_cache_back_to_one_recipe(p):
+    import lance
+
+    cache = pathlib.Path(p._runtime.store_uri) / "cache" / "y.lance"
+
+    def size():
+        return sum(f.stat().st_size for f in cache.rglob("*") if f.is_file())
+
+    t = p.table("t", [{"id": f"r{i}", "x": i} for i in range(20_000)])
+    t["y"] = fg.op(double, name="y")(t.x)
+    p.run(t.y).wait()
+    first = size()
+    t["y"] = fg.op(triple, name="y")(t.x)
+    p.run(t.y).wait()
+    assert lance.dataset(str(cache)).count_rows() == 40_000
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "20000 cache entries" in out, out
+    assert lance.dataset(str(cache)).count_rows() == 20_000
+    assert size() < 1.1 * first, (size(), first)
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY x LIMIT 3")] == [0, 3, 6]
+    j = p.run(t.y).wait()
+    assert progress(j)["y"]["done"] == 0, "the kept recipe's entries still hit"
+
+
 def fail_always(x: int) -> int:
     raise ValueError("this row is bad " + "and this message is long " * 20)
 

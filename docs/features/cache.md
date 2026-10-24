@@ -20,7 +20,9 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
 **Cache entries and blobs.**
 - An op cache entry is erased when it is older than the window and no kept version of any
   table holds its key. The anti-join that finds such entries sorts and spills to disk past
-  256 MB.
+  256 MB. Op caches go after every project table, and each is pruned before its own
+  compaction, so the erased entries leave the store in the same run; its key index is then
+  built again from the entries left.
 - A blob is erased when it is older than the window and nothing refers to it. "Refers"
   means a kept version holds its hash, or a call's `.result` value does.
 

@@ -129,7 +129,8 @@ def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, 
         return 200
 
     t = numbered(p, "t", 10)
-    run = fg.op(flaky, store=False, retries=2)(t)
+    trainer = fg.op(flaky, store=False, retries=2)
+    run = trainer(t)
     metrics = p.table("metrics", run.of(Metric))
     total_steps = fg.op(count_steps)(metrics)
 
@@ -142,8 +143,9 @@ def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, 
 
     # A failed attempt restarts from step 0 within the job.
     fails.write_text("1")
-    job = p.run(metrics, total_steps).wait()
+    job = p.run(metrics, total_steps, refresh=[trainer]).wait()
     assert job.status == "succeeded", job._error
+    assert not fails.exists()
     assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
     assert p.get(total_steps) == 200
 
@@ -155,6 +157,36 @@ def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, 
     job = p.run(metrics).wait()
     assert job.status == "succeeded", job._error
     assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
+
+
+def test_a_store_false_trainer_hits_through_its_stored_yields(p, tmp_path):
+    log = tmp_path / "runs"
+
+    def fit(rows: Iterable[dict]) -> Iterator[Metric]:
+        with open(log, "a") as f:
+            f.write("run\n")
+        for step, r in enumerate(rows):
+            yield Metric(step, loss=1 / (1 + r["x"]))
+
+    t = numbered(p, "t", 5)
+    run = fg.op(fit, store=False)(t)
+    metrics = p.table("metrics", run.of(Metric))
+    assert p.run(metrics).wait().status == "succeeded"
+    before = rows(p, "SELECT _id, step, _job FROM metrics ORDER BY _pos")
+    assert len(before) == 5 and log.read_text() == "run\n"
+
+    # Nothing changed: the call is a hit, and a new reader in the job gets the yields.
+    total_steps = fg.op(count_steps)(metrics)
+    job = p.run(metrics, total_steps).wait()
+    assert job.status == "succeeded", job._error
+    assert log.read_text() == "run\n", "the trainer does not run again"
+    assert p.get(total_steps) == 5
+    assert rows(p, "SELECT _id, step, _job FROM metrics ORDER BY _pos") == before, "metrics are not rewritten"
+
+    t.append([{"id": "new", "x": 9}])
+    assert p.run(metrics).wait().status == "succeeded"
+    assert log.read_text() == "run\nrun\n", "a changed input runs it again"
+    assert len(rows(p, "SELECT _id FROM metrics")) == 6
 
 
 def test_stream_marked_by_name_or_per_row(p):
@@ -516,6 +548,15 @@ def test_continue_reads_only_new_rows(p, tmp_path):
     assert len(rows(p, "SELECT _id FROM unique")) == 60
 
 
+def test_listing_only_the_projection_runs_its_call(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    run = fg.op(make_dedup(log), name="dedup")(keyed(p, 10))
+    unique = p.table("unique", run.of(dict))
+    job = p.run(unique).wait()
+    assert job.status == "succeeded", job._error
+    assert len(rows(p, "SELECT _id FROM unique")) == 5
+
+
 def test_rewind_after_an_edit_matches_a_fresh_run(p, tmp_path):
     log = tmp_path / "reads.txt"
     t = keyed(p, 100)
@@ -868,6 +909,10 @@ def test_count_without_by_is_one_ddp_call(p):
     assert (r["rank"], r["world"], r["local"]) == (0, "3", "0")
     assert r["xs"] == list(range(0, 99, 3))  # row 99 is the remainder of 100 over 3: no rank gets it
     assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'ranked'")) == 1
+    few = p.table("few_ranks", op(numbered(p, "few", 2)))
+    job = p.run(few).wait()
+    assert job.status == "succeeded", job._error
+    assert [r["xs"] for r in rows(p, "SELECT xs FROM few_ranks")] == [[]], "fewer rows than ranks: none"
 
 
 def test_group_size_is_part_of_the_op_key(p):

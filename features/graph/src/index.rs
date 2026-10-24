@@ -444,6 +444,13 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
+            // Listing a `t.of(T)` table runs the call whose yields it projects.
+            if let NodeKind::Of { table, .. } = &node.kind
+                && let Some(p) = self.producer(table)
+                && listed.insert(p.id.clone())
+            {
+                frontier.push(p.id.clone());
+            }
             // A function reading whole rows reads every named column, those without a
             // committed version included.
             for t in whole_rows(node) {
@@ -556,5 +563,32 @@ mod tests {
             .unwrap();
         assert!(live.contains("docs"));
         assert_eq!(g.inputs(g.node("n1").unwrap())[0].columns, vec!["text"]);
+    }
+
+    #[test]
+    fn listing_a_projection_of_yields_runs_their_call() {
+        let s: GraphSpec = serde_json::from_value(serde_json::json!({
+            "ops": [{"name": "budget", "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
+                      "is_class": false, "is_async": false, "is_generator": true, "params": [{"name": "xs", "stream": true}],
+                      "options": {"batch": null, "by": null, "key": "id", "store": true, "concurrency": 1, "retries": 3, "timeout": null, "resume": null}}],
+            "nodes": [
+                {"id": "c", "kind": "call", "op": "budget", "shape": "stream", "key_base": "1".repeat(64), "row_table": null,
+                 "args": [{"param": "xs", "arg": "stream", "table": "docs"}]},
+                {"id": "o", "kind": "of", "table": "run", "type_name": "dict", "fields": null}
+            ],
+            "tables": [
+                {"name": "docs", "source": "editable", "named": true, "columns": []},
+                {"name": "run", "source": "node", "node": "c", "named": false, "columns": []},
+                {"name": "adm", "source": "node", "node": "o", "named": true, "columns": []}
+            ]
+        }))
+        .unwrap();
+        let g = GraphIndex::new(&s).unwrap();
+        let (listed, _) = g
+            .listed(&[Target::Table {
+                table: "adm".into(),
+            }])
+            .unwrap();
+        assert_eq!(listed.into_iter().collect::<Vec<_>>(), vec!["c", "o"]);
     }
 }

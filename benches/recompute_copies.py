@@ -1,7 +1,7 @@
 """What recomputing a column stores (design §8, version cost): N rows, an int64 column
 computed by an op, then the op's code changes and the column is recomputed, then `fg gc`
 (retention 0) drops the old version. Prints the bytes each step adds to the table and to
-the op's cache, by kind of Lance file, and the totals after it.
+the op's cache, by kind of Lance file, the totals after it, and how long `fg gc` takes.
 
     uv run --project python python benches/recompute_copies.py [N]
 """
@@ -10,6 +10,7 @@ import os
 import pathlib
 import subprocess
 import sys
+import time
 
 from _common import hardware, project
 
@@ -60,9 +61,11 @@ def main() -> None:
         s0 = s1
     fg_bin = pathlib.Path(__file__).resolve().parents[1] / "target" / "debug" / "fg"
     env = {**os.environ, "FG_PROJECT": p.name, "FG_STORE": str(store), "FG_RETENTION": "0"}
+    started = time.perf_counter()
     subprocess.run([str(fg_bin), "gc"], env=env, check=True, capture_output=True)
+    took = time.perf_counter() - started
     s1 = sizes(store)
-    print(f"{'fg gc':<16} MB added: {added(s0, s1)}\n{'':<16} MB total: {total(s1)}")
+    print(f"{'fg gc':<16} MB added: {added(s0, s1)}, {took:.1f} s\n{'':<16} MB total: {total(s1)}")
 
 
 if __name__ == "__main__":

@@ -239,8 +239,8 @@ catalog (Postgres)              projects, recipes, op keys, versions, jobs, leas
 
 **Versions.**
 - A version is a commit number.
-- Appending rows stores only the new rows. Recomputing a column stores one new copy of that
-  column.
+- Appending rows stores only the new rows. Recomputing a column writes new files for the
+  column and its cell keys in each fragment it touches; `fg gc` drops the old files (design §8, "Version cost").
 - GC keeps the latest version, versions inside the retention window, and pinned jobs.
 
 ## 7. v1 vs scale-out (section 7)

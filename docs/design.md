@@ -263,6 +263,8 @@ has `type` and the yields' fields as columns.
 
 **The rule.** `p.run(*targets)` runs the nodes that produced the targets, and nothing else.
 - A node is one op, one SQL node or one `@fg.graph` call.
+- A `t.of(T)` table is produced by the call whose yields it selects: listing it runs that
+  call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
   reach its readers.
@@ -270,7 +272,9 @@ has `type` and the yields' fields as columns.
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
 - A `store=False` node has no committed version, so it runs as part of whichever node reads
-  it, directly or through `t.of(T)` over its yields.
+  it, directly or through `t.of(T)` over its yields. A `store=False` streaming call read
+  only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
+  with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
 
 **Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of
@@ -326,7 +330,7 @@ One rule decides what a listed streaming call does:
 
 | Situation | Result |
 | --- | --- |
-| Same call key, finished before | Hit: nothing runs |
+| Same call key, finished before | Hit: nothing runs (for a `store=False` call, only through its `t.of(T)` tables, section 3.4) |
 | Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
 | Anything else | A new call |
@@ -352,7 +356,8 @@ One rule decides what a listed streaming call does:
   - Without `by=`, `count=N` makes one call with N ranks (a DDP group). Rows are dealt to
     ranks in stream order (rank r gets rows r, r+N, r+2N, …). Every rank gets the same
     number of rows per pass, so the last `rows mod N` rows of a pass go to no rank (as
-    with `drop_last`). Rank 0's yields are the call's yields, and one cursor covers the
+    with `drop_last`): a pass of fewer rows than ranks gives every rank, rank 0 included,
+    no rows. Rank 0's yields are the call's yields, and one cursor covers the
     group. Ranks get `torch.distributed`
     env vars. If the group stops making progress, the whole group restarts from its last
     yield.
@@ -717,15 +722,16 @@ so their draws can depend on each other.
 
 | You want | Control |
 | --- | --- |
-| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it |
+| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
 | Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
 | Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
-A trainer with `store=False` saves no metrics or checkpoints and cannot resume, so keep the
-default for trainers. Job records, errors, logs and read positions are always kept; they
+A trainer with `store=False` keeps only the `t.of(T)` tables of its yields and cannot
+resume: a failed or changed call starts again from its first row. Keep the default for
+trainers. Job records, errors, logs and read positions are always kept; they
 are per job and per call, not per row.
 
 ## 5 Resume (training without training features)
@@ -969,12 +975,16 @@ rate) and on how many machines.
 
 **Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
 rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputing a column
-stores its new values twice: once in the table, where `fg gc` drops the old column, and
-once in `store/cache/<op>.lance`, each value with its 32-byte cell key and an index on
-the keys. That is a constant 2 copies per recipe, however often it reruns. Measured for an
+stores its new values once, in the table, where `fg gc` drops the old column. Each cell
+also gets an entry in `store/cache/<op>.lance`: its 32-byte cell key and the row it names
+(the value itself only for a column with no name), with an index on the keys; `fg gc`
+drops the entries no kept version holds. That is constant per recipe, however often it
+reruns. Measured for an
 int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a recompute adds
-11–16 MB of table data files, 7.8 MB of cache data and 33–51 MB of cache key index; after
-`fg gc` the table holds one copy again. Blobs are never duplicated.
+11–16 MB of table data files, 7.8 MB of cache data and 14.7 MB of cache key index (the
+index is written again over both recipes' entries). After `fg gc` the table holds one
+copy again (10.6 MB), and the cache holds one recipe's entries (7.8 MB) and their index
+(7.3 MB). Blobs are never duplicated.
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:
