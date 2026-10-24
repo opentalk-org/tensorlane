@@ -33,7 +33,7 @@ use crate::store::CACHE_KEY;
 
 /// Memory the anti-join of cache keys may use before it spills to disk.
 const GC_MEMORY: usize = 256 << 20;
-const DELETE_CHUNK: usize = 1000;
+const DELETE_CHUNK: usize = 8192;
 
 /// What one GC run removed.
 #[derive(Debug, Default)]
@@ -161,11 +161,21 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     // Each kept version (project tables and caches), for the reference scans below.
     let mut kept_versions: Vec<Dataset> = Vec::new();
     let mut kept_tables: Vec<Dataset> = Vec::new();
-    let mut caches: Vec<(String, Dataset)> = Vec::new();
     for name in &names {
         let Some(mut ds) = tables.latest(name).await? else {
             continue;
         };
+        // Before compaction: it makes a version newer than the cutoff, and the deleted
+        // entries leave the store with it. Caches come after every table they refer to.
+        let mut pruned = 0;
+        if name.starts_with("cache:") {
+            pruned = prune_cache(tables, name, &ds, &kept_tables, cutoff).await?;
+            report.cache_entries_removed += pruned;
+            ds = tables
+                .latest(name)
+                .await?
+                .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
+        }
         let drop: Vec<String> = deleted_recipes
             .iter()
             .filter(|(t, _)| t == name)
@@ -223,6 +233,13 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 }
             }
         }
+        if pruned > 0 {
+            crate::store::reindex(tables, name).await?;
+            ds = tables
+                .latest(name)
+                .await?
+                .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
+        }
         // With no retention window, the versions this run made before its last one go too.
         let until = match retention.is_zero() {
             true => chrono::Utc::now(),
@@ -241,9 +258,6 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .latest(name)
             .await?
             .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
-        if name.starts_with("cache:") {
-            caches.push((name.clone(), ds.clone()));
-        }
         kept_tags.sort_unstable();
         kept_tags.dedup();
         let mut versions = vec![ds.clone()];
@@ -265,9 +279,6 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         kept_versions.extend(versions);
     }
 
-    for (name, ds) in &caches {
-        report.cache_entries_removed += prune_cache(tables, name, ds, &kept_tables, cutoff).await?;
-    }
     report.blobs_removed = prune_blobs(tables, catalog, &kept_versions, jobs.blob_cutoff).await?;
 
     for job in &jobs.dropped {

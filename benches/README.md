@@ -631,19 +631,24 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
 
 | Step | Table data | Cache data | Cache `_indices` |
 | --- | --- | --- | --- |
-| first run | +6.87 / +6.99 | +7.83 | +9.41 / +9.43 |
+| first run | +9.18 / +9.20 | +7.82 / +7.83 | +7.28 / +7.31 |
 | unchanged rerun | 0 | 0 | 0 |
-| code change | +11.24 / +15.59 | +7.82 | +32.61 / +50.60 |
-| `fg gc`, retention 0 (second run) | -15.58 | +5.39 | -21.62 |
-| total after `fg gc` | 10.59 (as after the first run) | 21.04 | 38.40 |
+| code change | +11.24 / +15.59 | +7.83 | +14.66 |
+| `fg gc`, retention 0 | -13.55 / -17.89 | -7.82 / -7.84 | -14.61 / -14.63 |
+| total after `fg gc` | 10.59 | 7.82 | 7.33 |
 
-- The table ends with one copy of the column: `fg gc` drops the old one.
-- The cache holds each cell's 32-byte key next to its value, so one recomputed int64
-  column is about 7.8 MB of cache data, not 1.6 MB.
-- The cache's key index costs 33–51 MB per recompute of 200 000 cells, more than the
-  values. After `fg gc` the cache still holds 21 MB of data and 38 MB of index, against
-  7.8 MB and 9.4 MB after the first run: this gc did not shrink the cache back to one
-  recipe's entries. That is not explained yet.
+- The table and the cache end with one recipe's data: `fg gc` drops the old column, the
+  old recipe's 200 000 cache entries and their keys in the index. `fg gc` takes 2.7 s.
+- The cache holds each cell's 32-byte key next to the cell it names, so one recomputed
+  int64 column is about 7.8 MB of cache data, not 1.6 MB.
+- The cache's key index is about 37 bytes per entry. A recompute writes the index again
+  over both recipes' entries (14.7 MB for 400 000); the old index file stays with the
+  versions that use it until `fg gc`.
+- Before: a recompute added 33–51 MB of index, and after `fg gc` the cache held 21 MB of
+  data and 38 MB of index. GC chose the entries to drop from the versions older than its
+  cutoff after its own compaction had made the only version left newer, so it dropped
+  none. The cache also kept an `_id` index nothing probes (4.6 MB), and maintaining either
+  index rewrote both.
 
 ## Allocator and memory at volume
 

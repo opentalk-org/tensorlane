@@ -969,12 +969,16 @@ rate) and on how many machines.
 
 **Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
 rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputing a column
-stores its new values twice: once in the table, where `fg gc` drops the old column, and
-once in `store/cache/<op>.lance`, each value with its 32-byte cell key and an index on
-the keys. That is a constant 2 copies per recipe, however often it reruns. Measured for an
+stores its new values once, in the table, where `fg gc` drops the old column. Each cell
+also gets an entry in `store/cache/<op>.lance`: its 32-byte cell key and the row it names
+(the value itself only for a column with no name), with an index on the keys; `fg gc`
+drops the entries no kept version holds. That is constant per recipe, however often it
+reruns. Measured for an
 int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a recompute adds
-11–16 MB of table data files, 7.8 MB of cache data and 33–51 MB of cache key index; after
-`fg gc` the table holds one copy again. Blobs are never duplicated.
+11–16 MB of table data files, 7.8 MB of cache data and 14.7 MB of cache key index (the
+index is written again over both recipes' entries). After `fg gc` the table holds one
+copy again (10.6 MB), and the cache holds one recipe's entries (7.8 MB) and their index
+(7.3 MB). Blobs are never duplicated.
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:

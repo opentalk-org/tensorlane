@@ -556,6 +556,10 @@ impl Tables {
     }
 
     async fn maintain_id_index_now(&self, table: &str) -> Result<()> {
+        // An op cache is probed by key (`fg_cache::OpCache`), never by `_id`.
+        if table.starts_with("cache:") {
+            return Ok(());
+        }
         let Some(mut ds) = self.latest(table).await? else {
             return Ok(());
         };
@@ -591,7 +595,7 @@ impl Tables {
         let unindexed = stats["num_unindexed_rows"].as_u64().unwrap_or(0);
         let indexed = stats["num_indexed_rows"].as_u64().unwrap_or(0);
         if unindexed >= (ID_INDEX_MIN_ROWS as u64).max(indexed / 4) {
-            ds.optimize_indices(&OptimizeOptions::default())
+            ds.optimize_indices(&OptimizeOptions::new().index_names(vec![ID_INDEX.to_string()]))
                 .await
                 .map_err(lerr)?;
         }
