@@ -696,12 +696,8 @@ impl ControlPlane for Coordinator {
     fn record_call(&self, r: CallRecord) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let finished = (r.status != CallStatus::Running).then(now_micros);
-            let started = self
-                .catalog
-                .call(&r.id)
-                .await?
-                .map(|c| c.started)
-                .unwrap_or_else(now_micros);
+            // An update keeps the call's `started`.
+            let started = now_micros();
             self.catalog
                 .upsert_call(&CallRow {
                     id: r.id,

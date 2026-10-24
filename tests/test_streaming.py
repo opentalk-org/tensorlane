@@ -827,6 +827,21 @@ def test_a_delete_rewinds_only_its_bucket_and_the_others_read_nothing_again(p, m
     assert reads == [{"key": "k0", "read": 99}], "the other buckets keep their output and read nothing"
 
 
+def test_a_by_op_over_a_thousand_keys_runs_and_continues(p, tmp_path):
+    # A thousand buckets start and end at once; their call records queue for the catalog.
+    t = p.table("events", [{"id": f"r{i:04d}", "x": i, "key": f"k{i % 1000}"} for i in range(3000)])
+    dedup = fg.op(make_dedup(tmp_path / "reads.txt"), name="dedup", by="key", resume="seen")
+    p.worker("dedup", ops=[dedup], count=2)
+    run = dedup(t)
+    unique = p.table("unique", run.of(dict))
+    job = p.run(run, unique).wait(600)
+    assert job.status == "succeeded", job._error
+    t.append([{"id": "r9999", "x": 9999, "key": "new"}])
+    job = p.run(run, unique).wait(600)
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT count(*) AS n FROM unique")[0]["n"] == 1001
+
+
 def test_count_without_by_is_one_ddp_call(p):
     import os
 

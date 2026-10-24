@@ -276,7 +276,10 @@ pub struct StreamStage {
     streams: Vec<StreamArg>,
     resume_type: Option<String>,
     in_loop: bool,
+    slots: Arc<tokio::sync::Semaphore>,
 }
+
+const SETUP_SLOTS: usize = 4;
 
 impl StreamStage {
     pub fn new(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<StreamStage> {
@@ -304,6 +307,7 @@ impl StreamStage {
             resume_type,
             in_loop: ctx.plan.loop_of(&node.id).is_some(),
             op,
+            slots: Arc::new(tokio::sync::Semaphore::new(SETUP_SLOTS)),
         })
     }
 
@@ -341,7 +345,10 @@ impl StreamStage {
         let values = resolve_values(&ctx, &self.node).await?;
         let this = Arc::new(self);
         let first = match this.plan.by {
-            None => this.partition(&ctx, 0, &logs, values, out, None).await,
+            None => {
+                this.partition(&ctx, 0, &logs, values, out, None, true)
+                    .await
+            }
             Some(_) => this.buckets(&ctx, &logs, values, out).await,
         }
         .err();
@@ -386,6 +393,7 @@ impl StreamStage {
         let mut set: JoinSet<Result<()>> = JoinSet::new();
         let mut senders: HashMap<u32, tokio::sync::mpsc::Sender<(u64, RecordBatch)>> =
             HashMap::new();
+        let earlier: HashSet<u32> = self.output_buckets(ctx).await?.into_iter().collect();
         let open = |b: u32, set: &mut JoinSet<Result<()>>| {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let (this, ctx, logs, values, out) = (
@@ -395,11 +403,15 @@ impl StreamStage {
                 values.clone(),
                 out.clone(),
             );
-            set.spawn(async move { this.partition(&ctx, b, &logs, values, out, Some(rx)).await });
+            let had_output = earlier.contains(&b);
+            set.spawn(async move {
+                this.partition(&ctx, b, &logs, values, out, Some(rx), had_output)
+                    .await
+            });
             tx
         };
         // A bucket with earlier output runs even without rows: they may have been deleted.
-        for b in self.output_buckets(ctx).await? {
+        for &b in &earlier {
             senders.insert(b, open(b, &mut set));
         }
         let reader = CallFeed::new(
@@ -487,7 +499,7 @@ impl StreamStage {
         );
         let batches: Vec<RecordBatch> = ctx
             .sql
-            .query(&sql, &Params::None, &Snapshot::default())
+            .query(&sql, &Params::None, &own_rows(ctx))
             .await?
             .try_collect()
             .await
@@ -527,6 +539,8 @@ impl StreamStage {
         }
     }
 
+    /// `had_output`: the partition has yields from earlier runs.
+    #[allow(clippy::too_many_arguments)]
     async fn partition(
         &self,
         ctx: &Arc<Ctx>,
@@ -535,6 +549,7 @@ impl StreamStage {
         values: Option<RecordBatch>,
         out: Option<Sender>,
         pushed: Option<Pushed>,
+        had_output: bool,
     ) -> Result<()> {
         let parts = if self.plan.by.is_some() {
             BY_BUCKETS
@@ -545,9 +560,14 @@ impl StreamStage {
         let base = derive(self.plan.base, p, parts);
         let refresh = ctx.refresh(&self.op.name);
         let cacheable = !self.in_loop && !refresh;
+        let slot = self.slot().await?;
+        let found = match refresh {
+            true => None,
+            false => ctx.control.find_call(key).await?,
+        };
         if cacheable
             && self.stored_or_value()
-            && let Some(prev) = ctx.control.find_call(key).await?
+            && let Some(prev) = &found
             && prev.status == CallStatus::Succeeded
         {
             self.replay(ctx, p, out.as_ref()).await?;
@@ -606,15 +626,24 @@ impl StreamStage {
         // on from its last committed yield, as after a failed attempt (design §3.4, §5).
         // Inside a loop too: resuming is not a cache hit (§3.10).
         if matches!(start, Start::Fresh)
-            && !refresh
-            && let Some(prev) = ctx.control.find_call(key).await?
+            && let Some(prev) = &found
             && prev.status == CallStatus::Running
             && let Some(r) = self.last_resume(ctx, p, &Start::Fresh).await?
         {
             start = resume_from(r, Vec::new());
         }
-        self.run_call(ctx, p, key, base, logs, values, start, out, pushed)
-            .await
+        drop(slot);
+        self.run_call(
+            ctx, p, key, base, logs, values, start, out, pushed, had_output,
+        )
+        .await
+    }
+
+    /// One of `SETUP_SLOTS` buckets of this op that may look up or record its call at once
+    /// (with the queries finding where to resume): thousands of `by=` buckets start and end
+    /// together. Never held while a call reads its rows or waits for a commit.
+    async fn slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>> {
+        self.slots.acquire().await.map_err(Error::worker)
     }
 
     fn stored_or_value(&self) -> bool {
@@ -645,7 +674,7 @@ impl StreamStage {
         );
         Ok(Some(
             ctx.sql
-                .query(&sql, &Params::None, &Snapshot::default())
+                .query(&sql, &Params::None, &own_rows(ctx))
                 .await?,
         ))
     }
@@ -720,7 +749,7 @@ impl StreamStage {
         let sql = format!("SELECT * FROM \"{}\" WHERE {cond}", t.replace('"', "\"\""));
         let batches: Vec<RecordBatch> = ctx
             .sql
-            .query(&sql, &Params::None, &Snapshot::default())
+            .query(&sql, &Params::None, &own_rows(ctx))
             .await?
             .try_collect()
             .await
@@ -774,11 +803,13 @@ impl StreamStage {
                 // The version it read is gone: start over.
                 return fresh;
             };
-            // One row more than it read: whether rows were added.
+            // A fixed version: one row more than it read, to see whether rows were added (a
+            // live input waits for its rows).
+            let fixed = matches!(now.source, Source::Fixed { .. });
             let after = prefix(
                 &CallFeed::new(ctx.clone(), vec![now.clone()], select, by, skipped.clone()),
                 &read.param,
-                rows + 1,
+                rows + fixed as u64,
             )
             .await?;
             let changed = before
@@ -804,7 +835,8 @@ impl StreamStage {
             return fresh;
         };
         Ok(Continuation::Start(
-            self.resume_at(ctx, p, point, cursor.skipped.clone()).await?,
+            self.resume_at(ctx, p, point, cursor.skipped.clone())
+                .await?,
         ))
     }
 
@@ -846,6 +878,7 @@ impl StreamStage {
         mut start: Start,
         out: Option<Sender>,
         mut pushed: Option<Pushed>,
+        had_output: bool,
     ) -> Result<()> {
         let retries = self.op.options.retries;
         let mut skipped: HashSet<String> = match &start {
@@ -870,7 +903,9 @@ impl StreamStage {
                 Start::Resume { keep_until, .. } => Some(*keep_until),
                 Start::Fresh => None,
             };
-            if self.stored() {
+            // A bucket without earlier output has nothing to replace in its first attempt.
+            let earlier = had_output || replaced;
+            if self.stored() && earlier {
                 let readers = out.as_ref().filter(|_| replaced);
                 self.drop_after(ctx, p, keep_until, &run_calls, readers)
                     .await?;
@@ -889,9 +924,11 @@ impl StreamStage {
                     base: Some(base),
                 }
             };
+            let slot = self.slot().await?;
             ctx.control
                 .record_call(record(CallStatus::Running, 0, None, None))
                 .await?;
+            drop(slot);
             let started = fg_catalog_now();
             let feed_params = self.sources(ctx, logs);
             let feeds: Vec<Arc<CallFeed>> = (0..self.plan.ranks.max(1))
@@ -943,9 +980,11 @@ impl StreamStage {
                     {
                         let sink = ctx.sink(t);
                         sink.flush().await?;
-                        self.drop_after(ctx, p, keep_until, &run_calls, None)
-                            .await?;
-                        sink.flush().await?;
+                        if earlier {
+                            self.drop_after(ctx, p, keep_until, &run_calls, None)
+                                .await?;
+                            sink.flush().await?;
+                        }
                     }
                     // `FOR VERSION AS OF '<call id>'`: the rows this call read.
                     for s in &cursor.streams {
@@ -956,6 +995,7 @@ impl StreamStage {
                         }
                     }
                     let cursor_json = cursor.to_json();
+                    let slot = self.slot().await?;
                     ctx.control
                         .record_call(record(
                             CallStatus::Succeeded,
@@ -964,6 +1004,7 @@ impl StreamStage {
                             Some(cursor_json.clone()),
                         ))
                         .await?;
+                    drop(slot);
                     let rows_in: u64 = cursor
                         .streams
                         .iter()
@@ -1019,6 +1060,7 @@ impl StreamStage {
                             ..error.clone()
                         }],
                     );
+                    let slot = self.slot().await?;
                     ctx.control
                         .record_call(record(
                             CallStatus::Failed,
@@ -1027,6 +1069,7 @@ impl StreamStage {
                             Some(serde_json::to_string(&positions).unwrap_or_default()),
                         ))
                         .await?;
+                    drop(slot);
                     ctx.system.call(CallEvent {
                         id: call_id.clone(),
                         job: ctx.job_id.clone(),
@@ -1174,10 +1217,7 @@ impl StreamStage {
             t.replace('"', "\"\""),
             conds.join(" AND ")
         );
-        let mut rows = ctx
-            .sql
-            .query(&sql, &Params::None, &Snapshot::default())
-            .await?;
+        let mut rows = ctx.sql.query(&sql, &Params::None, &own_rows(ctx)).await?;
         let mut gone = Vec::new();
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
             gone.extend(
@@ -1513,6 +1553,15 @@ pub(crate) async fn cursor_rows(
 }
 
 /// Start again from a committed yield of the resume type and the read positions it carries.
+/// How the stage reads its own output table: with the job's recipes, so that thousands of
+/// `by=` buckets do not each read the catalog's.
+fn own_rows(ctx: &Ctx) -> Snapshot {
+    Snapshot {
+        recipes: Some(ctx.plan.recipes.clone().into_iter().collect()),
+        ..Snapshot::default()
+    }
+}
+
 fn resume_from(r: ResumeState, skipped: Vec<String>) -> Start {
     Start::Resume {
         keep_until: r.index,
