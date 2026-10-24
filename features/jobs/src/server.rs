@@ -245,7 +245,8 @@ impl LeaseClock {
     }
 }
 
-/// Partition leases per node runtime of a partitioned job.
+/// Partition leases per node runtime of a partitioned job: a slow node holds a small share
+/// when the queue empties.
 const LEASES_PER_NODE: u32 = 4;
 
 /// A lease running this long is handed to an idle node runtime (`FG_HANDOFF_MS`).
@@ -1603,7 +1604,9 @@ impl Server {
             return Ok(false);
         };
         let count = host.catalog.partitions(None).await?;
-        let ranges = PartitionRange::split(count, LEASES_PER_NODE * leasing.len() as u32);
+        // One lease per node: the home node merges the leases' rows by `_pos`, and every
+        // range holds rows all along the table, so a queued lease would stall the merge.
+        let ranges = PartitionRange::split(count, leasing.len() as u32);
         let mut plan = plan.clone();
         plan.split = Some(fg_protocol::SplitPlan {
             home: home.id.clone(),

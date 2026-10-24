@@ -443,7 +443,7 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
         leases = catalog(
             c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
         )
-        assert len(leases) == 12 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
     finally:
         c.close()
 
@@ -471,7 +471,7 @@ def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, mo
         leases = catalog(
             c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
         )
-        assert len(leases) == 12 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
         got = sorted(r["v"] for r in rows(p, "SELECT v FROM parts"))
         assert got == sorted([2 * i for i in range(600)] + [-2 * i for i in range(600)])
         assert sorted(r["v"] for r in rows(p, "SELECT v FROM pos")) == [2 * i for i in range(600)]

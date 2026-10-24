@@ -43,7 +43,9 @@ side).
   node other than the home node that can.
 - Everything else runs whole on one node runtime.
 - The coordinator cuts the P partitions into four ranges per node runtime, so a slow node
-  holds a small share when the others finish, and sends every
+  holds a small share when the others finish (one per node for a split job: the home node
+  merges the leases' rows by `_pos` and every range has rows all along the table, so a
+  queued lease would stall the merge), and sends every
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
