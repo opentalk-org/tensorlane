@@ -205,6 +205,14 @@ enum Start {
     },
 }
 
+/// What a call continuing an earlier one does.
+enum Continuation {
+    Start(Start),
+    /// It read every row it would read now, and there are no new ones: its output stands.
+    /// The earlier call's cursor, at the versions read now.
+    Unchanged(CallCursor),
+}
+
 /// How an attempt ended.
 enum Attempt {
     Done {
@@ -564,7 +572,35 @@ impl StreamStage {
             && !cursor.streams.is_empty()
             && cursor.read_each_stream_once()
         {
-            start = self.continuation(ctx, p, logs, &cursor).await?;
+            match self.continuation(ctx, p, logs, &cursor).await? {
+                Continuation::Start(s) => start = s,
+                // A `by=` bucket whose rows did not change while others did.
+                Continuation::Unchanged(cursor) => {
+                    self.replay(ctx, p, out.as_ref()).await?;
+                    ctx.control
+                        .record_call(CallRecord {
+                            id: new_call_id(),
+                            job_id: ctx.job_id.clone(),
+                            call_key: key,
+                            status: CallStatus::Succeeded,
+                            cursor: Some(cursor.to_json()),
+                            base: Some(base),
+                            ..prev.clone()
+                        })
+                        .await?;
+                    ctx.control.progress(
+                        &ctx.job_id,
+                        &self.op.name,
+                        Progress {
+                            rows_in: prev.rows_out,
+                            done: 0,
+                            cached: prev.rows_out,
+                            failed: 0,
+                        },
+                    );
+                    return Ok(());
+                }
+            }
         }
         // The same call was running when its node runtime went away (a re-lease): it goes
         // on from its last committed yield, as after a failed attempt (design §3.4, §5).
@@ -706,13 +742,16 @@ impl StreamStage {
         p: u32,
         logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
         cursor: &CallCursor,
-    ) -> Result<Start> {
+    ) -> Result<Continuation> {
+        let fresh = Ok(Continuation::Start(Start::Fresh));
         let skipped: HashSet<String> = cursor.skipped.iter().cloned().collect();
         let current = self.sources(ctx, logs);
         let mut limits = Vec::new();
-        for read in &cursor.streams {
+        let mut unchanged = cursor.clone();
+        let mut same = self.plan.by.is_some();
+        for (read, now_read) in cursor.streams.iter().zip(&mut unchanged.streams) {
             let Some(now) = current.iter().find(|c| c.name == read.param) else {
-                return Ok(Start::Fresh);
+                return fresh;
             };
             let old = Param {
                 name: read.param.clone(),
@@ -733,12 +772,13 @@ impl StreamStage {
             .await;
             let Ok(before) = before else {
                 // The version it read is gone: start over.
-                return Ok(Start::Fresh);
+                return fresh;
             };
+            // One row more than it read: whether rows were added.
             let after = prefix(
                 &CallFeed::new(ctx.clone(), vec![now.clone()], select, by, skipped.clone()),
                 &read.param,
-                rows,
+                rows + 1,
             )
             .await?;
             let changed = before
@@ -749,12 +789,23 @@ impl StreamStage {
             if let Some(m) = changed {
                 limits.push((read.param.clone(), m as u64));
             }
+            match &now.source {
+                Source::Fixed { version, .. } if after.len() == before.len() => {
+                    now_read.passes[0].version = *version;
+                }
+                _ => same = false,
+            }
+        }
+        if same && limits.is_empty() {
+            return Ok(Continuation::Unchanged(unchanged));
         }
         let yields = self.yield_points(ctx, p).await?;
         let Some(point) = resume_point(&yields, &limits) else {
-            return Ok(Start::Fresh);
+            return fresh;
         };
-        self.resume_at(ctx, p, point, cursor.skipped.clone()).await
+        Ok(Continuation::Start(
+            self.resume_at(ctx, p, point, cursor.skipped.clone()).await?,
+        ))
     }
 
     /// Start from yield `point`: its value and the read positions it was yielded at.

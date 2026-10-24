@@ -2,6 +2,7 @@
 continue / rewind / new call."""
 
 import dataclasses
+import json
 from collections.abc import Generator, Iterable, Iterator
 
 import pytest
@@ -789,6 +790,41 @@ def test_by_quota_continues_and_matches_a_fresh_run(p, tmp_path):
     a2 = p2.table("admitted", r2.of(dict))
     p2.run(r2, a2).wait()
     assert got == sorted(r["_id"] for r in rows(p2, "SELECT _id FROM admitted"))
+
+
+def test_a_delete_rewinds_only_its_bucket_and_the_others_read_nothing_again(p, module, tmp_path):
+    log = tmp_path / "calls.jsonl"
+    m = module(f"""
+        import dataclasses, json
+        from collections.abc import Iterable, Iterator
+
+        @dataclasses.dataclass
+        class Count:
+            n: int = 0
+
+        def count(rows: Iterable[dict], state: Count) -> Iterator[object]:
+            n, key, read = state.n, None, 0
+            for r in rows:
+                key, n, read = r["k"], n + 1, read + 1
+                yield Count(n)
+            with open({str(log)!r}, "a") as f:
+                f.write(json.dumps({{"key": key, "read": read}}) + "\\n")
+            yield {{"id": key or "none", "n": n}}
+    """)
+    t = p.table("events", [{"id": f"e{i:04d}", "k": f"k{i % 4}"} for i in range(400)])
+    op = fg.op(m.count, by="k", resume="state")
+    run = op(t, state=m.Count())
+    totals = p.table("totals", run.of(dict))
+    p.worker("w", ops=[op], count=2)
+    assert p.run(run, totals).wait(120).status == "succeeded"
+    log.unlink()
+    t.delete("e0000")
+    job = p.run(run, totals).wait(120)
+    assert job.status == "succeeded", job._error
+    got = sorted((r["_id"], r["n"]) for r in rows(p, "SELECT _id, n FROM totals"))
+    assert got == [("k0", 99), ("k1", 100), ("k2", 100), ("k3", 100)]
+    reads = [json.loads(line) for line in log.read_text().splitlines()]
+    assert reads == [{"key": "k0", "read": 99}], "the other buckets keep their output and read nothing"
 
 
 def test_count_without_by_is_one_ddp_call(p):

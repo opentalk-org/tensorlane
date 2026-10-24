@@ -893,7 +893,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
   another process with its state from its last yield. Changing `count` is placement
   (section 4): it moves buckets and recomputes nothing. A single hot key is still one
-  process.
+  process. After an edit of an input the run does not list, a bucket whose rows are all
+  as its last call read them, with no new ones, keeps that call's output and runs
+  nothing; only the edited rows' buckets run.
 
 **Deployment modes.** A machine's node runtime launches workers in one of three modes
 (`fg node --runtime …`); a cluster can mix them, and pipeline code never changes:
