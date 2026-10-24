@@ -650,9 +650,11 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
 `benches/volume.py N first` (3 node runtimes with `--memory 4GB`, 10 s commit interval,
 debug builds): peak RSS (VmHWM, MiB) of the coordinator and of node a, which runs the source
 job and is the split job's home node. "whole": the job ran on one node; "split": its 1→1 op
-ran in partition leases. The preloaded allocators were measured with
-`FG_BENCH_PRELOAD=<lib>`; glibc 4M whole was measured under heaptrack, whose heap peak was
-475 MiB.
+ran in partition leases. The rows come from the acceptance volume script, whose workload
+and preload hook `benches/volume.py` copies; the bench itself gave 667 / 1284 MiB for the
+1M mimalloc split row. glibc 4M whole was measured under heaptrack, whose heap peak was
+475 MiB. Each cell is one run: node a's figures of split runs vary with how leases are
+handed off, so the table supports the coordinator's figures only.
 
 | Allocator | Job | 1M coordinator | 1M node a | 4M coordinator | 4M node a |
 | --- | --- | --- | --- | --- | --- |
@@ -679,6 +681,12 @@ ran in partition leases. The preloaded allocators were measured with
   4M). At 10M (`benches/volume.py 10000000`, debug) the source job peaked at 488 MiB
   (coordinator) and 1403 MiB (node a); in the first run the machine's earlyoom stopped
   node a at 2733 MiB RSS, so the 10M first run and all-hit rerun have no numbers.
+- **Split jobs are slower** than the same job whole: the volume first run at 4M took 466 s
+  split against 158 s whole, and the 1M all-hit rerun 64.6 s against 36.5 s. Leases of a
+  third of the work outlast `FG_HANDOFF_MS` and move; the home node runs the 1→N op, the
+  view and the dedup alone.
+- **The all-hit rerun of the whole volume job** grows faster than the rows: 36 s at 1M,
+  389 s at 4M. It is not profiled.
 - **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 746 MiB
   at 1M rows and 1680 MiB at 4M, 2.25x for 4x the rows; heaptrack puts its heap peak at
   301 and 484 MiB, the growth in commit writes waiting in the sinks.
