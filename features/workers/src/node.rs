@@ -156,6 +156,8 @@ pub struct NodeHost {
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
     pub(crate) procs: Mutex<BTreeMap<String, Arc<Proc>>>,
     pub(crate) jobs: Mutex<HashMap<String, Arc<JobState>>>,
+    /// Woken when a job's lease arrives: a peer may relay its rows here first.
+    job_added: Notify,
     pub(crate) peers: tokio::sync::Mutex<HashMap<String, Arc<Peer>>>,
     /// Woken when a worker process connects or becomes free.
     pub(crate) notify: Notify,
@@ -420,6 +422,7 @@ impl NodeHost {
             projects: Default::default(),
             procs: Mutex::default(),
             jobs: Mutex::default(),
+            job_added: Notify::new(),
             peers: Default::default(),
             notify: Notify::new(),
             overlay,
@@ -750,6 +753,7 @@ impl NodeHost {
             .lock()
             .unwrap()
             .insert(job_id.clone(), job.clone());
+        self.job_added.notify_waiters();
 
         self.start_share(&job, &pn).await?;
 
@@ -2135,6 +2139,23 @@ impl NodeHost {
         ))
     }
 
+    /// The job of a relayed `Batch`. Its lease reaches each node on its own, so a peer can
+    /// relay rows before this node has the job.
+    async fn relayed_job(&self, job: &str) -> Result<Arc<JobState>> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let added = self.job_added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            if let Some(j) = self.jobs.lock().unwrap().get(job).cloned() {
+                return Ok(j);
+            }
+            if tokio::time::timeout_at(deadline, added).await.is_err() {
+                return Err(Error::NotFound(format!("relayed job {job}")));
+            }
+        }
+    }
+
     /// Run a peer's `Batch` / `Read` on a local process, or stop a call it relayed here
     /// (`Request` `abort`); the reply keeps the peer's seq. `back` is the connection the
     /// frame came on: a relayed call reads its stream parameters over it.
@@ -2190,13 +2211,7 @@ impl NodeHost {
                 ..
             } => {
                 let (op, mode, process) = (op.clone(), *mode, *process);
-                let job = self
-                    .jobs
-                    .lock()
-                    .unwrap()
-                    .get(job)
-                    .cloned()
-                    .ok_or_else(|| Error::NotFound("relayed job".into()))?;
+                let job = self.relayed_job(job).await?;
                 let (proc, hold) = match (mode, process) {
                     (fg_protocol::BatchMode::Stream | fg_protocol::BatchMode::Source, Some(k)) => {
                         let worker = job
