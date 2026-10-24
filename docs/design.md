@@ -914,7 +914,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   packages use their own cache directory (section 6).
 - `docker://` envs run as images in `docker` and `k3s` mode, and are unpacked in `process`
   mode.
-- The coordinator runs as a process or a Deployment, with Postgres.
+- The coordinator runs as a process or a Deployment, with Postgres. `deploy/k3s/` holds
+  the Deployment and the node runtime's DaemonSet (not yet run on a real cluster).
 
 **Scale-out (10–100 machines), each invisible to the API:**
 - **Partitions.** Rows are assigned to P partitions (fixed per project, default 1024) by

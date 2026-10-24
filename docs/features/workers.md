@@ -80,6 +80,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_NO_CGROUP` | `fg node` | Run process workers without cgroups, so without memory or CPU limits | unset |
 | `FG_DOCKER_SOCKET` | `fg node --runtime docker` | Docker Engine API socket | `/var/run/docker.sock` |
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
+| `FG_NODE_NAME` | `fg node --runtime k3s` | Kubernetes node its worker pods are pinned to | the host id |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command | none |
 | `FG_CLUSTER` | `fg worker --connect fg://`, `fg sql`, `fg diagram` | The coordinator | none |
 
