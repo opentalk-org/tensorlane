@@ -52,7 +52,8 @@ fn int_batch(bytes: usize) -> RecordBatch {
 fn serve(path: std::path::PathBuf) {
     Listener::unix(path)
         .unwrap()
-        .serve(hello("server", "h"), |conn, h| async move {
+        .serve(hello("server", "h"), |incoming| async move {
+            let (conn, h) = incoming.accept().await.unwrap();
             let (peer, mut incoming) = Peer::start(conn, h);
             while let Some(f) = incoming.recv().await {
                 if let Message::Request { seq, .. } = f.message {

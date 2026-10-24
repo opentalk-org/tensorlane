@@ -45,7 +45,8 @@ fn hello(role: &str, host: &str) -> Message {
 fn reader(path: std::path::PathBuf) {
     Listener::unix(path)
         .unwrap()
-        .serve(hello("worker", "h"), |conn, h| async move {
+        .serve(hello("worker", "h"), |incoming| async move {
+            let (conn, h) = incoming.accept().await.unwrap();
             let (peer, mut incoming) = Peer::start(conn, h);
             while let Some(f) = incoming.recv().await {
                 if let Message::Request { seq, .. } = f.message {
@@ -62,9 +63,10 @@ fn reader(path: std::path::PathBuf) {
 fn node(path: std::path::PathBuf, b: std::path::PathBuf, to_host: &'static str) {
     Listener::unix(path)
         .unwrap()
-        .serve(hello("node", "h"), move |conn, h| {
+        .serve(hello("node", "h"), move |incoming| {
             let b = b.clone();
             async move {
+                let (conn, h) = incoming.accept().await.unwrap();
                 let (to_b, _) = connect(&b, to_host).await;
                 let (peer, mut incoming) = Peer::start(conn, h);
                 while let Some(f) = incoming.recv().await {
