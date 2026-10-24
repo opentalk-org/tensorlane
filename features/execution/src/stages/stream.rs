@@ -276,6 +276,9 @@ pub struct StreamStage {
     streams: Vec<StreamArg>,
     resume_type: Option<String>,
     in_loop: bool,
+    /// A `store=False` call read only through `t.of(T)` tables: those tables and their
+    /// types. They hold its yields, so they serve its hits.
+    projections: Vec<(String, String)>,
     slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -299,13 +302,19 @@ impl StreamStage {
                 .find(|p| &p.name == r)
                 .and_then(|p| p.annotation.clone())
         });
+        let table = index.table_of(&node.id).map(str::to_string);
+        let projections = match &table {
+            Some(t) if !op.options.store => projections(index, &node.id, t),
+            _ => Vec::new(),
+        };
         Ok(StreamStage {
             node: node.clone(),
             plan,
-            table: index.table_of(&node.id).map(str::to_string),
+            table,
             streams: stream_args(node),
             resume_type,
             in_loop: ctx.plan.loop_of(&node.id).is_some(),
+            projections,
             op,
             slots: Arc::new(tokio::sync::Semaphore::new(SETUP_SLOTS)),
         })
@@ -565,11 +574,13 @@ impl StreamStage {
             true => None,
             false => ctx.control.find_call(key).await?,
         };
-        if cacheable
-            && self.stored_or_value()
-            && let Some(prev) = &found
-            && prev.status == CallStatus::Succeeded
-        {
+        let hit = match &found {
+            Some(prev) if cacheable && prev.status == CallStatus::Succeeded => {
+                self.stored_or_value() || self.projected(ctx, p, &prev.id).await?
+            }
+            _ => false,
+        };
+        if hit && let Some(prev) = &found {
             self.replay(ctx, p, out.as_ref()).await?;
             ctx.control.progress(
                 &ctx.job_id,
@@ -658,9 +669,21 @@ impl StreamStage {
         p: u32,
         columns: &str,
     ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
-        let Some(t) = &self.table else {
-            return Ok(None);
-        };
+        match &self.table {
+            Some(t) => self.rows_of(ctx, t, p, columns, "ORDER BY _pos").await,
+            None => Ok(None),
+        }
+    }
+
+    /// `SELECT columns FROM t` over the rows of partition `p`, then `tail`.
+    async fn rows_of(
+        &self,
+        ctx: &Ctx,
+        t: &str,
+        p: u32,
+        columns: &str,
+        tail: &str,
+    ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
         if ctx.tables.latest(t).await?.is_none() {
             return Ok(None);
         }
@@ -670,7 +693,7 @@ impl StreamStage {
             String::new()
         };
         let sql = format!(
-            "SELECT {columns} FROM \"{}\"{filter} ORDER BY _pos",
+            "SELECT {columns} FROM \"{}\"{filter} {tail}",
             t.replace('"', "\"\"")
         );
         Ok(Some(
@@ -678,8 +701,55 @@ impl StreamStage {
         ))
     }
 
+    /// Whether the `t.of(T)` tables of a `store=False` call hold this partition's yields of
+    /// `call` and no others.
+    async fn projected(&self, ctx: &Ctx, p: u32, call: &str) -> Result<bool> {
+        if self.projections.is_empty() {
+            return Ok(false);
+        }
+        let columns = format!(
+            "count(*) AS n, count(CASE WHEN _call = {} THEN 1 END) AS own",
+            quote(call)
+        );
+        let mut rows = 0;
+        for (t, _) in &self.projections {
+            let Some(stream) = self.rows_of(ctx, t, p, &columns, "").await? else {
+                return Ok(false);
+            };
+            let b: Vec<RecordBatch> = stream.try_collect().await.map_err(Error::sql)?;
+            let count = |c: &str| {
+                b.first()
+                    .and_then(|b| b.column_by_name(c))
+                    .map(|a| a.as_primitive::<arrow::datatypes::Int64Type>().value(0))
+                    .unwrap_or(0)
+            };
+            if count("n") != count("own") {
+                return Ok(false);
+            }
+            rows += count("n");
+        }
+        Ok(rows > 0)
+    }
+
     async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<()> {
         let Some(out) = out else { return Ok(()) };
+        if !self.stored_or_value() {
+            // The yields as the `t.of(T)` stages read them: each table's rows with its type.
+            for (t, type_name) in &self.projections {
+                let columns = format!(
+                    "*, _pos, _job, _parent, _call, _cursor, {} AS \"type\"",
+                    quote(type_name)
+                );
+                let Some(mut rows) = self.rows_of(ctx, t, p, &columns, "ORDER BY _pos").await?
+                else {
+                    continue;
+                };
+                while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
+                    out.send(Msg::rows(b, false)).await?;
+                }
+            }
+            return Ok(());
+        }
         let Some(mut rows) = self
             .partition_rows(ctx, p, "*, _pos, _job, _parent, _call, _cursor")
             .await?
@@ -1556,6 +1626,24 @@ pub(crate) async fn cursor_rows(
 /// Start again from a committed yield of the resume type and the read positions it carries.
 /// How the stage reads its own output table: with the job's recipes, so that thousands of
 /// `by=` buckets do not each read the catalog's.
+/// The `t.of(T)` tables and types of `node`'s yields table `yields`, when those are its only
+/// readers (none if another node reads it).
+fn projections(index: &GraphIndex<'_>, node: &str, yields: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for n in index.spec.nodes.iter().filter(|n| n.id != node) {
+        if !index.inputs(n).iter().any(|i| i.table == yields) {
+            continue;
+        }
+        match (&n.kind, index.table_of(&n.id)) {
+            (NodeKind::Of { type_name, .. }, Some(t)) => {
+                out.push((t.to_string(), type_name.clone()))
+            }
+            _ => return Vec::new(),
+        }
+    }
+    out
+}
+
 fn own_rows(ctx: &Ctx) -> Snapshot {
     Snapshot {
         recipes: Some(ctx.plan.recipes.clone().into_iter().collect()),

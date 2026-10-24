@@ -272,7 +272,9 @@ has `type` and the yields' fields as columns.
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
 - A `store=False` node has no committed version, so it runs as part of whichever node reads
-  it, directly or through `t.of(T)` over its yields.
+  it, directly or through `t.of(T)` over its yields. A `store=False` streaming call read
+  only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
+  with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
 
 **Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of
@@ -720,15 +722,16 @@ so their draws can depend on each other.
 
 | You want | Control |
 | --- | --- |
-| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it |
+| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
 | Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
 | Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
-A trainer with `store=False` saves no metrics or checkpoints and cannot resume, so keep the
-default for trainers. Job records, errors, logs and read positions are always kept; they
+A trainer with `store=False` keeps only the `t.of(T)` tables of its yields and cannot
+resume: a failed or changed call starts again from its first row. Keep the default for
+trainers. Job records, errors, logs and read positions are always kept; they
 are per job and per call, not per row.
 
 ## 5 Resume (training without training features)
