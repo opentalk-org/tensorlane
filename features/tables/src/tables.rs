@@ -2342,6 +2342,23 @@ mod layout_tests {
             .map(|i| zs.is_valid(i).then(|| zs.value(i)))
             .collect();
         assert_eq!(got, vec![None, None, None, Some("Zr3"), Some("Zr4"), None]);
+        // A new column prepared before rows were appended in a new fragment: stale too.
+        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap();
+        t.append_rows("t", vec![rows(6..8)]).await.unwrap();
+        let stale = t.commit_prepared("t", w).await;
+        assert!(stale.as_ref().is_err_and(is_stale), "{stale:?}");
+        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap();
+        t.commit_prepared("t", w).await.unwrap();
+        assert_eq!(
+            t.latest("t")
+                .await
+                .unwrap()
+                .unwrap()
+                .count_rows(None)
+                .await
+                .unwrap(),
+            8
+        );
     }
 
     #[tokio::test]
@@ -2726,10 +2743,15 @@ pub fn is_commit_conflict(e: &Error) -> bool {
 }
 
 /// Whether committing a prepared write failed because the table changed since it was
-/// prepared: a conflicting commit, or columns another commit added first under the field
-/// ids it gave its own new columns. Prepared again on the latest version, it commits.
+/// prepared: a conflicting commit, columns another commit added first under the field ids
+/// it gave its own new columns, or new columns for fewer fragments than the table has now
+/// (rows appended since). Prepared again on the latest version, it commits.
 pub fn is_stale(e: &Error) -> bool {
     is_commit_conflict(e)
-        || e.to_string()
-            .contains("Merge must preserve the dataset's field ids")
+        || [
+            "Merge must preserve the dataset's field ids",
+            "Merge operation reduced fragment count",
+        ]
+        .iter()
+        .any(|m| e.to_string().contains(m))
 }
