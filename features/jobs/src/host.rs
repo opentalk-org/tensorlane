@@ -121,11 +121,23 @@ impl ProjectHost {
                 .await?;
             return Ok(built);
         }
-        let verdicts: Vec<std::result::Result<(), String>> = footer
+        let mut verdicts: Vec<std::result::Result<(), String>> = footer
             .entries
             .iter()
             .map(|e| fresh(&e.job, &e.table, e.generation).map_err(|err| err.to_string()))
             .collect();
+        // A stale lease's entries go whole: its system records (fg.calls, fg.logs) with them.
+        let stale: HashMap<(&str, u64), String> = footer
+            .entries
+            .iter()
+            .zip(&verdicts)
+            .filter_map(|(e, v)| Some(((e.job.as_str(), e.generation), v.clone().err()?)))
+            .collect();
+        for (e, v) in footer.entries.iter().zip(&mut verdicts) {
+            if let Some(err) = stale.get(&(e.job.as_str(), e.generation)) {
+                *v = Err(err.clone());
+            }
+        }
         let fresh =
             fg_partitions::read_entries(&self.store, path, &footer, |i, _| verdicts[i].is_ok());
         let fresh_index: Vec<usize> = (0..verdicts.len())
@@ -745,14 +757,20 @@ mod tests {
             &host.store,
             path,
             footer,
-            vec![(entry("stale", 1), refs()), (entry("fresh", 2), refs())],
+            vec![
+                (entry("stale", 1), refs()),
+                (entry("fresh", 2), refs()),
+                (entry("fg.calls", 1), refs()),
+            ],
         )
         .await
         .unwrap();
         let built = host
             .compact_log(
                 path,
-                |_, _, generation| match generation {
+                // System records pass alone; they go with their lease's outputs.
+                |_, table, generation| match generation {
+                    _ if table.starts_with("fg.") => Ok(()),
                     2 => Ok(()),
                     _ => Err(Error::Planning("stale lease".into())),
                 },
@@ -762,10 +780,12 @@ mod tests {
             .unwrap();
         assert!(
             matches!(built[0], fg_partitions::Built::Refused(_))
-                && matches!(built[1], fg_partitions::Built::Applied(Some(_))),
+                && matches!(built[1], fg_partitions::Built::Applied(Some(_)))
+                && matches!(built[2], fg_partitions::Built::Refused(_)),
             "{built:?}"
         );
         assert!(host.tables.latest("stale").await.unwrap().is_none());
+        assert!(host.tables.latest("fg.calls").await.unwrap().is_none());
         let fresh = host.tables.latest("fresh").await.unwrap().unwrap();
         assert_eq!(RefTarget::of(&fresh), Some(target));
         let tags: Vec<String> = host
@@ -785,7 +805,7 @@ mod tests {
             let c = h.catalog.clone();
             async move { c.logs().await.unwrap() }
         };
-        assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 1)]);
+        assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
         drop(host);
         std::fs::remove_file(dir.path().join("store/_catalog.sqlite")).unwrap();
         for f in ["_catalog.sqlite-wal", "_catalog.sqlite-shm"] {
@@ -800,6 +820,6 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(index(&rebuilt).await, vec![(path.into(), "n".into(), 1, 1)]);
+        assert_eq!(index(&rebuilt).await, vec![(path.into(), "n".into(), 1, 2)]);
     }
 }

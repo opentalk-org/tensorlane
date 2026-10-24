@@ -189,6 +189,7 @@ async fn flush(
                 )));
             } else if let Some(err) = e["error"].as_str() {
                 // Refused for good: a stale lease, or a job outside the project.
+                tracing::error!(%path, job = %batch[i].job, table = %batch[i].table, "the coordinator refused a commit: {err}");
                 out[i] = Err(Error::PermissionDenied(err.to_string()));
             } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
                 out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
