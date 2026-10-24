@@ -46,6 +46,14 @@ reaches a worker, and what the deployment modes do. The semantics are in
   and catalog. Uploads wait in the node's disk cache until the client asks it to `settle`
   them, which it does before the table write or `p.run` that names them. The coordinator
   answers a client's `Fetch` with `PermissionDenied`.
+- Edits of editable tables (`p.table` rows, `append`, `update`, `delete`) run on the data
+  node in two phases, as a job's commits do. The node writes the rows as files (an
+  uncommitted Lance transaction; an upsert also deletes the rows it replaces in the same
+  commit). The coordinator reserves their positions (`edit_reserve`), commits the
+  transaction (`edit_commit`), records the commit and sends the edit to every node. A
+  transaction found stale is written again. The node then keeps the `_id` index up to
+  date. Rows that add or widen columns travel with the commit and the coordinator writes
+  them.
 
 ## Settings
 

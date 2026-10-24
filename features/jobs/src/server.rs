@@ -878,7 +878,10 @@ impl Server {
             tokio::spawn(async move {
                 let r = match role.as_str() {
                     "client" => me.client_call(&project, &method, &frame).await,
-                    "node" => me.node_call(&access, &method, &frame.message_args()).await,
+                    "node" => {
+                        me.node_call(&access, &method, &frame.message_args(), frame.body.clone())
+                            .await
+                    }
                     "worker" if method == "worker_cert" => {
                         me.worker_cert(&access, &frame.message_args())
                     }
@@ -1925,13 +1928,40 @@ impl Server {
         }
     }
 
-    async fn node_call(&self, access: &Access, method: &str, args: &Value) -> Result<Value> {
+    async fn node_call(
+        &self,
+        access: &Access,
+        method: &str,
+        args: &Value,
+        body: Option<RecordBatch>,
+    ) -> Result<Value> {
         // Every message carries its project; a node acts only for the projects it serves.
         if let Some(p) = args.get("project").and_then(Value::as_str) {
             access.check(p)?;
         }
         let project = || arg_str(args, "project");
         match method {
+            // A client's edit of an editable table, written by the data node (its rows never
+            // come here).
+            "edit_reserve" => {
+                let host = self.project(project()?).await?;
+                let n = args["n"].as_u64().unwrap_or(0);
+                Ok(json!(host.reserve(arg_str(args, "table")?, n).await?))
+            }
+            "edit_commit" => {
+                let host = self.project(project()?).await?;
+                let edit = fg_tables::Edit::from_wire(&args["edit"], body)?;
+                let table = edit.table.clone();
+                Ok(match host.commit_edit(edit).await? {
+                    fg_tables::Committed::Version(v) => {
+                        if let Some(v) = v {
+                            self.edited(project()?, &host, &table, v).await;
+                        }
+                        json!({"version": v})
+                    }
+                    fg_tables::Committed::Stale => json!({"stale": true}),
+                })
+            }
             "ready" => {
                 self.node_ready(
                     arg_str(args, "node")?,
@@ -2150,8 +2180,6 @@ impl Server {
             return Ok(Value::Null);
         }
         let host = self.project(project).await?;
-        let body = frame.body.as_ref();
-        let need_body = || body.ok_or_else(|| Error::Protocol(format!("{method} needs a body")));
         let v: Value = match method {
             "declare" => {
                 host.declare(arg_str(&args, "table")?).await?;
@@ -2165,22 +2193,6 @@ impl Server {
                 )
                 .await?;
                 Value::Null
-            }
-            "sync_literal" | "append" | "update" | "delete" => {
-                let table = arg_str(&args, "table")?;
-                let v = match method {
-                    "sync_literal" => {
-                        host.sync_literal(table, need_body()?, arg_str(&args, "hash")?)
-                            .await?
-                    }
-                    "append" => host.append(table, need_body()?).await?,
-                    "update" => host.update(table, need_body()?).await?,
-                    _ => host.delete(table, arg_str(&args, "row_id")?).await?,
-                };
-                if let Some(v) = v {
-                    self.edited(project, &host, table, v).await;
-                }
-                json!(v)
             }
             "submit" => {
                 let req: RunRequest = parse(arg(&args, "request")?)?;
