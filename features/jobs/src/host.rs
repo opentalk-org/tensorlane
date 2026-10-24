@@ -790,7 +790,7 @@ mod tests {
         assert!(host.tables.latest("stale").await.unwrap().is_none());
         assert!(host.tables.latest("fg.calls").await.unwrap().is_none());
         let fresh = host.tables.latest("fresh").await.unwrap().unwrap();
-        assert_eq!(RefTarget::of(&fresh), Some(target));
+        assert_eq!(RefTarget::of(&fresh), Some(target.clone()));
         let tags: Vec<String> = host
             .tables
             .latest("t")
@@ -808,6 +808,39 @@ mod tests {
             let c = h.catalog.clone();
             async move { c.logs().await.unwrap() }
         };
+        assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
+        // A log refused whole stays out of the index.
+        let late = "logs/n/2.fglog";
+        let footer = fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq: 2,
+            written: 0,
+            entries: vec![],
+            built: None,
+        };
+        fg_partitions::write_log(
+            &host.store,
+            late,
+            footer,
+            vec![(entry("stale", 1), refs()), (entry("fg.calls", 1), refs())],
+        )
+        .await
+        .unwrap();
+        let built = host
+            .compact_log(
+                late,
+                |_, _, _| Err(Error::Planning("stale lease".into())),
+                |_, _| fg_partitions::Rows::MayExist,
+            )
+            .await
+            .unwrap();
+        assert!(
+            built
+                .iter()
+                .all(|b| matches!(b, fg_partitions::Built::Refused(_)))
+        );
         assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
         drop(host);
         std::fs::remove_file(dir.path().join("store/_catalog.sqlite")).unwrap();

@@ -104,7 +104,8 @@ side).
 - The node then calls `log` on the coordinator. The coordinator checks every entry's
   generation, builds the fresh ones into Lance (one commit per job and table in the log,
   tables in parallel), records the commits, and adds the log to the catalog's `logs` table
-  (applied and rejected counts). That table is the only index of logs.
+  (applied and rejected counts). That table is the only index of logs. A log with no
+  applied entry (every entry refused or stale) is not added.
 - A built log is replaced by its footer and each entry's result (the version it made, or
   why it was refused): its rows are in Lance, and a node retrying the log after a
   coordinator restart gets the same results without the log being built twice.

@@ -284,7 +284,8 @@ impl Catalog {
     }
 
     /// Record a registered commit log: the coordinator's log index, the only way readers
-    /// find logs. Entries written under a stale lease count as rejected; nothing applies them.
+    /// find logs. Entries written under a stale lease count as rejected; nothing applies them,
+    /// so a log with no applied entry is not indexed.
     pub async fn record_log(
         &self,
         path: &str,
@@ -292,6 +293,9 @@ impl Catalog {
         applied: usize,
         rejected: usize,
     ) -> Result<()> {
+        if applied == 0 {
+            return Ok(());
+        }
         sqlx::query("INSERT INTO logs (project, path, node, applied, rejected, time) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (project, path) DO NOTHING")
             .bind(&self.project)
             .bind(path)

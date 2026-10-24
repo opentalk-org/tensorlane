@@ -5,6 +5,7 @@ commit logs, and the coordinator fences stale lease holders."""
 import json
 import os
 import pathlib
+import re
 import signal
 import sqlite3
 import subprocess
@@ -526,17 +527,9 @@ def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypa
             assert job.wait(120).status == "succeeded", job._error
         finally:
             os.killpg(stopped.p.pid, signal.SIGCONT)
-        wait_for(
-            lambda: (
-                catalog(
-                    c,
-                    p,
-                    "SELECT count(*) FROM logs WHERE project = ? AND node LIKE 'node-b-%' AND rejected > 0",
-                )[0][0]
-                > 0
-            ),
-            what="node b's late log to be refused",
-        )
+        late = refused_log(stopped)
+        # Nothing of b's late log applied, so the log index does not list it.
+        assert catalog(c, p, "SELECT count(*) FROM logs WHERE project = ? AND path = ?", (late,)) == [(0,)]
         got = rows(p, "SELECT _id, d FROM nums")
         assert len(got) == 800 and len({r["_id"] for r in got}) == 800
         assert all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
@@ -955,8 +948,14 @@ def test_sim_a_lost_machine_leases_move_and_rows_commit_once(sim, tmp_path, modu
     assert p.sql(q).to_arrow().combine_chunks().equals(ref.sql(q).to_arrow().combine_chunks())
 
 
-def sim_late_logs_refused(s, p, host):
-    """Commit logs of `host` the coordinator refused, from the Postgres catalog."""
+def refused_log(node, timeout=60.0):
+    """The path of a commit log of `node` the coordinator refused, from its log line."""
+    line = node.line_containing("the coordinator refused a commit", timeout)
+    return re.search(r"path=(\S+)", re.sub(r"\x1b\[[0-9;]*m", "", line)).group(1)
+
+
+def sim_log_indexed(s, p, path):
+    """Whether the log index of the Postgres catalog lists the commit log at `path`."""
     out = s.coord.run(
         "psql",
         "-h",
@@ -967,9 +966,9 @@ def sim_late_logs_refused(s, p, host):
         "postgres",
         "-tA",
         "-c",
-        f"SELECT count(*) FROM logs WHERE project = '{p.name}' AND node LIKE 'node-{host}-%' AND rejected > 0",
+        f"SELECT count(*) FROM logs WHERE project = '{p.name}' AND path = '{path}'",
     )
-    return int(out.strip())
+    return int(out.strip()) > 0
 
 
 @pytest.mark.sim
@@ -989,7 +988,7 @@ def test_sim_a_cut_off_or_stopped_machine_is_fenced(sim, module, counter, fault)
         assert job.wait(300).status == "succeeded", job._error
     finally:
         late.heal() if fault == "partition" else late.cont()
-    wait_for(lambda: sim_late_logs_refused(s, p, "m4") > 0, 120, "m4's late log to be refused")
+    assert not sim_log_indexed(s, p, refused_log(s.nodes["m4"], 120))
     sim_rows_are_right(p, 2000)
 
 
