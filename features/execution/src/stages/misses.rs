@@ -126,7 +126,11 @@ async fn attempt(
         .iter()
         .map(|p| (p.outcome.as_ref(), p.rows.as_slice()))
         .collect();
-    let compute = parts.iter().map(|(r, _)| r.compute).max().unwrap_or_default();
+    let compute = parts
+        .iter()
+        .map(|(r, _)| r.compute)
+        .max()
+        .unwrap_or_default();
     let (values, worker) = merge(ctx, n, &parts).await?;
     Ok(RowsResponse {
         values,
