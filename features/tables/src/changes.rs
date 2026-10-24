@@ -69,24 +69,33 @@ impl ChangeLog {
             if j.edits.front().is_some_and(|(v, _, _)| *v > version + 1) && version > 0 {
                 return None;
             }
+            // Per id: whether its last edit wrote it, and when that state began (for order).
+            let mut last: HashMap<&str, (bool, usize)> = HashMap::new();
+            let mut seq = 0;
+            let mut to = version;
+            for (v, written, deleted) in j.edits.iter().filter(|(v, _, _)| *v > version) {
+                let edits = written.iter().map(|id| (id, true));
+                for (id, wrote) in edits.chain(deleted.iter().map(|id| (id, false))) {
+                    let e = last.entry(id.as_str()).or_insert((!wrote, 0));
+                    if e.0 != wrote {
+                        *e = (wrote, seq);
+                        seq += 1;
+                    }
+                }
+                to = *v;
+            }
+            let mut ids: Vec<(&str, bool, usize)> =
+                last.into_iter().map(|(id, (w, s))| (id, w, s)).collect();
+            ids.sort_unstable_by_key(|(_, _, s)| *s);
             let mut out = Changes {
-                version,
+                version: to,
                 ..Changes::default()
             };
-            for (v, written, deleted) in j.edits.iter().filter(|(v, _, _)| *v > version) {
-                for id in written {
-                    out.deleted.retain(|d| d != id);
-                    if !out.written.contains(id) {
-                        out.written.push(id.clone());
-                    }
+            for (id, wrote, _) in ids {
+                match wrote {
+                    true => out.written.push(id.to_string()),
+                    false => out.deleted.push(id.to_string()),
                 }
-                for id in deleted {
-                    out.written.retain(|w| w != id);
-                    if !out.deleted.contains(id) {
-                        out.deleted.push(id.clone());
-                    }
-                }
-                out.version = *v;
             }
             Some(out)
         })
@@ -107,5 +116,19 @@ mod tests {
         assert_eq!(c.deleted, vec!["a".to_string()]);
         assert_eq!(c.version, 3);
         assert!(log.since("t", 3).unwrap().written.is_empty());
+    }
+
+    #[test]
+    fn merges_many_ids_in_linear_time() {
+        let log = ChangeLog::default();
+        let ids: Vec<String> = (0..200_000).map(|i| format!("r{i}")).collect();
+        log.record("t", 2, ids.clone(), vec![]);
+        log.record("t", 3, vec![], vec!["r5".into()]);
+        let started = std::time::Instant::now();
+        let c = log.since("t", 1).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(c.written.len(), 199_999);
+        assert_eq!(c.written[..2], ["r0".to_string(), "r1".to_string()]);
+        assert_eq!(c.deleted, vec!["r5".to_string()]);
     }
 }
