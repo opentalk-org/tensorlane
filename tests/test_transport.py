@@ -39,7 +39,9 @@ def test_every_connection_begins_with_hello_and_a_workers_hello_names_it(tmp_pat
         node = c.node("h1")
         p = c.project(monkeypatch)
         t = p.table("t", [{"id": "a", "x": 1}])
-        t["y"] = fg.op(double)(t.x)
+        op = fg.op(double)
+        p.worker("dbl", ops=[op], cpu=2, memory="1GB")
+        t["y"] = op(t.x)
         assert p.run(t.y).wait(120).status == "succeeded"
         for proc in (c.server, node):
             first = {}
@@ -49,7 +51,9 @@ def test_every_connection_begins_with_hello_and_a_workers_hello_names_it(tmp_pat
         hellos = [fields(rest) for _, d, msg, rest in traced(node.lines) if (d, msg) == ("recv", "Hello")]
         worker = next(h for h in hellos if h["role"] == "worker")
         assert worker["project"] == p.name and worker["language"] == "python"
-        assert worker["worker"] == 'Some("default")' and worker["token"] == "set"
+        assert worker["worker"] == 'Some("dbl")' and worker["token"] == "set"
+        assert worker["ops"] == '["double"]', worker
+        assert (worker["cpu"], worker["gpu"], worker["memory"]) == ("2", "0", str(2**30)), worker
         assert int(worker["process"]) > 0 and worker["host"] == "h1"
         assert worker["transports"] != "[]"
         assign = next(fields(r) for _, d, m, r in traced(node.lines) if (d, m) == ("send", "Assign"))

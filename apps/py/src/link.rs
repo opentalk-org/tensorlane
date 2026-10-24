@@ -34,7 +34,8 @@ impl WorkerLink {
     /// with `identity`: JSON with the worker's `cert`, `key` and the cluster `ca`) as a
     /// process of `worker` in `project`.
     #[new]
-    #[pyo3(signature = (address, project, worker, token, host, ops, identity=None))]
+    /// `resources`: JSON of the `Resources` the worker was started with.
+    #[pyo3(signature = (address, project, worker, token, host, ops, resources=None, identity=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
@@ -44,8 +45,13 @@ impl WorkerLink {
         token: Option<String>,
         host: String,
         ops: Vec<String>,
+        resources: Option<String>,
         identity: Option<String>,
     ) -> PyResult<WorkerLink> {
+        let resources: Resources = match resources {
+            Some(r) => serde_json::from_str(&r).map_err(|e| to_py(Error::protocol(e)))?,
+            None => Resources::default(),
+        };
         let (address, tls) = match identity {
             None => (Address::Unix(address.into()), None),
             Some(id) => {
@@ -64,7 +70,7 @@ impl WorkerLink {
             worker: Some(worker),
             ops,
             language: "python".into(),
-            resources: Resources::default(),
+            resources,
             transports: vec![],
             host,
             labels: vec![],

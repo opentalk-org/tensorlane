@@ -289,7 +289,8 @@ def main() -> None:
         worker_name,
         os.environ.get("FG_WORKER_TOKEN"),
         host,
-        [],
+        json.loads(os.environ.get("FG_WORKER_OPS", "[]")),
+        os.environ.get("FG_WORKER_RESOURCES"),
         identity,
     )
     services = _NodeServices(link)

@@ -1144,6 +1144,20 @@ impl NodeHost {
             vars.insert("FG_HOST_POLICY".into(), "1".into());
         }
         let memory_bytes = parse_memory(&spec.memory)?;
+        // For its `Hello`.
+        vars.insert(
+            "FG_WORKER_OPS".into(),
+            serde_json::to_string(&spec.ops).unwrap_or_default(),
+        );
+        let resources = fg_protocol::Resources {
+            cpu: spec.cpu,
+            gpu: spec.gpu,
+            memory_bytes,
+        };
+        vars.insert(
+            "FG_WORKER_RESOURCES".into(),
+            serde_json::to_string(&resources).unwrap_or_default(),
+        );
         if memory_bytes > 0 {
             vars.insert("FG_ARENA_BYTES".into(), (memory_bytes / 2).to_string());
         }
@@ -1479,6 +1493,7 @@ impl NodeHost {
             token,
             ops,
             code,
+            language,
             ..
         } = &h
         else {
@@ -1546,8 +1561,14 @@ impl NodeHost {
         if let Ok(pid) = process.parse::<u32>() {
             proc.pid.store(pid, Ordering::SeqCst);
         }
+        // A Python process serves its worker's ops of each job; its `Hello` lists those
+        // it was started with.
         *proc.declared.lock().unwrap() = Declared {
-            ops: ops.clone(),
+            ops: if language == "python" {
+                Vec::new()
+            } else {
+                ops.clone()
+            },
             code: code.clone(),
         };
         let logs = proc.logs.clone();
