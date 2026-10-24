@@ -783,7 +783,7 @@ def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, mo
             b = f.read_bytes()
             n = int.from_bytes(b[-16:-8], "little")
             kinds |= {(e["table"], e["kind"]) for e in json.loads(b[-16 - n : -16])["entries"]}
-        assert ("per_k", "replace") in kinds
+        assert ("per_k", "prepared") in kinds
         assert ("fg.calls", "append") in kinds
     finally:
         c.close()
