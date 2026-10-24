@@ -885,8 +885,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Commits** every ~10 s or 64 MB per node: outputs, cache entries and read positions in
     Lance. A commit is durable only after every blob it references is in the object store.
     Commits are idempotent by row key, so execution is at-least-once but results are
-    exactly-once. Ops slower than the commit interval (paid APIs, LLM calls) commit each
-    row as it finishes, so a crash repeats at most the rows in flight.
+    exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
+    calls; the wait for a free process does not count) commit each row as it finishes, so a crash repeats at most the rows in flight.
 - **Cache probe** is a merge of input rows against cache entries in position order; nothing
   is loaded into a hash table.
 - **`by=` routing.** Keys hash to 4096 fixed buckets. Each bucket is one call with its own
