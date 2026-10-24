@@ -673,9 +673,7 @@ impl StreamStage {
             t.replace('"', "\"\"")
         );
         Ok(Some(
-            ctx.sql
-                .query(&sql, &Params::None, &own_rows(ctx))
-                .await?,
+            ctx.sql.query(&sql, &Params::None, &own_rows(ctx)).await?,
         ))
     }
 

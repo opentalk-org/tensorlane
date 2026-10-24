@@ -1320,8 +1320,8 @@ impl TableStage {
                 )?;
             }
         }
-        // An op slower than the commit interval commits each batch as it finishes; the cells
-        // first, since a stored column's cache entries point at them.
+        // An op slower than the commit interval commits each batch as it finishes (the table's
+        // commit takes the cache entries of its cells along).
         if slow && c.op.options.store {
             if c.keep == Keep::Table {
                 ctx.sink(&self.table).flush().await?;
