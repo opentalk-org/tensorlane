@@ -35,7 +35,7 @@ side).
   committed tables: no streaming, source or value calls, views, loops, live tables,
   `follow=True` or `limit=`. It needs two or more ready node runtimes.
 - A job whose listed 1→1 ops are over committed tables, next to other listed steps
-  (streaming calls, N→1 and value calls, views) and no 1→N op, splits too: its 1→1 ops run in
+  (1→N ops, streaming calls, N→1 and value calls, views), splits too: its 1→1 ops run in
   partition leases, the rest on its home node, which reads their rows as they come
   ("Streaming into the home node" below). Its leases go to the nodes that can host the
   per-row ops' workers, and each such node runs them on its own share of those workers'
@@ -131,7 +131,7 @@ side).
   connection (or straight into the home node's inbox when it runs the lease itself). The
   rows go as they leave the stage, before the lease commits them; a lease pushes its end
   once its run ended and its commits are built.
-- The home node runs every listed step but the leases' 1→1 ops. In place of the stage of
+- The home node runs every listed step but the leases' 1→1 ops, its 1→N ops included. In place of the stage of
   a table those ops compute, it merges the leases' streams by `_pos` (k-way, one head batch
   per lease) and hands the rows to the table's readers, each taking its part as the table
   stage would.

@@ -23,6 +23,7 @@ fg-workers.workspace = true
 fg-auth.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+mimalloc.workspace = true
 arrow.workspace = true
 clap.workspace = true
 futures.workspace = true

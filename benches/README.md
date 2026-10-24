@@ -645,10 +645,51 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
   7.8 MB and 9.4 MB after the first run: this gc did not shrink the cache back to one
   recipe's entries. That is not explained yet.
 
+## Allocator and memory at volume
+
+`benches/volume.py N first` (3 node runtimes with `--memory 4GB`, 10 s commit interval,
+debug builds): peak RSS (VmHWM, MiB) of the coordinator and of node a, which runs the source
+job and is the split job's home node. "whole": the job ran on one node; "split": its 1→1 op
+ran in partition leases. The rows come from the acceptance volume script, whose workload
+and preload hook `benches/volume.py` copies; the bench itself gave 667 / 1284 MiB for the
+1M mimalloc split row. glibc 4M whole was measured under heaptrack, whose heap peak was
+475 MiB. Each cell is one run: node a's figures of split runs vary with how leases are
+handed off, so the table supports the coordinator's figures only.
+
+| Allocator | Job | 1M coordinator | 1M node a | 4M coordinator | 4M node a |
+| --- | --- | --- | --- | --- | --- |
+| glibc | whole | 627 | 1625 | 1604 | 2962 |
+| glibc, `MALLOC_ARENA_MAX=2` | whole | | | 611 | 2119 |
+| jemalloc 5.3 (preload) | whole | 584 | 1583 | 767 | 4840 |
+| mimalloc 3.3 (preload) | whole | 605 | 1484 | 754 | 2548 |
+| glibc | split | 1252 | 1386 | 2434 | 1951 |
+| mimalloc (built into `fg`) | split | 645 | 1239 | 645 | 2851 |
+
+- glibc's per-thread arenas keep memory the Lance IO threads freed: the coordinator's heap
+  peak grows 368 → 475 MiB from 1M to 4M while its RSS doubles.
+- `fg` uses mimalloc. `MALLOC_ARENA_MAX=2` measured as well, but setting it from `fg` needs
+  an `unsafe` `mallopt` outside the two crates that may use `unsafe`.
+- About 100 MiB of each RSS is file-backed (the debug binary).
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
   still found through the `_id` index, at 0.5–0.6M rows/s.
+- **Coordinator memory** stays near 650 MiB from 1M to 4M rows (above), above the
+  200 MB of C-SCALE-014; most of it is commit-log entries and view syncs it applies.
+- **Node memory** of the home node of a split job grows with rows (1.2 GB at 1M, 2.9 GB at
+  4M). At 10M (`benches/volume.py 10000000`, debug) the source job peaked at 488 MiB
+  (coordinator) and 1403 MiB (node a); in the first run the machine's earlyoom stopped
+  node a at 2733 MiB RSS, so the 10M first run and all-hit rerun have no numbers.
+- **Split jobs are slower** than the same job whole: the volume first run at 4M took 466 s
+  split against 158 s whole, and the 1M all-hit rerun 64.6 s against 36.5 s. Leases of a
+  third of the work outlast `FG_HANDOFF_MS` and move; the home node runs the 1→N op, the
+  view and the dedup alone.
+- **The all-hit rerun of the whole volume job** grows faster than the rows: 36 s at 1M,
+  389 s at 4M. It is not profiled.
+- **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 746 MiB
+  at 1M rows and 1680 MiB at 4M, 2.25x for 4x the rows; heaptrack puts its heap peak at
+  301 and 484 MiB, the growth in commit writes waiting in the sinks.
 - **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;

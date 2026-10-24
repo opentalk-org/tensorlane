@@ -13,6 +13,11 @@ use fg_store::Store;
 use fg_tables::Tables;
 use futures::TryStreamExt;
 
+/// glibc's per-thread arenas keep freed memory of the many Lance IO threads: at 4M rows of a
+/// volume run the coordinator held 1.6 GB RSS for a 475 MB heap peak (benches/README.md).
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "fg",

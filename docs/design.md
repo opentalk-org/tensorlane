@@ -885,8 +885,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Commits** every ~10 s or 64 MB per node: outputs, cache entries and read positions in
     Lance. A commit is durable only after every blob it references is in the object store.
     Commits are idempotent by row key, so execution is at-least-once but results are
-    exactly-once. Ops slower than the commit interval (paid APIs, LLM calls) commit each
-    row as it finishes, so a crash repeats at most the rows in flight.
+    exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
+    calls; the wait for a free process does not count) commit each row as it finishes, so a crash repeats at most the rows in flight.
 - **Cache probe** is a merge of input rows against cache entries in position order; nothing
   is loaded into a hash table.
 - **`by=` routing.** Keys hash to 4096 fixed buckets. Each bucket is one call with its own
@@ -916,7 +916,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   packages use their own cache directory (section 6).
 - `docker://` envs run as images in `docker` and `k3s` mode, and are unpacked in `process`
   mode.
-- The coordinator runs as a process or a Deployment, with Postgres.
+- The coordinator runs as a process or a Deployment, with Postgres. `deploy/k3s/` holds
+  the Deployment and the node runtime's DaemonSet (not yet run on a real cluster).
 
 **Scale-out (10–100 machines), each invisible to the API:**
 - **Partitions.** Rows are assigned to P partitions (fixed per project, default 1024) by
@@ -934,7 +935,7 @@ changes only how v1 is laid out across machines, never what a user sees.
   one commit are one object, not 10 000. A hash the store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
-  other listed steps (streaming calls, views) on the home node, each lease pushes its rows
+  other listed steps (1→N ops, streaming calls, views) on the home node, each lease pushes its rows
   to the home node over node-to-node TCP as they are computed, and commits behind them.
   The home node merges the leases' streams by `_pos`; a lease run again under a newer
   generation replaces the older one's rows, and rows already passed on are dropped, so its

@@ -570,9 +570,15 @@ impl TableStage {
                 }
             }
         }
-        if ctx.has_sink(&this.table) {
-            ctx.sink(&this.table).flush().await?;
-        }
+        // The rows and every column's cache entries at once: on a cluster they share a log.
+        let mut sinks: Vec<String> = std::iter::once(this.table.clone())
+            .chain(this.columns.iter().map(|c| format!("cache:{}", c.op.name)))
+            .filter(|s| ctx.has_sink(s))
+            .collect();
+        sinks.sort();
+        sinks.dedup();
+        futures::future::try_join_all(sinks.iter().map(|s| async { ctx.sink(s).flush().await }))
+            .await?;
         for c in &this.columns {
             if let Some(h) = *c.hits_only.lock().unwrap() {
                 ctx.system.call(CallEvent {
@@ -593,9 +599,6 @@ impl TableStage {
                     cursor: None,
                     gpu_seconds: 0.0,
                 });
-            }
-            if ctx.has_sink(&format!("cache:{}", c.op.name)) {
-                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
             }
         }
         Ok(())
@@ -1188,7 +1191,7 @@ impl TableStage {
                     .await?;
             }
             computed_values = Some((values, meta));
-            slow = started.elapsed() > ctx.config.commit_interval;
+            slow = resp.compute > ctx.config.commit_interval;
         } else if own_hits + cache_hits > 0 {
             // All hits: no worker ran, but the rows and hits still count.
             let mut h = c.hits_only.lock().unwrap();

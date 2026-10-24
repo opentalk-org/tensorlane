@@ -72,6 +72,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `examples/actor/` - Step-API training against an actor, with a CPU stand-in trainer (`train.py --store DIR` or `--cluster ADDR`)
 - `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
+- `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
+- `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 
 ## Requirements

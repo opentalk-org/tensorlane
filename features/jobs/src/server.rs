@@ -284,9 +284,9 @@ fn partitionable(plan: &JobPlan) -> bool {
     })
 }
 
-/// The per-row part of a job that splits by partition while its other listed steps run on
-/// the home node, reading its rows as they come (design §7): its listed 1→1 columns, over
-/// tables no listed step produces, and those tables. `None` when there is no such part or
+/// The per-row part of a job that splits by partition while its other listed steps (1→N
+/// ops among them) run on the home node, reading its rows as they come (design §7): its
+/// listed 1→1 columns, over tables no listed step produces, and those tables. `None` when there is no such part or
 /// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
 fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
     use fg_protocol::{NodeKind, Shape};
@@ -328,11 +328,7 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
             } => {
                 home_columns.insert(table_of(id)?);
             }
-            NodeKind::Call {
-                shape: Shape::Expand | Shape::ExpandStream,
-                ..
-            }
-            | NodeKind::Graph { .. } => return None,
+            NodeKind::Graph { .. } => return None,
             _ => {}
         }
     }

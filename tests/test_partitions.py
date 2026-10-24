@@ -390,6 +390,11 @@ def streaming_ops(module, ec, slow=0.0):
             for r in rows:
                 note(op="consume", x=r["x"])
                 yield {{"x": r["x"], "d": r["d"]}}
+
+        def split(d: int) -> Iterator[dict]:
+            note(op="split", x=d)
+            yield {{"part": 0, "v": d}}
+            yield {{"part": 1, "v": -d}}
         """
     )
 
@@ -432,6 +437,38 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
             c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
         )
         assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+    finally:
+        c.close()
+
+
+def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t, out = split_job(p, m, 600)
+        split = fg.op(m.split, key=None)
+        parts = p.table("parts", split(t.d))
+        p.worker("splitter", ops=[split], hosts="trainer", memory="1GB")
+        pos = p.view("pos", "SELECT _id, v FROM parts WHERE part = 0")
+        job = p.run(t.d, parts, pos, out).wait(180)
+        assert job.status == "succeeded", job._error
+        ec = counter()
+        doubled = [e for e in ec if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(600)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b", "c"}
+        assert {e["host"] for e in ec if e["op"] == "split"} == {"t"}
+        leases = catalog(
+            c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+        )
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        got = sorted(r["v"] for r in rows(p, "SELECT v FROM parts"))
+        assert got == sorted([2 * i for i in range(600)] + [-2 * i for i in range(600)])
+        assert sorted(r["v"] for r in rows(p, "SELECT v FROM pos")) == [2 * i for i in range(600)]
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(600)]
     finally:
         c.close()
 
@@ -535,6 +572,33 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         for node, n in per_node.items():
             assert n <= seconds / 1.0 + 2 * leases + 2, (node, n, seconds, leases)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 600
+    finally:
+        c.close()
+
+
+def test_waiting_for_a_worker_process_does_not_make_an_op_slow(tmp_path, monkeypatch, module, counter):
+    # Each call computes 0.6 s and waits ~1.8 s for the one process (4 batches in flight):
+    # only the compute counts against the 2 s interval, so cells wait for the interval.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="2000")
+    try:
+        c.node("a")
+        slow = module(
+            """
+            import time
+            def tick(x: int) -> int:
+                time.sleep(0.6)
+                return x
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(30)])
+        t["e"] = fg.op(slow.tick)(t.x)
+        start = time.monotonic()
+        assert p.run(t.e).wait(180).status == "succeeded"
+        seconds = time.monotonic() - start
+        logs = list((c.tmp / "store" / p.name / "logs").glob("*/*.fglog"))
+        assert len(logs) <= seconds / 2.0 + 3, (len(logs), seconds)
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE e = x")[0]["n"] == 30
     finally:
         c.close()
 
@@ -1026,6 +1090,24 @@ def log_entries(c, p) -> list[dict]:
         n = int.from_bytes(b[-16:-8], "little")
         out += json.loads(b[-16 - n : -16])["entries"]
     return out
+
+
+def test_a_run_ends_with_one_commit_log(tmp_path, monkeypatch, module, counter):
+    # No log is due within the run: every stored output's last writes share one log.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="600000")
+    try:
+        c.node("a")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["d"] = fg.op(m.double)(t.x)
+        assert p.run(t.d).wait(180).status == "succeeded"
+        logs = sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"))
+        assert len(logs) == 1, [f.name for f in logs]
+        assert {e["table"] for e in log_entries(c, p)} >= {"nums", "cache:double", "fg.calls"}
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 200
+    finally:
+        c.close()
 
 
 def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, module, counter):
