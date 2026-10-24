@@ -32,6 +32,8 @@ pub trait CommitLog: Send + Sync {
 enum Cmd {
     Write(Write),
     Flush(oneshot::Sender<Result<()>>),
+    /// Queue the buffered writes for commit now, without waiting for it.
+    Hand(oneshot::Sender<()>),
 }
 
 pub struct CommitSink {
@@ -88,6 +90,15 @@ impl CommitSink {
         rx.await.map_err(|_| self.stopped())?
     }
 
+    /// Queue everything written so far for commit, ahead of whatever is queued after this
+    /// returns (in the same commit log or an earlier one, or committed already).
+    pub async fn hand(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.tx.send(Cmd::Hand(tx)).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+
     /// Final commit; returns the rows written.
     pub async fn close(self) -> Result<u64> {
         drop(self.tx);
@@ -103,11 +114,22 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
     let mut pending: Vec<oneshot::Receiver<Result<Option<u64>>>> = Vec::new();
     let mut last = Instant::now();
     let interval = ctx.config.commit_interval;
+    // A stored column's cache entries point at its cells: they are queued first, so a
+    // node that dies after committing cells has their entries too (no recompute).
+    let caches_first = !table.starts_with("cache:") && !table.starts_with("fg.");
+    let hand_caches = || async {
+        if caches_first {
+            for c in ctx.sinks_of(|t| t.starts_with("cache:")) {
+                c.hand().await;
+            }
+        }
+    };
     loop {
         let wait = interval.saturating_sub(last.elapsed());
         let cmd = tokio::select! {
             c = rx.recv() => c,
             _ = tokio::time::sleep(wait), if !buf.is_empty() => {
+                hand_caches().await;
                 total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
                 bytes = 0;
                 last = Instant::now();
@@ -116,6 +138,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
         };
         match cmd {
             None => {
+                hand_caches().await;
                 total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await?;
                 settle(&mut pending).await?;
                 return Ok(total);
@@ -127,13 +150,21 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 bytes += w.bytes();
                 buf.push(w);
                 if bytes >= ctx.config.commit_bytes {
+                    hand_caches().await;
                     total +=
                         apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
                     bytes = 0;
                     last = Instant::now();
                 }
             }
+            Some(Cmd::Hand(done)) => {
+                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
+                bytes = 0;
+                last = Instant::now();
+                let _ = done.send(());
+            }
             Some(Cmd::Flush(done)) => {
+                hand_caches().await;
                 let r =
                     match apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await {
                         Ok(n) => settle(&mut pending).await.map(|()| n),

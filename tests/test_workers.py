@@ -259,6 +259,37 @@ def test_killed_node_is_replaced_without_duplicates(cluster, monkeypatch, module
     assert len(noted) > len(set(noted)) == 3000
 
 
+def test_rows_committed_before_a_node_dies_are_not_computed_again(cluster, monkeypatch, module, counter):
+    # Rows slower than the commit interval commit as they finish; a faster row commits with
+    # the next slow one. Each commit carries the rows' cache entries with their cells.
+    first = cluster.node("h1", FG_COMMIT_INTERVAL_MS="2000")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        import asyncio
+        async def slow(x: int) -> int:
+            note("slow", x)
+            await asyncio.sleep([1.0, 2.5, 1.2, 2.7, 8, 8][x])
+            return x * 10
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": f"r{i}", "x": i, "text": "w"} for i in range(6)])
+    t["y"] = fg.op(m.slow, concurrency=2, timeout=120)(t.x)
+    job = p.run(t.y)
+    done = lambda: [r["_id"] for r in rows(p, "SELECT _id FROM nums WHERE y IS NOT NULL")]  # noqa: E731
+    wait_for(lambda: len(done()) == 4, 60, "4 rows committed")
+    committed = done()
+    first.kill()
+    before = len(counter())
+    cluster.node("h2")
+    assert job.wait(180).status == "succeeded", job._error
+    again = [e["x"] for e in counter()[before:] if e["op"] == "slow"]
+    assert not {f"r{x}" for x in again} & set(committed), (committed, again)
+    assert rows(p, "SELECT count(*) AS n FROM nums WHERE y = 10 * x")[0]["n"] == 6
+
+
 def test_a_step_runs_next_to_its_producer(cluster, monkeypatch, module, counter):
     cluster.node("h1")
     cluster.node("h2")

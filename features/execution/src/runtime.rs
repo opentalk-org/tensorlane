@@ -181,6 +181,16 @@ impl Ctx {
         Ok(c)
     }
 
+    /// The commit sinks open now of the tables `which` picks.
+    pub(crate) fn sinks_of(&self, which: impl Fn(&str) -> bool) -> Vec<Arc<CommitSink>> {
+        let sinks = self.sinks.lock().unwrap();
+        sinks
+            .iter()
+            .filter(|(t, _)| which(t))
+            .map(|(_, s)| s.clone())
+            .collect()
+    }
+
     pub fn has_sink(&self, table: &str) -> bool {
         self.sinks.lock().unwrap().contains_key(table)
     }
