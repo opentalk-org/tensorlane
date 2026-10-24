@@ -123,9 +123,20 @@ builds on the machine (load average 10–15):
 | shared-memory arena | 8 MB batches | 16.0 GB/s | 41.7 GB/s | 5 GB/s (C-PERF-003): met |
 | shared-memory arena | 64 MB batches | 1.85 GB/s | 7.41 GB/s (p99 low 5.15) | 5 GB/s: met |
 | Unix socket | 8 MB / 64 MB batches | 0.91 / 0.34 GB/s | 0.82 / 0.33 GB/s | shared memory ≥ 5x: met (51x / 22x) |
-| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 168k msg/s (Unix socket: 199k) | 200k msg/s: **missed** in this loaded run; not rerun idle |
+| shared-memory arena | 1-row batches, 64 in flight | 206k msg/s | 168k msg/s (Unix socket: 199k) | 200k msg/s: missed in this loaded run; met in the rerun below |
 | shared-memory arena | 1-row round trip | p50 15 µs, p99 29 µs | p50 17 µs, p99 36 µs | p50 ≤ 30 µs: met |
 | wire bytes of a per-row `Batch` | 1 Float64 column of a 10-column table | 20.3 B/row | 8.13 B/row (1.02x the column) | ≤ 1.2x the column: met |
+
+Rerun of the same release build (`cargo bench -p fg-benches --bench transport`), two runs
+with load average 2.1–2.5:
+
+| Bench | Input | Run 1 | Run 2 | Target |
+| --- | --- | --- | --- | --- |
+| shared-memory arena | 1-row batches, 64 in flight | median 222k msg/s, p99 low 181k | median 228k msg/s, p99 low 174k | 200k msg/s: met (median) |
+| Unix socket | 1-row batches, 64 in flight | median 229k msg/s | median 272k msg/s | none |
+| shared-memory arena | 1-row round trip | p50 15.6 µs, p99 30 µs | p50 15.7 µs, p99 33 µs | p50 ≤ 30 µs: met |
+| shared-memory arena | 8 / 64 MB batches | 42.2 / 7.04 GB/s | not rerun | 5 GB/s: met |
+| shared-memory arena | 8 / 64 MB private batches | 1.00 byte copied per payload byte | not rerun | one copy (into the arena) |
 
 Tensor hand-off between workers through the node (`benches/benches/handoff.rs`: worker A
 sends a float32 batch to the node, which forwards it to worker B; three connections over
@@ -714,8 +725,8 @@ handed off, so the table supports the coordinator's figures only.
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;
   the other slots keep running, so 4 slow batches at once stall the stage.
-- **Small messages** over shared memory measured 168k msg/s with 64 in flight under load;
-  the 200k target was met idle before and is not re-measured idle.
+- **Small messages** over shared memory reach 222–228k msg/s (median) with 64 in flight
+  at load 2; the slowest run of five drops to 174–181k.
 - **Coordinator CPU** at about 10 commits/s is 6.5–12% of a core with the debug `fg`
   (10–15 ms of CPU per commit), above the 5% target; the release build is not measured
   yet (see "Coordinator CPU per commit").
