@@ -204,8 +204,9 @@ struct ChunkLease {
     range: PartitionRange,
     node: String,
     generation: u64,
-    /// `LeaseClock` time when it was issued.
-    started: std::time::Duration,
+    /// `LeaseClock` time when it was issued, or of the last commit log carrying its writes:
+    /// a lease that commits is making progress and is not handed off.
+    progressed: std::time::Duration,
     /// How often its range moved to another node by hand-off.
     handoffs: u32,
 }
@@ -245,7 +246,7 @@ impl LeaseClock {
 }
 
 /// Partition leases per node runtime of a partitioned job.
-const LEASES_PER_NODE: u32 = 1;
+const LEASES_PER_NODE: u32 = 4;
 
 /// A lease running this long is handed to an idle node runtime (`FG_HANDOFF_MS`).
 fn handoff_after() -> std::time::Duration {
@@ -1752,10 +1753,10 @@ impl Server {
                         .enumerate()
                         .filter(|(_, l)| {
                             l.node != node
-                                && now.saturating_sub(l.started)
+                                && now.saturating_sub(l.progressed)
                                     >= after.saturating_mul(1 << l.handoffs.min(16))
                         })
-                        .min_by_key(|(_, l)| l.started)
+                        .min_by_key(|(_, l)| l.progressed)
                         .map(|(i, _)| i)
                     else {
                         // Leases still run elsewhere: ask again later, one may come back.
@@ -1773,7 +1774,7 @@ impl Server {
                 range,
                 node: node.to_string(),
                 generation,
-                started: self.lease_time(),
+                progressed: self.lease_time(),
                 handoffs,
             });
             (project, (range, generation), moved)
@@ -1904,6 +1905,22 @@ impl Server {
         }
     }
 
+    /// A commit log of `job`'s partition lease `generation` arrived: the lease is making
+    /// progress.
+    fn progressed(&self, job: &str, generation: u64) {
+        let now = self.lease_time();
+        if let Some(l) = self
+            .jobs
+            .lock()
+            .unwrap()
+            .get_mut(job)
+            .and_then(|j| j.chunks.as_mut())
+            .and_then(|c| c.running.iter_mut().find(|l| l.generation == generation))
+        {
+            l.progressed = now;
+        }
+    }
+
     fn check_generation(&self, project: &str, job: &str, generation: u64) -> Result<()> {
         match self.jobs.lock().unwrap().get(job) {
             Some(j) if j.project != project => Err(Error::PermissionDenied(format!(
@@ -1967,7 +1984,9 @@ impl Server {
                                     "lease generation {generation} of {job}: the job has ended"
                                 )));
                             }
-                            self.check_generation(project, job, generation)
+                            self.check_generation(project, job, generation)?;
+                            self.progressed(job, generation);
+                            Ok(())
                         },
                         |job, table| match self.jobs.lock().unwrap().get(job) {
                             Some(j) if !j.redone && j.plan.new_tables.contains(table) => {

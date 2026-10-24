@@ -217,7 +217,9 @@ def test_partition_count_is_fixed_per_project(tmp_path, monkeypatch):
         c.close()
 
 
-def test_a_slow_node_hands_off_its_partitions(tmp_path, monkeypatch, module, counter):
+def test_a_slow_node_keeps_its_leases_and_takes_a_small_share(tmp_path, monkeypatch, module, counter):
+    # The slow node's leases take ~5 s, longer than the hand-off time, but each commits a
+    # log every 200 ms: they are making progress and are not handed off.
     c = Cluster(tmp_path, FG_HANDOFF_MS="1500")
     try:
         for h in ("fast1", "fast2", "slow"):
@@ -233,11 +235,16 @@ def test_a_slow_node_hands_off_its_partitions(tmp_path, monkeypatch, module, cou
         moved = catalog(
             c, p, "SELECT node FROM leases WHERE project = ? AND job = ? AND status = 'moved'", [job.id]
         )
-        assert moved and all("slow" in n for (n,) in moved)
+        assert moved == []
+        ec = counter()
+        assert sorted(e["x"] for e in ec if e["op"] == "double") == list(range(1200)), (
+            "each row computed once"
+        )
+        per_host = {h: sum(e["host"] == h for e in ec) for h in ("fast1", "fast2", "slow")}
+        assert per_host["slow"] < min(per_host["fast1"], per_host["fast2"]), per_host
         got = rows(p, "SELECT _id, d FROM nums")
         assert len(got) == 1200 and all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
-        # Without hand-off the slow node's share (~100 rows per lease at 50 ms) would take
-        # at least 4 leases x 5 s.
+        # A third of the rows on the slow node would take 400 x 50 ms = 20 s.
         assert took < 20, took
     finally:
         c.close()

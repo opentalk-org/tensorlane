@@ -42,7 +42,8 @@ side).
   processes (at least one each), so a lost node loses no other node's rows. It needs a
   node other than the home node that can.
 - Everything else runs whole on one node runtime.
-- The coordinator cuts the P partitions into one range per node runtime and sends every
+- The coordinator cuts the P partitions into four ranges per node runtime, so a slow node
+  holds a small share when the others finish, and sends every
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
@@ -50,11 +51,13 @@ side).
 - **Locality.** A node asking `next_chunk` gets first a queued range overlapping one it
   last finished in that project, whose data its disk cache likely holds (design §7);
   else the front of the queue. The coordinator remembers one holder per range, in memory.
-- **Hand-off.** When the queue is empty, an idle node gets the oldest lease that has run
-  longer than `FG_HANDOFF_MS` (default 30 s) on another node, under a new generation. The
-  old holder's commits are refused from then on; its `chunk_done` does not count.
-  Each hand-off of a range doubles the time before it can move again, so a lease longer
-  than the hand-off time ends instead of moving between idle nodes forever.
+- **Hand-off.** When the queue is empty, an idle node gets the lease on another node
+  whose last commit log (or its start) is oldest and older than `FG_HANDOFF_MS` (default
+  30 s), under a new generation. A lease that commits a log at each commit interval is
+  making progress and keeps its node, however long it runs; `FG_HANDOFF_MS` must exceed
+  `FG_COMMIT_INTERVAL_MS`. The old holder's commits are refused from then on; its
+  `chunk_done` does not count. Each hand-off of a range doubles the time before it can
+  move again, so a stalled range does not move between idle nodes forever.
 - **Lost node.** Its running leases go back to the front of the queue.
 - **Lease clock.** Lease ages advance only while the coordinator runs (a 100 ms tick that
   adds at most two ticks per step), so a stopped coordinator hands no lease off when it
