@@ -517,6 +517,11 @@ impl Conn {
         c
     }
 
+    /// Trace a `Hello` exchanged on the stream before this connection was made of it.
+    pub(crate) fn trace_hello(&self, dir: &str, hello: &Message) {
+        trace(self.tx.conn, dir, self.kind, hello, 0, ("none", 0));
+    }
+
     /// Switch a stream connection to the transport settled at `Hello` (shared memory is
     /// a Unix socket plus the arena).
     pub(crate) fn settle(&mut self, kind: TransportKind) {

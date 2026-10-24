@@ -199,7 +199,10 @@ async fn introduce(mut stream: Stream, addr: &Address, hello: Message) -> Result
         .and_then(|s| TransportKind::parse(s))
         .ok_or_else(|| Error::Protocol("peer chose no transport".into()))?;
     tracing::debug!(%addr, transport = kind.as_str(), "FGP connection");
-    Ok((Conn::over_stream(stream, kind), reply))
+    let conn = Conn::over_stream(stream, kind);
+    conn.trace_hello("send", &hello);
+    conn.trace_hello("recv", &reply);
+    Ok((conn, reply))
 }
 
 /// A connection's bytes before its transport is settled.
@@ -345,6 +348,8 @@ impl Incoming {
         write_message(&mut self.stream, &self.reply).await?;
         let mut conn = Conn::over_stream(self.stream, self.chosen);
         conn.remote = self.remote;
+        conn.trace_hello("recv", &self.peer);
+        conn.trace_hello("send", &self.reply);
         tracing::debug!(transport = self.chosen.as_str(), "FGP connection accepted");
         Ok((conn, self.peer))
     }
