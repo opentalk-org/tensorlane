@@ -1461,13 +1461,12 @@ def test_a_query_waits_for_a_node_runtime_to_connect(tmp_path, monkeypatch):
     c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000", FG_LOG="info")
     try:
         p = c.project(monkeypatch)
-        p.table("t", [{"id": "a", "x": 1}])
         start = time.monotonic()
         with pytest.raises(Exception, match="no node runtime serving project"):
-            rows(p, "SELECT x FROM t")
+            rows(p, "SELECT 1 AS x")
         assert time.monotonic() - start >= 5.5, "it waited for the grace"
         got = []
-        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT x FROM t")))
+        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT 1 AS x")))
         query.start()
         c.node("a")
         query.join(30)
