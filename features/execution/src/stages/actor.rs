@@ -146,7 +146,12 @@ impl Actors {
 struct CallRows {
     state: Mutex<RowsState>,
     grew: Notify,
+    drained: Notify,
 }
+
+/// Rows `CallRows` holds: a call runs on every rank before the next is pushed, so only the
+/// previous row can still wait for a rank to read past it.
+const HELD_ROWS: usize = 2;
 
 struct RowsState {
     rows: VecDeque<RecordBatch>,
@@ -167,11 +172,22 @@ impl CallRows {
                 closed: false,
             }),
             grew: Notify::new(),
+            drained: Notify::new(),
         })
     }
 
-    fn push(&self, row: RecordBatch) {
-        self.state.lock().unwrap().rows.push_back(row);
+    async fn push(&self, row: RecordBatch) {
+        loop {
+            let drained = self.drained.notified();
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.rows.len() < HELD_ROWS {
+                    st.rows.push_back(row);
+                    break;
+                }
+            }
+            drained.await;
+        }
         self.grew.notify_waiters();
     }
 
@@ -187,9 +203,12 @@ impl CallRows {
                 let mut st = self.state.lock().unwrap();
                 st.read[rank] = offset;
                 let low = st.read.iter().copied().min().unwrap_or(0);
-                while st.base < low && !st.rows.is_empty() {
-                    st.rows.pop_front();
-                    st.base += 1;
+                if st.base < low && !st.rows.is_empty() {
+                    while st.base < low && !st.rows.is_empty() {
+                        st.rows.pop_front();
+                        st.base += 1;
+                    }
+                    self.drained.notify_waiters();
                 }
                 let end = st.base + st.rows.len() as u64;
                 if offset < end {
@@ -242,13 +261,15 @@ struct Group {
     at: u64,
     others: JoinSet<Box<dyn StreamCall>>,
     /// Ranks other than 0: one `Ok` per call they ran, or why one died.
-    ranks: mpsc::UnboundedReceiver<std::result::Result<(), String>>,
+    ranks: mpsc::Receiver<std::result::Result<(), String>>,
     /// Hands the other ranks' calls back to be aborted.
     abort: tokio::sync::watch::Sender<bool>,
 }
 
 impl Group {
     async fn stop(mut self, kill: bool) {
+        // No rank waits to report to a group that stops.
+        self.ranks.close();
         let lead = self.lead.get_mut();
         if kill {
             // Every rank's process ends: a rank blocked in a collective never returns.
@@ -1064,7 +1085,7 @@ impl Session<'_> {
             }
         }
         let lead = calls.remove(0);
-        let (ran, ranks) = mpsc::unbounded_channel();
+        let (ran, ranks) = mpsc::channel(ranks as usize);
         let (abort, aborted) = tokio::sync::watch::channel(false);
         let mut others = JoinSet::new();
         for mut c in calls {
@@ -1078,14 +1099,14 @@ impl Session<'_> {
                     };
                     match next {
                         Ok(Some(_)) => {
-                            let _ = ran.send(Ok(()));
+                            let _ = ran.send(Ok(())).await;
                         }
                         Ok(None) => {
-                            let _ = ran.send(Err("a rank's instance ended".into()));
+                            let _ = ran.send(Err("a rank's instance ended".into())).await;
                             break;
                         }
                         Err(e) => {
-                            let _ = ran.send(Err(e.to_string()));
+                            let _ = ran.send(Err(e.to_string())).await;
                             break;
                         }
                     }
@@ -1116,7 +1137,7 @@ impl Session<'_> {
                 return Ok(Ran::Died(why));
             }
         }
-        g.rows.push(row);
+        g.rows.push(row).await;
         g.at += 1;
         let lead = g.lead.get_mut();
         let ranks = &mut g.ranks;
@@ -1346,4 +1367,30 @@ pub fn reply_from_wire(v: &serde_json::Value, body: Option<RecordBatch>) -> Resu
         _ => return Err(Error::Protocol(format!("a bad actor reply: {v}"))),
     };
     Ok(Reply { outcome, committed })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::Int64Array;
+
+    fn row(v: i64) -> RecordBatch {
+        RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![v])) as _)]).unwrap()
+    }
+
+    #[tokio::test]
+    async fn call_rows_wait_for_every_rank_to_read_past_them() {
+        let rows = CallRows::new(2);
+        rows.push(row(0)).await;
+        rows.push(row(1)).await;
+        let third = rows.push(row(2));
+        tokio::pin!(third);
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        rows.read(0, 1).await.unwrap();
+        assert!(futures::poll!(third.as_mut()).is_pending());
+        rows.read(1, 1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), third)
+            .await
+            .expect("the push goes ahead once both ranks read past row 0");
+    }
 }
