@@ -581,7 +581,7 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   connection through the coordinator's relay (section 6, "Client data"); large arguments
   and replies travel as blobs through the store on both paths.
 - The node appends each call with its reply to the log and commits it with its other
-  outputs (section 7: every ~10 s or 64 MB).
+  outputs (section 7: every ~10 s, or sooner at 64 MB).
 - A method call returns its Future at once, and the node runs calls one at a time in order.
   A handle has at most 64 unanswered calls; the next method call blocks until one is
   answered.
@@ -864,7 +864,10 @@ changes only how v1 is laid out across machines, never what a user sees.
     cache evicts committed blobs. Storage of stored outputs is not bounded: it is the
     data you asked to keep.
   - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
-    used first. It holds immutable stored objects only: blobs, and 4 MB blocks of the
+    used first. The bound is soft: blobs waiting for their commit (256 MB, plus one blob
+    per producer writing when that fills) and the file being handed to a reader are never
+    evicted, so the cache can exceed `FG_DISK_CACHE` by that much. The node logs a warning with the
+    excess when it first appears and each time it doubles. It holds immutable stored objects only: blobs, and 4 MB blocks of the
     Lance data, index and deletion files of tables and op caches. Manifests always come
     from the store, so a read never sees a stale version.
     - Outputs of ops with `disk_cache=True` stay: the files a node commits are written
@@ -899,14 +902,20 @@ changes only how v1 is laid out across machines, never what a user sees.
     fused in each of its processes. Each connection's transport follows where its two ends
     run: in memory inside a process, shared memory on one machine, TCP across machines
     (section 6). Details: [workers.md](features/workers.md#placement).
-  - **Commits** every ~10 s or 64 MB per node: outputs, cache entries and read positions in
-    Lance. A commit is durable only after every blob it references is in the object store.
-    Commits are idempotent by row key, so execution is at-least-once but results are
+  - **Commits** every ~10 s per node, or sooner once a table's buffered writes reach 64 MB:
+    outputs, cache entries and read positions in Lance. The write that reaches 64 MB goes
+    in whole, so a commit holds up to 64 MB plus one batch (a source's batch is up to 256
+    rows: 256 MB of 1 MB rows). A commit is durable only after every blob it references is
+    in the object store. Commits are idempotent by row key, so execution is at-least-once but results are
     exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
     calls; the wait for a free process does not count) commit each row as it finishes, so a crash repeats at most the rows in flight.
-- **Cache probe** is a merge of input rows against cache entries in position order; nothing
-  is loaded into a hash table.
-- **`by=` routing.** Keys hash to 4096 fixed buckets. Each bucket is one call with its own
+- **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
+  pinned recipe, then the op cache. The batch's cell keys go in `IN (...)` lists of 2048
+  to a scan of `cache:<op>` through its scalar key index, and the entries found go into a
+  hash map for that batch only. Memory follows the batch, not the cache.
+- **`by=` routing.** Keys hash to 4096 fixed buckets: the bucket is the first 8 bytes,
+  read as a little-endian integer, of the key's BLAKE3 cell key under an all-zero op key
+  (`fg_cache::hash_row_values`), mod 4096. Each bucket is one call with its own
   state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
   another process with its state from its last yield. Changing `count` is placement
   (section 4): it moves buckets and recomputes nothing. A single hot key is still one
@@ -963,8 +972,8 @@ changes only how v1 is laid out across machines, never what a user sees.
 **Scale check, 1B rows.** Estimates from the design, not measurements;
 [benches/README.md](../benches/README.md) has what is measured (per-row overhead, commit
 rate) and on how many machines.
-- Cache entries: ~30B over all ops, ~1–2 TB of keys, stored with the outputs and probed by
-  merge, never held in RAM.
+- Cache entries: ~30B over all ops, ~1–2 TB of keys, stored with the outputs and probed
+  through a key index one batch at a time, never held in RAM.
 - Coordinator: about 10 commits/s, none per row. `fg.calls` for 1→N ops is per parent row,
   so it lives in Lance like `fg.logs` and `fg.errors`.
 - Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,

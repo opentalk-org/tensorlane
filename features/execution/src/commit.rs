@@ -1,7 +1,7 @@
 //! Commit sinks: one per stored output per job. Writes buffer here and become one Lance
-//! commit every `commit_interval` or `commit_bytes` (design §7: ~10 s / 64 MB), or at once
-//! when a slow op asks for it. Commits are idempotent by `_id` (upserts), so a retried
-//! batch never duplicates rows.
+//! commit every `commit_interval`, after the write that reaches `commit_bytes` (design §7:
+//! ~10 s / 64 MB plus one batch), or at once when a slow op asks for it. Commits are
+//! idempotent by `_id` (upserts), so a retried batch never duplicates rows.
 
 use std::sync::Arc;
 use std::time::Instant;

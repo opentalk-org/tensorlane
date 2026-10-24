@@ -72,8 +72,9 @@ machine's memory less headroom.
 - **No deadlock.** Every edge can always take its floor, so a reader that runs always gets a
   batch, and only `store=False` edges ever wait. Feedback loops close through live logs
   and stored tables, never through `store=False` edges only, so no cycle waits on itself.
-- Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode) or `commit_bytes`
-  (64 MB), and at the end of the job.
+- Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode), at the end of the
+  job, and after the write that takes their buffer to `commit_bytes` (64 MB). A write is
+  one batch, so a commit can exceed 64 MB by one batch (design section 7).
 
 ## Live logs and rewinds
 

@@ -5,7 +5,8 @@ use std::time::Duration;
 pub struct Config {
     /// A commit sink flushes after this long (design §7: ~10 s).
     pub commit_interval: Duration,
-    /// A commit sink flushes after this many buffered bytes (design §7: 64 MB).
+    /// A commit sink flushes after the write that takes its buffer to this many bytes, so a
+    /// commit can exceed it by one batch (design §7: 64 MB).
     pub commit_bytes: usize,
     /// Rows per batch read from storage and sent between stages.
     pub batch_rows: usize,

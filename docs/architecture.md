@@ -137,7 +137,7 @@ mode.
 │               Batch ──> worker process ──> Result / Yield / Return   │
 │                                                   │                  │
 │                                                   v                  │
-│               commit every ~10 s / 64 MB: outputs + cache entries    │
+│               commit every ~10 s / ≥ 64 MB: outputs + cache entries  │
 │               + read positions, after their blobs are durable        │
 └───────────────────────────────────────────────────┬──────────────────┘
                                                     v
@@ -232,7 +232,7 @@ store/
 ├── tables/<table>.lance        rows + computed columns as aligned fragments
 │                               (_id, _pos, _job, _parent, _call, _cursor)
 ├── blobs.lance                 content-addressed blobs: one pack (fragment) per commit
-├── cache/                      internal: cache entries, probed by merge
+├── cache/                      internal: cache entries, probed by key index
 ├── system/                     internal: fg.calls, fg.logs, fg.errors (Lance)
 └── logs/, _running/            internal: per-machine commit logs, test-mode job locks
 catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases
@@ -596,7 +596,7 @@ behind the calls.
 ┌───────────────────────────┐                                         │ Yield  ││ Yield  ││        │
 │ coordinator               │                                         │ = Reply││ dropped││        │
 └───────────────────────────┘                                         └────────┘└────────┘└────────┘
-                                         in the background, every ~10 s or 64 MB:
+                                         in the background, every ~10 s or ≥ 64 MB:
 ┌───────────────────────────────────┐    commit of (method, args, reply, _pos)    ┌───────────────┐
 │ table <name>: the call log        │<────────────────────────────────────────────┤ node A        │
 │ readable in SQL; replay and       │                                             └───────────────┘
