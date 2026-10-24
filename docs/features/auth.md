@@ -96,3 +96,5 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
 
 - Revoking a token (delete it from `auth.json` by hand; running connections stay open).
 - Client-owned stores on GCS or Azure (S3 API only, which includes R2 and MinIO).
+- A test against a real STS or MinIO. `tests/test_auth.py` runs a client-owned store on
+  moto; no test lets lease credentials expire and checks their refresh.

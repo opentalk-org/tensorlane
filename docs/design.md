@@ -222,7 +222,8 @@ depends on timing, batching or placement:
   as the failed attempt took) that holds no worker process, so the other rows pass the
   failing one between its attempts, with any `count`. Per-row readers wait at most one
   attempt (up to `timeout`; set it on slow ops), not `retries × timeout`. Ordered readers
-  wait for the row's last attempt.
+  wait for the row's last attempt: at most `retries × (timeout + backoff)`, with the
+  backoff above.
 
 **Versions.**
 - Each commit of a node's output creates a new version. Versions share unchanged data:
@@ -373,7 +374,9 @@ One rule decides what a listed streaming call does:
 - **Identity.** It is one named node in lineage. Its version is the hash of its inner keys.
 - **Fused.** `p.worker(..., ops=[g])` runs the whole graph in each process of that worker,
   handing data between steps in memory. Fusion is placement only: what is stored and cached
-  is the same as unfused. All inner ops must work in that one `env`.
+  is the same as unfused. All inner ops must work in that one `env`. `fg.workers` shows
+  fusion: each process of that worker lists every inner op in `ops`. No system table
+  records the in-memory hand-off between inner steps.
 - **Nested.** A graph may call graphs; it is function composition:
   - the outer graph's nodes are its own and every node of the graphs it calls, and each
     graph call is its own node in lineage (`fg.ops` lists both);
@@ -868,6 +871,9 @@ changes only how v1 is laid out across machines, never what a user sees.
       files kept are those holding the op's columns or the rows' `_id`.
     - Blobs a client uploads through a node (its code bundles, files in its tables) stay
       too, so a later job on that node reads them without fetching them back.
+    - A later job still asks the store whether a blob hash is stored: those lookups read
+      `blobs.lance` index and data pages, at most 128 KB per job whatever the data size.
+      It reads 0 bytes of table, cache and blob payloads.
     - Everything else passes through: a blob a node writes waits on local disk for its
       upload and goes once no job of the project runs there.
     - `store=False` outputs are never committed, so never cached.
