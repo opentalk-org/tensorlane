@@ -136,6 +136,8 @@ def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, 
     job = p.run(total_steps).wait()
     assert job.status == "succeeded", job._error
     assert p.get(total_steps) == 200
+    again = progress(p.run(total_steps).wait())
+    assert again.get("flaky", {"done": 0})["done"] == 0, "it runs only inside a reader that computes"
 
     # A failed attempt restarts from step 0 within the job.
     fails.write_text("1")

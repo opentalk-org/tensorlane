@@ -496,7 +496,7 @@ impl<'a> GraphIndex<'a> {
 
     /// A `t.of(T)` over the yields of a `store=False` call: those yields exist only while
     /// the call runs, so a reader of the projection runs it too.
-    fn projects_unstored(&self, node: &NodeSpec) -> bool {
+    pub fn projects_unstored(&self, node: &NodeSpec) -> bool {
         matches!(&node.kind, NodeKind::Of { table, .. }
             if self.producer(table).is_some_and(|p| !self.stores(p)))
     }

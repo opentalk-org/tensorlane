@@ -1077,7 +1077,8 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
         let before = skipped.len();
         for id in &plan.listed {
             let node = index.node(id)?;
-            if index.stores(node) || skipped.contains(id) {
+            let unstored = !index.stores(node) || index.projects_unstored(node);
+            if !unstored || skipped.contains(id) {
                 continue;
             }
             let Some(out) = index.table_of(id) else {
