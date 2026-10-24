@@ -134,11 +134,10 @@ def test_a_node_token_serves_one_project_with_its_labels(cluster, monkeypatch, t
     assert p.run(t.w).wait(120).status == "succeeded"
     assert rows(p, "SELECT w FROM nums")[0]["w"].startswith("box:")
 
+    # Uploads run on a node runtime too, and none serves project qq.
     q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
-    qt = q.table("nums", [{"id": "a", "x": 1}])
-    qt["w"] = fg.op(m.where)(qt.x)
     with pytest.raises(Exception, match="no node runtime serving project"):
-        q.run(qt.w)
+        q.table("nums", [{"id": "a", "x": 1}])
 
 
 def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkeypatch, tmp_path):
