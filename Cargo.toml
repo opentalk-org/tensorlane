@@ -58,6 +58,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
+mimalloc = { version = "0.1", default-features = false, features = ["v3"] }
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

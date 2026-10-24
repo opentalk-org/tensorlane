@@ -645,10 +645,38 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
   7.8 MB and 9.4 MB after the first run: this gc did not shrink the cache back to one
   recipe's entries. That is not explained yet.
 
+## Allocator and memory at volume
+
+`benches/volume.py N first` (3 node runtimes with `--memory 4GB`, 10 s commit interval,
+debug builds): peak RSS (VmHWM, MiB) of the coordinator and of node a, which runs the source
+job and is the split job's home node. "whole": the job ran on one node; "split": its 1→1 op
+ran in partition leases. The preloaded allocators were measured with
+`FG_BENCH_PRELOAD=<lib>`; glibc 4M whole was measured under heaptrack, whose heap peak was
+475 MiB.
+
+| Allocator | Job | 1M coordinator | 1M node a | 4M coordinator | 4M node a |
+| --- | --- | --- | --- | --- | --- |
+| glibc | whole | 627 | 1625 | 1604 | 2962 |
+| glibc, `MALLOC_ARENA_MAX=2` | whole | | | 611 | 2119 |
+| jemalloc 5.3 (preload) | whole | 584 | 1583 | 767 | 4840 |
+| mimalloc 3.3 (preload) | whole | 605 | 1484 | 754 | 2548 |
+| glibc | split | 1252 | 1386 | 2434 | 1951 |
+| mimalloc (built into `fg`) | split | 645 | 1239 | 645 | 2851 |
+
+- glibc's per-thread arenas keep memory the Lance IO threads freed: the coordinator's heap
+  peak grows 368 → 475 MiB from 1M to 4M while its RSS doubles.
+- `fg` uses mimalloc. `MALLOC_ARENA_MAX=2` measured as well, but setting it from `fg` needs
+  an `unsafe` `mallopt` outside the two crates that may use `unsafe`.
+- About 100 MiB of each RSS is file-backed (the debug binary).
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
   still found through the `_id` index, at 0.5–0.6M rows/s.
+- **Coordinator memory** stays near 650 MiB from 1M to 4M rows (above), above the
+  200 MB of C-SCALE-014; most of it is commit-log entries and view syncs it applies.
+- **Node memory** of the home node of a split job grows with rows (1.2 GB at 1M, 2.9 GB at
+  4M).
 - **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;
