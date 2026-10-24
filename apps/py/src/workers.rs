@@ -108,6 +108,7 @@ impl WorkerPool for PyWorkerPool {
         let w = self.worker.clone();
         let streams = feed(req.streams.clone());
         Box::pin(async move {
+            let started = std::time::Instant::now();
             blocking(move |py| {
                 let input = batch_to_reader(py, req.input)?;
                 let (values, errors, logs, worker): (Py<PyAny>, Errors, Logs, String) = w
@@ -124,6 +125,7 @@ impl WorkerPool for PyWorkerPool {
                     errors,
                     logs,
                     worker,
+                    compute: started.elapsed(),
                 })
             })
             .await

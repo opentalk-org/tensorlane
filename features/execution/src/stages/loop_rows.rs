@@ -77,6 +77,7 @@ pub(crate) async fn loop_cells(
     seeds: &[u64],
     logs: &HashMap<String, (Arc<LiveLog>, Kept)>,
 ) -> Result<RowsResponse> {
+    let started = std::time::Instant::now();
     let streams = stream_args(node);
     let mut calls: JoinSet<Result<RowOutcome>> = JoinSet::new();
     for (i, &seed) in seeds.iter().enumerate().take(input.num_rows()) {
@@ -184,6 +185,7 @@ pub(crate) async fn loop_cells(
         errors,
         logs,
         worker: "default".into(),
+        compute: started.elapsed(),
     })
 }
 

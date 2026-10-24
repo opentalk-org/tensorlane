@@ -573,6 +573,33 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         c.close()
 
 
+def test_waiting_for_a_worker_process_does_not_make_an_op_slow(tmp_path, monkeypatch, module, counter):
+    # Each call computes 0.6 s and waits ~1.8 s for the one process (4 batches in flight):
+    # only the compute counts against the 2 s interval, so cells wait for the interval.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="2000")
+    try:
+        c.node("a")
+        slow = module(
+            """
+            import time
+            def tick(x: int) -> int:
+                time.sleep(0.6)
+                return x
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(30)])
+        t["e"] = fg.op(slow.tick)(t.x)
+        start = time.monotonic()
+        assert p.run(t.e).wait(180).status == "succeeded"
+        seconds = time.monotonic() - start
+        logs = list((c.tmp / "store" / p.name / "logs").glob("*/*.fglog"))
+        assert len(logs) <= seconds / 2.0 + 3, (len(logs), seconds)
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE e = x")[0]["n"] == 30
+    finally:
+        c.close()
+
+
 def test_lease_clocks_pause_while_the_coordinator_is_stopped(tmp_path, monkeypatch, module, counter):
     # A lease takes ~3 s, less than the hand-off time; the stop lasts longer than it.
     handoff = 4.0

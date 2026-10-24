@@ -1172,7 +1172,7 @@ impl TableStage {
                     .await?;
             }
             computed_values = Some((values, meta));
-            slow = started.elapsed() > ctx.config.commit_interval;
+            slow = resp.compute > ctx.config.commit_interval;
         } else if own_hits + cache_hits > 0 {
             // All hits: no worker ran, but the rows and hits still count.
             let mut h = c.hits_only.lock().unwrap();

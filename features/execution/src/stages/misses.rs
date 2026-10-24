@@ -70,12 +70,14 @@ pub(crate) async fn call(
         .zip(&ok)
         .map(|(a, r)| (&a.resp, r.as_slice()))
         .collect();
+    let compute = attempts.iter().map(|a| a.resp.compute).sum();
     let (values, worker) = merge(ctx, n, &parts).await?;
     Ok(RowsResponse {
         values,
         errors,
         logs: Vec::new(),
         worker,
+        compute,
     })
 }
 
@@ -124,12 +126,14 @@ async fn attempt(
         .iter()
         .map(|p| (p.outcome.as_ref(), p.rows.as_slice()))
         .collect();
+    let compute = parts.iter().map(|(r, _)| r.compute).max().unwrap_or_default();
     let (values, worker) = merge(ctx, n, &parts).await?;
     Ok(RowsResponse {
         values,
         errors,
         logs: Vec::new(),
         worker,
+        compute,
     })
 }
 

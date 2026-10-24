@@ -196,7 +196,8 @@ enum Target {
 
 /// One part of a batch split over a fused worker's processes: the original row indices
 /// and the reply.
-type Part = (Vec<u32>, Result<(Frame, Vec<LogLine>, String)>);
+/// Rows of a part, and the reply, its logs, the worker and how long the worker took.
+type Part = (Vec<u32>, Result<(Frame, Vec<LogLine>, String, Duration)>);
 
 pub(crate) struct JobPool(Arc<Inner>);
 
@@ -520,7 +521,7 @@ impl Inner {
         req: &RowsRequest,
         mode: BatchMode,
         target: &Target,
-    ) -> Result<(Frame, Vec<LogLine>, String)> {
+    ) -> Result<(Frame, Vec<LogLine>, String, Duration)> {
         let attempts = self.attempts(&req.op);
         let mut last = None;
         for attempt in 1..=attempts {
@@ -567,7 +568,9 @@ impl Inner {
             } else {
                 body
             };
+            let sent = std::time::Instant::now();
             let r = self.run(&exec, msg, Some(body), req.streams.as_ref()).await;
+            let took = sent.elapsed();
             let oom = match &exec {
                 Exec::Local(p) => match &r {
                     Err(e) => died_of_oom(p, pid, e).await,
@@ -581,7 +584,7 @@ impl Inner {
                 self.node.announced(&self.job.project, &placement.host);
             }
             match r {
-                Ok((f, logs)) => return Ok((f, logs, worker)),
+                Ok((f, logs)) => return Ok((f, logs, worker, took)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(e) => {
                     tracing::warn!(op = %req.op, attempt, worker, "batch failed: {e}");
@@ -785,7 +788,7 @@ impl WorkerPool for JobPool {
                 // Values merged from several processes are copied, so their GPU handles
                 // reach no reader.
                 for (_, r) in &parts {
-                    if let Ok((f, _, worker)) = r
+                    if let Ok((f, _, worker, _)) = r
                         && let Some(body) = &f.body
                     {
                         for (h, _) in fg_protocol::split_handles(body).1 {
@@ -819,7 +822,7 @@ impl WorkerPool for JobPool {
             let n = req.input.num_rows();
             let mut costs = vec![0.0; n];
             for (idx, r) in this.dispatch(req, BatchMode::Costs).await? {
-                let (f, _, _) = r?;
+                let (f, _, _, _) = r?;
                 reply_errors(&f)?;
                 let col = f
                     .body
@@ -1229,9 +1232,11 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
     let mut errors = Vec::new();
     let mut logs = Vec::new();
     let mut worker = String::new();
+    let mut compute = Duration::ZERO;
     for (idx, r) in &parts {
         match r {
-            Ok((f, l, _)) => {
+            Ok((f, l, _, took)) => {
+                compute = compute.max(*took);
                 let (errs, w) = reply_errors(f)?;
                 let body = f
                     .body
@@ -1276,7 +1281,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
     let refs: Vec<&dyn arrow_array::Array> = arrays.iter().map(|a| a.as_ref()).collect();
     // An unsplit batch: its values as they came (no copy), with the GPU handles of its
     // values if the worker exported any.
-    if let [(_, Ok((f, _, process)))] = parts.as_slice()
+    if let [(_, Ok((f, _, process, _)))] = parts.as_slice()
         && let Some(body) = &f.body
         && body.num_rows() == n
     {
@@ -1301,6 +1306,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
             errors,
             logs,
             worker,
+            compute,
         });
     }
     let values =
@@ -1315,6 +1321,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
         errors,
         logs,
         worker,
+        compute,
     })
 }
 
@@ -1326,7 +1333,7 @@ fn merge_yields(parts: Vec<Part>, attempts: u32) -> Result<YieldChunk> {
     let mut logs = Vec::new();
     for (idx, r) in parts {
         match r {
-            Ok((f, l, _)) => {
+            Ok((f, l, _, _)) => {
                 let (errs, _) = reply_errors(&f)?;
                 errors.extend(errs.into_iter().map(|mut e| {
                     e.row = idx[e.row as usize];
