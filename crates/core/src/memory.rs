@@ -168,6 +168,10 @@ impl Holder {
         granted
     }
 
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
+    }
+
     /// Bytes no longer held: a batch read or spilled.
     pub fn release(&self, bytes: usize) {
         self.held.fetch_sub(bytes, Ordering::Relaxed);

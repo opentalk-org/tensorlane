@@ -73,6 +73,9 @@ side).
   of the project instead of writing Lance (`CommitLog` in `fg-execution`). The log is
   written every `FG_COMMIT_INTERVAL_MS` or at 64 MB, in one PUT, or within 20 ms when a
   sink flushes (a stage ends, a reader needs the rows).
+- Commits waiting for their log hold their bytes of the node's buffer budget, and at most
+  two logs' worth (128 MB) wait: when the coordinator builds logs slower than the node
+  writes them, the stages writing wait (one commit larger than that goes alone).
 - A log is self-describing (`features/partitions/src/log.rs`): entries, then a JSON footer
   naming the project, node, sequence and, per entry, the job, lease generation, table,
   kind, partitions and byte range, then the footer length and a magic. Readers fetch the

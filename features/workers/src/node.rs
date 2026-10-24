@@ -665,6 +665,7 @@ impl NodeHost {
             self.coord.clone(),
             self.opts.config.commit_interval,
             self.opts.config.commit_bytes,
+            &self.memory,
         );
         let p = Arc::new(ProjectNode {
             tables,

@@ -34,14 +34,33 @@ struct Pending {
     writes: Vec<Write>,
     urgent: bool,
     done: oneshot::Sender<Result<Option<u64>>>,
+    _held: Held,
+}
+
+/// Bytes of the node's buffer budget a queued commit holds until its log is registered.
+struct Held {
+    holder: Arc<fg_core::Holder>,
+    bytes: usize,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.holder.release(self.bytes);
+    }
 }
 
 /// The commit log of one project on this machine.
 pub(crate) struct NodeLog {
     tx: mpsc::Sender<Pending>,
+    /// Commits waiting for their log count against the node's buffers, and at most two
+    /// logs' worth wait: when the coordinator builds logs slower than jobs write them,
+    /// submitters wait.
+    holder: Arc<fg_core::Holder>,
+    cap: usize,
 }
 
 impl NodeLog {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         project: String,
         node: String,
@@ -50,12 +69,36 @@ impl NodeLog {
         coord: Arc<CoordLink>,
         interval: Duration,
         max_bytes: usize,
+        memory: &fg_core::Budget,
     ) -> Arc<NodeLog> {
         let (tx, rx) = mpsc::channel(QUEUE);
         tokio::spawn(run(
             project, node, store, tables, coord, interval, max_bytes, rx,
         ));
-        Arc::new(NodeLog { tx })
+        Arc::new(NodeLog {
+            tx,
+            holder: Arc::new(memory.holder()),
+            cap: 2 * max_bytes,
+        })
+    }
+
+    /// Hold `bytes` of the budget; the first queued commit always gets them.
+    async fn hold(&self, bytes: usize) -> Held {
+        loop {
+            let room = self.holder.room();
+            if self.holder.held() + bytes <= self.cap && self.holder.try_take(bytes) {
+                break;
+            }
+            if self.holder.held() == 0 {
+                self.holder.take_floor(bytes);
+                break;
+            }
+            room.await;
+        }
+        Held {
+            holder: self.holder.clone(),
+            bytes,
+        }
     }
 }
 
@@ -228,18 +271,21 @@ impl CommitLog for JobLog {
         urgent: bool,
     ) -> BoxFuture<'_, oneshot::Receiver<Result<Option<u64>>>> {
         let (done, rx) = oneshot::channel();
-        let p = Pending {
-            job: self.job.plan.job_id.clone(),
-            generation: self
-                .generation
-                .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst)),
-            partitions: self.partitions,
-            table: table.to_string(),
-            writes,
-            urgent,
-            done,
-        };
+        let bytes = writes.iter().map(Write::bytes).sum();
+        let table = table.to_string();
         Box::pin(async move {
+            let p = Pending {
+                job: self.job.plan.job_id.clone(),
+                generation: self
+                    .generation
+                    .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst)),
+                partitions: self.partitions,
+                table,
+                writes,
+                urgent,
+                done,
+                _held: self.log.hold(bytes).await,
+            };
             if let Err(mpsc::error::SendError(p)) = self.log.tx.send(p).await {
                 let _ = p
                     .done
@@ -247,5 +293,32 @@ impl CommitLog for JobLog {
             }
             rx
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn queued_commits_wait_past_two_logs_worth() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let log = NodeLog {
+            tx: mpsc::channel(1).0,
+            holder: Arc::new(budget.holder()),
+            cap: 200,
+        };
+        let a = log.hold(150).await;
+        let b = log.hold(50).await;
+        let more = log.hold(10);
+        tokio::pin!(more);
+        assert!(futures::poll!(more.as_mut()).is_pending(), "over the cap");
+        drop(a);
+        let _c = more.await;
+        drop(b);
+        // A commit larger than the cap goes when nothing else is queued.
+        drop(_c);
+        let _big = log.hold(500).await;
+        assert_eq!(budget.used(), 500);
     }
 }
