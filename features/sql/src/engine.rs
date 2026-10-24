@@ -65,6 +65,14 @@ pub struct SqlEngine {
     catalog: Catalog,
 }
 
+/// A runtime whose memory-hungry operators spill to disk past `memory` bytes.
+fn spilling(memory: usize) -> Result<Arc<RuntimeEnv>> {
+    RuntimeEnvBuilder::new()
+        .with_memory_pool(Arc::new(FairSpillPool::new(memory)))
+        .build_arc()
+        .map_err(derr)
+}
+
 fn derr(e: datafusion::error::DataFusionError) -> Error {
     Error::sql(e)
 }
@@ -130,6 +138,17 @@ impl SqlEngine {
         snapshot: &Snapshot,
     ) -> Result<SendableRecordBatchStream> {
         let df = self.dataframe(sql, params, snapshot).await?;
+        df.execute_stream().await.map_err(derr)
+    }
+
+    /// Run a query whose sorts, joins and aggregates spill to disk past `memory` bytes.
+    pub async fn query_spilling(
+        &self,
+        sql: &str,
+        snapshot: &Snapshot,
+        memory: usize,
+    ) -> Result<SendableRecordBatchStream> {
+        let df = self.frame(sql, snapshot, spilling(memory)?, 0).await?;
         df.execute_stream().await.map_err(derr)
     }
 
@@ -299,13 +318,9 @@ impl SqlEngine {
     /// Every row of a dataset, internal columns included, in `_pos` order. The sort spills
     /// to disk past `memory` bytes, so no table is ever held whole.
     pub async fn ordered(&self, ds: &Dataset, memory: usize) -> Result<SendableRecordBatchStream> {
-        let runtime = RuntimeEnvBuilder::new()
-            .with_memory_pool(Arc::new(FairSpillPool::new(memory)))
-            .build_arc()
-            .map_err(derr)?;
         let ctx = SessionContext::new_with_config_rt(
             SessionConfig::new().with_target_partitions(1),
-            runtime,
+            spilling(memory)?,
         );
         let df = ctx
             .read_table(crate::provider::lance_provider(ds.clone()))
@@ -313,6 +328,32 @@ impl SqlEngine {
             .sort(vec![col("_pos").sort(true, false)])
             .map_err(derr)?;
         df.execute_stream().await.map_err(derr)
+    }
+
+    /// An `_id` that occurs more than once in a dataset; the aggregate spills to disk past
+    /// `memory` bytes.
+    pub async fn duplicate_id(&self, ds: &Dataset, memory: usize) -> Result<Option<String>> {
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), spilling(memory)?);
+        ctx.register_table("rows", crate::provider::lance_provider(ds.clone()))
+            .map_err(derr)?;
+        let found: Vec<RecordBatch> = ctx
+            .sql("SELECT _id FROM rows GROUP BY _id HAVING count(*) > 1 LIMIT 1")
+            .await
+            .map_err(derr)?
+            .collect()
+            .await
+            .map_err(derr)?;
+        Ok(found.iter().find(|b| b.num_rows() > 0).and_then(|b| {
+            arrow::compute::cast(b.column(0), &DataType::Utf8)
+                .ok()
+                .map(|a| {
+                    a.as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .unwrap()
+                        .value(0)
+                        .to_string()
+                })
+        }))
     }
 
     /// Addresses of the rows of `table` at `version` that pass `filter`, in increasing

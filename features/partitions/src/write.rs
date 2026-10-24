@@ -19,8 +19,6 @@ pub enum Write {
     Cells(RecordBatch),
     /// Rows to delete (a Lance predicate).
     Delete(String),
-    /// The table's whole contents (a set-based view recomputed in full).
-    Replace(RecordBatch),
     /// A view kept as position references: its runs and where they point.
     Refs {
         runs: RecordBatch,
@@ -47,7 +45,6 @@ impl Write {
             | Write::Append(b)
             | Write::Sync(b)
             | Write::Cells(b)
-            | Write::Replace(b)
             | Write::Refs { runs: b, .. } => batch_bytes(b),
             Write::Delete(p) => p.len(),
             Write::Prepared(_) => 0,
@@ -56,11 +53,9 @@ impl Write {
 
     pub fn rows(&self) -> u64 {
         match self {
-            Write::Upsert(b)
-            | Write::Append(b)
-            | Write::Sync(b)
-            | Write::Cells(b)
-            | Write::Replace(b) => b.num_rows() as u64,
+            Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => {
+                b.num_rows() as u64
+            }
             Write::Delete(_) | Write::Refs { .. } => 0,
             Write::Prepared(p) => p.rows(),
         }
@@ -73,7 +68,6 @@ impl Write {
             Write::Sync(_) => "sync",
             Write::Cells(_) => "cells",
             Write::Delete(_) => "delete",
-            Write::Replace(_) => "replace",
             Write::Refs { .. } => "refs",
             Write::Prepared(_) => "prepared",
         }
@@ -85,7 +79,6 @@ impl Write {
             | Write::Append(b)
             | Write::Sync(b)
             | Write::Cells(b)
-            | Write::Replace(b)
             | Write::Refs { runs: b, .. } => Some(b),
             Write::Delete(_) | Write::Prepared(_) => None,
         }
@@ -105,7 +98,6 @@ impl Write {
             "append" => Write::Append(need(batch)?),
             "sync" => Write::Sync(need(batch)?),
             "cells" => Write::Cells(need(batch)?),
-            "replace" => Write::Replace(need(batch)?),
             "refs" => Write::Refs {
                 runs: need(batch)?,
                 target: predicate
@@ -213,7 +205,6 @@ async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Resu
                 .await
         }
         Write::Delete(p) => tables.delete(table, p).await,
-        Write::Replace(b) => tables.replace_rows(table, vec![b.clone()]).await,
         Write::Refs { runs, target } => {
             Ok(Some(tables.write_refs(table, runs.clone(), target).await?))
         }

@@ -481,8 +481,8 @@ impl ViewStage {
             None => false,
         };
         // An earlier run with this key (its parameters switched back): its rows, no query.
-        if !refresh && let Some(rows) = self.earlier(ctx, key).await? {
-            let n = self.commit(ctx, &out, rows, as_refs, true).await?;
+        if !refresh && let Some(staged) = self.earlier(ctx, key).await? {
+            let n = self.commit(ctx, &out, &staged, as_refs, true).await?;
             return self.record(ctx, versions, n).await;
         }
         let snap = self.snapshot(ctx, &versions);
@@ -522,36 +522,48 @@ impl ViewStage {
             },
             ..snap
         };
-        let result = self.query(ctx, &self.sql, &snap).await?;
-        let rows = self.finish_rows(ctx, result, &mut next).await?;
-        let mut seen = HashSet::new();
-        for r in &rows {
-            for id in strings(r, "_id").into_iter().flatten() {
-                if !seen.insert(id.clone()) {
-                    return Err(Error::Sql(format!(
-                        "view {}: duplicate _id {id:?}",
-                        self.name
-                    )));
-                }
+        let mut result = ctx
+            .sql
+            .query_spilling(&self.sql, &snap, ctx.memory.limit().max(SORT_MEMORY))
+            .await?;
+        let stager = Stager::new()?;
+        while let Some(b) = result.next().await {
+            let b = b.map_err(Error::sql)?;
+            for r in self.finish_rows(ctx, vec![b], &mut next).await? {
+                stager.push(r).await;
             }
         }
+        let staged = stager.finish().await?;
+        if let Some(ds) = &staged.rows
+            && let Some(id) = ctx.sql.duplicate_id(ds, SORT_MEMORY).await?
+        {
+            return Err(Error::Sql(format!(
+                "view {}: duplicate _id {id:?}",
+                self.name
+            )));
+        }
         if !self.store {
-            let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
-            if let Some(o) = &out {
-                for r in rows {
-                    o.send(Msg::rows(r, true)).await?;
+            let mut total = 0u64;
+            if let Some(ds) = &staged.rows {
+                let mut s = ds.scan().try_into_stream().await.map_err(Error::storage)?;
+                while let Some(b) = s.next().await {
+                    let b = b.map_err(Error::storage)?;
+                    total += b.num_rows() as u64;
+                    if let Some(o) = &out {
+                        o.send(Msg::rows(b, true)).await?;
+                    }
                 }
             }
             self.progress(ctx, total, total, 0);
             return Ok(());
         }
-        let total = self.commit(ctx, &out, rows, as_refs, false).await?;
+        let total = self.commit(ctx, &out, &staged, as_refs, false).await?;
         self.record(ctx, versions, total).await
     }
 
     /// The rows the run with `key` wrote, when it is a succeeded run of this view whose
     /// version is still stored: the view's own columns, committed again by this job.
-    async fn earlier(&self, ctx: &Ctx, key: Key) -> Result<Option<Vec<RecordBatch>>> {
+    async fn earlier(&self, ctx: &Ctx, key: Key) -> Result<Option<Staged>> {
         if !self.store || self.reads_system {
             return Ok(None);
         }
@@ -585,50 +597,50 @@ impl ViewStage {
             .collect();
         let mut scan = old.scan();
         scan.project(&columns).map_err(Error::storage)?;
-        let batches: Vec<RecordBatch> = scan
-            .try_into_stream()
-            .await
-            .map_err(Error::storage)?
-            .try_collect()
-            .await
-            .map_err(Error::storage)?;
+        let mut batches = scan.try_into_stream().await.map_err(Error::storage)?;
         let job = Arc::new(arrow::array::StringArray::from(vec![ctx.job_id.as_str()]));
-        batches
-            .into_iter()
-            .filter(|b| b.num_rows() > 0)
-            .map(|b| {
-                let jobs = arrow::compute::take(
-                    job.as_ref(),
-                    &arrow::array::UInt32Array::from(vec![0u32; b.num_rows()]),
-                    None,
-                )
-                .map_err(Error::storage)?;
-                set_column(&b, "_job", jobs, Default::default())
-            })
-            .collect::<Result<_>>()
-            .map(Some)
+        let stager = Stager::new()?;
+        while let Some(b) = batches.next().await {
+            let b = b.map_err(Error::storage)?;
+            let jobs = arrow::compute::take(
+                job.as_ref(),
+                &arrow::array::UInt32Array::from(vec![0u32; b.num_rows()]),
+                None,
+            )
+            .map_err(Error::storage)?;
+            stager
+                .push(set_column(&b, "_job", jobs, Default::default())?)
+                .await;
+        }
+        stager.finish().await.map(Some)
     }
 
-    /// Make the view hold exactly `rows` and send the changed ones downstream. Returns the
-    /// rows written; `hit`: they are an earlier result, not computed now.
+    /// Make the view hold exactly the staged rows and send the changed ones downstream.
+    /// Returns the rows written; `hit`: they are an earlier result, not computed now.
     async fn commit(
         &self,
         ctx: &Arc<Ctx>,
         out: &Option<Sender>,
-        rows: Vec<RecordBatch>,
+        staged: &Staged,
         as_refs: bool,
         hit: bool,
     ) -> Result<u64> {
-        let total: u64 = rows.iter().map(|r| r.num_rows() as u64).sum();
         let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
         sink.flush().await?;
-        // Rows that replace references overwrite them (`Tables::replace_rows`).
-        let all = match rows.first() {
-            Some(first) => concat_batches(&first.schema(), &rows).map_err(Error::storage)?,
-            None => RecordBatch::new_empty(Arc::new(arrow::datatypes::Schema::empty())),
+        let total = match &staged.rows {
+            Some(ds) => {
+                // Rows that replace references overwrite them (`Tables::prepare_replace`).
+                let prepared = ctx.tables.prepare_replace(&self.name, ds).await?;
+                let total = prepared.rows();
+                sink.write(Write::Prepared(Box::new(prepared))).await?;
+                total
+            }
+            None => {
+                sink.write(Write::Delete("true".into())).await?;
+                0
+            }
         };
-        sink.write(Write::Replace(all)).await?;
         sink.flush().await?;
         let changed = match (before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
@@ -1070,6 +1082,49 @@ impl ViewStage {
                 .await?;
         }
         sink.flush().await
+    }
+}
+
+/// Rows written to a scratch directory as they come, so a whole result is never held in
+/// memory: checked there, then committed or sent on.
+struct Stager {
+    tx: tokio::sync::mpsc::Sender<RecordBatch>,
+    writer: tokio::task::JoinHandle<Result<Option<lance::Dataset>>>,
+    dir: tempfile::TempDir,
+}
+
+/// Staged rows (`None`: there were none); the directory goes when this drops.
+struct Staged {
+    rows: Option<lance::Dataset>,
+    _dir: tempfile::TempDir,
+}
+
+impl Stager {
+    fn new() -> Result<Stager> {
+        let dir = tempfile::tempdir().map_err(Error::storage)?;
+        let uri = dir.path().join("rows.lance").to_string_lossy().into_owned();
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let rows =
+            futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
+        let writer = tokio::spawn(fg_tables::Tables::stage(uri, Box::pin(rows)));
+        Ok(Stager { tx, writer, dir })
+    }
+
+    /// A writer that failed takes no more rows; `finish` returns why.
+    async fn push(&self, rows: RecordBatch) {
+        let _ = self.tx.send(rows).await;
+    }
+
+    async fn finish(self) -> Result<Staged> {
+        drop(self.tx);
+        let rows = self
+            .writer
+            .await
+            .map_err(|e| Error::Storage(format!("staging a view's rows: {e}")))??;
+        Ok(Staged {
+            rows,
+            _dir: self.dir,
+        })
     }
 }
 

@@ -112,9 +112,9 @@ side).
   a table that had no version when the job was planned are appended when none of the
   job's work was handed out twice (they cannot exist yet).
 - Everything a node runtime commits goes through it: rows and cells of tables, cache
-  entries, set-based views (a `replace` of the whole view), and system records (`fg.calls`,
-  `fg.errors`, `fg.logs`). System records do not wait for their log, except at the end of
-  a run, which waits until they are in Lance.
+  entries, set-based views (one prepared write of the whole view: files, no rows), and
+  system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
+  their log, except at the end of a run, which waits until they are in Lance.
 - Test mode keeps committing to Lance directly.
 
 ## Streaming into the home node

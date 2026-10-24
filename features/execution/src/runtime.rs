@@ -104,11 +104,7 @@ impl Ctx {
         self.keep_named(
             table,
             writes.iter().filter_map(|w| match w {
-                Write::Upsert(b)
-                | Write::Append(b)
-                | Write::Sync(b)
-                | Write::Cells(b)
-                | Write::Replace(b) => Some(b),
+                Write::Upsert(b) | Write::Append(b) | Write::Sync(b) | Write::Cells(b) => Some(b),
                 _ => None,
             }),
         );

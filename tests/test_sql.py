@@ -91,6 +91,24 @@ def test_view_needs_an_id(p):
     assert j.status == "failed" and "duplicate _id" in j._error
 
 
+def test_a_set_based_view_is_written_in_batches(p):
+    # The result reaches the table batch by batch; unchanged rows keep the job that wrote them.
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(20000)])
+    v = p.view("evens", "SELECT _id, max(x) AS x FROM t GROUP BY _id HAVING max(x) % 2 = 0")
+    first = p.run(v).wait()
+    assert first.status == "succeeded"
+    t.update("4", x=5)
+    t.delete("6")
+    second = p.run(v).wait()
+    assert second.status == "succeeded"
+    got = {r["_id"]: r for r in rows(p, "SELECT _id, x, _job FROM evens")}
+    assert len(got) == 9998 and "4" not in got and "6" not in got
+    assert {r["_job"] for r in got.values()} == {first.id}
+    # 20000 rows are three batches; each _id is unique within one, so only the whole result shows it.
+    j = p.run(p.view("wrapped", "SELECT CAST(x % 10000 AS VARCHAR) AS _id, x FROM t ORDER BY x")).wait()
+    assert j.status == "failed" and "duplicate _id" in j._error
+
+
 def test_view_union_with_namespaced_ids_and_rerun_hit(p):
     p.table("a", [{"id": "1", "x": 1}])
     p.table("b", [{"id": "1", "x": 2}])

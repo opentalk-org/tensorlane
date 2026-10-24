@@ -489,7 +489,8 @@ impl Tables {
         use lance::dataset::transaction::Operation;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
-        let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. });
+        let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. })
+            && prepared.tx.read_version == 0;
         let ds = match self.latest(table).await? {
             // Another commit created it since: prepared again, the rows upsert.
             Some(_) if creates => {
@@ -760,52 +761,116 @@ impl Tables {
         Ok(Some(b))
     }
 
-    /// Make the table hold exactly `batches`: rows whose `__fg_hash` is unchanged are left
-    /// alone (they keep their `_job`), changed rows are replaced, missing rows deleted.
-    pub async fn replace_rows(
-        &self,
-        table: &str,
-        batches: Vec<RecordBatch>,
-    ) -> Result<Option<u64>> {
-        let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
-        if batches.is_empty() {
-            return self.delete(table, "true").await;
-        }
-        match self.latest(table).await? {
-            None => return self.append_rows(table, batches).await,
-            // Rows replacing a view's references: a new version with the rows' schema.
-            Some(ds) if crate::RefTarget::of(&ds).is_some() => {
-                let schema = batches[0].schema();
-                return Ok(Some(self.overwrite(table, batches, schema).await?));
+    /// Rows as they come, written to a new dataset at `uri` outside the store: a result
+    /// staged to be checked before it is committed. `None` when no row comes.
+    pub async fn stage(
+        uri: String,
+        rows: impl futures::Stream<Item = RecordBatch> + Send + Unpin + 'static,
+    ) -> Result<Option<Dataset>> {
+        let mut rows = rows.filter(|b| futures::future::ready(b.num_rows() > 0));
+        let Some(first) = rows.next().await else {
+            return Ok(None);
+        };
+        let first = drop_null_columns(&first);
+        let schema = first.schema();
+        let target = schema.clone();
+        let rest = rows.map(move |b| {
+            align_to_schema(&drop_null_columns(&b), &target)
+                .map_err(|e| DataFusionError::External(Box::new(e)))
+        });
+        let stream = futures::stream::once(async { Ok(first) }).chain(rest);
+        let source: SendableRecordBatchStream =
+            Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        let params = WriteParams {
+            mode: WriteMode::Create,
+            ..write_params()
+        };
+        let ds = lance::dataset::InsertBuilder::new(uri.as_str())
+            .with_params(&params)
+            .execute_stream(source)
+            .await
+            .map_err(lerr)?;
+        Ok(Some(ds))
+    }
+
+    /// The rows of `staged` as the whole contents of `table`, written as files and
+    /// uncommitted: rows whose `__fg_hash` the table holds stay as they are (they keep
+    /// their `_job` and `_pos`), other rows replace or add, and the table's other rows are
+    /// deleted. A table that does not exist, holds references or lacks a column of the
+    /// rows (or holds it with another type) is overwritten.
+    pub async fn prepare_replace(&self, table: &str, staged: &Dataset) -> Result<Prepared> {
+        let rows = staged.count_rows(None).await.map_err(lerr)? as u64;
+        let scan = |target: SchemaRef| async move {
+            let s = staged.scan().try_into_stream().await.map_err(lerr)?;
+            let to = target.clone();
+            let aligned = s.map(move |b| {
+                b.map_err(lerr)
+                    .and_then(|b| align_to_schema(&b, &to))
+                    .map_err(|e| DataFusionError::External(Box::new(e)))
+            });
+            let source: SendableRecordBatchStream =
+                Box::pin(RecordBatchStreamAdapter::new(target, aligned));
+            Ok::<_, Error>(source)
+        };
+        let rows_schema: SchemaRef = Arc::new(Schema::from(staged.schema()));
+        let prepared = |tx| Prepared {
+            tx,
+            rows,
+            cells: None,
+        };
+        let ds = match self.latest(table).await? {
+            None => {
+                let params = WriteParams {
+                    mode: WriteMode::Create,
+                    ..self.create_params().await?
+                };
+                let tx = lance::dataset::InsertBuilder::new(self.uri(table).as_str())
+                    .with_params(&params)
+                    .execute_uncommitted_stream(scan(rows_schema).await?)
+                    .await
+                    .map_err(lerr)?;
+                return Ok(prepared(tx));
             }
-            Some(_) => {}
-        }
-        let lock = self.lock(table);
-        let _guard = lock.lock().await;
-        let mut ds = self.latest(table).await?.unwrap();
-        for b in &batches {
-            Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b))).await?;
-        }
+            Some(ds) => ds,
+        };
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
-        let aligned = batches
-            .iter()
-            .map(|b| align_to_schema(&drop_null_columns(b), &schema))
-            .collect::<Result<Vec<_>>>()?;
-        let mut builder =
-            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
+        let fits = crate::RefTarget::of(&ds).is_none()
+            && rows_schema.fields().iter().all(|f| {
+                schema
+                    .field_with_name(f.name())
+                    .is_ok_and(|s| s.data_type() == f.data_type())
+            });
+        if !fits {
+            let params = WriteParams {
+                mode: WriteMode::Overwrite,
+                session: Some(ds.session()),
+                ..self.create_params().await?
+            };
+            let tx = lance::dataset::InsertBuilder::new(Arc::new(ds))
+                .with_params(&params)
+                .execute_uncommitted_stream(scan(rows_schema).await?)
+                .await
+                .map_err(lerr)?;
+            return Ok(prepared(tx));
+        }
         let changed = if schema.field_with_name(crate::HASH_COLUMN).is_ok() {
             WhenMatched::UpdateIf(format!("source.{0} != target.{0}", crate::HASH_COLUMN))
         } else {
             WhenMatched::UpdateAll
         };
+        let mut builder =
+            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
         builder
             .when_matched(changed)
             .when_not_matched(WhenNotMatched::InsertAll)
             .when_not_matched_by_source(lance::dataset::WhenNotMatchedBySource::Delete);
-        let job = builder.try_build().map_err(lerr)?;
-        let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
-        let (ds, _) = job.execute_reader(reader).await.map_err(lerr)?;
-        Ok(Some(ds.version().version))
+        let merged = builder
+            .try_build()
+            .map_err(lerr)?
+            .execute_uncommitted(scan(schema).await?)
+            .await
+            .map_err(lerr)?;
+        Ok(prepared(merged.transaction))
     }
 
     /// Insert new rows and replace rows whose `__fg_hash` differs; identical rows are left
@@ -2158,12 +2223,18 @@ mod replace_tests {
             .await
             .unwrap();
         let t = Tables::new(store);
-        t.replace_rows("v", vec![rows(&["a", "b", "c"], &[1, 2, 3])])
-            .await
-            .unwrap();
-        t.replace_rows("v", vec![rows(&["b", "d"], &[20, 4])])
-            .await
-            .unwrap();
+        let staging = tmp.store().join("staging");
+        let replace = async |name: &str, b: RecordBatch| {
+            let uri = staging.join(name).to_string_lossy().into_owned();
+            let staged = Tables::stage(uri, futures::stream::iter([b]))
+                .await
+                .unwrap()
+                .unwrap();
+            let p = t.prepare_replace("v", &staged).await.unwrap();
+            t.commit_prepared("v", p).await.unwrap();
+        };
+        replace("1", rows(&["a", "b", "c"], &[1, 2, 3])).await;
+        replace("2", rows(&["b", "d"], &[2, 4])).await;
         let ds = t.latest("v").await.unwrap().unwrap();
         let mut ids: Vec<String> = t
             .scan(&ds, Some(&["_id".into()]), None, 100)
@@ -2179,7 +2250,26 @@ mod replace_tests {
             .collect();
         ids.sort();
         assert_eq!(ids, vec!["b", "d"]);
-        t.replace_rows("v", vec![]).await.unwrap();
+        let b = t
+            .scan(
+                &ds,
+                Some(&["_id".into(), "_pos".into()]),
+                Some("_id = 'b'"),
+                100,
+            )
+            .await
+            .unwrap();
+        let pos = b[0]
+            .column_by_name("_pos")
+            .unwrap()
+            .as_list::<i32>()
+            .value(0);
+        assert_eq!(
+            pos.as_primitive::<arrow::datatypes::Int64Type>().values(),
+            &[1],
+            "the unchanged row b is left alone"
+        );
+        t.delete("v", "true").await.unwrap();
         let ds = t.latest("v").await.unwrap().unwrap();
         assert_eq!(ds.count_rows(None).await.unwrap(), 0);
         t.sync_rows("v", vec![rows(&["a"], &[1])]).await.unwrap();
