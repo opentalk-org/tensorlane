@@ -720,16 +720,11 @@ impl NodeRuntime {
         // Batching queues hold the context through their dispatch: dropping them ends them.
         ctx.batchers.lock().unwrap().clear();
         let sinks: Vec<(String, Arc<CommitSink>)> = ctx.sinks.lock().unwrap().drain().collect();
-        // All at once: on a cluster their last writes share one commit log.
-        let closed = futures::future::join_all(sinks.into_iter().map(|(name, sink)| async move {
+        for (name, sink) in sinks {
             let r = match Arc::try_unwrap(sink) {
                 Ok(s) => s.close().await.map(|_| ()),
                 Err(s) => s.flush().await,
             };
-            (name, r)
-        }))
-        .await;
-        for (name, r) in closed {
             if let Err(e) = r {
                 first_err.get_or_insert(e);
             }
