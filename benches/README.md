@@ -607,17 +607,31 @@ One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
 
 `benches/actor_calls.py 2000`, debug builds, one machine. "direct": a local cluster, the
 client calls the node holding the actor. "relayed": one simulated machine
-(`benches/cluster_sim.py`), the client outside the fabric reaches the coordinator only, which
-relays each call to the node. The feature is new, so there is no "before".
+(`benches/cluster_sim.py`), the client outside the fabric reaches the coordinator only, and
+its data connection to the node goes through the coordinator's relay (bytes passed on
+unread, TLS end to end with the node).
+
+The test-mode rows and the first direct and relayed rows were measured on an idle host when
+actors landed (b2edd9c), the relayed one with a relay of actor requests only. At 4994249 a
+client outside the fabric cannot upload its code bundle, so relayed mode fails there. The
+rows marked "load 8" were measured back to back at 4994249 (direct only) and with the
+byte relay, while other agents loaded the host (load average 6 to 9 on 6 cores), so they
+compare with each other only.
 
 | Bench | Mode | Median | p99 | Target |
 | --- | --- | --- | --- | --- |
 | empty call, waiting for each reply | test mode | 0.438 ms | 2.986 ms | |
 | empty call, waiting for each reply | direct, localhost | 0.943 ms | 1.980 ms | under 1 ms direct on a LAN (C-ACT-063): not measured on a LAN |
-| empty call, waiting for each reply | relayed, simulated link | 3.997 ms | 18.006 ms | |
+| empty call, waiting for each reply | relayed actor requests, simulated link | 3.997 ms | 18.006 ms | |
+| empty call, waiting for each reply | direct, 4994249, load 8 | 1.339 ms | 5.845 ms | |
+| empty call, waiting for each reply | direct, byte relay build, load 8 | 1.274 ms | 5.972 ms | |
+| empty call, waiting for each reply | relayed connection, simulated link, load 8 | 2.027 ms | 8.162 ms | |
 | 2000 queued calls `step(x)` | test mode | 1282 calls/s | 2178 calls/s | |
 | 2000 queued calls `step(x)` | direct, localhost | 1190 calls/s | 1548 calls/s | |
-| 2000 queued calls `step(x)` | relayed, simulated link | 750 calls/s | 917 calls/s | |
+| 2000 queued calls `step(x)` | relayed actor requests, simulated link | 750 calls/s | 917 calls/s | |
+| 2000 queued calls `step(x)` | direct, 4994249, load 8 | 430 calls/s | 473 calls/s | |
+| 2000 queued calls `step(x)` | direct, byte relay build, load 8 | 490 calls/s | 1428 calls/s | |
+| 2000 queued calls `step(x)` | relayed connection, simulated link, load 8 | 622 calls/s | 785 calls/s | |
 
 Queued calls gain little over waited ones: the node runs one call at a time, and each call
 is one `Read` / `Rows` / `Yield` exchange with the worker. A release build is not measured.
