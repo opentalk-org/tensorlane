@@ -135,6 +135,9 @@ def test_per_row_work_splits_by_partition_across_nodes(tmp_path, monkeypatch, mo
             part = partition_of(f"r{e['x']}")
             (node,) = [n for lo, hi, n, _ in leases if lo <= part < hi]
             assert host_of[node] == e["host"], "a row runs on the node leasing its partition"
+        # A batch call records the partition of its first row.
+        batches = rows(p, "SELECT \"partition\" FROM fg.calls WHERE op = 'double' AND job = ?", [job.id])
+        assert len({r["partition"] for r in batches}) > 1, batches
         # 1→N children follow their parent: the split ran where its parent row was leased.
         for e in (e for e in ec if e["op"] == "parts"):
             i = int(e["x"].split()[0][1:])

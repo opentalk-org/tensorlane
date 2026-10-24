@@ -61,8 +61,8 @@ side).
   resumes.
 - The job ends when every lease is done, when one failed and none still runs, or when it
   was cancelled. Every lease is a row of the catalog's `leases` table.
-- `fg.calls.partition` of a per-row batch is not a row's partition: a batch can hold rows
-  of every partition of its lease.
+- `fg.calls.partition` of a per-row batch is the partition of its first computed row: a
+  batch can hold rows of every partition of its lease.
 
 ## Commit logs
 

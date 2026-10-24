@@ -183,6 +183,8 @@ pub struct TableStage {
     columns: Vec<ColumnPlan>,
     /// Every computed column of the table (listed or not).
     computed: Vec<String>,
+    /// The project's partition count, for `fg.calls.partition`.
+    partitions: u32,
 }
 
 impl TableStage {
@@ -261,12 +263,17 @@ impl TableStage {
             computed: spec
                 .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default(),
+            partitions: 1,
         })
     }
 
     /// Wait for the `init` Values of this table's ops (their calls may run in this job) and
     /// mix each value's content into its column's keys: a retrained model recomputes.
     async fn resolve_init_values(&mut self, ctx: &Ctx) -> Result<()> {
+        self.partitions = match ctx.plan.partition {
+            Some(r) => r.count,
+            None => ctx.sql.catalog().partitions(None).await?,
+        };
         for c in &mut self.columns {
             if let Some(code) = ctx.workers.code_version(&c.op.name)? {
                 c.op_key = Hasher::new("fg-code")
@@ -930,6 +937,15 @@ impl TableStage {
 
     /// Compute one column for a batch. Returns the batch with the column set and whether
     /// any cell changed.
+    /// The partition of row `i`: that of its root `_id` (design §7).
+    fn partition_of(&self, batch: &RecordBatch, i: usize) -> u32 {
+        let root = ["_parent", "_id"].iter().find_map(|c| {
+            let a = batch.column_by_name(c)?.as_string_opt::<i32>()?;
+            a.is_valid(i).then(|| a.value(i))
+        });
+        fg_core::partition_of(root.unwrap_or(""), self.partitions)
+    }
+
     async fn compute(
         &self,
         ctx: &Arc<Ctx>,
@@ -1125,7 +1141,7 @@ impl TableStage {
                 op: c.op.name.clone(),
                 op_key: c.op_key.to_hex(),
                 call_key: None,
-                partition: 0,
+                partition: self.partition_of(&batch, misses[0] as usize),
                 worker: resp.worker.clone(),
                 attempt: 1,
                 started: fg_catalog_now() - started.elapsed().as_micros() as i64,
