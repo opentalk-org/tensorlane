@@ -62,7 +62,7 @@ class RawClient:
     """A client speaking FGP itself: TLS, frames of `u32 length, u8 body kind, u32 header
     length, JSON header, body` (crates/protocol/src/frame.rs)."""
 
-    def __init__(self, address, token, ca, project):
+    def __init__(self, address, token, ca, project, answer="Hello"):
         host, port = address.removeprefix("fg://").rsplit(":", 1)
         ctx = ssl.create_default_context(cafile=ca)
         self.sock = ctx.wrap_socket(socket.create_connection((host, int(port))), server_hostname=host)
@@ -84,7 +84,8 @@ class RawClient:
                 "token": token,
             }
         )
-        assert self.recv()[0]["type"] == "Hello"
+        self.answer = self.recv()[0]
+        assert self.answer["type"] == answer, self.answer
 
     def send(self, msg):
         header = json.dumps(msg).encode()
@@ -155,7 +156,7 @@ def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, m
         msg, body = other.fetch(h)
         assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied" and body is None
         addr, _ = coordinator.data_node()
-        msg, _ = RawClient(addr, "not-a-ticket", c.ca, "pp").fetch(h)
-        assert msg["type"] == "Error" and msg["kind"] == "PermissionDenied", msg
+        refused = RawClient(addr, "not-a-ticket", c.ca, "pp", answer="Error")
+        assert refused.answer["kind"] == "PermissionDenied", refused.answer
     finally:
         c.close()
