@@ -687,15 +687,15 @@ handed off, so the table supports the coordinator's figures only.
   4M). At 10M (`benches/volume.py 10000000`, debug) the source job peaked at 488 MiB
   (coordinator) and 1403 MiB (node a); in the first run the machine's earlyoom stopped
   node a at 2733 MiB RSS, so the 10M first run and all-hit rerun have no numbers.
-- **Split jobs are slower** than the same job whole: the volume first run at 4M took 466 s
-  split against 158 s whole, and the 1M all-hit rerun 64.6 s against 36.5 s. Leases of a
-  third of the work outlast `FG_HANDOFF_MS` and move; the home node runs the 1→N op, the
-  view and the dedup alone.
+- **Split jobs are slower** than the same job on one node when the 1→1 op is cheap:
+  `benches/volume.py 4000000 first` takes 175-215 s split (leases on nodes b and c, the
+  rest on node a) against 124-155 s with `... first 1`, under a load average of 10-13.
+  The home node runs the 1→N op, the view, the dedup and the merge of the leases' rows.
 - **The all-hit rerun of the whole volume job** grows faster than the rows: 36 s at 1M,
   389 s at 4M. It is not profiled.
-- **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 746 MiB
-  at 1M rows and 1680 MiB at 4M, 2.25x for 4x the rows; heaptrack puts its heap peak at
-  301 and 484 MiB, the growth in commit writes waiting in the sinks.
+- **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 542-581
+  MiB at 1M rows and 858-863 MiB at 4M (1.48-1.59x for 4x the rows), with commits waiting
+  for their log capped at two logs' worth; without the cap it was 746 and 1680 MiB.
 - **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;
