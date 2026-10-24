@@ -836,9 +836,9 @@ impl Tables {
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let fits = crate::RefTarget::of(&ds).is_none()
             && rows_schema.fields().iter().all(|f| {
-                schema
-                    .field_with_name(f.name())
-                    .is_ok_and(|s| s.data_type() == f.data_type())
+                schema.field_with_name(f.name()).is_ok_and(|s| {
+                    s.data_type() == f.data_type() || f.metadata().contains_key(NO_VALUES)
+                })
             });
         if !fits {
             let params = WriteParams {
@@ -2269,6 +2269,20 @@ mod replace_tests {
             &[1],
             "the unchanged row b is left alone"
         );
+        // A column with no values this time keeps its stored type.
+        let b = rows(&["b", "d"], &[2, 4]);
+        let x = b.schema().index_of("x").unwrap();
+        let mut fields = b.schema().fields().to_vec();
+        fields[x] = Arc::new(Field::new("x", DataType::Null, true));
+        let mut columns = b.columns().to_vec();
+        columns[x] = arrow::array::new_null_array(&DataType::Null, 2);
+        replace(
+            "3",
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap(),
+        )
+        .await;
+        let ds = t.latest("v").await.unwrap().unwrap();
+        assert_eq!(ds.schema().field("x").unwrap().data_type(), DataType::Int64);
         t.delete("v", "true").await.unwrap();
         let ds = t.latest("v").await.unwrap().unwrap();
         assert_eq!(ds.count_rows(None).await.unwrap(), 0);

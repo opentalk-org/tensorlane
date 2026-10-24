@@ -286,6 +286,8 @@ impl ViewStage {
             .filter(|r| r.def == self.def.to_hex()))
     }
 
+    /// The whole result: callers query one input batch (`run_streaming`) or one diff
+    /// (`maintain`, `deleted_ids`); a full computation streams (`run_whole`).
     async fn query(&self, ctx: &Ctx, sql: &str, snap: &Snapshot) -> Result<Vec<RecordBatch>> {
         ctx.sql
             .query(sql, &Params::None, snap)
@@ -527,13 +529,17 @@ impl ViewStage {
             .query_spilling(&self.sql, &snap, ctx.memory.limit().max(SORT_MEMORY))
             .await?;
         let stager = Stager::new()?;
-        while let Some(b) = result.next().await {
-            let b = b.map_err(Error::sql)?;
-            for r in self.finish_rows(ctx, vec![b], &mut next).await? {
-                stager.push(r).await;
+        let fed = async {
+            while let Some(b) = result.next().await {
+                let b = b.map_err(Error::sql)?;
+                for r in self.finish_rows(ctx, vec![b], &mut next).await? {
+                    stager.push(r).await;
+                }
             }
+            Ok(())
         }
-        let staged = stager.finish().await?;
+        .await;
+        let staged = stager.finish(fed).await?;
         if let Some(ds) = &staged.rows
             && let Some(id) = ctx.sql.duplicate_id(ds, SORT_MEMORY).await?
         {
@@ -600,19 +606,23 @@ impl ViewStage {
         let mut batches = scan.try_into_stream().await.map_err(Error::storage)?;
         let job = Arc::new(arrow::array::StringArray::from(vec![ctx.job_id.as_str()]));
         let stager = Stager::new()?;
-        while let Some(b) = batches.next().await {
-            let b = b.map_err(Error::storage)?;
-            let jobs = arrow::compute::take(
-                job.as_ref(),
-                &arrow::array::UInt32Array::from(vec![0u32; b.num_rows()]),
-                None,
-            )
-            .map_err(Error::storage)?;
-            stager
-                .push(set_column(&b, "_job", jobs, Default::default())?)
-                .await;
+        let fed = async {
+            while let Some(b) = batches.next().await {
+                let b = b.map_err(Error::storage)?;
+                let jobs = arrow::compute::take(
+                    job.as_ref(),
+                    &arrow::array::UInt32Array::from(vec![0u32; b.num_rows()]),
+                    None,
+                )
+                .map_err(Error::storage)?;
+                stager
+                    .push(set_column(&b, "_job", jobs, Default::default())?)
+                    .await;
+            }
+            Ok(())
         }
-        stager.finish().await.map(Some)
+        .await;
+        stager.finish(fed).await.map(Some)
     }
 
     /// Make the view hold exactly the staged rows and send the changed ones downstream.
@@ -1115,12 +1125,16 @@ impl Stager {
         let _ = self.tx.send(rows).await;
     }
 
-    async fn finish(self) -> Result<Staged> {
+    /// Waits for the writer even when feeding it failed (`fed`), so nothing writes into the
+    /// directory once it is removed.
+    async fn finish(self, fed: Result<()>) -> Result<Staged> {
         drop(self.tx);
         let rows = self
             .writer
             .await
-            .map_err(|e| Error::Storage(format!("staging a view's rows: {e}")))??;
+            .map_err(|e| Error::Storage(format!("staging a view's rows: {e}")));
+        fed?;
+        let rows = rows??;
         Ok(Staged {
             rows,
             _dir: self.dir,
