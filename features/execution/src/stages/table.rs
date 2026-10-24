@@ -570,15 +570,15 @@ impl TableStage {
                 }
             }
         }
-        // The rows and every column's cache entries at once: on a cluster they share a log.
-        let mut sinks: Vec<String> = std::iter::once(this.table.clone())
-            .chain(this.columns.iter().map(|c| format!("cache:{}", c.op.name)))
-            .filter(|s| ctx.has_sink(s))
-            .collect();
-        sinks.sort();
-        sinks.dedup();
-        futures::future::try_join_all(sinks.iter().map(|s| async { ctx.sink(s).flush().await }))
-            .await?;
+        // The rows' sink hands the cache entries of their cells to the same log first.
+        if ctx.has_sink(&this.table) {
+            ctx.sink(&this.table).flush().await?;
+        }
+        for c in &this.columns {
+            if ctx.has_sink(&format!("cache:{}", c.op.name)) {
+                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
+            }
+        }
         for c in &this.columns {
             if let Some(h) = *c.hits_only.lock().unwrap() {
                 ctx.system.call(CallEvent {
