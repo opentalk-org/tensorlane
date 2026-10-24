@@ -341,6 +341,14 @@ impl Tables {
         let Some(ds) = self.latest(table).await? else {
             return Ok(None);
         };
+        self.prepare_append_at(ds, &batches).await
+    }
+
+    async fn prepare_append_at(
+        &self,
+        ds: Dataset,
+        batches: &[RecordBatch],
+    ) -> Result<Option<Prepared>> {
         let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
         let fits = batches.iter().all(|b| {
             b.schema().fields().iter().all(|f| {
@@ -375,20 +383,135 @@ impl Tables {
         }))
     }
 
-    /// Commit a prepared write onto the latest version of `table` (the second phase: one
-    /// manifest commit, no row work). Returns the new version.
-    pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
-        let lock = self.lock(table);
-        let _guard = lock.lock().await;
-        let ds = self
-            .latest(table)
+    /// Rows with system columns written as files for an upsert by `_id`, uncommitted (as
+    /// [`Tables::prepare_append`]): new fragments, and in the same commit the deletion of the
+    /// rows they replace (found through the `_id` index). For a table that does not exist
+    /// yet, the commit creates it. `None` when the rows add or widen columns; those are
+    /// written as rows (`upsert_rows`).
+    pub async fn prepare_upsert(
+        &self,
+        table: &str,
+        batch: &RecordBatch,
+    ) -> Result<Option<Prepared>> {
+        use lance::dataset::transaction::{Operation, TransactionBuilder, UpdateMode};
+        let batch = dedupe_rows(table, &drop_null_columns(batch))?;
+        let rows = batch.num_rows() as u64;
+        let Some(ds) = self.latest(table).await? else {
+            let params = WriteParams {
+                mode: WriteMode::Create,
+                ..self.create_params().await?
+            };
+            let uri = self.uri(table);
+            let tx = lance::dataset::InsertBuilder::new(uri.as_str())
+                .with_params(&params)
+                .execute_uncommitted(vec![batch])
+                .await
+                .map_err(lerr)?;
+            return Ok(Some(Prepared {
+                tx,
+                rows,
+                cells: None,
+            }));
+        };
+        let existing = existing_rows(&ds, &batch).await?;
+        check_duplicates(table, &batch, &existing)?;
+        let Some(append) = self
+            .prepare_append_at(ds.clone(), std::slice::from_ref(&batch))
             .await?
-            .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
-        let ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
-            .execute(prepared.tx)
+        else {
+            return Ok(None);
+        };
+        if existing.is_empty() {
+            return Ok(Some(append));
+        }
+        let list = existing
+            .keys()
+            .map(|id| format!("'{}'", id.replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
+        let version = ds.version().version;
+        let delete = lance::dataset::DeleteBuilder::new(Arc::new(ds), format!("_id IN ({list})"))
+            .execute_uncommitted()
             .await
             .map_err(lerr)?;
-        Box::pin(self.maintain_id_index(table)).await?;
+        let (
+            Operation::Delete {
+                updated_fragments,
+                deleted_fragment_ids,
+                ..
+            },
+            Operation::Append { fragments },
+        ) = (delete.transaction.operation, append.tx.operation)
+        else {
+            return Err(Error::Storage(
+                "an upsert prepared as other operations".into(),
+            ));
+        };
+        let operation = Operation::Update {
+            removed_fragment_ids: deleted_fragment_ids,
+            updated_fragments,
+            new_fragments: fragments,
+            fields_modified: vec![],
+            compacted_sstables: vec![],
+            fields_for_preserving_frag_bitmap: vec![],
+            update_mode: Some(UpdateMode::RewriteRows),
+            inserted_rows_filter: None,
+            updated_fragment_offsets: None,
+        };
+        Ok(Some(Prepared {
+            tx: TransactionBuilder::new(version, operation).build(),
+            rows,
+            cells: None,
+        }))
+    }
+
+    /// The deletion of the rows matching `predicate`, uncommitted; `None`: the table does
+    /// not exist.
+    pub async fn prepare_delete(&self, table: &str, predicate: &str) -> Result<Option<Prepared>> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(None);
+        };
+        let delete = lance::dataset::DeleteBuilder::new(Arc::new(ds), predicate)
+            .execute_uncommitted()
+            .await
+            .map_err(lerr)?;
+        Ok(Some(Prepared {
+            tx: delete.transaction,
+            rows: 0,
+            cells: None,
+        }))
+    }
+
+    /// Commit a prepared write onto the latest version of `table` (the second phase: one
+    /// manifest commit, no row work), or create the table with it. Returns the new version.
+    /// The `_id` index is the preparing side's to maintain (`maintain_id_index`).
+    pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
+        use lance::dataset::transaction::Operation;
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. });
+        let ds = match self.latest(table).await? {
+            // Another commit created it since: prepared again, the rows upsert.
+            Some(_) if creates => {
+                return Err(Error::Storage(format!(
+                    "commit conflict: {table} was created since its rows were prepared"
+                )));
+            }
+            Some(ds) => lance::dataset::CommitBuilder::new(Arc::new(ds)),
+            None if creates => {
+                let params = self.create_params().await?;
+                let uri = self.uri(table);
+                let ds = lance::dataset::CommitBuilder::new(uri.as_str())
+                    .with_store_params(params.store_params.unwrap_or_default())
+                    .with_session(self.store.lance().session())
+                    .execute(prepared.tx)
+                    .await
+                    .map_err(lerr)?;
+                return Ok(ds.version().version);
+            }
+            None => return Err(Error::NotFound(format!("table {table}"))),
+        };
+        let ds = ds.execute(prepared.tx).await.map_err(lerr)?;
         Ok(ds.version().version)
     }
 
@@ -424,7 +547,7 @@ impl Tables {
 
     /// Index `_id` once a table is large enough for scans to cost more than the index, and
     /// fold rows appended since into it; lookups and upsert probes then read the index.
-    async fn maintain_id_index(&self, table: &str) -> Result<()> {
+    pub async fn maintain_id_index(&self, table: &str) -> Result<()> {
         match self.maintain_id_index_now(table).await {
             // Another process maintained it first.
             Err(e) if is_commit_conflict(&e) => Ok(()),

@@ -9,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, Result};
@@ -344,52 +343,39 @@ impl ProjectHost {
             .await
     }
 
-    /// Make an editable table hold exactly these literal rows.
-    pub async fn sync_literal(
-        &self,
-        table: &str,
-        rows: &RecordBatch,
-        content_hash: &str,
-    ) -> Result<Option<u64>> {
+    /// A client's edit of an editable table, run in this process (test mode). On a cluster
+    /// the data node runs it, and calls `reserve` and `commit_edit` here.
+    pub async fn edit(&self, table: &str, req: fg_tables::EditRequest) -> Result<Option<u64>> {
         self.store.blobs().settle().await?;
-        let v = self
-            .tables
-            .sync_literal(&self.catalog, table, rows, content_hash)
-            .await?;
-        if let Some(v) = v {
-            self.catalog
-                .record_commit(table, v, None, rows.num_rows() as u64, None)
-                .await?;
-        }
-        Ok(v)
+        self.tables.edit(self, table, req).await
     }
 
-    pub async fn append(&self, table: &str, rows: &RecordBatch) -> Result<Option<u64>> {
-        self.store.blobs().settle().await?;
-        let v = self.tables.append(&self.catalog, table, rows).await?;
-        if let Some(v) = v {
-            self.catalog
-                .record_commit(table, v, None, rows.num_rows() as u64, None)
-                .await?;
-        }
-        Ok(v)
+    /// Declare an editable table and reserve `n` positions; the first one.
+    pub async fn reserve(&self, table: &str, n: u64) -> Result<u64> {
+        self.catalog.ensure_table(table, "editable").await?;
+        Ok(self.catalog.reserve_positions(table, n as i64).await? as u64)
     }
 
-    pub async fn update(&self, table: &str, values: &RecordBatch) -> Result<Option<u64>> {
-        self.store.blobs().settle().await?;
-        let v = self.tables.update_row(table, values).await?;
-        if let Some(v) = v {
-            self.catalog.record_commit(table, v, None, 1, None).await?;
+    /// Commit an edit written by the process holding its rows, and record it.
+    pub async fn commit_edit(&self, edit: fg_tables::Edit) -> Result<fg_tables::Committed> {
+        let (table, rows, positions) = (edit.table.clone(), edit.rows, edit.positions);
+        let committed = self.tables.commit_edit(edit).await?;
+        if let fg_tables::Committed::Version(v) = &committed {
+            if let Some(n) = positions {
+                let current = self.catalog.table(&table).await?.map_or(0, |t| t.next_pos);
+                if (current as u64) < n {
+                    self.catalog
+                        .reserve_positions(&table, n as i64 - current)
+                        .await?;
+                }
+            }
+            if let Some(v) = v {
+                self.catalog
+                    .record_commit(&table, *v, None, rows, None)
+                    .await?;
+            }
         }
-        Ok(v)
-    }
-
-    pub async fn delete(&self, table: &str, row_id: &str) -> Result<Option<u64>> {
-        let v = self.tables.delete_row(table, row_id).await?;
-        if let Some(v) = v {
-            self.catalog.record_commit(table, v, None, 0, None).await?;
-        }
-        Ok(v)
+        Ok(committed)
     }
 
     /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
@@ -673,11 +659,28 @@ impl ProjectHost {
     }
 }
 
+impl fg_tables::EditCommitter for ProjectHost {
+    fn reserve<'a>(
+        &'a self,
+        table: &'a str,
+        n: u64,
+    ) -> futures::future::BoxFuture<'a, Result<u64>> {
+        Box::pin(ProjectHost::reserve(self, table, n))
+    }
+
+    fn commit(
+        &self,
+        edit: fg_tables::Edit,
+    ) -> futures::future::BoxFuture<'_, Result<fg_tables::Committed>> {
+        Box::pin(self.commit_edit(edit))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int64Array, UInt64Array};
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt64Array};
     use fg_tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
 
     use super::*;

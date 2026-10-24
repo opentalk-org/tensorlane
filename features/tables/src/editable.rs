@@ -1,15 +1,18 @@
 //! Editable tables (literal rows or `p.table(name)`): append, update, delete from any client.
-//! Each edit is one commit, so one new version.
+//! Each edit is one commit, so one new version. An edit runs in two phases, as a job's
+//! writes do: the process holding the rows (the data node on a cluster) writes them as
+//! files (`Prepared`), and the coordinator reserves their positions and commits them
+//! (`Tables::commit_edit`). The coordinator reads and writes no table data for it.
 
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
-use fg_catalog::Catalog;
 use fg_core::{Error, Result};
+use futures::future::BoxFuture;
 
 use crate::columns::{SystemColumns, with_system_columns};
-use crate::tables::{CellWrite, Tables};
+use crate::tables::{CellWrite, Prepared, Tables, is_stale};
 
 /// The `_id` column of client rows (`id` field, stringified by the client).
 fn ids_of(rows: &RecordBatch) -> Result<Vec<String>> {
@@ -45,143 +48,410 @@ fn check_unique(ids: &[String]) -> Result<()> {
     Ok(())
 }
 
-impl Tables {
-    /// Append client rows; positions continue the table's append order.
-    pub async fn append(
-        &self,
-        catalog: &Catalog,
-        table: &str,
-        rows: &RecordBatch,
-    ) -> Result<Option<u64>> {
-        let ids = ids_of(rows)?;
-        check_unique(&ids)?;
-        catalog.ensure_table(table, "editable").await?;
-        let start = catalog.reserve_positions(table, ids.len() as i64).await? as u64;
-        let positions = (0..ids.len() as u64).map(|i| vec![start + i]).collect();
-        let batch = with_system_columns(
-            SystemColumns {
-                ids: ids.clone(),
-                positions,
-                job: None,
-                parents: None,
-                call: None,
-            },
-            &user_columns(rows),
-        )?;
-        let v = self.upsert_rows(table, vec![batch]).await?;
-        if let Some(v) = v {
-            self.changes.record(table, v, ids, vec![]);
-        }
-        Ok(v)
-    }
+fn id_predicate(ids: &[String]) -> String {
+    let list: Vec<String> = ids
+        .iter()
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect();
+    format!("_id IN ({})", list.join(","))
+}
 
-    /// Make the table hold exactly these literal rows, in this order. Writes nothing (no new
-    /// version) when they are unchanged.
-    pub async fn sync_literal(
+/// What a client asks of an editable table.
+pub enum EditRequest {
+    /// Rows appended; positions continue the table's append order.
+    Append(RecordBatch),
+    /// The table holds exactly these literal rows, in this order.
+    Literal {
+        rows: RecordBatch,
+        hash: String,
+    },
+    /// Some user columns of one row.
+    Update(RecordBatch),
+    Delete(String),
+}
+
+/// Rows an edit could not write as files (they add or widen columns): the commit writes
+/// them as rows.
+pub enum Unprepared {
+    Upsert(RecordBatch),
+    Cells(RecordBatch),
+}
+
+/// One edit, written and ready to commit.
+pub struct Edit {
+    pub table: String,
+    /// Committed first.
+    pub unprepared: Option<Unprepared>,
+    /// Committed in order.
+    pub prepared: Vec<Prepared>,
+    pub written: Vec<String>,
+    pub deleted: Vec<String>,
+    /// Positions the table holds after it (literal rows are `0..n`).
+    pub positions: Option<u64>,
+    /// A tag for the version it leads to (`literal-<hash>`).
+    pub tag: Option<String>,
+    pub rows: u64,
+}
+
+pub enum Committed {
+    /// The new version (`None`: nothing changed).
+    Version(Option<u64>),
+    /// The table changed since the edit was written: write it again.
+    Stale,
+}
+
+/// The coordinator's side of an edit: in-process, or a node runtime's calls to it.
+pub trait EditCommitter: Send + Sync {
+    /// Declare `table` editable and reserve `n` positions for it; the first one.
+    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<u64>>;
+    fn commit(&self, edit: Edit) -> BoxFuture<'_, Result<Committed>>;
+}
+
+impl Tables {
+    /// Run a client's edit of `table`: write it here, have `coord` commit it, write it again
+    /// while it is stale; then keep the `_id` index up to date from here.
+    pub async fn edit(
         &self,
-        catalog: &Catalog,
+        coord: &dyn EditCommitter,
         table: &str,
-        rows: &RecordBatch,
-        content_hash: &str,
+        req: EditRequest,
     ) -> Result<Option<u64>> {
-        catalog.ensure_table(table, "editable").await?;
-        let ids = ids_of(rows)?;
-        check_unique(&ids)?;
-        if let Some(ds) = self.latest(table).await?
-            && ds
-                .tags()
-                .get_version(&literal_tag(content_hash))
-                .await
-                .is_ok()
-        {
-            return Ok(None);
-        }
-        let existed = self.latest(table).await?.is_some();
-        let n = ids.len() as u64;
-        let positions = (0..n).map(|i| vec![i]).collect();
-        let batch = with_system_columns(
-            SystemColumns {
-                ids: ids.clone(),
-                positions,
-                job: None,
-                parents: None,
-                call: None,
-            },
-            &user_columns(rows),
-        )?;
-        let mut version = self.upsert_rows(table, vec![batch]).await?;
-        if existed {
-            let keep: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
-            let gone = self.ids_where(table, |id| !keep.contains(id)).await?;
-            if let Some(v) = self.delete_ids(table, &gone).await? {
-                version = Some(v);
+        let start = match &req {
+            EditRequest::Append(rows) => {
+                let ids = ids_of(rows)?;
+                check_unique(&ids)?;
+                Some(coord.reserve(table, ids.len() as u64).await?)
+            }
+            EditRequest::Literal { .. } => Some(coord.reserve(table, 0).await?),
+            _ => None,
+        };
+        loop {
+            let Some(edit) = self.write_edit(table, &req, start.unwrap_or(0)).await? else {
+                return Ok(None);
+            };
+            if let Committed::Version(v) = coord.commit(edit).await? {
+                if v.is_some() {
+                    Box::pin(self.maintain_id_index(table)).await?;
+                }
+                return Ok(v);
             }
         }
-        let current = catalog.table(table).await?.map(|t| t.next_pos).unwrap_or(0);
-        if (current as u64) < n {
-            catalog.reserve_positions(table, n as i64 - current).await?;
-        }
-        if let Some(v) = version.or(self.latest_version(table).await?) {
-            self.tag(table, &literal_tag(content_hash), v).await?;
-        }
-        if let Some(v) = version {
-            self.changes.record(table, v, ids, vec![]);
-        }
-        Ok(version)
     }
 
-    /// Update some user columns of one row.
-    pub async fn update_row(&self, table: &str, values: &RecordBatch) -> Result<Option<u64>> {
-        let ids = ids_of(values)?;
-        if self.latest(table).await?.is_none() {
-            return Err(Error::NotFound(format!("table {table}")));
+    /// The first phase of an edit: its rows as files. `None`: literal rows the table holds
+    /// already.
+    async fn write_edit(&self, table: &str, req: &EditRequest, start: u64) -> Result<Option<Edit>> {
+        let mut edit = Edit {
+            table: table.to_string(),
+            unprepared: None,
+            prepared: Vec::new(),
+            written: Vec::new(),
+            deleted: Vec::new(),
+            positions: None,
+            tag: None,
+            rows: 0,
+        };
+        match req {
+            EditRequest::Append(rows) => {
+                let ids = ids_of(rows)?;
+                let positions = (0..ids.len() as u64).map(|i| vec![start + i]).collect();
+                let batch = system_rows(ids.clone(), positions, rows)?;
+                self.upsert_edit(&mut edit, table, batch).await?;
+                edit.written = ids;
+            }
+            EditRequest::Literal { rows, hash } => {
+                let ids = ids_of(rows)?;
+                check_unique(&ids)?;
+                let tag = literal_tag(hash);
+                let existing = self.latest(table).await?;
+                if let Some(ds) = &existing
+                    && ds.tags().get_version(&tag).await.is_ok()
+                {
+                    return Ok(None);
+                }
+                let n = ids.len() as u64;
+                let batch = system_rows(ids.clone(), (0..n).map(|i| vec![i]).collect(), rows)?;
+                self.upsert_edit(&mut edit, table, batch).await?;
+                if existing.is_some() {
+                    let keep: std::collections::HashSet<&str> =
+                        ids.iter().map(String::as_str).collect();
+                    let gone = self.ids_where(table, |id| !keep.contains(id)).await?;
+                    if !gone.is_empty()
+                        && let Some(p) = self.prepare_delete(table, &id_predicate(&gone)).await?
+                    {
+                        edit.prepared.push(p);
+                    }
+                }
+                edit.positions = Some(n);
+                edit.tag = Some(tag);
+                edit.written = ids;
+            }
+            EditRequest::Update(values) => {
+                let ids = ids_of(values)?;
+                let id = &ids[0];
+                self.check_row(table, id).await?;
+                let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
+                let mut cols = vec![values.column_by_name("_id").unwrap().clone()];
+                let user = user_columns(values);
+                for (f, c) in user.schema().fields().iter().zip(user.columns()) {
+                    fields.push(f.as_ref().clone().with_nullable(true));
+                    cols.push(c.clone());
+                }
+                let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+                    .map_err(Error::storage)?;
+                match self.prepare_cells(table, &batch).await? {
+                    Some(p) => edit.prepared.push(p),
+                    None => edit.unprepared = Some(Unprepared::Cells(batch)),
+                }
+                edit.rows = 1;
+                edit.written = vec![id.clone()];
+            }
+            EditRequest::Delete(id) => {
+                self.check_row(table, id).await?;
+                let p = self
+                    .prepare_delete(table, &id_predicate(std::slice::from_ref(id)))
+                    .await?
+                    .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
+                edit.prepared.push(p);
+                edit.deleted = vec![id.clone()];
+            }
         }
-        let ds = self.latest(table).await?.unwrap();
-        let id = &ids[0];
-        if ds
+        Ok(Some(edit))
+    }
+
+    async fn upsert_edit(&self, edit: &mut Edit, table: &str, batch: RecordBatch) -> Result<()> {
+        edit.rows = batch.num_rows() as u64;
+        match self.prepare_upsert(table, &batch).await? {
+            Some(p) => edit.prepared.push(p),
+            None => edit.unprepared = Some(Unprepared::Upsert(batch)),
+        }
+        Ok(())
+    }
+
+    async fn check_row(&self, table: &str, id: &str) -> Result<()> {
+        let Some(ds) = self.latest(table).await? else {
+            return Err(Error::NotFound(format!("table {table}")));
+        };
+        let n = ds
             .count_rows(Some(format!("_id = '{}'", id.replace('\'', "''"))))
             .await
-            .map_err(Error::storage)?
-            == 0
-        {
+            .map_err(Error::storage)?;
+        if n == 0 {
             return Err(Error::NotFound(format!("row {id:?} in {table}")));
         }
-        let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
-        let mut cols = vec![values.column_by_name("_id").unwrap().clone()];
-        let user = user_columns(values);
-        for (f, c) in user.schema().fields().iter().zip(user.columns()) {
-            fields.push(f.as_ref().clone().with_nullable(true));
-            cols.push(c.clone());
-        }
-        let batch =
-            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(Error::storage)?;
-        let v = self.write_cells(table, vec![CellWrite { batch }]).await?;
-        if let Some(v) = v {
-            self.changes.record(table, v, vec![id.clone()], vec![]);
-        }
-        Ok(v)
+        Ok(())
     }
 
-    pub async fn delete_row(&self, table: &str, id: &str) -> Result<Option<u64>> {
-        let predicate = format!("_id = '{}'", id.replace('\'', "''"));
-        let found = match self.latest(table).await? {
-            Some(ds) => ds
-                .count_rows(Some(predicate.clone()))
-                .await
-                .map_err(Error::storage)?,
-            None => 0,
+    /// The second phase of an edit, on the coordinator: its commits, its tag and the edits
+    /// journal. Positions and the commit record are the caller's (they are in the catalog).
+    pub async fn commit_edit(&self, edit: Edit) -> Result<Committed> {
+        let table = &edit.table;
+        let mut version = match edit.unprepared {
+            Some(Unprepared::Upsert(b)) => self.upsert_rows(table, vec![b]).await?,
+            Some(Unprepared::Cells(batch)) => {
+                self.write_cells(table, vec![CellWrite { batch }]).await?
+            }
+            None => None,
         };
-        if found == 0 {
-            return Err(Error::NotFound(format!("row {id:?} in {table}")));
+        for p in edit.prepared {
+            match self.commit_prepared(table, p).await {
+                Ok(v) => version = Some(v),
+                Err(e) if is_stale(&e) => return Ok(Committed::Stale),
+                Err(e) => return Err(e),
+            }
         }
-        let v = self.delete(table, &predicate).await?;
-        if let Some(v) = v {
-            self.changes.record(table, v, vec![], vec![id.to_string()]);
+        if let Some(tag) = &edit.tag
+            && let Some(v) = version.or(self.latest_version(table).await?)
+        {
+            self.tag(table, tag, v).await?;
         }
-        Ok(v)
+        if let Some(v) = version {
+            self.changes.record(table, v, edit.written, edit.deleted);
+        }
+        Ok(Committed::Version(version))
     }
+}
+
+impl Edit {
+    /// As a node runtime sends it to the coordinator: JSON, and its unprepared rows as the
+    /// body.
+    pub fn into_wire(self) -> (serde_json::Value, Option<RecordBatch>) {
+        let (kind, body) = match self.unprepared {
+            Some(Unprepared::Upsert(b)) => (Some("upsert"), Some(b)),
+            Some(Unprepared::Cells(b)) => (Some("cells"), Some(b)),
+            None => (None, None),
+        };
+        let prepared: Vec<String> = self.prepared.iter().map(|p| hex(&p.encode())).collect();
+        let v = serde_json::json!({
+            "table": self.table,
+            "unprepared": kind,
+            "prepared": prepared,
+            "written": self.written,
+            "deleted": self.deleted,
+            "positions": self.positions,
+            "tag": self.tag,
+            "rows": self.rows,
+        });
+        (v, body)
+    }
+
+    pub fn from_wire(v: &serde_json::Value, body: Option<RecordBatch>) -> Result<Edit> {
+        let bad = || Error::Protocol("a malformed edit".into());
+        let strings = |k: &str| -> Result<Vec<String>> {
+            serde_json::from_value(v[k].clone()).map_err(|_| bad())
+        };
+        let unprepared = match (v["unprepared"].as_str(), body) {
+            (Some("upsert"), Some(b)) => Some(Unprepared::Upsert(b)),
+            (Some("cells"), Some(b)) => Some(Unprepared::Cells(b)),
+            (None, _) => None,
+            _ => return Err(bad()),
+        };
+        let prepared = strings("prepared")?
+            .iter()
+            .map(|h| Prepared::decode(&unhex(h).ok_or_else(bad)?))
+            .collect::<Result<_>>()?;
+        Ok(Edit {
+            table: v["table"].as_str().ok_or_else(bad)?.to_string(),
+            unprepared,
+            prepared,
+            written: strings("written")?,
+            deleted: strings("deleted")?,
+            positions: v["positions"].as_u64(),
+            tag: v["tag"].as_str().map(str::to_string),
+            rows: v["rows"].as_u64().unwrap_or(0),
+        })
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+fn system_rows(
+    ids: Vec<String>,
+    positions: Vec<Vec<u64>>,
+    rows: &RecordBatch,
+) -> Result<RecordBatch> {
+    with_system_columns(
+        SystemColumns {
+            ids,
+            positions,
+            job: None,
+            parents: None,
+            call: None,
+        },
+        &user_columns(rows),
+    )
 }
 
 fn literal_tag(hash: &str) -> String {
     format!("literal-{}", &hash[..hash.len().min(24)])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use arrow::array::{ArrayRef, Int64Array, StringArray};
+    use fg_store::Store;
+
+    use super::*;
+
+    /// The coordinator's side in this process: a position counter and `commit_edit`.
+    struct Here<'a> {
+        tables: &'a Tables,
+        next: AtomicU64,
+    }
+
+    impl EditCommitter for Here<'_> {
+        fn reserve<'a>(&'a self, _: &'a str, n: u64) -> BoxFuture<'a, Result<u64>> {
+            Box::pin(async move { Ok(self.next.fetch_add(n, Ordering::SeqCst)) })
+        }
+
+        fn commit(&self, edit: Edit) -> BoxFuture<'_, Result<Committed>> {
+            let (wire, body) = edit.into_wire();
+            Box::pin(async move { self.tables.commit_edit(Edit::from_wire(&wire, body)?).await })
+        }
+    }
+
+    fn client(ids: &[&str], xs: &[i64]) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            ("_id", Arc::new(StringArray::from(ids.to_vec())) as ArrayRef),
+            ("x", Arc::new(Int64Array::from(xs.to_vec())) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    async fn contents(t: &Tables) -> Vec<(String, i64)> {
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let mut out = Vec::new();
+        for b in t
+            .scan(&ds, Some(&["_id".into(), "x".into()]), None, 100)
+            .await
+            .unwrap()
+        {
+            let ids = b.column(0).as_string::<i32>();
+            let xs = b.column(1).as_primitive::<arrow::datatypes::Int64Type>();
+            out.extend((0..b.num_rows()).map(|i| (ids.value(i).to_string(), xs.value(i))));
+        }
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn edits_are_written_here_and_committed_there() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let here = Here {
+            tables: &t,
+            next: AtomicU64::new(0),
+        };
+        let append = |ids: &[&str], xs: &[i64]| EditRequest::Append(client(ids, xs));
+        t.edit(&here, "t", append(&["a", "b"], &[1, 2]))
+            .await
+            .unwrap();
+        // An upsert replaces "a" and appends "c", in one commit.
+        let before = t.latest_version("t").await.unwrap().unwrap();
+        let v = t
+            .edit(&here, "t", append(&["a", "c"], &[10, 3]))
+            .await
+            .unwrap();
+        assert_eq!(v, Some(before + 1));
+        let row = |id: &str, x| (id.to_string(), x);
+        assert_eq!(
+            contents(&t).await,
+            vec![row("a", 10), row("b", 2), row("c", 3)]
+        );
+        t.edit(&here, "t", EditRequest::Update(client(&["b"], &[20])))
+            .await
+            .unwrap();
+        t.edit(&here, "t", EditRequest::Delete("c".into()))
+            .await
+            .unwrap();
+        assert_eq!(contents(&t).await, vec![row("a", 10), row("b", 20)]);
+        let literal = || EditRequest::Literal {
+            rows: client(&["b", "d"], &[2, 4]),
+            hash: "h1".into(),
+        };
+        assert!(t.edit(&here, "t", literal()).await.unwrap().is_some());
+        assert_eq!(contents(&t).await, vec![row("b", 2), row("d", 4)]);
+        assert_eq!(
+            t.edit(&here, "t", literal()).await.unwrap(),
+            None,
+            "unchanged"
+        );
+        let c = t.changes_since("t", 0).unwrap();
+        assert!(c.written.contains(&"d".to_string()));
+        assert_eq!(c.deleted, vec!["c".to_string()]);
+    }
 }

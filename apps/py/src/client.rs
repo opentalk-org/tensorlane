@@ -235,7 +235,7 @@ impl Client {
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, rows)?;
         self.settle(py)?;
-        let (v, _) = self.call_body(
+        let (v, _) = self.data_call(
             py,
             "sync_literal",
             json!({"table": table, "hash": content_hash}),
@@ -253,7 +253,7 @@ impl Client {
         let b = batch_from_py(py, rows)?;
         self.settle(py)?;
         de(self
-            .call_body(py, "append", json!({"table": table}), Some(b))?
+            .data_call(py, "append", json!({"table": table}), Some(b))?
             .0)
     }
 
@@ -266,12 +266,19 @@ impl Client {
         let b = batch_from_py(py, values)?;
         self.settle(py)?;
         de(self
-            .call_body(py, "update", json!({"table": table}), Some(b))?
+            .data_call(py, "update", json!({"table": table}), Some(b))?
             .0)
     }
 
     fn delete(&self, py: Python<'_>, table: String, row_id: String) -> PyResult<Option<u64>> {
-        de(self.call(py, "delete", json!({"table": table, "row_id": row_id}))?)
+        de(self
+            .data_call(
+                py,
+                "delete",
+                json!({"table": table, "row_id": row_id}),
+                None,
+            )?
+            .0)
     }
 
     fn submit(&self, py: Python<'_>, request: String) -> PyResult<String> {
