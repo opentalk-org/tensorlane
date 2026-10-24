@@ -965,8 +965,13 @@ rate) and on how many machines.
 | SQL | DataFusion: views and `p.sql`; dataclasses as structs, `Path`s as content hashes |
 
 **Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
-rows rewrites only their fragments. Recomputing a column stores one new copy of that
-column, kept until GC. Blobs are never duplicated.
+rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputing a column
+stores its new values twice: once in the table, where `fg gc` drops the old column, and
+once in `store/cache/<op>.lance`, each value with its 32-byte cell key and an index on
+the keys. That is a constant 2 copies per recipe, however often it reruns. Measured for an
+int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a recompute adds
+11–16 MB of table data files, 7.8 MB of cache data and 33–51 MB of cache key index; after
+`fg gc` the table holds one copy again. Blobs are never duplicated.
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:

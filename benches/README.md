@@ -39,6 +39,7 @@ uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
 uv run --project python python benches/cluster_sim.py 20000 1,2,4  # simulated machines
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
+uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -620,6 +621,29 @@ relays each call to the node. The feature is new, so there is no "before".
 
 Queued calls gain little over waited ones: the node runs one call at a time, and each call
 is one `Read` / `Rows` / `Yield` exchange with the worker. A release build is not measured.
+
+## What a recomputed column stores
+
+`benches/recompute_copies.py 200000`, test mode, debug build: an int64 column `y = op(x)`
+over 200 000 rows (1.60 MB of values), run, rerun unchanged, recomputed after a code change,
+then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (the op's
+`cache/y.lance`); two runs, so two figures where they differ.
+
+| Step | Table data | Cache data | Cache `_indices` |
+| --- | --- | --- | --- |
+| first run | +6.87 / +6.99 | +7.83 | +9.41 / +9.43 |
+| unchanged rerun | 0 | 0 | 0 |
+| code change | +11.24 / +15.59 | +7.82 | +32.61 / +50.60 |
+| `fg gc`, retention 0 (second run) | -15.58 | +5.39 | -21.62 |
+| total after `fg gc` | 10.59 (as after the first run) | 21.04 | 38.40 |
+
+- The table ends with one copy of the column: `fg gc` drops the old one.
+- The cache holds each cell's 32-byte key next to its value, so one recomputed int64
+  column is about 7.8 MB of cache data, not 1.6 MB.
+- The cache's key index costs 33–51 MB per recompute of 200 000 cells, more than the
+  values. After `fg gc` the cache still holds 21 MB of data and 38 MB of index, against
+  7.8 MB and 9.4 MB after the first run: this gc did not shrink the cache back to one
+  recipe's entries. That is not explained yet.
 
 ## Known limits these numbers show
 
