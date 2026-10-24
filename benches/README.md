@@ -676,7 +676,12 @@ ran in partition leases. The preloaded allocators were measured with
 - **Coordinator memory** stays near 650 MiB from 1M to 4M rows (above), above the
   200 MB of C-SCALE-014; most of it is commit-log entries and view syncs it applies.
 - **Node memory** of the home node of a split job grows with rows (1.2 GB at 1M, 2.9 GB at
-  4M).
+  4M). At 10M (`benches/volume.py 10000000`, debug) the source job peaked at 488 MiB
+  (coordinator) and 1403 MiB (node a); in the first run the machine's earlyoom stopped
+  node a at 2733 MiB RSS, so the 10M first run and all-hit rerun have no numbers.
+- **One node's per-row job** (`fg node`, a source and a batched 1→1 op) peaks at 746 MiB
+  at 1M rows and 1680 MiB at 4M, 2.25x for 4x the rows; heaptrack puts its heap peak at
+  301 and 484 MiB, the growth in commit writes waiting in the sinks.
 - **GC** at 1B referenced blobs is unmeasured; its key sets would write about 64 GB of
   sorted runs to local disk.
 - **A slow batch** occupies one of the `inflight_batches` (4) slots until it finishes;
