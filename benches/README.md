@@ -638,7 +638,8 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
 | total after `fg gc` | 10.59 | 7.82 | 7.33 |
 
 - The table and the cache end with one recipe's data: `fg gc` drops the old column, the
-  old recipe's 200 000 cache entries and their keys in the index. `fg gc` takes 2.7 s.
+  old recipe's 200 000 cache entries and their keys in the index. `fg gc` (debug build)
+  takes 2.6–2.8 s.
 - The cache holds each cell's 32-byte key next to the cell it names, so one recomputed
   int64 column is about 7.8 MB of cache data, not 1.6 MB.
 - The cache's key index is about 37 bytes per entry. A recompute writes the index again
