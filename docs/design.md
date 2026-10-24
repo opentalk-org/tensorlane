@@ -330,7 +330,7 @@ One rule decides what a listed streaming call does:
 
 | Situation | Result |
 | --- | --- |
-| Same call key, finished before | Hit: nothing runs |
+| Same call key, finished before | Hit: nothing runs (for a `store=False` call, only through its `t.of(T)` tables, section 3.4) |
 | Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
 | Anything else | A new call |
