@@ -67,11 +67,15 @@ def dedup(rows: Iterable[dict], seen: Seen) -> Iterator[object]:
 
 def memory(pid: int) -> dict[str, int]:
     with open(f"/proc/{pid}/status") as f:
-        return {
+        m = {
             ln.split(":")[0]: int(ln.split()[1]) >> 10
             for ln in f
             if ln.startswith(("VmHWM", "RssAnon", "RssFile"))
         }
+    with open(f"/proc/{pid}/stat") as f:
+        fields = f.read().rsplit(")", 1)[1].split()
+    m["cpu"] = (int(fields[11]) + int(fields[12])) // os.sysconf("SC_CLK_TCK")
+    return m
 
 
 def run(p, targets, procs) -> tuple[float, dict]:
@@ -101,7 +105,10 @@ def run(p, targets, procs) -> tuple[float, dict]:
 def show(label: str, took: float, peaks: dict) -> None:
     print(f"{label:<14} {took:8.1f} s")
     for name, m in peaks.items():
-        print(f"  {name:<6} peak RSS {m['VmHWM']:6d} MiB (anonymous {m['RssAnon']}, file {m['RssFile']})")
+        print(
+            f"  {name:<6} peak RSS {m['VmHWM']:6d} MiB (anonymous {m['RssAnon']}, file {m['RssFile']}),"
+            f" {m['cpu']} CPU s since it started"
+        )
 
 
 def main(n: int, first_only: bool) -> None:
