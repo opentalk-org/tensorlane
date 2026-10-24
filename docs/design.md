@@ -263,6 +263,8 @@ has `type` and the yields' fields as columns.
 
 **The rule.** `p.run(*targets)` runs the nodes that produced the targets, and nothing else.
 - A node is one op, one SQL node or one `@fg.graph` call.
+- A `t.of(T)` table is produced by the call whose yields it selects: listing it runs that
+  call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
   reach its readers.

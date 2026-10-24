@@ -516,6 +516,15 @@ def test_continue_reads_only_new_rows(p, tmp_path):
     assert len(rows(p, "SELECT _id FROM unique")) == 60
 
 
+def test_listing_only_the_projection_runs_its_call(p, tmp_path):
+    log = tmp_path / "reads.txt"
+    run = fg.op(make_dedup(log), name="dedup")(keyed(p, 10))
+    unique = p.table("unique", run.of(dict))
+    job = p.run(unique).wait()
+    assert job.status == "succeeded", job._error
+    assert len(rows(p, "SELECT _id FROM unique")) == 5
+
+
 def test_rewind_after_an_edit_matches_a_fresh_run(p, tmp_path):
     log = tmp_path / "reads.txt"
     t = keyed(p, 100)
