@@ -10,7 +10,7 @@ use arrow::compute::interleave;
 use arrow::datatypes::{DataType, Field, Schema};
 use fg_batching::{Batcher, Dispatch, Outcome, Policy};
 use fg_core::{Error, Result};
-use fg_protocol::{ArgValue, BatchSpec};
+use fg_protocol::{ArgValue, BatchSpec, Cost};
 
 use super::{report_logs, with_retries};
 use crate::runtime::Ctx;
@@ -235,20 +235,21 @@ async fn costs(
     input: &RecordBatch,
 ) -> Result<Vec<f64>> {
     let n = input.num_rows();
-    if spec.cost_callable {
-        return ctx
-            .workers
-            .call_costs(RowsRequest {
-                streams: None,
-                job_id: ctx.job_id.clone(),
-                node: c.node.clone(),
-                op: c.op.name.clone(),
-                input: input.clone(),
-            })
-            .await;
-    }
-    let Some(name) = &spec.cost_column else {
-        return Ok(vec![0.0; n]);
+    let name = match &spec.cost {
+        None => return Ok(vec![0.0; n]),
+        Some(Cost::Column(name)) => name,
+        Some(Cost::Callable) => {
+            return ctx
+                .workers
+                .call_costs(RowsRequest {
+                    streams: None,
+                    job_id: ctx.job_id.clone(),
+                    node: c.node.clone(),
+                    op: c.op.name.clone(),
+                    input: input.clone(),
+                })
+                .await;
+        }
     };
     let (column, rows): (&ArrayRef, Option<&[u32]>) = match input.column_by_name(name) {
         Some(a) => (a, None),

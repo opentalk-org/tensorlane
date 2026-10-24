@@ -15,9 +15,9 @@ pub use frame::{
     encode_raw, ipc_bytes, ipc_decode, seed, split_handles, worker_body,
 };
 pub use graph::{
-    ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, GraphSpec, JobPlan, LoopPlan,
-    NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SplitPlan, TableSource, TableSpec, Target,
-    WorkerSpec, group_op_key,
+    ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, Cost, GraphSpec, JobPlan,
+    LoopPlan, NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SplitPlan, TableSource, TableSpec,
+    Target, WorkerSpec, group_op_key,
 };
 
 pub use message::{BatchMode, Message, RankPlace, Resources, SQL_WINDOW, StreamStart, WireError};

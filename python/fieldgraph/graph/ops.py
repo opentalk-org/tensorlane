@@ -49,11 +49,15 @@ class Batch:
         self._max_wait_ms = max_wait_ms
 
     def _spec(self) -> dict[str, Any]:
+        cost: dict[str, str] | str | None = None
+        if isinstance(self._cost, str):
+            cost = {"column": self._cost}
+        elif callable(self._cost):
+            cost = "callable"
         return {
             "max_items": self._max_items,
             "max_cost": self._max_cost,
-            "cost_column": self._cost if isinstance(self._cost, str) else None,
-            "cost_callable": callable(self._cost),
+            "cost": cost,
             "max_wait_ms": self._max_wait_ms,
         }
 

@@ -88,10 +88,18 @@ pub struct OpOptions {
 pub struct BatchSpec {
     pub max_items: u32,
     pub max_cost: Option<f64>,
-    /// A column name, or `None` when cost is a callable evaluated on the worker.
-    pub cost_column: Option<String>,
-    pub cost_callable: bool,
+    pub cost: Option<Cost>,
     pub max_wait_ms: u64,
+}
+
+/// Where a row's `Batch(cost=)` comes from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cost {
+    /// A numeric argument of the op, else a column of the table.
+    Column(String),
+    /// The function, evaluated on the worker.
+    Callable,
 }
 
 /// The shape of a call site, from the op's signature and the call's arguments (§3.1).

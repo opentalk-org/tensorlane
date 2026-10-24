@@ -40,7 +40,7 @@ pub enum BodyKind {
     /// (`name\nlen`); only the shared-memory transport produces it.
     Shm = 2,
     /// The payload names a region of the sender's arena (`name\noffset\nlen`) holding the
-    /// batch as buffers (`fg_transport::buffers`); only the shared-memory transport
+    /// batch as buffers (`buffers.rs` of fg-transport); only the shared-memory transport
     /// produces it.
     Buffers = 3,
 }
@@ -321,8 +321,7 @@ mod tests {
                 batch: Some(crate::BatchSpec {
                     max_items: 8,
                     max_cost: Some(2.0),
-                    cost_column: Some("c".into()),
-                    cost_callable: false,
+                    cost: Some(crate::Cost::Column("c".into())),
                     max_wait_ms: 50,
                 }),
                 workdir: Some("/w".into()),
