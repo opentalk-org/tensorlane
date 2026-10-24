@@ -601,7 +601,7 @@ One `fg node`, debug builds (`benches/first_row.py 10000 cluster`,
 | first row, same | 10 s | 0.492 s | 0.759 s | met: the first row does not wait for a commit |
 | all-hit rerun, 20 000 rows, 5 ops | 2 s | 0.141 s | 0.228 s | (first run 5.66 s) |
 | all-hit rerun, 200 000 rows, 5 ops | 2 s | 0.153 s | 0.164 s | (first run 14.75 s, 1 000 000 cells) |
-| all-hit rerun, 1 000 000 rows | 2 s | not measured | | ≤ 10 s (C-PERF-009) |
+| all-hit rerun, 1 000 000 rows, 5 ops | default (10 s) | 1.182 s | 1.715 s | ≤ 10 s (C-PERF-009): met (first run 73.6 s, 5 000 000 cells; it took over 13 min before `ChangeLog::since` merged edits in linear time) |
 
 ## Actor calls
 
