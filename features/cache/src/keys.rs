@@ -260,6 +260,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn row_hashes_follow_the_encoding_design_7_documents_for_by_keys() {
+        let key = blake3::hash(&[&b"fg-cell"[..], &[0; 32]].concat());
+        let s = |v: &str| {
+            let msg = [&b"s"[..], &(v.len() as u64).to_le_bytes(), v.as_bytes()].concat();
+            Key(*blake3::keyed_hash(key.as_bytes(), &msg).as_bytes())
+        };
+        let i = |v: i64| {
+            let msg = [&b"i"[..], &(v as i128).to_le_bytes()].concat();
+            Key(*blake3::keyed_hash(key.as_bytes(), &msg).as_bytes())
+        };
+        let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("spk1"), None]));
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![-3, 42]));
+        let null = Key(*blake3::keyed_hash(key.as_bytes(), b"n").as_bytes());
+        assert_eq!(hash_row_values(&[strings], 2), vec![s("spk1"), null]);
+        assert_eq!(hash_row_values(&[ints], 2), vec![i(-3), i(42)]);
+    }
+
+    #[test]
     fn logical_values_hash_alike() {
         let base = Key::of(b"op");
         let a = cell_keys(&base, &[Arc::new(Int32Array::from(vec![5, 6]))], &[], 2);

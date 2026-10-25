@@ -913,9 +913,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   pinned recipe, then the op cache. The batch's cell keys go in `IN (...)` lists of 2048
   to a scan of `cache:<op>` through its scalar key index, and the entries found go into a
   hash map for that batch only. Memory follows the batch, not the cache.
-- **`by=` routing.** Keys hash to 4096 fixed buckets: the bucket is the first 8 bytes,
-  read as a little-endian integer, of the key's BLAKE3 cell key under an all-zero op key
-  (`fg_cache::hash_row_values`), mod 4096. Each bucket is one call with its own
+- **`by=` routing.** Keys hash to 4096 fixed buckets: bucket = `u64_le(h[0..8]) mod 4096`,
+  where `h = BLAKE3.keyed_hash(BLAKE3("fg-cell" ‖ 32 zero bytes), v)` and `v` is the key's
+  encoding: a string is `"s" ‖ u64_le(len) ‖ its UTF-8 bytes`, an integer `"i" ‖ i128_le`,
+  a null `"n"` (other types: `fg_cache::cell_keys`). Each bucket is one call with its own
   state, and bucket `b` runs on process `b mod count`. A bucket whose process dies moves to
   another process with its state from its last yield. Changing `count` is placement
   (section 4): it moves buckets and recomputes nothing. A single hot key is still one
