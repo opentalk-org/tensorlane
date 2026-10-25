@@ -276,6 +276,7 @@ async fn buffers_already_in_shared_memory_are_lent_not_copied() {
     // The sender's memory holds what the file holds (as a mapping of it would).
     let buf = arrow_buffer::Buffer::from_vec(values);
     let _known = fg_transport::shareable::register(buf.as_ptr() as usize, buf.len(), &name, 0);
+    let original = buf.as_ptr() as usize..buf.as_ptr() as usize + buf.len();
     let x = Int64Array::new(arrow_buffer::ScalarBuffer::new(buf, 0, n as usize), None);
     let b = RecordBatch::try_from_iter([("x", Arc::new(x) as ArrayRef)]).unwrap();
 
@@ -286,21 +287,38 @@ async fn buffers_already_in_shared_memory_are_lent_not_copied() {
     for (host, lent) in [("h1", true), ("h2", false)] {
         let (conn, server_hello) = dial(&addr, hello("client", host), None).await.unwrap();
         let (peer, _incoming) = Peer::start(conn, server_hello);
-        let (_, named) = fg_transport::body_bytes();
         let reply = peer
             .call_frame("echo", serde_json::Value::Null, Some(b.clone()))
             .await
+            .unwrap()
+            .body
             .unwrap();
-        assert_eq!(reply.body.unwrap(), b);
-        let named = fg_transport::body_bytes().1 - named;
-        if lent {
-            // To the server and back (the server passes on what it was lent).
-            assert!(named >= 2 * n as u64 * 8, "named {named} bytes");
-        } else {
-            assert_eq!(named, 0, "another host: always copied");
-        }
+        assert_eq!(reply, b);
+        // Lent to the server and back, the reply's values are the sent buffer or a mapping
+        // of its file; copied, they are in an arena.
+        let at = reply.column(0).to_data().buffers()[0].as_ptr() as usize;
+        let mapped = mapped_file(at);
+        let shared = original.contains(&at) || mapped.ends_with(&name);
+        assert_eq!(shared, lent, "values at {at:#x} in {mapped:?}");
     }
     let _ = std::fs::remove_file(shm.join(&name));
+}
+
+/// The file mapped at address `at` in this process ("" for anonymous memory).
+fn mapped_file(at: usize) -> String {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    for line in maps.lines() {
+        let mut f = line.split_whitespace();
+        let (lo, hi) = f.next().unwrap().split_once('-').unwrap();
+        let (lo, hi) = (
+            usize::from_str_radix(lo, 16).unwrap(),
+            usize::from_str_radix(hi, 16).unwrap(),
+        );
+        if (lo..hi).contains(&at) {
+            return f.nth(4).unwrap_or("").to_string();
+        }
+    }
+    String::new()
 }
 
 /// A query's replies are acked one by one, and dropping them unread tells the sender to stop.
