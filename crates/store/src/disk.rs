@@ -37,7 +37,7 @@ pub(crate) struct DiskCache {
     transient: Mutex<HashSet<PathBuf>>,
     /// Never evicted nor released: blobs waiting for their commit are the only copy.
     pinned: Mutex<HashSet<PathBuf>>,
-    /// The largest overshoot of `limit` logged so far (pinned files hold it there).
+    /// The largest excess over `limit` logged so far.
     over: AtomicU64,
 }
 
@@ -59,13 +59,39 @@ impl DiskCache {
 
     /// A file of `len` bytes entered the cache.
     pub(crate) fn added(&self, path: &Path, len: u64, transient: bool) {
-        let _ = self
+        let held = self
             .held
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |h| {
                 (h != u64::MAX).then(|| h + len)
             });
         if transient {
             self.transient.lock().unwrap().insert(path.to_path_buf());
+        }
+        match held {
+            Ok(h) => self.report(h + len),
+            // The first file counts what the cache holds (and evicts past the limit).
+            Err(_) => {
+                if let Err(e) = self.evict() {
+                    tracing::warn!("disk cache {}: {e}", self.root.display());
+                }
+            }
+        }
+    }
+
+    /// Log the bytes held past `limit` when the excess first appears and each time it
+    /// doubles: pinned files hold it there, since eviction never takes them.
+    fn report(&self, held: u64) {
+        let over = held.saturating_sub(self.limit);
+        if over > 2 * self.over.load(Ordering::Relaxed) {
+            self.over.store(over, Ordering::Relaxed);
+            tracing::warn!(
+                "disk cache {} holds {} MB, {} MB over FG_DISK_CACHE ({} MB): blobs waiting for \
+                 their commit and the file being read are never evicted",
+                self.root.display(),
+                held >> 20,
+                over >> 20,
+                self.limit >> 20
+            );
         }
     }
 
@@ -170,18 +196,7 @@ impl DiskCache {
             let _ = std::fs::remove_dir_all(PathBuf::from(d));
         }
         self.held.store(held, Ordering::Relaxed);
-        let over = held.saturating_sub(self.limit);
-        if over > 2 * self.over.load(Ordering::Relaxed) {
-            self.over.store(over, Ordering::Relaxed);
-            tracing::warn!(
-                "disk cache {} holds {} MB, {} MB over FG_DISK_CACHE ({} MB): blobs waiting for \
-                 their commit and the file being read are never evicted",
-                self.root.display(),
-                held >> 20,
-                over >> 20,
-                self.limit >> 20
-            );
-        }
+        self.report(held);
         Ok(())
     }
 }
@@ -847,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn an_overshoot_by_pinned_files_is_reported_when_it_first_appears_and_doubles() {
+    fn an_excess_of_pinned_files_is_reported_as_it_appears_and_when_it_doubles() {
         let dir = tempfile::tempdir().unwrap();
         let disk = DiskCache::new(dir.path().to_path_buf(), 1 << 20);
         let blobs = dir.path().join("blobs");
@@ -857,7 +872,6 @@ mod tests {
             std::fs::write(&p, vec![0; len]).unwrap();
             disk.pin(&p);
             disk.added(&p, len as u64, false);
-            disk.evict().unwrap();
             assert!(p.exists(), "a pinned file is never evicted");
             disk.over.load(Ordering::Relaxed)
         };

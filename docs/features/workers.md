@@ -347,7 +347,7 @@ Rust serving the per-row op `double`.
   upload (`put_blob_bytes` on its data connection) stays too, until evicted.
   At most `UPLOAD_BYTES` (256 MB) wait; past it, a put writes them out first, so a slow
   store blocks the producer. Waiting blobs are pinned: eviction skips them, so they can
-  take the disk cache past `FG_DISK_CACHE`, and `DiskCache::evict_but` logs the excess.
+  take the disk cache past `FG_DISK_CACHE`; the node logs the excess (`DiskCache::report`).
 - A node writes a commit log, or replies to a peer's batch, only after it has written the
   waiting blobs as one fragment of `store/blobs.lance` (`BlobStore::settle`): a commit is
   never durable before the blobs it names (design §7). The coordinator settles before a
