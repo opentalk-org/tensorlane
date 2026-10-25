@@ -15,6 +15,7 @@ pub use hash::{Hasher, Key};
 pub use ids::{SYSTEM_COLUMNS, new_call_id, new_job_id};
 pub use logging::init_logging;
 pub use memory::{
-    Budget, FLOOR_BATCHES, Holder, MIN_BUFFERS, headroom, machine_memory, parse_limit, parse_size,
+    Budget, FLOOR_BATCHES, Holder, MIN_BUFFERS, STORED_WINDOW, headroom, machine_memory,
+    parse_limit, parse_size,
 };
 pub use partition::{PART_SPACE, PartitionRange, partition_hash, partition_of};

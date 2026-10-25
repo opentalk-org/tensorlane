@@ -7,6 +7,8 @@
 //! - **Above the floor** a holder takes bytes while the budget has room; read batches give
 //!   theirs back. A holder that gets no room spills (stored edges, live logs, reorder
 //!   buffers) or waits for room (`store=False` edges).
+//! - **Stored queues** (stored edges, live logs) hold at most [`STORED_WINDOW`] bytes, floors
+//!   aside: a producer that runs ahead of its readers runs ahead on disk.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,6 +17,9 @@ use tokio::sync::Notify;
 
 /// Batches each edge keeps in memory whatever their size.
 pub const FLOOR_BATCHES: usize = 4;
+
+/// Bytes a stored queue keeps in memory (its floor aside); the rest spills to local disk.
+pub const STORED_WINDOW: usize = 64 << 20;
 
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
 /// `MemTotal`.
@@ -112,6 +117,8 @@ struct Shared {
 pub struct Holder {
     budget: Budget,
     held: AtomicUsize,
+    /// Bytes `try_take` grants this holder at most.
+    cap: usize,
 }
 
 impl Budget {
@@ -138,9 +145,15 @@ impl Budget {
     }
 
     pub fn holder(&self) -> Holder {
+        self.holder_within(usize::MAX)
+    }
+
+    /// A holder that `try_take` grants at most `cap` bytes in all.
+    pub fn holder_within(&self, cap: usize) -> Holder {
         Holder {
             budget: self.clone(),
             held: AtomicUsize::new(0),
+            cap,
         }
     }
 }
@@ -154,6 +167,9 @@ impl Holder {
 
     /// Bytes above the floor: granted when they fit under the limit.
     pub fn try_take(&self, bytes: usize) -> bool {
+        if self.held().saturating_add(bytes) > self.cap {
+            return false;
+        }
         let shared = &self.budget.0;
         let limit = self.budget.limit();
         let granted = shared
@@ -221,6 +237,17 @@ mod tests {
         for bad in ["120%", "0%", "x", "-1GB", "0"] {
             assert!(parse_limit(bad, 1000).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_holder_within_a_cap_takes_no_more_than_it() {
+        let b = Budget::new(1000);
+        let h = b.holder_within(300);
+        assert!(h.try_take(200));
+        assert!(!h.try_take(200), "past the cap with room in the budget");
+        h.take_floor(500);
+        assert_eq!(b.used(), 700, "floors are never refused");
+        assert!(b.holder().try_take(300));
     }
 
     #[test]

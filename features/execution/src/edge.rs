@@ -1,6 +1,7 @@
 //! Edges between stages, drawing on the node's memory budget (`fg_core::Budget`, design
 //! §7). Each edge keeps the next `FLOOR_BATCHES` batches at its read head in memory whatever
-//! their size; the rest it takes from the budget while there is room.
+//! their size; the rest it takes from the budget while there is room, a stored edge up to
+//! `STORED_WINDOW` bytes.
 //!
 //! - A stored edge never blocks its producer: past the budget it writes the batches that
 //!   will be read last (each new batch at its tail) to a local Arrow IPC file, and the
@@ -21,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use arrow::array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Budget, Error, FLOOR_BATCHES, Holder, Result};
+use fg_core::{Budget, Error, FLOOR_BATCHES, Holder, Result, STORED_WINDOW};
 use tokio::sync::Notify;
 
 /// One message: a batch of rows in table order.
@@ -156,7 +157,10 @@ pub struct Receiver {
 pub fn edge(kind: EdgeKind, budget: &Budget) -> (Sender, Receiver) {
     let inner = Arc::new(Inner {
         kind,
-        holder: budget.holder(),
+        holder: match kind {
+            EdgeKind::Stored => budget.holder_within(STORED_WINDOW),
+            EdgeKind::Bounded => budget.holder(),
+        },
         state: Mutex::new(State {
             queue: VecDeque::new(),
             front: 0,
@@ -481,6 +485,29 @@ mod tests {
         for _ in 0..3 {
             assert!(rx.recv().await.unwrap().is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn a_stored_edge_keeps_at_most_its_window_in_memory_whatever_the_budget() {
+        let budget = Budget::new(1 << 40);
+        let (tx, mut rx) = edge(EdgeKind::Stored, &budget);
+        for _ in 0..16 {
+            tx.send(big(8)).await.unwrap();
+        }
+        assert!(
+            budget.used() <= STORED_WINDOW,
+            "{} bytes held",
+            budget.used()
+        );
+        assert!(
+            tx.inner.state.lock().unwrap().file.is_some(),
+            "the rest spilled"
+        );
+        drop(tx);
+        for _ in 0..16 {
+            assert!(rx.recv().await.unwrap().is_some());
+        }
+        assert_eq!(budget.used(), 0);
     }
 
     #[tokio::test]

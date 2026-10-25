@@ -1,8 +1,9 @@
 //! The live log of a table produced in this job: the rows its producer emits, in table
 //! order, readable from any offset by any number of readers (each pass of each call). Its
-//! batches draw on the node's memory budget (`fg_core::Budget`): past it the oldest batches
-//! spill to a local file and the newest stays in memory (a live pass reads it next), so a
-//! slow reader never holds the producer back and memory stays bounded.
+//! batches draw on the node's memory budget (`fg_core::Budget`), up to `STORED_WINDOW`
+//! bytes: past that the oldest batches spill to a local file and the newest stays in memory
+//! (a live pass reads it next), so a slow reader never holds the producer back and memory
+//! stays bounded.
 //!
 //! Edits of rows already in the log (a live editable table's deletes and updates) rewrite
 //! it: deleted rows go, an updated row (deleted, then pushed again) returns at its `_pos`.
@@ -17,7 +18,7 @@ use std::sync::Mutex;
 use arrow::array::{Array, AsArray, RecordBatch, UInt32Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
-use fg_core::{Budget, Error, Holder, Result};
+use fg_core::{Budget, Error, Holder, Result, STORED_WINDOW};
 use tokio::sync::{Notify, watch};
 
 enum Place {
@@ -71,7 +72,7 @@ impl LiveLog {
     /// A log drawing on `budget` (its newest batch always in memory).
     pub fn new(budget: &Budget) -> LiveLog {
         LiveLog {
-            holder: budget.holder(),
+            holder: budget.holder_within(STORED_WINDOW),
             state: Mutex::new(State {
                 segments: Vec::new(),
                 rows: 0,
@@ -483,6 +484,24 @@ mod tests {
             got.extend(values(&b));
         }
         assert_eq!(got, (4..30).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn a_log_keeps_at_most_its_window_in_memory_whatever_the_budget() {
+        let budget = Budget::new(1 << 40);
+        let log = LiveLog::new(&budget);
+        let rows = 1 << 20;
+        for i in 0..16 {
+            log.push(batch(i * rows, rows)).unwrap();
+        }
+        assert!(
+            budget.used() <= STORED_WINDOW,
+            "{} bytes held",
+            budget.used()
+        );
+        assert!(log.state.lock().unwrap().file.is_some(), "the rest spilled");
+        let first = log.read(0).await.unwrap().unwrap();
+        assert_eq!(values(&first)[..3], [0, 1, 2]);
     }
 
     fn rows_at(ids: &[(&str, u64)]) -> RecordBatch {

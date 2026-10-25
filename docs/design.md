@@ -857,7 +857,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Memory.** One limit per node (`fg node --memory`, default its cgroup limit or RAM)
     covers its workers and its buffers; the kernel enforces each worker's `memory=` and
     the total. Every queue keeps its next 4 batches in memory and shares the rest of the
-    limit; past it, stored queues spill to local disk and `store=False` queues block.
+    limit, a stored queue up to 64 MB; past that, stored queues spill to local disk and
+    `store=False` queues block.
   - **Bounded resources.** Every in-memory queue is bounded; a worker gets its next
     `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
     waiting for upload are bounded, so a slow object store blocks the producer; the disk
