@@ -755,6 +755,25 @@ handed off, so the table supports the coordinator's figures only.
   an `unsafe` `mallopt` outside the two crates that may use `unsafe`.
 - About 100 MiB of each RSS is file-backed (the debug binary).
 
+## Commit logs and PUTs per node
+
+A 1→1 op over 6000 rows at 30 ms per row on 3 local node runtimes (default 10 s commit
+interval, debug builds), with the store on moto S3 behind a counting proxy per node
+(acceptance check C-SCALE-004/005; not yet a script in `benches/`):
+
+| | Logs per node | Stale entries per node | Non-blob PUTs/s per node |
+| --- | --- | --- | --- |
+| Sinks on their own 10 s timers, the log 10 s after its first commit | 8 in 66 s, in pairs every ~16 s | 4 | 0.67–0.75 |
+| Writes go to the log at once; one tick per node; one entry per lease and table | 10–11 in 65 s (6 ticks, the rest at lease ends) | 0 | 0.57–0.69 |
+
+- Each log costs one PUT for itself and one data file per table it writes (here the
+  table's cells, the op's cache entries and `fg.calls`): about 0.4 PUTs/s per node at one
+  log per 10 s, before the logs that end partition leases.
+- Cells of one fragment written by two nodes still conflict: the later one is prepared
+  again and sent in a log of its own. Ticks at a phase of each node's own keep that rare
+  when nodes start together.
+- At 100 machines this projects to about 60–70 non-blob PUTs/s, not measured.
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are

@@ -953,7 +953,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   hash of their root `_id`; descendants follow their `_parent`. The coordinator leases
   partitions to nodes, and overloaded nodes hand some off.
 - **Per-machine commit logs.** Each machine writes one log per ~10 s for all its partitions,
-  with a footer index for ranged reads. About 10 object-store writes/s for 100 machines.
+  with a footer index for ranged reads, plus one when a partition lease ends. A log is one
+  PUT, and each table it writes adds one data file: 0.57–0.69 non-blob PUTs/s per node
+  measured for a 1→1 op on 3 nodes, so about 60–70 PUTs/s at 100 machines (a projection;
+  [benches/README.md](../benches/README.md#commit-logs-and-puts-per-node)).
   Appended rows and computed cells are written as Lance files by the machine first, so
   their entries carry only file references and the coordinator commits manifests; other
   writes carry their rows and the coordinator builds their Lance files.
