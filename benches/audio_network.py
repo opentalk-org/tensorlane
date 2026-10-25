@@ -58,7 +58,7 @@ def measure(clips: int, machines: int, m) -> dict:
         t["mos"] = fg.op(m.mos)(t.audio)
         net = sim.fabric.bytes()
         start = time.monotonic()
-        job = p.run(t.text, t.mos).wait(3600)
+        job = p.run(t.audio, t.text, t.mos).wait(3600)
         wall = time.monotonic() - start
         assert job.status == "succeeded", job._error
         got = p.sql("SELECT count(*) AS n FROM clips WHERE text IS NOT NULL AND mos IS NOT NULL").to_pylist()

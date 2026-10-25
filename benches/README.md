@@ -37,6 +37,7 @@ uv run --project python python benches/rerun.py 1000000 [cluster]
 uv run --project python python benches/coordinator_cpu.py 1,3,6 20 # coordinator CPU per commit
 uv run --project python python benches/scale_out.py 200000 3   # nodes: 1 or 3
 uv run --project python python benches/cluster_sim.py 20000 1,2,4  # simulated machines
+uv run --project python python benches/audio_network.py 1 1,4     # network bytes per audio hour, simulated machines
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
@@ -581,7 +582,32 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   measured in this run.
 - **First to saturate**: the coordinator's single core, at roughly 33–60 machines for a
   1 ms op in debug and 42–84 in release with the shared object store, because its CPU
-  grows with the number of nodes committing.
+  grows with the number of nodes committing. Its CPU per commit also grows with the
+  commits since the last compaction ([below](#coordinator-cpu-per-commit)).
+
+## Network bytes per audio hour
+
+`benches/audio_network.py` (C-SCALE-017): simulated machines (`cluster_sim.py`, 0.5 ms
+links, moto S3 on its own machine), debug `fg`, commit `4fa5cfe`, load 6–7. A synthetic
+pipeline over 10 s clips of 16 kHz 16-bit mono PCM (320 kB, incompressible): `record`
+writes each clip as a blob, `asr` and `mos` each read it. Bytes are counted at the switch;
+"switch" counts each byte once, "nodes" and "store" are what each sent plus received (a
+node-to-store byte is in both). x: over the audio's own 115.2 MB per hour.
+
+| Audio | Machines | Wall | Switch, MB per audio hour (x) | Nodes | Store | Coordinator |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 h | 1 | 2.4 s | 116.6 (1.01) | 116.2 | 116.5 | 0.5 |
+| 1 h | 4 | 9.3 s | 134.4 (1.17) | 128.8 | 134.0 | 6.1 |
+| 2 h | 1 | 3.5 s | 116.3 (1.01) | 116.0 | 116.2 | 0.3 |
+| 2 h | 2 | 5.9 s | 120.3 (1.04) | 119.3 | 120.2 | 1.2 |
+| 2 h | 4 | 9.5 s | 127.2 (1.10) | 124.4 | 127.0 | 3.1 |
+
+- Each clip crosses the network about once: its upload into `blobs.lance`. `asr` and
+  `mos` read it from the disk cache of the machine that wrote it.
+- The 1–17% above the audio's bytes are commit logs, manifests, leases and control
+  messages; they grow with machines (and job length), not with clips.
+- Not measured: real audio, ops whose worker runs on another machine than the one that
+  recorded the clip, and more than 4 machines.
 
 ## Coordinator CPU per commit
 
@@ -596,10 +622,37 @@ builds running (load 5–6):
 | 3 | 9.9 | 9.65% | 0.05% | 9.7 ms |
 | 6 | 8.4 | 12.3% | 0.10% | 14.6 ms |
 
-- The 5%-of-a-core target at 10 commits/s (C-PERF-006) is missed by the debug build. A
-  release build is not measured.
-- Projection for 100 machines at one commit each per 10 s (10 commits/s): about 10–15% of
-  a core with this build, linear in the commit rate.
+- The debug build misses the 5%-of-a-core target at 10 commits/s (C-PERF-006).
+
+Release `fg` (`cargo build --release` with the `lance*` crates at `opt-level = 1`, so that
+one rustc fits this host's memory; Fieldgraph and every other crate at full optimization),
+load 4–6. "Before" is `69ac56e`. "After" counts the `_id` index's rows from the manifest
+(`Tables::maintain_id_index`) instead of Lance's index statistics, which opened the index
+and read every fragment's deletion file on each commit (`a384952`); two runs:
+
+| Nodes | Commits/s | Before: % of a core, per commit | After: % of a core, per commit |
+| --- | --- | --- | --- |
+| 1 | 8.9–9.1 | 4.55%, 5.06 ms | 3.90% / 3.85%, 4.25 / 4.15 ms |
+| 3 | 9.9–10.0 | 7.20%, 7.22 ms | 6.60% / 6.35%, 6.52 / 6.22 ms |
+| 6 | 9.9 | 7.35%, 7.32 ms | 8.05% / 4.90%, 8.08 / 4.85 ms |
+
+The cost per commit grows with the commits before it. 3 nodes, 8 s windows of one job:
+
+| Commits so far | 124 | 283 | 442 | 600 | 679 |
+| --- | --- | --- | --- | --- | --- |
+| Before, CPU per commit | 6.42 ms | 7.90 ms | 9.26 ms | 10.90 ms | 11.32 ms |
+| After, CPU per commit | 4.18 ms | 5.12 ms | 6.00 ms | 7.12 ms | 7.47 ms |
+
+- About 6 µs more per earlier commit (9 µs before). The profile (`perf record`, release)
+  is led by copies and allocation (`memmove` 7.6%, mimalloc about 10%), then decoding and
+  cloning Lance manifests (`prost` merges, `DataFile` clone and drop): every commit reads
+  and writes a manifest that lists each fragment and data file the table has. Only
+  `fg gc` compacts, so the manifests grow until it runs.
+- Projection for 100 machines at one commit each per 10 s (10 commits/s), an extrapolation
+  of the line above, not a measurement: 4–8% of a core while the tables are fresh, 50% after
+  about 8 000 commits since the last compaction (13 min at that rate), one core after about
+  16 000 (27 min). The first limit at 100 machines is this growth, not the commit rate.
+  Running `fg gc` (compaction) resets it; no compaction runs during a job.
 
 ## Local-cluster first row and rerun
 
