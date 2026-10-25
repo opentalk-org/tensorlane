@@ -37,6 +37,8 @@ pub(crate) struct DiskCache {
     transient: Mutex<HashSet<PathBuf>>,
     /// Never evicted nor released: blobs waiting for their commit are the only copy.
     pinned: Mutex<HashSet<PathBuf>>,
+    /// The largest overshoot of `limit` logged so far (pinned files hold it there).
+    over: AtomicU64,
 }
 
 impl DiskCache {
@@ -47,6 +49,7 @@ impl DiskCache {
             held: AtomicU64::new(u64::MAX),
             transient: Default::default(),
             pinned: Default::default(),
+            over: AtomicU64::new(0),
         }
     }
 
@@ -167,6 +170,18 @@ impl DiskCache {
             let _ = std::fs::remove_dir_all(PathBuf::from(d));
         }
         self.held.store(held, Ordering::Relaxed);
+        let over = held.saturating_sub(self.limit);
+        if over > 2 * self.over.load(Ordering::Relaxed) {
+            self.over.store(over, Ordering::Relaxed);
+            tracing::warn!(
+                "disk cache {} holds {} MB, {} MB over FG_DISK_CACHE ({} MB): blobs waiting for \
+                 their commit and the file being read are never evicted",
+                self.root.display(),
+                held >> 20,
+                over >> 20,
+                self.limit >> 20
+            );
+        }
         Ok(())
     }
 }
@@ -829,6 +844,27 @@ mod tests {
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
         assert_eq!(inner.read.load(Ordering::Relaxed), fetched + 20);
+    }
+
+    #[test]
+    fn an_overshoot_by_pinned_files_is_reported_when_it_first_appears_and_doubles() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DiskCache::new(dir.path().to_path_buf(), 1 << 20);
+        let blobs = dir.path().join("blobs");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let pinned = |name: &str, len: usize| {
+            let p = blobs.join(name);
+            std::fs::write(&p, vec![0; len]).unwrap();
+            disk.pin(&p);
+            disk.added(&p, len as u64, false);
+            disk.evict().unwrap();
+            assert!(p.exists(), "a pinned file is never evicted");
+            disk.over.load(Ordering::Relaxed)
+        };
+        assert_eq!(pinned("a", 512 << 10), 0, "within the limit");
+        assert_eq!(pinned("b", 1 << 20), 512 << 10, "reported when it first appears");
+        assert_eq!(pinned("c", 256 << 10), 512 << 10, "not again until it doubles");
+        assert_eq!(pinned("d", 1 << 20), 1792 << 10, "reported once it more than doubled");
     }
 
     #[tokio::test]
