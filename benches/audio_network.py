@@ -10,7 +10,6 @@ audio's own bytes (115.2 MB per hour).
     uv run --project python python benches/audio_network.py [hours, default 1] [machines, default 1,4]
 """
 
-import os
 import pathlib
 import subprocess
 import sys
@@ -87,14 +86,17 @@ def main(hours: float, counts: list[int]) -> None:
     clips = round(hours * 3600 / CLIP_SECONDS)
     m = client_project(pathlib.Path(tempfile.mkdtemp(prefix="fg-audio-client-")), OPS, "audio_ops")
     audio_hours = clips * CLIP_SECONDS / 3600
-    print(f"machine: {hardware()}; {clips} clips of {CLIP_SECONDS} s ({audio_hours:.2f} h); links 0.5 ms RTT, 10 Gbit")
+    print(
+        f"machine: {hardware()}; {clips} clips of {CLIP_SECONDS} s ({audio_hours:.2f} h); links 0.5 ms RTT, 10 Gbit"
+    )
     print("MB per audio hour; x: over the audio's own 115.2 MB")
     kinds = ("switch", "nodes", "store", "coord")
     print(f"{'machines':>8} {'wall s':>7}" + "".join(f" {k + ' MB/h':>11} {'x':>5}" for k in kinds))
     for k in counts:
         r = measure(clips, k, m)
         cols = "".join(
-            f" {r[key] / audio_hours / 1e6:11.1f} {r[key] / audio_hours / AUDIO_BYTES_PER_HOUR:5.2f}" for key in kinds
+            f" {r[key] / audio_hours / 1e6:11.1f} {r[key] / audio_hours / AUDIO_BYTES_PER_HOUR:5.2f}"
+            for key in kinds
         )
         print(f"{k:8} {r['wall']:7.1f}{cols}", flush=True)
 

@@ -594,9 +594,11 @@ impl Tables {
             return Ok(());
         }
         let covered = |id: u64| {
-            deltas
-                .iter()
-                .any(|d| d.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id as u32)))
+            deltas.iter().any(|d| {
+                d.fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|b| b.contains(id as u32))
+            })
         };
         let (mut indexed, mut unindexed) = (0u64, 0u64);
         for f in ds.fragments().iter() {

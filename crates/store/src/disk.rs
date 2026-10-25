@@ -876,9 +876,21 @@ mod tests {
             disk.over.load(Ordering::Relaxed)
         };
         assert_eq!(pinned("a", 512 << 10), 0, "within the limit");
-        assert_eq!(pinned("b", 1 << 20), 512 << 10, "reported when it first appears");
-        assert_eq!(pinned("c", 256 << 10), 512 << 10, "not again until it doubles");
-        assert_eq!(pinned("d", 1 << 20), 1792 << 10, "reported once it more than doubled");
+        assert_eq!(
+            pinned("b", 1 << 20),
+            512 << 10,
+            "reported when it first appears"
+        );
+        assert_eq!(
+            pinned("c", 256 << 10),
+            512 << 10,
+            "not again until it doubles"
+        );
+        assert_eq!(
+            pinned("d", 1 << 20),
+            1792 << 10,
+            "reported once it more than doubled"
+        );
     }
 
     #[tokio::test]
