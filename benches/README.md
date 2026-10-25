@@ -778,18 +778,28 @@ interval, debug builds), with the store on moto S3 behind a counting proxy per n
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
   still found through the `_id` index, at 0.5–0.6M rows/s.
-- **Coordinator memory** stays near 650 MiB from 1M to 4M rows (above), above the
-  200 MB of C-SCALE-014; most of it is commit-log entries and view syncs it applies.
-- **Node memory** of the home node of a split job grows with rows (1.2 GB at 1M, 2.9 GB at
-  4M). At 10M (`benches/volume.py 10000000`, debug) the source job peaked at 488 MiB
-  (coordinator) and 1403 MiB (node a); in the first run the machine's earlyoom stopped
-  node a at 2733 MiB RSS, so the 10M first run and all-hit rerun have no numbers.
+- **Memory of the split volume job** (`benches/volume.py N first`, debug) grows slower than
+  the rows but still grows. Peak RSS in MiB, first run:
+
+  | Rows | Coordinator | Node a |
+  | --- | --- | --- |
+  | 1M | 368 | 606–640 |
+  | 2M | 436 | 807 |
+  | 3M | 455 | 790 |
+  | 10M | 564 | 856 |
+
+  That is 1.5x (coordinator) and 1.3–1.4x (node a) for 10x the rows, with index builds
+  sorting in 64 MB, stored queues holding at most 64 MB in memory and the view's duplicate
+  `_id` check grouping and spilling. Before those, node a reached 1.1 GB at 1M and 2.7–4.0
+  GB at 10M, the coordinator 1.3 GB at 10M. The coordinator stays above the 200 MB of
+  C-SCALE-014; most of it is commit-log entries and view syncs it applies.
 - **Split jobs are slower** than the same job on one node when the 1→1 op is cheap:
   `benches/volume.py 4000000 first` takes 175-215 s split (leases on nodes b and c, the
   rest on node a) against 124-155 s with `... first 1`, under a load average of 10-13.
   The home node runs the 1→N op, the view, the dedup and the merge of the leases' rows.
-- **The all-hit rerun of the whole volume job** grows faster than the rows: 36 s at 1M,
-  389 s at 4M. It is not profiled.
+- **The all-hit rerun of the whole volume job** grows faster than the rows: 36–50 s at 1M,
+  174–216 s at 2M, 280 s at 3M, 389 s at 4M. A `perf` profile shows SipHash of `&str` keys
+  and DataFusion's IN-list filter on top, without call chains; the cause is not found.
 - **One node's per-row job** (`benches/node_memory.py N`, debug: a source and a batched 1→1
   op on one `fg node`) peaks at 556 MiB (node) and 362 MiB (coordinator) at 1M rows, and
   658 and 437 MiB at 10M (1.18x and 1.21x for 10x the rows). Before index builds sorted in
