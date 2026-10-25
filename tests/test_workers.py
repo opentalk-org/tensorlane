@@ -1625,3 +1625,5 @@ def test_fg_bounds_the_memory_of_lance_index_builds(shared_cluster):
     for proc in procs:
         env = pathlib.Path(f"/proc/{proc.p.pid}/environ").read_bytes().split(b"\0")
         assert b"LANCE_MEM_POOL_SIZE=67108864" in env
+        # It sets it by executing itself again, under its own name.
+        assert pathlib.Path(f"/proc/{proc.p.pid}/comm").read_text().strip() == "fg"

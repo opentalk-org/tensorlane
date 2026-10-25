@@ -429,8 +429,11 @@ const LANCE_SORT_BYTES: &str = "67108864";
 fn main() -> Result<()> {
     if std::env::var_os("LANCE_MEM_POOL_SIZE").is_none() {
         use std::os::unix::process::CommandExt;
-        let err = std::process::Command::new("/proc/self/exe")
-            .args(std::env::args_os().skip(1))
+        let mut args = std::env::args_os();
+        let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
+        let err = std::process::Command::new(exe)
+            .arg0(args.next().unwrap_or_else(|| "fg".into()))
+            .args(args)
             .env("LANCE_MEM_POOL_SIZE", LANCE_SORT_BYTES)
             .exec();
         bail!("restarting fg with LANCE_MEM_POOL_SIZE set: {err}");
