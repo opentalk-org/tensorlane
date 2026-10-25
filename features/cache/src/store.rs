@@ -328,7 +328,10 @@ fn entries(b: &RecordBatch) -> (Vec<Entry>, Vec<(usize, Key)>) {
     (refs, values)
 }
 
-/// Bring the key index of `cache:<op>` up to date (a job that ended normally already did).
+/// Entries a probe may scan past the key index before a job's end folds them in.
+const UNINDEXED_ROWS: u64 = 10_000;
+
+/// Index the keys of `cache:<op>`, or fold entries into the index once enough are not in it.
 pub async fn index(tables: &Tables, table: &str) -> Result<()> {
     match index_now(tables, table).await {
         // Another process (a node runtime on another partition) maintained it first.
@@ -380,7 +383,11 @@ async fn index_now(tables: &Tables, table: &str) -> Result<()> {
                 .map_err(Error::storage)?,
         )
         .map_err(Error::storage)?;
-        if stats["num_unindexed_rows"].as_u64().unwrap_or(0) > 0 {
+        // A probe scans the unindexed entries; folding them in costs a pass over the index
+        // (and its files' PUTs), so it waits until they are a quarter of the indexed ones.
+        let unindexed = stats["num_unindexed_rows"].as_u64().unwrap_or(0);
+        let indexed = stats["num_indexed_rows"].as_u64().unwrap_or(0);
+        if unindexed >= UNINDEXED_ROWS.max(indexed / 4) {
             ds.optimize_indices(&OptimizeOptions::new().index_names(vec![CACHE_INDEX.to_string()]))
                 .await
                 .map_err(Error::storage)?;

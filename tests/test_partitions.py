@@ -571,6 +571,11 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
         for node, n in per_node.items():
             assert n <= seconds / 1.0 + 2 * leases + 2, (node, n, seconds, leases)
+        # A lease's writes to one table in one log are one entry (one manifest commit), or
+        # one per column of cells.
+        for log in logs.glob("*/*.fglog"):
+            keys = [(e["job"], e["generation"], e["table"]) for e in log_footer(log)["entries"]]
+            assert all(keys.count(k) <= (2 if k[2] == "nums" else 1) for k in keys), (log.name, keys)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x AND e = x")[0]["n"] == 600
     finally:
         c.close()
@@ -946,6 +951,13 @@ def test_sim_a_lost_machine_leases_move_and_rows_commit_once(sim, tmp_path, modu
     assert ref.run(rt.d).wait(300).status == "succeeded"
     q = "SELECT _id, _pos, x, d FROM nums ORDER BY _id"
     assert p.sql(q).to_arrow().combine_chunks().equals(ref.sql(q).to_arrow().combine_chunks())
+
+
+def log_footer(path):
+    """The JSON footer of a commit log: its length and a magic end the file."""
+    body = path.read_bytes()
+    n = int.from_bytes(body[-16:-8], "little")
+    return json.loads(body[-16 - n : -16])
 
 
 def refused_log(node, timeout=60.0):

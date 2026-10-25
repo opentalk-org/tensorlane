@@ -71,10 +71,14 @@ side).
 
 ## Commit logs
 
-- On a cluster, a node runtime's commit sinks hand their writes to the node's commit log
-  of the project instead of writing Lance (`CommitLog` in `fg-execution`). The log is
-  written every `FG_COMMIT_INTERVAL_MS` or at 64 MB, in one PUT, or within 20 ms when a
-  sink flushes (a stage ends, a reader needs the rows).
+- On a cluster, a node runtime's commit sinks hand each write to the node's commit log of
+  the project at once instead of writing Lance (`CommitLog` in `fg-execution`). The log is
+  written on ticks `FG_COMMIT_INTERVAL_MS` apart, at a phase taken from the node's name (so
+  nodes started together do not build logs at the same moment), or at 64 MB, in one PUT,
+  or within 20 ms when a sink flushes (a stage ends, a reader needs the rows).
+- Writes of one job, lease generation and table that follow each other in a log are
+  prepared together: one entry and one manifest commit per table and log, or one per
+  column for cells of several columns.
 - Commits waiting for their log hold their bytes of the node's buffer budget, and at most
   two logs' worth (128 MB) wait: when the coordinator builds logs slower than the node
   writes them, the stages writing wait (one commit larger than that goes alone).
@@ -95,8 +99,7 @@ side).
 - A prepared cell write is refused as stale when a commit since it was prepared rewrote
   one of its fragments' columns (another node's cells of the same fragment, a compaction):
   committing it would drop that commit's values. Its result is `stale`, and the node
-  runtime prepares it again on the latest version and sends it in its next log, up to 10
-  times.
+  runtime prepares it again on the latest version and sends it in a new log at once.
 - Files of an entry the coordinator refuses (a stale lease, or a node that dies before its
   log is registered) are referenced by no version; `fg gc` deletes them once they are older
   than Lance's 7-day threshold for unreferenced files, so files of a log still in flight

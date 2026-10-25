@@ -114,15 +114,28 @@ async fn run(
     mut rx: mpsc::Receiver<Pending>,
 ) {
     let mut seq = fg_catalog::now_micros() as u64;
+    // Logs go out on ticks one interval apart, at a phase of the node's own: nodes started
+    // together do not build logs of the same fragments at the same moment.
+    let phase = u64::from_le_bytes(
+        blake3::hash(node.as_bytes()).as_bytes()[..8]
+            .try_into()
+            .unwrap(),
+    );
+    let every = interval.as_nanos().max(1);
+    let origin = tokio::time::Instant::now() + Duration::from_nanos((phase as u128 % every) as u64);
+    let next_tick = |now: tokio::time::Instant| match now.checked_duration_since(origin) {
+        None => origin,
+        Some(past) => origin + Duration::from_nanos(((past.as_nanos() / every + 1) * every) as u64),
+    };
     while let Some(first) = rx.recv().await {
+        let now = tokio::time::Instant::now();
         let mut batch = vec![first];
         let mut bytes: usize = batch[0].writes.iter().map(Write::bytes).sum();
-        let mut deadline = tokio::time::Instant::now()
-            + if batch[0].urgent {
-                URGENT_WINDOW
-            } else {
-                interval
-            };
+        let mut deadline = if batch[0].urgent {
+            now + URGENT_WINDOW
+        } else {
+            next_tick(now)
+        };
         while bytes < max_bytes {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(p)) => {
@@ -178,12 +191,34 @@ async fn flush(
 ) -> Result<Vec<Result<Option<u64>>>> {
     // A log is the commit: every blob its rows name is in the object store first (§7).
     store.blobs().settle().await?;
-    // (pending, the write as logged, the write to prepare again if it is stale)
-    let mut units: Vec<(usize, Write, Option<Write>)> = Vec::new();
-    for (i, p) in batch.iter_mut().enumerate() {
-        let writes_of_p = std::mem::take(&mut p.writes);
-        for (w, source) in fg_partitions::prepare(tables, &p.table, writes_of_p).await? {
-            units.push((i, w, source));
+    // Pendings of one job, lease and table that follow each other in a table's order are
+    // prepared together: one entry and one manifest commit each, and none of them is stale
+    // against another prepared on the same version.
+    let mut groups: Vec<(Vec<usize>, Vec<Write>)> = Vec::new();
+    for i in 0..batch.len() {
+        let same = |j: usize| {
+            let (a, b) = (&batch[i], &batch[j]);
+            (&a.job, a.generation, a.partitions) == (&b.job, b.generation, b.partitions)
+        };
+        let joins = groups
+            .iter()
+            .rposition(|(members, _)| batch[members[0]].table == batch[i].table)
+            .filter(|&g| same(groups[g].0[0]));
+        let writes = std::mem::take(&mut batch[i].writes);
+        match joins {
+            Some(g) => {
+                groups[g].0.push(i);
+                groups[g].1.extend(writes);
+            }
+            None => groups.push((vec![i], writes)),
+        }
+    }
+    // (pendings, the write as logged, the write to prepare again if it is stale)
+    let mut units: Vec<(Vec<usize>, Write, Option<Write>)> = Vec::new();
+    for (members, writes) in groups {
+        let table = &batch[members[0]].table;
+        for (w, source) in fg_partitions::prepare(tables, table, writes).await? {
+            units.push((members.clone(), w, source));
         }
     }
     let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
@@ -193,8 +228,8 @@ async fn flush(
         *seq += 1;
         let mut writes = Vec::with_capacity(units.len());
         let mut sources = Vec::with_capacity(units.len());
-        for (i, w, source) in units.drain(..) {
-            let p = &batch[i];
+        for (members, w, source) in units.drain(..) {
+            let p = &batch[members[0]];
             writes.push((
                 LogEntry {
                     job: p.job.clone(),
@@ -209,7 +244,7 @@ async fn flush(
                 },
                 w,
             ));
-            sources.push((i, source));
+            sources.push((members, source));
         }
         let footer = LogFooter {
             format: 1,
@@ -227,22 +262,26 @@ async fn flush(
         let entries = reply["entries"]
             .as_array()
             .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
-        for (e, (i, source)) in entries.iter().zip(sources) {
+        for (e, (members, source)) in entries.iter().zip(sources) {
             if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
-                let table = &batch[i].table;
+                let table = &batch[members[0]].table;
                 for (w, source) in fg_partitions::prepare(tables, table, vec![source]).await? {
-                    units.push((i, w, source));
+                    units.push((members.clone(), w, source));
                 }
-            } else if let Some(err) = e["stale"].as_str() {
-                out[i] = Err(Error::Storage(format!(
-                    "a write found stale has no source: {err}"
-                )));
-            } else if let Some(err) = e["error"].as_str() {
-                // Refused for good: a stale lease, or a job outside the project.
-                tracing::error!(%path, job = %batch[i].job, table = %batch[i].table, "the coordinator refused a commit: {err}");
-                out[i] = Err(Error::PermissionDenied(err.to_string()));
-            } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
-                out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
+                continue;
+            }
+            for i in members {
+                if let Some(err) = e["stale"].as_str() {
+                    out[i] = Err(Error::Storage(format!(
+                        "a write found stale has no source: {err}"
+                    )));
+                } else if let Some(err) = e["error"].as_str() {
+                    // Refused for good: a stale lease, or a job outside the project.
+                    tracing::error!(%path, job = %batch[i].job, table = %batch[i].table, "the coordinator refused a commit: {err}");
+                    out[i] = Err(Error::PermissionDenied(err.to_string()));
+                } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
+                    out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
+                }
             }
         }
         if units.is_empty() {

@@ -1,7 +1,8 @@
 //! Commit sinks: one per stored output per job. Writes buffer here and become one Lance
 //! commit every `commit_interval`, after the write that reaches `commit_bytes` (design §7:
-//! ~10 s / 64 MB plus one batch), or at once when a slow op asks for it. Commits are
-//! idempotent by `_id` (upserts), so a retried batch never duplicates rows.
+//! ~10 s / 64 MB plus one batch), or at once when a slow op asks for it. On a cluster each
+//! write goes to the node's commit log at once, which batches them on its own tick. Commits
+//! are idempotent by `_id` (upserts), so a retried batch never duplicates rows.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -143,6 +144,11 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 settle(&mut pending).await?;
                 return Ok(total);
             }
+            // The node's commit log batches writes on its own tick: each goes at once.
+            Some(Cmd::Write(w)) if ctx.log.is_some() => {
+                hand_caches().await;
+                total += apply(&table, &ctx, vec![w], &mut pending, false).await?;
+            }
             Some(Cmd::Write(w)) => {
                 if buf.is_empty() {
                     last = Instant::now();
@@ -197,6 +203,25 @@ async fn settle(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Re
     Ok(())
 }
 
+/// Drop the queued log commits that have their Lance version; the first error of one.
+fn settled(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Result<()> {
+    let mut failed = None;
+    pending.retain_mut(|rx| match rx.try_recv() {
+        Ok(r) => {
+            if let Err(e) = r {
+                failed.get_or_insert(e);
+            }
+            false
+        }
+        Err(oneshot::error::TryRecvError::Empty) => true,
+        Err(oneshot::error::TryRecvError::Closed) => {
+            failed.get_or_insert(Error::Storage("the commit log stopped".into()));
+            false
+        }
+    });
+    failed.map_or(Ok(()), Err)
+}
+
 /// Commit buffered writes: into the node's commit log on a cluster (the coordinator builds
 /// the version and records the commit), else straight into Lance.
 async fn apply(
@@ -206,16 +231,22 @@ async fn apply(
     pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>,
     urgent: bool,
 ) -> Result<u64> {
-    if writes.is_empty() {
-        return Ok(0);
-    }
-    ctx.keep_blobs(table, &writes);
     if let Some(log) = &ctx.log {
+        settled(pending)?;
+        // A flush of writes already queued writes their log now.
+        if writes.is_empty() && !(urgent && !pending.is_empty()) {
+            return Ok(0);
+        }
+        ctx.keep_blobs(table, &writes);
         let rows = writes.iter().map(Write::rows).sum();
         pending.push(log.submit(table, writes, urgent).await);
         ctx.system.flush().await?;
         return Ok(rows);
     }
+    if writes.is_empty() {
+        return Ok(0);
+    }
+    ctx.keep_blobs(table, &writes);
     // A commit is durable only after every blob it references is in the store (§7).
     ctx.tables.store().blobs().settle().await?;
     let applied =
