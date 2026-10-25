@@ -1038,28 +1038,35 @@ impl ViewStage {
         let counts = self
             .query(
                 ctx,
-                &format!(
-                    "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM ({}) AS __fg_q",
-                    self.sql
-                ),
+                &format!("SELECT count(*) AS n FROM ({}) AS __fg_q", self.sql),
                 &snap,
             )
             .await?;
-        let b = counts
+        let d = counts
             .first()
-            .ok_or_else(|| Error::Sql("count query returned nothing".into()))?;
-        let n = b
+            .ok_or_else(|| Error::Sql("count query returned nothing".into()))?
             .column(0)
             .as_primitive::<arrow::datatypes::Int64Type>()
             .value(0);
-        let d = b
-            .column(1)
-            .as_primitive::<arrow::datatypes::Int64Type>()
-            .value(0);
-        if n != d {
+        // Grouped, not `count(DISTINCT)`: the aggregate spills instead of holding every `_id`.
+        let dup: Vec<RecordBatch> = ctx
+            .sql
+            .query_spilling(
+                &format!(
+                    "SELECT _id FROM ({}) AS __fg_q GROUP BY _id HAVING count(*) > 1 LIMIT 1",
+                    self.sql
+                ),
+                &snap,
+                SORT_MEMORY,
+            )
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::sql)?;
+        if let Some(id) = dup.iter().flat_map(|b| strings(b, "_id")).flatten().next() {
             return Err(Error::Sql(format!(
-                "view {}: duplicate _id ({} rows, {} distinct _ids)",
-                self.name, n, d
+                "view {}: duplicate _id {id:?}",
+                self.name
             )));
         }
         let have = match ctx.tables.latest(&self.name).await? {
