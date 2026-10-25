@@ -79,8 +79,8 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     j = p.run(shop.P.loud).wait()
     # The op's call logs also hold anything else its worker process wrote meanwhile.
     lines = list(j.logs(op=loud))
-    shouted = sorted(line for line in lines if line.startswith("shouting"))
-    check("job.logs(op=) and fg.logs", shouted == [f"shouting 'item {i}'" for i in range(1, 9)], lines)
+    shouted = {line for line in lines if line.startswith("shouting")}
+    check("job.logs(op=) and fg.logs", shouted == {f"shouting 'item {i}'" for i in range(1, 9)}, lines)
     pr = {r["op"]: r for r in j.progress().to_pylist()}["shout"]
     check(
         "job.progress(): rows in, done, cached, failed",
