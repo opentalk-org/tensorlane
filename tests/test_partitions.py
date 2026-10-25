@@ -812,9 +812,10 @@ def test_small_blobs_are_packed_one_fragment_per_commit(tmp_path, monkeypatch, m
         assert job.status == "succeeded", job._error
         store = c.tmp / "store" / p.name
         logs = len(list((store / "logs").rglob("*.fglog")))
-        packs = len(list((store / "blobs.lance" / "data").iterdir()))
-        assert 1 <= packs <= logs, f"{packs} packs for {logs} commit logs"
         blobs = lance.dataset(str(store / "blobs.lance"))
+        packs = len(blobs.get_fragments())
+        # One more pack than logs: the client's code bundle, settled before the job starts.
+        assert 1 <= packs <= logs + 1, f"{packs} packs for {logs} commit logs"
         got = {r["x"]: r["f"] for r in rows(p, "SELECT x, f FROM nums")}
         hashes = {h.hex() for h in blobs.to_table(columns=["hash"]).column("hash").to_pylist()}
         assert set(got.values()) <= hashes and len(hashes) == blobs.count_rows(), "each once"
