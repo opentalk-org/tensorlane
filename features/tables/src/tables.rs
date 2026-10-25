@@ -567,14 +567,19 @@ impl Tables {
         if ds.schema().field("_id").is_none() {
             return Ok(());
         }
-        let indexed = ds
+        // Row counts from the manifest alone: Lance's index statistics open the index and
+        // read every fragment's deletions, a cost that grows with each commit.
+        let deltas: Vec<_> = ds
             .load_indices()
             .await
             .map_err(lerr)?
             .iter()
-            .any(|i| i.name == ID_INDEX);
-        if !indexed {
-            if ds.count_rows(None).await.map_err(lerr)? < ID_INDEX_MIN_ROWS {
+            .filter(|i| i.name == ID_INDEX)
+            .cloned()
+            .collect();
+        let rows = |f: &lance::table::format::Fragment| f.physical_rows.unwrap_or(0) as u64;
+        if deltas.is_empty() {
+            if ds.fragments().iter().map(rows).sum::<u64>() < ID_INDEX_MIN_ROWS as u64 {
                 return Ok(());
             }
             ds.create_index(
@@ -588,13 +593,21 @@ impl Tables {
             .map_err(lerr)?;
             return Ok(());
         }
-        let stats: serde_json::Value =
-            serde_json::from_str(&ds.index_statistics(ID_INDEX).await.map_err(lerr)?)
-                .map_err(Error::storage)?;
+        let covered = |id: u64| {
+            deltas
+                .iter()
+                .any(|d| d.fragment_bitmap.as_ref().is_some_and(|b| b.contains(id as u32)))
+        };
+        let (mut indexed, mut unindexed) = (0u64, 0u64);
+        for f in ds.fragments().iter() {
+            if covered(f.id) {
+                indexed += rows(f);
+            } else {
+                unindexed += rows(f);
+            }
+        }
         // Folding rows in costs a pass over the index, so it waits until the unindexed rows
         // are a quarter of the indexed ones: amortized, each row is folded in O(1) times.
-        let unindexed = stats["num_unindexed_rows"].as_u64().unwrap_or(0);
-        let indexed = stats["num_indexed_rows"].as_u64().unwrap_or(0);
         if unindexed >= (ID_INDEX_MIN_ROWS as u64).max(indexed / 4) {
             ds.optimize_indices(&OptimizeOptions::new().index_names(vec![ID_INDEX.to_string()]))
                 .await
