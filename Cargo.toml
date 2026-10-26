@@ -86,6 +86,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
+debug = false
 
 [profile.release]
 debug = "line-tables-only"
