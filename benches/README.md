@@ -778,7 +778,10 @@ range of 2–3 runs:
 - The coordinator's heap peak in the same run, under heaptrack, is 140 MiB: the rest of its
   anonymous memory with the defaults is freed memory the allocator keeps. glibc raises its
   mmap threshold up to 32 MB as large buffers are freed and keeps those buffers in
-  per-thread arenas after that; mimalloc keeps freed pages for 10 ms.
+  per-thread arenas after that; mimalloc returns freed pages only after a delay (1 s in
+  the version `fg` builds in, the preloaded 3.3 with its own default).
+- No release build was measured (it did not fit this host's free disk): the release
+  setting's memory and CPU figures are the preloaded ones above, not `fg`'s own mimalloc.
 - The fixed threshold costs CPU: the coordinator used 9–13 CPU s in the runs with it
   against 6–7 with the defaults; node a's 35–37 CPU s did not change but in one run (54).
   The release figures are in "Coordinator CPU per commit".
@@ -805,9 +808,13 @@ work, load 1–8:
   table's cells, the op's cache entries and `fg.calls`): about 0.4 PUTs/s per node at one
   log per 10 s, before the logs that end partition leases.
 - Cells of one fragment written by two nodes still conflict: the later one is prepared
-  again in the node's next log. Ticks at a phase of each node's own keep that rare when
-  nodes start together.
-- At 100 machines this projects to about 60–70 non-blob PUTs/s, not measured.
+  again in the node's next log. Ticks at a phase of each node's own do not keep that
+  rare: at `c0846b9` each node had 2–6 stale cell writes in 60 s, most at lease ends,
+  which come at the same moments on every node (each node runs 4 equal leases).
+- The logs above 6 are the 4 that end each node's partition leases (`LEASES_PER_NODE`),
+  so a 60 s job is the worst case. At about 3.5 PUTs per log, 6 logs per 60 s would still
+  be about 0.35 PUTs/s per node; 0.2 needs at most 2 PUTs per log.
+- At 100 machines this projects to about 64–75 non-blob PUTs/s, not measured.
 
 ## Code bundle per job
 

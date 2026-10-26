@@ -27,9 +27,9 @@ pub const STORED_WINDOW: usize = 64 << 20;
 /// - `LANCE_MEM_POOL_SIZE`: bytes a Lance index build sorts in memory before it spills.
 ///   Its default, 150 MB per core, made a node's peak grow with the rows of the op cache it
 ///   indexes.
-/// - mimalloc (release builds) keeps freed pages for 10 ms by default, and glibc (debug
-///   builds) raises its mmap threshold up to 32 MB as large buffers are freed, keeping
-///   them in per-thread arenas after that. With either default, a coordinator's anonymous
+/// - mimalloc (release builds) returns freed pages to the system only after a delay (1 s
+///   in the version `fg` builds in), and glibc (debug builds) raises its mmap threshold up
+///   to 32 MB as large buffers are freed, keeping them in per-thread arenas after that. With either default, a coordinator's anonymous
 ///   memory peaked at 3–4x its heap peak (benches/README.md, "Allocator and memory at
 ///   volume").
 pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
