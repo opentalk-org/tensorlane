@@ -430,6 +430,38 @@ def test_gc_keeps_the_code_bundle_of_every_job(p, tmp_path, monkeypatch):
         assert tar.extractfile("settings.py").read() == b"LR = 1\n"
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
+def test_a_bundle_uploaded_for_a_refused_run_is_uploaded_again(p, tmp_path, monkeypatch):
+    import threading
+
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    (tmp_path / "settings.py").write_text("LR = 1\n")
+    monkeypatch.chdir(tmp_path)
+    gate = threading.Event()
+
+    def blocked(x: int) -> int:
+        gate.wait(60)
+        return x
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        t["y"] = fg.op(blocked)(t.x)
+    j = p.run(t.y)
+    (tmp_path / "settings.py").write_text("LR = 2\n")
+    t["y"] = DOUBLE(t.x)
+    with pytest.raises(fg.RecipeConflict):
+        p.run(t.y)
+    gate.set()
+    assert j.wait(60).status == "succeeded"
+    # No job names the refused run's bundle, so gc erases it.
+    fg_cli(p, "gc", FG_RETENTION="0")
+    j2 = p.run(t.y).wait()
+    [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [j2.id])
+    assert job["bundle"] in stored_blobs(p._runtime.store_uri)
+    with tarfile.open(p.get(job["bundle"])) as tar:
+        assert tar.extractfile("settings.py").read() == b"LR = 2\n"
+
+
 def test_gc_keeps_versions_within_the_retention_window(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = DOUBLE(t.x)
