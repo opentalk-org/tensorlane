@@ -42,6 +42,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 (foundation), `features/*` (one crate per feature) and `apps/*` (binaries and bindings).
 
 - `crates/core/` (`fg-core`) - The foundation: ids (`_id`, `_pos`), BLAKE3 hashing, error types, config, logging. No feature logic
+- `crates/deps/` (`fg-deps`) - Every third-party crate of `[workspace.dependencies]` but pyo3, re-exported. No feature logic
+- `crates/deps-dylib/` (`fg-deps-dylib`) - `fg-deps` as one Rust dylib that debug builds link (outside the workspace members, see "Worktrees and shared caches"); `rpath.rs`, the build script of `fg` and `fg-py`
 - `crates/protocol/` (`fg-protocol`) - FGP message types and framing (`Batch`, `Result`, `Yield`, `Return`, …), shared by every process and by non-Rust workers
 - `crates/store/` (`fg-store`) - Lance datasets and the object store (S3, R2, GCS, local dir for test mode); blob packs in `blobs.lance` and the disk cache
 - `crates/catalog/` (`fg-catalog`) - Coordinator metadata: schema and migrations for Postgres, and SQLite locally
@@ -262,12 +264,21 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   -delete && rm -rf <new>/target/debug/incremental` (1–2 s, no extra disk). The lock files
   and incremental state must not stay linked: a lock is held per file, so linked locks make
   every worktree wait on every other's build. The new worktree then compiles only
-  the workspace crates (about 50 s for all targets); an empty `target/` compiles all ~680
+  the workspace crates and relinks `libfg_deps_dylib.so` into a new file, leaving the
+  linked one alone (about 63 s for all targets); an empty `target/` compiles all ~680
   dependency crates again (about 14 min).
 - **One sccache.** `~/.cargo/config.toml`, `RUSTC_WRAPPER` and maturin must all run the same
   sccache binary; two versions talking to one server hang every build.
-- **`mold` links** (`.cargo/config.toml`); dependencies build without debug info, so a
-  debug `fg` is about 440 MB, not 1.1 GB.
+- **`mold` links** (`.cargo/config.toml`); dependencies build without debug info.
+- **Debug builds link the third-party crates as one dylib.** With `debug_assertions` on,
+  `fg-core` links `libfg_deps_dylib.so` (`crates/deps-dylib`), so every binary, test and
+  `_native` links it and `libstd.so` instead of its own copy of lance, DataFusion and
+  arrow: a debug `fg` is 107 MB beside a 517 MB dylib, and rebuilding it after a change
+  to `apps/fg` takes 1.5 s.
+  `fg` and `_native` start outside Cargo and find both libraries through the RUNPATH that
+  `crates/deps-dylib/rpath.rs` sets. Release builds link statically. A new third-party
+  crate goes into `[workspace.dependencies]` and `crates/deps`: `fg-deps` then pins its
+  features in every build, so `-p <crate>`, `--workspace` and maturin share one dylib.
 - **Python packages** come from the uv cache (`~/.cache/uv`), shared by default. uv
   hard-links from it, so each worktree's `.venv` costs almost no disk. Each worktree has
   its own `.venv` (it holds that worktree's build of `fieldgraph._native`); never share
