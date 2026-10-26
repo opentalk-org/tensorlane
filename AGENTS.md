@@ -258,8 +258,10 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   directory, so worktrees building in parallel would wait on each other, and switching
   branches would rebuild.
 - **Seed a new worktree's `target/` with hard links to a built one** before its first build:
-  `cp -al <built worktree>/target .claude/worktrees/<name>/target` (1–2 s, no extra disk;
-  cargo writes new files, so the source stays intact). The new worktree then compiles only
+  `cp -al <built worktree>/target <new>/target && find <new>/target -name '.cargo-*lock'
+  -delete && rm -rf <new>/target/debug/incremental` (1–2 s, no extra disk). The lock files
+  and incremental state must not stay linked: a lock is held per file, so linked locks make
+  every worktree wait on every other's build. The new worktree then compiles only
   the workspace crates (about 50 s for all targets); an empty `target/` compiles all ~680
   dependency crates again (about 14 min).
 - **One sccache.** `~/.cargo/config.toml`, `RUSTC_WRAPPER` and maturin must all run the same
