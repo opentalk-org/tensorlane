@@ -11,7 +11,7 @@
 //! it from the start. A row the call fails at `retries` times is recorded and skipped.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow::array::{
     Array, ArrayRef, AsArray, Int64Builder, ListBuilder, RecordBatch, StringBuilder, StructBuilder,
@@ -32,7 +32,7 @@ use fg_tables::{KEY_COLUMN, cursor_type};
 use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
-use super::feed::{CallFeed, Kept, Param, Pushed, Select, Source, bucket_of, prefix};
+use super::feed::{CallFeed, Kept, Param, Pushed, Select, Source, bucket_of, digests, prefix};
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
@@ -192,6 +192,47 @@ fn split_by_bucket(batch: &RecordBatch, by: &str) -> Result<Vec<(u32, RecordBatc
         .collect()
 }
 
+/// How a partition whose output stands sends it on: at once, or, for a `by=` bucket with
+/// earlier output, in the stage's one scan of the output (`Replays`).
+enum Replay {
+    Now,
+    Shared(Decision),
+}
+
+impl Replay {
+    async fn send(
+        self,
+        stage: &StreamStage,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        out: Option<&Sender>,
+    ) -> Result<()> {
+        match self {
+            Replay::Now => stage.replay(ctx, &[p], out).await,
+            Replay::Shared(d) => {
+                d.0.stand.lock().unwrap().push(d.1);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The `by=` buckets with earlier output whose output stands: one scan of the output sends
+/// theirs once every such bucket has decided.
+struct Replays {
+    undecided: tokio::sync::watch::Sender<usize>,
+    stand: Mutex<Vec<u32>>,
+}
+
+/// A bucket's decision, counted when dropped: dropped unsent, the bucket runs its call.
+struct Decision(Arc<Replays>, u32);
+
+impl Drop for Decision {
+    fn drop(&mut self) {
+        self.0.undecided.send_modify(|n| *n -= 1);
+    }
+}
+
 /// Where a call starts.
 enum Start {
     Fresh,
@@ -281,7 +322,14 @@ pub struct StreamStage {
     /// types. They hold its yields, so they serve its hits.
     projections: Vec<(String, String)>,
     slots: Arc<tokio::sync::Semaphore>,
+    /// For a `by=` op: each bucket's rows of a stream table at a version, from one scan
+    /// that every bucket's continue check shares (`None`: the version is gone).
+    sums: Arc<tokio::sync::Mutex<SumsByVersion>>,
 }
+
+/// Per bucket: how many rows it has, and a hash over their digests in table order.
+type BucketSums = HashMap<u32, (u64, Key)>;
+type SumsByVersion = HashMap<(String, u64), Option<Arc<BucketSums>>>;
 
 const SETUP_SLOTS: usize = 4;
 
@@ -318,6 +366,7 @@ impl StreamStage {
             projections,
             op,
             slots: Arc::new(tokio::sync::Semaphore::new(SETUP_SLOTS)),
+            sums: Default::default(),
         })
     }
 
@@ -356,7 +405,7 @@ impl StreamStage {
         let this = Arc::new(self);
         let first = match this.plan.by {
             None => {
-                this.partition(&ctx, 0, &logs, values, out, None, true)
+                this.partition(&ctx, 0, &logs, values, out, None, true, Replay::Now)
                     .await
             }
             Some(_) => this.buckets(&ctx, &logs, values, out).await,
@@ -404,6 +453,24 @@ impl StreamStage {
         let mut senders: HashMap<u32, tokio::sync::mpsc::Sender<(u64, RecordBatch)>> =
             HashMap::new();
         let earlier: HashSet<u32> = self.output_buckets(ctx).await?.into_iter().collect();
+        let replays = Arc::new(Replays {
+            undecided: tokio::sync::watch::Sender::new(earlier.len()),
+            stand: Mutex::default(),
+        });
+        {
+            let (this, ctx, out, replays) =
+                (self.clone(), ctx.clone(), out.clone(), replays.clone());
+            set.spawn(async move {
+                let mut undecided = replays.undecided.subscribe();
+                undecided
+                    .wait_for(|n| *n == 0)
+                    .await
+                    .map_err(Error::worker)?;
+                let mut stand = std::mem::take(&mut *replays.stand.lock().unwrap());
+                stand.sort_unstable();
+                this.replay(&ctx, &stand, out.as_ref()).await
+            });
+        }
         let open = |b: u32, set: &mut JoinSet<Result<()>>| {
             let (tx, rx) = tokio::sync::mpsc::channel(4);
             let (this, ctx, logs, values, out) = (
@@ -414,8 +481,12 @@ impl StreamStage {
                 out.clone(),
             );
             let had_output = earlier.contains(&b);
+            let replay = match had_output {
+                true => Replay::Shared(Decision(replays.clone(), b)),
+                false => Replay::Now,
+            };
             set.spawn(async move {
-                this.partition(&ctx, b, &logs, values, out, Some(rx), had_output)
+                this.partition(&ctx, b, &logs, values, out, Some(rx), had_output, replay)
                     .await
             });
             tx
@@ -560,6 +631,7 @@ impl StreamStage {
         out: Option<Sender>,
         pushed: Option<Pushed>,
         had_output: bool,
+        replay: Replay,
     ) -> Result<()> {
         let parts = if self.plan.by.is_some() {
             BY_BUCKETS
@@ -582,7 +654,7 @@ impl StreamStage {
             _ => false,
         };
         if hit && let Some(prev) = &found {
-            self.replay(ctx, p, out.as_ref()).await?;
+            replay.send(self, ctx, p, out.as_ref()).await?;
             ctx.control.progress(
                 &ctx.job_id,
                 &self.op.name,
@@ -608,7 +680,7 @@ impl StreamStage {
                 Continuation::Start(s) => start = s,
                 // A `by=` bucket whose rows did not change while others did.
                 Continuation::Unchanged(cursor) => {
-                    self.replay(ctx, p, out.as_ref()).await?;
+                    replay.send(self, ctx, p, out.as_ref()).await?;
                     ctx.control
                         .record_call(CallRecord {
                             id: new_call_id(),
@@ -644,7 +716,7 @@ impl StreamStage {
         {
             start = resume_from(r, Vec::new());
         }
-        drop(slot);
+        drop((slot, replay));
         self.run_call(
             ctx, p, key, base, logs, values, start, out, pushed, had_output,
         )
@@ -671,17 +743,17 @@ impl StreamStage {
         columns: &str,
     ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
         match &self.table {
-            Some(t) => self.rows_of(ctx, t, p, columns, "ORDER BY _pos").await,
+            Some(t) => self.rows_of(ctx, t, &[p], columns, "ORDER BY _pos").await,
             None => Ok(None),
         }
     }
 
-    /// `SELECT columns FROM t` over the rows of partition `p`, then `tail`.
+    /// `SELECT columns FROM t` over the rows of partitions `parts`, then `tail`.
     async fn rows_of(
         &self,
         ctx: &Ctx,
         t: &str,
-        p: u32,
+        parts: &[u32],
         columns: &str,
         tail: &str,
     ) -> Result<Option<datafusion::execution::SendableRecordBatchStream>> {
@@ -689,7 +761,8 @@ impl StreamStage {
             return Ok(None);
         }
         let filter = if self.plan.by.is_some() {
-            format!(" WHERE array_element(_pos, 1) = {p}")
+            let parts: Vec<String> = parts.iter().map(u32::to_string).collect();
+            format!(" WHERE array_element(_pos, 1) IN ({})", parts.join(", "))
         } else {
             String::new()
         };
@@ -714,7 +787,7 @@ impl StreamStage {
         );
         let mut rows = 0;
         for (t, _) in &self.projections {
-            let Some(stream) = self.rows_of(ctx, t, p, &columns, "").await? else {
+            let Some(stream) = self.rows_of(ctx, t, &[p], &columns, "").await? else {
                 return Ok(false);
             };
             let b: Vec<RecordBatch> = stream.try_collect().await.map_err(Error::sql)?;
@@ -732,8 +805,12 @@ impl StreamStage {
         Ok(rows > 0)
     }
 
-    async fn replay(&self, ctx: &Arc<Ctx>, p: u32, out: Option<&Sender>) -> Result<()> {
+    /// Send the stored output of partitions `parts` on, in table order.
+    async fn replay(&self, ctx: &Arc<Ctx>, parts: &[u32], out: Option<&Sender>) -> Result<()> {
         let Some(out) = out else { return Ok(()) };
+        if parts.is_empty() {
+            return Ok(());
+        }
         if !self.stored_or_value() {
             // The yields as the `t.of(T)` stages read them: each table's rows with its type.
             for (t, type_name) in &self.projections {
@@ -741,7 +818,9 @@ impl StreamStage {
                     "*, _pos, _job, _parent, _call, _cursor, {} AS \"type\"",
                     quote(type_name)
                 );
-                let Some(mut rows) = self.rows_of(ctx, t, p, &columns, "ORDER BY _pos").await?
+                let Some(mut rows) = self
+                    .rows_of(ctx, t, parts, &columns, "ORDER BY _pos")
+                    .await?
                 else {
                     continue;
                 };
@@ -751,8 +830,15 @@ impl StreamStage {
             }
             return Ok(());
         }
+        let Some(t) = &self.table else { return Ok(()) };
         let Some(mut rows) = self
-            .partition_rows(ctx, p, "*, _pos, _job, _parent, _call, _cursor")
+            .rows_of(
+                ctx,
+                t,
+                parts,
+                "*, _pos, _job, _parent, _call, _cursor",
+                "ORDER BY _pos",
+            )
             .await?
         else {
             return Ok(());
@@ -852,6 +938,12 @@ impl StreamStage {
             let Some(now) = current.iter().find(|c| c.name == read.param) else {
                 return fresh;
             };
+            if skipped.is_empty()
+                && let Some(version) = self.same_bucket_rows(ctx, p, read, now).await
+            {
+                now_read.passes[0].version = version;
+                continue;
+            }
             let old = Param {
                 name: read.param.clone(),
                 source: Source::Fixed {
@@ -908,6 +1000,80 @@ impl StreamStage {
             self.resume_at(ctx, p, point, cursor.skipped.clone())
                 .await?,
         ))
+    }
+
+    /// For a `by=` bucket: the version `now` reads, when the bucket's rows in it are the
+    /// rows the previous call read, all of them and no more. `None` when they may differ:
+    /// the exact comparison decides.
+    async fn same_bucket_rows(
+        &self,
+        ctx: &Arc<Ctx>,
+        p: u32,
+        read: &fg_streaming::StreamRead,
+        now: &Param,
+    ) -> Option<u64> {
+        let Source::Fixed { table, version } = &now.source else {
+            return None;
+        };
+        if self.plan.by.is_none() || now.column.is_some() || *table != read.table {
+            return None;
+        }
+        let before = self.bucket_sums(ctx, now, read.passes[0].version).await?;
+        let after = self.bucket_sums(ctx, now, *version).await?;
+        let old = before.get(&p).copied().unwrap_or((0, Key([0; 32])));
+        (old.0 == read.passes[0].rows && after.get(&p).copied().unwrap_or((0, Key([0; 32]))) == old)
+            .then_some(*version)
+    }
+
+    /// Every bucket's rows of `param`'s table at `version`, in one scan shared by the stage.
+    async fn bucket_sums(
+        &self,
+        ctx: &Arc<Ctx>,
+        param: &Param,
+        version: u64,
+    ) -> Option<Arc<BucketSums>> {
+        let table = param.source.table().to_string();
+        let mut sums = self.sums.lock().await;
+        if let Some(s) = sums.get(&(table.clone(), version)) {
+            return s.clone();
+        }
+        let by = self.op.options.by.as_deref()?;
+        let feed = CallFeed::new(
+            ctx.clone(),
+            vec![Param {
+                name: param.name.clone(),
+                source: Source::Fixed {
+                    table: table.clone(),
+                    version,
+                },
+                column: None,
+            }],
+            Select::All,
+            None,
+            HashSet::new(),
+        );
+        let scan = async {
+            let mut out = BucketSums::new();
+            let mut offset = 0u64;
+            while let Some(b) = feed.read(&param.name, 0, offset).await? {
+                offset += b.num_rows() as u64;
+                for (bucket, rows) in split_by_bucket(&b, by)? {
+                    let (n, h) = out.entry(bucket).or_insert((0, Key([0; 32])));
+                    for (id, digest) in digests(&rows) {
+                        *h = Hasher::new("fg-bucket-rows")
+                            .raw(&h.0)
+                            .field(id.unwrap_or_default().as_bytes())
+                            .raw(&digest.0)
+                            .finish();
+                        *n += 1;
+                    }
+                }
+            }
+            Ok::<_, Error>(out)
+        };
+        let s = scan.await.ok().map(Arc::new);
+        sums.insert((table, version), s.clone());
+        s
     }
 
     /// Start from yield `point`: its value and the read positions it was yielded at.

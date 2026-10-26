@@ -42,6 +42,7 @@ uv run --project python python benches/tensor_handoff.py        # tensors betwee
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
+uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -790,6 +791,21 @@ Every job records its packed project source (`fg.jobs.bundle`, design §6).
 | packed only when a file's path, size or mtime changes (`Bundles`) | 17.6–17.7 ms | 33–47 ms |
 
 The remaining 3 ms are the walk and `stat` of the project's files.
+
+## `by=` rerun after one new key
+
+`benches/by_rerun.py N K`: a `resume=` dedup `by=` a key over N rows with K keys, run once,
+then a row with a new key is appended and the job runs again; test mode, debug build.
+Every old bucket's output stands. Rerun wall time, median of 5:
+
+| Input | Each bucket queries its own output and reads its input twice | One output scan and one input scan per version for the stage |
+| --- | --- | --- |
+| 3000 rows, 100 keys | 0.83 s | 0.14 s |
+| 3000 rows, 1000 keys | 10.3 s | 0.71 s |
+
+The first run (1000 buckets) takes 2.4–2.5 s either way.
+`test_a_by_op_over_a_thousand_keys_runs_and_continues` took 12.7–12.9 s (test mode) and
+14.2–14.6 s (local cluster) before, 3.5–3.7 s and 6.7–7.8 s after.
 
 ## Known limits these numbers show
 
