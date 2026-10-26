@@ -560,7 +560,7 @@ impl Catalog {
     // ── jobs ───────────────────────────────────────────────────────────────────
 
     pub async fn insert_job(&self, job: &JobRow) -> Result<()> {
-        sqlx::query("INSERT INTO jobs (project, id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)")
+        sqlx::query("INSERT INTO jobs (project, id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error, bundle) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)")
             .bind(&self.project)
             .bind(&job.id)
             .bind(&job.name)
@@ -575,6 +575,7 @@ impl Catalog {
             .bind(job.pinned as i64)
             .bind(&job.inputs)
             .bind(&job.error)
+            .bind(&job.bundle)
             .execute(&self.pool)
             .await
             .map_err(err)?;
@@ -941,7 +942,7 @@ impl Catalog {
     }
 }
 
-const JOB_SELECT: &str = "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error FROM jobs";
+const JOB_SELECT: &str = "SELECT id, name, status, submitted, started, finished, git_commit, git_dirty_hash, client_host, targets, pinned, inputs, error, bundle FROM jobs";
 const CALL_SELECT: &str = "SELECT id, job, op, call_key, tbl, status, rows_out, result_blob, cursor, started, finished, base FROM calls";
 
 fn recipe_row(r: &AnyRow) -> Result<RecipeRow> {
@@ -970,6 +971,7 @@ fn job_row(r: &AnyRow) -> Result<JobRow> {
         pinned: r.try_get::<i64, _>(10).map_err(err)? != 0,
         inputs: r.try_get(11).map_err(err)?,
         error: r.try_get(12).map_err(err)?,
+        bundle: r.try_get(13).map_err(err)?,
     })
 }
 
@@ -1128,6 +1130,7 @@ mod tests {
             finished: None,
             git_commit: None,
             git_dirty_hash: None,
+            bundle: None,
             client_host: None,
             targets: "[]".into(),
             pinned: false,

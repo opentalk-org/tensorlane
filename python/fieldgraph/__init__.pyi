@@ -276,6 +276,7 @@ class PermissionDenied(Exception):
 # ── system tables (SQL), columns frozen; new columns may be added ───────────────
 #
 # fg.jobs      id, name, status, submitted, started, finished, git_commit, git_dirty_hash,
+#              bundle (blob hash of the job's packed project source; p.get(bundle) reads it),
 #              client_host, targets, pinned,
 #              inputs (list of {node, table/value, version} read from unlisted nodes)
 # fg.calls     id, job, op, op_key, call_key, partition, worker, attempt, started, finished,

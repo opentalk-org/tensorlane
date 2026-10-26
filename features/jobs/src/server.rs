@@ -2455,6 +2455,7 @@ impl Server {
             follow: false,
             calls: Default::default(),
             loops: Default::default(),
+            bundle: req.bundle.clone(),
             code: None,
             partition: None,
             new_tables: Default::default(),

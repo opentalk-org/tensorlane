@@ -194,6 +194,7 @@ impl Coordinator {
             finished: None,
             git_commit: req.git_commit.clone(),
             git_dirty_hash: req.git_dirty_hash.clone(),
+            bundle: Some(req.bundle.clone()),
             client_host: Some(req.client_host.clone()),
             targets: serde_json::to_string(
                 &req.targets.iter().map(target_name).collect::<Vec<_>>(),
@@ -575,6 +576,7 @@ impl Coordinator {
             follow: req.follow,
             calls: streaming.calls,
             loops: streaming.loops,
+            bundle: req.bundle,
             code: req.code,
             partition: None,
             split: None,

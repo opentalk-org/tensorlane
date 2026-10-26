@@ -298,6 +298,8 @@ pub struct RunRequest {
     pub name: Option<String>,
     pub git_commit: Option<String>,
     pub git_dirty_hash: Option<String>,
+    /// The hash of the job's code bundle (`fg.jobs.bundle`): the packed project source.
+    pub bundle: String,
     pub client_host: String,
     /// The code process workers run (cluster mode; test mode runs the client's objects).
     #[serde(default)]
@@ -308,11 +310,9 @@ pub struct RunRequest {
     pub idle_ms: Option<u64>,
 }
 
-/// The code of a job, as content-addressed blobs (design §6, "code moves as a blob").
+/// What process workers need besides the job's bundle (design §6, "code moves as a blob").
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodeRef {
-    /// The packed project source (its `pyproject.toml` and `uv.lock` included).
-    pub bundle: String,
     /// The pickled call sites of the job: op functions, options and constant arguments.
     pub entry: String,
     /// The client's project root, and the import paths under it.
@@ -346,6 +346,8 @@ pub struct JobPlan {
     /// Feedback loops: each runs as one node (design §3.10).
     #[serde(default)]
     pub loops: Vec<LoopPlan>,
+    /// The packed project source (its `pyproject.toml` and `uv.lock` included).
+    pub bundle: String,
     #[serde(default)]
     pub code: Option<CodeRef>,
     /// The partitions this run covers (a partition lease, design §7); `None`: every row.

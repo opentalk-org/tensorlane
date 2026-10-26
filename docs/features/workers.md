@@ -201,8 +201,10 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   script, or above the working directory when there is no script or the script is inside
   the Python installation (`python -m pytest`, a REPL).
 - At `p.run` the client packs its project's Python source, `pyproject.toml` and `uv.lock`
-  files into a tar archive with fixed metadata, so the same source gives the same hash.
-  It also pickles the job's call sites (ops and constant arguments). Both are blobs.
+  files into a tar archive with fixed metadata, so the same source gives the same hash
+  (design §6; `fg.jobs.bundle`). A `Project` packs and uploads it again only when a
+  file's path, size or mtime changes. On a cluster the client also pickles the job's call
+  sites (ops and constant arguments). Both are blobs.
 - `Assign` names both hashes. A worker on the client's host imports from the client's
   directories; elsewhere it unpacks the bundle and imports from it.
 

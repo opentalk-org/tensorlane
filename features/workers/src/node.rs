@@ -702,7 +702,7 @@ impl NodeHost {
                 .ok_or_else(|| {
                     Error::Planning(format!("placement names unknown worker {}", p.worker))
                 })?;
-            self.ensure_workers(&job.project, &spec, p.count, pn, job.plan.code.as_ref())
+            self.ensure_workers(&job.project, &spec, p.count, pn, &job.plan)
                 .await?;
         }
         self.assign_all(job).await;
@@ -997,11 +997,11 @@ impl NodeHost {
 
     // ── worker processes ────────────────────────────────────────────────────
 
-    fn code_dir(&self, code: &CodeRef) -> PathBuf {
+    fn code_dir(&self, code: &CodeRef, bundle: &str) -> PathBuf {
         if code.host == self.opts.host && Path::new(&code.root).is_dir() {
             PathBuf::from(&code.root)
         } else {
-            self.opts.run_dir.join("bundles").join(&code.bundle)
+            self.opts.run_dir.join("bundles").join(bundle)
         }
     }
 
@@ -1011,7 +1011,7 @@ impl NodeHost {
         project: &str,
         spec: &WorkerSpec,
         pn: &ProjectNode,
-        code: Option<&CodeRef>,
+        plan: &JobPlan,
     ) -> Result<env::Env> {
         let own = env::Env {
             python: self.opts.python.clone(),
@@ -1024,12 +1024,12 @@ impl NodeHost {
             return self.image_env(&image).await;
         }
         // On a policy host, code and packages come from the node's own env.
-        let Some(code) = code.filter(|_| self.opts.policy.is_none()) else {
+        let Some(code) = plan.code.as_ref().filter(|_| self.opts.policy.is_none()) else {
             return Ok(own);
         };
-        let dir = self.code_dir(code);
+        let dir = self.code_dir(code, &plan.bundle);
         if !dir.is_dir() || dir.starts_with(self.opts.run_dir.join("bundles")) {
-            let archive = pn.store.blobs().path(&code.bundle).await?;
+            let archive = pn.store.blobs().path(&plan.bundle).await?;
             let d = dir.clone();
             tokio::task::spawn_blocking(move || bundle::unpack(&archive, &d))
                 .await
@@ -1083,9 +1083,9 @@ impl NodeHost {
         spec: &WorkerSpec,
         count: u32,
         pn: &ProjectNode,
-        code: Option<&CodeRef>,
+        plan: &JobPlan,
     ) -> Result<()> {
-        let env = self.resolve_env(project, spec, pn, code).await?;
+        let env = self.resolve_env(project, spec, pn, plan).await?;
         for index in 0..count {
             let id = format!("{project}/{}/{index}", spec.name);
             let existing = self.procs.lock().unwrap().get(&id).cloned();
@@ -1454,7 +1454,7 @@ impl NodeHost {
                 job: job.plan.job_id.clone(),
                 op: op.clone(),
                 op_key: o.op_key.to_hex(),
-                bundle: job.plan.code.as_ref().map(|c| c.bundle.clone()),
+                bundle: job.plan.code.as_ref().map(|_| job.plan.bundle.clone()),
                 entry: job
                     .plan
                     .code

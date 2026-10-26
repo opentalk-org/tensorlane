@@ -24,7 +24,8 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
   compaction, so the erased entries leave the store in the same run; its key index is then
   built again from the entries left.
 - A blob is erased when it is older than the window and nothing refers to it. "Refers"
-  means a kept version holds its hash, or a call's `.result` value does.
+  means a kept version holds its hash, a call's `.result` value does, or a job's
+  `fg.jobs.bundle` names it. A job rebuilt from commit logs has no bundle.
 
 **Records.** Job, call, error and log records are never removed. Each collected job is
 recorded in the catalog. Reading one of its removed versions raises `VersionGone`, naming
