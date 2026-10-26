@@ -47,6 +47,7 @@ uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun af
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
 python/.venv/bin/python benches/zone_maps.py gen STORE 2000000 20 [key]  # zone maps and index=
 python/.venv/bin/python benches/zone_maps.py query STORE
+FG_BENCH_MOTO_PYTHON=… uv run --project python python benches/store_latency.py 50 ABFGCDEH 3 OUT.csv H=100 GS=20
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -1045,6 +1046,74 @@ the last column `index=["key"]` too. Medians of 5 runs of `p.sql(...).to_arrow()
   physical plan holds a `ScalarIndexQuery` on `__fg_zone_x` and `__fg_id_idx`. Comparisons on
   a computed column (`=`, ranges, `BETWEEN`, `IN`) read its index too
   (`filters_on_computed_columns_read_their_indexes_under_the_current_recipe`).
+
+## Object-store round trips
+
+`benches/store_latency.py RTT WORKLOADS 3 OUT.csv H=100 GS=20` (test mode, debug `dev`
+build): the store is moto S3 behind `benches/latency_proxy.py`, which delays every request by
+the RTT. Workloads are in the script's docstring. Before is `5726995`, after is
+this section's commit. The cells are medians of 3 runs, at load 2–5, with other jobs
+sometimes running beside them. The last column counts requests at RTT 0.
+
+| Workload | RTT 0 | RTT 20 ms | RTT 50 ms | RTT 100 ms | Requests |
+| --- | --- | --- | --- | --- | --- |
+| A 1→1 first run, rows/s | 51 948 → 74 599 | 9 550 → 11 970 | 4 393 → 5 304 | 2 284 → 2 755 | 85 → 71 |
+| B all-hit rerun, rows/s | 220 264 → 395 257 | 22 586 → 44 494 | 14 307 → 19 512 | 7 401 → 10 110 | 31 → 20 |
+| C 1→N, parents/s | 44 803 → 65 317 | 8 179 → 11 034 | 3 473 → 3 984 | 1 872 → 2 270 | 89 → 73 |
+| D streaming yields, rows/s | 2 525 → 3 301 | 447 → 2 809 | 909 → 1 951 | 238 → 1 668 | 621 → 367 |
+| E 64 KB blob writes, rows/s | 524 → 785 | 378 → 411 | 222 → 230 | 138 → 163 | 174 → 143 |
+| H shuffled blob reads, rows/s | 55 → 293 | 3.9 → 54 | 0.9 → 26 | 0.7 → 12 | 818 → 190 |
+| F `count(*)`, ms | 9 → 4 | 49 → 26 | 120 → 56 | 212 → 106 | 2 → 1 |
+| F 10k-row range, ms | 21 → 12 | 211 → 117 | 481 → 268 | 932 → 518 | 9 → 5 |
+| G `IN` of 1000 `_id`s, ms | 32 → 22 | 231 → 107 | 490 → 228 | 945 → 428 | 9 → 4 |
+| G one `_id`, ms per query | 21 → 7 | 214 → 71 | 478 → 162 | 929 → 312 | 9 → 3 per query |
+
+- **H** fetches a batch's blobs together, 64 at a time, before its worker call. Before,
+  the worker opened each blob in turn with about 5 requests. Fetch time does not count as
+  the op's compute, so these rows are not slow ops that commit one by one. A blob already
+  in the disk cache opens without a store lookup.
+- **D**: a commit checks the `_id`s it upserts against the `_id` BTREE and its delta
+  segments (`docs/features/tables.md`). Before, it scanned every fragment the index did
+  not cover, 231 data GETs over 21 commits. A commit runs in the background while writes
+  go on. Requests per commit: 21.4 before, 10.5 after (at RTT 0: 621 / 29 and 367 / 35);
+  data GETs per commit: 12.2 → 4.7. A Lance commit is serial and takes about 6 round trips:
+  LIST, data PUT, Lance's own LIST, transaction PUT and manifest PUT.
+- **F and G**: a table keeps the version it committed or opened last. On S3 its next
+  open is a LIST, plus a manifest GET only when the table changed. All opens of a store
+  share one Lance session, which caches manifests, file footers and index pages within 64
+  MB each. That makes one-`_id` queries 9 requests → 3: the LIST and two index or data
+  GETs.
+- Runs of both builds sometimes stall 30 s: a request to moto hangs until the client's
+  timeout, then retries. The medians of D at RTT 20 and 100 before include such stalls. E at
+  RTT 50 and 100 is a rerun of 3 runs per build with no other job running, because 2 of
+  the 3 first after-runs stalled.
+- Plot: `latency_after.png` was drawn from these CSVs and is not committed.
+
+**Memory and store size of 10M yields** (one streaming call yielding 10M records of
+`id`, `step`, `time`, `value` into one table, test mode, 200 ms commits, load 2–4):
+
+| Build | Rows | Wall | Peak RSS |
+| --- | --- | --- | --- |
+| before (`5726995`) | 1M | stopped: 76 data files in its first 120 s (after: 591) | |
+| after, session caches of 512 + 256 MB | 1M | 286 s | 718 MB |
+| after, session caches of 512 + 256 MB | about 5M | stopped at 1 400 s | 1 518 MB |
+| after, 64 + 64 MB | 1M | 237 s | 619 MB |
+| after, 64 + 64 MB | 10M | 2 680 s | 1 124 MB |
+
+- RSS still grows after the caches are full: 728 MB at 600 s, 878 at 1 200, 987 at 1 800,
+  1 068 at the end. Each commit's manifest lists every fragment, and the job's 13 253
+  fragments are never compacted during it. Not investigated further.
+- Store of the 1M run, 237 MB: data 52 MB (52 B/row), `_versions` 92 MB (1 354
+  manifests, the last 134 KB), `_indices` 92 MB, `_transactions` 0.3 MB. The 10M run's
+  store was 14 GB. Old versions are kept until `fg gc`, so:
+  - manifests grow with the square of the commits, about 114 B per fragment per version
+    (an estimated 10 GB of the 14);
+  - the `_id` BTREE is written about 5 times over (75 MB for 14 MB live): a full fold
+    waits for a quarter of the base segment, plus delta merges;
+  - a zone map fold rewrites the whole zone map every 65 536 rows. The largest one grows
+    134 KB per fold (2 MB at 1M rows), 17 MB written in all at 1M rows.
+  - With the 10 s commit interval outside test mode, the job makes 50 times fewer
+    commits.
 
 ## Known limits these numbers show
 
