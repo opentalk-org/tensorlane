@@ -183,12 +183,12 @@ disk that readers consume at their own pace.
 **Two kinds of edges:**
 
 ```
-stored (default)    producer ──commit──> [ table on disk ] ──read at own pace──> reader
+stored (named)      producer ──commit──> [ table on disk ] ──read at own pace──> reader
                     the producer never waits; RAM holds 4 batches plus up to
                     64 MB per edge, the rest spills to local disk
 
-store=False         producer ──[ bounded queue: rows / bytes ]──> reader
-                    queue full → producer blocks → the stall moves upstream
+unnamed or          producer ──[ bounded queue: rows / bytes ]──> reader
+store=False         queue full → producer blocks → the stall moves upstream
                     until it reaches a stored step
 ```
 

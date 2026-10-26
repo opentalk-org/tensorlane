@@ -45,7 +45,10 @@ def op(fn: Callable, *,
        by: str | None = None,            # stream ops: all rows with equal values of this column go to the same process
        key: str | None = "id",           # field of yielded records used as _id; missing field or None = parent _id + index
        stream: Sequence[str] = (),       # parameter names to treat as streams (for unannotated functions)
-       store: bool = True,               # False: no cache entry or version; runs inside whoever reads it
+       store: bool | None = None,        # None: stored when p.table names an output (a column, a t.of(T)),
+                                         # with resume=, disk_cache=True or p.actor; else as False. False:
+                                         # no cache entry or version; runs inside whoever reads it; naming
+                                         # its output Table with p.table is an error (docs/design.md 4)
        disk_cache: bool = False,         # True: machines keep its stored outputs on local disk for later reads
        concurrency: int = 1,             # async def only: calls in flight per worker process
        retries: int = 3,                 # attempts per row/call before it is recorded as an error

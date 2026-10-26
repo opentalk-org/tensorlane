@@ -83,7 +83,7 @@ with them, not with new features.
 | Shared clusters | `fg token`, `fg node --policy`, `fg store set` | Per-project isolation, host policies (section 6) |
 | Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
 | Run only some stages; finetune; new-data-only; batch plans | rules 3–4 + SQL | Section 9 |
-| Control what is cached | `store=` on ops and views, `job.pin`, `fg gc` | Section 4 |
+| Control what is cached | `p.table` names, `store=` on ops and views, `job.pin`, `fg gc` | Named outputs are stored, unnamed ones run inside their readers (section 4) |
 
 ## 2 API
 
@@ -272,8 +272,8 @@ has `type` and the yields' fields as columns.
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
-- A `store=False` node has no committed version, so it runs as part of whichever node reads
-  it, directly or through `t.of(T)` over its yields. A `store=False` streaming call read
+- A node that is not stored (an unnamed op output, or `store=False`; section 4) has no
+  committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. A `store=False` streaming call read
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
   with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
@@ -732,16 +732,36 @@ so their draws can depend on each other.
 
 | You want | Control |
 | --- | --- |
-| Don't keep an op's or view's outputs | `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
+| Keep an op's outputs | Name one with `p.table`, or pass `store=True` (below) |
+| Don't keep an op's or view's outputs | Leave them unnamed, or pass `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
 | Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
 | Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
+**Which ops store.** `fg.op(store=None)`, the default, resolves once per op when a job is
+planned, never per row:
+- Stored, when anything in the project names an output of the op with `p.table`: its
+  output table, a column assigned on a named table (`t["d"] = op(t.x)`), or a `t.of(T)`
+  table of its yields. Naming `run.of(T)` stores the call itself: a rerun that reads its
+  `.result` or its other yield types hits too.
+- Stored, when the op has `resume=` (resuming reads its stored yields), `disk_cache=True`,
+  or serves `p.actor` (its call log is a named table).
+- Otherwise not stored, like `store=False`. An op used both named and unnamed is stored.
+- `store=True` or `store=False` wins over the rule. `p.table(name, op(...))` over an op
+  with `store=False` is an error: read the output unnamed to keep it unstored. A
+  `store=False` column of a named table and a `store=False` call with named `t.of(T)`
+  tables stay allowed.
+- An N→1 Value is kept with its call record either way, so an unnamed one still hits. The
+  `.result` of an unnamed generator call is not: listing it runs the call again.
+- The resolved value is what enters cell keys (per-row nodes, above), in test mode and on
+  a cluster alike. Results never depend on it, only what is kept.
+- `p.view` stores by default: a view always has a name.
+
 A trainer with `store=False` keeps only the `t.of(T)` tables of its yields and cannot
-resume: a failed or changed call starts again from its first row. Keep the default for
-trainers. Job records, errors, logs and read positions are always kept; they
+resume: a failed or changed call starts again from its first row. Name its `t.of(T)`
+tables and leave `store` unset to keep the call. Job records, errors, logs and read positions are always kept; they
 are per job and per call, not per row.
 
 ## 5 Resume (training without training features)
@@ -1142,7 +1162,7 @@ version.
 | Finetune on rows the base never saw | SQL view below, then train on it |
 | Audio added since a job | `WHERE _id NOT IN (SELECT _id FROM recordings FOR VERSION AS OF :job)`: the rows added after the version `:job` read, whether a job or an `append` wrote them (section 3.3) |
 | Compute a slice first (backfill) | The column on a view of the slice (`recent["asr"] = asr(recent.audio)`); cell keys do not depend on the table, so the full table later hits those rows |
-| Batch plan, then stream it into training | A SQL node or external-SQL op yields plan rows in batch order (one row per sample with `batch_idx`). Per-row `fetch` and `decode` keep that order; a `collate` streaming op (no `by=`, `count=1`) groups consecutive rows by `batch_idx`; the trainer reads batches. Store the plan (`store=True`) or recompute it (`store=False`) |
+| Batch plan, then stream it into training | A SQL node or external-SQL op yields plan rows in batch order (one row per sample with `batch_idx`). Per-row `fetch` and `decode` keep that order; a `collate` streaming op (no `by=`, `count=1`) groups consecutive rows by `batch_idx`; the trainer reads batches. Store the plan (name it with `p.table`) or recompute it (leave it unnamed) |
 | Dedup and quotas while streaming | Streaming functions with `by=` and `resume=` that yield whole rows; they continue over new rows and rewind on edits |
 | Full pipeline | List every stage in one `p.run`; they stream end to end |
 | Async RL: players use the newest policy, the trainer streams their episodes | A feedback loop (section 3.10); see [rl.py](../examples/speech/rl.py) |

@@ -50,8 +50,8 @@ One set of rules applies to every box and edge.
 | `external parquet`, `external delta`, `external iceberg` | an external snapshot a view reads |
 
 - **Markers** are the second line, when there are any: `row-local` or `set-based`,
-  `store=False`, `by=<key>`, `count=<n>` (the worker's processes, or DDP ranks),
-  `@graph <name>` (`@graph <outer> › <inner>` for nested graphs; a graph defined inside a
+  `store=False` (explicit, or the default of an unnamed op), `by=<key>`, `count=<n>` (the
+  worker's processes, or DDP ranks), `@graph <name>` (`@graph <outer> › <inner>` for nested graphs; a graph defined inside a
   function shows its own name, not `f.<locals>.g`).
 - **Computed columns** and calls with no input edge are two lines in the box:
   `words = word_count(text)`, then `  1→1 (return) · on <worker>`.

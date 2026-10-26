@@ -34,9 +34,9 @@ hf_common = fg.op(sources.hf_recording)                # raw row → Recording +
 hf_emotions = fg.op(sources.hf_emotions, key=None)     # raw row → 0 or 1 labeled example
 wikipedia = fg.op(sources.wikipedia)
 normalize = fg.op(audio.normalize, store=False)        # cheap; runs inside its readers, once per job
-parakeet = fg.op(asr.Transcriber, name="parakeet", batch=by_seconds,
+parakeet = fg.op(asr.Transcriber, name="parakeet", batch=by_seconds, store=True,  # unnamed, but slow
                  init=dict(model=M["parakeet"], language=lang))
-diarize = fg.op(audio.Diarizer, init=dict(model=M["diarizer"]), batch=by_seconds)
+diarize = fg.op(audio.Diarizer, init=dict(model=M["diarizer"]), batch=by_seconds, store=True)
 cut = fg.op(audio.cut)
 asr_1 = fg.op(asr.Transcriber, name="asr_1", init=dict(model=M["asr_a"], language=lang), batch=by_seconds)
 asr_2 = fg.op(asr.Transcriber, name="asr_2", init=dict(model=M["asr_b"], language=lang), batch=by_seconds)
@@ -63,7 +63,7 @@ train_tts = fg.op(training.tts, stream=["examples", "validation"], resume="initi
 train_asr = fg.op(training.asr, stream=["examples", "validation"], resume="initial_checkpoint")
 evaluate_tts = fg.op(training.evaluate_tts, stream=["examples"])
 evaluate_asr = fg.op(training.evaluate_asr, stream=["examples"])
-export_asr = fg.op(training.export_asr)
+export_asr = fg.op(training.export_asr, store=True)    # an unnamed column of best_asr_checkpoint
 
 
 # ── workers: which processes exist, what they serve, environment and resources ──
@@ -166,7 +166,7 @@ def train_classifiers(hf_raw):
 # ── stage 3: process recordings → parts with transcripts, quality, prompts ─────
 @fg.graph
 def process(rec, classifiers):
-    # Unnamed columns of rec: computed and cached, but rec itself is not modified.
+    # Unnamed columns of rec, cached by store=True; rec itself is not modified.
     rough = parakeet(rec.audio)                                                # [box] Transcribe with Parakeet
     turns = diarize(rec.audio)                                                 # [box] Diarize
     cut_parts = p.table("cut_parts", cut(rec._id, rec.audio, rough.words, turns,
