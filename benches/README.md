@@ -788,21 +788,25 @@ range of 2–3 runs:
 
 ## Commit logs and PUTs per node
 
-A 1→1 op over 6000 rows at 30 ms per row on 3 local node runtimes (default 10 s commit
-interval, debug builds), with the store on moto S3 behind a counting proxy per node
-(acceptance check C-SCALE-004/005; not yet a script in `benches/`):
+`benches/commit_logs.py N`: a 1→1 op over N rows at 30 ms per row on 3 local node
+runtimes (default 10 s commit interval, debug builds), with the store on moto S3 behind a
+counting proxy per node (acceptance check C-SCALE-004/005). The first two rows are 6000
+rows before the script existed; the others `benches/commit_logs.py 3600`, about 60 s of
+work, load 1–8:
 
-| | Logs per node | Stale entries per node | Non-blob PUTs/s per node |
-| --- | --- | --- | --- |
-| Sinks on their own 10 s timers, the log 10 s after its first commit | 8 in 66 s, in pairs every ~16 s | 4 | 0.67–0.75 |
-| Writes go to the log at once; one tick per node; one entry per lease and table | 10–11 in 65 s (6 ticks, the rest at lease ends) | 0 | 0.57–0.69 |
+| | Logs per node | Non-blob PUTs/s per node |
+| --- | --- | --- |
+| Sinks on their own 10 s timers, the log 10 s after its first commit | 8 in 66 s, in pairs every ~16 s | 0.67–0.75 |
+| Writes go to the log at once; one tick per node; one entry per lease and table | 10–11 in 65 s (6 ticks, the rest at lease ends) | 0.57–0.69 |
+| The same, at `c0846b9`, 2 runs | 12–17 in 57–71 s (6 ticks, 4 lease ends, 2–6 stale cells sent again at once) | 0.59–0.94 |
+| Stale cells go in the node's next log | 9–11 in 56–57 s | 0.64–0.75 |
 
 - Each log costs one PUT for itself and one data file per table it writes (here the
   table's cells, the op's cache entries and `fg.calls`): about 0.4 PUTs/s per node at one
   log per 10 s, before the logs that end partition leases.
 - Cells of one fragment written by two nodes still conflict: the later one is prepared
-  again and sent in a log of its own. Ticks at a phase of each node's own keep that rare
-  when nodes start together.
+  again in the node's next log. Ticks at a phase of each node's own keep that rare when
+  nodes start together.
 - At 100 machines this projects to about 60–70 non-blob PUTs/s, not measured.
 
 ## Code bundle per job

@@ -33,6 +33,8 @@ struct Pending {
     table: String,
     writes: Vec<Write>,
     urgent: bool,
+    /// What its writes built so far: the newest version, or the first refusal.
+    result: Result<Option<u64>>,
     done: oneshot::Sender<Result<Option<u64>>>,
     _held: Held,
 }
@@ -127,11 +129,19 @@ async fn run(
         None => origin,
         Some(past) => origin + Duration::from_nanos(((past.as_nanos() / every + 1) * every) as u64),
     };
-    while let Some(first) = rx.recv().await {
+    // Pendings of the next log: first those with writes found stale in the last one.
+    let mut batch: Vec<Pending> = Vec::new();
+    let mut stale: Vec<Unit> = Vec::new();
+    loop {
+        if batch.is_empty() {
+            match rx.recv().await {
+                Some(p) => batch.push(p),
+                None => return,
+            }
+        }
         let now = tokio::time::Instant::now();
-        let mut batch = vec![first];
-        let mut bytes: usize = batch[0].writes.iter().map(Write::bytes).sum();
-        let mut deadline = if batch[0].urgent {
+        let mut bytes: usize = batch.iter().flat_map(|p| &p.writes).map(Write::bytes).sum();
+        let mut deadline = if batch.iter().any(|p| p.urgent) {
             now + URGENT_WINDOW
         } else {
             next_tick(now)
@@ -149,25 +159,34 @@ async fn run(
             }
         }
         // An urgent commit with nothing queued (a run's last settle) writes no log.
-        if batch.iter().all(|p| p.writes.is_empty()) {
-            for p in batch {
-                let _ = p.done.send(Ok(None));
+        if stale.is_empty() && batch.iter().all(|p| p.writes.is_empty()) {
+            for p in batch.drain(..) {
+                let _ = p.done.send(p.result);
             }
             continue;
         }
-        let results = flush(
-            &project, &node, &store, &tables, &coord, &mut seq, &mut batch,
+        match flush(
+            &project,
+            &node,
+            &store,
+            &tables,
+            &coord,
+            &mut seq,
+            &mut batch,
+            std::mem::take(&mut stale),
         )
-        .await;
-        match results {
-            Ok(per_pending) => {
-                for (p, r) in batch.into_iter().zip(per_pending) {
-                    let _ = p.done.send(r);
+        .await
+        {
+            Ok(again) => {
+                let (done, kept, again) = carry(std::mem::take(&mut batch), again);
+                for p in done {
+                    let _ = p.done.send(p.result);
                 }
+                (batch, stale) = (kept, again);
             }
             Err(e) => {
                 let msg = e.to_string();
-                for p in batch {
+                for p in batch.drain(..) {
                     let _ = p.done.send(Err(Error::Storage(msg.clone())));
                 }
             }
@@ -175,10 +194,34 @@ async fn run(
     }
 }
 
-/// Write one log and register it; the result of each pending commit, in order. Prepared
-/// writes refused as stale (another commit rewrote their fragments since they were
-/// prepared) are prepared again on the latest version and sent in a new log, until they
-/// commit: a stale write was not applied, and each refusal means another write committed.
+/// Writes of the pendings at these indices of a batch, in their order.
+type Unit = (Vec<usize>, Vec<Write>);
+
+/// Split a written log's batch: the pendings that are done, and those with a write in
+/// `again` (stale), which stay for the next log, in order, with `again`'s indices into them.
+fn carry<P>(batch: Vec<P>, again: Vec<Unit>) -> (Vec<P>, Vec<P>, Vec<Unit>) {
+    let (mut done, mut kept) = (Vec::new(), Vec::new());
+    let mut index = vec![usize::MAX; batch.len()];
+    for (i, p) in batch.into_iter().enumerate() {
+        if again.iter().any(|(members, _)| members.contains(&i)) {
+            index[i] = kept.len();
+            kept.push(p);
+        } else {
+            done.push(p);
+        }
+    }
+    let again = again
+        .into_iter()
+        .map(|(members, w)| (members.into_iter().map(|i| index[i]).collect(), w))
+        .collect();
+    (done, kept, again)
+}
+
+/// Write one log and register it, adding each entry's result to its pendings. `stale`:
+/// writes refused as stale in the last log, which go first. Returns the writes refused as
+/// stale in this one: another commit rewrote their fragments since they were prepared, so
+/// they were not applied, and they go in the node's next log, prepared again then on the
+/// latest version.
 #[allow(clippy::too_many_arguments)]
 async fn flush(
     project: &str,
@@ -188,13 +231,14 @@ async fn flush(
     coord: &CoordLink,
     seq: &mut u64,
     batch: &mut [Pending],
-) -> Result<Vec<Result<Option<u64>>>> {
+    stale: Vec<Unit>,
+) -> Result<Vec<Unit>> {
     // A log is the commit: every blob its rows name is in the object store first (§7).
     store.blobs().settle().await?;
     // Pendings of one job, lease and table that follow each other in a table's order are
     // prepared together: one entry and one manifest commit each, and none of them is stale
     // against another prepared on the same version.
-    let mut groups: Vec<(Vec<usize>, Vec<Write>)> = Vec::new();
+    let mut groups: Vec<Unit> = stale;
     for i in 0..batch.len() {
         let same = |j: usize| {
             let (a, b) = (&batch[i], &batch[j]);
@@ -207,7 +251,9 @@ async fn flush(
         let writes = std::mem::take(&mut batch[i].writes);
         match joins {
             Some(g) => {
-                groups[g].0.push(i);
+                if !groups[g].0.contains(&i) {
+                    groups[g].0.push(i);
+                }
                 groups[g].1.extend(writes);
             }
             None => groups.push((vec![i], writes)),
@@ -221,74 +267,67 @@ async fn flush(
             units.push((members.clone(), w, source));
         }
     }
-    let mut out: Vec<Result<Option<u64>>> = (0..batch.len()).map(|_| Ok(None)).collect();
-    loop {
-        *seq = (*seq).max(fg_catalog::now_micros() as u64);
-        let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
-        *seq += 1;
-        let mut writes = Vec::with_capacity(units.len());
-        let mut sources = Vec::with_capacity(units.len());
-        for (members, w, source) in units.drain(..) {
-            let p = &batch[members[0]];
-            writes.push((
-                LogEntry {
-                    job: p.job.clone(),
-                    generation: p.generation,
-                    table: p.table.clone(),
-                    kind: String::new(),
-                    partitions: p.partitions,
-                    rows: 0,
-                    offset: 0,
-                    len: 0,
-                    predicate: None,
-                },
-                w,
-            ));
-            sources.push((members, source));
+    *seq = (*seq).max(fg_catalog::now_micros() as u64);
+    let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
+    *seq += 1;
+    let mut writes = Vec::with_capacity(units.len());
+    let mut sources = Vec::with_capacity(units.len());
+    for (members, w, source) in units {
+        let p = &batch[members[0]];
+        writes.push((
+            LogEntry {
+                job: p.job.clone(),
+                generation: p.generation,
+                table: p.table.clone(),
+                kind: String::new(),
+                partitions: p.partitions,
+                rows: 0,
+                offset: 0,
+                len: 0,
+                predicate: None,
+            },
+            w,
+        ));
+        sources.push((members, source));
+    }
+    let footer = LogFooter {
+        format: 1,
+        project: project.to_string(),
+        node: node.to_string(),
+        seq: *seq,
+        written: fg_catalog::now_micros(),
+        entries: vec![],
+        built: None,
+    };
+    write_log(store, &path, footer, writes).await?;
+    let reply = coord
+        .call("log", json!({"project": project, "path": path}))
+        .await?;
+    let entries = reply["entries"]
+        .as_array()
+        .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    let mut again = Vec::new();
+    for (e, (members, source)) in entries.iter().zip(sources) {
+        if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
+            again.push((members, vec![source]));
+            continue;
         }
-        let footer = LogFooter {
-            format: 1,
-            project: project.to_string(),
-            node: node.to_string(),
-            seq: *seq,
-            written: fg_catalog::now_micros(),
-            entries: vec![],
-            built: None,
-        };
-        write_log(store, &path, footer, writes).await?;
-        let reply = coord
-            .call("log", json!({"project": project, "path": path}))
-            .await?;
-        let entries = reply["entries"]
-            .as_array()
-            .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
-        for (e, (members, source)) in entries.iter().zip(sources) {
-            if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
-                let table = &batch[members[0]].table;
-                for (w, source) in fg_partitions::prepare(tables, table, vec![source]).await? {
-                    units.push((members.clone(), w, source));
-                }
-                continue;
+        for i in members {
+            let p = &mut batch[i];
+            if let Some(err) = e["stale"].as_str() {
+                p.result = Err(Error::Storage(format!(
+                    "a write found stale has no source: {err}"
+                )));
+            } else if let Some(err) = e["error"].as_str() {
+                // Refused for good: a stale lease, or a job outside the project.
+                tracing::error!(%path, job = %p.job, table = %p.table, "the coordinator refused a commit: {err}");
+                p.result = Err(Error::PermissionDenied(err.to_string()));
+            } else if let (Ok(prev), Some(v)) = (&p.result, e["version"].as_u64()) {
+                p.result = Ok(Some(prev.map_or(v, |p| p.max(v))));
             }
-            for i in members {
-                if let Some(err) = e["stale"].as_str() {
-                    out[i] = Err(Error::Storage(format!(
-                        "a write found stale has no source: {err}"
-                    )));
-                } else if let Some(err) = e["error"].as_str() {
-                    // Refused for good: a stale lease, or a job outside the project.
-                    tracing::error!(%path, job = %batch[i].job, table = %batch[i].table, "the coordinator refused a commit: {err}");
-                    out[i] = Err(Error::PermissionDenied(err.to_string()));
-                } else if let (Ok(prev), Some(v)) = (&out[i], e["version"].as_u64()) {
-                    out[i] = Ok(Some(prev.map_or(v, |p| p.max(v))));
-                }
-            }
-        }
-        if units.is_empty() {
-            break;
         }
     }
-    Ok(out)
+    Ok(again)
 }
 
 /// A job's (or a partition lease's) view of the machine's commit log.
@@ -322,6 +361,7 @@ impl CommitLog for JobLog {
                 table,
                 writes,
                 urgent,
+                result: Ok(None),
                 done,
                 _held: self.log.hold(bytes).await,
             };
@@ -338,6 +378,16 @@ impl CommitLog for JobLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pendings_with_a_stale_write_stay_for_the_next_log() {
+        let again = vec![(vec![1, 3], vec![]), (vec![3], vec![])];
+        let (done, kept, again) = carry(vec!["a", "b", "c", "d"], again);
+        assert_eq!(done, ["a", "c"]);
+        assert_eq!(kept, ["b", "d"]);
+        let members: Vec<Vec<usize>> = again.into_iter().map(|(m, _)| m).collect();
+        assert_eq!(members, [vec![0, 1], vec![1]]);
+    }
 
     #[tokio::test]
     async fn queued_commits_wait_past_two_logs_worth() {
