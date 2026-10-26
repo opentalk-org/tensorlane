@@ -421,7 +421,7 @@ impl LoopRowsStage {
                 is_parent: true,
             })
             .collect();
-        let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(call_id))?;
+        let batch = rows_from_entries(&rows, &owners, &self.table, &ctx.job_id, Some(call_id))?;
         let keep: Vec<usize> = (0..batch.num_columns())
             .filter(|i| batch.schema().field(*i).name() != KEY_COLUMN)
             .collect();

@@ -666,6 +666,8 @@ impl NodeHost {
                                         "generation": generation,
                                         "status": "failed",
                                         "error": e.to_string(),
+                                        // No steps ran to record why in `fg.errors`.
+                                        "unrecorded": e.kind(),
                                     }),
                                 )
                                 .await;

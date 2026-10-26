@@ -420,12 +420,10 @@ impl StreamStage {
             }
         }
         ctx.call_finished(&this.node.id, first.is_none());
-        let r = match first {
+        match first {
             Some(e) => Err(e),
             None => Ok(()),
-        };
-        super::report_duplicate(&ctx, &this.op.name, &r).await?;
-        r
+        }
     }
 
     /// A `by=` op: one call per bucket that has rows now or output from earlier runs. One
@@ -1751,7 +1749,13 @@ impl StreamStage {
                 is_parent: false,
             })
             .collect();
-        let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(call_id))?;
+        let batch = rows_from_entries(
+            &rows,
+            &owners,
+            self.table.as_deref().unwrap_or(&self.op.name),
+            &ctx.job_id,
+            Some(call_id),
+        )?;
         let keep: Vec<usize> = (0..batch.num_columns())
             .filter(|i| batch.schema().field(*i).name() != KEY_COLUMN)
             .collect();
