@@ -548,6 +548,23 @@ def test_continue_reads_only_new_rows(p, tmp_path):
     assert len(rows(p, "SELECT _id FROM unique")) == 60
 
 
+def test_buckets_that_read_past_their_last_yield_keep_their_output(p, tmp_path):
+    # dedup yields at the first row of a key only, so each bucket reads two rows after its
+    # last yield. It still read its rows to the end: a rerun after rows of another key
+    # reads only those.
+    log = tmp_path / "reads.txt"
+    t = p.table("events", [{"id": f"r{i:02d}", "x": i, "key": f"k{i % 4}"} for i in range(12)])
+    run = fg.op(make_dedup(log), name="dedup", by="key", resume="seen")(t)
+    unique = p.table("unique", run.of(dict))
+    assert p.run(run, unique).wait().status == "succeeded"
+    log.unlink()
+    t.append([{"id": "r99", "x": 99, "key": "new"}])
+    job = p.run(run, unique).wait()
+    assert job.status == "succeeded", job._error
+    assert reads(log) == [99]
+    assert len(rows(p, "SELECT _id FROM unique")) == 5
+
+
 def test_listing_only_the_projection_runs_its_call(p, tmp_path):
     log = tmp_path / "reads.txt"
     run = fg.op(make_dedup(log), name="dedup")(keyed(p, 10))

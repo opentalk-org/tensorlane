@@ -362,6 +362,8 @@ pub struct Server {
     /// Jobs reloaded at start wait this long for the node runtimes still running them to
     /// rejoin before they are leased again.
     rejoin_until: std::time::Instant,
+    /// The jobs reloaded at start. A job that loses its node later is leased again at once.
+    reloaded: std::collections::HashSet<String>,
     clock: std::sync::OnceLock<Arc<LeaseClock>>,
     /// Data tickets handed to clients (`data_node`, `actor_open`).
     tickets: Mutex<HashMap<String, Ticket>>,
@@ -694,6 +696,7 @@ impl Server {
             authority,
             projects: Default::default(),
             nodes: Mutex::default(),
+            reloaded: durable.jobs.keys().cloned().collect(),
             jobs: Mutex::new(durable.jobs),
             held: Mutex::default(),
             generation: AtomicU64::new(durable.generation.max(1)),
@@ -1244,7 +1247,11 @@ impl Server {
             .unwrap()
             .iter()
             .filter(|(_, j)| j.home.is_none())
-            .filter(|(_, j)| j.generation == 0 || std::time::Instant::now() >= self.rejoin_until)
+            .filter(|(id, j)| {
+                j.generation == 0
+                    || !self.reloaded.contains(*id)
+                    || std::time::Instant::now() >= self.rejoin_until
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for id in waiting {

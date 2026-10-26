@@ -308,6 +308,24 @@ def test_a_process_worker_logs_what_is_written_to_its_file_descriptors(shared_cl
     assert rows(p, "SELECT stream FROM fg.logs ORDER BY line") == [{"stream": "stdout"}, {"stream": "stderr"}]
 
 
+def test_fd_capture_marks_of_calls_at_once_arrive_in_any_order():
+    # Two calls ending at once write their sync marks 2 then 1: the call waiting for mark 2
+    # finds it seen, not overwritten by mark 1 (it would wait out its 5 s timeout).
+    child = textwrap.dedent("""
+        import os
+        from fieldgraph.workers.inprocess import _FdCapture
+
+        cap = _FdCapture()
+        lines = []
+        cap.push(lines)
+        os.write(1, cap.MARK + b"2\\n" + cap.MARK + b"1\\nend\\n")
+        with cap.cond:
+            assert cap.cond.wait_for(lambda: ("stdout", "end") in lines, timeout=60)
+            assert cap.seen[1] == 2, cap.seen
+    """)
+    subprocess.run([sys.executable, "-c", child], check=True, timeout=60)
+
+
 def test_pin_and_attach(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)

@@ -743,7 +743,9 @@ def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, mo
 
 
 def test_continuous_job_survives_a_node_restart(tmp_path, monkeypatch, module, counter):
-    c = Cluster(tmp_path)
+    # The rejoin grace is for jobs a restarted coordinator reloads: a job whose node goes
+    # away under a running coordinator is leased to the next node at once.
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
     try:
         first = c.node("h1")
         m = counted_ops(module, counter.path)
@@ -977,6 +979,14 @@ def test_a_worker_in_another_language_serves_an_op(cluster, monkeypatch, rust_wo
     def run_with_worker():
         worker = cluster._start([str(rust_worker)], env)
         try:
+            # The job keys the op by the code its connected workers declare.
+            wait_for(
+                lambda: (
+                    str(worker.p.pid)
+                    in {r["process"] for r in rows(p, "SELECT process FROM fg.workers WHERE alive")}
+                ),
+                what="the Rust worker to connect",
+            )
             job = p.run(t.d)
             assert job.wait(180).status == "succeeded"
             return job
