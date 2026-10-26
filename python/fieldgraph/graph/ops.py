@@ -109,7 +109,7 @@ class Op:
         by: str | None,
         key: str | None,
         stream: Sequence[str],
-        store: bool,
+        store: bool | None,
         disk_cache: bool,
         concurrency: int,
         retries: int,
@@ -181,7 +181,7 @@ class Op:
             )
         if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
-        if disk_cache and not store:
+        if disk_cache and store is False:
             raise ValueError(f"op {self.name!r}: disk_cache= keeps stored outputs; store=False stores none")
         self._init = dict(init or {})
         self._init_values = {k: v for k, v in self._init.items() if isinstance(v, Value)}
@@ -246,7 +246,14 @@ class Op:
         args = [a for a in typing.get_args(hint) if a is not type(None)] if typing.get_origin(hint) else []
         return args[0] if args else hint
 
-    def _spec(self) -> dict[str, Any]:
+    def _stores(self, named: bool) -> bool:
+        """Whether its outputs are stored: `store=` if given, else whether any output is
+        named, it resumes, or it keeps a disk cache (an actor's log is a named output)."""
+        if self._store is not None:
+            return self._store
+        return named or self._resume is not None or self._disk_cache
+
+    def _spec(self, store: bool) -> dict[str, Any]:
         return {
             "name": self.name,
             "op_key": self._op_key,
@@ -273,7 +280,7 @@ class Op:
                 "batch": self._batch._spec() if self._batch else None,
                 "by": self._by,
                 "key": self._key,
-                "store": self._store,
+                "store": store,
                 "disk_cache": self._disk_cache,
                 "concurrency": self._concurrency,
                 "retries": self._retries,
@@ -483,7 +490,7 @@ def op(
     by: str | None = None,
     key: str | None = "id",
     stream: Sequence[str] = (),
-    store: bool = True,
+    store: bool | None = None,
     disk_cache: bool = False,
     concurrency: int = 1,
     retries: int = 3,

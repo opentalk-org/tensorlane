@@ -204,6 +204,11 @@ class Project:
                 raise ValueError(f"that table is already named {source.name!r}")
             if source._node is None:
                 raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
+            if isinstance(source._node, CallNode) and source._node.op._store is False:
+                raise ValueError(
+                    f"op {source._node.op.name!r} has store=False, but p.table stores the table it names: "
+                    "read the op's output directly, unnamed, to keep it unstored"
+                )
             if name in self._declared:
                 # Filling a declared table closes a feedback loop (design 3.10): readers of the
                 # declared table now read this node's output, and it is no longer editable.

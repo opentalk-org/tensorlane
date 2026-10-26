@@ -234,9 +234,24 @@ class Builder:
             )
         raise TypeError(f"p.run takes Columns, Tables and Values, not {type(ref).__name__}")
 
+    def named_ops(self) -> set[str]:
+        """Ops with an output named anywhere in the project: a named table, a column of
+        one, or a named `t.of(T)` of the op's yields."""
+        named: set[str] = set()
+        for t in [*self.project._tables.values(), *self.table_objs.values()]:
+            if t.name is None or t.name.startswith("_"):
+                continue
+            node = t._node.base._node if isinstance(t._node, OfNode) else t._node
+            if isinstance(node, CallNode):
+                named.add(node.op.name)
+            if not (isinstance(t._node, ViewNode) and not t._node.store):
+                named.update(n.op.name for n in t._columns.values() if isinstance(n, CallNode))
+        return named
+
     def spec(self) -> dict[str, Any]:
+        named = self.named_ops()
         return {
-            "ops": [o._spec() for o in self.ops.values()],
+            "ops": [o._spec(o._stores(o.name in named)) for o in self.ops.values()],
             "nodes": list(self.nodes.values()),
             "tables": list(self.tables.values()),
             "workers": self.project._worker_specs(set(self.ops)),

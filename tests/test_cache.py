@@ -663,3 +663,64 @@ def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
     assert j.status == "succeeded", j._error
     assert progress(j)["joined"]["done"] == 0
     assert progress(j)["joined"]["cached"] == 15
+
+
+def test_store_defaults_to_whether_an_output_is_named(p, module):
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "x" * i} for i in range(5)])
+    unnamed = fg.op(m.score)(docs.text)
+    kept = fg.op(m.other, store=True)(docs.text)
+    for done in (5, 5):
+        assert progress(p.run(unnamed).wait())["score"]["done"] == done
+    assert [progress(p.run(kept).wait())["other"]["done"] for _ in range(2)] == [5, 0]
+    assert "score" not in rows(p, "SELECT * FROM docs")[0]
+
+    # Named anywhere in the project: the unnamed call site is stored too.
+    docs["score"] = fg.op(m.score)(docs.text)
+    p.run(docs.score).wait()
+    assert progress(p.run(unnamed).wait())["score"]["cached"] == 5
+
+
+def test_a_named_op_output_table_is_stored_by_default(p):
+    def words(text: str) -> Iterator[dict]:
+        for w in text.split():
+            yield {"w": w}
+
+    docs = p.table("docs", [{"id": str(i), "text": f"a b {i}"} for i in range(4)])
+    split = fg.op(words, name="words", key=None)
+    parts = p.table("parts", split(docs.text))
+    assert [progress(p.run(parts).wait())["words"]["done"] for _ in range(2)] == [4, 0]
+    assert len(rows(p, "SELECT _id FROM parts")) == 12
+
+
+def test_store_false_on_a_named_op_output_is_an_error(p):
+    def words(text: str) -> Iterator[dict]:
+        yield {"w": text}
+
+    docs = p.table("docs", [{"id": "a", "text": "x"}])
+    out = fg.op(words, store=False)(docs.text)
+    with pytest.raises(ValueError, match="read the op's output directly, unnamed"):
+        p.table("parts", out)
+    p.table("loop")
+    with pytest.raises(ValueError, match="store=False"):
+        p.table("loop", out)
+    # A store=False column of a named table stays unstored.
+    docs["upper"] = fg.op(lambda text: text.upper(), name="upper", store=False)(docs.text)
+    assert p.run(docs.upper).wait().status == "succeeded"
+    assert rows(p, "SELECT upper FROM docs") == [{"upper": None}]
+
+
+def test_resume_and_named_yields_store_a_call_by_default(p, tmp_path):
+    from test_streaming import Seen, keyed, make_dedup, reads
+
+    t = keyed(p, 20)
+    resumed = fg.op(make_dedup(tmp_path / "resumed.txt"), name="resumed", resume="seen")(t)
+    named = fg.op(make_dedup(tmp_path / "named.txt"), name="named")(t)
+    p.table("unique", named.of(dict))
+    unnamed = fg.op(make_dedup(tmp_path / "unnamed.txt"), name="unnamed")(t)
+    for targets in ([resumed, named, unnamed], [resumed, named.of(Seen), unnamed]):
+        assert p.run(*targets).wait().status == "succeeded"
+    # A stored call hits, through its other yield types too; an unnamed one runs again.
+    assert len(reads(tmp_path / "resumed.txt")) == 20
+    assert len(reads(tmp_path / "named.txt")) == 20
+    assert len(reads(tmp_path / "unnamed.txt")) == 40
