@@ -20,7 +20,7 @@ use fg_protocol::{
 };
 use fg_sql::SqlEngine;
 use fg_store::{CredentialSource, Credentials, Store, StoreOptions};
-use fg_tables::Tables;
+use fg_tables::{DIFF_ROWS, Diff, Tables};
 use fg_transport::tls::{ClientAuth, Identity, client_config, hostname, server_config};
 use fg_transport::{Address, Conn, Incoming, Listener, Peer, dial};
 use futures::future::BoxFuture;
@@ -614,9 +614,11 @@ impl NodeHost {
             }
             let old = pn.tables.at(&table, seen).await?;
             let new = pn.tables.at(&table, latest).await?;
-            let diff = fg_tables::diff_versions(&old, &new, fg_cache::hash_row_values).await?;
-            pn.tables
-                .record_edit(&table, latest, diff.changed, diff.deleted);
+            match fg_tables::diff_versions(&old, &new, fg_cache::hash_row_values, DIFF_ROWS).await?
+            {
+                Diff::Rows(d) => pn.tables.record_edit(&table, latest, d.changed, d.deleted),
+                Diff::TooLarge => pn.tables.record_reset(&table, latest),
+            }
         }
         Ok(())
     }

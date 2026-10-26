@@ -15,7 +15,7 @@ pub use columns::{
     internal_recipe_column, is_internal, key_array, key_at, key_type, pos_array, pos_values,
     system_fields, with_system_columns,
 };
-pub use diff::diff_versions;
+pub use diff::{DIFF_ROWS, Diff, VersionDiff, diff_versions};
 pub use editable::{Committed, Edit, EditCommitter, EditRequest};
 
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};

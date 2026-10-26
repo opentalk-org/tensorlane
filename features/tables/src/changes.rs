@@ -22,6 +22,8 @@ pub struct Changes {
 struct Journal {
     edits: VecDeque<(u64, Vec<String>, Vec<String>)>,
     latest: watch::Sender<u64>,
+    /// `since` a version before this one is `None`.
+    floor: u64,
 }
 
 #[derive(Default)]
@@ -35,6 +37,7 @@ impl ChangeLog {
         let j = tables.entry(table.to_string()).or_insert_with(|| Journal {
             edits: VecDeque::new(),
             latest: watch::channel(0).0,
+            floor: 0,
         });
         f(j)
     }
@@ -59,6 +62,18 @@ impl ChangeLog {
         });
     }
 
+    /// An edit at `version` too large to record by `_id`.
+    pub(crate) fn reset(&self, table: &str, version: u64) {
+        self.with(table, |j| {
+            if version <= *j.latest.borrow() {
+                return;
+            }
+            j.edits.clear();
+            j.floor = version;
+            j.latest.send_replace(version);
+        });
+    }
+
     pub(crate) fn subscribe(&self, table: &str) -> watch::Receiver<u64> {
         self.with(table, |j| j.latest.subscribe())
     }
@@ -66,7 +81,9 @@ impl ChangeLog {
     /// Edits after `version`, merged; `None` if the journal no longer reaches back that far.
     pub(crate) fn since(&self, table: &str, version: u64) -> Option<Changes> {
         self.with(table, |j| {
-            if j.edits.front().is_some_and(|(v, _, _)| *v > version + 1) && version > 0 {
+            if version < j.floor
+                || j.edits.front().is_some_and(|(v, _, _)| *v > version + 1) && version > 0
+            {
                 return None;
             }
             // Per id: whether its last edit wrote it, and when that state began (for order).
@@ -116,6 +133,17 @@ mod tests {
         assert_eq!(c.deleted, vec!["a".to_string()]);
         assert_eq!(c.version, 3);
         assert!(log.since("t", 3).unwrap().written.is_empty());
+    }
+
+    #[test]
+    fn a_reset_sends_earlier_readers_back_to_the_table() {
+        let log = ChangeLog::default();
+        log.record("t", 2, vec!["a".into()], vec![]);
+        log.reset("t", 3);
+        assert!(log.since("t", 2).is_none());
+        assert_eq!(*log.subscribe("t").borrow(), 3);
+        log.record("t", 4, vec!["b".into()], vec![]);
+        assert_eq!(log.since("t", 3).unwrap().written, vec!["b".to_string()]);
     }
 
     #[test]

@@ -24,7 +24,9 @@ use super::{
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{gather, positions, quote, set_column, strings, take_rows, u32s, unify};
+use crate::util::{
+    delete_ids, gather, positions, quote, set_column, strings, take_rows, u32s, unify,
+};
 use crate::worker::{RowsRequest, YieldChunk};
 
 pub struct ExpandStage {
@@ -187,29 +189,13 @@ impl ExpandStage {
             "SELECT _id FROM \"{}\" WHERE _parent IS NULL OR _parent NOT IN (SELECT _id FROM \"{}\")",
             self.table, self.parent
         );
-        let batches: Vec<RecordBatch> = ctx
+        let orphans = ctx
             .sql
             .query(&sql, &Params::None, &snap)
             .await?
-            .try_collect()
-            .await
-            .map_err(Error::sql)?;
-        for b in batches {
-            let ids = strings(&b, "_id");
-            for chunk in ids.chunks(1000) {
-                let list = chunk
-                    .iter()
-                    .flatten()
-                    .map(|s| quote(s))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                if !list.is_empty() {
-                    ctx.sink(&self.table)
-                        .write(Write::Delete(format!("_id IN ({list})")))
-                        .await?;
-                }
-            }
-        }
+            .map_err(Error::sql);
+        let sink = ctx.sink(&self.table);
+        delete_ids(orphans, |p| sink.write(Write::Delete(p))).await?;
         Ok(())
     }
 
