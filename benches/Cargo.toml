@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
+[lib]
+test = false
+doctest = false
+
 [dependencies]
 fg-core.workspace = true
 fg-store.workspace = true
