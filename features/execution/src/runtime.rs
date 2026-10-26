@@ -377,9 +377,94 @@ pub enum SplitSide {
     Lease(Arc<dyn crate::split::Outlet>),
 }
 
+/// The error that ends a job and the op it is recorded under ("" when no op caused it).
+struct Failure {
+    op: String,
+    error: Error,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Self {
+        Failure {
+            op: String::new(),
+            error,
+        }
+    }
+}
+
+async fn blamed(op: String, stage: impl Future<Output = Result<()>>) -> Result<(), Failure> {
+    stage.await.map_err(|error| Failure { op, error })
+}
+
+/// The name a node's failure is recorded under: its op, or the table a view or `.of`
+/// node writes.
+fn blame(index: &GraphIndex<'_>, node: &str) -> String {
+    if let Ok(NodeSpec {
+        kind: NodeKind::Call { op, .. },
+        ..
+    }) = index.node(node)
+    {
+        return op.clone();
+    }
+    index.table_of(node).unwrap_or(node).to_string()
+}
+
+/// A table's failure is its producer's, or the table's own when nothing produces it.
+fn blame_table(index: &GraphIndex<'_>, table: &str) -> String {
+    index
+        .producer(table)
+        .map_or_else(|| table.to_string(), |n| blame(index, &n.id))
+}
+
+/// `fg.errors.error_type` of an error that ends a job.
+fn error_type(e: &Error) -> &'static str {
+    match e {
+        Error::Definition(m) if m.contains("duplicate _id") => "DuplicateId",
+        e => e.kind(),
+    }
+}
+
 impl NodeRuntime {
-    /// Run a job to its end. Errors from any stage cancel the others.
+    fn system_writer(&self) -> SystemWriter {
+        SystemWriter::new(
+            self.tables.clone(),
+            self.log.clone().map(|log| {
+                Arc::new(SystemLog {
+                    log,
+                    pending: Mutex::default(),
+                }) as Arc<dyn fg_system::SystemSink>
+            }),
+        )
+    }
+
+    /// Run a job to its end. Errors from any stage cancel the others; the one that ends
+    /// the job is recorded in `fg.errors` under the op it came from (design §3.3).
     pub async fn run(&self, plan: JobPlan, control: Arc<dyn ControlPlane>) -> Result<()> {
+        let job = plan.job_id.clone();
+        let Err(f) = self.run_job(plan, control).await else {
+            return Ok(());
+        };
+        if !matches!(f.error, Error::Cancelled) {
+            let system = self.system_writer();
+            system.error(fg_system::ErrorEvent {
+                job,
+                op: f.op,
+                call: None,
+                row_id: None,
+                attempt: 1,
+                error_type: error_type(&f.error).into(),
+                message: f.error.to_string(),
+                traceback: String::new(),
+                time: crate::stages::fg_catalog_now(),
+            });
+            if let Err(e) = system.settle().await {
+                tracing::warn!("recording the failure of a job: {e}");
+            }
+        }
+        Err(f.error)
+    }
+
+    async fn run_job(&self, plan: JobPlan, control: Arc<dyn ControlPlane>) -> Result<(), Failure> {
         let (plan, hits) = self.skip_finished_loops(plan, &control).await?;
         let plan = skip_unread(plan, &control).await?;
         let result = self.run_plan(&plan, &hits, control.clone()).await;
@@ -454,7 +539,7 @@ impl NodeRuntime {
         plan: &JobPlan,
         hits: &[fg_core::Key],
         control: Arc<dyn ControlPlane>,
-    ) -> Result<()> {
+    ) -> Result<(), Failure> {
         let plan = plan.clone();
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
@@ -464,15 +549,7 @@ impl NodeRuntime {
             tables: self.tables.clone(),
             sql: self.sql.clone(),
             control,
-            system: Arc::new(SystemWriter::new(
-                self.tables.clone(),
-                self.log.clone().map(|log| {
-                    Arc::new(SystemLog {
-                        log,
-                        pending: Mutex::default(),
-                    }) as Arc<dyn fg_system::SystemSink>
-                }),
-            )),
+            system: Arc::new(self.system_writer()),
             workers: self.workers.clone(),
             config: self.config.clone(),
             memory: self.memory.clone(),
@@ -525,7 +602,7 @@ impl NodeRuntime {
                 consumer_in.insert(format!("{c}<{t}"), rx);
             }
         }
-        let mut set: JoinSet<Result<()>> = JoinSet::new();
+        let mut set: JoinSet<Result<(), Failure>> = JoinSet::new();
         if let (Some(split), Some(SplitSide::Lease(outlet))) = (&plan.split, &self.split) {
             for t in split.tables.iter().filter(|t| wiring.tables.contains(*t)) {
                 let (tx, rx) = edge(EdgeKind::Stored, &self.memory);
@@ -534,7 +611,10 @@ impl NodeRuntime {
                     reads: table::Reads::Marked,
                     node: format!("push:{t}"),
                 });
-                set.spawn(crate::split::push(outlet.clone(), t.clone(), rx));
+                set.spawn(blamed(
+                    blame_table(&index, t),
+                    crate::split::push(outlet.clone(), t.clone(), rx),
+                ));
             }
         }
         let mut table_in: HashMap<String, Receiver> = HashMap::new();
@@ -579,7 +659,7 @@ impl NodeRuntime {
                 let done = done_tx.remove(t).unwrap();
                 let ranges = split.ranges.iter().map(|r| r.lo).collect();
                 let (ctx2, table, inbox) = (ctx.clone(), t.clone(), inbox.clone());
-                set.spawn(async move {
+                set.spawn(blamed(blame_table(&index, t), async move {
                     let merged = crate::split::merge(
                         inbox,
                         table.clone(),
@@ -598,7 +678,7 @@ impl NodeRuntime {
                     }
                     let _ = done.send(r.is_ok());
                     r
-                });
+                }));
                 continue;
             }
             let stage = table::TableStage::new(
@@ -611,7 +691,7 @@ impl NodeRuntime {
             let outs = table_out.remove(t).unwrap_or_default();
             let done = done_tx.remove(t).unwrap();
             let (ctx2, table) = (ctx.clone(), t.clone());
-            set.spawn(async move {
+            set.spawn(blamed(blame_table(&index, t), async move {
                 let r = stage.run(ctx2.clone(), input, outs).await;
                 if r.is_ok()
                     && let Some(v) = ctx2.tables.latest_version(&table).await?
@@ -620,11 +700,12 @@ impl NodeRuntime {
                 }
                 let _ = done.send(r.is_ok());
                 r
-            });
+            }));
         }
         for id in &plan.listed {
             let node = index.node(id)?;
             let out = producer_out.remove(id);
+            let op = blame(&index, id);
             match &node.kind {
                 NodeKind::Call {
                     shape: Shape::ExpandStream,
@@ -637,7 +718,9 @@ impl NodeRuntime {
                     let stage = loop_rows::LoopRowsStage::new(&index, node)?;
                     let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, input, logs, out).await });
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2, input, logs, out).await
+                    }));
                 }
                 NodeKind::Call {
                     shape: Shape::Expand | Shape::ExpandStream,
@@ -649,7 +732,9 @@ impl NodeRuntime {
                         .ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
                     let stage = expand::ExpandStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, input, out).await });
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2, input, out).await
+                    }));
                 }
                 NodeKind::Call {
                     shape: Shape::Source,
@@ -657,7 +742,10 @@ impl NodeRuntime {
                 } if index.op_of(node).is_none_or(|o| o.options.resume.is_none()) => {
                     let stage = source::SourceStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, out).await });
+                    set.spawn(blamed(
+                        op.clone(),
+                        async move { stage.run(ctx2, out).await },
+                    ));
                 }
                 NodeKind::Call {
                     shape: Shape::Row | Shape::RowStream,
@@ -669,7 +757,7 @@ impl NodeRuntime {
                 } => {
                     let stage = actor::ActorStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2).await });
+                    set.spawn(blamed(op.clone(), async move { stage.run(ctx2).await }));
                 }
                 // A source with `resume=` runs as a streaming call with no streams, which
                 // restarts from its last yield of the resume type (design §5).
@@ -679,12 +767,15 @@ impl NodeRuntime {
                     let stage = stream::StreamStage::new(&ctx, &index, node)?;
                     let logs = self.live_logs(&index, node, &mut consumer_in, &mut set);
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, logs, out).await });
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2, logs, out).await
+                    }));
                 }
                 NodeKind::Call { shape, .. } => {
                     return Err(Error::Planning(format!(
                         "node {id}: {shape:?} calls (streaming, N→1, row+stream) are not implemented yet"
-                    )));
+                    ))
+                    .into());
                 }
                 NodeKind::Of { table: base, .. } => {
                     let input = consumer_in
@@ -692,7 +783,9 @@ impl NodeRuntime {
                         .ok_or_else(|| Error::Planning(format!("{id} has no input")))?;
                     let stage = of::OfStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, input, out).await });
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2, input, out).await
+                    }));
                 }
                 NodeKind::View { .. } => {
                     let stage = view::ViewStage::new(&ctx, &index, node)?;
@@ -704,7 +797,9 @@ impl NodeRuntime {
                         edges.push((t, rx));
                     }
                     let ctx2 = ctx.clone();
-                    set.spawn(async move { stage.run(ctx2, edges, out).await });
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2, edges, out).await
+                    }));
                 }
                 NodeKind::Graph { .. } => {}
             }
@@ -712,10 +807,10 @@ impl NodeRuntime {
         drop(consumer_in);
         drop(producer_out);
 
-        let mut first_err: Option<Error> = None;
+        let mut first_err: Option<Failure> = None;
         while let Some(r) = set.join_next().await {
             let r = r
-                .map_err(|e| Error::Worker(format!("stage panicked: {e}")))
+                .map_err(|e| Error::Worker(format!("stage panicked: {e}")).into())
                 .and_then(|r| r);
             if let Err(e) = r
                 && first_err.is_none()
@@ -732,8 +827,12 @@ impl NodeRuntime {
                 Ok(s) => s.close().await.map(|_| ()),
                 Err(s) => s.finish().await,
             };
-            if let Err(e) = r {
-                first_err.get_or_insert(e);
+            if let Err(error) = r {
+                let op = match name.strip_prefix("cache:") {
+                    Some(op) => op.to_string(),
+                    None => blame_table(&index, &name),
+                };
+                first_err.get_or_insert(Failure { op, error });
             }
             if let Some(op) = name.strip_prefix("cache:")
                 && let Err(e) = ctx.control.index_cache(op).await
@@ -771,7 +870,7 @@ impl NodeRuntime {
             });
         }
         if let Err(e) = ctx.system.settle().await {
-            first_err.get_or_insert(e);
+            first_err.get_or_insert(e.into());
         }
         if !ctx.disk_cached.is_empty()
             && let Err(e) = ctx.keep_data_files().await
@@ -792,7 +891,7 @@ impl NodeRuntime {
         index: &GraphIndex<'_>,
         node: &fg_protocol::NodeSpec,
         consumer_in: &mut HashMap<String, Receiver>,
-        set: &mut JoinSet<Result<()>>,
+        set: &mut JoinSet<Result<(), Failure>>,
     ) -> LiveLogs {
         let mut logs = HashMap::new();
         for arg in stream::stream_args(node) {
@@ -817,7 +916,7 @@ impl NodeRuntime {
                 (true, true) => Kept::All,
             };
             logs.insert(arg.table.clone(), (log.clone(), kept));
-            set.spawn(async move {
+            set.spawn(blamed(blame(index, &node.id), async move {
                 let r = async {
                     while let Some(m) = rx.recv().await? {
                         // An edit of a row already in the log rewrites it, and a running
@@ -834,7 +933,7 @@ impl NodeRuntime {
                 .await;
                 log.close();
                 r
-            });
+            }));
         }
         logs
     }

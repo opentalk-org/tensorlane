@@ -69,7 +69,6 @@ impl SourceStage {
                 self.op.name
             ))),
         };
-        super::report_duplicate(&ctx, &self.op.name, &r).await?;
         ctx.call_finished(&self.node, r.is_ok());
         r
     }
@@ -208,7 +207,8 @@ impl SourceStage {
                         is_parent: false,
                     })
                     .collect();
-                let batch = rows_from_entries(&rows, &owners, &ctx.job_id, Some(&call_id))?;
+                let batch =
+                    rows_from_entries(&rows, &owners, &self.table, &ctx.job_id, Some(&call_id))?;
                 let batch = drop_key(batch)?;
                 let n = batch.num_rows() as u64;
                 produced += n;

@@ -290,7 +290,8 @@ finishing.
 **Waiting.** `p.run` returns the `Job` without waiting. `job.wait()` returns it once the job
 has ended; on a job that already ended it returns at once. `job.wait(timeout)` returns after
 at most `timeout` seconds, with the job still running if it has not ended; it never cancels
-the job.
+the job. A failed job has a row in `fg.errors` with the error that ended it, under the op it
+came from (`op` empty when no op caused it, as when its client's process exits).
 
 **Calls.** Each row of `fg.calls` is one call:
 - a per-row batch that computes: `rows_in` its rows, `rows_cached` its hits, `rows_out`

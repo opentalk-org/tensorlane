@@ -401,7 +401,13 @@ impl ExpandStage {
                     is_parent: true,
                 })
                 .collect();
-            Some(rows_from_entries(&entries, &owners, &ctx.job_id, None)?)
+            Some(rows_from_entries(
+                &entries,
+                &owners,
+                &self.table,
+                &ctx.job_id,
+                None,
+            )?)
         };
 
         // Cache entries for computed parents (a marker row for parents with no children).
