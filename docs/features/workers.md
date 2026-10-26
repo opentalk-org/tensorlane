@@ -76,7 +76,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | --- | --- | --- | --- |
 | `FG_LISTEN` | `fg server` | Bind address for clients and nodes | `0.0.0.0:7333` |
 | `FG_CATALOG` | `fg server`, `fg gc`, `fg sql` | Postgres URL of the catalog | SQLite in each project's store |
-| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`) | `~/.fieldgraph/server` |
+| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`), and the SQLite catalog and disk cache of each project whose store is not a local directory (`projects/<project>/`) | `~/.fieldgraph/server` |
 | `FG_CA` | client, `fg node` | The cluster CA (PEM file) | `~/.fieldgraph/ca.pem` |
 | `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker --connect fg://`: a node token) | `~/.fieldgraph/credentials` |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
