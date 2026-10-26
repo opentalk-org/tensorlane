@@ -2,6 +2,8 @@
 //! runtimes apply them directly in test mode; on a cluster they travel in commit logs and
 //! the coordinator applies them.
 
+use std::collections::HashMap;
+
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use fg_core::{Error, Result};
@@ -132,6 +134,63 @@ pub enum Rows {
     New,
 }
 
+/// Which commits of a commit log's build add rows: their Lance transactions carry the log's
+/// node and sequence number and the commit's place in the build (`group.commit`), so a
+/// second build of the log (its coordinator died in the middle of the first) skips the
+/// ones made already. Every other write is idempotent and runs again.
+pub struct Mark<'a> {
+    pub node: &'a str,
+    pub seq: u64,
+    /// The index of these writes among the log's commits of the table.
+    pub group: usize,
+    /// The places already committed, and the version each made (`built_marks`).
+    pub done: &'a HashMap<String, u64>,
+}
+
+const NODE: &str = "fg.node";
+const SEQ: &str = "fg.seq";
+const PLACE: &str = "fg.place";
+
+/// The places in the build of log `seq` of `node` that `table` holds already, with their
+/// versions. A node sends its next log only once its last one is built, so the walk back
+/// over the table's versions stops at a commit of an earlier log of the same node.
+pub async fn built_marks(
+    tables: &Tables,
+    table: &str,
+    node: &str,
+    seq: u64,
+) -> Result<HashMap<String, u64>> {
+    let mut done = HashMap::new();
+    tables
+        .properties_back(table, |version, props| {
+            if props.get(NODE).map(String::as_str) != Some(node) {
+                return true;
+            }
+            match props.get(SEQ).and_then(|s| s.parse::<u64>().ok()) {
+                Some(s) if s == seq => {
+                    if let Some(place) = props.get(PLACE) {
+                        done.insert(place.clone(), version);
+                    }
+                    true
+                }
+                Some(s) => s > seq,
+                None => true,
+            }
+        })
+        .await?;
+    Ok(done)
+}
+
+impl Mark<'_> {
+    fn properties(&self, place: &str) -> HashMap<String, String> {
+        HashMap::from([
+            (NODE.to_string(), self.node.to_string()),
+            (SEQ.to_string(), self.seq.to_string()),
+            (PLACE.to_string(), place.to_string()),
+        ])
+    }
+}
+
 /// Coalesce consecutive writes of one kind and schema into one Lance write each, in order.
 /// Cells of rows written earlier in the same writes join those rows before anything is
 /// written, so they cost no lookup.
@@ -140,6 +199,7 @@ pub async fn apply(
     table: &str,
     writes: Vec<Write>,
     rows_are: Rows,
+    mark: Option<&Mark<'_>>,
 ) -> Result<Applied> {
     let rows: u64 = writes.iter().map(Write::rows).sum();
     let mut columns: Option<Vec<String>> = Some(Vec::new());
@@ -165,9 +225,21 @@ pub async fn apply(
     }
     let groups = group(writes)?;
     let mut version = None;
-    for g in groups {
+    for (c, g) in groups.into_iter().enumerate() {
+        let place = mark.map(|m| format!("{}.{c}", m.group));
+        let marked = mark.zip(place.as_deref());
+        if let Some((m, place)) = marked
+            && matches!(g, Write::Prepared(_) | Write::Append(_))
+            && let Some(&v) = m.done.get(place)
+        {
+            version = Some(v);
+            continue;
+        }
         let v = match g {
-            Write::Prepared(p) => {
+            Write::Prepared(mut p) => {
+                if let Some((m, place)) = marked {
+                    p.set_properties(m.properties(place));
+                }
                 let v = tables.commit_prepared(table, *p).await?;
                 Box::pin(tables.maintain_id_index(table)).await?;
                 Some(v)
@@ -175,7 +247,8 @@ pub async fn apply(
             // Another commit to the table since this one read it: nothing was written, so
             // it commits again on the latest version (every write here is idempotent).
             g => loop {
-                match commit(tables, table, &g, rows_are).await {
+                let props = marked.map(|(m, place)| m.properties(place));
+                match commit(tables, table, &g, rows_are, props).await {
                     Err(e) if fg_tables::is_stale(&e) => continue,
                     r => break r?,
                 }
@@ -193,8 +266,17 @@ pub async fn apply(
 }
 
 /// Commit one write that is not prepared.
-async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Result<Option<u64>> {
+async fn commit(
+    tables: &Tables,
+    table: &str,
+    w: &Write,
+    rows_are: Rows,
+    properties: Option<HashMap<String, String>>,
+) -> Result<Option<u64>> {
     match w {
+        Write::Append(b) if let Some(p) = properties => {
+            tables.append_rows_with(table, vec![b.clone()], p).await
+        }
         Write::Upsert(b) if rows_are == Rows::New => {
             tables.append_rows(table, vec![b.clone()]).await
         }

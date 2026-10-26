@@ -250,12 +250,49 @@ impl Tables {
     /// Insert rows (system columns first), idempotent by `_id`: a row whose `_id` exists
     /// replaces it. Returns the new Lance version.
     pub async fn upsert_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, true).await
+        self.write_rows(table, batches, true, None).await
     }
 
     /// Append rows known to be new (no `_id` check). Returns the new Lance version.
     pub async fn append_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, false).await
+        self.write_rows(table, batches, false, None).await
+    }
+
+    /// [`Tables::append_rows`] with `properties` in the commit's transaction
+    /// ([`Tables::properties_back`] reads them).
+    pub async fn append_rows_with(
+        &self,
+        table: &str,
+        batches: Vec<RecordBatch>,
+        properties: HashMap<String, String>,
+    ) -> Result<Option<u64>> {
+        self.write_rows(table, batches, false, Some(Arc::new(properties)))
+            .await
+    }
+
+    /// The transaction properties of `table`'s versions, newest first, passed to `each`
+    /// until it returns `false` or the versions end (the first, or one GC removed).
+    pub async fn properties_back(
+        &self,
+        table: &str,
+        mut each: impl FnMut(u64, &HashMap<String, String>) -> bool,
+    ) -> Result<()> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        let none = HashMap::new();
+        for v in (1..=ds.version().version).rev() {
+            let Ok(tx) = ds.read_transaction_by_version(v).await else {
+                return Ok(());
+            };
+            let props = tx
+                .as_ref()
+                .and_then(|t| t.transaction_properties.as_deref());
+            if !each(v, props.unwrap_or(&none)) {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     async fn write_rows(
@@ -263,6 +300,7 @@ impl Tables {
         table: &str,
         batches: Vec<RecordBatch>,
         merge: bool,
+        properties: Option<Arc<HashMap<String, String>>>,
     ) -> Result<Option<u64>> {
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         if batches.is_empty() {
@@ -288,6 +326,7 @@ impl Tables {
                 let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
                 let params = WriteParams {
                     mode: WriteMode::Create,
+                    transaction_properties: properties.clone(),
                     ..self.create_params().await?
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
@@ -298,7 +337,7 @@ impl Tables {
                     // Another process (a node runtime) created it first: write into it.
                     Err(e) if e.to_string().contains("already exists") => {
                         drop(_guard);
-                        Box::pin(self.write_rows(table, batches, merge)).await
+                        Box::pin(self.write_rows(table, batches, merge, properties)).await
                     }
                     Err(e) => Err(lerr(e)),
                 }
@@ -306,9 +345,11 @@ impl Tables {
             Some(mut ds) if !merge => {
                 let batch = Self::aligned_to(&mut ds, &batches).await?;
                 let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
-                ds.append(reader, Some(write_params()))
-                    .await
-                    .map_err(lerr)?;
+                let params = WriteParams {
+                    transaction_properties: properties,
+                    ..write_params()
+                };
+                ds.append(reader, Some(params)).await.map_err(lerr)?;
                 let version = ds.version().version;
                 // An op cache is probed by key, never by `_id`.
                 if !table.starts_with("cache:") {
@@ -1153,6 +1194,11 @@ impl Prepared {
 
     pub fn cells(&self) -> Option<&[String]> {
         self.cells.as_deref()
+    }
+
+    /// Properties for the commit's transaction ([`Tables::properties_back`] reads them).
+    pub fn set_properties(&mut self, properties: HashMap<String, String>) {
+        self.tx.transaction_properties = Some(Arc::new(properties));
     }
 
     /// The row count and cell columns as a JSON line, then the transaction's protobuf.

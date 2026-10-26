@@ -224,9 +224,15 @@ project opens:
   those cells.
 - A build that fails is final: the log is sealed with every entry refused (its node's
   commits failed), and no later open builds it again.
-- Not covered: a coordinator that dies during a build. The log is not sealed, so the node's
-  retry or the next open builds it again, and the op cache and `fg.*` rows of the tables
-  built before the crash are appended twice.
+- A coordinator that dies during a build leaves the log unsealed, so the next open builds
+  it again, writing each row once:
+  - Every Lance commit of a build that adds rows (op cache and `fg.*` appends, prepared
+    writes) carries the log's node, its sequence number and the commit's place in the
+    build in its transaction properties.
+  - The second build reads those properties of each table's versions, newest first, back
+    to a commit of the node's previous log, and skips the commits it finds.
+  - A skipped project table commit is recorded in the catalog when the catalog lacks it.
+  - Every other write (upserts, cells, deletes, views) runs again: each is idempotent.
 
 ## Generator calls across machines
 

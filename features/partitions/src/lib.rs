@@ -8,4 +8,4 @@ mod write;
 pub use log::{
     Built, LOG_DIR, LogEntry, LogFooter, read_entries, read_footer, seal_log, write_log,
 };
-pub use write::{Applied, Rows, Write, apply, batch_bytes, prepare};
+pub use write::{Applied, Mark, Rows, Write, apply, batch_bytes, built_marks, prepare};
