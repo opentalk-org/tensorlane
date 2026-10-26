@@ -37,6 +37,10 @@ const WRITTEN: &str = "written";
 const HASH_INDEX: &str = "hash_idx";
 /// Lance's field metadata for a blob column: values stored apart, read by byte range.
 const BLOB_ENCODING: &str = "lance-encoding:blob";
+/// Blobs at most this size are written inline in the pack's data file. 0: every blob goes
+/// to the pack's `.blob` file, so a hash lookup, which reads the data file's footer (its
+/// last 64 KB on an object store), never reads payload bytes.
+const BLOB_INLINE: (&str, &str) = ("lance-encoding:blob-inline-size-threshold", "0");
 /// Hashes per `IN (...)` lookup.
 const LOOKUP: usize = 1000;
 /// Bytes of small blobs per write batch.
@@ -679,7 +683,10 @@ async fn pack_bytes(ds: &Dataset) -> lance::Result<HashMap<u32, u64>> {
 }
 
 fn schema() -> SchemaRef {
-    let blob = HashMap::from([(BLOB_ENCODING.to_string(), "true".to_string())]);
+    let blob = HashMap::from([
+        (BLOB_ENCODING.to_string(), "true".to_string()),
+        (BLOB_INLINE.0.to_string(), BLOB_INLINE.1.to_string()),
+    ]);
     Arc::new(Schema::new(vec![
         Field::new(HASH, DataType::FixedSizeBinary(32), false),
         Field::new(BYTES, DataType::LargeBinary, false).with_metadata(blob),
@@ -792,6 +799,28 @@ mod tests {
         for (i, h) in hashes.iter().enumerate() {
             assert_eq!(other.blobs().read(h).await.unwrap(), vec![i as u8; 3000]);
         }
+    }
+
+    #[tokio::test]
+    async fn a_pack_data_file_holds_no_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "cache").await;
+        let payload: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let h = s.blobs().put_bytes(payload.clone()).await.unwrap();
+        let data = Path::new(s.blobs().uri()).join("data");
+        let lance_files: Vec<PathBuf> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "lance"))
+            .collect();
+        assert_eq!(lance_files.len(), 1);
+        let file = std::fs::read(&lance_files[0]).unwrap();
+        assert!(
+            !file.windows(64).any(|w| w == &payload[1000..1064]),
+            "the payload is in the pack's .blob file, not its data file"
+        );
+        let other = store(dir.path(), "cache-b").await;
+        assert_eq!(other.blobs().read(&h).await.unwrap(), payload);
     }
 
     #[tokio::test]

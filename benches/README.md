@@ -382,8 +382,8 @@ each; other worktrees' builds shared the machine. Before: one file per blob,
 What the numbers show:
 - On a local dir, "before" stores a blob as a hard link and reads it in place, so it
   copies nothing. "After" copies every byte into a Lance data file and reads it back by
-  hash lookup plus a ranged read. Object-store figures (one PUT per blob before, one per
-  commit after) are not measured.
+  hash lookup plus a ranged read. Object-store figures (one PUT per blob before, two per
+  commit after: the data file and its `.blob` file) are not measured.
 - A durable put of a single blob is one Lance commit: 8.6 ms each at 1 000 blobs, and it
   grows with the number of packs: 10 000 one-blob packs took 2 321 s, about 0.4 s each at
   the end (measured before unindexed packs got a delta index every 32 packs; the 1 000-put
@@ -392,7 +392,9 @@ What the numbers show:
 - The read row opens a fresh `Store` per read: it measures opening `blobs.lance`, the hash
   lookup and the ranged read. The 49 ms maximum is a dataset open, not a warm node's read.
 - Since these figures, a settle reads each file once, straight into the Arrow value
-  buffer (one copy fewer); the table is not re-measured.
+  buffer (one copy fewer), and no blob is written inline: every payload goes to the pack's
+  `.blob` file, so a hash lookup reading a data file reads no payload bytes. The table is
+  not re-measured.
 
 `FG_BENCH_PHASES=packs FG_BENCH_PACKS=1000 cargo bench --profile dev -p fg-benches --bench
 blobs` (dev build, one run, other builds on the machine): the median cost of committing

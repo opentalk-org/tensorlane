@@ -880,7 +880,8 @@ changes only how v1 is laid out across machines, never what a user sees.
       too, so a later job on that node reads them without fetching them back.
     - A later job still asks the store whether a blob hash is stored: those lookups read
       `blobs.lance` index and data pages, at most 128 KB per job whatever the data size.
-      It reads 0 bytes of table, cache and blob payloads.
+      A pack's data file holds hashes and blob addresses only, and every payload sits in
+      the pack's `.blob` file, so the job reads 0 bytes of table, cache and blob payloads.
     - Everything else passes through: a blob a node writes waits on local disk for its
       upload and goes once no job of the project runs there.
     - `store=False` outputs are never committed, so never cached.
@@ -965,7 +966,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   stale ones, and readers find logs only through the coordinator.
 - **Blob packs.** All blobs live in one Lance dataset, `store/blobs.lance`. Each commit
   of a node writes the blobs it references as one fragment (one pack), so 10 000 files of
-  one commit are one object, not 10 000. A hash the store already holds is skipped.
+  one commit are two objects (the data file and one `.blob` file), not 10 000. A hash the
+  store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
   other listed steps (1→N ops, streaming calls, views) on the home node, each lease pushes its rows
@@ -1033,7 +1035,8 @@ frozen and versioned like the API:
   Internal columns (cache keys) are named `__fg_*` and are ignored by readers.
 - Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
   of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,
-  indexed), `bytes` (`large_binary` with Lance blob encoding) and `written`. A reader finds
+  indexed), `bytes` (`large_binary` with Lance blob encoding, no blob inline: the payloads
+  are in the pack's `.blob` file) and `written`. A reader finds
   the row by hash and reads that blob's byte range alone:
 
   ```python

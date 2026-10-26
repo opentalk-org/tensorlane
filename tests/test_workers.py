@@ -1273,12 +1273,15 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
         tuned = fg.op(m.finetune)(t.latents, weights=weights)
         job = p.run(tuned).wait(120)
         assert job.status == "succeeded", job._error
+        after = len(proxy.reads)
         assert p.get(tuned) == 40 * 4096 + 256 * 4096
         assert proxy.data_bytes(before) == 0, "\n".join(f"{n} {p}" for p, n in proxy.reads[before:] if n)
         # The weights and the client's code bundle come from the disk cache: of blobs.lance
-        # only the hash lookups' few KB are read.
-        blobs = [n for path, n in proxy.reads[before:] if "/blobs.lance/data/" in path]
-        assert max(blobs, default=0) < 16 << 10 and sum(blobs) < 64 << 10, blobs
+        # only the hash lookups' few KB are read, never the `.blob` files holding payloads.
+        blobs = [(path, n) for path, n in proxy.reads[before:after] if "/blobs.lance/data/" in path]
+        sizes = [n for _, n in blobs]
+        assert max(sizes, default=0) < 16 << 10 and sum(sizes) < 64 << 10, blobs
+        assert [p for p, _ in blobs if p.endswith(".blob")] == [], blobs
         fetched = [ln for ln in node.lines[lines:] if "blob from the object store" in ln]
         assert fetched == [], fetched
     finally:
