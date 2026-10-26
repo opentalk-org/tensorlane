@@ -235,7 +235,8 @@ store/
 │                               (_id, _pos, _job, _parent, _call, _cursor)
 ├── blobs.lance                 content-addressed blobs: one pack (fragment) per commit
 ├── cache/                      internal: cache entries, probed by key index
-├── system/                     internal: fg.calls, fg.logs, fg.errors (Lance)
+├── system/                     internal: fg.calls, fg.logs, fg.errors, fg.tracebacks
+│                               (Lance)
 └── logs/, _running/            internal: per-machine commit logs, test-mode job locks
 catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases
 ```

@@ -1089,7 +1089,8 @@ frozen and versioned like the API:
   `versions`. A change within a contract version is additive; any other change bumps
   `contract`.
 - Everything else under `store` is internal and may change without a contract bump:
-  `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`), `logs/`
+  `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`, and `fg.tracebacks`: each
+  distinct traceback of `fg.errors` once), `logs/`
   (per-machine commit logs), `_running/` and, in test mode, `_catalog.sqlite`.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
   compacted versions.
