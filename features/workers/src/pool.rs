@@ -767,6 +767,29 @@ impl WorkerPool for JobPool {
         self.0.job.code(&self.0.node, op)
     }
 
+    /// Only where a worker of `op` is placed: a batch sent to another machine has its blobs
+    /// fetched there.
+    fn fetch_blobs<'a>(
+        &'a self,
+        op: &'a str,
+        _blobs: &'a fg_store::BlobStore,
+        hashes: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            let names = self.0.job.workers_of(op);
+            let here = self
+                .0
+                .job
+                .placement()
+                .iter()
+                .any(|p| p.node == self.0.node.id && names.contains(&p.worker));
+            if !here {
+                return Ok(());
+            }
+            self.0.node.fetch_blobs(&self.0.job.project, hashes).await
+        })
+    }
+
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>> {
         let this = self.0.clone();
         Box::pin(async move {

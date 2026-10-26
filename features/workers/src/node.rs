@@ -1871,12 +1871,18 @@ impl NodeHost {
     }
 
     async fn fetch_for_worker(&self, proc: &Proc, hash: &str) -> Result<String> {
-        let pn = self.project_of(&proc.project).await?;
+        self.fetch_blob(&proc.project, hash).await
+    }
+
+    /// A local path holding blob `hash` of `project`: this machine's disk cache, filled from
+    /// a peer that announced the blob, else from the object store.
+    pub(crate) async fn fetch_blob(&self, project: &str, hash: &str) -> Result<String> {
+        let pn = self.project_of(project).await?;
         let blobs = pn.store.blobs();
         if let Some(p) = blobs.cached(hash) {
             return Ok(p.display().to_string());
         }
-        for (node, addr) in self.announcer_addrs(&proc.project) {
+        for (node, addr) in self.announcer_addrs(project) {
             let fetched = async {
                 let peer = self.peer(&node, &addr).await?;
                 let reply = peer
@@ -1911,6 +1917,38 @@ impl NodeHost {
             .entry(project.to_string())
             .or_default()
             .insert(host.to_string());
+    }
+
+    /// Put the blobs `hashes` of `project` in this machine's disk cache, all at once, from
+    /// the peers that announced them first, as a worker's own fetches go.
+    pub(crate) async fn fetch_blobs(&self, project: &str, hashes: &[String]) -> Result<()> {
+        let announced = self
+            .announcers
+            .lock()
+            .unwrap()
+            .get(project)
+            .is_some_and(|h| !h.is_empty());
+        if announced {
+            use futures::{StreamExt, TryStreamExt};
+            futures::stream::iter(hashes.iter().cloned())
+                .map(|h| async move { self.fetch_blob(project, &h).await })
+                .buffer_unordered(fg_store::BLOB_READS)
+                .try_collect::<Vec<_>>()
+                .await?;
+            return Ok(());
+        }
+        let pn = self.project_of(project).await?;
+        let blobs = pn.store.blobs();
+        let missing: Vec<String> = hashes
+            .iter()
+            .filter(|h| blobs.cached(h).is_none())
+            .cloned()
+            .collect();
+        blobs.fetch_many(&missing).await?;
+        for hash in &missing {
+            tracing::info!(%hash, "blob from the object store");
+        }
+        Ok(())
     }
 
     /// Nodes that sent or answered this node's batches of `project` (by host), with their
@@ -2428,6 +2466,14 @@ impl NodeHost {
                 let mut f = frame;
                 if let Message::Batch { seq, .. } = &mut f.message {
                     *seq = proc.connected().map(|p| p.seq()).unwrap_or(0);
+                }
+                if let Some(body) = &f.body {
+                    let mut keys = Vec::new();
+                    fg_store::batch_blobs(body, &mut keys);
+                    let hashes: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
+                    if let Err(e) = self.fetch_blobs(&proc.project, &hashes).await {
+                        tracing::debug!("fetching blobs ahead of {op}: {e}");
+                    }
                 }
                 let local_seq = f.message.request_seq().unwrap_or(0);
                 let relayed = Relayed {

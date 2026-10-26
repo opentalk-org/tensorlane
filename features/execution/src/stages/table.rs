@@ -1133,14 +1133,13 @@ impl TableStage {
                         .await?
                 }
                 None => {
-                    // The blobs the worker opens, all at once: a read per row in the worker
-                    // would wait one store round trip after another.
                     let fetch = Instant::now();
                     let mut blobs = Vec::new();
                     fg_store::batch_blobs(&req_input, &mut blobs);
                     if !blobs.is_empty() {
                         let hashes: Vec<String> = blobs.iter().map(|k| k.to_hex()).collect();
-                        if let Err(e) = ctx.tables.store().blobs().fetch_many(&hashes).await {
+                        let store = ctx.tables.store().blobs();
+                        if let Err(e) = ctx.workers.fetch_blobs(&c.op.name, &store, &hashes).await {
                             tracing::debug!("fetching blobs ahead of {}: {e}", c.op.name);
                         }
                     }

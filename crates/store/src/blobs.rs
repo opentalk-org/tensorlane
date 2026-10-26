@@ -49,8 +49,8 @@ const BATCH_BYTES: usize = 8 << 20;
 const UNINDEXED_ROWS: u64 = 10_000;
 /// Unindexed packs that make a commit index them as a delta.
 const UNINDEXED_PACKS: u64 = 32;
-/// Ranged blob reads in flight per process (`fetch_many`).
-const READS: usize = 64;
+/// Blob reads in flight per process (`fetch_many`) or per batch's fetch.
+pub const BLOB_READS: usize = 64;
 
 /// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
 /// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes only that blob's
@@ -76,8 +76,10 @@ pub struct BlobStore {
     lance: Arc<LanceSession>,
     /// Blobs named by outputs of `disk_cache=True` ops: kept when cached (until `release`).
     keep: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Ranged reads of `fetch_many` in flight, `READS` at most.
+    /// Ranged reads of `fetch_many` in flight, `BLOB_READS` at most.
     reads: Arc<tokio::sync::Semaphore>,
+    /// The hash index update of the last pack, which runs after its commit.
+    indexing: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
 #[derive(Default)]
@@ -104,7 +106,8 @@ impl BlobStore {
             disk,
             lance,
             keep: Default::default(),
-            reads: Arc::new(tokio::sync::Semaphore::new(READS)),
+            reads: Arc::new(tokio::sync::Semaphore::new(BLOB_READS)),
+            indexing: Default::default(),
         }
     }
 
@@ -290,7 +293,7 @@ impl BlobStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros() as i64);
         let mut exists = self.open(false).await?.is_some();
-        let mut ds = loop {
+        let ds = loop {
             let schema = schema();
             let batches = Batches {
                 schema: schema.clone(),
@@ -323,11 +326,28 @@ impl BlobStore {
                 Err(e) => return Err(Error::storage(e)),
             }
         };
-        // The blobs are durable: a failed index update only slows later lookups.
-        if let Err(e) = self.index(&mut ds).await {
-            tracing::warn!("blob store hash index: {e}");
+        *self.dataset.lock().await = Some(Arc::new(ds.clone()));
+        // The blobs are durable: the commit naming them goes on while the index is updated,
+        // and a failed update only slows later lookups. One runs at a time; the next pack's
+        // takes the packs a running one leaves out.
+        let mut indexing = self.indexing.lock().unwrap();
+        if indexing.as_ref().is_none_or(|h| h.is_finished()) {
+            let this = self.clone();
+            *indexing = Some(tokio::spawn(async move {
+                let mut ds = ds;
+                if let Err(e) = this.index(&mut ds).await {
+                    tracing::warn!("blob store hash index: {e}");
+                    return;
+                }
+                let mut slot = this.dataset.lock().await;
+                if slot
+                    .as_ref()
+                    .is_none_or(|d| d.version().version < ds.version().version)
+                {
+                    *slot = Some(Arc::new(ds));
+                }
+            }));
         }
-        *self.dataset.lock().await = Some(Arc::new(ds));
         Ok(())
     }
 
@@ -496,7 +516,7 @@ impl BlobStore {
     }
 
     /// Bring blobs into this process's disk cache ahead of their readers: one lookup for
-    /// all the uncached ones, then their ranged reads, `READS` in flight per process. A
+    /// all the uncached ones, then their ranged reads, `BLOB_READS` in flight per process. A
     /// blob not found or not read here is left to `path`, which fetches it or fails.
     pub async fn fetch_many(&self, hashes: &[String]) -> Result<()> {
         let mut want: Vec<String> = hashes
@@ -531,7 +551,7 @@ impl BlobStore {
                 let p = self.cache_bytes(&hash, &bytes).await?;
                 self.disk.evict_but(Some(&p))
             })
-            .buffer_unordered(READS)
+            .buffer_unordered(BLOB_READS)
             .try_collect::<()>()
             .await
     }

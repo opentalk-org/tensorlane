@@ -171,6 +171,16 @@ pub trait WorkerPool: Send + Sync {
     fn code_version(&self, _op: &str) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Put the blobs `hashes` that a batch of `op` opens in the disk cache, all at once: its
+    /// worker opening them one by one would wait one store round trip after another.
+    fn fetch_blobs<'a>(
+        &'a self,
+        _op: &'a str,
+        blobs: &'a fg_store::BlobStore,
+        hashes: &'a [String],
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(blobs.fetch_many(hashes))
+    }
     /// GPU handles (`fg_protocol::HANDLES` columns) no reader will open, sent back to the
     /// worker process that exported them, which releases them. Only process workers export.
     fn discard(&self, producer: &str, handles: arrow::array::ArrayRef) -> BoxFuture<'_, ()> {
