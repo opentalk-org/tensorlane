@@ -1085,16 +1085,17 @@ sometimes running beside them. The last column counts requests at RTT 0.
   GETs.
 - Runs of both builds sometimes stall 30 s: a request to moto hangs until the client's
   timeout, then retries. The medians of D at RTT 20 and 100 before include such stalls. E at
-  RTT 50 and 100 is a rerun of 3 runs per build with no other job running, because 2 of
-  the 3 first after-runs stalled.
+  RTT 50 and 100 is a rerun of 3 runs per build, because 2 of the 3 first after-runs
+  stalled; a 1M-row yield job ran beside the first half of the rerun.
 - Plot: `latency_after.png` was drawn from these CSVs and is not committed.
 
 **Memory and store size of 10M yields** (one streaming call yielding 10M records of
-`id`, `step`, `time`, `value` into one table, test mode, 200 ms commits, load 2–4):
+`id`, `step`, `time`, `value` into one table, test mode, 200 ms commits, load 2–4, other
+benches running beside most runs):
 
 | Build | Rows | Wall | Peak RSS |
 | --- | --- | --- | --- |
-| before (`5726995`) | 1M | stopped: 76 data files in its first 120 s (after: 591) | |
+| before (`5726995`, a session per open) | 1M | 308 s | 819 MB |
 | after, session caches of 512 + 256 MB | 1M | 286 s | 718 MB |
 | after, session caches of 512 + 256 MB | about 5M | stopped at 1 400 s | 1 518 MB |
 | after, 64 + 64 MB | 1M | 237 s | 619 MB |
@@ -1104,8 +1105,9 @@ sometimes running beside them. The last column counts requests at RTT 0.
   1 068 at the end. Each commit's manifest lists every fragment, and the job's 13 253
   fragments are never compacted during it. Not investigated further.
 - Store of the 1M run, 237 MB: data 52 MB (52 B/row), `_versions` 92 MB (1 354
-  manifests, the last 134 KB), `_indices` 92 MB, `_transactions` 0.3 MB. The 10M run's
-  store was 14 GB. Old versions are kept until `fg gc`, so:
+  manifests, the last 134 KB), `_indices` 92 MB, `_transactions` 0.3 MB. Before, the same
+  job wrote data 53 MB, `_versions` 93 MB and `_indices` 73 MB. The 10M run's store was 14
+  GB. Old versions are kept until `fg gc`, so:
   - manifests grow with the square of the commits, about 114 B per fragment per version
     (an estimated 10 GB of the 14);
   - the `_id` BTREE is written about 5 times over (75 MB for 14 MB live): a full fold
