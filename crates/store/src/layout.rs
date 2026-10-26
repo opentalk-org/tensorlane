@@ -11,6 +11,8 @@ use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
 pub const CONTRACT_VERSION: u32 = 3;
+/// Lance file format of every dataset Fieldgraph creates, named in `store/_fieldgraph.json`.
+pub const LANCE_FORMAT: &str = "2.2";
 
 /// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
 const DISK_CACHE: u64 = 64 << 30;
@@ -325,7 +327,7 @@ impl Store {
         }
         let body = serde_json::json!({
             "contract": CONTRACT_VERSION,
-            "lance_format": "2.1",
+            "lance_format": LANCE_FORMAT,
             "tables": "tables/<table>.lance",
             "blobs": {
                 "dataset": "blobs.lance",

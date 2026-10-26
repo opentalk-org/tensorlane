@@ -1579,6 +1579,11 @@ async fn step_to_latest(mut ds: Dataset) -> Option<Dataset> {
 
 fn write_params() -> WriteParams {
     WriteParams {
+        data_storage_version: Some(
+            fg_store::LANCE_FORMAT
+                .parse()
+                .expect("LANCE_FORMAT is a Lance file version"),
+        ),
         max_rows_per_file: FRAGMENT_ROWS,
         max_rows_per_group: FRAGMENT_ROWS.min(WriteParams::default().max_rows_per_group),
         ..Default::default()

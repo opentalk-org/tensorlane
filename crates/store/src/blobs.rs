@@ -243,6 +243,11 @@ impl BlobStore {
                 max_bytes_per_file: usize::MAX,
                 store_params: self.store_params().await?,
                 session: Some(self.lance.session()),
+                data_storage_version: Some(
+                    crate::LANCE_FORMAT
+                        .parse()
+                        .expect("LANCE_FORMAT is a Lance file version"),
+                ),
                 ..Default::default()
             };
             let reader = RecordBatchIterator::new(batches, schema);

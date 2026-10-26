@@ -319,6 +319,7 @@ def test_reading_contract(p):
     assert [cursor.field(n).type for n in ("version", "pass", "offset")] == [pa.int64()] * 3
     contract = json.loads((store / "_fieldgraph.json").read_text())
     assert contract["contract"] == 3
+    assert contract["lance_format"] == ds.data_storage_version == "2.2"
     described = contract["system_columns"]
     assert described["_pos"] == "list<int64>"
     assert described["_cursor"] == (
