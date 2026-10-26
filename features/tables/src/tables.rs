@@ -89,8 +89,8 @@ pub struct Tables {
     others: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
-    /// The latest version of each table opened so far, with the GC marker read before it
-    /// was found (`latest`).
+    /// The latest version of each table opened or committed so far, with the GC marker of a
+    /// local store read before it was found (`latest`).
     opened: Mutex<HashMap<String, (Dataset, String)>>,
     /// The `index=` columns of each table a job of this process defined (`set_index`).
     pub(crate) index_columns: Mutex<HashMap<String, Vec<String>>>,
@@ -407,36 +407,56 @@ impl Tables {
             .clone()
     }
 
-    /// The latest version, or `None` if the table has never been written.
-    /// The latest version of `table`. In a local directory finding it lists every version,
-    /// so a table opened before steps from the version it had then: one probe for a newer
-    /// manifest, and one manifest read per version committed since. Versions above it are
-    /// contiguous unless GC removed some since, which changes the store's GC marker first
-    /// (`removing_versions`); then the versions are listed.
+    /// The latest version of `table`, or `None` if it has never been written. A table opened
+    /// or committed before steps from the version it had then. On an object store that is
+    /// one listing of its versions, and the manifest is read only when another process
+    /// committed since. In a local directory listing reads every version, so it probes for a
+    /// newer manifest instead, and reads one manifest per version committed since. Versions
+    /// above it are contiguous unless GC removed some since, which changes the store's GC
+    /// marker first (`removing_versions`); then the versions are listed.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
-        let Some(dir) = self.with_store(table, |s| s.local_dir().map(Path::to_path_buf))? else {
-            return self.open_latest(table).await;
-        };
-        let dir = dir.as_path();
+        let dir = self.with_store(table, |s| s.local_dir().map(Path::to_path_buf))?;
         let opened = self.opened.lock().unwrap().get(table).cloned();
-        if let Some((ds, marker)) = opened
-            && let Some(ds) = step_to_latest(ds).await
-            && gc_marker(dir) == marker
-        {
-            self.opened
-                .lock()
-                .unwrap()
-                .insert(table.to_string(), (ds.clone(), marker));
-            return Ok(Some(ds));
+        if let Some((mut ds, marker)) = opened {
+            let fresh = match dir.as_deref() {
+                Some(dir) => step_to_latest(ds).await.filter(|_| gc_marker(dir) == marker),
+                None => ds.checkout_latest().await.is_ok().then_some(ds),
+            };
+            if let Some(ds) = fresh {
+                self.hold(table, &ds, marker);
+                return Ok(Some(ds));
+            }
         }
-        let marker = gc_marker(dir);
+        let marker = dir.as_deref().map(gc_marker).unwrap_or_default();
         let ds = self.open_latest(table).await?;
-        let mut opened = self.opened.lock().unwrap();
         match &ds {
-            Some(ds) => opened.insert(table.to_string(), (ds.clone(), marker)),
-            None => opened.remove(table),
-        };
+            Some(ds) => self.hold(table, ds, marker),
+            None => {
+                self.opened.lock().unwrap().remove(table);
+            }
+        }
         Ok(ds)
+    }
+
+    /// Keep `ds` as the latest version of `table` known here, unless a later one is.
+    fn hold(&self, table: &str, ds: &Dataset, marker: String) {
+        let mut opened = self.opened.lock().unwrap();
+        if opened
+            .get(table)
+            .is_none_or(|(held, _)| held.version().version <= ds.version().version)
+        {
+            opened.insert(table.to_string(), (ds.clone(), marker));
+        }
+    }
+
+    /// [`Tables::hold`] for a version this process just committed.
+    pub(crate) fn committed(&self, table: &str, ds: &Dataset) {
+        let marker = self
+            .with_store(table, |s| s.local_dir().map(gc_marker))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.hold(table, ds, marker);
     }
 
     /// Change the store's GC marker: called before versions of a table are removed, so no
@@ -669,8 +689,9 @@ impl Tables {
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
                     Ok(ds) => {
-                        Box::pin(self.maintain_indexes(table)).await?;
-                        Ok(Some(ds.version().version))
+                        let version = ds.version().version;
+                        Box::pin(self.maintain_indexes_at(table, ds)).await?;
+                        Ok(Some(version))
                     }
                     // Another process (a node runtime) created it first: write into it.
                     Err(e) if e.to_string().contains("already exists") => {
@@ -701,8 +722,9 @@ impl Tables {
             }
             Some(mut ds) => {
                 let batch = Self::aligned_to(&mut ds, &batches).await?;
-                let version = Box::pin(self.merge_rows(table, ds, batch)).await?;
-                Box::pin(self.maintain_indexes(table)).await?;
+                let ds = Box::pin(self.merge_rows(table, ds, batch)).await?;
+                let version = ds.version().version;
+                Box::pin(self.maintain_indexes_at(table, ds)).await?;
                 Ok(Some(version))
             }
         }
@@ -901,13 +923,14 @@ impl Tables {
             None => return Err(Error::NotFound(format!("table {table}"))),
         };
         let ds = ds.execute(prepared.tx).await.map_err(lerr)?;
+        self.committed(table, &ds);
         Ok(ds.version().version)
     }
 
     /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Which
     /// is which comes from one probe of the `_id` index per commit; Lance's merge would
     /// build a hash table of the whole table's ids instead.
-    async fn merge_rows(&self, table: &str, mut ds: Dataset, batch: RecordBatch) -> Result<u64> {
+    async fn merge_rows(&self, table: &str, mut ds: Dataset, batch: RecordBatch) -> Result<Dataset> {
         let batch = dedupe_rows(table, &batch)?;
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
@@ -931,7 +954,7 @@ impl Tables {
         )
         .await
         .map_err(lerr)?;
-        Ok(ds.version().version)
+        Ok(ds)
     }
 
     /// Rewrite `table`'s small fragments into large ones, so its manifest, which every
@@ -1928,9 +1951,9 @@ async fn existing_rows(ds: &Dataset, batch: &RecordBatch) -> Result<HashMap<Stri
 }
 
 /// Row addresses of the rows of `ds` whose `_id` is in `ids`. Fragments the `_id` index
-/// covers are searched through the index itself: an `IN` filter of a whole commit's ids
-/// costs more in expression planning than the lookup. Fragments appended since the index
-/// was last folded, or all of a table too small to be indexed, are scanned.
+/// covers are searched through its segments: an `IN` filter of a whole commit's ids costs
+/// more in expression planning than the lookup. Fragments appended since the index was
+/// last folded, or all of a table too small to be indexed, are scanned.
 async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>> {
     use lance::index::scalar::open_scalar_index;
     use lance_index::metrics::NoOpMetricsCollector;
@@ -1942,32 +1965,41 @@ async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>
         return Ok(out);
     }
     let indices = ds.load_indices().await.map_err(lerr)?;
-    let index = indices.iter().find(|i| i.name == ID_INDEX);
-    let covered = index
-        .and_then(|i| i.fragment_bitmap.clone())
+    let segments: Vec<_> = indices.iter().filter(|i| i.name == ID_INDEX).collect();
+    let mut covered = segments
+        .iter()
+        .find_map(|s| s.fragment_bitmap.clone())
         .unwrap_or_default();
+    for b in segments.iter().filter_map(|s| s.fragment_bitmap.as_ref()) {
+        covered |= b;
+    }
     let fragments = ds.get_fragments();
     let unindexed: Vec<_> = fragments
         .iter()
         .filter(|f| !covered.contains(f.id() as u32))
         .map(|f| f.metadata().clone())
         .collect();
-    if let Some(meta) = index {
-        let idx = open_scalar_index(ds, "_id", meta, &NoOpMetricsCollector)
-            .await
-            .map_err(lerr)?;
+    if !segments.is_empty() {
         let query = SargableQuery::IsIn(
             want.iter()
                 .map(|s| ScalarValue::Utf8(Some(s.to_string())))
                 .collect(),
         );
-        let found = match idx
-            .search(&query, &NoOpMetricsCollector)
-            .await
-            .map_err(lerr)?
-        {
-            SearchResult::Exact(s) | SearchResult::AtMost(s) | SearchResult::AtLeast(s) => s,
-        };
+        let mut found = Vec::new();
+        for meta in &segments {
+            let idx = open_scalar_index(ds, "_id", meta, &NoOpMetricsCollector)
+                .await
+                .map_err(lerr)?;
+            match idx
+                .search(&query, &NoOpMetricsCollector)
+                .await
+                .map_err(lerr)?
+            {
+                SearchResult::Exact(s) | SearchResult::AtMost(s) | SearchResult::AtLeast(s) => {
+                    found.extend(s.true_rows().into_addr_iter())
+                }
+            }
+        }
         // The index may still list rows deleted since it was built.
         let mut deleted = HashMap::new();
         for f in &fragments {
@@ -1976,8 +2008,7 @@ async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>
             }
         }
         let addrs: Vec<u64> = found
-            .true_rows()
-            .into_addr_iter()
+            .into_iter()
             .filter(|a| match deleted.get(&(a >> 32)) {
                 Some(Some(dv)) => !dv.contains(*a as u32),
                 Some(None) => true,

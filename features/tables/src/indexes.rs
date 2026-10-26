@@ -26,6 +26,11 @@ use crate::tables::{FRAGMENT_ROWS, Tables, is_commit_conflict, lerr};
 pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
 pub(crate) const ID_INDEX_MIN_ROWS: u64 = 50_000;
+/// Fragments a BTREE leaves unindexed before they get a delta segment: each commit scans
+/// those (a lookup of its `_id`s), so a commit reads a bounded number of files.
+const UNINDEXED_FRAGMENTS: usize = 8;
+/// Delta segments a BTREE keeps before they are merged into one.
+const DELTAS: usize = 16;
 /// Names of the BTREE over an `index=` column and of the zone map over any other column.
 const BTREE_PREFIX: &str = "__fg_btree_";
 const ZONE_PREFIX: &str = "__fg_zone_";
@@ -176,6 +181,7 @@ impl Tables {
 
     /// [`Tables::maintain_indexes`] on `ds`, a version of `table` just committed.
     pub(crate) async fn maintain_indexes_at(&self, table: &str, ds: Dataset) -> Result<()> {
+        self.committed(table, &ds);
         match self.maintain_indexes_now(table, ds).await {
             // Another process maintained them first.
             Err(e) if is_commit_conflict(&e) => Ok(()),
@@ -204,15 +210,18 @@ impl Tables {
         let rows = |f: &Fragment| f.physical_rows.unwrap_or(0) as u64;
         let total: u64 = ds.fragments().iter().map(rows).sum();
         let mut create = Vec::new();
-        let mut fold = Vec::new();
+        // Indexes to fold, by the segments each fold merges (`OptimizeOptions`).
+        let mut fold: HashMap<Option<usize>, Vec<String>> = HashMap::new();
         for w in &wanted {
             let Some(segs) = segments.get(w.name.as_str()) else {
-                let min = match w.kind {
-                    Kind::Zone => ZONE_ROWS,
-                    Kind::BTree if w.name == ID_INDEX => ID_INDEX_MIN_ROWS,
-                    Kind::BTree => 1,
+                let due = match w.kind {
+                    Kind::Zone => total >= ZONE_ROWS,
+                    Kind::BTree if w.name == ID_INDEX => {
+                        total >= ID_INDEX_MIN_ROWS || ds.fragments().len() >= UNINDEXED_FRAGMENTS
+                    }
+                    Kind::BTree => total >= 1,
                 };
-                if total >= min {
+                if due {
                     create.push(w);
                 }
                 continue;
@@ -232,27 +241,57 @@ impl Tables {
                 .max()
                 .map_or(0, u64::from);
             let (mut indexed, mut appended, mut rewritten) = (0u64, 0u64, 0u64);
+            let mut unindexed_fragments = 0;
             for f in ds.fragments().iter() {
                 if covered(f.id) {
                     indexed += rows(f);
-                } else if f.id > last {
-                    appended += rows(f);
                 } else {
-                    rewritten += rows(f);
+                    unindexed_fragments += 1;
+                    if f.id > last {
+                        appended += rows(f);
+                    } else {
+                        rewritten += rows(f);
+                    }
                 }
             }
             let unindexed = appended + rewritten;
-            // Folding rows into a BTREE costs a pass over it, so it waits until the
-            // unindexed rows are a quarter of the indexed ones: amortized, each row is folded
-            // in O(1) times. A zone map's fold reads the unindexed rows and its zones alone,
-            // so appended rows are folded at once; a fragment cells trickle into is withdrawn
-            // again by each commit, so rewritten ones wait like a BTREE's.
-            let due = match w.kind {
-                Kind::BTree => unindexed >= ID_INDEX_MIN_ROWS.max(indexed / 4),
-                Kind::Zone => appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4),
+            // Merging rows into a BTREE costs a pass over it, so it waits until the rows
+            // outside its largest segment are a quarter of that segment's: amortized, each row
+            // is merged in O(1) times. Until then the unindexed fragments get delta segments,
+            // so no commit scans more than a few. A zone map's fold reads the unindexed rows
+            // and its zones alone, so appended rows are folded at once; a fragment cells
+            // trickle into is withdrawn again by each commit, so rewritten ones wait like a
+            // BTREE's.
+            let options = match w.kind {
+                Kind::BTree => {
+                    let base = segs
+                        .iter()
+                        .map(|s| {
+                            let b = s.fragment_bitmap.as_ref();
+                            ds.fragments()
+                                .iter()
+                                .filter(|f| b.is_some_and(|b| b.contains(f.id as u32)))
+                                .map(rows)
+                                .sum::<u64>()
+                        })
+                        .max()
+                        .unwrap_or(0);
+                    if unindexed + indexed - base >= ID_INDEX_MIN_ROWS.max(base / 4) {
+                        Some(Some(segs.len()))
+                    } else if segs.len() > DELTAS {
+                        Some(Some(segs.len() - 1))
+                    } else if unindexed_fragments >= UNINDEXED_FRAGMENTS {
+                        Some(Some(0))
+                    } else {
+                        None
+                    }
+                }
+                Kind::Zone => {
+                    (appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4)).then_some(None)
+                }
             };
-            if due {
-                fold.push(w.name.clone());
+            if let Some(merged) = options {
+                fold.entry(merged).or_default().push(w.name.clone());
             }
         }
         let removed: Vec<IndexMetadata> = segments
@@ -290,11 +329,13 @@ impl Tables {
                 .await
                 .map_err(lerr)?;
         }
-        if !fold.is_empty() {
-            ds.optimize_indices(&OptimizeOptions::new().index_names(fold))
-                .await
-                .map_err(lerr)?;
+        for (merged, names) in fold {
+            let options = OptimizeOptions::new()
+                .num_indices_to_merge(merged)
+                .index_names(names);
+            ds.optimize_indices(&options).await.map_err(lerr)?;
         }
+        self.committed(table, &ds);
         Ok(())
     }
 }
@@ -466,6 +507,32 @@ mod tests {
         assert_eq!(unindexed(&t, "t", "__fg_zone_x").await, 0);
         let (indexed, scanned) = both_ways(&t, "t", "_job = 'job-b' AND x < 65600").await;
         assert_eq!(indexed.len(), 64);
+        assert_eq!(indexed, scanned);
+    }
+
+    #[tokio::test]
+    async fn small_commits_get_id_index_deltas_that_lookups_search() {
+        let (_tmp, t) = tables().await;
+        for k in 0..40 {
+            t.upsert_rows("t", vec![rows(10 * k, 10 * k + 10, "job-a")])
+                .await
+                .unwrap();
+            assert!(
+                unindexed(&t, "t", ID_INDEX).await < UNINDEXED_FRAGMENTS,
+                "a commit scans a bounded number of fragments"
+            );
+        }
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let segments = ds.load_indices_by_name(ID_INDEX).await.unwrap().len();
+        assert!((2..=DELTAS + 1).contains(&segments), "{segments} segments");
+        // Rows in the first segment and in the last delta are found and replaced.
+        for id in [3, 395] {
+            t.upsert_rows("t", vec![rows(id, id + 1, "job-b")])
+                .await
+                .unwrap();
+        }
+        let (indexed, scanned) = both_ways(&t, "t", "_id IN ('r3', 'r395')").await;
+        assert_eq!(indexed, ["r3", "r395"]);
         assert_eq!(indexed, scanned);
     }
 
