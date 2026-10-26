@@ -766,7 +766,7 @@ impl ViewStage {
             ..self.snapshot(ctx, versions)
         };
         let old_snap = self.snapshot(ctx, &prev.inputs);
-        let mut upserts: Vec<RecordBatch> = Vec::new();
+        let sink = ctx.sink(&self.name);
         let mut produced: HashSet<String> = HashSet::new();
         let mut before: HashSet<String> = HashSet::new();
         let mut next = 0u64;
@@ -789,22 +789,22 @@ impl ViewStage {
             let ids: Vec<String> = diff.ids().cloned().collect();
             let mut snap = new_snap.clone();
             snap.only.insert(t.clone(), ids.clone());
-            let out = self.query(ctx, &self.sql, &snap).await?;
-            for r in self.finish_rows(ctx, out, &mut next).await? {
-                produced.extend(strings(&r, "_id").into_iter().flatten());
-                upserts.push(r);
+            // The snapshots pin the inputs, so rows written here change neither query.
+            let mut out = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
+            while let Some(b) = out.try_next().await.map_err(Error::sql)? {
+                for r in self.finish_rows(ctx, vec![b], &mut next).await? {
+                    produced.extend(strings(&r, "_id").into_iter().flatten());
+                    sink.write(Write::Sync(r)).await?;
+                }
             }
             let mut snap = old_snap.clone();
             snap.only.insert(t.clone(), ids);
-            for b in self.query(ctx, &self.sql, &snap).await? {
+            let mut out = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
+            while let Some(b) = out.try_next().await.map_err(Error::sql)? {
                 before.extend(strings(&b, "_id").into_iter().flatten());
             }
         }
         let gone: Vec<String> = before.difference(&produced).cloned().collect();
-        let sink = ctx.sink(&self.name);
-        for r in upserts {
-            sink.write(Write::Sync(r)).await?;
-        }
         for chunk in gone.chunks(1000) {
             let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
             sink.write(Write::Delete(format!("_id IN ({})", list.join(", "))))

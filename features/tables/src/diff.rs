@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use arrow::array::{ArrayRef, AsArray, RecordBatch};
 use fg_core::{Error, Key, Result};
-use futures::TryStreamExt;
+use futures::{Stream, TryStreamExt};
 use lance::Dataset;
 use lance::table::format::Fragment;
 
@@ -49,9 +49,8 @@ async fn hashes(
     fragments: Vec<Fragment>,
     hasher: RowHasher,
 ) -> Result<HashMap<String, Key>> {
-    let mut out = HashMap::new();
     if fragments.is_empty() {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
     let columns: Vec<String> = ds
         .schema()
@@ -63,14 +62,18 @@ async fn hashes(
     let mut scan = ds.scan();
     scan.with_fragments(fragments);
     scan.project(&columns).map_err(Error::storage)?;
-    let batches: Vec<RecordBatch> = scan
-        .try_into_stream()
-        .await
-        .map_err(Error::storage)?
-        .try_collect()
-        .await
-        .map_err(Error::storage)?;
-    for b in batches {
+    let batches = scan.try_into_stream().await.map_err(Error::storage)?;
+    hash_batches(batches.map_err(Error::storage), hasher).await
+}
+
+/// Each batch is hashed before the next is read: memory holds one batch of rows, plus an
+/// `_id` and a hash per row.
+async fn hash_batches(
+    mut batches: impl Stream<Item = Result<RecordBatch>> + Unpin,
+    hasher: RowHasher,
+) -> Result<HashMap<String, Key>> {
+    let mut out = HashMap::new();
+    while let Some(b) = batches.try_next().await? {
         let ids = b
             .column_by_name("_id")
             .ok_or_else(|| Error::Storage("table without _id".into()))?
@@ -110,4 +113,44 @@ pub async fn diff_versions(old: &Dataset, new: &Dataset, hasher: RowHasher) -> R
     diff.changed.sort();
     diff.deleted.sort();
     Ok(diff)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arrow::array::{Int64Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Schema};
+    use futures::StreamExt;
+
+    use super::*;
+
+    static HASHED: AtomicUsize = AtomicUsize::new(0);
+
+    fn counting(_: &[ArrayRef], rows: usize) -> Vec<Key> {
+        HASHED.fetch_add(1, Ordering::SeqCst);
+        (0..rows).map(|i| Key::of(&[i as u8])).collect()
+    }
+
+    #[tokio::test]
+    async fn the_diff_reads_the_next_batch_only_after_hashing_the_last() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8, false),
+            Field::new("x", DataType::Int64, false),
+        ]));
+        let batches = futures::stream::iter(0..4).map(move |i: usize| {
+            if HASHED.load(Ordering::SeqCst) != i {
+                return Err(Error::Storage(format!(
+                    "batch {i} read before batch {} was hashed",
+                    i - 1
+                )));
+            }
+            let ids = StringArray::from(vec![format!("a{i}"), format!("b{i}")]);
+            let x = Int64Array::from(vec![i as i64, i as i64]);
+            Ok(RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(x)]).unwrap())
+        });
+        let out = hash_batches(batches, counting).await.unwrap();
+        assert_eq!(out.len(), 8);
+    }
 }
