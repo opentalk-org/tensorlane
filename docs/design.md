@@ -594,7 +594,8 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   another node if needed). It restores from the last committed `resume=` value and catches
   up through the committed log. The client resends its kept calls in order: the ones the
   log holds are hits, the rest run, and their Futures resolve from the new run.
-  The user sees latency, not an error.
+  The user sees latency, not an error, unless the actor restarts more than 8 times in a
+  row without answering or stays unreachable for 180 s: then its unanswered Futures fail.
 - A method that raises restarts nothing: the Future re-raises the exception, the row is
   logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
   `retries=` is the attempts per call: an attempt ends when its process dies or the call
@@ -905,7 +906,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Order.** Workers finish out of order; results are committed as they finish, with
     their position stored. Only ordered readers sort, at delivery, through a reorder
     buffer that spills to disk.
-  - **Dynamic batching** (1→1 ops with `batch`): one queue per op per machine; it takes a
+  - **Dynamic batching** (1→1 ops with `batch`): one queue per machine for each op, call
+    arguments and input schema; it takes a
     window of pending rows, sorts by `cost`, and packs up to `max_items` / `max_cost` /
     `max_wait_ms`. A batch that runs out of GPU memory is split in half and retried; a row
     too big on its own runs alone.

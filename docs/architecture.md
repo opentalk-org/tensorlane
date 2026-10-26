@@ -43,8 +43,9 @@ and writes a table or a column of one. The shape of a Python node comes from its
 ## 2. Processes
 
 Every box is a process that speaks FGP, the fieldgraph protocol (section 6). The
-coordinator handles control only and never sees row data: a client's queries, uploads and
-downloads go to a node runtime the coordinator picks. A client that cannot reach that node
+coordinator serves no client data: a client's queries, uploads and downloads go to a node
+runtime the coordinator picks. It does apply the rows that commit-log entries and edits
+carry ([partitions.md](features/partitions.md)). A client that cannot reach that node
 connects through the coordinator's relay, which passes the encrypted bytes on unread.
 
 ```
@@ -103,8 +104,8 @@ mode.
 | Between | Transport |
 | --- | --- |
 | steps in the same process (SQL, fused graph steps) | direct call |
-| a node runtime and its workers | shared-memory Arrow arena (GPU-pinned), Unix-socket fallback |
-| machines | TCP with Arrow IPC framing |
+| a node runtime and its workers | shared-memory Arrow arena in host memory, Unix-socket fallback |
+| machines | TCP with TLS and Arrow IPC framing |
 
 ## 3. A job, from `p.run` to committed rows
 
@@ -183,7 +184,8 @@ disk that readers consume at their own pace.
 
 ```
 stored (default)    producer ──commit──> [ table on disk ] ──read at own pace──> reader
-                    the producer never waits; RAM holds only read positions
+                    the producer never waits; RAM holds 4 batches plus up to
+                    64 MB per edge, the rest spills to local disk
 
 store=False         producer ──[ bounded queue: rows / bytes ]──> reader
                     queue full → producer blocks → the stall moves upstream
@@ -192,7 +194,7 @@ store=False         producer ──[ bounded queue: rows / bytes ]──> reader
 
 | Resource | What bounds it |
 | --- | --- |
-| RAM in the node runtime | Every queue between steps is bounded; a full queue blocks the sender |
+| RAM in the node runtime | Every edge draws on one node budget: a stored edge spills to local disk past it, a `store=False` edge blocks its sender |
 | RAM in a worker | The next `Batch` comes only after a `Result`, at most `concurrency` in flight |
 | Local disk (blobs waiting to upload) | Bounded upload queue; a slow object store blocks the producer |
 | Disk cache | Committed blobs are evicted (LRU) and can always be fetched again |

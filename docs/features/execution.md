@@ -37,8 +37,9 @@ edges (`edge.rs`):
     rows, so the next column and the readers start on the first rows while later ones still
     compute; cheap columns grow to whole batches. Chunks are never smaller than the largest
     `batch=` `max_items`, so dynamic batches fill. A table with a `timeout=` column runs
-    1-row chunks: a row that hangs holds up no other row while another process of the
-    worker is free (design section 3.3).
+    chunks of that smallest size (1 row unless a column has `batch=` or `concurrency` above
+    1): a row that hangs holds up no other row while another process of the worker is free
+    (design section 3.3).
   - **Slow ops.** A chunk whose column took longer than `commit_interval` commits as soon
     as it finishes (cells, then cache entries), so a crash repeats only the rows in flight.
 - **Expand** (`stages/expand.rs`): a 1→N call per parent row; the cache entry of a parent is
