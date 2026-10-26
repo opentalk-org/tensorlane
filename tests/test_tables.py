@@ -2,13 +2,15 @@
 
 import dataclasses
 import json
+import os
 import pathlib
+import time
 from collections.abc import Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, progress, rows, stored_blobs
+from conftest import fg_cli, progress, rows, stored_blobs, wait_for
 
 
 def test_literal_rows_and_edits(p):
@@ -331,6 +333,103 @@ def test_reading_contract(p):
 
 def describe(n: int) -> dict:
     return {"n": n} if n < 2 else {"n": n, "half": n / 2}
+
+
+def store_id(root) -> str:
+    return json.loads((pathlib.Path(root) / "_fieldgraph.json").read_text())["store_id"]
+
+
+def test_a_table_in_another_store_keeps_its_rows_cache_and_files_there(p, tmp_path):
+    local = tmp_path / "local"
+    src = tmp_path / "a.txt"
+    src.write_text("hello")
+    files = p.table("files", [{"id": "a", "path": str(src)}], store=str(local))
+    files["made"] = fg.op(make_file)(files.path)
+    p.table("tags", [{"id": "a", "tag": "greeting"}])
+    j = p.run(files.made).wait()
+    assert j.status == "succeeded", j._error
+    home = pathlib.Path(p._runtime.store_uri)
+    assert store_id(local) != store_id(home)
+    assert (local / "tables" / "files.lance").is_dir() and (local / "cache" / "make_file.lance").is_dir()
+    assert not (home / "tables" / "files.lance").exists() and not (home / "cache" / "make_file.lance").exists()
+    assert (home / "tables" / "tags.lance").is_dir()
+    [r] = rows(p, "SELECT f.made, t.tag FROM files f JOIN tags t ON f._id = t._id")
+    assert r["tag"] == "greeting"
+    assert r["made"] in stored_blobs(local) and r["made"] not in stored_blobs(home)
+    assert p.get(r["made"]).read_text() == "HELLO"
+    again = p.run(files.made).wait()
+    assert again.status == "succeeded" and progress(again)["make_file"]["done"] == 0
+
+
+def lines(path: str) -> Iterator[dict]:
+    for i, line in enumerate(pathlib.Path(path).read_text().splitlines()):
+        yield {"id": f"{i}", "line": line}
+
+
+def test_moving_a_table_to_another_store_keeps_its_results_versions_and_cache(p, tmp_path):
+    src = tmp_path / "a.txt"
+    src.write_text("one\ntwo")
+    docs = p.table("docs", [{"id": "a", "path": str(src)}])
+    split = fg.op(lines)
+    words = p.table("words", split(docs.path))
+    first = p.run(words).wait()
+    assert first.status == "succeeded", first._error
+    before = rows(p, "SELECT _id, line FROM words ORDER BY _pos")
+    local = tmp_path / "local"
+    for store in (str(local), None):
+        docs = p.table("docs", [{"id": "a", "path": str(src)}], store=store)
+        words = p.table("words", split(docs.path), store=store)
+        j = p.run(words).wait()
+        assert j.status == "succeeded", j._error
+        assert progress(j)["lines"]["done"] == 0, "the cache moved with the table"
+        assert rows(p, "SELECT _id, line FROM words ORDER BY _pos") == before
+        at = rows(p, f"SELECT _id, line FROM words FOR VERSION AS OF '{first.id}' ORDER BY _pos")
+        assert at == before
+    assert (local / "tables" / "words.lance").is_dir(), "the old copy stays until fg gc"
+
+
+def test_a_store_that_cannot_hold_a_table_fails_at_definition(p, tmp_path):
+    with pytest.raises(ValueError, match="store=False"):
+        p.table("t", [{"id": "a"}], store=False)
+    a, b = tmp_path / "a", tmp_path / "b"
+    docs = p.table("docs", [{"id": "a", "path": "x"}])
+    with pytest.raises(ValueError, match="in one store"):
+        p.table("words", fg.op(lines, store=str(a))(docs.path), store=str(b))
+    docs["made"] = fg.op(make_file, store=str(a))(docs.path)
+    with pytest.raises(ValueError, match="several stores"):
+        p.run(docs.made)
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    with pytest.raises(ValueError, match="cannot create it"):
+        p.table("t", [{"id": "a"}], store=str(locked / "sub"))
+    with pytest.raises(ValueError, match="no write permission"):
+        p.table("t", [{"id": "a"}], store=str(locked))
+    locked.chmod(0o700)
+
+
+def gated(x: int, gate: str) -> int:
+    deadline = time.monotonic() + 60
+    while not os.path.exists(gate) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return x + 1
+
+
+def test_a_store_lost_while_a_job_runs_fails_the_job_with_the_reason(p, tmp_path):
+    local = tmp_path / "local"
+    gate = tmp_path / "gate"
+    t = p.table("t", [{"id": "a", "x": 1}], store=str(local))
+    t["y"] = fg.op(gated)(t.x, str(gate))
+    j = p.run(t.y)
+    wait_for(lambda: progress(j).get("gated", {}).get("rows_in"), 60, "the op to start")
+    local.rename(tmp_path / "unmounted")
+    gate.touch()
+    j.wait(60)
+    assert j.status == "failed"
+    assert str(local) in j._error, j._error
+    errors = rows(p, "SELECT message FROM fg.errors WHERE job = ?", [j.id])
+    assert any(str(local) in e["message"] for e in errors), errors
+    assert not local.exists(), "nothing recreated the store in its place"
 
 
 def test_value_types_unify_across_commits(p):

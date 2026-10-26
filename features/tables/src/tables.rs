@@ -206,17 +206,18 @@ impl Tables {
     }
 
     /// Before a commit of `batches` to `name`: every blob they name is durable in the store
-    /// holding `name` (design §8), and the other blobs waiting here in the project's store.
+    /// holding `name` (design §8). Blobs waiting for other commits keep waiting: their
+    /// commits decide where they go.
     pub async fn settle_blobs(&self, name: &str, batches: &[&RecordBatch]) -> Result<()> {
-        if let Some(s) = self.store_of(name)? {
-            let mut named = Vec::new();
-            for b in batches {
-                fg_store::batch_blobs(b, &mut named);
-            }
-            let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
-            self.store.blobs().settle_into(s.blobs(), &hashes).await?;
+        let mut named = Vec::new();
+        for b in batches {
+            fg_store::batch_blobs(b, &mut named);
         }
-        self.store.blobs().settle().await
+        let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
+        match self.store_of(name)? {
+            Some(s) => self.store.blobs().settle_into(s.blobs(), &hashes).await,
+            None => self.store.blobs().settle_these(&hashes).await,
+        }
     }
 
     /// A local path holding the blob, from whichever of the project's store roots has it

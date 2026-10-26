@@ -111,14 +111,14 @@ impl BlobStore {
     /// Hash a file by content and store it. Returns the hex hash; the blob is durable.
     pub async fn put_file(&self, path: &Path) -> Result<String> {
         let hash = self.put_file_later(path).await?;
-        self.settle().await?;
+        self.settle_these(std::slice::from_ref(&hash)).await?;
         Ok(hash)
     }
 
     /// Store bytes (e.g. an encoded return value). Returns the hex hash; the blob is durable.
     pub async fn put_bytes(&self, bytes: Vec<u8>) -> Result<String> {
         let hash = self.put_bytes_later(bytes).await?;
-        self.settle().await?;
+        self.settle_these(std::slice::from_ref(&hash)).await?;
         Ok(hash)
     }
 
@@ -179,14 +179,28 @@ impl BlobStore {
 
     /// Write every blob waiting for its commit, as one fragment, skipping hashes the store
     /// already holds. They are durable when this returns; on an error they wait for the
-    /// next `settle`. Only `settle` removes pending blobs, under `writing`, so the ones it
-    /// read are still the first ones when it is done.
+    /// next `settle`.
     pub async fn settle(&self) -> Result<()> {
+        self.settle_where(|_| true).await
+    }
+
+    /// `settle` for the waiting blobs among `hashes` only (the blobs one commit names).
+    pub async fn settle_these(&self, hashes: &[String]) -> Result<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let wanted: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        self.settle_where(|h| wanted.contains(h)).await
+    }
+
+    /// Only settling removes pending blobs, under `writing`, so the ones it wrote are
+    /// still pending when it is done.
+    async fn settle_where(&self, pick: impl Fn(&str) -> bool) -> Result<()> {
         let _one = self.writing.lock().await;
         // The blobs stay pending until written: `exists` and peers see them meanwhile.
-        let (blobs, bytes) = {
+        let blobs: Vec<(String, PathBuf)> = {
             let p = self.pending.lock().await;
-            (p.blobs.clone(), p.bytes)
+            p.blobs.iter().filter(|(h, _)| pick(h)).cloned().collect()
         };
         if blobs.is_empty() {
             return Ok(());
@@ -195,13 +209,22 @@ impl BlobStore {
         {
             let mut guard = self.pending.lock().await;
             let p = &mut *guard;
-            for (h, path) in p.blobs.drain(..blobs.len()) {
-                p.hashes.remove(&h);
-                self.disk.unpin(&path);
+            let written: HashSet<&str> = blobs.iter().map(|(h, _)| h.as_str()).collect();
+            p.blobs.retain(|(h, _)| !written.contains(h.as_str()));
+            for (h, path) in &blobs {
+                p.hashes.remove(h);
+                let len = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+                p.bytes -= len.min(p.bytes);
+                self.disk.unpin(path);
             }
-            p.bytes -= bytes.min(p.bytes);
         }
         self.evict().await
+    }
+
+    /// Past `FG_DISK_CACHE`, make room (`DiskCache::evict`). An evicted blob is fetched again
+    /// from the store when read.
+    async fn evict(&self) -> Result<()> {
+        self.disk.evict()
     }
 
     /// Make the blobs among `hashes` durable in `to`, the blob store of the table whose
@@ -244,13 +267,7 @@ impl BlobStore {
                 to.wait_for_commit(h, len).await?;
             }
         }
-        to.settle().await
-    }
-
-    /// Past `FG_DISK_CACHE`, make room (`DiskCache::evict`). An evicted blob is fetched again
-    /// from the store when read.
-    async fn evict(&self) -> Result<()> {
-        self.disk.evict()
+        to.settle_these(hashes).await
     }
 
     async fn write(&self, blobs: &[(String, PathBuf)]) -> Result<()> {

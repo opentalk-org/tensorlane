@@ -2569,7 +2569,7 @@ async fn client_request(
                     blobs.keep([hash.clone()]);
                     json!(hash)
                 }
-                // Before the client names its uploads in a table write or a job.
+                // Before the client names its uploads in a job (or an actor call).
                 "settle" => {
                     blobs.settle().await?;
                     Value::Null

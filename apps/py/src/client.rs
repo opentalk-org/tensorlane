@@ -85,7 +85,7 @@ impl Client {
         call_on(py, &self.rt, self.data(py)?, method, args, body)
     }
 
-    /// Make this client's uploads durable before a table write or a job names them.
+    /// Make this client's uploads durable before a job names them.
     fn settle(&self, py: Python<'_>) -> PyResult<()> {
         if self.unsettled.swap(false, Ordering::SeqCst)
             && let Err(e) = self.data_call(py, "settle", json!({}), None)
@@ -252,8 +252,8 @@ impl Client {
         rows: &Bound<'_, PyAny>,
         content_hash: String,
     ) -> PyResult<Option<u64>> {
+        // The data node makes the files the rows name durable, in the table's store.
         let b = batch_from_py(py, rows)?;
-        self.settle(py)?;
         let (v, _) = self.data_call(
             py,
             "sync_literal",
@@ -270,7 +270,6 @@ impl Client {
         rows: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, rows)?;
-        self.settle(py)?;
         de(self
             .data_call(py, "append", json!({"table": table}), Some(b))?
             .0)
@@ -283,7 +282,6 @@ impl Client {
         values: &Bound<'_, PyAny>,
     ) -> PyResult<Option<u64>> {
         let b = batch_from_py(py, values)?;
-        self.settle(py)?;
         de(self
             .data_call(py, "update", json!({"table": table}), Some(b))?
             .0)
