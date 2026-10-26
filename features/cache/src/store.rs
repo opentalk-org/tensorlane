@@ -15,7 +15,7 @@ use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
 
-/// Column holding the cell (or parent) key of a cache entry (32 bytes).
+/// Column holding the cell (or parent) key of a cache entry, as a `StoredKey`.
 pub const CACHE_KEY: &str = "__fg_key";
 /// Name of the scalar index over `__fg_key`.
 pub const CACHE_INDEX: &str = "__fg_key_idx";

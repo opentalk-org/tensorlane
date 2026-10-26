@@ -675,9 +675,9 @@ Limits are in section 10.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the identity of each stream parameter, section 3.5). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
-  - Tables and op caches store each cell key (and each parent key, recipe and row hash) as
-    the first 16 bytes of its BLAKE3 hash. Among n cells of one op, two share a stored key
-    with probability below n²/2^129: 1.5·10^-21 for 10^9 cells.
+  - Every key in an `__fg_*` column of a table or an op cache is stored as the first 16
+    bytes of its BLAKE3 hash. Among n cells of one op, two share a stored key with
+    probability below n²/2^129: 1.5·10^-21 for 10^9 cells.
   - A `store=False` column of the same table enters by its cell key, not its value, so
     making an op `store=False` changes the keys of the cells computed from it. Such a
     column computes only for the rows where a reader misses, so an unchanged rerun does
@@ -1063,7 +1063,8 @@ frozen and versioned like the API:
   the call's read positions, each in its stream parameter's table. A position in a
   `store=False` input (a batcher) is followed by the entries its producer's `_cursor` had
   at that row, so a yield points at the stored rows it was computed from.
-  Internal columns (cache keys) are named `__fg_*` and are ignored by readers.
+  Internal columns (cache keys, `fixed_size_binary(16)`) are named `__fg_*` and are ignored
+  by readers.
 - Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
   of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,
   indexed), `bytes` (`large_binary` with Lance blob encoding, no blob inline: the payloads
@@ -1098,7 +1099,7 @@ frozen and versioned like the API:
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
 - `store/_fieldgraph.json` describes the contract for readers: `contract` (its version,
-  3), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
+  4), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
   above), `internal_columns` (`__fg_*`), `blobs` (`dataset` and its `columns`) and
   `versions`. A change within a contract version is additive; any other change bumps
   `contract`.

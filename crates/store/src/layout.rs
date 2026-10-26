@@ -10,7 +10,7 @@ use crate::disk::{BlockCache, BlockWrap, DiskCache};
 use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
-pub const CONTRACT_VERSION: u32 = 3;
+pub const CONTRACT_VERSION: u32 = 4;
 /// Lance file format of every dataset Fieldgraph creates, named in `store/_fieldgraph.json`.
 pub const LANCE_FORMAT: &str = "2.2";
 
