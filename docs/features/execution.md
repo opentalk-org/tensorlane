@@ -40,8 +40,14 @@ edges (`edge.rs`):
     chunks of that smallest size (1 row unless a column has `batch=` or `concurrency` above
     1): a row that hangs holds up no other row while another process of the worker is free
     (design section 3.3).
-  - **Slow ops.** A chunk whose column took longer than `commit_interval` commits as soon
-    as it finishes (cells, then cache entries), so a crash repeats only the rows in flight.
+  - **Blobs.** Before a column's misses go to the worker, the node runtime fetches the
+    blobs they read into its disk cache (`BlobStore::fetch_many`): one lookup for the
+    chunk, then 64 ranged reads in flight per process. The worker then opens local files.
+    A chunk's time leaves this fetch out, so a high-latency store does not shrink chunks;
+    the other chunks in flight fetch meanwhile.
+  - **Slow ops.** A chunk whose column computed longer than `commit_interval` commits as
+    soon as it finishes (cells, then cache entries), so a crash repeats only the rows in
+    flight. The chunk goes on without waiting for that commit.
 - **Expand** (`stages/expand.rs`): a 1→N call per parent row; the cache entry of a parent is
   its children. Stale children of a recomputed parent and children of deleted parents are
   deleted.

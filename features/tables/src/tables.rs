@@ -930,7 +930,12 @@ impl Tables {
     /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Which
     /// is which comes from one probe of the `_id` index per commit; Lance's merge would
     /// build a hash table of the whole table's ids instead.
-    async fn merge_rows(&self, table: &str, mut ds: Dataset, batch: RecordBatch) -> Result<Dataset> {
+    async fn merge_rows(
+        &self,
+        table: &str,
+        mut ds: Dataset,
+        batch: RecordBatch,
+    ) -> Result<Dataset> {
         let batch = dedupe_rows(table, &batch)?;
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;

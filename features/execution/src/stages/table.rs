@@ -454,16 +454,15 @@ impl TableStage {
             return Ok(batch);
         }
         let mut skip = vec![false; run.len()];
-        let (sub, _) =
-            Box::pin(self.compute(
-                ctx,
-                l,
-                take_rows(&batch, &run)?,
-                &mut skip,
-                None,
-                &mut Duration::default(),
-            ))
-            .await?;
+        let (sub, _) = Box::pin(self.compute(
+            ctx,
+            l,
+            take_rows(&batch, &run)?,
+            &mut skip,
+            None,
+            &mut Duration::default(),
+        ))
+        .await?;
         let (sub, handles) = fg_protocol::split_handles(&sub);
         for (h, producer) in handles {
             ctx.workers.discard(&producer, h).await;

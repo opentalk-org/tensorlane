@@ -20,8 +20,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
 **Upserts by `_id`.** A commit sink writes rows idempotently by `_id`:
 - Rows whose `_id` the table lacks are appended. Rows it holds are deleted and appended
   again, keeping their `_pos`.
-- Which is which comes from one probe of the `_id` index per commit (`__fg_id_idx`, a BTREE).
-  Smaller tables are scanned.
+- Which is which comes from one probe of the `_id` index per commit (`__fg_id_idx`, a BTREE),
+  through each of its segments. Fragments it does not cover yet (at most 7) are scanned.
 - The same `_id` at the same `_pos` is a retry: the later row wins. The same `_id` written by
   the same job at another `_pos` is a duplicate `_id`, an error, whether the two rows are
   in one commit or in two. A source or streaming call that yields one fails its job with
@@ -30,10 +30,13 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
 **Indexes** (`indexes.rs`). The process that commits to a table maintains its Lance scalar
 indexes right after the commit: on a cluster, the coordinator for what commit logs carry,
 and the node runtime that wrote an edit for the edit.
-- `__fg_id_idx` is a BTREE on `_id`, built at 50 000 rows. `__fg_btree_<c>` is a BTREE on an
-  `index=` column, built at the table's first rows. Rows appended later are folded into a
-  BTREE once the unindexed rows reach 50 000 and a quarter of the indexed ones, since a fold
-  rewrites the whole BTREE.
+- `__fg_id_idx` is a BTREE on `_id`, built at 50 000 rows or 8 fragments. `__fg_btree_<c>`
+  is a BTREE on an `index=` column, built at the table's first rows.
+- Every 8 fragments a BTREE does not cover get a delta segment of their own, so a commit's
+  `_id` probe scans a bounded number of files however many commits came before. All
+  segments are merged into one once the rows outside the largest reach 50 000 and a
+  quarter of its rows, since a merge rewrites the whole BTREE; past 16 deltas, the deltas
+  are merged into one.
 - `__fg_zone_<c>` is a ZONEMAP (minimum, maximum and null count of each 8 192 rows) on every
   other column of type number, string, boolean, date or timestamp, system columns
   included. Lists, structs, binary and file columns get none. A table gets them at 65 536
@@ -42,8 +45,8 @@ and the node runtime that wrote an edit for the edit.
 - A column has one index: Lance answers a filter with the first index it finds on the
   column, and a zone map in front of a BTREE would turn an exact lookup into a scan of
   zones.
-- Each pass commits once for the indexes it builds or drops and once for the ones it
-  folds. Another process maintaining them first is a commit conflict, taken as done.
+- Each pass commits once for the indexes it builds or drops and once per kind of fold
+  (delta, merge of the deltas, merge of all). Another process maintaining them first is a commit conflict, taken as done.
 - Rewriting a column's cells withdraws its indexes from the fragments rewritten (Lance
   does), so those rows are scanned until the next fold. Cells trickling into one fragment
   withdraw it again at each commit, so a zone map folds rewritten fragments only once they

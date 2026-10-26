@@ -13,7 +13,7 @@ import uuid
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, Cluster, Proc, free_port, progress, rows, stored_blobs, wait_for
+from conftest import FG, Cluster, Proc, StoreProxy, free_port, progress, rows, stored_blobs, wait_for
 
 
 @pytest.fixture
@@ -1321,85 +1321,6 @@ def test_by_keys_do_not_depend_on_count(p, module, counter):
     assert len(runs) == 240, "a new count moved buckets but recomputed nothing"
 
 
-@pytest.fixture
-def s3_store(monkeypatch):
-    """A moto S3 server and a bucket; every process of the test reaches it through AWS env."""
-    moto_server = pytest.importorskip("moto.server")
-    import boto3
-
-    server = moto_server.ThreadedMotoServer(port=0)
-    server.start()
-    host, port = server.get_host_and_port()
-    env = {
-        "AWS_ACCESS_KEY_ID": "fg",
-        "AWS_SECRET_ACCESS_KEY": "fg",
-        "AWS_ENDPOINT_URL": f"http://{host}:{port}",
-        "AWS_REGION": "us-east-1",
-        "AWS_ALLOW_HTTP": "true",
-    }
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    s3 = boto3.client("s3", endpoint_url=env["AWS_ENDPOINT_URL"], region_name="us-east-1")
-    s3.create_bucket(Bucket="fgblobs")
-    yield s3
-    server.stop()
-
-
-class StoreProxy:
-    """An HTTP proxy in front of the S3 server that counts the bytes of each GET by path."""
-
-    def __init__(self, upstream: str):
-        import http.client
-        import http.server
-        import threading
-        import urllib.parse
-
-        self.reads: list[tuple[str, int]] = []
-        target = urllib.parse.urlsplit(upstream)
-        proxy = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
-
-            def _forward(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
-                headers = {k: v for k, v in self.headers.items() if k.lower() != "connection"}
-                conn.request(self.command, self.path, body=body, headers=headers)
-                resp = conn.getresponse()
-                data = resp.read()
-                if self.command == "GET":
-                    proxy.reads.append((urllib.parse.urlsplit(self.path).path, len(data)))
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
-                        self.send_header(k, v)
-                length = resp.getheader("Content-Length") if self.command == "HEAD" else None
-                self.send_header("Content-Length", length or str(len(data)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(data)
-                conn.close()
-
-            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = _forward
-
-            def log_message(self, *args):
-                pass
-
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def data_bytes(self, since: int = 0) -> int:
-        """Bytes read of the data, index and deletion files of tables and op caches
-        (manifests are never cached)."""
-        pattern = r"/(tables|cache)/[^/]+\.lance/(data|_indices|_deletions)/"
-        return sum(n for path, n in self.reads[since:] if re.search(pattern, path))
-
-    def close(self):
-        self.server.shutdown()
-
-
 DISK_CACHE_OPS = """
 import pathlib, tempfile
 from typing import Iterable
@@ -1454,6 +1375,64 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
     finally:
         c.close()
         proxy.close()
+
+
+BLOB_OPS = """
+import pathlib
+
+def write(x: int, folder: str) -> pathlib.Path:
+    path = pathlib.Path(folder) / f"b{x}.bin"
+    path.write_bytes(x.to_bytes(8, "little") * 32768)
+    return path
+
+def size(b: pathlib.Path) -> int:
+    return len(b.read_bytes())
+"""
+
+
+def _blobs_in_s3(tmp_path, monkeypatch, module, n):
+    """A test-mode project on S3 behind a proxy, with a view of `n` file blobs that this
+    process's disk cache no longer holds, in an order unrelated to where they are stored."""
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    m = module(BLOB_OPS)
+    (tmp_path / "src").mkdir()
+    name = f"t{uuid.uuid4().hex[:8]}"
+    p = fg.project(name, store=f"s3://fgblobs/{name}")
+    t = p.table("rows", [{"id": str(i), "x": i} for i in range(n)])
+    t["f"] = fg.op(m.write)(t.x, folder=str(tmp_path / "src"))
+    assert p.run(t.f).wait(120).status == "succeeded"
+    shuffled = p.view("shuffled", "SELECT _id, f FROM rows ORDER BY f")
+    assert p.run(shuffled).wait(120).status == "succeeded"
+    for f in (tmp_path / "xdg").rglob("blobs/*"):
+        f.unlink()
+    shuffled["n"] = fg.op(m.size)(shuffled.f)
+    return proxy, p, shuffled
+
+
+def test_a_batch_fetches_the_blobs_its_worker_opens_many_at_a_time(tmp_path, monkeypatch, module, s3_store):
+    proxy, p, t = _blobs_in_s3(tmp_path, monkeypatch, module, 64)
+    proxy.delay = 0.02
+    job = p.run(t.n).wait(120)
+    assert job.status == "succeeded", job._error
+    assert p.get(t.n) == [1 << 18] * 64
+    assert proxy.peak(r"\.blob$") >= 8, "one blob read after another"
+    proxy.close()
+
+
+def test_rows_the_store_slows_commit_on_the_interval_not_each_on_its_own(
+    tmp_path, monkeypatch, module, s3_store
+):
+    proxy, p, t = _blobs_in_s3(tmp_path, monkeypatch, module, 16)
+    proxy.delay = 0.07
+    since = len(proxy.requests)
+    job = p.run(t.n).wait(120)
+    assert job.status == "succeeded", job._error
+    assert p.get(t.n) == [1 << 18] * 16
+    commits = proxy.count("PUT", r"/tables/shuffled\.lance/_versions/", since)
+    assert commits <= 4, f"{commits} commits of 16 rows"
+    proxy.close()
 
 
 def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monkeypatch, module, s3_store):

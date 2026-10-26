@@ -960,7 +960,7 @@ changes only how v1 is laid out across machines, never what a user sees.
     rows: 256 MB of 1 MB rows). A commit is durable only after every blob it references is
     in the object store. Commits are idempotent by row key, so execution is at-least-once but results are
     exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
-    calls; the wait for a free process does not count) commit each row as it finishes, so a crash repeats at most the rows in flight.
+    calls; the wait for a free process and the fetch of its blobs do not count) commit each row as it finishes, without waiting for the commit, so a crash repeats at most the rows in flight.
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
   pinned recipe, then the op cache. The batch's cell keys go in `IN (...)` lists of 2048
   to a scan of `cache:<op>` through its scalar key index, and the entries found go into a

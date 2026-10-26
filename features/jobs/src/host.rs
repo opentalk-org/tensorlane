@@ -1040,8 +1040,12 @@ impl ProjectHost {
         self.store.blobs().put_bytes_later(bytes).await
     }
 
-    /// A local path holding a blob.
+    /// A local path holding a blob. One in this project's disk cache came from its store or
+    /// was put into it, so it needs no lookup.
     pub async fn blob_path(&self, hash: &str) -> Result<PathBuf> {
+        if let Some(p) = self.store.blobs().cached(hash) {
+            return Ok(p);
+        }
         self.own_blob(hash).await?;
         self.tables.blob_path(hash).await
     }

@@ -5,12 +5,13 @@ import json
 import os
 import pathlib
 import time
+import uuid
 from collections.abc import Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, progress, rows, stored_blobs, wait_for
+from conftest import StoreProxy, fg_cli, progress, rows, stored_blobs, wait_for
 
 
 def test_literal_rows_and_edits(p):
@@ -900,3 +901,18 @@ def test_gc_removes_replaced_index_files(p):
     fg_cli(p, "gc", FG_RETENTION="0")
     assert files() == live()
     assert rows(p, "SELECT count(*) AS n FROM t WHERE x = 5")[0]["n"] == 3
+
+
+def test_a_commit_reads_no_more_of_a_table_the_more_commits_it_holds(tmp_path, monkeypatch, s3_store):
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    name = f"t{uuid.uuid4().hex[:8]}"
+    p = fg.project(name, store=f"s3://fgblobs/{name}")
+    t = p.table("t", [{"id": "r0", "x": 0}])
+    reads = []
+    for k in range(1, 41):
+        since = len(proxy.requests)
+        t.append([{"id": f"r{k}", "x": k}])
+        reads.append(proxy.count("GET", r"/tables/t\.lance/data/", since))
+    assert max(reads[20:]) <= max(reads[:10]), reads
+    proxy.close()

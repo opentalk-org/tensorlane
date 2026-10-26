@@ -3,6 +3,7 @@ import ctypes
 import importlib
 import os
 import pathlib
+import re
 import shutil
 import signal
 import socket
@@ -110,6 +111,111 @@ def sim(tmp_path, monkeypatch):
     yield make
     for s in made:
         s.close()
+
+
+@pytest.fixture
+def s3_store(monkeypatch):
+    """A moto S3 server and a bucket; every process of the test reaches it through AWS env."""
+    moto_server = pytest.importorskip("moto.server")
+    import boto3
+
+    server = moto_server.ThreadedMotoServer(port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    env = {
+        "AWS_ACCESS_KEY_ID": "fg",
+        "AWS_SECRET_ACCESS_KEY": "fg",
+        "AWS_ENDPOINT_URL": f"http://{host}:{port}",
+        "AWS_REGION": "us-east-1",
+        "AWS_ALLOW_HTTP": "true",
+    }
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    s3 = boto3.client("s3", endpoint_url=env["AWS_ENDPOINT_URL"], region_name="us-east-1")
+    s3.create_bucket(Bucket="fgblobs")
+    yield s3
+    server.stop()
+
+
+class StoreProxy:
+    """An HTTP proxy in front of the S3 server that records each request, with the bytes of
+    each GET by path. `delay` seconds pass before each request goes on (a store's latency)."""
+
+    def __init__(self, upstream: str, delay: float = 0.0):
+        import http.client
+        import http.server
+        import urllib.parse
+
+        self.reads: list[tuple[str, int]] = []
+        # (method, path, start, end) of each request, in the order they ended.
+        self.requests: list[tuple[str, str, float, float]] = []
+        self.delay = delay
+        target = urllib.parse.urlsplit(upstream)
+        proxy = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _forward(self):
+                start = time.monotonic()
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if proxy.delay:
+                    time.sleep(proxy.delay)
+                conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
+                headers = {k: v for k, v in self.headers.items() if k.lower() != "connection"}
+                conn.request(self.command, self.path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read()
+                path = urllib.parse.urlsplit(self.path).path
+                if self.command == "GET":
+                    proxy.reads.append((path, len(data)))
+                self.send_response(resp.status)
+                for k, v in resp.getheaders():
+                    if k.lower() not in ("transfer-encoding", "connection", "content-length"):
+                        self.send_header(k, v)
+                length = resp.getheader("Content-Length") if self.command == "HEAD" else None
+                self.send_header("Content-Length", length or str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                conn.close()
+                proxy.requests.append((self.command, path, start, time.monotonic()))
+
+            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = _forward
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def data_bytes(self, since: int = 0) -> int:
+        """Bytes read of the data, index and deletion files of tables and op caches
+        (manifests are never cached)."""
+        pattern = r"/(tables|cache)/[^/]+\.lance/(data|_indices|_deletions)/"
+        return sum(n for path, n in self.reads[since:] if re.search(pattern, path))
+
+    def count(self, method: str, pattern: str, since: int = 0) -> int:
+        """Requests of `method` whose path matches `pattern`, of those ended after `since`."""
+        return sum(1 for m, path, _, _ in self.requests[since:] if m == method and re.search(pattern, path))
+
+    def peak(self, pattern: str) -> int:
+        """The most requests whose path matches `pattern` that were in flight at once."""
+        events = sorted(
+            (t, d)
+            for _, path, a, b in self.requests
+            if re.search(pattern, path)
+            for t, d in ((a, 1), (b, -1))
+        )
+        now = most = 0
+        for _, d in events:
+            now += d
+            most = max(most, now)
+        return most
+
+    def close(self):
+        self.server.shutdown()
 
 
 def rows(p, sql, params=None):

@@ -95,7 +95,9 @@ class Proxy:
         moto, port, ctl = free_port(), free_port(), free_port()
         self.procs = [started([moto_python, "-c", MOTO, str(moto)], "moto up")]
         self.procs.append(
-            started([sys.executable, str(HERE / "latency_proxy.py"), str(port), str(moto), str(ctl)], "proxy up")
+            started(
+                [sys.executable, str(HERE / "latency_proxy.py"), str(port), str(moto), str(ctl)], "proxy up"
+            )
         )
         self.ctl = socket.create_connection(("127.0.0.1", ctl)).makefile("rw")
         self.url = f"http://127.0.0.1:{port}"

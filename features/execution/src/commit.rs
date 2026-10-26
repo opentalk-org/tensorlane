@@ -1,7 +1,8 @@
 //! Commit sinks: one per stored output per job. Writes buffer here and become one Lance
 //! commit every `commit_interval`, after the write that reaches `commit_bytes` (design §7:
 //! ~10 s / 64 MB plus one batch), or soon after a slow op asks for it, without its batch
-//! waiting for the commit. On a cluster each
+//! waiting for the commit. Writes go on buffering while a commit runs, up to `commit_bytes`,
+//! so a store's latency slows commits, not writers. On a cluster each
 //! write goes to the node's commit log at once, which batches them on its own tick. Commits
 //! are idempotent by `_id` (upserts), so a retried batch never duplicates rows.
 
@@ -147,6 +148,8 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
     let mut total = 0u64;
     // Log mode: commits queued in the node's log, not yet built into Lance versions.
     let mut pending: Vec<oneshot::Receiver<Result<Option<u64>>>> = Vec::new();
+    // The commit of the interval or the bytes: writes go on into `buf` while it runs.
+    let mut inflight: Option<JoinHandle<Result<u64>>> = None;
     let mut last = Instant::now();
     let interval = ctx.config.commit_interval;
     // A stored column's cache entries point at its cells: they are queued first, so a
@@ -159,18 +162,38 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             }
         }
     };
+    let joined =
+        |r: std::result::Result<Result<u64>, tokio::task::JoinError>| r.map_err(Error::storage)?;
     loop {
+        if inflight.is_none()
+            && !buf.is_empty()
+            && (bytes >= ctx.config.commit_bytes || last.elapsed() >= interval)
+        {
+            hand_caches().await;
+            let (writes, t, c) = (std::mem::take(&mut buf), table.clone(), ctx.clone());
+            inflight = Some(tokio::spawn(async move {
+                apply(&t, &c, writes, &mut Vec::new(), When::Tick).await
+            }));
+            bytes = 0;
+            last = Instant::now();
+        }
         let wait = interval.saturating_sub(last.elapsed());
         let cmd = tokio::select! {
-            c = rx.recv() => c,
-            _ = tokio::time::sleep(wait), if !buf.is_empty() => {
-                hand_caches().await;
-                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, When::Tick).await?;
-                bytes = 0;
-                last = Instant::now();
+            r = async { inflight.as_mut().unwrap().await }, if inflight.is_some() => {
+                inflight = None;
+                total += joined(r)?;
                 continue;
             }
+            // Past the bytes, writers wait for the commit running.
+            c = rx.recv(), if bytes < ctx.config.commit_bytes => c,
+            _ = tokio::time::sleep(wait), if !buf.is_empty() && inflight.is_none() => continue,
         };
+        // Everything but a write follows the commit running.
+        if !matches!(cmd, Some(Cmd::Write(_)))
+            && let Some(h) = inflight.take()
+        {
+            total += joined(h.await)?;
+        }
         match cmd {
             None => {
                 hand_caches().await;
@@ -196,19 +219,6 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 }
                 bytes += w.bytes();
                 buf.push(w);
-                if bytes >= ctx.config.commit_bytes {
-                    hand_caches().await;
-                    total += apply(
-                        &table,
-                        &ctx,
-                        std::mem::take(&mut buf),
-                        &mut pending,
-                        When::Tick,
-                    )
-                    .await?;
-                    bytes = 0;
-                    last = Instant::now();
-                }
             }
             Some(Cmd::Hand(done)) => {
                 total += apply(

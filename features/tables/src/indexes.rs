@@ -286,9 +286,8 @@ impl Tables {
                         None
                     }
                 }
-                Kind::Zone => {
-                    (appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4)).then_some(None)
-                }
+                Kind::Zone => (appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4))
+                    .then_some(None),
             };
             if let Some(merged) = options {
                 fold.entry(merged).or_default().push(w.name.clone());
