@@ -19,6 +19,7 @@ prost.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 fg-testing.workspace = true

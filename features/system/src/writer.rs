@@ -114,8 +114,16 @@ impl SystemWriter {
                 via.write(table, b, upsert).await;
                 Ok(())
             }
-            (None, true) => self.tables.upsert_rows(table, vec![b]).await.map(|_| ()),
-            (None, false) => self.tables.append_rows(table, vec![b]).await.map(|_| ()),
+            (None, upsert) => {
+                let version = match upsert {
+                    true => self.tables.upsert_rows(table, vec![b]).await?,
+                    false => self.tables.append_rows(table, vec![b]).await?,
+                };
+                if version.is_some() {
+                    self.tables.appended(table);
+                }
+                Ok(())
+            }
         }
     }
 

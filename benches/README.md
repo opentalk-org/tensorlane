@@ -1117,6 +1117,46 @@ benches running beside most runs):
   - With the 10 s commit interval outside test mode, the job makes 50 times fewer
     commits.
 
+**Round 2** (`store_latency.py`, medians of 3 runs, debug build, before `01083ab`, after
+`257af91`):
+- A tick commits a table's rows and their cache entries at once, and commits of different
+  tables in one tick run at once. A job tags its inputs and outputs all at once.
+- A: RTT 50 3.79 → 2.86 s, RTT 100 7.41 → 5.50 s, 71 → 66 requests. Its tick is about 5
+  round trips. The whole job is about 46: reading its input, 4 LISTs opening the cache
+  table, `fg.calls` (5), the cache key index at the end (9) and the end tag (6).
+- E: RTT 50 runs of 6.0, 26.6 and 121.5 s (before: 7.7, 7.5, 11.2); RTT 100 9.7, 107 and
+  9.8 s (before: 12.1 to 16.3). 126 → 121 requests. The long runs are moto stalls (above).
+  More uploads in flight hit them more often.
+- H: RTT 50 4.24 → 3.43 s. Its `.blob` GETs went from 99 to 198 per run for 200 blobs.
+  Not explained.
+- G one `_id`: unchanged, 3 requests in a row (the LIST, then the two fragments one after
+  another).
+
+## Compaction during a job
+
+A script outside the repo runs one streaming call that yields 1M records (`id`, `step`,
+`time`, `value`) into one table, in test mode with 200 ms commits. Every 20 s it samples
+the table's `_versions` bytes and fragment count. Before is `df0afff`, after is this section's commit. One run each, load 2–3.
+
+| t | `_versions` before | after | fragments before | after |
+| --- | --- | --- | --- | --- |
+| 40 s | 3.0 MB | 1.5 MB | 199 | 9 |
+| 80 s | 11.0 MB | 3.1 MB | 398 | 28 |
+| 120 s | 24.2 MB | 4.9 MB | 597 | 37 |
+| 160 s | 42.6 MB | 6.9 MB | 796 | 41 |
+| 200 s | 65.8 MB | 9.2 MB | 995 | 55 |
+| 240 s | 94.0 MB | 11.6 MB | 1 192 | 64 |
+| end | 111.3 MB (1 486 versions) | 12.1 MB (1 455 versions) | 1 299 | 48 |
+
+- Manifests grow linearly: about 8 KB per version after, against 134 KB for the last one
+  before.
+- The price, until `fg gc` removes old versions: data files 52.9 → 147.3 MB, index files
+  74.2 → 156.3 MB, the store 240 → 320 MB. A fragment is rewritten about 3 times while it
+  fills to 65 536 rows.
+- Wall time 261.7 → 248.4 s. Peak RSS 642 → 780 MB.
+- A job of 10M records, which wrote about 10 GB of manifests before, is not measured
+  after.
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are

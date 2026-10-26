@@ -139,11 +139,9 @@ side).
   their log, except at the end of a run, which waits until they are in Lance. An op
   cache's key index the coordinator brings up to date too (`index_cache`), when a node
   runtime asks: before a run probes the cache and after it wrote entries.
-- Each commit of rows to an op cache or `fg.*` table adds a fragment, and every commit reads
-  and writes a manifest listing them all. The coordinator compacts such a table in the
-  background after every 64 of them (one compaction per table at a time). It does not
-  compact project tables: the rewrite would make the cells nodes prepared on those
-  fragments stale.
+- The coordinator compacts every table it commits rows to, project tables included,
+  after every 64 such commits ([tables.md](tables.md), "Compaction"). Cells nodes prepared
+  on the fragments it rewrites are refused as stale and prepared again (above).
 - A log's appends to an op cache, `fg.calls`, `fg.errors` or `fg.logs` wait up to 100 ms
   for other logs' appends to the same table, and all go in one commit (a commit costs
   about 1.8 ms of coordinator CPU, debug, whatever its rows). At most one log per node

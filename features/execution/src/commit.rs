@@ -348,6 +348,9 @@ async fn apply(
         None,
     )
     .await?;
+    if applied.version.is_some() {
+        ctx.tables.appended(table);
+    }
     if let Some(v) = applied.version
         && !table.starts_with("cache:")
         && !table.starts_with("fg.")

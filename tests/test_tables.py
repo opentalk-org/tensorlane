@@ -6,7 +6,7 @@ import os
 import pathlib
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 
 import pytest
 
@@ -570,6 +570,39 @@ def fragments(path):
 
 def dataset_bytes(path) -> int:
     return sum(f.stat().st_size for f in pathlib.Path(path).rglob("*") if f.is_file())
+
+
+def ticks(rows: Iterable[dict], n: int) -> Iterator[dict]:
+    for _ in rows:
+        pass
+    for i in range(n):
+        time.sleep(0.02)
+        yield {"id": f"s{i}", "step": i}
+
+
+def test_a_job_committing_often_keeps_its_table_compacted(tmp_path, monkeypatch):
+    """A job's rows commit as they come, each commit a fragment and a manifest listing them
+    all: every 64 commits compact the table, so manifests stay small however long it runs."""
+    import lance
+
+    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "10")
+    p = fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(tmp_path / "store"))
+    seed = p.table("seed", [{"id": "0", "x": 0}])
+    m = p.table("metrics", fg.op(ticks)(seed, n=300))
+    assert p.run(m).wait(120).status == "succeeded"
+    path = str(tmp_path / "store" / "tables" / "metrics.lance")
+    assert len(lance.dataset(path).versions()) > 128
+    wait_for(lambda: len(lance.dataset(path).get_fragments()) < 64, what="compaction")
+    assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(300))
+
+
+def test_appends_to_an_editable_table_keep_it_compacted(p):
+    t = p.table("log", [{"id": "a0", "x": 0}])
+    for i in range(1, 70):
+        t.append([{"id": f"a{i}", "x": i}])
+    path = pathlib.Path(p._runtime.store_uri) / "tables" / "log.lance"
+    wait_for(lambda: len(fragments(path)) < 64, what="compaction")
+    assert [r["x"] for r in rows(p, "SELECT x FROM log ORDER BY _pos")] == list(range(70))
 
 
 def double(x: int) -> int:

@@ -10,7 +10,7 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   the column, written in row order from the new cells, the values it held for the other
   rows (read only when some rows have no new cell), and NULL for deleted rows; one Lance
   `DataReplacement` swaps the files in, or, for a column's first cells, one `Merge` adds the
-  column with its files. Nothing is joined. Rows never move, so a table
+  column with its files. Nothing is joined. Rows keep their order, so a table
   read with its columns is a sequential scan, and recomputing a column writes new files for
   the column and its cell keys (`__fg_key_c`) in each fragment it touches.
 - A fragment holds at most 65 536 rows, so a commit of a few cells rewrites one small file.
@@ -26,6 +26,27 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   the same job at another `_pos` is a duplicate `_id`, an error, whether the two rows are
   in one commit or in two. A source or streaming call that yields one fails its job with
   a `DuplicateId` row in `fg.errors`.
+
+**Compaction** (`Tables::appended`, `Tables::compact`). Each commit of rows adds fragments,
+and every commit reads and writes a manifest listing them all. The process that commits a
+table's rows compacts the table in the background after every 64 such commits, one
+compaction per table at a time: the coordinator for commit logs and edits, the node runtime
+for a job in test mode.
+- Small fragments are rewritten into fragments of up to 65 536 rows, in their order, and the
+  indexes follow the rows. Fragments the `_id` index covers and fragments it does not are
+  compacted apart.
+- The files are rewritten while commits go on. The compaction commits between this
+  process's commits, under the table's write lock. When a commit since then rewrote one of
+  its fragments, the compaction does nothing.
+- A cell write prepared on a rewritten fragment is refused as stale and prepared again
+  ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
+  holds its row, so the cell finds its row by `_id`.
+- Old versions keep the old files until `fg gc`. A job yielding 1M rows in test mode (200
+  ms commits, 1 455 versions) ends with 48 fragments instead of 1 299 and 12 MB of manifests
+  instead of 111 MB, growing linearly with the commits. It stores 147 MB of data files
+  instead of 53 MB and 156 MB of index files instead of 74 MB, because each fragment of
+  65 536 rows is rewritten about 3 times while it fills (`benches/README.md`, "Compaction
+  during a job").
 
 **Indexes** (`indexes.rs`). The process that commits to a table maintains its Lance scalar
 indexes right after the commit: on a cluster, the coordinator for what commit logs carry,

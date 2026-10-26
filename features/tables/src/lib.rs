@@ -23,4 +23,6 @@ pub use indexes::{check_index_columns, is_scalar};
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 
 pub use schema::{cast_unified, unify};
-pub use tables::{CellWrite, FRAGMENT_ROWS, Prepared, Tables, is_commit_conflict, is_stale};
+pub use tables::{
+    COMPACT_AFTER, CellWrite, FRAGMENT_ROWS, Prepared, Tables, is_commit_conflict, is_stale,
+};

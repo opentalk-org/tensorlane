@@ -117,9 +117,6 @@ pub struct ProjectHost {
     ends: Mutex<HashMap<String, watch::Sender<Option<String>>>>,
     /// Locks held on the jobs this process runs itself (`own`), released when it exits.
     owned: Mutex<HashMap<String, File>>,
-    /// Per op cache and system table: the commits since its last compaction, and whether one
-    /// runs now (`appended`).
-    fragmented: Arc<Mutex<HashMap<String, (u32, bool)>>>,
     appends: Arc<crate::appends::Appends>,
 }
 
@@ -130,10 +127,6 @@ enum Build {
     First,
     Again,
 }
-
-/// Commits of rows to an op cache or system table between compactions: each adds a
-/// fragment, and every commit reads and writes a manifest listing them all.
-const COMPACT_AFTER: u32 = 64;
 
 /// The catalog URL of a project: `catalog` if given (e.g. Postgres), else SQLite next to a
 /// local store, else SQLite in the local cache directory.
@@ -177,7 +170,6 @@ impl ProjectHost {
             catalog_url,
             ends: Mutex::default(),
             owned: Mutex::default(),
-            fragmented: Arc::default(),
             appends: Arc::default(),
         };
         host.recover_logs().await?;
@@ -326,8 +318,8 @@ impl ProjectHost {
                             Err(e) => return Err(e),
                         };
                         let system = table.starts_with("cache:") || table.starts_with("fg.");
-                        if system && applied.version.is_some() {
-                            self.appended(&table);
+                        if applied.version.is_some() {
+                            self.tables.appended(&table);
                         }
                         let recorded = match (build, applied.version) {
                             (Build::Again, Some(v)) if !system => {
@@ -414,7 +406,7 @@ impl ProjectHost {
             (Build::First, _) => {
                 let appended = self.appends.append(&self.tables, table, rows, mark).await?;
                 if appended.first && appended.version.is_some() {
-                    self.appended(table);
+                    self.tables.appended(table);
                 }
                 appended.version
             }
@@ -426,42 +418,13 @@ impl ProjectHost {
                     .append_rows_with(table, rows, properties)
                     .await?;
                 if v.is_some() {
-                    self.appended(table);
+                    self.tables.appended(table);
                 }
                 v
             }
         };
         let built = fg_partitions::Built::Applied(version);
         Ok(entries.into_iter().map(|e| (e, built.clone())).collect())
-    }
-
-    /// Compact an op cache or system table in the background once it took `COMPACT_AFTER`
-    /// commits of rows since its last compaction. Project tables are not compacted here:
-    /// a rewrite would make every node's prepared cells of the same fragments stale.
-    fn appended(&self, table: &str) {
-        {
-            let mut f = self.fragmented.lock().unwrap();
-            let (commits, running) = f.entry(table.to_string()).or_default();
-            *commits += 1;
-            if *running || *commits < COMPACT_AFTER {
-                return;
-            }
-            *commits = 0;
-            *running = true;
-        }
-        let (tables, fragmented, table) = (
-            self.tables.clone(),
-            self.fragmented.clone(),
-            table.to_string(),
-        );
-        tokio::spawn(async move {
-            if let Err(e) = tables.compact(&table).await {
-                tracing::warn!(%table, "compacting failed: {e}");
-            }
-            if let Some(f) = fragmented.lock().unwrap().get_mut(&table) {
-                f.1 = false;
-            }
-        });
     }
 
     /// Bring the catalog up to date with the store's commit logs when a project opens: an
@@ -828,6 +791,7 @@ impl ProjectHost {
                 self.catalog
                     .record_commit(&table, *v, None, rows, None)
                     .await?;
+                self.tables.appended(&table);
             }
         }
         Ok(committed)
@@ -1147,7 +1111,7 @@ impl fg_tables::EditCommitter for ProjectHost {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, Int64Array, RecordBatch, UInt64Array};
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
     use fg_tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
 
     use super::*;
@@ -1691,7 +1655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn system_tables_are_compacted_as_logs_append_to_them() {
+    async fn tables_are_compacted_as_logs_append_to_them() {
         let dir = tempfile::tempdir().unwrap();
         let host = ProjectHost::open(
             "p",
@@ -1702,17 +1666,23 @@ mod tests {
         )
         .await
         .unwrap();
-        for i in 0..COMPACT_AFTER as i64 {
-            let rows = RecordBatch::try_from_iter([(
-                "x",
-                Arc::new(Int64Array::from(vec![i])) as ArrayRef,
-            )])
+        // A system table, and a project table a job's rows go to.
+        let tables = ["fg.tracebacks", "nums"];
+        for i in 0..fg_tables::COMPACT_AFTER as i64 * 2 {
+            let table = tables[i as usize % 2];
+            let rows = RecordBatch::try_from_iter([
+                (
+                    "_id",
+                    Arc::new(StringArray::from(vec![format!("r{i}")])) as ArrayRef,
+                ),
+                ("x", Arc::new(Int64Array::from(vec![i])) as ArrayRef),
+            ])
             .unwrap();
             let entry = fg_partitions::LogEntry {
                 job: "job-1".into(),
                 generation: 1,
                 merged: vec![],
-                table: "fg.tracebacks".into(),
+                table: table.into(),
                 kind: String::new(),
                 partitions: None,
                 rows: 0,
@@ -1743,14 +1713,23 @@ mod tests {
             .unwrap();
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
-            let ds = host.tables.latest("fg.tracebacks").await.unwrap().unwrap();
-            if ds.get_fragments().len() == 1 {
-                assert_eq!(ds.count_rows(None).await.unwrap(), COMPACT_AFTER as usize);
-                break;
+        for table in tables {
+            loop {
+                let ds = host.tables.latest(table).await.unwrap().unwrap();
+                // Fragments the `_id` index covers and those it does not compact apart.
+                if ds.get_fragments().len() < 16 {
+                    assert_eq!(
+                        ds.count_rows(None).await.unwrap(),
+                        fg_tables::COMPACT_AFTER as usize
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{table} not compacted"
+                );
+                tokio::task::yield_now().await;
             }
-            assert!(std::time::Instant::now() < deadline, "not compacted");
-            tokio::task::yield_now().await;
         }
     }
 

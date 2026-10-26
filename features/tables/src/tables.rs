@@ -47,6 +47,8 @@ enum Rows {
 /// touches, so fragments are kept small enough for that to cost about the cells written
 /// (retention compacts to the same size).
 pub const FRAGMENT_ROWS: usize = 65_536;
+/// Commits of rows to a table between two compactions of it (`Tables::appended`).
+pub const COMPACT_AFTER: u32 = 64;
 /// Lance's row address column (`lance_core::ROW_ADDR`).
 const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
@@ -94,6 +96,8 @@ pub struct Tables {
     opened: Mutex<HashMap<String, (Dataset, String)>>,
     /// The `index=` columns of each table a job of this process defined (`set_index`).
     pub(crate) index_columns: Mutex<HashMap<String, Vec<String>>>,
+    /// Per table: commits of rows since its last compaction, and whether one runs.
+    compactions: Mutex<HashMap<String, (u32, bool)>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -110,6 +114,7 @@ impl Tables {
             changes: Default::default(),
             opened: Mutex::default(),
             index_columns: Mutex::default(),
+            compactions: Mutex::default(),
         }
     }
 
@@ -994,10 +999,13 @@ impl Tables {
     }
 
     /// Rewrite `table`'s small fragments into large ones, so its manifest, which every
-    /// commit reads and writes, stays small. Indexes follow the rows. Commits made meanwhile
-    /// keep theirs: a conflicting one makes this a no-op.
+    /// commit reads and writes, stays small. Indexes follow the rows. The files are rewritten
+    /// beside this process's commits and committed between them. A commit that rewrote one
+    /// of the fragments since makes this a no-op; a prepared write against one of them is
+    /// refused as stale (`is_stale`) and prepared again.
     pub async fn compact(&self, table: &str) -> Result<()> {
-        use lance::dataset::optimize::{CompactionOptions, compact_files};
+        use lance::dataset::index::DatasetIndexRemapperOptions;
+        use lance::dataset::optimize::{CompactionOptions, commit_compaction, plan_compaction};
         let Some(mut ds) = self.latest(table).await? else {
             return Ok(());
         };
@@ -1005,10 +1013,52 @@ impl Tables {
             target_rows_per_fragment: FRAGMENT_ROWS,
             ..CompactionOptions::default()
         };
-        match compact_files(&mut ds, options, None).await.map_err(lerr) {
+        let plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
+        let read = &ds;
+        let rewritten: Vec<_> = futures::future::try_join_all(
+            plan.compaction_tasks()
+                .map(|t| async move { t.execute(read).await }),
+        )
+        .await
+        .map_err(lerr)?;
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        let remap = Arc::new(DatasetIndexRemapperOptions::default());
+        match commit_compaction(&mut ds, rewritten, remap, &options)
+            .await
+            .map_err(lerr)
+        {
             Err(e) if is_commit_conflict(&e) => Ok(()),
-            r => r.map(|_| ()),
+            Err(e) => Err(e),
+            Ok(_) => {
+                self.committed(table, &ds);
+                Ok(())
+            }
         }
+    }
+
+    /// Note a commit of rows to `table`: every `COMPACT_AFTER` of them, `table` is compacted
+    /// in the background, one compaction at a time per table.
+    pub fn appended(self: &Arc<Self>, table: &str) {
+        {
+            let mut c = self.compactions.lock().unwrap();
+            let (commits, running) = c.entry(table.to_string()).or_default();
+            *commits += 1;
+            if *running || *commits < COMPACT_AFTER {
+                return;
+            }
+            *commits = 0;
+            *running = true;
+        }
+        let (this, table) = (self.clone(), table.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = this.compact(&table).await {
+                tracing::warn!(%table, "compacting failed: {e}");
+            }
+            if let Some(c) = this.compactions.lock().unwrap().get_mut(&table) {
+                c.1 = false;
+            }
+        });
     }
 
     /// `batches` as one batch of `ds`'s schema, after adding the columns they bring to `ds`.
@@ -3049,6 +3099,72 @@ mod layout_tests {
         let ids = rest.column_by_name("_id").unwrap().as_string::<i32>();
         assert_eq!(ids.iter().collect::<Vec<_>>(), [Some("r9")]);
         assert!(rest.column_by_name("y").is_some());
+    }
+
+    #[tokio::test]
+    async fn cells_prepared_or_addressed_before_a_compaction_still_land_on_their_rows() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        for i in 0..3 {
+            t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
+                .await
+                .unwrap();
+        }
+        t.write_cells("t", vec![cells(&["r0"])]).await.unwrap();
+        let before = t.latest("t").await.unwrap().unwrap();
+        let prepared = t
+            .prepare_cells("t", &cells(&["r1"]).batch)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        // r3's cell carries the address it was read at.
+        let read: Vec<RecordBatch> = t
+            .scan_addressed(&before, 100)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let read = concat_batches(&read[0].schema(), &read).unwrap();
+        let ids = read.column_by_name("_id").unwrap().as_string::<i32>();
+        let r3 = (0..read.num_rows())
+            .find(|i| ids.value(*i) == "r3")
+            .unwrap();
+        let addr = read.column_by_name(ROWADDR_COLUMN).unwrap().slice(r3, 1);
+        let mut addressed = cells(&["r3"]);
+        addressed.batch = RecordBatch::try_from_iter(
+            addressed
+                .batch
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| f.name().clone())
+                .zip(addressed.batch.columns().iter().cloned())
+                .chain([(ROWADDR_COLUMN.to_string(), addr)]),
+        )
+        .unwrap();
+
+        t.compact("t").await.unwrap();
+        assert_eq!(
+            t.latest("t").await.unwrap().unwrap().get_fragments().len(),
+            1
+        );
+        let stale = t.commit_prepared("t", prepared).await;
+        assert!(stale.as_ref().is_err_and(is_stale), "{stale:?}");
+        let prepared = t
+            .prepare_cells("t", &cells(&["r1"]).batch)
+            .await
+            .unwrap()
+            .unwrap()
+            .0;
+        t.commit_prepared("t", prepared).await.unwrap();
+        t.write_cells("t", vec![addressed]).await.unwrap();
+        let y = |i: usize| Some(format!("Yr{i}"));
+        assert_eq!(ys(&t).await, vec![y(0), y(1), None, y(3), None, None]);
     }
 
     #[tokio::test]

@@ -1039,7 +1039,7 @@ rate) and on how many machines.
 - Coordinator: about 10 commits/s, none per row. Measured on one host (debug, 3–6 nodes):
   4.3–6.4% of a core at 10 commits/s, flat over 520 commits within the noise of the
   measurement. The coordinator joins the op cache and `fg.*` rows of logs arriving within
-  100 ms into one commit per table, and compacts those tables every 64 commits.
+  100 ms into one commit per table, and compacts every table each 64 commits of rows.
   `fg.calls` for 1→N ops is per parent row,
   so it lives in Lance like `fg.logs` and `fg.errors`.
 - Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,
