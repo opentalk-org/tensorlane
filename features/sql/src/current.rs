@@ -110,7 +110,10 @@ fn split(e: &Expr) -> Option<(Expr, Expr)> {
             ) && literal(right) =>
         {
             let (value, check) = current_of(left)?;
-            Some((Expr::BinaryExpr(BinaryExpr::new(value, *op, right.clone())), check))
+            Some((
+                Expr::BinaryExpr(BinaryExpr::new(value, *op, right.clone())),
+                check,
+            ))
         }
         Expr::Between(b) if literal(&b.low) && literal(&b.high) => {
             let (value, check) = current_of(&b.expr)?;
@@ -119,7 +122,10 @@ fn split(e: &Expr) -> Option<(Expr, Expr)> {
         }
         Expr::InList(l) if l.list.iter().all(literal) => {
             let (value, check) = current_of(&l.expr)?;
-            Some((Expr::InList(InList::new(value, l.list.clone(), l.negated)), check))
+            Some((
+                Expr::InList(InList::new(value, l.list.clone(), l.negated)),
+                check,
+            ))
         }
         _ => None,
     }
@@ -133,7 +139,12 @@ fn current_of(e: &Expr) -> Option<(Box<Expr>, Expr)> {
     if f.func.name() != "__fg_current" {
         return None;
     }
-    let [value, recipe, Expr::Literal(ScalarValue::Utf8(Some(hex)), _)] = f.args.as_slice() else {
+    let [
+        value,
+        recipe,
+        Expr::Literal(ScalarValue::Utf8(Some(hex)), _),
+    ] = f.args.as_slice()
+    else {
         return None;
     };
     let stored = fg_core::Key::from_hex(hex)?.stored();

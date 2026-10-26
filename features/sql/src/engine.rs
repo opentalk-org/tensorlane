@@ -1030,8 +1030,14 @@ mod tests {
         let mut columns = base.columns().to_vec();
         let mut fields: Vec<_> = base.schema().fields().iter().cloned().collect();
         // `y` is `x % 100`, computed under the current recipe for even rows only.
-        columns.push(Arc::new(Int64Array::from_iter_values((0..n).map(|i| i % 100))));
-        fields.push(Arc::new(arrow::datatypes::Field::new("y", arrow::datatypes::DataType::Int64, true)));
+        columns.push(Arc::new(Int64Array::from_iter_values(
+            (0..n).map(|i| i % 100),
+        )));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            "y",
+            arrow::datatypes::DataType::Int64,
+            true,
+        )));
         columns.push(fg_tables::key_array(
             (0..n).map(|i| Some(if i % 2 == 0 { current } else { old })),
         ));
@@ -1040,8 +1046,8 @@ mod tests {
             fg_tables::key_type(),
             true,
         )));
-        let batch = RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
-            .unwrap();
+        let batch =
+            RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns).unwrap();
         tables.append_rows("t", vec![batch]).await.unwrap();
         let snapshot = Snapshot {
             recipes: Some(HashMap::from([("t.y".to_string(), current.to_hex())])),
@@ -1051,18 +1057,29 @@ mod tests {
             ("SELECT count(*) AS c FROM t WHERE y = 7", 0),
             (
                 "SELECT count(*) AS c FROM t WHERE y BETWEEN 6 AND 8",
-                (0..n).filter(|i| i % 2 == 0 && (6..=8).contains(&(i % 100))).count(),
+                (0..n)
+                    .filter(|i| i % 2 == 0 && (6..=8).contains(&(i % 100)))
+                    .count(),
             ),
-            ("SELECT count(*) AS c FROM t WHERE y IN (4, 5) AND x < 1000", 10),
+            (
+                "SELECT count(*) AS c FROM t WHERE y IN (4, 5) AND x < 1000",
+                10,
+            ),
         ] {
-            let df = sql.dataframe(query, &Params::None, &snapshot).await.unwrap();
+            let df = sql
+                .dataframe(query, &Params::None, &snapshot)
+                .await
+                .unwrap();
             let physical = df.clone().create_physical_plan().await.unwrap();
             let p = datafusion::physical_plan::displayable(physical.as_ref())
                 .indent(true)
                 .to_string();
             assert!(p.contains("__fg_zone_y"), "{query}: {p}");
             let out = df.collect().await.unwrap();
-            let c = out[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            let c = out[0]
+                .column(0)
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0);
             assert_eq!(c as usize, expected, "{query}");
         }
     }

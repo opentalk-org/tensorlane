@@ -249,9 +249,7 @@ impl Tables {
             // again by each commit, so rewritten ones wait like a BTREE's.
             let due = match w.kind {
                 Kind::BTree => unindexed >= ID_INDEX_MIN_ROWS.max(indexed / 4),
-                Kind::Zone => {
-                    appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4)
-                }
+                Kind::Zone => appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4),
             };
             if due {
                 fold.push(w.name.clone());
