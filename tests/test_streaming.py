@@ -104,7 +104,7 @@ def test_trainer_yields_metrics_and_returns(p, fn, kw):
 def test_a_store_false_stream_does_not_run_when_its_reader_hits(p):
     t = numbered(p, "t", 30)
     batches = fg.op(collate, store=False)(t, size=3)
-    run = fg.op(train)(batches, steps=5)
+    run = fg.op(train, store=True)(batches, steps=5)
     first = p.run(batches, run).wait()
     assert first.status == "succeeded", first._error
     again = progress(p.run(batches, run).wait())
@@ -245,8 +245,8 @@ def count_rows(xs: Iterable[dict]) -> int:
 
 def test_calling_an_op_again_on_the_same_unnamed_input_hits(p):
     t = numbered(p, "t", 6)
-    batches = fg.op(collate)(t, size=2)
-    trainer = fg.op(train)
+    batches = fg.op(collate, store=True)(t, size=2)
+    trainer = fg.op(train, store=True)
     assert p.run(batches, trainer(batches, steps=2)).wait().status == "succeeded"
     again = progress(p.run(trainer(batches, steps=2)).wait())
     assert (again["train"]["done"], again["train"]["cached"]) == (0, 2)

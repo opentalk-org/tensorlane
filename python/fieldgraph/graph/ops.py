@@ -246,12 +246,12 @@ class Op:
         args = [a for a in typing.get_args(hint) if a is not type(None)] if typing.get_origin(hint) else []
         return args[0] if args else hint
 
-    def _stores(self, named: bool) -> bool:
+    def _stores(self, default: bool) -> bool:
         """Whether its outputs are stored: `store=` if given, else whether any output is
-        named, it resumes, or it keeps a disk cache (an actor's log is a named output)."""
+        named (an actor's log is), it is a DDP group, it resumes or keeps a disk cache."""
         if self._store is not None:
             return self._store
-        return named or self._resume is not None or self._disk_cache
+        return default or self._resume is not None or self._disk_cache
 
     def _spec(self, store: bool) -> dict[str, Any]:
         return {

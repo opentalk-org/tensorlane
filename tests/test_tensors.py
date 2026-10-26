@@ -173,6 +173,7 @@ def test_downstream_cells_hit_when_only_the_layout_changes(p, tmp_path):
     p.run(t.feat, t.norm).wait()
     produce2 = fg.op(_f_order, name="produce2")
     t["feat"] = produce2(t.n)
+    t["norm"] = fg.op(_norms)(t.feat)  # reads produce2's values now
     job = p.run(t.feat, t.norm).wait()
     progress = {r["op"]: r for r in job.progress().to_pylist()}
     assert progress["produce2"]["done"] == 2

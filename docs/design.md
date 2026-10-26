@@ -747,7 +747,9 @@ planned, never per row:
   table of its yields. Naming `run.of(T)` stores the call itself: a rerun that reads its
   `.result` or its other yield types hits too.
 - Stored, when the op has `resume=` (resuming reads its stored yields), `disk_cache=True`,
-  or serves `p.actor` (its call log is a named table).
+  or serves `p.actor` (its call log is a named table), and when a streaming call without
+  `by=` runs on a worker with `count` > 1: a DDP group runs on its own ranks, never inside
+  its reader (section 3.5).
 - Otherwise not stored, like `store=False`. An op used both named and unnamed is stored.
 - `store=True` or `store=False` wins over the rule. `p.table(name, op(...))` over an op
   with `store=False` is an error: read the output unnamed to keep it unstored. A

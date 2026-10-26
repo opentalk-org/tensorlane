@@ -249,12 +249,22 @@ class Builder:
         return named
 
     def spec(self) -> dict[str, Any]:
-        named = self.named_ops()
+        workers = self.project._worker_specs(set(self.ops))
+        count = {o: w["count"] for w in workers for o in w["ops"]}
+        # A DDP group runs on its own ranks, never inside its reader.
+        stored = self.named_ops() | {
+            n.op.name
+            for n in self.node_objs.values()
+            if isinstance(n, CallNode)
+            and n.shape in ("stream", "reduce")
+            and n.op._by is None
+            and count.get(n.op.name, 1) > 1
+        }
         return {
-            "ops": [o._spec(o._stores(o.name in named)) for o in self.ops.values()],
+            "ops": [o._spec(o._stores(o.name in stored)) for o in self.ops.values()],
             "nodes": list(self.nodes.values()),
             "tables": list(self.tables.values()),
-            "workers": self.project._worker_specs(set(self.ops)),
+            "workers": workers,
         }
 
 
