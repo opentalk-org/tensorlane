@@ -218,7 +218,8 @@ async fn run(
         .await
         {
             Ok(again) => {
-                let (done, kept, again) = carry(std::mem::take(&mut batch), again);
+                let (done, kept, again) =
+                    carry(std::mem::take(&mut batch), again, |p| p.due.urgent());
                 for p in done {
                     let _ = p.done.send(p.result);
                 }
@@ -264,11 +265,17 @@ fn cells(writes: &[Write]) -> bool {
 
 /// Split a written log's batch: the pendings that are done, and those with a write in
 /// `again` (stale), which stay for the next log, in order, with `again`'s indices into them.
-fn carry<P>(batch: Vec<P>, again: Vec<Unit>) -> (Vec<P>, Vec<P>, Vec<Unit>) {
+/// An urgent pending queued after a stale one stays too: it waits for everything queued
+/// before it, and the next log goes at once for it.
+fn carry<P>(
+    batch: Vec<P>,
+    again: Vec<Unit>,
+    urgent: impl Fn(&P) -> bool,
+) -> (Vec<P>, Vec<P>, Vec<Unit>) {
     let (mut done, mut kept) = (Vec::new(), Vec::new());
     let mut index = vec![usize::MAX; batch.len()];
     for (i, p) in batch.into_iter().enumerate() {
-        if again.iter().any(|u| u.members.contains(&i)) {
+        if again.iter().any(|u| u.members.contains(&i)) || (!kept.is_empty() && urgent(&p)) {
             index[i] = kept.len();
             kept.push(p);
         } else {
@@ -548,11 +555,24 @@ mod tests {
             Unit::new(vec![1, 3], vec![], false),
             Unit::new(vec![3], vec![], false),
         ];
-        let (done, kept, again) = carry(vec!["a", "b", "c", "d"], again);
+        let (done, kept, again) = carry(vec!["a", "b", "c", "d"], again, |_| false);
         assert_eq!(done, ["a", "c"]);
         assert_eq!(kept, ["b", "d"]);
         let members: Vec<Vec<usize>> = again.into_iter().map(|u| u.members).collect();
         assert_eq!(members, [vec![0, 1], vec![1]]);
+    }
+
+    #[test]
+    fn an_urgent_pending_after_a_stale_one_stays_for_the_next_log() {
+        // "b" is a tick commit found stale; "a" and "d" are flushes, "c" a tick commit.
+        let again = vec![Unit::new(vec![1], vec![], false)];
+        let (done, kept, again) = carry(vec!["a!", "b", "c", "d!"], again, |p: &&str| {
+            p.ends_with('!')
+        });
+        assert_eq!(done, ["a!", "c"]);
+        assert_eq!(kept, ["b", "d!"]);
+        let members: Vec<Vec<usize>> = again.into_iter().map(|u| u.members).collect();
+        assert_eq!(members, [vec![0]]);
     }
 
     #[test]
@@ -611,7 +631,7 @@ mod tests {
         assert!(again.iter().all(|u| u.alone));
         assert_eq!(again.iter().map(ids).collect::<Vec<_>>(), [["a"], ["b"]]);
         // The next log: the leases' cells in an entry each, and only lease 1 is refused.
-        let (done, mut batch, stale) = carry(batch, again);
+        let (done, mut batch, stale) = carry(batch, again, |p| p.due.urgent());
         assert!(done.is_empty());
         let groups = units(&mut batch, stale);
         assert_eq!(groups.len(), 2, "never merged again");
