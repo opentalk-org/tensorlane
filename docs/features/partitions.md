@@ -129,7 +129,9 @@ side).
   coordinator restart gets the same results without the log being built twice.
 - Building a log, cells of rows the same log writes join those rows, and rows upserted into
   a table that had no version when the job was planned are appended when none of the
-  job's work was handed out twice (they cannot exist yet).
+  job's work was handed out twice (they cannot exist yet). Their `_id`s are looked up
+  first: a row of the job with the same `_id` at another position fails the build, and
+  the job, with `DuplicateId` in `fg.errors`.
 - Everything a node runtime commits goes through it: rows and cells of tables, cache
   entries, set-based views (one prepared write of the whole view: files, no rows), and
   system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
@@ -141,6 +143,14 @@ side).
   background after every 64 of them (one compaction per table at a time). It does not
   compact project tables: the rewrite would make the cells nodes prepared on those
   fragments stale.
+- A log's appends to an op cache, `fg.calls`, `fg.errors` or `fg.logs` wait up to 100 ms
+  for other logs' appends to the same table, and all go in one commit (a commit costs
+  about 1.8 ms of coordinator CPU, debug, whatever its rows). At most one log per node
+  joins a commit, since a node waits for its log's reply. The log is durable before its
+  build, so the wait delays only the reply and when the rows become visible (up to 100 ms
+  after the log's project table commits). When the joined commit fails, each log's rows
+  go alone, so one log's rows never fail another's. A log built again after a crash
+  appends at once.
 - Test mode keeps committing to Lance directly.
 
 ## Streaming into the home node
@@ -224,9 +234,16 @@ project opens:
   those cells.
 - A build that fails is final: the log is sealed with every entry refused (its node's
   commits failed), and no later open builds it again.
-- Not covered: a coordinator that dies during a build. The log is not sealed, so the node's
-  retry or the next open builds it again, and the op cache and `fg.*` rows of the tables
-  built before the crash are appended twice.
+- A coordinator that dies during a build leaves the log unsealed, so the next open builds
+  it again, writing each row once:
+  - Every Lance commit of a build that adds rows (op cache and `fg.*` appends, prepared
+    writes) carries the log's node, its sequence number, the log entries its writes come
+    from and its index among their commits in its transaction properties.
+  - The second build reads those properties of each table's versions, newest first, back
+    to a commit of the node's previous log, and skips a commit when any of its entries
+    holds it (the fence may group the entries otherwise the second time).
+  - A skipped project table commit is recorded in the catalog when the catalog lacks it.
+  - Every other write (upserts, cells, deletes, views) runs again: each is idempotent.
 
 ## Generator calls across machines
 

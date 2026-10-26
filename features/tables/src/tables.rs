@@ -29,6 +29,21 @@ use crate::columns::ROWADDR_COLUMN;
 use crate::columns::null_column;
 use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
 
+/// Versions `Tables::latest` steps through before it lists them instead.
+const STEPS: usize = 8;
+/// A local store's file that changes before GC removes versions (`Tables::removing_versions`).
+const GC_MARKER: &str = "_gc";
+/// How `Tables::write_rows` relates rows to the table's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Replace rows with the same `_id`.
+    Merge,
+    /// Append, unchecked (cache entries, system records).
+    Append,
+    /// Append, failing on a row of the same job with the same `_id` at another position.
+    New,
+}
+
 /// Name of the scalar index over `_id`.
 pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
@@ -54,6 +69,9 @@ pub struct Tables {
     store: Store,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
+    /// The latest version of each table opened so far, with the GC marker read before it
+    /// was found (`latest`).
+    opened: Mutex<HashMap<String, (Dataset, String)>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -66,6 +84,7 @@ impl Tables {
             store,
             locks: Mutex::new(HashMap::new()),
             changes: Default::default(),
+            opened: Mutex::default(),
         }
     }
 
@@ -131,7 +150,54 @@ impl Tables {
     }
 
     /// The latest version, or `None` if the table has never been written.
+    /// The latest version of `table`. In a local directory finding it lists every version,
+    /// so a table opened before steps from the version it had then: one probe for a newer
+    /// manifest, and one manifest read per version committed since. Versions above it are
+    /// contiguous unless GC removed some since, which changes the store's GC marker first
+    /// (`removing_versions`); then the versions are listed.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
+        let Some(dir) = self.store.local_dir() else {
+            return self.open_latest(table).await;
+        };
+        let opened = self.opened.lock().unwrap().get(table).cloned();
+        if let Some((ds, marker)) = opened
+            && let Some(ds) = step_to_latest(ds).await
+            && gc_marker(dir) == marker
+        {
+            self.opened
+                .lock()
+                .unwrap()
+                .insert(table.to_string(), (ds.clone(), marker));
+            return Ok(Some(ds));
+        }
+        let marker = gc_marker(dir);
+        let ds = self.open_latest(table).await?;
+        let mut opened = self.opened.lock().unwrap();
+        match &ds {
+            Some(ds) => opened.insert(table.to_string(), (ds.clone(), marker)),
+            None => opened.remove(table),
+        };
+        Ok(ds)
+    }
+
+    /// Change the store's GC marker: called before versions of a table are removed, so no
+    /// process steps over the gap they leave (`latest`).
+    pub fn removing_versions(&self) -> Result<()> {
+        let Some(dir) = self.store.local_dir() else {
+            return Ok(());
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let marker = format!("{nanos}.{}", std::process::id());
+        let tmp = dir.join(format!("{GC_MARKER}.{marker}"));
+        std::fs::write(&tmp, marker)?;
+        std::fs::rename(tmp, dir.join(GC_MARKER))?;
+        Ok(())
+    }
+
+    async fn open_latest(&self, table: &str) -> Result<Option<Dataset>> {
         let open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
             .with_session(self.store.lance().session())
             .with_store_params(self.store.object_params().await?);
@@ -250,19 +316,68 @@ impl Tables {
     /// Insert rows (system columns first), idempotent by `_id`: a row whose `_id` exists
     /// replaces it. Returns the new Lance version.
     pub async fn upsert_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, true).await
+        self.write_rows(table, batches, Rows::Merge, None).await
     }
 
     /// Append rows known to be new (no `_id` check). Returns the new Lance version.
     pub async fn append_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, false).await
+        self.write_rows(table, batches, Rows::Append, None).await
+    }
+
+    /// Append rows of a job none of which can be in `table` yet: a row of the same job with
+    /// the same `_id` at another position fails the commit (`duplicate _id`), and nothing
+    /// is written. Returns the new Lance version.
+    pub async fn append_new_rows(
+        &self,
+        table: &str,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Option<u64>> {
+        self.write_rows(table, batches, Rows::New, None).await
+    }
+
+    /// [`Tables::append_rows`] with `properties` in the commit's transaction
+    /// ([`Tables::properties_back`] reads them).
+    pub async fn append_rows_with(
+        &self,
+        table: &str,
+        batches: Vec<RecordBatch>,
+        properties: HashMap<String, String>,
+    ) -> Result<Option<u64>> {
+        self.write_rows(table, batches, Rows::Append, Some(Arc::new(properties)))
+            .await
+    }
+
+    /// The transaction properties of `table`'s versions, newest first, passed to `each`
+    /// until it returns `false` or the versions end (the first, or one GC removed).
+    pub async fn properties_back(
+        &self,
+        table: &str,
+        mut each: impl FnMut(u64, &HashMap<String, String>) -> bool,
+    ) -> Result<()> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        let none = HashMap::new();
+        for v in (1..=ds.version().version).rev() {
+            let Ok(tx) = ds.read_transaction_by_version(v).await else {
+                return Ok(());
+            };
+            let props = tx
+                .as_ref()
+                .and_then(|t| t.transaction_properties.as_deref());
+            if !each(v, props.unwrap_or(&none)) {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     async fn write_rows(
         &self,
         table: &str,
         batches: Vec<RecordBatch>,
-        merge: bool,
+        rows: Rows,
+        properties: Option<Arc<HashMap<String, String>>>,
     ) -> Result<Option<u64>> {
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
         if batches.is_empty() {
@@ -281,13 +396,14 @@ impl Tables {
                     .iter()
                     .map(|b| align_to_schema(&drop_null_columns(b), &schema))
                     .collect::<Result<Vec<_>>>()?;
-                if merge {
+                if rows != Rows::Append {
                     let all = concat_batches(&schema, &aligned).map_err(Error::storage)?;
                     aligned = vec![dedupe_rows(table, &all)?];
                 }
                 let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
                 let params = WriteParams {
                     mode: WriteMode::Create,
+                    transaction_properties: properties.clone(),
                     ..self.create_params().await?
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
@@ -298,17 +414,23 @@ impl Tables {
                     // Another process (a node runtime) created it first: write into it.
                     Err(e) if e.to_string().contains("already exists") => {
                         drop(_guard);
-                        Box::pin(self.write_rows(table, batches, merge)).await
+                        Box::pin(self.write_rows(table, batches, rows, properties)).await
                     }
                     Err(e) => Err(lerr(e)),
                 }
             }
-            Some(mut ds) if !merge => {
-                let batch = Self::aligned_to(&mut ds, &batches).await?;
+            Some(mut ds) if rows != Rows::Merge => {
+                let mut batch = Self::aligned_to(&mut ds, &batches).await?;
+                if rows == Rows::New {
+                    batch = dedupe_rows(table, &batch)?;
+                    check_duplicates(table, &batch, &existing_rows(&ds, &batch).await?)?;
+                }
                 let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
-                ds.append(reader, Some(write_params()))
-                    .await
-                    .map_err(lerr)?;
+                let params = WriteParams {
+                    transaction_properties: properties,
+                    ..write_params()
+                };
+                ds.append(reader, Some(params)).await.map_err(lerr)?;
                 let version = ds.version().version;
                 // An op cache is probed by key, never by `_id`.
                 if !table.starts_with("cache:") {
@@ -1155,6 +1277,11 @@ impl Prepared {
         self.cells.as_deref()
     }
 
+    /// Properties for the commit's transaction ([`Tables::properties_back`] reads them).
+    pub fn set_properties(&mut self, properties: HashMap<String, String>) {
+        self.tx.transaction_properties = Some(Arc::new(properties));
+    }
+
     /// The row count and cell columns as a JSON line, then the transaction's protobuf.
     pub fn encode(&self) -> Vec<u8> {
         use prost::Message;
@@ -1432,6 +1559,22 @@ fn fragment_column(
         })
         .collect();
     arrow::compute::interleave(&sources, &picks).map_err(Error::storage)
+}
+
+/// The GC marker of the local store at `dir` (empty before the first GC).
+fn gc_marker(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join(GC_MARKER)).unwrap_or_default()
+}
+
+/// `ds` moved to the version with no next one; `None` after `STEPS` versions or an error.
+async fn step_to_latest(mut ds: Dataset) -> Option<Dataset> {
+    for _ in 0..STEPS {
+        if !ds.has_successor_version().await.ok()? {
+            return Some(ds);
+        }
+        ds = ds.checkout_version(ds.version().version + 1).await.ok()?;
+    }
+    None
 }
 
 fn write_params() -> WriteParams {
@@ -1935,6 +2078,54 @@ mod tests {
             &user,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_latest_version_follows_commits_of_other_processes() {
+        let tmp = fg_testing::TempStore::new();
+        let (root, cache) = (tmp.store().to_str().unwrap().to_string(), tmp.cache());
+        let (mine, theirs) = (
+            Tables::new(Store::open(&root, &cache).await.unwrap()),
+            Tables::new(Store::open(&root, &cache).await.unwrap()),
+        );
+        let row = |x: i64| {
+            RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![x])) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        mine.append_rows("t", vec![row(0)]).await.unwrap();
+        assert_eq!(mine.latest_version("t").await.unwrap(), Some(1));
+        for commits in [1, STEPS + 3] {
+            let mut last = 0;
+            for i in 0..commits {
+                last = theirs
+                    .append_rows("t", vec![row(i as i64)])
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(mine.latest_version("t").await.unwrap(), Some(last));
+        }
+        // GC removes the versions above a tagged one this process saw last.
+        let seen = mine.latest_version("t").await.unwrap().unwrap();
+        theirs.tag("t", "kept", seen).await.unwrap();
+        for i in 0..3 {
+            theirs.append_rows("t", vec![row(i)]).await.unwrap();
+        }
+        let ds = theirs.latest("t").await.unwrap().unwrap();
+        let policy = lance::dataset::cleanup::CleanupPolicyBuilder::default()
+            .before_timestamp(ds.version().timestamp)
+            .error_if_tagged_old_versions(false)
+            .build();
+        theirs.removing_versions().unwrap();
+        let removed = ds.cleanup_with_policy(policy).await.unwrap().old_versions;
+        assert!(removed >= 2, "{removed}");
+        assert_eq!(
+            mine.latest_version("t").await.unwrap(),
+            Some(ds.version().version)
+        );
     }
 
     #[tokio::test]
