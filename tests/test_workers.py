@@ -692,8 +692,9 @@ def test_a_stream_oom_killed_twice_at_one_point_fails(cluster, monkeypatch, modu
     job = p.run(out)
     assert job.wait(300).status == "failed"
     assert "twice at the same read positions" in job._error
-    [err] = {(r["error_type"]) for r in rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [job.id])}
-    assert err == "OutOfMemory"
+    errs = rows(p, "SELECT error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    [end] = [e for e in errs if e["message"] == job._error]
+    assert {e["error_type"] for e in errs if e is not end} == {"OutOfMemory"}
 
 
 def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeypatch, module, counter):
