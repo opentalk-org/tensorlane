@@ -743,7 +743,9 @@ def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, mo
 
 
 def test_continuous_job_survives_a_node_restart(tmp_path, monkeypatch, module, counter):
-    c = Cluster(tmp_path)
+    # The rejoin grace is for jobs a restarted coordinator reloads: a job whose node goes
+    # away under a running coordinator is leased to the next node at once.
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
     try:
         first = c.node("h1")
         m = counted_ops(module, counter.path)
