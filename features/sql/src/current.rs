@@ -43,7 +43,7 @@ impl ScalarUDFImpl for Current {
         };
         let value = value.to_array(n)?;
         let recipe = recipe.to_array(n)?;
-        let current = fg_core::Key::from_hex(current);
+        let current = fg_core::Key::from_hex(current).map(|k| k.stored());
         let keep = BooleanArray::from(
             (0..n)
                 .map(|i| current.is_some() && fg_tables::key_at(recipe.as_ref(), i) == current)

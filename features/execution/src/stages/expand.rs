@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow::array::{AsArray, RecordBatch, UInt32Array};
 use arrow::compute::concat_batches;
 use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
-use fg_core::{Error, Key, Result, new_call_id};
+use fg_core::{Error, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
@@ -237,14 +237,14 @@ impl ExpandStage {
         let pos = positions(&batch);
 
         // Probe the cache: a parent's entries are its children (or one marker row if none).
-        let mut from_cache: HashMap<Key, Vec<usize>> = HashMap::new();
+        let mut from_cache: HashMap<StoredKey, Vec<usize>> = HashMap::new();
         let mut cached: Option<RecordBatch> = None;
         if !ctx.refresh(&self.op.name) {
             let found = ctx.op_cache(&self.op.name).await?.lookup(&keys).await?;
             if !found.is_empty() {
                 let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
                 let idx = u32s(&cb, INDEX);
-                let mut by_key: BTreeMap<Key, Vec<(u32, usize)>> = BTreeMap::new();
+                let mut by_key: BTreeMap<StoredKey, Vec<(u32, usize)>> = BTreeMap::new();
                 for (j, k) in entry_keys(&cb).into_iter().enumerate() {
                     if let Some(k) = k {
                         by_key
@@ -268,7 +268,7 @@ impl ExpandStage {
             }
         }
         let misses: Vec<u32> = (0..n as u32)
-            .filter(|i| !from_cache.contains_key(&keys[*i as usize]))
+            .filter(|i| !from_cache.contains_key(&keys[*i as usize].stored()))
             .collect();
         let mut computed: Option<RecordBatch> = None;
         let mut failed = vec![false; n];
@@ -390,7 +390,7 @@ impl ExpandStage {
             if failed[i] {
                 continue;
             }
-            let picks: Vec<(usize, usize)> = match from_cache.get(&keys[i]) {
+            let picks: Vec<(usize, usize)> = match from_cache.get(&keys[i].stored()) {
                 Some(rows) => rows.iter().map(|j| (0, *j)).collect(),
                 None => {
                     fresh_parents.push(i);
@@ -509,7 +509,7 @@ impl ExpandStage {
                     } else {
                         format!(
                             "(_parent = {p} AND {KEY_COLUMN} <> X'{}')",
-                            keys[*i].to_hex()
+                            keys[*i].stored().to_hex()
                         )
                     }
                 })
@@ -539,7 +539,7 @@ impl ExpandStage {
         &self,
         ctx: &Arc<Ctx>,
         children: &RecordBatch,
-    ) -> Result<(HashMap<String, (Key, usize)>, Option<RecordBatch>)> {
+    ) -> Result<(HashMap<String, (StoredKey, usize)>, Option<RecordBatch>)> {
         let Some(ds) = ctx.tables.latest(&self.table).await? else {
             return Ok((HashMap::new(), None));
         };

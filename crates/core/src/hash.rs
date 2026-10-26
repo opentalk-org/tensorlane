@@ -23,6 +23,27 @@ impl Key {
     pub fn from_hex(s: &str) -> Option<Key> {
         blake3::Hash::from_hex(s).ok().map(|h| Key(*h.as_bytes()))
     }
+
+    pub fn stored(&self) -> StoredKey {
+        StoredKey(self.0[..16].try_into().unwrap())
+    }
+}
+
+/// A key as the internal columns (`__fg_*`) of tables and op caches store it: its first 16
+/// bytes. Two of 10^9 cells of one op share one with probability n²/2^129, below 10^-20.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub struct StoredKey(pub [u8; 16]);
+
+impl From<Key> for StoredKey {
+    fn from(k: Key) -> StoredKey {
+        k.stored()
+    }
+}
+
+impl StoredKey {
+    pub fn to_hex(&self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 impl fmt::Debug for Key {

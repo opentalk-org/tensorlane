@@ -10,7 +10,7 @@ pub fn merge_probe(computed: &[Key], stored: &dyn Array) -> Vec<bool> {
         return vec![false; computed.len()];
     };
     (0..computed.len())
-        .map(|i| k.is_valid(i) && k.value(i) == computed[i].0)
+        .map(|i| k.is_valid(i) && k.value(i) == computed[i].stored().0)
         .collect()
 }
 

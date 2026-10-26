@@ -75,7 +75,7 @@ def referenced(path: pathlib.Path) -> tuple[int, int, dict[str, tuple[int, set]]
             f = path / "data" / df.path
             data += f.stat().st_size
             md = LanceFileReader(str(f)).metadata()
-            for name, col in zip(leaves(md.schema), md.columns, strict=True):
+            for name, col in zip(leaves(md.schema), md.columns, strict=False):
                 c = columns[name]
                 c[0] += sum(b.size for pg in col.pages for b in pg.buffers)
                 c[0] += sum(b.size for b in col.column_buffers)

@@ -5,7 +5,7 @@ use arrow::array::{
     StringArray, new_null_array,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use fg_core::{Error, Key, Result};
+use fg_core::{Error, Result, StoredKey};
 
 /// Cell key of a computed column `c` is stored in `__fg_key_c`.
 pub fn internal_key_column(column: &str) -> String {
@@ -25,35 +25,35 @@ pub const ROWADDR_COLUMN: &str = "__fg_rowaddr";
 /// Cell key of the producing call (1→N children: the parent's cell key).
 pub const KEY_COLUMN: &str = "__fg_key";
 
-/// Type of the internal key columns (`__fg_key*`, `__fg_recipe_*`, `__fg_hash`): 32 raw
-/// BLAKE3 bytes.
+/// Type of the internal key columns (`__fg_key*`, `__fg_recipe_*`, `__fg_hash`): a
+/// [`StoredKey`].
 pub fn key_type() -> DataType {
-    DataType::FixedSizeBinary(32)
+    DataType::FixedSizeBinary(16)
 }
 
-pub fn key_array<I: IntoIterator<Item = Option<Key>>>(keys: I) -> ArrayRef {
-    let keys: Vec<Option<Key>> = keys.into_iter().collect();
+pub fn key_array<K: Into<StoredKey>, I: IntoIterator<Item = Option<K>>>(keys: I) -> ArrayRef {
+    let keys: Vec<Option<StoredKey>> = keys.into_iter().map(|k| k.map(Into::into)).collect();
     if keys.iter().all(Option::is_none) {
         return new_null_array(&key_type(), keys.len());
     }
     Arc::new(
         FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-            keys.iter().map(|k| k.as_ref().map(|k| k.0)),
-            32,
+            keys.iter().map(|k| k.map(|k| k.0)),
+            16,
         )
-        .expect("32-byte keys"),
+        .expect("16-byte keys"),
     )
 }
 
 /// The key in row `i` of an internal key column (`None` for NULL or a column of another type).
-pub fn key_at(a: &dyn Array, i: usize) -> Option<Key> {
+pub fn key_at(a: &dyn Array, i: usize) -> Option<StoredKey> {
     if a.is_null(i) {
         return None;
     }
     match a.data_type() {
-        DataType::FixedSizeBinary(32) => {
-            Some(Key(a.as_fixed_size_binary().value(i).try_into().unwrap()))
-        }
+        DataType::FixedSizeBinary(16) => Some(StoredKey(
+            a.as_fixed_size_binary().value(i).try_into().unwrap(),
+        )),
         _ => None,
     }
 }
@@ -162,4 +162,20 @@ pub fn with_system_columns(sys: SystemColumns, user: &RecordBatch) -> Result<Rec
 
 pub(crate) fn null_column(dt: &DataType, n: usize) -> ArrayRef {
     new_null_array(dt, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use fg_core::Key;
+
+    use super::*;
+
+    #[test]
+    fn key_columns_store_16_bytes_per_key() {
+        let k = Key::of(b"cell");
+        let a = key_array([Some(k), None]);
+        assert_eq!(a.as_fixed_size_binary().value_length(), 16);
+        assert_eq!(key_at(a.as_ref(), 0), Some(k.stored()));
+        assert_eq!(key_at(a.as_ref(), 1), None);
+    }
 }

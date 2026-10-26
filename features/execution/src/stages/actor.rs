@@ -13,13 +13,13 @@ use std::time::Duration;
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray, StructArray};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
-use fg_core::{Error, Key, Result, new_call_id};
+use fg_core::{Error, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{CallPlan, CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec};
 use fg_sql::{Params, Snapshot};
 use fg_streaming::{CallCursor, PassRead, StreamRead};
 use fg_system::CallEvent;
-use fg_tables::{KEY_COLUMN, SystemColumns, key_array, with_system_columns};
+use fg_tables::{KEY_COLUMN, SystemColumns, key_array, key_at, with_system_columns};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -674,7 +674,7 @@ impl Session<'_> {
         }
         if k < log.len {
             let row = self.row(log, k).await?;
-            if row_hash(&row) == Some(c.hash) {
+            if row_hash(&row) == Some(c.hash.stored()) {
                 let outcome = match reply_record(&row)? {
                     Some(r) => Outcome::Value(r),
                     None => Outcome::Failed(format!(
@@ -1334,15 +1334,8 @@ fn unpacked(row: &RecordBatch, name: &str) -> Result<Option<RecordBatch>> {
     super::stream::decode_value(b.value(0)).map(Some)
 }
 
-fn row_hash(row: &RecordBatch) -> Option<Key> {
-    let c = row.column_by_name(KEY_COLUMN)?;
-    let c = c.as_fixed_size_binary_opt()?;
-    if c.is_null(0) {
-        return None;
-    }
-    let mut k = [0u8; 32];
-    k.copy_from_slice(c.value(0));
-    Some(Key(k))
+fn row_hash(row: &RecordBatch) -> Option<StoredKey> {
+    key_at(row.column_by_name(KEY_COLUMN)?.as_ref(), 0)
 }
 
 /// A reply as it travels between processes: `{kind, message, committed}` and the record.

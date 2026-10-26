@@ -14,7 +14,7 @@ mod partition;
 
 pub use config::Config;
 pub use error::{Error, Result};
-pub use hash::{Hasher, Key};
+pub use hash::{Hasher, Key, StoredKey};
 pub use ids::{SYSTEM_COLUMNS, new_call_id, new_job_id};
 pub use logging::init_logging;
 pub use memory::{

@@ -41,6 +41,7 @@ uv run --project python python benches/audio_network.py 1 1,4     # network byte
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
+uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
@@ -340,8 +341,8 @@ machine:
   appended to them, so every probe scanned the cache's unindexed tail. A job now probes
   each op cache as it was when the job first opened it, with the key index brought up to
   date then (`fg_cache::OpCache::open`).
-- **Probe.** Cell, recipe and row-hash keys are 32-byte binary (`FixedSizeBinary(32)`), not
-  64-character hex. Keying encodes each row into one reused buffer with argument types
+- **Probe.** Cell, recipe and row-hash keys are stored as 16-byte binary
+  (`FixedSizeBinary(16)`, the first 16 bytes of the 32-byte hash), not 64-character hex. Keying encodes each row into one reused buffer with argument types
   resolved once per column, then takes one keyed BLAKE3 hash; the bytes hashed are the same.
   The probe compares keys alone: a recipe is its call's key base, which every cell key is
   hashed under, so a key match implies the recipe.
@@ -785,29 +786,81 @@ is one `Read` / `Rows` / `Yield` exchange with the worker. A release build is no
 `benches/recompute_copies.py 200000`, test mode, debug build: an int64 column `y = op(x)`
 over 200 000 rows (1.60 MB of values), run, rerun unchanged, recomputed after a code change,
 then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (the op's
-`cache/y.lance`); two runs, so two figures where they differ.
+`cache/y.lance`); two runs, so two figures where they differ. Before: cell keys stored as
+32 bytes; after: 16 bytes.
 
 | Step | Table data | Cache data | Cache `_indices` |
 | --- | --- | --- | --- |
-| first run | +9.18 / +9.20 | +7.82 / +7.83 | +7.28 / +7.31 |
+| first run, before | +9.18 / +9.20 | +7.82 / +7.83 | +7.28 / +7.31 |
+| first run, after | +4.95 / +4.96 | +4.61 / +4.62 | +4.07 / +4.09 |
 | unchanged rerun | 0 | 0 | 0 |
-| code change | +11.24 / +15.59 | +7.83 | +14.66 |
-| `fg gc`, retention 0 | -13.55 / -17.89 | -7.82 / -7.84 | -14.61 / -14.63 |
-| total after `fg gc` | 10.59 | 7.82 | 7.33 |
+| code change, before | +11.24 / +15.59 | +7.83 | +14.66 |
+| code change, after | +4.88 | +4.61 / +4.62 | +8.23 |
+| total after `fg gc`, before | 10.59 | 7.82 | 7.33 |
+| total after `fg gc`, after | 7.38 | 4.61 | 4.12 |
 
 - The table and the cache end with one recipe's data: `fg gc` drops the old column, the
   old recipe's 200 000 cache entries and their keys in the index. `fg gc` (debug build)
-  takes 2.6–2.8 s.
-- The cache holds each cell's 32-byte key next to the cell it names, so one recomputed
-  int64 column is about 7.8 MB of cache data, not 1.6 MB.
-- The cache's key index is about 37 bytes per entry. A recompute writes the index again
-  over both recipes' entries (14.7 MB for 400 000); the old index file stays with the
-  versions that use it until `fg gc`.
-- Before: a recompute added 33–51 MB of index, and after `fg gc` the cache held 21 MB of
-  data and 38 MB of index. GC chose the entries to drop from the versions older than its
-  cutoff after its own compaction had made the only version left newer, so it dropped
-  none. The cache also kept an `_id` index nothing probes (4.6 MB), and maintaining either
-  index rewrote both.
+  takes 1.8 s (before: 2.6–2.8 s).
+- The cache holds each cell's 16-byte stored key next to the `_id` of the cell it names,
+  so one recomputed int64 column is about 4.6 MB of cache data, not 1.6 MB.
+- The cache's key index is about 20 bytes per entry (before: 37). A recompute writes the
+  index again over both recipes' entries (8.2 MB for 400 000); the old index file stays
+  with the versions that use it until `fg gc`.
+- Before the probe fixes: a recompute added 33–51 MB of index, and after `fg gc` the cache
+  held 21 MB of data and 38 MB of index. GC chose the entries to drop from the versions
+  older than its cutoff after its own compaction had made the only version left newer, so
+  it dropped none. The cache also kept an `_id` index nothing probes (4.6 MB), and
+  maintaining either index rewrote both.
+
+## What a stored row costs
+
+`benches/storage.py 200000`, test mode, debug build, load average about 15 (the owner's
+jobs ran). One op over an N-row table per input class: `int` (an int64 column), `str` (a
+22-character string column), `1→N` (4 children per parent, 50 000 parents) and `blob` (a
+file column of 1 KB files, 20 000 rows). Bytes per output row of the files the latest
+versions reference: the table's data files and its `_id` index, the op cache's data and
+its key index, and the rows of `blobs.lance` (the payloads are apart: 1 024 bytes per
+file). Before: cell keys stored as 32 bytes (commit `7a988f4`); after: 16 bytes.
+
+| Class | Table | `_id` index | Cache | Key index | Blob rows | Total, before | Total, after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| int | 52.9 → 36.8 | 10.7 | 39.1 → 23.1 | 36.4 → 20.3 | | 139.0 | 90.9 |
+| str | 59.8 → 43.8 | 10.7 | 39.1 → 23.1 | 36.4 → 20.5 | | 146.0 | 98.0 |
+| 1→N | 49.1 → 22.2 | 8.9 → 8.7 | 35.7 → 8.9 | 36.5 → 9.7 | | 130.2 | 49.5 |
+| blob | 86.9 → 70.9 | 0 | 41.9 → 25.7 | 36.9 → 20.9 | 64.8 → 64.6 | 230.7 | 182.1 |
+
+Medians of 5 runs, ms, before → after:
+
+| Class | Full scan (`SELECT *`) | Point read by `_id` | Unchanged rerun |
+| --- | --- | --- | --- |
+| int | 23.2 → 18.7 | 3.3 → 2.8 | 53 → 58 |
+| str | 32.8 → 17.9 | 5.2 → 2.8 | 96 → 50 |
+| 1→N | 11.1 → 9.0 | 4.6 → 3.6 | 1 261 → 970 |
+| blob | 6.5 → 5.1 | 5.4 → 3.8 | 27 → 23 |
+
+- Every dataset is Lance format 2.2 (`fg_store::LANCE_FORMAT`). Its encodings already
+  compress every column but the keys: `_id` and string values take 7–9 bytes (FSST), int64
+  values and `_pos` 2–4 bytes (bitpacking), and `_job`, `_parent` of 1→1 rows, `_call`,
+  `__fg_recipe_*` and the cache's table and column names take 0 (one constant per page).
+- Random hash bytes do not compress. With 32-byte keys, a cell's key was in the table, in
+  the cache and in the cache's key index: 100 of the int column's 139 bytes. Storing the
+  first 16 bytes halves each copy.
+- A 1→N child stores its parent's key. At 16 bytes Lance encodes these runs with RLE and
+  LZ4 (5.3 bytes per child at 4 children), and the cache's entries and index shrink the
+  same way; at 32 bytes it stored them raw.
+- `lance-encoding:compression=zstd` on every column, measured with pylance 13 on the int
+  class's table: 52.7 → 42.8 B/row, all of it from `_id`, `id`, `x` and `y` (0 from the
+  keys), and a take of 1 000 random rows took 14.5 ms instead of 7.7. The values were
+  sequential (`"0"`…`"199999"`, `0`…`199999`), which zstd favors, so zstd is not enabled.
+- A file column holds the 64-character hex hash (the reading contract): 37.7 bytes per row
+  after FSST.
+- Before `fg gc`, the blob class's table and cache take 468 bytes per row on disk (before:
+  842), against 118 referenced: each commit of a computed column writes the fragment's whole
+  column again (`DataReplacement`), so an op that commits often leaves one copy per commit
+  until `fg gc`.
+- Timings ran on a loaded machine; the int class's rerun went up 10% and the others went
+  down. Treat differences under 2x as noise.
 
 ## Allocator and memory at volume
 

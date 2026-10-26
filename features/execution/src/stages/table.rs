@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
 use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
-use fg_core::{Error, Hasher, Key, Result, new_call_id};
+use fg_core::{Error, Hasher, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
 use fg_system::CallEvent;
@@ -826,7 +826,10 @@ impl TableStage {
             let Some(stored) = batch.column_by_name(&rc) else {
                 continue;
             };
-            let current = ctx.recipe(&self.table, name).and_then(Key::from_hex);
+            let current = ctx
+                .recipe(&self.table, name)
+                .and_then(Key::from_hex)
+                .map(|k| k.stored());
             let keep: Vec<bool> = (0..stored.len())
                 .map(|i| current.is_some() && key_at(stored.as_ref(), i) == current)
                 .collect();
@@ -1014,7 +1017,7 @@ impl TableStage {
                 .cells(&ctx.tables, &want)
                 .await?;
             if let Some(cb) = found {
-                let mut at: HashMap<Key, usize> = HashMap::new();
+                let mut at: HashMap<StoredKey, usize> = HashMap::new();
                 for (j, k) in entry_keys(&cb).into_iter().enumerate() {
                     if let Some(k) = k {
                         at.entry(k).or_insert(j);
@@ -1023,7 +1026,7 @@ impl TableStage {
                 for i in 0..n {
                     if !failed[i]
                         && source[i].is_none()
-                        && let Some(j) = at.get(&keys[i])
+                        && let Some(j) = at.get(&keys[i].stored())
                     {
                         source[i] = Some((1, *j));
                     }

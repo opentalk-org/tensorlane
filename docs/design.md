@@ -675,6 +675,9 @@ Limits are in section 10.
 - **Per-row nodes:** cell key = hash(op key, plain args, the values this op reads from the
   row, the identity of each stream parameter, section 3.5). It does not depend on which table or view the row was
   read through, so a cell computed on a view of a slice is a hit for the full table.
+  - Tables and op caches store each cell key (and each parent key, recipe and row hash) as
+    the first 16 bytes of its BLAKE3 hash. Among n cells of one op, two share a stored key
+    with probability below n²/2^129: 1.5·10^-21 for 10^9 cells.
   - A `store=False` column of the same table enters by its cell key, not its value, so
     making an op `store=False` changes the keys of the cells computed from it. Such a
     column computes only for the rows where a reader misses, so an unchanged rerun does
@@ -1033,15 +1036,18 @@ rate) and on how many machines.
 **Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
 rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputing a column
 stores its new values once, in the table, where `fg gc` drops the old column. Each cell
-also gets an entry in `store/cache/<op>.lance`: its 32-byte cell key and the row it names
-(the value itself only for a column with no name), with an index on the keys; `fg gc`
+also gets an entry in `store/cache/<op>.lance`: its 16-byte stored cell key and the row it
+names (the value itself only for a column with no name), with an index on the keys; `fg gc`
 drops the entries no kept version holds. That is constant per recipe, however often it
-reruns. Measured for an
-int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a recompute adds
-11–16 MB of table data files, 7.8 MB of cache data and 14.7 MB of cache key index (the
-index is written again over both recipes' entries). After `fg gc` the table holds one
-copy again (10.6 MB), and the cache holds one recipe's entries (7.8 MB) and their index
-(7.3 MB). Blobs are never duplicated.
+reruns. Every dataset is Lance format 2.2, whose encodings compress each column
+(bitpacking, FSST, RLE, LZ4, a constant per page); random key bytes do not compress.
+Measured for an int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a
+recompute adds 4.9 MB of table data files, 4.6 MB of cache data and 8.2 MB of cache key
+index (the index is written again over both recipes' entries). After `fg gc` the table
+holds one copy again (7.4 MB), and the cache holds one recipe's entries (4.6 MB) and their
+index (4.1 MB). Per output row, an int64 column costs 91 bytes, a string column 98, a 1→N
+child 50 and a file column 182 plus its payload (`benches/storage.py`). Blobs are never
+duplicated.
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:

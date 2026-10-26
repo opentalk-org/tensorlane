@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
 use arrow::compute::interleave;
 use arrow::datatypes::{Field, Schema};
-use fg_core::{Error, Key, Result};
+use fg_core::{Error, Key, Result, StoredKey};
 use fg_tables::{Tables, cast_unified, internal_key_column, key_array, key_at, unify};
 use futures::TryStreamExt;
 use lance::Dataset;
@@ -67,7 +67,12 @@ impl OpCache {
         for chunk in keys.chunks(LOOKUP_CHUNK) {
             let list = chunk
                 .iter()
-                .map(|k| lit(ScalarValue::FixedSizeBinary(32, Some(k.0.to_vec()))))
+                .map(|k| {
+                    lit(ScalarValue::FixedSizeBinary(
+                        16,
+                        Some(k.stored().0.to_vec()),
+                    ))
+                })
                 .collect();
             let mut sc = ds.scan();
             sc.filter_expr(col(CACHE_KEY).in_list(list, false));
@@ -123,7 +128,7 @@ pub fn cell_entries(
 
 /// An entry: the cell it names (table, column, `_id`) and the job that computed it.
 struct Entry {
-    key: Key,
+    key: StoredKey,
     table: String,
     column: String,
     id: String,
@@ -181,8 +186,8 @@ impl OpCache {
 /// Cells found so far for a lookup.
 #[derive(Default)]
 struct Found {
-    keys: Vec<Key>,
-    seen: HashSet<Key>,
+    keys: Vec<StoredKey>,
+    seen: HashSet<StoredKey>,
     parts: Vec<ArrayRef>,
     at: Vec<(usize, usize)>,
     field: Option<Field>,
@@ -232,7 +237,7 @@ impl Found {
     }
 
     /// Take the values that entries hold themselves (rows `rows` of `b`).
-    fn values(&mut self, b: &RecordBatch, rows: &[(usize, Key)]) -> Result<()> {
+    fn values(&mut self, b: &RecordBatch, rows: &[(usize, StoredKey)]) -> Result<()> {
         let f = b
             .schema()
             .field_with_name("value")
@@ -293,7 +298,7 @@ impl Found {
 
 /// The entries of a lookup batch: those that name a cell, and (row, key) of those that hold
 /// their value. Rows of a 1→N op's entries are neither.
-fn entries(b: &RecordBatch) -> (Vec<Entry>, Vec<(usize, Key)>) {
+fn entries(b: &RecordBatch) -> (Vec<Entry>, Vec<(usize, StoredKey)>) {
     let keys = entry_keys(b);
     let value = b.column_by_name("value");
     let cols = [ENTRY_TABLE, ENTRY_COLUMN, ENTRY_ROW, ENTRY_JOB].map(|c| b.column_by_name(c));
@@ -395,7 +400,7 @@ async fn index_now(tables: &Tables, table: &str) -> Result<()> {
 }
 
 /// The keys of an entries batch.
-pub fn entry_keys(batch: &RecordBatch) -> Vec<Option<Key>> {
+pub fn entry_keys(batch: &RecordBatch) -> Vec<Option<StoredKey>> {
     match batch.column_by_name(CACHE_KEY) {
         Some(col) => (0..col.len()).map(|i| key_at(col.as_ref(), i)).collect(),
         None => vec![None; batch.num_rows()],
@@ -445,7 +450,7 @@ mod tests {
         assert!(k.iter().all(|k| k.is_some()));
         // Entries holding their values (cells of unnamed columns) are cells too.
         let cells = cache.cells(&tables, &[keys[3]]).await.unwrap().unwrap();
-        assert_eq!(entry_keys(&cells), vec![Some(keys[3])]);
+        assert_eq!(entry_keys(&cells), vec![Some(keys[3].stored())]);
         let v = cells.column_by_name("value").unwrap();
         assert_eq!(v.as_primitive::<arrow::datatypes::Int64Type>().value(0), 3);
     }
@@ -483,9 +488,9 @@ mod tests {
         assert_eq!(ds.get_fragments().len(), 2);
         let cache = OpCache::open(&tables, "count").await.unwrap();
         let got = cache.lookup(&keys).await.unwrap();
-        let mut found: Vec<Key> = got.iter().flat_map(entry_keys).flatten().collect();
+        let mut found: Vec<StoredKey> = got.iter().flat_map(entry_keys).flatten().collect();
         found.sort();
-        let mut all = keys.clone();
+        let mut all: Vec<StoredKey> = keys.iter().map(Key::stored).collect();
         all.sort();
         assert_eq!(found, all);
     }
@@ -569,7 +574,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(entry_keys(&got), vec![Some(k2)]);
+        assert_eq!(entry_keys(&got), vec![Some(k2.stored())]);
         let v = got.column_by_name("value").unwrap().as_string::<i32>();
         assert_eq!(v.value(0), "two");
 
