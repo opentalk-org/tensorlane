@@ -192,6 +192,42 @@ def test_placement_errors_fail_at_run(cluster, monkeypatch, module, counter):
         p.run(t.d)
 
 
+def other_disk_at(path: pathlib.Path, disk: pathlib.Path) -> tuple[str, ...]:
+    """A node prefix: the node runs in a mount namespace where `path` is `disk`, as on a
+    machine whose disk holds another store at the same path."""
+    return ("unshare", "-rm", "sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', str(disk), str(path))
+
+
+def test_steps_over_a_store_run_only_on_nodes_that_see_it(tmp_path, monkeypatch, module, counter):
+    local, other = tmp_path / "local", tmp_path / "other"
+    local.mkdir()
+    other.mkdir()
+    (other / "_fieldgraph.json").write_text(json.dumps({"contract": 4, "store_id": "another-disk"}))
+    c = Cluster(tmp_path / "cluster", FG_STORE_PROBE_MS="200")
+    try:
+        c.node("a", ["a"])
+        c.node("b", ["b"], prefix=other_disk_at(local, other))
+        m = counted_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(40)], store=str(local))
+        double = fg.op(m.double)
+        t["d"] = double(t.x)
+        p.worker("on_b", ops=[double], hosts="b")
+        with pytest.raises(Exception) as e:
+            p.run(t.d)
+        assert re.search(
+            rf"table \"nums\" is in store {re.escape(str(local))} \(store_id \w+\); "
+            r"p.worker\(\"on_b\"\) may run on b; it is seen only by a; b: different store_id \(another-disk\)",
+            str(e.value),
+        ), str(e.value)
+        p.worker("on_b", ops=[double], count=2)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        assert {e["host"] for e in counter() if e["op"] == "double"} == {"a"}
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 40
+    finally:
+        c.close()
+
+
 def test_killed_worker_restarts_and_rows_commit_once(cluster, monkeypatch, module, counter, tmp_path):
     cluster.node("h1")
     gate = tmp_path / "gate"
