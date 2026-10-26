@@ -1139,7 +1139,7 @@ impl TableStage {
                     if !blobs.is_empty() {
                         let hashes: Vec<String> = blobs.iter().map(|k| k.to_hex()).collect();
                         let store = ctx.tables.store().blobs();
-                        if let Err(e) = ctx.workers.fetch_blobs(&c.op.name, &store, &hashes).await {
+                        if let Err(e) = ctx.workers.fetch_blobs(&c.op.name, store, &hashes).await {
                             tracing::debug!("fetching blobs ahead of {}: {e}", c.op.name);
                         }
                     }
