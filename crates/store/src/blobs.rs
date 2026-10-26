@@ -49,6 +49,8 @@ const BATCH_BYTES: usize = 8 << 20;
 const UNINDEXED_ROWS: u64 = 10_000;
 /// Unindexed packs that make a commit index them as a delta.
 const UNINDEXED_PACKS: u64 = 32;
+/// Ranged blob reads in flight per process (`fetch_many`).
+const READS: usize = 64;
 
 /// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
 /// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes only that blob's
@@ -74,6 +76,8 @@ pub struct BlobStore {
     lance: Arc<LanceSession>,
     /// Blobs named by outputs of `disk_cache=True` ops: kept when cached (until `release`).
     keep: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Ranged reads of `fetch_many` in flight, `READS` at most.
+    reads: Arc<tokio::sync::Semaphore>,
 }
 
 #[derive(Default)]
@@ -100,6 +104,7 @@ impl BlobStore {
             disk,
             lance,
             keep: Default::default(),
+            reads: Arc::new(tokio::sync::Semaphore::new(READS)),
         }
     }
 
@@ -488,6 +493,47 @@ impl BlobStore {
             }
         }
         Err(last.unwrap_or_else(|| Error::NotFound(format!("blob {hash}"))))
+    }
+
+    /// Bring blobs into this process's disk cache ahead of their readers: one lookup for
+    /// all the uncached ones, then their ranged reads, `READS` in flight per process. A
+    /// blob not found or not read here is left to `path`, which fetches it or fails.
+    pub async fn fetch_many(&self, hashes: &[String]) -> Result<()> {
+        let mut want: Vec<String> = hashes
+            .iter()
+            .filter(|h| self.cached(h).is_none())
+            .cloned()
+            .collect();
+        want.sort_unstable();
+        want.dedup();
+        if want.is_empty() {
+            return Ok(());
+        }
+        let (mut at, mut ds) = self.lookup(&want, false).await?;
+        if at.len() < want.len() {
+            (at, ds) = self.lookup(&want, true).await?;
+        }
+        let Some(ds) = ds else {
+            return Ok(());
+        };
+        let (hashes, addrs): (Vec<String>, Vec<u64>) = at.into_iter().unzip();
+        let files = ds
+            .take_blobs_by_addresses(&addrs, BYTES)
+            .await
+            .map_err(Error::storage)?;
+        futures::stream::iter(hashes.into_iter().zip(files))
+            .map(|(hash, file)| async move {
+                let Some(file) = file else {
+                    return Ok(());
+                };
+                let _slot = self.reads.acquire().await.map_err(Error::storage)?;
+                let bytes = file.read().await.map_err(Error::storage)?;
+                let p = self.cache_bytes(&hash, &bytes).await?;
+                self.disk.evict_but(Some(&p))
+            })
+            .buffer_unordered(READS)
+            .try_collect::<()>()
+            .await
     }
 
     /// The blob's file when this process holds it, without fetching it.

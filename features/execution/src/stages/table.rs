@@ -455,7 +455,15 @@ impl TableStage {
         }
         let mut skip = vec![false; run.len()];
         let (sub, _) =
-            Box::pin(self.compute(ctx, l, take_rows(&batch, &run)?, &mut skip, None)).await?;
+            Box::pin(self.compute(
+                ctx,
+                l,
+                take_rows(&batch, &run)?,
+                &mut skip,
+                None,
+                &mut Duration::default(),
+            ))
+            .await?;
         let (sub, handles) = fg_protocol::split_handles(&sub);
         for (h, producer) in handles {
             ctx.workers.discard(&producer, h).await;
@@ -647,8 +655,9 @@ impl TableStage {
                     let chunk = chunk.clone();
                     tokio::spawn(async move {
                         let (rows, started) = (msg.batch.num_rows(), Instant::now());
-                        let r = this.process(&ctx, msg).await;
-                        chunk.finished(rows, started.elapsed());
+                        let mut fetching = Duration::ZERO;
+                        let r = this.process(&ctx, msg, &mut fetching).await;
+                        chunk.finished(rows, started.elapsed().saturating_sub(fetching));
                         slot.finish(seq, r).await;
                     });
                 }
@@ -751,7 +760,10 @@ impl TableStage {
                             .await?
                         {
                             let b = self.mask_stale(ctx, b)?;
-                            if let Some(m) = self.process(ctx, Msg::rows(b, true)).await? {
+                            if let Some(m) = self
+                                .process(ctx, Msg::rows(b, true), &mut Duration::default())
+                                .await?
+                            {
                                 send(&outs.iter().collect::<Vec<_>>(), &m).await?;
                             }
                         }
@@ -783,7 +795,11 @@ impl TableStage {
                 continue;
             }
             if let Some(m) = self
-                .process(ctx, Msg::rows(self.mask_stale(ctx, b)?, true))
+                .process(
+                    ctx,
+                    Msg::rows(self.mask_stale(ctx, b)?, true),
+                    &mut Duration::default(),
+                )
                 .await?
             {
                 send(&readers, &m).await?;
@@ -846,7 +862,14 @@ impl TableStage {
         Ok(out)
     }
 
-    async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
+    /// Compute the columns of a batch; `fetching` grows by the time spent fetching the blobs
+    /// the workers read.
+    async fn process(
+        &self,
+        ctx: &Arc<Ctx>,
+        msg: Msg,
+        fetching: &mut Duration,
+    ) -> Result<Option<Msg>> {
         if msg.kind.is_deleted() {
             return Ok(Some(msg));
         }
@@ -880,7 +903,7 @@ impl TableStage {
                 continue;
             }
             let (b, computed) = self
-                .compute(ctx, c, batch, &mut skip, Some(&mut lazy))
+                .compute(ctx, c, batch, &mut skip, Some(&mut lazy), fetching)
                 .await?;
             batch = b;
             fresh |= computed;
@@ -970,6 +993,7 @@ impl TableStage {
         batch: RecordBatch,
         failed: &mut [bool],
         lazy: Option<&mut Lazy>,
+        fetching: &mut Duration,
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
         let arrays = self.key_arrays(c, &batch)?;
@@ -1110,6 +1134,18 @@ impl TableStage {
                         .await?
                 }
                 None => {
+                    // The blobs the worker opens, all at once: a read per row in the worker
+                    // would wait one store round trip after another.
+                    let fetch = Instant::now();
+                    let mut blobs = Vec::new();
+                    fg_store::batch_blobs(&req_input, &mut blobs);
+                    if !blobs.is_empty() {
+                        let hashes: Vec<String> = blobs.iter().map(|k| k.to_hex()).collect();
+                        if let Err(e) = ctx.tables.store().blobs().fetch_many(&hashes).await {
+                            tracing::debug!("fetching blobs ahead of {}: {e}", c.op.name);
+                        }
+                    }
+                    *fetching += fetch.elapsed();
                     super::misses::call(
                         ctx,
                         c,
@@ -1338,12 +1374,12 @@ impl TableStage {
             }
         }
         // An op slower than the commit interval commits each batch as it finishes (the table's
-        // commit takes the cache entries of its cells along).
+        // commit takes the cache entries of its cells along); the batch goes on meanwhile.
         if slow && c.op.options.store {
-            if c.keep == Keep::Table {
-                ctx.sink(&self.table).flush().await?;
+            match c.keep {
+                Keep::Table => ctx.sink(&self.table).soon().await,
+                _ => ctx.sink(&format!("cache:{}", c.op.name)).soon().await,
             }
-            ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
         }
         ctx.control.progress(
             &ctx.job_id,

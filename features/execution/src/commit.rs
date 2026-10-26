@@ -1,6 +1,7 @@
 //! Commit sinks: one per stored output per job. Writes buffer here and become one Lance
 //! commit every `commit_interval`, after the write that reaches `commit_bytes` (design §7:
-//! ~10 s / 64 MB plus one batch), or at once when a slow op asks for it. On a cluster each
+//! ~10 s / 64 MB plus one batch), or soon after a slow op asks for it, without its batch
+//! waiting for the commit. On a cluster each
 //! write goes to the node's commit log at once, which batches them on its own tick. Commits
 //! are idempotent by `_id` (upserts), so a retried batch never duplicates rows.
 
@@ -47,6 +48,8 @@ enum Cmd {
     Flush(When, oneshot::Sender<Result<()>>),
     /// Queue the buffered writes for commit now, without waiting for it.
     Hand(oneshot::Sender<()>),
+    /// Commit the buffered writes now, cache entries first; nobody waits for it.
+    Soon,
 }
 
 pub struct CommitSink {
@@ -124,6 +127,11 @@ impl CommitSink {
         if self.tx.send(Cmd::Hand(tx)).await.is_ok() {
             let _ = rx.await;
         }
+    }
+
+    /// Commit everything written so far (cache entries first) without waiting for it.
+    pub async fn soon(&self) {
+        let _ = self.tx.send(Cmd::Soon).await;
     }
 
     /// Final commit; returns the rows written.
@@ -214,6 +222,19 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 bytes = 0;
                 last = Instant::now();
                 let _ = done.send(());
+            }
+            Some(Cmd::Soon) => {
+                hand_caches().await;
+                total += apply(
+                    &table,
+                    &ctx,
+                    std::mem::take(&mut buf),
+                    &mut pending,
+                    When::Tick,
+                )
+                .await?;
+                bytes = 0;
+                last = Instant::now();
             }
             Some(Cmd::Flush(when, done)) => {
                 hand_caches().await;
