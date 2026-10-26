@@ -57,7 +57,13 @@ class Builder:
             self.tables[name] = {"name": name, "source": "existing", "columns": [], "named": True}
             return name
         if t._node is None:
-            self.tables[name] = {"name": name, "source": "editable", "columns": [], "named": True}
+            self.tables[name] = {
+                "name": name,
+                "source": "editable",
+                "columns": [],
+                "named": True,
+                "index": t._index,
+            }
         else:
             self.tables[name] = {
                 "name": name,
@@ -65,6 +71,7 @@ class Builder:
                 "node": t._node.id,
                 "columns": [],
                 "named": not name.startswith("_"),
+                "index": t._index,
             }
         self.table_objs[name] = t
         if t._node is not None:

@@ -92,30 +92,8 @@ pub(crate) async fn ensure_declared(
     if ctx.tables.latest(table).await?.is_some() {
         return Ok(());
     }
-    let bytes = (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16))
-        .collect::<std::result::Result<Vec<u8>, _>>()
-        .map_err(|e| Error::Planning(format!("op {}: bad yield schema: {e}", op.name)))?;
-    let declared = arrow::ipc::convert::try_schema_from_ipc_buffer(&bytes)
-        .map_err(|e| Error::Planning(format!("op {}: bad yield schema: {e}", op.name)))?;
-    let mut fields = fg_tables::system_fields();
-    fields.push(arrow::datatypes::Field::new(
-        "type",
-        arrow::datatypes::DataType::Utf8,
-        true,
-    ));
-    let user: Vec<_> = declared
-        .fields()
-        .iter()
-        .filter(|f| !fields.iter().any(|s| s.name() == f.name()))
-        .map(|f| f.as_ref().clone())
-        .collect();
-    fields.extend(user);
+    let schema = fg_tables::declared_schema(&op.name, hex)?;
     ctx.tables
-        .create_empty(
-            table,
-            std::sync::Arc::new(arrow::datatypes::Schema::new(fields)),
-        )
+        .create_empty(table, std::sync::Arc::new(schema))
         .await
 }

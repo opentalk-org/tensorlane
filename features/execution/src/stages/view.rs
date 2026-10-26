@@ -157,7 +157,16 @@ impl ViewStage {
             .iter()
             .any(|n| n.id != node.id && index.inputs(n).iter().any(|i| i.table == name));
         let live = live_inputs(index, &ctx.plan, &inputs);
-        let refs = match (&shape, store && live.is_empty() && !read_in_graph) {
+        // References hold no rows of their own to index.
+        let indexed = index
+            .spec
+            .tables
+            .iter()
+            .any(|t| t.name == name && !t.index.is_empty());
+        let refs = match (
+            &shape,
+            store && live.is_empty() && !read_in_graph && !indexed,
+        ) {
             (
                 ViewShape::RowLocal {
                     arms, union: false, ..

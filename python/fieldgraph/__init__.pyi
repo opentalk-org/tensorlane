@@ -103,14 +103,18 @@ def secret(name: str) -> Any:
 class Project:
     name: str
 
-    def table(self, name: str, source: "Iterable[Mapping | Any] | Table | None" = None) -> "Table":
+    def table(self, name: str, source: "Iterable[Mapping | Any] | Table | None" = None, *,
+              index: Sequence[str] = ()) -> "Table":
         """Name a table. source = literal rows (an editable table; _id from their `id`),
         an op's output Table, or None (an empty editable table filled by append). A table
         declared with None can later be given a source under the same name; nodes that read
-        it before then form a feedback loop (docs/design.md 3.10)."""
+        it before then form a feedback loop (docs/design.md 3.10).
+        index: columns that get a BTREE for exact lookups (`WHERE col = x`); every other
+        number, string, boolean or timestamp column has a zone map. Speed only: changing it
+        builds or drops indexes and never changes a key or a result (docs/design.md 8)."""
 
     def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None,
-             store: bool = True) -> "Table":
+             store: bool = True, index: Sequence[str] = ()) -> "Table":
         """A SQL node: any SQL (DataFusion dialect) over other tables, including
         `t FOR VERSION AS OF '<job or call>'`. Must select a unique _id; `*` means _id plus
         user columns. Stored and versioned like any node. Filters, projections, UNION ALL,
@@ -118,7 +122,8 @@ class Project:
         windows, ORDER BY and joins of two live inputs compute when inputs are complete.
         :name placeholders are bound from params (values enter the cache key).
         System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
-        Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`."""
+        Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.
+        index: as for p.table; a view with index= stores its rows."""
 
     def worker(self, name: str, *, ops: Sequence["Op | Callable | str"], env: str | None = None,
                cpu: float = 1, gpu: float = 0, memory: str = "4GB", count: int = 1,

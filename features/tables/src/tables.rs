@@ -21,12 +21,10 @@ use lance::deps::datafusion::error::DataFusionError;
 use lance::deps::datafusion::execution::SendableRecordBatchStream;
 use lance::deps::datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use lance::index::DatasetIndexExt;
-use lance_index::IndexType;
-use lance_index::optimize::OptimizeOptions;
-use lance_index::scalar::ScalarIndexParams;
 
 use crate::columns::ROWADDR_COLUMN;
 use crate::columns::null_column;
+use crate::indexes::ID_INDEX;
 use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
 
 /// Versions `Tables::latest` steps through before it lists them instead.
@@ -44,10 +42,6 @@ enum Rows {
     New,
 }
 
-/// Name of the scalar index over `_id`.
-pub const ID_INDEX: &str = "__fg_id_idx";
-/// Tables smaller than this are scanned; from here on `_id` is indexed.
-const ID_INDEX_MIN_ROWS: usize = 50_000;
 /// Rows per fragment. A computed column's commit rewrites that column in each fragment it
 /// touches, so fragments are kept small enough for that to cost about the cells written
 /// (retention compacts to the same size).
@@ -72,6 +66,8 @@ pub struct Tables {
     /// The latest version of each table opened so far, with the GC marker read before it
     /// was found (`latest`).
     opened: Mutex<HashMap<String, (Dataset, String)>>,
+    /// The `index=` columns of each table a job of this process defined (`set_index`).
+    pub(crate) index_columns: Mutex<HashMap<String, Vec<String>>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -85,6 +81,7 @@ impl Tables {
             locks: Mutex::new(HashMap::new()),
             changes: Default::default(),
             opened: Mutex::default(),
+            index_columns: Mutex::default(),
         }
     }
 
@@ -408,7 +405,7 @@ impl Tables {
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
                     Ok(ds) => {
-                        Box::pin(self.maintain_id_index(table)).await?;
+                        Box::pin(self.maintain_indexes(table)).await?;
                         Ok(Some(ds.version().version))
                     }
                     // Another process (a node runtime) created it first: write into it.
@@ -432,16 +429,16 @@ impl Tables {
                 };
                 ds.append(reader, Some(params)).await.map_err(lerr)?;
                 let version = ds.version().version;
-                // An op cache is probed by key, never by `_id`.
+                // An op cache is probed by key, never by a column.
                 if !table.starts_with("cache:") {
-                    Box::pin(Self::maintain_id_index_at(ds)).await?;
+                    Box::pin(self.maintain_indexes_at(table, ds)).await?;
                 }
                 Ok(Some(version))
             }
             Some(mut ds) => {
                 let batch = Self::aligned_to(&mut ds, &batches).await?;
                 let version = Box::pin(self.merge_rows(table, ds, batch)).await?;
-                Box::pin(self.maintain_id_index(table)).await?;
+                Box::pin(self.maintain_indexes(table)).await?;
                 Ok(Some(version))
             }
         }
@@ -610,7 +607,7 @@ impl Tables {
 
     /// Commit a prepared write onto the latest version of `table` (the second phase: one
     /// manifest commit, no row work), or create the table with it. Returns the new version.
-    /// The `_id` index is the preparing side's to maintain (`maintain_id_index`).
+    /// Its indexes are the committing side's to maintain (`maintain_indexes`).
     pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
         use lance::dataset::transaction::Operation;
         let lock = self.lock(table);
@@ -690,19 +687,6 @@ impl Tables {
         }
     }
 
-    /// Index `_id` once a table is large enough for scans to cost more than the index, and
-    /// fold rows appended since into it; lookups and upsert probes then read the index.
-    pub async fn maintain_id_index(&self, table: &str) -> Result<()> {
-        // An op cache is probed by key (`fg_cache::OpCache`), never by `_id`.
-        if table.starts_with("cache:") {
-            return Ok(());
-        }
-        match self.latest(table).await? {
-            Some(ds) => Self::maintain_id_index_at(ds).await,
-            None => Ok(()),
-        }
-    }
-
     /// `batches` as one batch of `ds`'s schema, after adding the columns they bring to `ds`.
     async fn aligned_to(ds: &mut Dataset, batches: &[RecordBatch]) -> Result<RecordBatch> {
         for b in batches {
@@ -714,70 +698,6 @@ impl Tables {
             .map(|b| align_to_schema(&drop_null_columns(b), &schema))
             .collect::<Result<Vec<_>>>()?;
         concat_batches(&schema, &aligned).map_err(Error::storage)
-    }
-
-    /// [`Tables::maintain_id_index`] on `ds`, a table's version just committed.
-    async fn maintain_id_index_at(ds: Dataset) -> Result<()> {
-        match Self::maintain_id_index_now(ds).await {
-            // Another process maintained it first.
-            Err(e) if is_commit_conflict(&e) => Ok(()),
-            r => r,
-        }
-    }
-
-    async fn maintain_id_index_now(mut ds: Dataset) -> Result<()> {
-        if ds.schema().field("_id").is_none() {
-            return Ok(());
-        }
-        // Row counts from the manifest alone: Lance's index statistics open the index and
-        // read every fragment's deletions, a cost that grows with each commit.
-        let deltas: Vec<_> = ds
-            .load_indices()
-            .await
-            .map_err(lerr)?
-            .iter()
-            .filter(|i| i.name == ID_INDEX)
-            .cloned()
-            .collect();
-        let rows = |f: &lance::table::format::Fragment| f.physical_rows.unwrap_or(0) as u64;
-        if deltas.is_empty() {
-            if ds.fragments().iter().map(rows).sum::<u64>() < ID_INDEX_MIN_ROWS as u64 {
-                return Ok(());
-            }
-            ds.create_index(
-                &["_id"],
-                IndexType::BTree,
-                Some(ID_INDEX.to_string()),
-                &ScalarIndexParams::default(),
-                true,
-            )
-            .await
-            .map_err(lerr)?;
-            return Ok(());
-        }
-        let covered = |id: u64| {
-            deltas.iter().any(|d| {
-                d.fragment_bitmap
-                    .as_ref()
-                    .is_some_and(|b| b.contains(id as u32))
-            })
-        };
-        let (mut indexed, mut unindexed) = (0u64, 0u64);
-        for f in ds.fragments().iter() {
-            if covered(f.id) {
-                indexed += rows(f);
-            } else {
-                unindexed += rows(f);
-            }
-        }
-        // Folding rows in costs a pass over the index, so it waits until the unindexed rows
-        // are a quarter of the indexed ones: amortized, each row is folded in O(1) times.
-        if unindexed >= (ID_INDEX_MIN_ROWS as u64).max(indexed / 4) {
-            ds.optimize_indices(&OptimizeOptions::new().index_names(vec![ID_INDEX.to_string()]))
-                .await
-                .map_err(lerr)?;
-        }
-        Ok(())
     }
 
     /// Create `table` with no rows and `schema` (system columns first), unless it exists.
@@ -853,6 +773,9 @@ impl Tables {
                     .map_err(lerr)?;
                 version = Some(ds.version().version);
             }
+        }
+        if version.is_some() {
+            Box::pin(self.maintain_indexes_at(table, ds)).await?;
         }
         Ok(version)
     }
@@ -1100,7 +1023,12 @@ impl Tables {
         let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
         let (ds, stats) = job.execute_reader(reader).await.map_err(lerr)?;
         let changed = stats.num_inserted_rows + stats.num_updated_rows + stats.num_deleted_rows > 0;
-        Ok((changed && ds.version().version != before).then(|| ds.version().version))
+        if !changed || ds.version().version == before {
+            return Ok(None);
+        }
+        let version = ds.version().version;
+        Box::pin(self.maintain_indexes_at(table, (*ds).clone())).await?;
+        Ok(Some(version))
     }
 
     /// The `_id`s of the latest version for which `pred` holds, read as a stream.
@@ -2936,6 +2864,7 @@ mod upsert_tests {
 
     use super::*;
     use crate::columns::{SystemColumns, with_system_columns};
+    use crate::indexes::ID_INDEX_MIN_ROWS;
 
     fn rows(ids: &[String], pos: &[u64], job: &str) -> RecordBatch {
         let user = RecordBatch::try_from_iter([(
@@ -3250,6 +3179,7 @@ mod index_tests {
     use arrow::array::{ArrayRef, StringArray};
 
     use super::*;
+    use crate::indexes::ID_INDEX_MIN_ROWS;
 
     #[tokio::test]
     async fn tables_without_ids_are_not_indexed() {

@@ -131,7 +131,7 @@ impl Tables {
             };
             if let Committed::Version(v) = coord.commit(edit).await? {
                 if v.is_some() {
-                    Box::pin(self.maintain_id_index(table)).await?;
+                    Box::pin(self.maintain_indexes(table)).await?;
                 }
                 return Ok(v);
             }

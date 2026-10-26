@@ -985,6 +985,40 @@ mod tests {
         .unwrap()
     }
 
+    /// The physical plan of `sql`, as text.
+    async fn plan(sql: &SqlEngine, query: &str) -> String {
+        let df = sql
+            .dataframe(query, &Params::None, &Snapshot::default())
+            .await
+            .unwrap();
+        let plan = df.create_physical_plan().await.unwrap();
+        datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn filters_on_indexed_columns_read_the_indexes() {
+        let (_tmp, sql, tables) = setup().await;
+        let n = fg_tables::FRAGMENT_ROWS as i64 + 10;
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let x: Vec<i64> = (0..n).collect();
+        tables.append_rows("t", vec![rows(&ids, &x)]).await.unwrap();
+        for (query, index) in [
+            ("SELECT x FROM t WHERE x BETWEEN 5 AND 9", "__fg_zone_x"),
+            ("SELECT x FROM t WHERE _id = 'r7'", "__fg_id_idx"),
+        ] {
+            let p = plan(&sql, query).await;
+            assert!(
+                p.contains("ScalarIndexQuery") && p.contains(index),
+                "{query}: {p}"
+            );
+        }
+        let p = plan(&sql, "SELECT x FROM t WHERE x + 1 = 5").await;
+        assert!(!p.contains("ScalarIndexQuery"), "{p}");
+    }
+
     #[test]
     fn cursor_positions() {
         let c = r#"[{"param": "examples", "table": "t", "version": 4, "pass": 0, "offset": 50},

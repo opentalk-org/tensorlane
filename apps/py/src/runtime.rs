@@ -240,6 +240,16 @@ impl Runtime {
         block(py, &self.rt, async move { h.declare(&table).await })
     }
 
+    /// The `index=` columns of a table (`p.table`, `p.view`).
+    fn set_index(&self, py: Python<'_>, table: String, columns: Vec<String>) -> PyResult<()> {
+        let h = self.host.clone();
+        block(
+            py,
+            &self.rt,
+            async move { h.set_index(&table, &columns).await },
+        )
+    }
+
     /// Record the definition of a view that stores no rows (`store=False`), so `p.sql` can
     /// compute it when read.
     fn define_view(

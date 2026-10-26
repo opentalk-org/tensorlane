@@ -167,6 +167,7 @@ class Table:
         object.__setattr__(self, "_columns", {})
         object.__setattr__(self, "_hidden", {})
         object.__setattr__(self, "_filled_by", None)
+        object.__setattr__(self, "_index", [])
 
     @property
     def name(self) -> str | None:

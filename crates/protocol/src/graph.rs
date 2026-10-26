@@ -241,6 +241,9 @@ pub struct TableSpec {
     pub columns: Vec<ColumnSpec>,
     /// Named with `p.table` / `p.view`; anonymous tables get internal names.
     pub named: bool,
+    /// Columns with a BTREE (`index=`). A speed option: it enters no key.
+    #[serde(default)]
+    pub index: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

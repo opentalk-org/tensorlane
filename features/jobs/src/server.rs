@@ -2331,6 +2331,12 @@ impl Server {
                 host.declare(arg_str(&args, "table")?).await?;
                 Value::Null
             }
+            "set_index" => {
+                let columns: Vec<String> = serde_json::from_value(args["columns"].clone())
+                    .map_err(|e| Error::Protocol(format!("set_index columns: {e}")))?;
+                host.set_index(arg_str(&args, "table")?, &columns).await?;
+                Value::Null
+            }
             "define_view" => {
                 host.define_view(
                     arg_str(&args, "name")?,

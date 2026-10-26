@@ -249,7 +249,7 @@ pub async fn apply(
                     p.set_properties(marks_property([(m, c)]));
                 }
                 let v = tables.commit_prepared(table, *p).await?;
-                Box::pin(tables.maintain_id_index(table)).await?;
+                Box::pin(tables.maintain_indexes(table)).await?;
                 Some(v)
             }
             // Another commit to the table since this one read it: nothing was written, so

@@ -20,13 +20,39 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
 **Upserts by `_id`.** A commit sink writes rows idempotently by `_id`:
 - Rows whose `_id` the table lacks are appended. Rows it holds are deleted and appended
   again, keeping their `_pos`.
-- Which is which comes from one probe of the `_id` index per commit (`__fg_id_idx`, a BTREE). A table
-  gets it at 50 000 rows. Rows appended later are folded into it once the unindexed rows
-  reach 50 000 and a quarter of the indexed ones. Smaller tables are scanned.
+- Which is which comes from one probe of the `_id` index per commit (`__fg_id_idx`, a BTREE).
+  Smaller tables are scanned.
 - The same `_id` at the same `_pos` is a retry: the later row wins. The same `_id` written by
   the same job at another `_pos` is a duplicate `_id`, an error, whether the two rows are
   in one commit or in two. A source or streaming call that yields one fails its job with
   a `DuplicateId` row in `fg.errors`.
+
+**Indexes** (`indexes.rs`). The process that commits to a table maintains its Lance scalar
+indexes right after the commit: the node runtime in test mode, the coordinator for commit
+logs on a cluster.
+- `__fg_id_idx` is a BTREE on `_id`, built at 50 000 rows. `__fg_btree_<c>` is a BTREE on an
+  `index=` column, built at the table's first rows. Rows appended later are folded into a
+  BTREE once the unindexed rows reach 50 000 and a quarter of the indexed ones, since a fold
+  rewrites the whole BTREE.
+- `__fg_zone_<c>` is a ZONEMAP (minimum, maximum and null count of each 8 192 rows) on every
+  other column of type number, string, boolean, date or timestamp, system columns
+  included. Lists, structs, binary and file columns get none. A table gets them at 65 536
+  rows, and every 65 536 rows not yet covered are folded in: a fold reads only those rows
+  and appends their zones.
+- A column has one index: Lance answers a filter with the first index it finds on the
+  column, and a zone map in front of a BTREE would turn an exact lookup into a scan of
+  zones.
+- Each pass commits once for the indexes it builds or drops and once for the ones it
+  folds. Another process maintaining them first is a commit conflict, taken as done.
+- Rewriting a column's cells withdraws its indexes from the fragments rewritten (Lance
+  does), so those rows are scanned until the next fold. A zone map's fold appends zones
+  for the rewritten fragments and keeps the old ones: they can only add fragments to read,
+  and the filter is checked on every row read.
+- Compaction drops zone maps from the fragments it rewrites (Lance cannot remap them); the
+  next folds read those fragments again.
+- The `index=` list of a table (`Tables::set_index`) is held by the process that planned
+  the job; a process that never saw it keeps the BTREEs the table has.
+- Op caches (`cache:<op>`) and views kept as references get none.
 
 **Arrays and tensors** (`python/fieldgraph/tables/tensors.py`):
 - A NumPy array or a strided torch tensor is a struct `{data: list<T>, shape: list<int64>,

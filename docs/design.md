@@ -1054,6 +1054,7 @@ rate) and on how many machines.
 | `fg.calls`, `fg.logs`, `fg.errors` | Lance tables; each distinct traceback stored once |
 | Secrets | Coordinator secret store (`fg secret set`) or worker environment |
 | SQL | DataFusion: views and `p.sql`; dataclasses as structs, `Path`s as content hashes |
+| Indexes | Lance scalar indexes in each table's and stored view's dataset (below) |
 
 **Version cost.** Appending rows stores only the new rows plus a small manifest. Editing
 rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputing a column
@@ -1071,6 +1072,24 @@ index (4.1 MB). Per output row, an int64 column costs 91 bytes, a string column 
 child 49 and a file column 182 plus its payload (`benches/storage.py`). Blobs are never
 duplicated.
 
+**Indexes.** Every table and stored view gets them with no option:
+- a ZONEMAP (each 8 192 rows' minimum, maximum and null count) on every column of type
+  number, string, boolean, date or timestamp, system columns (`_job`, `_call`, `_parent`)
+  included; lists, structs, binary and file columns get none;
+- a BTREE on `_id`, and one on each column `index=` names (`p.table`, `p.view`), in place
+  of its zone map;
+- maintained after commits, over the fragments added since, never rebuilt per commit;
+  `fg gc` removes replaced index files with the versions that used them.
+
+A filter on an indexed column (`=`, `IN`, ranges, `IS NULL`) reads the fragments and zones
+the index selects. Zone maps help where values cluster: a run's `_job`, a growing `step`
+or time. `index=` is for exact lookups of values that do not (`WHERE key = x` on a random
+key). Both are speed options: `index=` enters no key, and changing it builds or drops a
+BTREE and changes no result. A view with `index=` stores its rows rather than references.
+Filters on computed columns read through `p.sql` use no index: the query reads them through
+the check of their current recipe (section 3.3). Numbers are in `benches/README.md`
+("Zone maps and `index=`").
+
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:
 - Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
@@ -1087,6 +1106,9 @@ frozen and versioned like the API:
   at that row, so a yield points at the stored rows it was computed from.
   Internal columns (cache keys, `fixed_size_binary(16)`) are named `__fg_*` and are ignored
   by readers.
+- Indexes are Lance scalar indexes of the dataset, which Lance readers use on their own:
+  `__fg_id_idx` (BTREE on `_id`), `__fg_btree_<column>` (BTREE) and `__fg_zone_<column>`
+  (ZONEMAP). A reader that ignores them reads the same rows.
 - Dataclasses are Arrow structs; file fields hold a blob hash (hex). The bytes are a row
   of the Lance dataset `store/blobs.lance`: `hash` (`fixed_size_binary(32)`, BLAKE3,
   indexed), `bytes` (`large_binary` with Lance blob encoding, no blob inline: the payloads

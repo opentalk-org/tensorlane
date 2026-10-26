@@ -666,6 +666,12 @@ impl ProjectHost {
         Ok(())
     }
 
+    /// The `index=` columns of a table at its definition (`p.table`, `p.view`): a column of
+    /// the wrong type fails here, and the BTREEs of an existing table are built at once.
+    pub async fn set_index(&self, table: &str, columns: &[String]) -> Result<()> {
+        self.tables.set_index(table, columns, None).await
+    }
+
     /// Record the definition of a view that stores no rows (`store=False`), so `p.sql` can
     /// compute it when read.
     pub async fn define_view(&self, name: &str, sql: &str, params: &str) -> Result<()> {

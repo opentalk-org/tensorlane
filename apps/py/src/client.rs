@@ -218,6 +218,11 @@ impl Client {
         Ok(())
     }
 
+    fn set_index(&self, py: Python<'_>, table: String, columns: Vec<String>) -> PyResult<()> {
+        self.call(py, "set_index", json!({"table": table, "columns": columns}))?;
+        Ok(())
+    }
+
     fn define_view(
         &self,
         py: Python<'_>,

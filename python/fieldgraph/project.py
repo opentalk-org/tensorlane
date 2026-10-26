@@ -187,10 +187,19 @@ class Project:
 
     # ── tables ──────────────────────────────────────────────────────────────
 
-    def table(self, name: str, source: Iterable[Mapping | Any] | Table | None = None) -> Table:
+    def table(
+        self, name: str, source: Iterable[Mapping | Any] | Table | None = None, *, index: Sequence[str] = ()
+    ) -> Table:
         """Name a table: literal rows (editable), an op's output Table, or None (empty editable)."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("table names are non-empty, contain no '.', and do not start with '_'")
+        columns = _index_columns(name, index)
+        t = self._named_table(name, source)
+        object.__setattr__(t, "_index", columns)
+        self._runtime.set_index(name, columns)
+        return t
+
+    def _named_table(self, name: str, source: Iterable[Mapping | Any] | Table | None) -> Table:
         if source is None:
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
@@ -250,11 +259,20 @@ class Project:
         return self._runtime.put_blob(str(p))
 
     def view(
-        self, name: str, sql: str, *, params: Mapping[str, Any] | None = None, store: bool = True
+        self,
+        name: str,
+        sql: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        store: bool = True,
+        index: Sequence[str] = (),
     ) -> Table:
         """A SQL node over other tables."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("view names are non-empty, contain no '.', and do not start with '_'")
+        columns = _index_columns(name, index)
+        if columns and not store:
+            raise ValueError(f"view {name!r}: index= indexes stored rows; a store=False view keeps none")
         if not isinstance(sql, str) or not sql.strip():
             raise ValueError("p.view needs a SQL query")
         if store and _uses_now(sql):
@@ -265,6 +283,8 @@ class Project:
         if not store:
             self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))
         t = Table(self, name=name, node=ViewNode(sql, params or {}, store, inputs))
+        object.__setattr__(t, "_index", columns)
+        self._runtime.set_index(name, columns)
         self._tables[name] = t
         return t
 
@@ -525,6 +545,16 @@ def _graph_ops() -> dict[str, set[str]]:
         for g in gs:
             out.setdefault(g.name, set()).update(n.op.name for n in g.inner if isinstance(n, CallNode))
     return out
+
+
+def _index_columns(table: str, index: Sequence[str]) -> list[str]:
+    """`index=` as a list of distinct column names; their types are checked against the table's."""
+    if isinstance(index, str) or not all(isinstance(c, str) and c for c in index):
+        raise TypeError(f"{table!r}: index= is a sequence of column names, e.g. index=['key']")
+    columns = list(index)
+    if len(set(columns)) != len(columns):
+        raise ValueError(f"{table!r}: index= names a column twice")
+    return columns
 
 
 def _uses_now(sql: str) -> bool:

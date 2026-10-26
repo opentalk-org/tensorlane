@@ -92,6 +92,29 @@ pub fn cursor_type() -> DataType {
     )))
 }
 
+/// The columns of the table of `op`, whose yielded type declares its fields (`hex`, an
+/// Arrow IPC schema from the client): the system columns, `type`, then those fields.
+pub fn declared_schema(op: &str, hex: &str) -> Result<Schema> {
+    let bad = |e: String| Error::Planning(format!("op {op}: bad yield schema: {e}"));
+    let bytes = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16))
+        .collect::<std::result::Result<Vec<u8>, _>>()
+        .map_err(|e| bad(e.to_string()))?;
+    let declared =
+        arrow::ipc::convert::try_schema_from_ipc_buffer(&bytes).map_err(|e| bad(e.to_string()))?;
+    let mut fields = system_fields();
+    fields.push(Field::new("type", DataType::Utf8, true));
+    let user: Vec<Field> = declared
+        .fields()
+        .iter()
+        .filter(|f| !fields.iter().any(|s| s.name() == f.name()))
+        .map(|f| f.as_ref().clone())
+        .collect();
+    fields.extend(user);
+    Ok(Schema::new(fields))
+}
+
 /// The six system columns with their fixed types.
 pub fn system_fields() -> Vec<Field> {
     vec![

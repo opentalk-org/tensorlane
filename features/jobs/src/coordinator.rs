@@ -7,7 +7,7 @@ use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
     CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest,
-    Shape, Target,
+    Shape, TableSource, Target,
 };
 use fg_tables::Tables;
 use futures::future::BoxFuture;
@@ -182,6 +182,38 @@ impl Coordinator {
                     }
                 }
             }
+        }
+
+        // `index=` of the tables this client defines: a bad column fails the job here, and
+        // their BTREEs are built or dropped to match before it starts.
+        for t in &req.graph.tables {
+            let mut coming: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
+            // Whether every column the table can get is known: else a column it lacks may
+            // still come with its rows.
+            let known = match &t.source {
+                TableSource::Existing => continue,
+                TableSource::Editable => true,
+                TableSource::Node { node } => match index.node(node).map(|n| &n.kind) {
+                    Ok(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
+                        Some(hex) => {
+                            let schema = fg_tables::declared_schema(op, hex)?;
+                            let unknown: Vec<String> = t
+                                .index
+                                .iter()
+                                .filter(|c| !coming.contains(c))
+                                .cloned()
+                                .collect();
+                            fg_tables::check_index_columns(&t.name, &schema, &unknown)?;
+                            coming.extend(schema.fields().iter().map(|f| f.name().clone()));
+                            true
+                        }
+                        None => false,
+                    },
+                    _ => false,
+                },
+            };
+            let coming = known.then_some(coming.as_slice());
+            self.tables.set_index(&t.name, &t.index, coming).await?;
         }
 
         let job_id = new_job_id();

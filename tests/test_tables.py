@@ -8,7 +8,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import rows, stored_blobs
+from conftest import progress, rows, stored_blobs
 
 
 def test_literal_rows_and_edits(p):
@@ -651,3 +651,80 @@ def test_a_worker_reuses_the_hash_of_a_blob_file_it_was_handed_only_while_unchan
     f.write_bytes(b"changed in place")
     assert blobs.hash(str(f), put) == "new-hash" and stored == [str(f)]
     assert blobs.path("h1", fetch) == str(f) and fetched == ["h1", "h1"]
+
+
+def index_names(p, table: str) -> set[str]:
+    import lance
+
+    ds = lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "tables" / f"{table}.lance"))
+    return {i.name for i in ds.describe_indices()}
+
+
+def metrics(run: dict) -> Iterator[dict]:
+    for step in range(run["steps"]):
+        yield {"step": step, "value": step / 10, "key": f"k{step * 7919 % 100_003}", "tags": [step]}
+
+
+def test_every_scalar_column_gets_a_zone_map(p):
+    runs = p.table("runs", [{"id": "a", "steps": 70_000}])
+    out = p.table("metrics", fg.op(metrics)(runs))
+    j = p.run(out).wait()
+    assert j.status == "succeeded", j._error
+    assert index_names(p, "metrics") >= {
+        "__fg_id_idx",
+        "__fg_zone__job",
+        "__fg_zone__parent",
+        "__fg_zone_step",
+        "__fg_zone_value",
+        "__fg_zone_key",
+    }
+    assert not {"__fg_zone__id", "__fg_zone__pos", "__fg_zone_tags"} & index_names(p, "metrics")
+    assert rows(p, "SELECT count(*) AS n FROM metrics WHERE step BETWEEN 100 AND 199")[0]["n"] == 100
+
+
+def test_index_builds_a_btree_and_bad_columns_fail_before_work(p):
+    t = p.table("t", [{"id": str(i), "key": f"k{i}", "tags": [i]} for i in range(10)], index=["key"])
+    assert "__fg_btree_key" in index_names(p, "t")
+    assert "__fg_zone_key" not in index_names(p, "t")
+    with pytest.raises(TypeError):
+        p.table("t", [{"id": "0"}], index="key")
+    with pytest.raises(ValueError, match="twice"):
+        p.table("t2", None, index=["key", "key"])
+    with pytest.raises(ValueError, match="tags"):
+        p.table("t", [{"id": str(i), "key": f"k{i}", "tags": [i]} for i in range(10)], index=["tags"])
+    with pytest.raises(ValueError, match="store=False"):
+        p.view("v", "SELECT _id, key FROM t", store=False, index=["key"])
+
+    t = p.table("t", [{"id": str(i), "key": f"k{i}", "tags": [i]} for i in range(10)], index=["nope"])
+    t["n"] = fg.op(key_len)(t.key)
+    jobs = len(rows(p, "SELECT id FROM fg.jobs"))
+    with pytest.raises(ValueError, match="nope"):
+        p.run(t.n)
+    assert len(rows(p, "SELECT id FROM fg.jobs")) == jobs, "no job started"
+
+
+def key_len(key: str) -> int:
+    return len(key)
+
+
+def test_changing_index_keeps_the_cache_and_the_results(p):
+    data = [{"id": str(i), "key": f"k{i % 37}", "x": i} for i in range(200)]
+    t = p.table("t", data)
+    t["n"] = fg.op(key_len)(t.key)
+    assert p.run(t.n).wait().status == "succeeded"
+    queries = [
+        "SELECT _id, n FROM t WHERE key = 'k5' ORDER BY _id",
+        "SELECT _id FROM t WHERE x BETWEEN 50 AND 60 ORDER BY _id",
+        "SELECT count(*) AS c FROM t WHERE key IN ('k1', 'k2') AND n = 2",
+    ]
+    before = [rows(p, q) for q in queries]
+    for index in (["key"], ["key", "x"], []):
+        t = p.table("t", data, index=index)
+        t["n"] = fg.op(key_len)(t.key)
+        j = p.run(t.n).wait()
+        assert j.status == "succeeded", j._error
+        assert progress(j)["key_len"]["done"] == 0, index
+        assert {n for n in index_names(p, "t") if n.startswith("__fg_btree_")} == {
+            f"__fg_btree_{c}" for c in index
+        }
+        assert [rows(p, q) for q in queries] == before, index
