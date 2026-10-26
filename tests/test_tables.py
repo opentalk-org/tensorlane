@@ -59,6 +59,37 @@ def test_duplicate_ids_are_errors(p):
     assert (err["op"], err["error_type"]) == ("same_twice", "DuplicateId") and '"same"' in err["message"]
 
 
+def numbered(text: str) -> Iterator[dict]:
+    for i, w in enumerate(text.split()):
+        yield {"id": i, "word": w}
+
+
+def test_a_duplicate_id_across_parents_fails_the_job_with_a_reason(p):
+    docs = p.table("docs", [{"id": "a", "text": "ala ma kota"}, {"id": "b", "text": "kot ma"}])
+    job = p.run(p.table("words", fg.op(numbered)(docs.text))).wait()
+    assert job.status == "failed"
+    [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert (err["op"], err["error_type"]) == ("numbered", "DuplicateId")
+    assert 'duplicate _id "0" in words' in err["message"]
+
+
+def last_is_zero(n: int) -> Iterator[dict]:
+    yield {"id": "0" if n == 1500 else str(n)}
+
+
+def test_a_duplicate_id_across_commits_of_one_job_fails_it_with_a_reason(p, request):
+    if request.node.callspec.params["p"] == "lc":
+        request.applymarker(
+            pytest.mark.xfail(strict=True, reason="commit logs keep both rows of a duplicate _id")
+        )
+    ns = p.table("ns", [{"id": str(n), "n": n} for n in range(1501)])
+    job = p.run(p.table("out", fg.op(last_is_zero)(ns.n))).wait()
+    assert job.status == "failed"
+    [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert (err["op"], err["error_type"]) == ("last_is_zero", "DuplicateId")
+    assert 'duplicate _id "0" in out' in err["message"]
+
+
 def test_star_is_id_plus_user_columns(p):
     p.table("t", [{"id": "a", "x": 1}])
     assert list(rows(p, "SELECT * FROM t")[0]) == ["_id", "id", "x"]

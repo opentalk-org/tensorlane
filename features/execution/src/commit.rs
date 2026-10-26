@@ -52,8 +52,8 @@ pub struct CommitSink {
     table: String,
     tx: mpsc::Sender<Cmd>,
     handle: JoinHandle<Result<u64>>,
-    /// Why the sink stopped, for the writers that find it gone.
-    failure: Arc<std::sync::Mutex<Option<String>>>,
+    /// Why the sink stopped (`Error::kind`, text), for the writers that find it gone.
+    failure: Arc<std::sync::Mutex<Option<(&'static str, String)>>>,
 }
 
 impl CommitSink {
@@ -67,7 +67,7 @@ impl CommitSink {
             tokio::spawn(async move {
                 let r = run(table, ctx, rx).await;
                 if let Err(e) = &r {
-                    *failure.lock().unwrap() = Some(e.to_string());
+                    *failure.lock().unwrap() = Some((e.kind(), e.text()));
                 }
                 r
             })
@@ -81,8 +81,13 @@ impl CommitSink {
     }
 
     fn stopped(&self) -> Error {
-        let why = self.failure.lock().unwrap().clone().unwrap_or_default();
-        Error::Storage(format!("committing {} failed: {why}", self.table))
+        let (kind, why) = self
+            .failure
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(("Storage", String::new()));
+        Error::from_wire(kind, &format!("committing {} failed: {why}", self.table))
     }
 
     pub async fn write(&self, w: Write) -> Result<()> {
@@ -224,9 +229,9 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                         let _ = done.send(Ok(()));
                     }
                     Err(e) => {
-                        let msg = e.to_string();
+                        let copy = Error::from_wire(e.kind(), &e.text());
                         let _ = done.send(Err(e));
-                        return Err(Error::Storage(msg));
+                        return Err(copy);
                     }
                 }
             }

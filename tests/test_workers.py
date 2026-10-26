@@ -530,6 +530,32 @@ def uv_project(d: pathlib.Path, deps: list[str]) -> pathlib.Path:
     return d
 
 
+def test_a_worker_env_that_does_not_build_fails_the_job_with_a_reason(cluster, monkeypatch, module, tmp_path):
+    cluster.node("h1")
+    proj = tmp_path / "proj"
+    env = proj / "envs" / "broken"
+    env.mkdir(parents=True)
+    (env / "pyproject.toml").write_text('[project]\nname = "broken"\nversion = "0"\nrequires-python = ">=99"\n')
+    (env / "uv.lock").write_text('version = 1\nrequires-python = ">=99"\n')
+    (proj / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    monkeypatch.chdir(proj)
+    m = module(
+        """
+        def inc(x: int) -> int:
+            return x + 1
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "a", "x": 1}])
+    inc = fg.op(m.inc)
+    t["y"] = inc(t.x)
+    p.worker("broken", ops=[inc], env="envs/broken")
+    job = p.run(t.y).wait(300)
+    assert job.status == "failed"
+    [err] = rows(p, "SELECT op, message FROM fg.errors WHERE job = ?", [job.id])
+    assert err["op"] == "" and err["message"] == job._error
+
+
 def test_env_dir_builds_a_uv_env_once_per_machine(cluster, monkeypatch, module, counter, tmp_path):
     cluster.node("h1")
     proj = tmp_path / "proj"
@@ -666,8 +692,9 @@ def test_a_stream_oom_killed_twice_at_one_point_fails(cluster, monkeypatch, modu
     job = p.run(out)
     assert job.wait(300).status == "failed"
     assert "twice at the same read positions" in job._error
-    [err] = {(r["error_type"]) for r in rows(p, "SELECT error_type FROM fg.errors WHERE job = ?", [job.id])}
-    assert err == "OutOfMemory"
+    errs = rows(p, "SELECT error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    [end] = [e for e in errs if e["message"] == job._error]
+    assert {e["error_type"] for e in errs if e is not end} == {"OutOfMemory"}
 
 
 def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeypatch, module, counter):

@@ -27,6 +27,7 @@ pub struct Owner<'a> {
 pub fn rows_from_entries(
     entries: &RecordBatch,
     owners: &[Owner<'_>],
+    table: &str,
     job: &str,
     call: Option<&str>,
 ) -> Result<RecordBatch> {
@@ -39,7 +40,7 @@ pub fn rows_from_entries(
         let id = idval[k].clone().unwrap_or_else(|| format!("{}:{i}", o.id));
         if !seen.insert(id.clone()) {
             return Err(Error::Definition(format!(
-                "duplicate _id {id:?}: yielded records need distinct key fields (or key=None)"
+                "duplicate _id {id:?} in {table}: yielded records need distinct key fields (or key=None)"
             )));
         }
         ids.push(id);
