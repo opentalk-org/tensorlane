@@ -168,10 +168,11 @@ Processes, each speaking FGP (Fieldgraph Protocol):
   actor's handle (`p.actor`) sends its calls straight to the node holding rank 0.
 - **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
-  the next number in one sequence. It stores nothing per row. It is control only, plus one
-  relay: the data connection (queries, uploads, blobs, actor calls) of a client that cannot
-  reach a node runtime. It passes that connection's bytes on, TLS-encrypted end to end with
-  the node, without reading them or opening the store.
+  the next number in one sequence. It stores nothing per row and serves no client data: a
+  client's queries, uploads and downloads go to a node runtime it picks. It applies the rows
+  that commit-log entries and edits carry into Lance. It relays the data connection
+  (queries, uploads, blobs, actor calls) of a client that cannot reach a node runtime,
+  passing its bytes on, TLS-encrypted end to end with the node, without reading them.
 - **Node runtime** (`apps/fg node`; `features/execution`, `cache`, `batching`,
   `streaming`, `workers`, `transport`): runs each node as a pipeline of bounded queues,
   starts workers in the machine's deployment mode, commits outputs, cache entries and read
