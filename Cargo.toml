@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "features/*", "apps/*", "benches"]
+exclude = ["crates/deps-dylib"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,6 +10,7 @@ license = "Apache-2.0"
 
 [workspace.dependencies]
 fg-core = { path = "crates/core" }
+fg-deps-dylib = { path = "crates/deps-dylib" }
 fg-protocol = { path = "crates/protocol" }
 fg-store = { path = "crates/store" }
 fg-catalog = { path = "crates/catalog" }

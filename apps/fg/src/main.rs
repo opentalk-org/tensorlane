@@ -15,6 +15,9 @@ use futures::TryStreamExt;
 
 /// glibc's per-thread arenas keep freed memory of the many Lance IO threads: at 4M rows of a
 /// volume run the coordinator held 1.6 GB RSS for a 475 MB heap peak (benches/README.md).
+/// Release only: a debug build links std dynamically (`crates/deps-dylib`), and every
+/// allocation goes to the allocator inside `libstd.so`.
+#[cfg(not(debug_assertions))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

@@ -2598,10 +2598,66 @@ name = "fg-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "fg-deps-dylib",
  "serde",
  "thiserror",
  "tokio",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "fg-deps"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arrow",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-ipc",
+ "arrow-schema",
+ "async-trait",
+ "aws-config",
+ "aws-credential-types",
+ "blake3",
+ "bytes",
+ "chrono",
+ "clap",
+ "datafusion",
+ "flate2",
+ "futures",
+ "lance",
+ "lance-index",
+ "libc",
+ "memmap2",
+ "mimalloc",
+ "object_store 0.13.2",
+ "object_store 0.14.2",
+ "parquet",
+ "prost",
+ "rcgen",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "snap",
+ "sqlx",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "zstd 0.13.3",
+]
+
+[[package]]
+name = "fg-deps-dylib"
+version = "0.1.0"
+dependencies = [
+ "fg-deps",
 ]
 
 [[package]]

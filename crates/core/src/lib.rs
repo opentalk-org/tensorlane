@@ -1,6 +1,9 @@
 //! Foundation shared by every Fieldgraph crate: ids, BLAKE3 keys, partitions, errors,
 //! config, logging, the node's memory budget.
 
+#[cfg(debug_assertions)]
+extern crate fg_deps_dylib;
+
 mod config;
 mod error;
 mod hash;

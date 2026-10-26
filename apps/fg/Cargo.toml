@@ -3,10 +3,12 @@ name = "fg"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+build = "../../crates/deps-dylib/rpath.rs"
 
 [[bin]]
 name = "fg"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 fg-core.workspace = true

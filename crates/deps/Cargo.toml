@@ -1,0 +1,54 @@
+[package]
+name = "fg-deps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Every third-party crate of `[workspace.dependencies]` but pyo3, whose Python symbols only
+# the extension resolves.
+[dependencies]
+lance.workspace = true
+async-trait.workspace = true
+lance-index.workspace = true
+prost.workspace = true
+arrow.workspace = true
+arrow-schema.workspace = true
+arrow-array.workspace = true
+arrow-ipc.workspace = true
+arrow-data.workspace = true
+arrow-buffer.workspace = true
+datafusion.workspace = true
+object_store.workspace = true
+datafusion-object-store.workspace = true
+parquet.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+snap.workspace = true
+zstd.workspace = true
+tokio.workspace = true
+blake3.workspace = true
+sqlx.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+mimalloc.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+tempfile.workspace = true
+url.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+memmap2.workspace = true
+libc.workspace = true
+aws-config.workspace = true
+aws-credential-types.workspace = true
+
+[lints]
+workspace = true
