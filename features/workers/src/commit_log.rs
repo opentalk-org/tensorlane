@@ -311,10 +311,16 @@ async fn flush(
 ) -> Result<Vec<Unit>> {
     // A log is the commit: every blob its rows name is in the object store first (§7),
     // in the store of the table naming it.
-    for p in batch.iter() {
-        let batches: Vec<_> = p.writes.iter().filter_map(Write::batch).collect();
-        tables.settle_blobs(&p.table, &batches).await?;
-    }
+    let batches: Vec<Vec<_>> = batch
+        .iter()
+        .map(|p| p.writes.iter().filter_map(Write::batch).collect())
+        .collect();
+    let writes: Vec<(&str, &[_])> = batch
+        .iter()
+        .zip(&batches)
+        .map(|(p, b)| (p.table.as_str(), b.as_slice()))
+        .collect();
+    tables.settle_blobs_of(&writes).await?;
     let mut groups = units(batch, stale);
     // (its unit, the write as logged, the write to prepare again if it is stale)
     let mut logged: Vec<(usize, Write, Option<Write>)> = Vec::new();

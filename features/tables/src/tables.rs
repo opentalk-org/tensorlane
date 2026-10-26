@@ -212,15 +212,36 @@ impl Tables {
     /// holding `name` (design §8). Blobs waiting for other commits keep waiting: their
     /// commits decide where they go.
     pub async fn settle_blobs(&self, name: &str, batches: &[&RecordBatch]) -> Result<()> {
-        let mut named = Vec::new();
-        for b in batches {
-            fg_store::batch_blobs(b, &mut named);
+        self.settle_blobs_of(&[(name, batches)]).await
+    }
+
+    /// `settle_blobs` for the writes of several tables at once: one pack per store root.
+    pub async fn settle_blobs_of(&self, writes: &[(&str, &[&RecordBatch])]) -> Result<()> {
+        let mut roots: Vec<(Option<Arc<Store>>, Vec<fg_core::Key>)> = Vec::new();
+        for (name, batches) in writes {
+            let root = self.store_of(name)?;
+            let at = match roots
+                .iter()
+                .position(|(r, _)| r.as_ref().map(|s| s.uri()) == root.as_ref().map(|s| s.uri()))
+            {
+                Some(i) => i,
+                None => {
+                    roots.push((root, Vec::new()));
+                    roots.len() - 1
+                }
+            };
+            for b in *batches {
+                fg_store::batch_blobs(b, &mut roots[at].1);
+            }
         }
-        let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
-        match self.store_of(name)? {
-            Some(s) => self.store.blobs().settle_into(s.blobs(), &hashes).await,
-            None => self.store.blobs().settle_these(&hashes).await,
+        for (root, named) in roots {
+            let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
+            match root {
+                Some(s) => self.store.blobs().settle_into(s.blobs(), &hashes).await?,
+                None => self.store.blobs().settle_these(&hashes).await?,
+            }
         }
+        Ok(())
     }
 
     /// A local path holding the blob, from whichever of the project's store roots has it
