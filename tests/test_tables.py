@@ -262,7 +262,9 @@ def test_reading_contract(p):
     assert tbl.schema.field("_pos").type == pa.list_(pa.int64())
     cursor = tbl.schema.field("_cursor").type.value_type
     assert [cursor.field(n).type for n in ("version", "pass", "offset")] == [pa.int64()] * 3
-    described = json.loads((store / "_fieldgraph.json").read_text())["system_columns"]
+    contract = json.loads((store / "_fieldgraph.json").read_text())
+    assert contract["contract"] == 3
+    described = contract["system_columns"]
     assert described["_pos"] == "list<int64>"
     assert described["_cursor"] == (
         "list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>"

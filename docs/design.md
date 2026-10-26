@@ -1084,7 +1084,7 @@ frozen and versioned like the API:
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
 - `store/_fieldgraph.json` describes the contract for readers: `contract` (its version,
-  2), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
+  3), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
   above), `internal_columns` (`__fg_*`), `blobs` (`dataset` and its `columns`) and
   `versions`. A change within a contract version is additive; any other change bumps
   `contract`.

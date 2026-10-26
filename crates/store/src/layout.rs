@@ -10,7 +10,7 @@ use crate::disk::{BlockCache, BlockWrap, DiskCache};
 use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
 const DISK_CACHE: u64 = 64 << 30;
