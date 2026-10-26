@@ -786,22 +786,19 @@ is one `Read` / `Rows` / `Yield` exchange with the worker. A release build is no
 `benches/recompute_copies.py 200000`, test mode, debug build: an int64 column `y = op(x)`
 over 200 000 rows (1.60 MB of values), run, rerun unchanged, recomputed after a code change,
 then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (the op's
-`cache/y.lance`); two runs, so two figures where they differ. Before: cell keys stored as
-32 bytes; after: 16 bytes.
+`cache/y.lance`). Before: commit `9d9c832`, keys stored as 32 bytes; after: commit
+`2eea5d8`, 16 bytes; run back to back, load average 2.
 
 | Step | Table data | Cache data | Cache `_indices` |
 | --- | --- | --- | --- |
-| first run, before | +9.18 / +9.20 | +7.82 / +7.83 | +7.28 / +7.31 |
-| first run, after | +4.95 / +4.96 | +4.61 / +4.62 | +4.07 / +4.09 |
+| first run | +9.24 → +4.95 | +7.82 → +4.61 | +7.28 → +4.07 |
 | unchanged rerun | 0 | 0 | 0 |
-| code change, before | +11.24 / +15.59 | +7.83 | +14.66 |
-| code change, after | +4.88 | +4.61 / +4.62 | +8.23 |
-| total after `fg gc`, before | 10.59 | 7.82 | 7.33 |
-| total after `fg gc`, after | 7.38 | 4.61 | 4.12 |
+| code change | +15.59 → +4.88 | +7.82 → +4.61 | +14.66 → +8.18 |
+| total after `fg gc` | 10.59 → 7.38 | 7.82 → 4.61 | 7.33 → 4.09 |
 
 - The table and the cache end with one recipe's data: `fg gc` drops the old column, the
   old recipe's 200 000 cache entries and their keys in the index. `fg gc` (debug build)
-  takes 1.8 s (before: 2.6–2.8 s).
+  takes 1.9 s (before: 2.0 s).
 - The cache holds each cell's 16-byte stored key next to the `_id` of the cell it names,
   so one recomputed int64 column is about 4.6 MB of cache data, not 1.6 MB.
 - The cache's key index is about 20 bytes per entry (before: 37). A recompute writes the
@@ -815,29 +812,29 @@ then `fg gc` with retention 0. MB added per step under `tables/` and `cache/` (t
 
 ## What a stored row costs
 
-`benches/storage.py 200000`, test mode, debug build, load average about 15 (the owner's
-jobs ran). One op over an N-row table per input class: `int` (an int64 column), `str` (a
-22-character string column), `1→N` (4 children per parent, 50 000 parents) and `blob` (a
-file column of 1 KB files, 20 000 rows). Bytes per output row of the files the latest
-versions reference: the table's data files and its `_id` index, the op cache's data and
-its key index, and the rows of `blobs.lance` (the payloads are apart: 1 024 bytes per
-file). Before: cell keys stored as 32 bytes (commit `7a988f4`); after: 16 bytes.
+`benches/storage.py 200000`, test mode, debug build. One op over an N-row table per input
+class: `int` (an int64 column), `str` (a 22-character string column), `1→N` (4 children
+per parent, 50 000 parents) and `blob` (a file column of 1 KB files, 20 000 rows). Bytes
+per output row of the files the latest versions reference: the table's data files and its
+`_id` index, the op cache's data and its key index, and the rows of `blobs.lance` (the
+payloads are apart: 1 024 bytes per file). Before: commit `9d9c832`, keys stored as 32
+bytes; after: commit `2eea5d8`, 16 bytes; run back to back, load average 2.
 
-| Class | Table | `_id` index | Cache | Key index | Blob rows | Total, before | Total, after |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| int | 52.9 → 36.8 | 10.7 | 39.1 → 23.1 | 36.4 → 20.3 | | 139.0 | 90.9 |
-| str | 59.8 → 43.8 | 10.7 | 39.1 → 23.1 | 36.4 → 20.5 | | 146.0 | 98.0 |
-| 1→N | 49.1 → 22.2 | 8.9 → 8.7 | 35.7 → 8.9 | 36.5 → 9.7 | | 130.2 | 49.5 |
-| blob | 86.9 → 70.9 | 0 | 41.9 → 25.7 | 36.9 → 20.9 | 64.8 → 64.6 | 230.7 | 182.1 |
+| Class | Table | `_id` index | Cache | Key index | Blob rows | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| int | 52.9 → 36.8 | 10.7 → 10.6 | 39.1 → 23.1 | 36.5 → 20.3 | | 139.2 → 90.9 |
+| str | 59.8 → 43.8 | 10.7 | 39.1 → 23.1 | 36.4 → 20.5 | | 146.0 → 98.0 |
+| 1→N | 49.1 → 22.3 | 11.0 → 8.4 | 35.7 → 8.9 | 36.5 → 9.7 | | 132.3 → 49.3 |
+| blob | 86.9 → 70.9 | 0 | 41.6 → 25.6 | 36.9 → 20.9 | 64.5 | 230.0 → 181.9 |
 
-Medians of 5 runs, ms, before → after:
+Time of the first run (write; one sample each), then medians of 5 runs, ms, before → after:
 
-| Class | Full scan (`SELECT *`) | Point read by `_id` | Unchanged rerun |
-| --- | --- | --- | --- |
-| int | 23.2 → 18.7 | 3.3 → 2.8 | 53 → 58 |
-| str | 32.8 → 17.9 | 5.2 → 2.8 | 96 → 50 |
-| 1→N | 11.1 → 9.0 | 4.6 → 3.6 | 1 261 → 970 |
-| blob | 6.5 → 5.1 | 5.4 → 3.8 | 27 → 23 |
+| Class | First run | Full scan (`SELECT *`) | Point read by `_id` | Unchanged rerun |
+| --- | --- | --- | --- | --- |
+| int | 430 → 390 | 18.2 → 16.6 | 2.8 → 2.9 | 47 → 48 |
+| str | 430 → 600 | 18.0 → 16.7 | 2.5 → 2.6 | 48 → 46 |
+| 1→N | 830 → 770 | 8.8 → 9.1 | 1.8 → 3.4 | 902 → 954 |
+| blob | 2 790 → 2 570 | 4.9 → 5.3 | 3.0 → 3.7 | 21 → 25 |
 
 - Every dataset is Lance format 2.2 (`fg_store::LANCE_FORMAT`). Its encodings already
   compress every column but the keys: `_id` and string values take 7–9 bytes (FSST), int64
@@ -855,12 +852,13 @@ Medians of 5 runs, ms, before → after:
   sequential (`"0"`…`"199999"`, `0`…`199999`), which zstd favors, so zstd is not enabled.
 - A file column holds the 64-character hex hash (the reading contract): 37.7 bytes per row
   after FSST.
-- Before `fg gc`, the blob class's table and cache take 468 bytes per row on disk (before:
-  842), against 118 referenced: each commit of a computed column writes the fragment's whole
+- Before `fg gc`, the blob class's table and cache take 433 bytes per row on disk (before:
+  732), against 117 referenced: each commit of a computed column writes the fragment's whole
   column again (`DataReplacement`), so an op that commits often leaves one copy per commit
   until `fg gc`.
-- Timings ran on a loaded machine; the int class's rerun went up 10% and the others went
-  down. Treat differences under 2x as noise.
+- Reads and writes take the same time within the spread of one build: two more runs of
+  the 1→N class after the change gave point reads of 4.6 and 1.7 ms and scans of 9.4 and
+  9.1 ms.
 
 ## Allocator and memory at volume
 

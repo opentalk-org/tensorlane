@@ -1046,7 +1046,7 @@ recompute adds 4.9 MB of table data files, 4.6 MB of cache data and 8.2 MB of ca
 index (the index is written again over both recipes' entries). After `fg gc` the table
 holds one copy again (7.4 MB), and the cache holds one recipe's entries (4.6 MB) and their
 index (4.1 MB). Per output row, an int64 column costs 91 bytes, a string column 98, a 1→N
-child 50 and a file column 182 plus its payload (`benches/storage.py`). Blobs are never
+child 49 and a file column 182 plus its payload (`benches/storage.py`). Blobs are never
 duplicated.
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
