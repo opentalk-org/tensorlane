@@ -172,6 +172,7 @@ impl Ctx {
         if let Some(c) = caches.get(op) {
             return Ok(c.clone());
         }
+        self.control.index_cache(op).await?;
         let c = Arc::new(fg_cache::OpCache::open(&self.tables, op).await?);
         caches.insert(op.to_string(), c.clone());
         Ok(c)
@@ -735,7 +736,7 @@ impl NodeRuntime {
                 first_err.get_or_insert(e);
             }
             if let Some(op) = name.strip_prefix("cache:")
-                && let Err(e) = fg_cache::index_cache(&self.tables, &name).await
+                && let Err(e) = ctx.control.index_cache(op).await
             {
                 tracing::warn!("cache index for {op}: {e}");
             }

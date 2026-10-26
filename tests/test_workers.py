@@ -1610,6 +1610,30 @@ def test_the_coordinator_reads_no_table_or_blob_bytes(tmp_path, monkeypatch, mod
         c.close()
 
 
+def test_a_node_writes_only_table_data_and_its_commit_logs(tmp_path, monkeypatch, module, counter, s3_store):
+    """Cache entries, `fg.calls` records and the op cache's index reach the store through the
+    coordinator; a node runtime PUTs its tables' data files and its commit logs only."""
+    proxy = CountingProxy(os.environ["AWS_ENDPOINT_URL"])
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        c.node("a", AWS_ENDPOINT_URL=proxy.url)
+        m = counted_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(40)])
+        t["d"] = fg.op(m.double)(t.x)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        t.append([{"id": str(i), "x": i, "text": "w"} for i in range(40, 80)])
+        job = p.run(t.d).wait(120)
+        assert job.status == "succeeded", job._error
+        puts = [path for method, path in proxy.requests if method in ("PUT", "POST")]
+        other = [path for path in puts if not re.search(r"/(tables/[^/]+\.lance/data|blobs\.lance|logs)/", path)]
+        assert puts and other == [], other
+        assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
+        assert progress(p.run(t.d).wait(120))["double"]["done"] == 0, "every cell a cache hit"
+    finally:
+        c.close()
+
+
 def test_uploads_write_and_read_no_table_data_on_the_coordinator(tmp_path, monkeypatch, s3_store):
     """The data node writes an edit's rows as files; the coordinator only commits them."""
     direct = os.environ["AWS_ENDPOINT_URL"]

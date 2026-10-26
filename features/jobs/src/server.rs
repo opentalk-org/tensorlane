@@ -2171,6 +2171,11 @@ impl Server {
                         .map_err(Error::protocol)?,
                 )
             }
+            "index_cache" => {
+                let host = self.project(project()?).await?;
+                host.coordinator.index_cache(arg_str(args, "op")?).await?;
+                Ok(Value::Null)
+            }
             "record_call" => {
                 let host = self.project(project()?).await?;
                 let record: CallRecord = parse(arg(args, "record")?)?;

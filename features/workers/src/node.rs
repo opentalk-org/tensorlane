@@ -2796,6 +2796,17 @@ impl ControlPlane for RemoteControl {
     fn is_cancelled(&self, _job_id: &str) -> bool {
         self.job.cancelled.load(Ordering::SeqCst)
     }
+
+    fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
+        let op = op.to_string();
+        Box::pin(async move {
+            self.node
+                .coord
+                .call("index_cache", json!({"project": self.project, "op": op}))
+                .await?;
+            Ok(())
+        })
+    }
 }
 
 /// The buffer budget of a node: its limit less the memory its workers hold and headroom,

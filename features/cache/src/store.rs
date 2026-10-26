@@ -37,8 +37,8 @@ const LOOKUP_CHUNK: usize = 2048;
 /// rows.
 ///
 /// A job probes the entries as they were when it opened the cache, with the key index
-/// brought up to date then: entries the job writes itself are never probed, so the probe
-/// reads the index and never a tail that grows with the job.
+/// brought up to date just before (`index`): entries the job writes itself are never probed,
+/// so the probe reads the index and never a tail that grows with the job.
 #[derive(Clone)]
 pub struct OpCache {
     op: String,
@@ -47,13 +47,9 @@ pub struct OpCache {
 
 impl OpCache {
     pub async fn open(tables: &Tables, op: &str) -> Result<OpCache> {
-        let table = format!("cache:{op}");
-        if tables.latest(&table).await?.is_some() {
-            index(tables, &table).await?;
-        }
         Ok(OpCache {
             op: op.to_string(),
-            snapshot: tables.latest(&table).await?,
+            snapshot: tables.latest(&format!("cache:{op}")).await?,
         })
     }
 
@@ -437,6 +433,7 @@ mod tests {
             .append_rows("cache:count", vec![batch])
             .await
             .unwrap();
+        index(&tables, "cache:count").await.unwrap();
         let cache = OpCache::open(&tables, "count").await.unwrap();
         let got = cache
             .lookup(&[keys[3], keys[7], Key::of(b"missing")])

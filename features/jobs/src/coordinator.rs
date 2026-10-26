@@ -737,4 +737,9 @@ impl ControlPlane for Coordinator {
             .get(job_id)
             .is_some_and(|r| r.cancelled.load(Ordering::SeqCst))
     }
+
+    fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
+        let table = format!("cache:{op}");
+        Box::pin(async move { fg_cache::index_cache(&self.tables, &table).await })
+    }
 }

@@ -121,7 +121,9 @@ side).
 - Everything a node runtime commits goes through it: rows and cells of tables, cache
   entries, set-based views (one prepared write of the whole view: files, no rows), and
   system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
-  their log, except at the end of a run, which waits until they are in Lance.
+  their log, except at the end of a run, which waits until they are in Lance. An op
+  cache's key index the coordinator brings up to date too (`index_cache`), when a node
+  runtime asks: before a run probes the cache and after it wrote entries.
 - Test mode keeps committing to Lance directly.
 
 ## Streaming into the home node
