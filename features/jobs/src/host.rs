@@ -120,6 +120,15 @@ pub struct ProjectHost {
     /// Per op cache and system table: the commits since its last compaction, and whether one
     /// runs now (`appended`).
     fragmented: Arc<Mutex<HashMap<String, (u32, bool)>>>,
+    appends: Arc<crate::appends::Appends>,
+}
+
+/// Whether a coordinator may have built part of a commit log before: it died in the middle
+/// of the build, and some of the log's commits are in Lance (`fg_partitions::Mark`).
+#[derive(Clone, Copy)]
+enum Build {
+    First,
+    Again,
 }
 
 /// Commits of rows to an op cache or system table between compactions: each adds a
@@ -168,6 +177,7 @@ impl ProjectHost {
             ends: Mutex::default(),
             owned: Mutex::default(),
             fragmented: Arc::default(),
+            appends: Arc::default(),
         };
         host.recover_logs().await?;
         Ok(host)
@@ -182,6 +192,16 @@ impl ProjectHost {
     pub async fn compact_log(
         &self,
         path: &str,
+        fresh: impl Fn(&str, &str, u64) -> Result<()>,
+        rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
+    ) -> Result<Vec<fg_partitions::Built>> {
+        self.build_log(path, Build::First, fresh, rows_are).await
+    }
+
+    async fn build_log(
+        &self,
+        path: &str,
+        build: Build,
         fresh: impl Fn(&str, &str, u64) -> Result<()>,
         rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
     ) -> Result<Vec<fg_partitions::Built>> {
@@ -234,77 +254,109 @@ impl ProjectHost {
         // Consecutive row writes of one job to one table become one commit; each prepared
         // write is its own (it alone is stale when its files are). Each table's commits run
         // in log order; tables are independent of each other.
-        let build =
-            async {
-                let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
-                for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
-                    let prepared = matches!(w, fg_partitions::Write::Prepared(_));
-                    let lane = match lanes.iter().position(|l| l.0 == e.table) {
-                        Some(l) => &mut lanes[l].1,
-                        None => {
-                            lanes.push((e.table.clone(), Vec::new()));
-                            &mut lanes.last_mut().unwrap().1
+        let (node, seq) = (footer.node.as_str(), footer.seq);
+        let lanes_built = async {
+            let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
+            for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
+                let prepared = matches!(w, fg_partitions::Write::Prepared(_));
+                let lane = match lanes.iter().position(|l| l.0 == e.table) {
+                    Some(l) => &mut lanes[l].1,
+                    None => {
+                        lanes.push((e.table.clone(), Vec::new()));
+                        &mut lanes.last_mut().unwrap().1
+                    }
+                };
+                match lane.last_mut() {
+                    Some(g) if !prepared && !g.prepared && g.job == e.job => {
+                        g.members.push(i);
+                        g.writes.push(w);
+                    }
+                    _ => lane.push(LogGroup {
+                        job: e.job,
+                        members: vec![i],
+                        writes: vec![w],
+                        prepared,
+                    }),
+                }
+            }
+            futures::future::try_join_all(lanes.into_iter().map(|(table, groups)| {
+                let rows_are = &rows_are;
+                async move {
+                    let done = match build {
+                        Build::First => HashMap::new(),
+                        Build::Again => {
+                            fg_partitions::built_marks(&self.tables, &table, node, seq).await?
                         }
                     };
-                    match lane.last_mut() {
-                        Some(g) if !prepared && !g.prepared && g.job == e.job => {
-                            g.members.push(i);
-                            g.writes.push(w);
-                        }
-                        _ => lane.push(LogGroup {
-                            job: e.job,
-                            members: vec![i],
-                            writes: vec![w],
-                            prepared,
-                        }),
+                    let appends = crate::appends::append_only(&table)
+                        && groups.iter().all(|g| {
+                            g.writes
+                                .iter()
+                                .all(|w| matches!(w, fg_partitions::Write::Append(_)))
+                        });
+                    if appends {
+                        return self
+                            .append_lane(&table, groups, node, seq, build, &done)
+                            .await;
                     }
+                    let mut results = Vec::new();
+                    for g in groups {
+                        let rows = rows_are(&g.job, &table);
+                        let mark = fg_partitions::Mark {
+                            node: node.to_string(),
+                            seq,
+                            entries: g.members.clone(),
+                        };
+                        let applied = match fg_partitions::apply(
+                            &self.tables,
+                            &table,
+                            g.writes,
+                            rows,
+                            Some((&mark, &done)),
+                        )
+                        .await
+                        {
+                            Ok(a) => a,
+                            Err(e) if g.prepared && fg_tables::is_stale(&e) => {
+                                let stale = fg_partitions::Built::Stale(e.to_string());
+                                results.extend(g.members.into_iter().map(|m| (m, stale.clone())));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        let system = table.starts_with("cache:") || table.starts_with("fg.");
+                        if system && applied.version.is_some() {
+                            self.appended(&table);
+                        }
+                        let recorded = match (build, applied.version) {
+                            (Build::Again, Some(v)) if !system => {
+                                self.catalog.commits_of(&table, v).await? > 0
+                            }
+                            _ => false,
+                        };
+                        if let Some(v) = applied.version
+                            && !system
+                            && !recorded
+                        {
+                            self.coordinator
+                                .committed(fg_protocol::CommitRecord {
+                                    job_id: g.job,
+                                    table: table.clone(),
+                                    lance_version: v,
+                                    rows: applied.rows,
+                                    columns: applied.columns,
+                                })
+                                .await?;
+                        }
+                        let done = fg_partitions::Built::Applied(applied.version);
+                        results.extend(g.members.into_iter().map(|m| (m, done.clone())));
+                    }
+                    Ok::<_, Error>(results)
                 }
-                futures::future::try_join_all(lanes.into_iter().map(|(table, groups)| {
-                    let rows_are = &rows_are;
-                    async move {
-                        let mut results = Vec::new();
-                        for g in groups {
-                            let rows = rows_are(&g.job, &table);
-                            let applied =
-                                match fg_partitions::apply(&self.tables, &table, g.writes, rows)
-                                    .await
-                                {
-                                    Ok(a) => a,
-                                    Err(e) if g.prepared && fg_tables::is_stale(&e) => {
-                                        let stale = fg_partitions::Built::Stale(e.to_string());
-                                        results.extend(
-                                            g.members.into_iter().map(|m| (m, stale.clone())),
-                                        );
-                                        continue;
-                                    }
-                                    Err(e) => return Err(e),
-                                };
-                            let system = table.starts_with("cache:") || table.starts_with("fg.");
-                            if system && applied.version.is_some() {
-                                self.appended(&table);
-                            }
-                            if let Some(v) = applied.version
-                                && !system
-                            {
-                                self.coordinator
-                                    .committed(fg_protocol::CommitRecord {
-                                        job_id: g.job,
-                                        table: table.clone(),
-                                        lance_version: v,
-                                        rows: applied.rows,
-                                        columns: applied.columns,
-                                    })
-                                    .await?;
-                            }
-                            let done = fg_partitions::Built::Applied(applied.version);
-                            results.extend(g.members.into_iter().map(|m| (m, done.clone())));
-                        }
-                        Ok::<_, Error>(results)
-                    }
-                }))
-                .await
-            };
-        let built = match build.await {
+            }))
+            .await
+        };
+        let built = match lanes_built.await {
             Ok(built) => built,
             // A failed build is final, as for its node, whose commits fail: no later open of
             // the project builds the log again. Lanes that finished are in Lance anyway.
@@ -330,6 +382,56 @@ impl ProjectHost {
         }
         tracing::debug!(%path, entries, ms = started.elapsed().as_millis() as u64, "built a commit log into Lance");
         Ok(out)
+    }
+
+    /// A log's writes to an append-only table (`appends::append_only`), all appends: one
+    /// commit, joined with other logs' on a first build. Returns each entry's result.
+    async fn append_lane(
+        &self,
+        table: &str,
+        groups: Vec<LogGroup>,
+        node: &str,
+        seq: u64,
+        build: Build,
+        done: &fg_partitions::Done,
+    ) -> Result<Vec<(usize, fg_partitions::Built)>> {
+        let mark = fg_partitions::Mark {
+            node: node.to_string(),
+            seq,
+            entries: groups.iter().flat_map(|g| g.members.clone()).collect(),
+        };
+        let entries = mark.entries.clone();
+        let rows: Vec<arrow_array::RecordBatch> = groups
+            .into_iter()
+            .flat_map(|g| g.writes)
+            .filter_map(|w| match w {
+                fg_partitions::Write::Append(b) => Some(b),
+                _ => None,
+            })
+            .collect();
+        let version = match (build, mark.done(done, 0)) {
+            (Build::First, _) => {
+                let appended = self.appends.append(&self.tables, table, rows, mark).await?;
+                if appended.first && appended.version.is_some() {
+                    self.appended(table);
+                }
+                appended.version
+            }
+            (Build::Again, Some(v)) => Some(v),
+            (Build::Again, None) => {
+                let properties = fg_partitions::marks_property([(&mark, 0)]);
+                let v = self
+                    .tables
+                    .append_rows_with(table, rows, properties)
+                    .await?;
+                if v.is_some() {
+                    self.appended(table);
+                }
+                v
+            }
+        };
+        let built = fg_partitions::Built::Applied(version);
+        Ok(entries.into_iter().map(|e| (e, built.clone())).collect())
     }
 
     /// Compact an op cache or system table in the background once it took `COMPACT_AFTER`
@@ -444,8 +546,9 @@ impl ProjectHost {
                 }
             }
             let built = self
-                .compact_log(
+                .build_log(
                     path,
+                    Build::Again,
                     |job, _, generation| superseded.check(job, generation),
                     |_, _| fg_partitions::Rows::MayExist,
                 )
@@ -1253,6 +1356,216 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_log_built_again_after_a_partial_build_writes_each_row_once() {
+        build_again_after_a_partial_build(false).await;
+        build_again_after_a_partial_build(true).await;
+    }
+
+    /// The coordinator died after a log's op cache and project table commits, before its
+    /// fg.calls commit and the seal; the next one opens the project with the catalog it
+    /// left (`catalog_kept`, before the project table's commit was recorded) or rebuilds it
+    /// from the store.
+    async fn build_again_after_a_partial_build(catalog_kept: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let (store_uri, cache) = (
+            store.to_str().unwrap().to_string(),
+            dir.path().join("cache"),
+        );
+        let open = || ProjectHost::open("p", &store_uri, &cache, None, None);
+        let host = open().await.unwrap();
+        let rows = |from: i64| {
+            let user = RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from_iter_values(from..from + 10)) as ArrayRef,
+            )])
+            .unwrap();
+            with_system_columns(
+                SystemColumns {
+                    ids: (from..from + 10).map(|i| format!("r{i}")).collect(),
+                    positions: (from..from + 10).map(|i| vec![i as u64]).collect(),
+                    job: Some("job-1".into()),
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        host.tables.append_rows("t", vec![rows(0)]).await.unwrap();
+        let records = || {
+            RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from_iter_values(0..5)) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        let entry = |table: &str| fg_partitions::LogEntry {
+            job: "job-1".into(),
+            generation: 1,
+            merged: vec![],
+            table: table.into(),
+            kind: String::new(),
+            partitions: None,
+            rows: 0,
+            offset: 0,
+            len: 0,
+            predicate: None,
+        };
+        let mut writes = Vec::new();
+        for (table, w) in [
+            ("cache:op", fg_partitions::Write::Append(records())),
+            ("fg.calls", fg_partitions::Write::Append(records())),
+            ("t", fg_partitions::Write::Append(rows(10))),
+        ] {
+            for (w, _) in fg_partitions::prepare(&host.tables, table, vec![w])
+                .await
+                .unwrap()
+            {
+                writes.push((entry(table), w));
+            }
+        }
+        assert!(matches!(writes[2].1, fg_partitions::Write::Prepared(_)));
+        let footer = fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq: 7,
+            written: 7,
+            entries: vec![],
+            built: None,
+        };
+        let path = "logs/n/00000000000000000007.fglog";
+        fg_partitions::write_log(&host.store, path, footer, writes)
+            .await
+            .unwrap();
+        let unbuilt = std::fs::read(store.join(path)).unwrap();
+        host.catalog.ensure_table("t", "op_output").await.unwrap();
+        host.catalog.checkpoint().await.unwrap();
+        let catalog = std::fs::read(store.join("_catalog.sqlite")).unwrap();
+        host.compact_log(path, |_, _, _| Ok(()), |_, _| fg_partitions::Rows::MayExist)
+            .await
+            .unwrap();
+        drop(host);
+        std::fs::write(store.join(path), unbuilt).unwrap();
+        std::fs::remove_dir_all(store.join("system/calls.lance")).unwrap();
+        for f in [
+            "_catalog.sqlite",
+            "_catalog.sqlite-wal",
+            "_catalog.sqlite-shm",
+        ] {
+            let _ = std::fs::remove_file(store.join(f));
+        }
+        if catalog_kept {
+            std::fs::write(store.join("_catalog.sqlite"), catalog).unwrap();
+        }
+        let host = open().await.unwrap();
+        let count = |table: &'static str| {
+            let tables = host.tables.clone();
+            async move {
+                let ds = tables.latest(table).await.unwrap().unwrap();
+                ds.count_rows(None).await.unwrap()
+            }
+        };
+        assert_eq!(count("cache:op").await, 5);
+        assert_eq!(count("fg.calls").await, 5);
+        assert_eq!(count("t").await, 20);
+        let t = host.tables.latest_version("t").await.unwrap().unwrap();
+        assert_eq!(host.catalog.commits_of("t", t).await.unwrap(), 1);
+        let (sealed, _) = fg_partitions::read_footer(&host.store, path).await.unwrap();
+        let built = sealed.built.unwrap();
+        assert!(
+            built.len() == 3
+                && built
+                    .iter()
+                    .all(|b| matches!(b, fg_partitions::Built::Applied(Some(_)))),
+            "{built:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn logs_built_at_once_append_in_one_commit_and_once_when_built_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let (store_uri, cache) = (
+            store.to_str().unwrap().to_string(),
+            dir.path().join("cache"),
+        );
+        let open = || ProjectHost::open("p", &store_uri, &cache, None, None);
+        let host = open().await.unwrap();
+        let records = || {
+            RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from_iter_values(0..5)) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        let entry = |table: &str| fg_partitions::LogEntry {
+            job: "job-1".into(),
+            generation: 1,
+            merged: vec![],
+            table: table.into(),
+            kind: String::new(),
+            partitions: None,
+            rows: 0,
+            offset: 0,
+            len: 0,
+            predicate: None,
+        };
+        let mut paths = Vec::new();
+        for node in ["a", "b"] {
+            let footer = fg_partitions::LogFooter {
+                format: 1,
+                project: "p".into(),
+                node: node.into(),
+                seq: 1,
+                written: 1,
+                entries: vec![],
+                built: None,
+            };
+            let path = format!("logs/{node}/00000000000000000001.fglog");
+            let writes = vec![
+                (entry("cache:op"), fg_partitions::Write::Append(records())),
+                (entry("fg.calls"), fg_partitions::Write::Append(records())),
+            ];
+            fg_partitions::write_log(&host.store, &path, footer, writes)
+                .await
+                .unwrap();
+            paths.push((path.clone(), std::fs::read(store.join(&path)).unwrap()));
+        }
+        let (fresh, rows_are) = (
+            |_: &str, _: &str, _| Ok(()),
+            |_: &str, _: &str| fg_partitions::Rows::MayExist,
+        );
+        let (a, b) = futures::future::join(
+            host.compact_log(&paths[0].0, fresh, rows_are),
+            host.compact_log(&paths[1].0, fresh, rows_are),
+        )
+        .await;
+        let (a, b) = (a.unwrap(), b.unwrap());
+        assert_eq!(a, b);
+        assert_eq!(a, vec![fg_partitions::Built::Applied(Some(1)); 2]);
+        drop(host);
+        // The coordinator died before sealing either log.
+        for (path, unbuilt) in &paths {
+            std::fs::write(store.join(path), unbuilt).unwrap();
+        }
+        for f in [
+            "_catalog.sqlite",
+            "_catalog.sqlite-wal",
+            "_catalog.sqlite-shm",
+        ] {
+            let _ = std::fs::remove_file(store.join(f));
+        }
+        let host = open().await.unwrap();
+        for table in ["cache:op", "fg.calls"] {
+            let ds = host.tables.latest(table).await.unwrap().unwrap();
+            assert_eq!(ds.count_rows(None).await.unwrap(), 10, "{table}");
+            assert_eq!(ds.version().version, 1, "{table}");
+        }
+    }
+
+    #[tokio::test]
     async fn system_tables_are_compacted_as_logs_append_to_them() {
         let dir = tempfile::tempdir().unwrap();
         let host = ProjectHost::open(
@@ -1274,7 +1587,7 @@ mod tests {
                 job: "job-1".into(),
                 generation: 1,
                 merged: vec![],
-                table: "fg.logs".into(),
+                table: "fg.tracebacks".into(),
                 kind: String::new(),
                 partitions: None,
                 rows: 0,
@@ -1306,7 +1619,7 @@ mod tests {
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
-            let ds = host.tables.latest("fg.logs").await.unwrap().unwrap();
+            let ds = host.tables.latest("fg.tracebacks").await.unwrap().unwrap();
             if ds.get_fragments().len() == 1 {
                 assert_eq!(ds.count_rows(None).await.unwrap(), COMPACT_AFTER as usize);
                 break;

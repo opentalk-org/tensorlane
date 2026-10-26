@@ -218,6 +218,20 @@ impl Catalog {
         Ok(seq)
     }
 
+    /// How many commits of `table`'s Lance version `lance_version` are recorded.
+    pub async fn commits_of(&self, table: &str, lance_version: u64) -> Result<u64> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) FROM table_versions WHERE project = $1 AND tbl = $2 AND lance_version = $3",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(lance_version as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(row.try_get::<i64, _>(0).map_err(err)? as u64)
+    }
+
     /// The project's partition count, fixed when the project is created (design §7):
     /// `requested` (default 1024) the first time; a different one later is refused.
     pub async fn partitions(&self, requested: Option<u32>) -> Result<u32> {

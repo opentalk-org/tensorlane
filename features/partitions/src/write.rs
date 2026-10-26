@@ -2,10 +2,13 @@
 //! runtimes apply them directly in test mode; on a cluster they travel in commit logs and
 //! the coordinator applies them.
 
+use std::collections::HashMap;
+
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
 use fg_core::{Error, Result};
 use fg_tables::{Prepared, Tables};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 pub enum Write {
@@ -128,8 +131,74 @@ pub struct Applied {
 pub enum Rows {
     /// They may already be there (a retry, a moved lease): merge by `_id`.
     MayExist,
-    /// None of them can be there (a table new to the job, no work done twice): append.
+    /// None of them should be there (a table new to the job, no work done twice): append,
+    /// failing on a row of the job with the same `_id` at another position.
     New,
+}
+
+/// Which commits of a commit log's build add rows: their Lance transactions carry, for each
+/// log whose writes they hold, its node and sequence number, the log entries and the
+/// commit's index among the commits of those writes (`marks_property`). A second build of
+/// the log (its coordinator died in the middle of the first) skips the ones made already.
+/// Every other write is idempotent and runs again.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Mark {
+    pub node: String,
+    pub seq: u64,
+    /// The log entries of these writes.
+    pub entries: Vec<usize>,
+}
+
+/// `(entry, commit)` of one log a table holds already, and the version each made.
+pub type Done = HashMap<(usize, usize), u64>;
+
+const MARKS: &str = "fg.built";
+
+/// The transaction properties of one commit holding the writes of `marks`, each at its
+/// commit index.
+pub fn marks_property<'a>(
+    marks: impl IntoIterator<Item = (&'a Mark, usize)>,
+) -> HashMap<String, String> {
+    let marks: Vec<(&Mark, usize)> = marks.into_iter().collect();
+    let json = serde_json::to_string(&marks).expect("plain values");
+    HashMap::from([(MARKS.to_string(), json)])
+}
+
+/// The `(entry, commit)` of the build of log `seq` of `node` that `table` holds already,
+/// with their versions. A node sends its next log only once its last one is built, so the
+/// walk back over the table's versions stops at a commit of an earlier log of the same node.
+pub async fn built_marks(tables: &Tables, table: &str, node: &str, seq: u64) -> Result<Done> {
+    let mut done = HashMap::new();
+    tables
+        .properties_back(table, |version, props| {
+            let Some(marks) = props
+                .get(MARKS)
+                .and_then(|m| serde_json::from_str::<Vec<(Mark, usize)>>(m).ok())
+            else {
+                return true;
+            };
+            let mut earlier = false;
+            for (m, c) in marks.into_iter().filter(|(m, _)| m.node == node) {
+                if m.seq == seq {
+                    done.extend(m.entries.iter().map(|&e| ((e, c), version)));
+                }
+                earlier |= m.seq < seq;
+            }
+            !earlier
+        })
+        .await?;
+    Ok(done)
+}
+
+impl Mark {
+    /// The version commit `c` of these writes made, if `done` holds it. The first build may
+    /// have grouped the entries otherwise (another verdict of the fence): any of them
+    /// holding it means its rows are in.
+    pub fn done(&self, done: &Done, c: usize) -> Option<u64> {
+        self.entries
+            .iter()
+            .find_map(|&e| done.get(&(e, c)).copied())
+    }
 }
 
 /// Coalesce consecutive writes of one kind and schema into one Lance write each, in order.
@@ -140,6 +209,7 @@ pub async fn apply(
     table: &str,
     writes: Vec<Write>,
     rows_are: Rows,
+    mark: Option<(&Mark, &Done)>,
 ) -> Result<Applied> {
     let rows: u64 = writes.iter().map(Write::rows).sum();
     let mut columns: Option<Vec<String>> = Some(Vec::new());
@@ -165,9 +235,19 @@ pub async fn apply(
     }
     let groups = group(writes)?;
     let mut version = None;
-    for g in groups {
+    for (c, g) in groups.into_iter().enumerate() {
+        if let Some(v) = mark
+            .filter(|_| matches!(g, Write::Prepared(_) | Write::Append(_)))
+            .and_then(|(m, done)| m.done(done, c))
+        {
+            version = Some(v);
+            continue;
+        }
         let v = match g {
-            Write::Prepared(p) => {
+            Write::Prepared(mut p) => {
+                if let Some((m, _)) = mark {
+                    p.set_properties(marks_property([(m, c)]));
+                }
                 let v = tables.commit_prepared(table, *p).await?;
                 Box::pin(tables.maintain_id_index(table)).await?;
                 Some(v)
@@ -175,7 +255,8 @@ pub async fn apply(
             // Another commit to the table since this one read it: nothing was written, so
             // it commits again on the latest version (every write here is idempotent).
             g => loop {
-                match commit(tables, table, &g, rows_are).await {
+                let props = mark.map(|(m, _)| marks_property([(m, c)]));
+                match commit(tables, table, &g, rows_are, props).await {
                     Err(e) if fg_tables::is_stale(&e) => continue,
                     r => break r?,
                 }
@@ -193,10 +274,19 @@ pub async fn apply(
 }
 
 /// Commit one write that is not prepared.
-async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Result<Option<u64>> {
+async fn commit(
+    tables: &Tables,
+    table: &str,
+    w: &Write,
+    rows_are: Rows,
+    properties: Option<HashMap<String, String>>,
+) -> Result<Option<u64>> {
     match w {
+        Write::Append(b) if let Some(p) = properties => {
+            tables.append_rows_with(table, vec![b.clone()], p).await
+        }
         Write::Upsert(b) if rows_are == Rows::New => {
-            tables.append_rows(table, vec![b.clone()]).await
+            tables.append_new_rows(table, vec![b.clone()]).await
         }
         Write::Upsert(b) => tables.upsert_rows(table, vec![b.clone()]).await,
         Write::Append(b) => tables.append_rows(table, vec![b.clone()]).await,

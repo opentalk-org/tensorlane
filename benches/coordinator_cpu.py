@@ -3,7 +3,8 @@ plus N `fg node` processes over TCP+TLS run one async per-row op (all 1024 rows 
 batch in flight, each sleeping N x 100 ms) as partition leases, so the cluster commits
 about 10 times a second whatever N; the rate is measured, not assumed. Uses
 `target/release/fg` when it exists, else the debug build. Reports commits/s and the coordinator's CPU (utime + stime from
-/proc, minus its idle CPU with the same nodes connected) as % of one core and per commit.
+/proc, minus its idle CPU with the same nodes connected) as % of one core, per commit and per
+commit log.
 
     uv run --project python python benches/coordinator_cpu.py 1,3,6 [seconds, default 20] [windows, default 1]
 
@@ -43,11 +44,13 @@ def cpu_seconds(pid: int) -> float:
     return (int(fields[11]) + int(fields[12])) / TICK
 
 
-def commits(store: pathlib.Path) -> int:
-    """The project's commit sequence: every commit takes the next number."""
+def commits(store: pathlib.Path) -> tuple[int, int]:
+    """The project's commit sequence (every commit takes the next number) and the commit
+    logs built with an entry applied."""
     with sqlite3.connect(store / "_catalog.sqlite") as c:
         row = c.execute("SELECT value FROM counters WHERE name = 'commit'").fetchone()
-    return row[0] if row else 0
+        logs = c.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
+    return (row[0] if row else 0), logs
 
 
 def measure(nodes_n: int, seconds: float, windows: int, m) -> None:
@@ -64,20 +67,22 @@ def measure(nodes_n: int, seconds: float, windows: int, m) -> None:
         time.sleep(seconds)
         idle = (cpu_seconds(pid) - c0) / (time.monotonic() - w0)
         store = tmp / "store" / p.name
-        first = commits(store)
+        first, _ = commits(store)
         job = p.run(t.y)
         time.sleep(5)  # leases out, workers started, commits flowing
         for _ in range(windows):
-            k0, c0, w0 = commits(store), cpu_seconds(pid), time.monotonic()
+            (k0, l0), c0, w0 = commits(store), cpu_seconds(pid), time.monotonic()
             time.sleep(seconds)
-            k1, c1, w1 = commits(store), cpu_seconds(pid), time.monotonic()
+            (k1, l1), c1, w1 = commits(store), cpu_seconds(pid), time.monotonic()
             assert job.status == "running", (job.status, job._error)
             rate = (k1 - k0) / (w1 - w0)
+            logs = (l1 - l0) / (w1 - w0)
             busy = (c1 - c0) / (w1 - w0)
             print(
                 f"{nodes_n} nodes  {k0 - first:5d} commits before  {rate:6.1f} commits/s  "
-                f"coordinator {100 * busy:5.2f}% of a core (idle {100 * idle:4.2f}%)  "
-                f"{1000 * (busy - idle) / rate:6.2f} ms CPU per commit above idle",
+                f"{logs:5.1f} logs/s  coordinator {100 * busy:5.2f}% of a core "
+                f"(idle {100 * idle:4.2f}%)  {1000 * (busy - idle) / rate:6.2f} ms CPU per "
+                f"commit, {1000 * (busy - idle) / logs:6.2f} per log above idle",
                 flush=True,
             )
         job.cancel()

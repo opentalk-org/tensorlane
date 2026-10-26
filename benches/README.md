@@ -569,21 +569,30 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   50 and 246 at 100 (speedup 2.28, 0.54, 0.27). The κ term comes from the 6-machine point,
   which this host limits (above): the fit describes the host, and its 50/100 projection
   is not evidence about Fieldgraph.
-- **Coordinator CPU**, from the per-commit measurements below (debug, the coordinator
-  compacting op caches and `fg.*` tables during the job). At the default 10 s interval a
-  node writes 0.10–0.14 logs a second (0.14 by `commit_logs.py 3000`, lease ends
-  included), so 50 machines send 5–7 logs a second and 100 send 10–14. At 7.2–7.8 ms per
-  log on fresh tables that is 4–5% of one core at 50 machines and 7–11% at 100. The cost
-  per log grows about 3 µs per earlier log: at 100 machines (12 logs a second) half a core
-  after about 11 000 logs (15 min of a job), one core after about 24 000 (33 min). The
-  per-row figures above (18–33 µs) come from a 2 s interval and an older build; they do
-  not project a 10 s interval.
+- **Coordinator CPU**, from the per-log measurements below (debug, 3 and 6 nodes, appends
+  of logs within 100 ms joined). At the default 10 s interval a node writes 0.10–0.14
+  logs a second (0.14 by `commit_logs.py 3000`, lease ends included), so 50 machines send
+  5–7 logs a second and 100 send 10–14.
+  - Measured before joining: 4.4–6.0 ms per log, of which about 3.6 ms are the op cache
+    and `fg.calls` appends (1.8 ms each). The rest, 1.5–2.4 ms, does not join.
+  - A 100 ms window holds about 1 + rate × 0.1 logs: about 1.6 at 50 machines and 2–2.4
+    at 100 (2.95 measured at 15 logs/s on 3 nodes). The gain does not grow with the
+    machine count beyond that.
+  - That gives about 3.3–4.2 ms per log at 100 machines (12 logs/s): 4–5% of one core;
+    and 3.8–4.6 ms at 50 machines (6 logs/s): 2.3–2.8%.
+  - CPU per log stayed flat over 520 logs within one window's noise; beyond that it is
+    not measured. Compaction rewrites every fragment below 65 536 rows each time, so its
+    cost grows until the fragments reach that size.
+  - The per-row figures above (18–33 µs) come from a 2 s interval and an older build; they
+    do not project a 10 s interval.
 - **Coordinator PUTs**: 8.4 per log (`commit_logs.py 3000`, debug, 3 nodes: 134 PUTs for
   16 logs in 37.7 s). Per log: the sealed log; per op cache and `fg.calls` a data file, a
   `_transactions` and a `_versions` file; per project table a `_transactions` and a
   `_versions` file. A compaction every 64 commits per table adds a data file and a commit
-  (none in that 38 s job). That is 42–59 coordinator PUTs a second at 50 machines and
-  84–118 at 100.
+  (none in that 38 s job). That was 42–59 coordinator PUTs a second at 50 machines and
+  84–118 at 100. With appends of logs within 100 ms joined, the op cache and `fg.calls`
+  PUTs (6 of the 8.4) are shared by the 1.6–2.4 logs of a window: an estimate, not
+  measured, of 5–6 PUTs per log, 30–42 a second at 50 machines and 50–84 at 100.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
   interval (5.1/s at 6). At the default 10 s interval that is about 0.2 per node per
   second: 10/s at 50 machines and 20/s at 100. Each log is one Postgres insert into
@@ -638,9 +647,7 @@ builds running (load 5–6):
 - With cache entries and `fg.calls` records riding in the logs as rows (`8b34682`), the
   coordinator writes their data files too: 3 nodes, load about 1, 6.40% of a core and
   6.38 ms per commit at `e7ddd59` (one run), 8.00% / 8.10% and 8.03 / 8.13 ms at
-  `6a80969` (two runs). Each log still costs one commit per table it writes. Logs arrive
-  about one at a time (about 10 a second, about 8 ms each), so a commit grouping several
-  logs' rows would rarely find two to join; it is not built.
+  `6a80969` (two runs). Each log cost one commit per table it writes.
 - The coordinator compacting op caches and `fg.*` tables every 64 commits of rows to each,
   and appending their rows with one dataset open instead of three (`fg.*`) or two (op
   caches): 3 nodes 8.70% / 8.85%
@@ -654,6 +661,22 @@ builds running (load 5–6):
   call stacks (DWARF unwinding stops after one or two frames in the dependency dylib); the
   flat profile is spread out: Lance 19%, allocation 11%, tokio 9%, `memmove` 7%, Fieldgraph
   code 6%, Arrow 5%, TLS (ring) 4%, sqlx 4%, serde_json 3%.
+- CPU, not wall time, by thread (`/proc/<pid>/task`, 3 nodes): the SQLite workers take
+  0.38 ms per commit, the tokio workers the other 6 ms. Leaving out the `fg.calls` append
+  (a temporary experiment) took 6.7 ms per commit to 5.0 ms: each append to an op cache
+  or `fg.*` table costs about 1.8 ms of CPU, debug, whatever its rows.
+- Joining the appends of logs that arrive within 100 ms into one commit per table
+  (`coordinator_cpu.py 3 8 6`, `6 8 4`, which print logs/s and CPU per log; one run each,
+  load 2–4; "before" is the same code with the joining turned off): 2.95 logs per joined
+  commit at 3 nodes (at most one per node).
+
+  | Nodes | Logs/s | Before: % of a core, per log | After: % of a core, per log |
+  | --- | --- | --- | --- |
+  | 3 | 13–17 | 7.24–9.37%, 4.43–6.00 ms | 4.50–6.37%, 2.96–5.48 ms |
+  | 6 | 13–15 | not measured | 4.25–5.25%, 2.88–3.96 ms |
+
+  At 3 nodes about half the windows are under 5%; the target is met at neither node count
+  in every window.
 
 Release `fg` (`cargo build --release` with the `lance*` crates at `opt-level = 1`, so that
 one rustc fits this host's memory; Fieldgraph and every other crate at full optimization),
@@ -687,20 +710,29 @@ debug (`coordinator_cpu.py 3 8 7`, load about 1; one run each; before is `b4ebe3
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Before, CPU per commit | 8.00 ms | 8.85 ms | 9.88 ms | 10.26 ms | 11.63 ms | 12.91 ms | 13.29 ms |
 | After, CPU per commit | 7.25 ms | 8.59 ms | 7.75 ms | 7.97 ms | 7.97 ms | 8.86 ms | 8.75 ms |
+| `8fade07`, rerun (load about 1) | 6.84 ms | 7.47 ms | 6.88 ms | 7.22 ms | 7.34 ms | 8.50 ms | 7.72 ms |
+| Stepping to the latest version, run 1 (load 1–2) | 6.00 ms | 7.44 ms | 6.79 ms | 6.54 ms | 6.75 ms | 7.47 ms | 6.71 ms |
+| Stepping to the latest version, run 2 (load 3–5) | 6.71 ms | 8.85 ms | 7.75 ms | 7.09 ms | 7.09 ms | 8.61 ms | 6.87 ms |
 
-- About 3 µs more per earlier commit after (11 µs before, debug). With timing spans, the
-  op cache and `fg.calls` appends still grow from about 2.5 to 3.1 ms per log over 440
-  logs while their fragment counts stay at 65 or fewer, and opening a dataset from 0.5 to
-  0.85 ms. What grows is not traced; the project table, which nothing compacts during a
-  job, gains a cell file per fragment its commits touch.
-- Projection, an extrapolation of the debug line, not a measurement: from 7.5 ms per
-  commit, 50% of a core at 10 commits/s after about 13 000 commits (22 min), one core
-  after about 29 000 (48 min); before, about 3 800 (6 min) and 8 400 (14 min). The first
-  limit at 100 machines is still this growth, not the commit rate. Release after this
-  change was not measured (no release build in this run).
-- The projections are linear in what was measured: about 520 commits, about 7 800 rows
-  per op cache and `fg.calls`. Each compaction rewrites every fragment below 65 536 rows
-  again, so its cost grows until the fragments reach that size, beyond these windows.
+- About 3 µs more per earlier commit at `efc1a34` (11 µs before, debug); the least-squares
+  slope of the `8fade07` rerun is 2.3 µs.
+- What grew: `Tables::latest` opened a table in a local directory by listing every
+  manifest in its `_versions` (Lance reads the whole directory to find the newest), and
+  each op cache, `fg.*` table and project table gains a version per log. A scratch test
+  (one process, debug, not in `benches/`) measured an open at 150 µs with 10 versions and
+  480 µs with 1 000.
+- A table opened before now steps from the version it had: one probe for the next
+  manifest, and a manifest read per version since. `fg gc` changes the store's `_gc`
+  file before it removes versions; a process that sees it changed lists the versions
+  again. The same scratch test: 15–30 µs per open from 10 to 1 000 versions, and an
+  append 0.65–0.8 ms instead of 1.2–1.5 ms.
+- Slopes after: 1.0 and −0.3 µs per earlier commit, inside the noise of one 8 s window
+  (about ±0.8 ms). Means: 7.42 ms before, 6.81 and 7.57 ms after (run 2 under load 3–5).
+- A project table's computed cells replace the column's file in each fragment they touch
+  (Lance `DataReplacement`), so its manifest does not grow with commits; the files they
+  replace stay in the store until `fg gc`.
+- The projection to 50 and 100 machines is in "Projection to 50 and 100 machines".
+  Release builds after these changes were not measured (no release build in this run).
 
 ## Local-cluster first row and rerun
 
@@ -955,11 +987,10 @@ rows (40 MB each), the table load of
   the other slots keep running, so 4 slow batches at once stall the stage.
 - **Small messages** over shared memory reach 222–228k msg/s (median) with 64 in flight
   at load 2; the slowest run of five drops to 174–181k.
-- **Coordinator CPU** at about 10 commits/s is 6.5–12% of a core with the debug `fg`
-  (10–15 ms of CPU per commit), above the 5% target. The release build meets it at 1 node
-  (3.85–3.90%) and misses it at 3 nodes (6.35–6.60%) and 6 nodes (4.90–8.05%), and its CPU
-  per commit grows about 6 µs per earlier commit until `fg gc` (see "Coordinator CPU per
-  commit").
+- **Coordinator CPU** at about 10 commits/s is 4.3–6.4% of a core with the debug `fg` at
+  3–6 nodes, around the 5% target: some 8 s windows are above it. The release build is
+  not measured since the coordinator joins appends and steps to the latest version (see
+  "Coordinator CPU per commit").
 - **Pack count** grows by one per commit of a node and per durable put (about 864 000 a
   day at 100 machines committing every 10 s) until `fg gc` merges small packs; between
   two GCs, commit cost grows with the packs added (`packs` phase above).

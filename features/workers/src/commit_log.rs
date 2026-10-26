@@ -224,9 +224,12 @@ async fn run(
                 }
                 (batch, stale) = (kept, again);
             }
+            // Every commit of the log fails with its error, of its kind (a duplicate `_id`
+            // is the job's error, not the store's).
             Err(e) => {
+                let (kind, text) = (e.kind(), e.text());
                 for p in batch.drain(..) {
-                    let _ = p.done.send(Err(Error::from_wire(e.kind(), &e.text())));
+                    let _ = p.done.send(Err(Error::from_wire(kind, &text)));
                 }
             }
         }

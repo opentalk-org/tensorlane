@@ -4,6 +4,7 @@
 
 #![recursion_limit = "256"]
 
+mod appends;
 mod coordinator;
 mod diagram;
 mod host;

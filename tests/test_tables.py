@@ -105,11 +105,7 @@ def last_is_zero(n: int) -> Iterator[dict]:
     yield {"id": "0" if n == 1500 else str(n)}
 
 
-def test_a_duplicate_id_across_commits_of_one_job_fails_it_with_a_reason(p, request):
-    if request.node.callspec.params["p"] == "lc":
-        request.applymarker(
-            pytest.mark.xfail(strict=True, reason="commit logs keep both rows of a duplicate _id")
-        )
+def test_a_duplicate_id_across_commits_of_one_job_fails_it_with_a_reason(p):
     ns = p.table("ns", [{"id": str(n), "n": n} for n in range(1501)])
     job = p.run(p.table("out", fg.op(last_is_zero)(ns.n))).wait()
     assert job.status == "failed"
