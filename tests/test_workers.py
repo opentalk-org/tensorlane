@@ -535,7 +535,9 @@ def test_a_worker_env_that_does_not_build_fails_the_job_with_a_reason(cluster, m
     proj = tmp_path / "proj"
     env = proj / "envs" / "broken"
     env.mkdir(parents=True)
-    (env / "pyproject.toml").write_text('[project]\nname = "broken"\nversion = "0"\nrequires-python = ">=99"\n')
+    (env / "pyproject.toml").write_text(
+        '[project]\nname = "broken"\nversion = "0"\nrequires-python = ">=99"\n'
+    )
     (env / "uv.lock").write_text('version = 1\nrequires-python = ">=99"\n')
     (proj / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
     monkeypatch.chdir(proj)
