@@ -159,12 +159,26 @@ pub fn encode_raw(message: &Message, kind: BodyKind, payload: &[u8]) -> Result<V
     Ok(out)
 }
 
-/// Encode a frame with its body inline.
+/// Encode a frame with its body inline: the Arrow IPC stream is written in place after the
+/// header, one copy of the batch's buffers.
 pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
-    match &frame.body {
-        None => encode_raw(&frame.message, BodyKind::None, &[]),
-        Some(b) => encode_raw(&frame.message, BodyKind::Inline, &ipc_bytes(b)?),
-    }
+    let Some(b) = &frame.body else {
+        return encode_raw(&frame.message, BodyKind::None, &[]);
+    };
+    let header = serde_json::to_vec(&frame.message).map_err(Error::protocol)?;
+    let mut out = Vec::with_capacity(4 + 1 + 4 + header.len() + b.get_array_memory_size() + 1024);
+    out.extend_from_slice(&[0; 4]);
+    out.push(BodyKind::Inline as u8);
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(&header);
+    let mut w = StreamWriter::try_new(&mut out, &b.schema()).map_err(Error::protocol)?;
+    w.write(b).map_err(Error::protocol)?;
+    w.finish().map_err(Error::protocol)?;
+    drop(w);
+    let total = u32::try_from(out.len() - 4)
+        .map_err(|_| Error::Protocol(format!("frame of {} bytes is too large", out.len() - 4)))?;
+    out[..4].copy_from_slice(&total.to_le_bytes());
+    Ok(out)
 }
 
 /// Split one frame (the bytes after its leading length) into header and payload.
@@ -205,31 +219,56 @@ fn decode_frame(bytes: Buffer) -> Result<Frame> {
     })
 }
 
+/// Bytes a read may take beyond the frame being read.
+const READ_AHEAD: usize = 256 << 10;
+
 /// Incremental frame splitting for byte streams: feed bytes in any chunks, take whole
 /// frames out.
 #[derive(Default)]
 pub struct FrameSplitter {
     buf: Vec<u8>,
+    /// Where the first frame not taken yet starts in `buf`.
+    start: usize,
 }
 
 impl FrameSplitter {
     pub fn push(&mut self, bytes: &[u8]) {
-        self.buf.extend_from_slice(bytes);
+        self.buffer().extend_from_slice(bytes);
+    }
+
+    /// The buffer to append the next bytes to (a reader's `read_buf`). A frame larger than
+    /// a read gets room for exactly its rest: its bytes are not copied again as they arrive,
+    /// and the buffer becomes the frame's body.
+    pub fn buffer(&mut self) -> &mut Vec<u8> {
+        self.buf.drain(..self.start);
+        self.start = 0;
+        match self.frame_len() {
+            Some(len) if 4 + len > READ_AHEAD => self
+                .buf
+                .reserve_exact((4 + len).saturating_sub(self.buf.len())),
+            _ => self.buf.reserve(READ_AHEAD),
+        }
+        &mut self.buf
+    }
+
+    fn frame_len(&self) -> Option<usize> {
+        let b = self.buf.get(self.start..self.start + 4)?;
+        Some(u32::from_le_bytes(b.try_into().unwrap()) as usize)
     }
 
     /// The next complete frame's bytes (without the length prefix), if one is buffered.
     pub fn next_frame(&mut self) -> Option<Buffer> {
-        if self.buf.len() < 4 {
+        let len = self.frame_len()?;
+        let end = self.start + 4 + len;
+        if self.buf.len() < end {
             return None;
         }
-        let len = u32::from_le_bytes(self.buf[..4].try_into().unwrap()) as usize;
-        if self.buf.len() < 4 + len {
-            return None;
+        if self.start == 0 && end == self.buf.len() {
+            return Some(Buffer::from_vec(std::mem::take(&mut self.buf)).slice_with_length(4, len));
         }
-        let rest = self.buf.split_off(4 + len);
-        let mut frame = std::mem::replace(&mut self.buf, rest);
-        frame.drain(..4);
-        Some(Buffer::from_vec(frame))
+        let frame = Buffer::from(&self.buf[self.start + 4..end]);
+        self.start = end;
+        Some(frame)
     }
 }
 
@@ -555,5 +594,35 @@ mod tests {
             }
             assert_eq!(out.unwrap().body.unwrap(), batch(n));
         }
+    }
+
+    #[test]
+    fn a_frame_larger_than_a_read_is_read_in_place() {
+        let big = Frame::with_body(Message::Ack { seq: 1 }, batch(100_000));
+        let small = encode_frame(&Frame::new(Message::Ack { seq: 2 })).unwrap();
+        let wire = encode_frame(&big).unwrap();
+        assert!(wire.len() > 2 * READ_AHEAD);
+        let mut s = FrameSplitter::default();
+        s.push(&wire[..100]);
+        let at = s.buffer().as_ptr();
+        for chunk in wire[100..].chunks(READ_AHEAD / 3) {
+            s.push(chunk);
+        }
+        let f = s.next_frame().unwrap();
+        assert_eq!(
+            f.as_ptr(),
+            at.wrapping_add(4),
+            "the body is the buffer it was read into"
+        );
+        assert_eq!(decode_frame(f).unwrap().body.unwrap(), batch(100_000));
+        s.push(&small);
+        assert_eq!(
+            decode_frame(s.next_frame().unwrap())
+                .unwrap()
+                .message
+                .name(),
+            "Ack"
+        );
+        assert!(s.next_frame().is_none());
     }
 }

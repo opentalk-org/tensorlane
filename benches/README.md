@@ -43,6 +43,7 @@ uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
+uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -806,6 +807,21 @@ Every old bucket's output stands. Rerun wall time, median of 5:
 The first run (1000 buckets) takes 2.4–2.5 s either way.
 `test_a_by_op_over_a_thousand_keys_runs_and_continues` took 12.7–12.9 s (test mode) and
 14.2–14.6 s (local cluster) before, 3.5–3.7 s and 6.7–7.8 s after.
+
+## Client appends
+
+`benches/append.py 400000 cluster`: 400000 rows of 2 KB appended in 20 appends of 20000
+rows (40 MB each), the table load of
+`test_a_slow_first_row_holds_back_delivery_but_not_memory`; local cluster, debug build.
+
+| Frame over TCP+TLS | Median per append | p99 | Total |
+| --- | --- | --- | --- |
+| IPC stream copied into the frame; read in 256 KB chunks into a growing buffer | 0.173 s | 0.220 s | 3.56 s |
+| IPC stream written in place after the header; a large frame read into a buffer of its size, which becomes the body | 0.137 s | 0.174 s | 2.86 s |
+
+- Test mode (no transport) stays at 0.047 s per append.
+- Of the 0.137 s, a temporary timer in the node put its edit (Lance write, `_id` index) at 45–75 ms; building the batch in Python takes 15 ms.
+- The test itself went from 39.0 s to 34.9 s.
 
 ## Known limits these numbers show
 
