@@ -49,6 +49,8 @@ enum Rows {
 pub const FRAGMENT_ROWS: usize = 65_536;
 /// Commits of rows to a table between two compactions of it (`Tables::appended`).
 pub const COMPACT_AFTER: u32 = 64;
+/// Plans of one compaction (`Tables::compact`) before it gives up to the next one.
+const COMPACT_TRIES: u32 = 3;
 /// Lance's row address column (`lance_core::ROW_ADDR`).
 const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
@@ -1001,40 +1003,44 @@ impl Tables {
     /// Rewrite `table`'s small fragments into large ones, so its manifest, which every
     /// commit reads and writes, stays small. Indexes follow the rows. The files are rewritten
     /// beside this process's commits and committed between them. A commit that rewrote one
-    /// of the fragments since makes this a no-op; a prepared write against one of them is
+    /// of the fragments or an index since (another process's index fold) makes it plan
+    /// again, up to `COMPACT_TRIES` times; a prepared write against one of the fragments is
     /// refused as stale (`is_stale`) and prepared again.
     pub async fn compact(&self, table: &str) -> Result<()> {
         use lance::dataset::index::DatasetIndexRemapperOptions;
         use lance::dataset::optimize::{CompactionOptions, commit_compaction, plan_compaction};
-        let Some(mut ds) = self.latest(table).await? else {
-            return Ok(());
-        };
         let options = CompactionOptions {
             target_rows_per_fragment: FRAGMENT_ROWS,
             ..CompactionOptions::default()
         };
-        let plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
-        let read = &ds;
-        let rewritten: Vec<_> = futures::future::try_join_all(
-            plan.compaction_tasks()
-                .map(|t| async move { t.execute(read).await }),
-        )
-        .await
-        .map_err(lerr)?;
-        let lock = self.lock(table);
-        let _guard = lock.lock().await;
-        let remap = Arc::new(DatasetIndexRemapperOptions::default());
-        match commit_compaction(&mut ds, rewritten, remap, &options)
+        for _ in 0..COMPACT_TRIES {
+            let Some(mut ds) = self.latest(table).await? else {
+                return Ok(());
+            };
+            let plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
+            let read = &ds;
+            let rewritten: Vec<_> = futures::future::try_join_all(
+                plan.compaction_tasks()
+                    .map(|t| async move { t.execute(read).await }),
+            )
             .await
-            .map_err(lerr)
-        {
-            Err(e) if is_commit_conflict(&e) => Ok(()),
-            Err(e) => Err(e),
-            Ok(_) => {
-                self.committed(table, &ds);
-                Ok(())
+            .map_err(lerr)?;
+            let lock = self.lock(table);
+            let _guard = lock.lock().await;
+            let remap = Arc::new(DatasetIndexRemapperOptions::default());
+            match commit_compaction(&mut ds, rewritten, remap, &options)
+                .await
+                .map_err(lerr)
+            {
+                Err(e) if is_commit_conflict(&e) => continue,
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    self.committed(table, &ds);
+                    return Ok(());
+                }
             }
         }
+        Ok(())
     }
 
     /// Note a commit of rows to `table`: every `COMPACT_AFTER` of them, `table` is compacted

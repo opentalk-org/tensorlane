@@ -37,7 +37,7 @@ for a job in test mode.
   compacted apart.
 - The files are rewritten while commits go on. The compaction commits between this
   process's commits, under the table's write lock. When a commit since then rewrote one of
-  its fragments, the compaction does nothing.
+  its fragments or an index (another process's index fold), it plans again, up to 3 times.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
   holds its row, so the cell finds its row by `_id`.
