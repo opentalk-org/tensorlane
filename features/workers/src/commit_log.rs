@@ -225,9 +225,8 @@ async fn run(
                 (batch, stale) = (kept, again);
             }
             Err(e) => {
-                let msg = e.to_string();
                 for p in batch.drain(..) {
-                    let _ = p.done.send(Err(Error::Storage(msg.clone())));
+                    let _ = p.done.send(Err(Error::from_wire(e.kind(), &e.text())));
                 }
             }
         }

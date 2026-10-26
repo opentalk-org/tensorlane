@@ -1457,23 +1457,48 @@ fn job_of(b: &RecordBatch, i: usize) -> Option<String> {
     (!j.is_null(i)).then(|| j.value(i).to_string())
 }
 
-/// One row per `_id` in a write. The same `_id` at the same `_pos` is a retry (the later
-/// row wins); at another `_pos`, written by the same job, it is a duplicate `_id`.
+fn parent_of(b: &RecordBatch, i: usize) -> Option<String> {
+    let p = b.column_by_name("_parent")?.as_string::<i32>();
+    (!p.is_null(i)).then(|| p.value(i).to_string())
+}
+
+/// `_pos`, `_job` and `_parent` of a row: what tells a second row with its `_id` from
+/// the same row written again.
+type Origin = (Option<Vec<u64>>, Option<String>, Option<String>);
+
+fn origin_of(b: &RecordBatch, i: usize) -> Origin {
+    (pos_of(b, i), job_of(b, i), parent_of(b, i))
+}
+
+/// Two rows with one `_id` are two rows (design §3.3: a duplicate `_id` is an error) when
+/// one job wrote them at different `_pos`, or two 1→N parents yielded them. The same
+/// `_pos` of one job is a retry, and the same parent of another job a rerun: the later row
+/// replaces the earlier one.
+fn duplicate(table: &str, id: &str, a: &Origin, b: &Origin) -> Result<()> {
+    let (pos_a, job_a, parent_a) = a;
+    let (pos_b, job_b, parent_b) = b;
+    let same_job = job_a.is_some() && job_a == job_b;
+    let other_parent = parent_a.is_some() && parent_b.is_some() && parent_a != parent_b;
+    if (same_job && pos_a != pos_b) || other_parent {
+        return Err(Error::Definition(format!(
+            "duplicate _id {id:?} in {table}"
+        )));
+    }
+    Ok(())
+}
+
+/// One row per `_id` in a write, the later one of a retry or rerun (see [`duplicate`]).
 fn dedupe_rows(table: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let ids = b.column_by_name("_id").unwrap().as_string::<i32>();
     let mut last: HashMap<&str, u32> = HashMap::with_capacity(ids.len());
     for i in 0..ids.len() {
         if let Some(prev) = last.insert(ids.value(i), i as u32) {
-            let (p, q) = (prev as usize, i);
-            if job_of(b, p).is_some()
-                && job_of(b, p) == job_of(b, q)
-                && pos_of(b, p) != pos_of(b, q)
-            {
-                return Err(Error::Definition(format!(
-                    "duplicate _id {:?} in {table}",
-                    ids.value(i)
-                )));
-            }
+            duplicate(
+                table,
+                ids.value(i),
+                &origin_of(b, prev as usize),
+                &origin_of(b, i),
+            )?;
         }
     }
     if last.len() == ids.len() {
@@ -1535,11 +1560,8 @@ async fn live_addresses(
     Ok(out)
 }
 
-/// Rows of `ds` whose `_id` is in `batch`: `_id` → (`_pos`, `_job`).
-async fn existing_rows(
-    ds: &Dataset,
-    batch: &RecordBatch,
-) -> Result<HashMap<String, (Option<Vec<u64>>, Option<String>)>> {
+/// Rows of `ds` whose `_id` is in `batch`, by `_id`.
+async fn existing_rows(ds: &Dataset, batch: &RecordBatch) -> Result<HashMap<String, Origin>> {
     let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
     let all: Vec<&str> = (0..ids.len()).map(|i| ids.value(i)).collect();
     let at = id_addresses(ds, &all).await?;
@@ -1548,7 +1570,7 @@ async fn existing_rows(
         return Ok(out);
     }
     let addrs: Vec<u64> = at.values().copied().collect();
-    let cols: Vec<&str> = ["_id", "_pos", "_job"]
+    let cols: Vec<&str> = ["_id", "_pos", "_job", "_parent"]
         .into_iter()
         .filter(|c| ds.schema().field(c).is_some())
         .collect();
@@ -1558,7 +1580,7 @@ async fn existing_rows(
         .map_err(lerr)?;
     let fid = b.column_by_name("_id").unwrap().as_string::<i32>();
     for i in 0..b.num_rows() {
-        out.insert(fid.value(i).to_string(), (pos_of(&b, i), job_of(&b, i)));
+        out.insert(fid.value(i).to_string(), origin_of(&b, i));
     }
     Ok(out)
 }
@@ -1658,24 +1680,17 @@ async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>
     Ok(out)
 }
 
-/// A row that already exists, committed by the same job at another position, is a second
-/// row with that `_id` (design §3.3: a duplicate `_id` is an error).
+/// A written row whose `_id` a committed row holds is a second row with it, or replaces
+/// it (see [`duplicate`]).
 fn check_duplicates(
     table: &str,
     batch: &RecordBatch,
-    existing: &HashMap<String, (Option<Vec<u64>>, Option<String>)>,
+    existing: &HashMap<String, Origin>,
 ) -> Result<()> {
     let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
     for i in 0..batch.num_rows() {
-        if let Some((pos, job)) = existing.get(ids.value(i))
-            && job.is_some()
-            && *job == job_of(batch, i)
-            && *pos != pos_of(batch, i)
-        {
-            return Err(Error::Definition(format!(
-                "duplicate _id {:?} in {table}",
-                ids.value(i)
-            )));
+        if let Some(old) = existing.get(ids.value(i)) {
+            duplicate(table, ids.value(i), old, &origin_of(batch, i))?;
         }
     }
     Ok(())

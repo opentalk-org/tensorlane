@@ -73,6 +73,34 @@ def test_a_duplicate_id_across_parents_fails_the_job_with_a_reason(p):
     assert 'duplicate _id "0" in words' in err["message"]
 
 
+def test_a_new_parent_yielding_an_existing_id_fails_the_job(p):
+    docs = p.table("docs", [{"id": "a", "text": "ala ma"}])
+    words = p.table("words", fg.op(numbered)(docs.text))
+    assert p.run(words).wait().status == "succeeded"
+    docs.update("a", text="ala ma kota")
+    assert p.run(words).wait().status == "succeeded"
+    assert [r["_parent"] for r in rows(p, "SELECT _parent FROM words ORDER BY _pos")] == ["a"] * 3
+    docs.append([{"id": "b", "text": "kot"}])
+    job = p.run(words).wait()
+    assert job.status == "failed"
+    [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert (err["op"], err["error_type"]) == ("numbered", "DuplicateId")
+    assert 'duplicate _id "0" in words' in err["message"]
+    assert [r["word"] for r in rows(p, "SELECT word FROM words ORDER BY _pos")] == ["ala", "ma", "kota"]
+
+
+@pytest.mark.parametrize("listed", [False, True], ids=["fixed", "live"])
+def test_a_deleted_parents_ids_are_free_for_a_new_parent(p, listed):
+    docs = p.table("docs", [{"id": "a", "text": "ala ma"}])
+    words = p.table("words", fg.op(numbered)(docs.text))
+    assert p.run(words).wait().status == "succeeded"
+    docs.delete("a")
+    docs.append([{"id": "b", "text": "kot"}])
+    job = (p.run(docs, words) if listed else p.run(words)).wait()
+    assert job.status == "succeeded", job._error
+    assert [(r["_id"], r["_parent"]) for r in rows(p, "SELECT _id, _parent FROM words")] == [("0", "b")]
+
+
 def last_is_zero(n: int) -> Iterator[dict]:
     yield {"id": "0" if n == 1500 else str(n)}
 
