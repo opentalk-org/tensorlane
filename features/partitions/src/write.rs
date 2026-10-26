@@ -356,19 +356,26 @@ async fn append(tables: &Tables, table: &str, rows: RecordBatch) -> Result<Optio
     }
 }
 
+/// Appends of cache entries and system records up to this size travel in the log as rows,
+/// and the coordinator writes their files: a log then costs its node one PUT for them.
+const INLINE_BYTES: usize = 4 << 20;
+
 /// The writes of one table as a node runtime logs them: consecutive writes joined and cells
 /// of rows an earlier write carries folded into them (as `apply` does), then appends and
-/// cells written as files (`Write::Prepared`), so the log carries no rows for them. Each
-/// prepared write comes with the write it was prepared from, to prepare it again on a newer
-/// version if the coordinator finds it stale.
+/// cells written as files (`Write::Prepared`), so the log carries no rows for them, except
+/// small appends to `cache:<op>` and `fg.*` tables. Each prepared write comes with the
+/// write it was prepared from, to prepare it again on a newer version if the coordinator
+/// finds it stale.
 pub async fn prepare(
     tables: &Tables,
     table: &str,
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
+    let system = table.starts_with("cache:") || table.starts_with("fg.");
     let mut out = Vec::new();
     for w in group(writes)? {
         let prepared = match &w {
+            Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => None,
             Write::Append(b) => {
                 tables
                     .prepare_append(table, std::slice::from_ref(b))

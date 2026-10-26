@@ -14,7 +14,7 @@ import time
 import pytest
 
 import fieldgraph as fg
-from conftest import Cluster, rows, wait_for
+from conftest import Cluster, progress, rows, wait_for
 from fieldgraph import _native
 
 
@@ -756,6 +756,11 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         p2 = fg.project(p.name, cluster=c.address)
         assert rows(p2, query) == before
         assert rows(p2, "SELECT status FROM fg.jobs WHERE id = ?", [job.id]) == [{"status": "succeeded"}]
+        # The cache entries and fg.calls records the logs carried as rows are in Lance.
+        assert rows(p2, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
+        t2 = p2.table("nums")
+        t2["d"] = fg.op(m.double)(t2.x)
+        assert progress(p2.run(t2.d).wait(120))["double"]["done"] == 1, "only the late row"
         [(logs,)] = catalog(c, p2, "SELECT count(*) FROM logs WHERE project = ?")
         assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
     finally:
@@ -1129,7 +1134,7 @@ def test_a_run_ends_with_one_commit_log(tmp_path, monkeypatch, module, counter):
         c.close()
 
 
-def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, module, counter):
+def test_cells_reach_the_coordinator_as_files_and_system_rows_inline(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:
         c.node("a")
@@ -1143,10 +1148,11 @@ def test_appends_reach_the_coordinator_as_files_not_rows(tmp_path, monkeypatch, 
         assert p.run(t.d).wait(120).status == "succeeded"
         second = log_entries(c, p)[before:]
         prepared = {e["table"] for e in second if e["kind"] == "prepared" and e["rows"] > 0}
-        # The op cache and fg.calls exist after the first job: the second job's node runtime
-        # writes their new rows as Lance files, and the log names those files.
-        assert {"cache:double", "fg.calls"} <= prepared, second
-        assert not {e["table"] for e in second if e["kind"] == "append"} & prepared
+        inline = {e["table"] for e in second if e["kind"] == "append" and e["rows"] > 0}
+        # The node runtime writes the table's cells as Lance files and the log names them;
+        # the op cache's entries and fg.calls records ride in the log as rows.
+        assert prepared == {"nums"}, second
+        assert {"cache:double", "fg.calls"} <= inline, second
         got = rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")
         assert got[0]["n"] == 250
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] >= 2

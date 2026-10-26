@@ -1,7 +1,8 @@
 """Commit logs and object-store PUTs per node (checklist C-SCALE-004/005): a 1→1 op over N rows
 at 30 ms per row on 3 local node runtimes with the default commit interval, the store on moto
-S3 behind one counting HTTP proxy per node. Reports, per node, the commit logs it wrote, its
-non-blob PUTs per second and what they wrote, and when each log went out.
+S3 behind one counting HTTP proxy per node and one for the coordinator. Reports, per node, the
+commit logs it wrote, its non-blob PUTs per second and what they wrote, and when each log went
+out; then the coordinator's PUTs per second and what they wrote.
 
     uv run --project python python benches/commit_logs.py [rows, default 3600]
 """
@@ -93,12 +94,13 @@ def main(n: int) -> None:
     moto.start()
     host, port = moto.get_host_and_port()
     s3 = f"http://{host}:{port}"
+    coord = Proxy(s3)
     os.environ.update(
         AWS_ACCESS_KEY_ID="fg",
         AWS_SECRET_ACCESS_KEY="fg",
         AWS_REGION="us-east-1",
         AWS_ALLOW_HTTP="true",
-        AWS_ENDPOINT_URL=s3,
+        AWS_ENDPOINT_URL=coord.url,
     )
     boto3.client("s3", endpoint_url=s3, region_name="us-east-1").create_bucket(Bucket="fgbench")
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fg-logs-"))
@@ -118,7 +120,7 @@ def main(n: int) -> None:
         p = fg.project("logs", cluster=c.address)
         t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(n)])
         t["d"] = fg.op(m.double)(t.x)
-        for pr in proxies.values():
+        for pr in [coord, *proxies.values()]:
             pr.requests.clear()
         start = time.time()
         job = p.run(t.d).wait(600)
@@ -135,6 +137,9 @@ def main(n: int) -> None:
                 f" {dict(kinds)}"
             )
             print(f"     logs at {[round(r[2] - start, 1) for r in logs]} s")
+        puts = [r for r in coord.requests if r[0] in ("PUT", "POST")]
+        kinds = collections.Counter(what(r[1]) for r in puts)
+        print(f"  coordinator: {len(puts)} PUTs = {len(puts) / took:.3f}/s; {dict(kinds)}")
         got = p.sql("SELECT count(*) AS n FROM nums WHERE d = 2 * x").to_pylist()[0]["n"]
         assert got == n, got
     finally:

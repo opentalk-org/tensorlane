@@ -976,9 +976,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   PUT, and each table it writes adds one data file: 0.64–0.75 non-blob PUTs/s per node
   measured for a 1→1 op on 3 nodes, so about 64–75 PUTs/s at 100 machines (a projection;
   [benches/README.md](../benches/README.md#commit-logs-and-puts-per-node)).
-  Appended rows and computed cells are written as Lance files by the machine first, so
-  their entries carry only file references and the coordinator commits manifests; other
-  writes carry their rows and the coordinator builds their Lance files.
+  Appended rows and computed cells of project tables are written as Lance files by the
+  machine first, so their entries carry only file references and the coordinator commits
+  manifests; other writes, cache entries and system records among them, carry their rows
+  and the coordinator builds their Lance files.
 - **Fencing.** Every log and commit carries its lease generation; the coordinator rejects
   stale ones, and readers find logs only through the coordinator.
 - **Blob packs.** All blobs live in one Lance dataset, `store/blobs.lance`. Each commit

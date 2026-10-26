@@ -254,11 +254,13 @@ impl ProjectHost {
                 span.0 = span.0.min(footer.written);
                 span.1 = span.1.max(footer.written);
             }
-            let entries = footer.entries.len();
-            let rejected = footer.built.as_deref().map_or(0, refused);
-            self.catalog
-                .record_log(path, &footer.node, entries - rejected, rejected)
-                .await?;
+            // A log never built holds rows that are not in Lance: it is not indexed.
+            if let Some(built) = footer.built.as_deref() {
+                let rejected = refused(built);
+                self.catalog
+                    .record_log(path, &footer.node, built.len() - rejected, rejected)
+                    .await?;
+            }
         }
         let mut names: std::collections::BTreeSet<String> = Default::default();
         for p in self.store.list_objects("tables").await? {
@@ -848,6 +850,20 @@ mod tests {
                 .all(|b| matches!(b, fg_partitions::Built::Refused(_)))
         );
         assert_eq!(index(&host).await, vec![(path.into(), "n".into(), 1, 2)]);
+        // A log the coordinator never built: none of its rows are in Lance.
+        let footer = fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq: 3,
+            written: 0,
+            entries: vec![],
+            built: None,
+        };
+        let unbuilt = vec![(entry("fresh", 2), refs())];
+        fg_partitions::write_log(&host.store, "logs/n/3.fglog", footer, unbuilt)
+            .await
+            .unwrap();
         drop(host);
         std::fs::remove_file(dir.path().join("store/_catalog.sqlite")).unwrap();
         for f in ["_catalog.sqlite-wal", "_catalog.sqlite-shm"] {

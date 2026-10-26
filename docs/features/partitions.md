@@ -86,16 +86,17 @@ side).
   naming the project, node, sequence and, per entry, the job, lease generation, table,
   kind, partitions and byte range, then the footer length and a magic. Readers fetch the
   footer and the entries they want with ranged reads.
-- Appends and cells are written in two phases. Before writing the log, the node runtime
-  writes them as Lance files on the table's latest version: new rows of an existing table
-  whose columns they fit (cache entries, `fg.*` records) as new fragments, and cells as
-  one new column file per fragment touched (`docs/features/tables.md`); the commit of a
-  column's first cells also adds the column.
+- Appends and cells of project tables are written in two phases. Before writing the log,
+  the node runtime writes them as Lance files on the table's latest version: new rows of
+  an existing table whose columns they fit as new fragments, and cells as one new column
+  file per fragment touched (`docs/features/tables.md`); the commit of a column's first
+  cells also adds the column.
   The entry (`prepared`) carries the Lance transaction naming those files, no rows, and the
-  coordinator commits it as a manifest commit. Every other write (upserts, deletes, views,
-  the first rows of a table, rows adding a column, cells widening a column's type) carries
-  its rows as Arrow IPC
-  and is applied by the coordinator.
+  coordinator commits it as a manifest commit. Every other write carries its rows as Arrow
+  IPC and is applied by the coordinator: upserts, deletes, views, the first rows of a
+  table, rows adding a column, cells widening a column's type, and appends of up to 4 MB
+  to op caches and `fg.*` tables (cache entries, system records). A log then costs its
+  node one PUT for itself plus one per data file of its project tables' writes.
 - A prepared cell write is refused as stale when a commit since it was prepared rewrote
   one of its fragments' columns (another node's cells of the same fragment, a compaction):
   committing it would drop that commit's values. Its result is `stale`, and the node
@@ -178,7 +179,11 @@ never applied, so no row computed after a lease moved appears in any version.
 logs rebuilds the records from the store (the logs' footers and the Lance datasets): one table per dataset (an op output when a log
 wrote it, else editable), each Lance version as a commit (with the job whose tag is on
 it), one job per job id in the logs (`succeeded` when it tagged an output, else
-`failed`), and the log index. `FOR VERSION AS OF '<job>'` then reads what it read before.
+`failed`), and the log index. The rows a log carried (cache entries, system records) are in
+Lance from the moment it was built, before it was replaced by its footer. A log the
+coordinator never built is left out of the index and not applied: its lease may have been
+stale, which no record says any more, and its node's retry gets it refused (its job is no
+longer running) but for its system records. `FOR VERSION AS OF '<job>'` then reads what it read before.
 Not rebuilt: view definitions, recipes, ops, calls and job inputs, which only the
 coordinator records.
 
