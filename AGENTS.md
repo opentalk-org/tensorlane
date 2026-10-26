@@ -260,9 +260,9 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
 
 - **Cargo downloads** (`~/.cargo/registry`, `~/.cargo/git`) are shared by default. Do not
   set `CARGO_HOME` per worktree.
-- **Compiled dependencies** are shared with sccache: `export RUSTC_WRAPPER=sccache` and
-  `SCCACHE_DIR=$HOME/.cache/sccache`. Third-party crates compile once for all worktrees;
-  workspace crates build incrementally in each worktree's own `target/`.
+- **Compiled dependencies** are shared by seeding `target/` (below). Builds run rustc
+  without sccache (`rustc-wrapper = ""` in `.cargo/config.toml`; leave `RUSTC_WRAPPER`
+  unset): a shared sccache server hung every build, and the seed carries more than it would.
 - **Never share `target/`** (no common `CARGO_TARGET_DIR`). Cargo locks the build
   directory, so worktrees building in parallel would wait on each other, and switching
   branches would rebuild.
@@ -274,8 +274,6 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   the workspace crates and relinks `libfg_deps_dylib.so` into a new file, leaving the
   linked one alone (about 63 s for all targets); an empty `target/` compiles all ~680
   dependency crates again (about 14 min).
-- **One sccache.** `~/.cargo/config.toml`, `RUSTC_WRAPPER` and maturin must all run the same
-  sccache binary; two versions talking to one server hang every build.
 - **`mold` links** (`.cargo/config.toml`); dependencies build without debug info.
 - **Debug builds link the third-party crates as one dylib.** With `debug_assertions` on,
   `fg-core` links `libfg_deps_dylib.so` (`crates/deps-dylib`), so every binary, test and
