@@ -841,7 +841,8 @@ impl NodeRuntime {
             .iter()
             .filter_map(|(name, _)| Some(name.strip_prefix("cache:")?.to_string()))
             .collect();
-        // The key indexes of the caches written are folded while the calls are recorded.
+        // The key indexes of the caches written and the blob hash index are folded while
+        // the calls are recorded.
         let control = &ctx.control;
         let index_caches = futures::future::join_all(caches.iter().map(|op| async move {
             if let Err(e) = control.index_cache(op).await {
@@ -886,7 +887,8 @@ impl NodeRuntime {
                 gpu_seconds: 0.0,
             });
         }
-        if let (Err(e), _) = tokio::join!(ctx.system.settle(), index_caches) {
+        let blobs_indexed = ctx.tables.blobs_indexed();
+        if let (Err(e), _, _) = tokio::join!(ctx.system.settle(), index_caches, blobs_indexed) {
             first_err.get_or_insert(e.into());
         }
         if !ctx.disk_cached.is_empty()

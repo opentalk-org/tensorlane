@@ -351,6 +351,14 @@ impl BlobStore {
         Ok(())
     }
 
+    /// Wait for the hash index update of the last pack.
+    pub async fn indexed(&self) {
+        let running = self.indexing.lock().unwrap().take();
+        if let Some(h) = running {
+            let _ = h.await;
+        }
+    }
+
     /// Fold new fragments into the hash index: lookups then probe it instead of scanning.
     async fn index(&self, ds: &mut Dataset) -> Result<()> {
         let indexed = ds

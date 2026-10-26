@@ -139,9 +139,10 @@ def s3_store(monkeypatch):
 
 class StoreProxy:
     """An HTTP proxy in front of the S3 server that records each request, with the bytes of
-    each GET by path. `delay` seconds pass before each request goes on (a store's latency)."""
+    each GET by path. `delay` seconds pass before each request goes on (a store's latency),
+    and `slow[pattern]` more before one whose path matches `pattern`."""
 
-    def __init__(self, upstream: str, delay: float = 0.0):
+    def __init__(self, upstream: str, delay: float = 0.0, slow: dict[str, float] | None = None):
         import http.client
         import http.server
         import urllib.parse
@@ -150,6 +151,7 @@ class StoreProxy:
         # (method, path, start, end) of each request, in the order they ended.
         self.requests: list[tuple[str, str, float, float]] = []
         self.delay = delay
+        self.slow = slow or {}
         target = urllib.parse.urlsplit(upstream)
         proxy = self
 
@@ -159,8 +161,11 @@ class StoreProxy:
             def _forward(self):
                 start = time.monotonic()
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                if proxy.delay:
-                    time.sleep(proxy.delay)
+                wait = proxy.delay + sum(
+                    t for pattern, t in proxy.slow.items() if re.search(pattern, self.path)
+                )
+                if wait:
+                    time.sleep(wait)
                 conn = http.client.HTTPConnection(target.hostname, target.port, timeout=60)
                 headers = {k: v for k, v in self.headers.items() if k.lower() != "connection"}
                 conn.request(self.command, self.path, body=body, headers=headers)

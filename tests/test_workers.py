@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 import pytest
@@ -1435,8 +1436,10 @@ def test_rows_the_store_slows_commit_on_the_interval_not_each_on_its_own(
     proxy.close()
 
 
-def test_a_blob_pack_commit_does_not_wait_for_its_hash_index(tmp_path, monkeypatch, module, s3_store):
-    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"], delay=0.05)
+def test_a_blob_pack_commit_does_not_wait_for_its_hash_index_but_its_job_does(
+    tmp_path, monkeypatch, module, s3_store
+):
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"], delay=0.05, slow={"/blobs.lance/_indices/": 2.0})
     monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
     m = module(BLOB_OPS)
     (tmp_path / "src").mkdir()
@@ -1445,12 +1448,17 @@ def test_a_blob_pack_commit_does_not_wait_for_its_hash_index(tmp_path, monkeypat
     t = p.table("rows", [{"id": str(i), "x": i} for i in range(4)])
     t["f"] = fg.op(m.write)(t.x, folder=str(tmp_path / "src"))
     job = p.run(t.f).wait(120)
+    over = time.monotonic()
     assert job.status == "succeeded", job._error
     packs = [r for r in proxy.requests if r[0] == "PUT" and "/blobs.lance/_versions/" in r[1]]
-    # The first pack's second version is its hash index.
-    pack_done, index_done = sorted(r[3] for r in packs)[:2]
+    # The first pack's hash index is the first version committed after an index file.
+    indexed = min(r[3] for r in proxy.requests if "/blobs.lance/_indices/" in r[1])
+    pack_done = min(r[3] for r in packs)
+    index_done = min((r[3] for r in packs if r[2] >= indexed), default=float("inf"))
     after_pack = [r for r in proxy.requests if "/tables/" in r[1] and pack_done < r[2] < index_done]
-    assert after_pack, "the job waited for the blob store's hash index"
+    assert after_pack, "the commit waited for the blob store's hash index"
+    # A later process looks the blobs up by the index the job ended with.
+    assert index_done < over, "the job ended before the blob store's hash index"
     proxy.close()
 
 

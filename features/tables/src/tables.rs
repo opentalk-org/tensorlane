@@ -8,7 +8,7 @@ use arrow::array::{
 use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use fg_core::{Error, Result};
-use fg_store::Store;
+use fg_store::{BlobStore, Store};
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
@@ -144,6 +144,22 @@ impl Tables {
 
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Wait for the hash index updates of the blob packs committed in each store root.
+    pub async fn blobs_indexed(&self) {
+        let mut stores = vec![self.store.blobs().clone()];
+        stores.extend(
+            self.placed
+                .read()
+                .unwrap()
+                .values()
+                .filter_map(|p| match p {
+                    Placed::In(s) => Some(s.blobs().clone()),
+                    Placed::Lost { .. } => None,
+                }),
+        );
+        futures::future::join_all(stores.iter().map(BlobStore::indexed)).await;
     }
 
     /// Read from the catalog which datasets live in other store roots, and open those
