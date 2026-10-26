@@ -431,6 +431,36 @@ def test_a_store_that_cannot_hold_a_table_fails_at_definition(p, tmp_path):
     locked.chmod(0o700)
 
 
+def test_a_view_and_an_op_keep_their_rows_in_the_store_they_name(p, tmp_path):
+    views, ops = tmp_path / "views", tmp_path / "ops"
+    src = tmp_path / "a.txt"
+    src.write_text("one\ntwo")
+    docs = p.table("docs", [{"id": "a", "path": str(src)}])
+    words = p.table("words", fg.op(lines, store=str(ops))(docs.path))
+    big = p.view("big", "SELECT _id, line FROM words WHERE line <> 'one'", store=str(views))
+    j = p.run(words, big).wait()
+    assert j.status == "succeeded", j._error
+    assert (ops / "tables" / "words.lance").is_dir() and (ops / "cache" / "lines.lance").is_dir()
+    assert (views / "tables" / "big.lance").is_dir()
+    home = pathlib.Path(p._runtime.store_uri)
+    assert not (home / "tables" / "words.lance").exists() and not (home / "tables" / "big.lance").exists()
+    assert rows(p, "SELECT line FROM big") == [{"line": "two"}]
+
+
+def test_a_store_root_holds_the_tables_of_one_project(p, tmp_path, request, monkeypatch):
+    shared = tmp_path / "shared"
+    p.table("a", [{"id": "a"}], store=str(shared))
+    if request.node.callspec.params["p"] == "lc":
+        other = request.getfixturevalue("shared_cluster").project(monkeypatch)
+    else:
+        other = fg.project("other", store=str(tmp_path / "other"))
+    with pytest.raises(ValueError, match=f'holds the tables of project "{p.name}"'):
+        other.table("a", [{"id": "b"}], store=str(shared))
+    with pytest.raises(ValueError, match="a project as its own store"):
+        other.table("b", [{"id": "b"}], store=p._runtime.store_uri)
+    assert rows(p, "SELECT _id FROM a") == [{"_id": "a"}]
+
+
 def gated(x: int, gate: str) -> int:
     deadline = time.monotonic() + 60
     while not os.path.exists(gate) and time.monotonic() < deadline:

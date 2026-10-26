@@ -215,7 +215,8 @@ it), one job per job id in the logs (`succeeded` when it tagged an output, else
 `failed`), and the log index. The rows a log carried (cache entries, system records) are in
 Lance from the moment it was built, before it was replaced by its footer.
 `FOR VERSION AS OF '<job>'` then reads what it read before. Not rebuilt: view definitions,
-recipes, ops, calls and job inputs, which only the coordinator records.
+recipes, ops, calls and job inputs, which only the coordinator records, and tables kept in
+other store roots (`store=` a URI): the rebuild reads only the project's store.
 
 A log no coordinator built (it died between the node's PUT and the build) is built when the
 project opens:

@@ -1314,7 +1314,8 @@ does not unify with what the call log holds (a method returning a str where anot
 an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
 coordinator applies every commit, so a store root on local disk works only on the
 coordinator's machine or a mount it shares, rows of commit logs pass through the project
-store, and moving a table while another job writes it is unsupported (8); the
+store, moving a table while another job writes it is unsupported, and a catalog rebuilt
+from commit logs knows only the tables of the project's store (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
 
 ## 11 Library (`examples/speech/library/`)

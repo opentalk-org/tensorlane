@@ -676,7 +676,11 @@ impl ProjectHost {
         let known: HashMap<String, String> = self.catalog.stores().await?.into_iter().collect();
         let s = self
             .tables
-            .attach(uri, known.get(uri).map(String::as_str))
+            .attach(
+                uri,
+                known.get(uri).map(String::as_str),
+                self.catalog.project(),
+            )
             .await?;
         if s.uri() == self.store.uri() {
             return Ok(None);

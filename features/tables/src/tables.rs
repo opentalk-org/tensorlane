@@ -154,7 +154,7 @@ impl Tables {
         let mut placed = HashMap::new();
         for (name, uri) in catalog.locations().await? {
             let at = match ids.get(&uri) {
-                Some(id) => match self.attach(&uri, Some(id)).await {
+                Some(id) => match self.attach(&uri, Some(id), catalog.project()).await {
                     Ok(s) => Placed::In(s),
                     Err(e) => Placed::Lost {
                         uri,
@@ -179,9 +179,9 @@ impl Tables {
         Ok(())
     }
 
-    /// The store root at `uri`, opened once per process. `id`: its store_id from the
-    /// catalog; `None` creates the root if needed (when a definition names it).
-    pub async fn attach(&self, uri: &str, id: Option<&str>) -> Result<Arc<Store>> {
+    /// The store root at `uri` of `project`, opened once per process. `id`: its store_id
+    /// from the catalog; `None` creates the root if needed (when a definition names it).
+    pub async fn attach(&self, uri: &str, id: Option<&str>, project: &str) -> Result<Arc<Store>> {
         let mut others = self.others.lock().await;
         if let Some(s) = others.get(uri)
             && id.is_none_or(|id| id == s.id())
@@ -189,7 +189,7 @@ impl Tables {
         {
             return Ok(s.clone());
         }
-        let s = Arc::new(self.store.open_other(uri, id).await?);
+        let s = Arc::new(self.store.open_other(uri, id, project).await?);
         others.insert(uri.to_string(), s.clone());
         others.insert(s.uri().to_string(), s.clone());
         Ok(s)
@@ -271,43 +271,39 @@ impl Tables {
         let to_store = to.as_deref().unwrap_or(&self.store);
         let rel = Tables::dataset_rel(name);
         let mut copied = 0;
-        if from_store.uri() != to_store.uri() {
-            match self.latest(name).await? {
-                Some(ds) => {
-                    let mut versions = vec![ds.clone()];
-                    for (_, t) in ds.tags().list().await.map_err(lerr)? {
-                        if t.version != ds.version().version
-                            && let Ok(v) = ds.checkout_version(t.version).await
-                        {
-                            versions.push(v);
-                        }
-                    }
-                    for v in &versions {
-                        let cols: Vec<String> = Schema::from(v.schema())
-                            .fields()
-                            .iter()
-                            .filter(|f| fg_store::has_blob_fields(f))
-                            .map(|f| f.name().clone())
-                            .collect();
-                        if cols.is_empty() {
-                            continue;
-                        }
-                        let mut stream = self.scan_stream(v, Some(&cols), None, 8192).await?;
-                        while let Some(b) = stream.try_next().await.map_err(lerr)? {
-                            let mut named = Vec::new();
-                            fg_store::batch_blobs(&b, &mut named);
-                            let hashes: Vec<String> =
-                                named.iter().map(fg_core::Key::to_hex).collect();
-                            from_store
-                                .blobs()
-                                .settle_into(to_store.blobs(), &hashes)
-                                .await?;
-                        }
-                    }
-                    copied = from_store.copy_tree(&rel, to_store).await?;
+        if from_store.uri() != to_store.uri()
+            && let Some(ds) = self.latest(name).await?
+        {
+            let mut versions = vec![ds.clone()];
+            for (_, t) in ds.tags().list().await.map_err(lerr)? {
+                if t.version != ds.version().version
+                    && let Ok(v) = ds.checkout_version(t.version).await
+                {
+                    versions.push(v);
                 }
-                None => to_store.delete_tree(&rel).await?,
             }
+            for v in &versions {
+                let cols: Vec<String> = Schema::from(v.schema())
+                    .fields()
+                    .iter()
+                    .filter(|f| fg_store::has_blob_fields(f))
+                    .map(|f| f.name().clone())
+                    .collect();
+                if cols.is_empty() {
+                    continue;
+                }
+                let mut stream = self.scan_stream(v, Some(&cols), None, 8192).await?;
+                while let Some(b) = stream.try_next().await.map_err(lerr)? {
+                    let mut named = Vec::new();
+                    fg_store::batch_blobs(&b, &mut named);
+                    let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
+                    from_store
+                        .blobs()
+                        .settle_into(to_store.blobs(), &hashes)
+                        .await?;
+                }
+            }
+            copied = from_store.copy_tree(&rel, to_store).await?;
         }
         let mut placed = self.placed.write().unwrap();
         match to {

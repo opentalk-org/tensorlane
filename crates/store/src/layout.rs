@@ -106,15 +106,21 @@ impl Store {
         let disk = Arc::new(DiskCache::new(cache_dir.to_path_buf(), cache_limit));
         let located = locate(uri, credentials.as_ref(), true).await?;
         let mut store = Store::assemble(uri, located, disk, credentials);
-        store.id = store.write_contract().await?;
+        store.id = store.write_contract(None).await?;
         store.marker = store.mark();
         Ok(store)
     }
 
-    /// Another store root of this store's project (`p.table(store=)`), sharing its disk
-    /// cache. `expected`: the store_id the catalog has for it; `None` creates the root if
-    /// needed (definition time), and fails unless this process can write it.
-    pub async fn open_other(&self, uri: &str, expected: Option<&str>) -> Result<Store> {
+    /// Another store root of `project`, whose store this is (`p.table(store=)`), sharing
+    /// its disk cache. `expected`: the store_id the catalog has for it; `None` creates the
+    /// root if needed (definition time), and fails unless this process can write it. A root
+    /// holds the tables of one project: one another project created fails.
+    pub async fn open_other(
+        &self,
+        uri: &str,
+        expected: Option<&str>,
+        project: &str,
+    ) -> Result<Store> {
         let fail = |why: Unseen| Error::Storage(format!("store {uri}: {why}"));
         let located = locate(uri, None, expected.is_none())
             .await
@@ -125,7 +131,7 @@ impl Store {
         let mut store = Store::assemble(uri, located, self.disk.clone(), None);
         store.id = match expected {
             None => store
-                .write_contract()
+                .write_contract(Some(project))
                 .await
                 .map_err(|e| fail(Unseen::NotWritable(e.to_string())))?,
             Some(id) => match store
@@ -138,6 +144,19 @@ impl Store {
                 Contract::Absent | Contract::NoId => return Err(fail(Unseen::Missing)),
             },
         };
+        if store.uri != self.uri {
+            let owner = store.owner().await?;
+            if owner.as_deref() != Some(project) {
+                return Err(Error::Definition(format!(
+                    "store {uri} holds the tables of {}; a store root holds the tables of one \
+                     project, so project {project:?} needs a root of its own",
+                    match owner {
+                        Some(o) => format!("project {o:?}"),
+                        None => "a project as its own store".to_string(),
+                    }
+                )));
+            }
+        }
         store.probe_write().await.map_err(fail)?;
         store.marker = store.mark();
         Ok(store)
@@ -487,9 +506,20 @@ impl Store {
         })
     }
 
+    /// The project whose tables this root holds (`project` in `_fieldgraph.json`), written
+    /// when another root is created; `None` for a project's own store.
+    async fn owner(&self) -> Result<Option<String>> {
+        let path = self.prefix.clone().join(CONTRACT_FILE);
+        let r = self.objects.get(&path).await.map_err(Error::storage)?;
+        let bytes = r.bytes().await.map_err(Error::storage)?;
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(Error::storage)?;
+        Ok(v["project"].as_str().map(str::to_string))
+    }
+
     /// Write `_fieldgraph.json` unless it names this root already; returns its store_id.
-    /// Two processes creating one root at once agree: the first write wins.
-    async fn write_contract(&self) -> Result<String> {
+    /// `project`: the project another root holds the tables of. Two processes creating one
+    /// root at once agree: the first write wins.
+    async fn write_contract(&self, project: Option<&str>) -> Result<String> {
         let path = self.prefix.clone().join(CONTRACT_FILE);
         let mode = match self.contract().await? {
             Contract::Id(id) => return Ok(id),
@@ -497,7 +527,7 @@ impl Store {
             Contract::NoId => object_store::PutMode::Overwrite,
         };
         let id = fg_core::new_store_id();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "contract": CONTRACT_VERSION,
             "store_id": id,
             "lance_format": LANCE_FORMAT,
@@ -516,6 +546,9 @@ impl Store {
             "internal_columns": "__fg_*",
             "versions": "each commit is a Lance version; job and call ids are Lance tags"
         });
+        if let Some(p) = project {
+            body["project"] = p.into();
+        }
         let bytes = serde_json::to_vec_pretty(&body).map_err(Error::storage)?;
         let opts = object_store::PutOptions {
             mode,

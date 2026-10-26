@@ -288,11 +288,12 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         kept_versions.extend(versions.into_iter().map(|v| (root.clone(), v)));
     }
 
-    // A root no process here sees keeps what it holds; the tables in it failed above.
+    // A root this process cannot open keeps what it holds: a table placed in one failed
+    // the gc above, naming the root.
     let mut roots = vec![None];
     for (uri, id) in catalog.stores().await? {
         if uri != tables.store().uri()
-            && let Ok(s) = tables.attach(&uri, Some(&id)).await
+            && let Ok(s) = tables.attach(&uri, Some(&id), catalog.project()).await
         {
             roots.push(Some(s));
         }

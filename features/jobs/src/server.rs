@@ -2697,10 +2697,11 @@ impl Server {
             }
             "open_store" => {
                 let uri = arg_str(&args, "uri")?;
-                let store = host.open_store(uri).await.map_err(|e| {
-                    Error::Definition(format!(
+                let store = host.open_store(uri).await.map_err(|e| match e {
+                    Error::Definition(_) => e,
+                    e => Error::Definition(format!(
                         "the coordinator applies every commit and must see each store: {e}"
-                    ))
+                    )),
                 })?;
                 if let Some(s) = &store {
                     let nodes = self.ready_nodes(project);
