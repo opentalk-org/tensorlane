@@ -215,7 +215,7 @@ async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Resu
 /// Consecutive writes of one kind and schema joined, and cells of rows an earlier write
 /// carries folded into those rows, in order.
 fn group(writes: Vec<Write>) -> Result<Vec<Write>> {
-    let mut groups: Vec<Write> = Vec::new();
+    let mut groups: Vec<Group> = Vec::new();
     for w in writes {
         let w = match w {
             Write::Cells(c) => match fold_cells(&mut groups, c)? {
@@ -224,38 +224,120 @@ fn group(writes: Vec<Write>) -> Result<Vec<Write>> {
             },
             w => w,
         };
-        match (groups.last_mut(), w) {
-            (Some(Write::Upsert(a)), Write::Upsert(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
+        let (kind, b) = match w {
+            Write::Upsert(b) => (Kind::Upsert, b),
+            Write::Append(b) => (Kind::Append, b),
+            Write::Sync(b) => (Kind::Sync, b),
+            Write::Cells(b) => (Kind::Cells, b),
+            w => {
+                groups.push(Group::Other(w));
+                continue;
             }
-            (Some(Write::Append(a)), Write::Append(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (Some(Write::Sync(a)), Write::Sync(b)) if a.schema() == b.schema() => {
-                *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-            }
-            (_, Write::Cells(b)) => {
-                // Cells of other columns commute: chunks computing several columns of a
-                // table (cells of `y`, of `z`, of `y` again) give one write per column.
-                let same = groups
-                    .iter_mut()
-                    .rev()
-                    .take_while(|g| matches!(g, Write::Cells(_)))
-                    .find_map(|g| match g {
-                        Write::Cells(a) if a.schema() == b.schema() => Some(a),
-                        _ => None,
-                    });
-                match same {
-                    Some(a) => {
-                        *a = concat_batches(&a.schema(), [&*a, &b]).map_err(Error::storage)?
-                    }
-                    None => groups.push(Write::Cells(b)),
-                }
-            }
-            (_, w) => groups.push(w),
+        };
+        // Cells of other columns commute: chunks computing several columns of a table
+        // (cells of `y`, of `z`, of `y` again) give one write per column.
+        let joins = |g: &Group| matches!(g, Group::Batches { kind: k, schema, open: true, .. } if *k == kind && *schema == b.schema());
+        let same = match kind {
+            Kind::Cells => groups
+                .iter_mut()
+                .rev()
+                .take_while(|g| {
+                    matches!(
+                        g,
+                        Group::Batches {
+                            kind: Kind::Cells,
+                            ..
+                        }
+                    )
+                })
+                .find(|g| joins(g)),
+            _ => groups.last_mut().filter(|g| joins(g)),
+        };
+        match same {
+            Some(Group::Batches { parts, .. }) => parts.push(b),
+            _ => groups.push(Group::Batches {
+                kind,
+                schema: b.schema(),
+                parts: vec![b],
+                open: true,
+            }),
         }
     }
-    Ok(groups)
+    groups.into_iter().map(Group::finish).collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Upsert,
+    Append,
+    Sync,
+    Cells,
+}
+
+/// Writes being joined: their batches are concatenated once, when the group is complete.
+enum Group {
+    Batches {
+        kind: Kind,
+        /// The schema of the writes the group joins.
+        schema: arrow::datatypes::SchemaRef,
+        parts: Vec<RecordBatch>,
+        /// No cells were folded into its rows, so later writes of its schema join it.
+        open: bool,
+    },
+    Other(Write),
+}
+
+impl Group {
+    fn finish(self) -> Result<Write> {
+        let (kind, parts) = match self {
+            Group::Batches { kind, parts, .. } => (kind, parts),
+            Group::Other(w) => return Ok(w),
+        };
+        let b = concat_aligned(parts)?;
+        Ok(match kind {
+            Kind::Upsert => Write::Upsert(b),
+            Kind::Append => Write::Append(b),
+            Kind::Sync => Write::Sync(b),
+            Kind::Cells => Write::Cells(b),
+        })
+    }
+}
+
+/// The parts as one batch; a column some parts lack (cells folded into others) is null in
+/// their rows.
+fn concat_aligned(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
+    if parts.len() == 1 {
+        return Ok(parts.pop().unwrap());
+    }
+    let first = parts[0].schema();
+    let mut fields: Vec<arrow::datatypes::FieldRef> = first.fields().iter().cloned().collect();
+    for p in &parts[1..] {
+        for f in p.schema().fields() {
+            if !fields.iter().any(|x| x.name() == f.name()) {
+                fields.push(f.clone());
+            }
+        }
+    }
+    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        first.metadata().clone(),
+    ));
+    let aligned: Vec<RecordBatch> = parts
+        .iter()
+        .map(|p| {
+            let columns = schema
+                .fields()
+                .iter()
+                .map(|f| {
+                    p.column_by_name(f.name()).cloned().unwrap_or_else(|| {
+                        arrow::array::new_null_array(f.data_type(), p.num_rows())
+                    })
+                })
+                .collect();
+            RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage)
+        })
+        .collect::<Result<_>>()?;
+    concat_batches(&schema, &aligned).map_err(Error::storage)
 }
 
 /// Append rows in two phases, as a node runtime does on a cluster (`prepare`), unless the
@@ -306,78 +388,112 @@ pub async fn prepare(
 /// Put the cells of rows that earlier writes in `groups` carry into those rows; the cells
 /// of other rows come back (`None`: none left). Cells addressed by row address refer to
 /// stored rows and stay as they are.
-fn fold_cells(groups: &mut [Write], cells: RecordBatch) -> Result<Option<RecordBatch>> {
-    use arrow::array::{Array, StringArray, new_null_array};
-    use std::collections::HashMap;
+fn fold_cells(groups: &mut [Group], cells: RecordBatch) -> Result<Option<RecordBatch>> {
     if cells.column_by_name(fg_tables::ROWADDR_COLUMN).is_some() {
         return Ok(Some(cells));
     }
-    let ids = |b: &RecordBatch| -> Option<StringArray> {
-        b.column_by_name("_id")?
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .cloned()
-    };
-    let Some(cell_ids) = ids(&cells) else {
+    let Some(cell_ids) = cells
+        .column_by_name("_id")
+        .and_then(|c| c.as_any().downcast_ref::<arrow::array::StringArray>())
+        .cloned()
+    else {
         return Ok(Some(cells));
     };
     let mut left: Vec<bool> = vec![true; cells.num_rows()];
     for g in groups.iter_mut().rev() {
-        let (Write::Upsert(rows) | Write::Append(rows)) = g else {
+        let Group::Batches {
+            kind: Kind::Upsert | Kind::Append,
+            parts,
+            open,
+            ..
+        } = g
+        else {
             continue;
         };
-        let Some(row_ids) = ids(rows) else { continue };
-        let at: HashMap<&str, usize> = (0..row_ids.len()).map(|i| (row_ids.value(i), i)).collect();
-        // For each row of `rows`, the cell row that sets it.
-        let mut from: Vec<Option<usize>> = vec![None; rows.num_rows()];
-        let mut any = false;
-        for (j, l) in left.iter_mut().enumerate() {
-            if *l && let Some(&i) = at.get(cell_ids.value(j)) {
-                from[i] = Some(j);
-                *l = false;
-                any = true;
+        for rows in parts.iter_mut().rev() {
+            match fold_into(rows, &cells, &cell_ids, &mut left)? {
+                Fold::Untouched => continue,
+                Fold::Folded => *open = false,
+                Fold::TypeDiffers => return Ok(Some(cells)),
             }
-        }
-        if !any {
-            continue;
-        }
-        let mut fields: Vec<arrow::datatypes::FieldRef> =
-            rows.schema().fields().iter().cloned().collect();
-        let mut columns: Vec<arrow::array::ArrayRef> = rows.columns().to_vec();
-        for (f, cell) in cells.schema().fields().iter().zip(cells.columns()) {
-            if f.name() == "_id" {
-                continue;
+            if !left.iter().any(|l| *l) {
+                return Ok(None);
             }
-            let base = match fields.iter().position(|x| x.name() == f.name()) {
-                Some(k) if columns[k].data_type() == cell.data_type() => k,
-                Some(_) => return Ok(Some(cells)),
-                None => {
-                    fields.push(f.clone());
-                    columns.push(new_null_array(cell.data_type(), rows.num_rows()));
-                    columns.len() - 1
-                }
-            };
-            let sources: [&dyn Array; 2] = [columns[base].as_ref(), cell.as_ref()];
-            let picks: Vec<(usize, usize)> = from
-                .iter()
-                .enumerate()
-                .map(|(i, f)| f.map_or((0, i), |j| (1, j)))
-                .collect();
-            columns[base] = arrow::compute::interleave(&sources, &picks).map_err(Error::storage)?;
-        }
-        let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
-            fields,
-            rows.schema().metadata().clone(),
-        ));
-        *rows = RecordBatch::try_new(schema, columns).map_err(Error::storage)?;
-        if !left.iter().any(|l| *l) {
-            return Ok(None);
         }
     }
     let keep: arrow::array::BooleanArray = left.iter().map(|l| Some(*l)).collect();
     Ok(Some(
         arrow::compute::filter_record_batch(&cells, &keep).map_err(Error::storage)?,
     ))
+}
+
+enum Fold {
+    /// No cell is of these rows.
+    Untouched,
+    Folded,
+    /// A cell's column has another type in these rows: the cells stay a write of their own.
+    TypeDiffers,
+}
+
+/// Put the cells still `left` whose `_id` is a row of `rows` into that row.
+fn fold_into(
+    rows: &mut RecordBatch,
+    cells: &RecordBatch,
+    cell_ids: &arrow::array::StringArray,
+    left: &mut [bool],
+) -> Result<Fold> {
+    use arrow::array::{Array, StringArray, new_null_array};
+    use std::collections::HashMap;
+    let Some(row_ids) = rows
+        .column_by_name("_id")
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+    else {
+        return Ok(Fold::Untouched);
+    };
+    let at: HashMap<&str, usize> = (0..row_ids.len()).map(|i| (row_ids.value(i), i)).collect();
+    // For each row of `rows`, the cell row that sets it.
+    let mut from: Vec<Option<usize>> = vec![None; rows.num_rows()];
+    let mut any = false;
+    for (j, l) in left.iter_mut().enumerate() {
+        if *l && let Some(&i) = at.get(cell_ids.value(j)) {
+            from[i] = Some(j);
+            *l = false;
+            any = true;
+        }
+    }
+    if !any {
+        return Ok(Fold::Untouched);
+    }
+    let mut fields: Vec<arrow::datatypes::FieldRef> =
+        rows.schema().fields().iter().cloned().collect();
+    let mut columns: Vec<arrow::array::ArrayRef> = rows.columns().to_vec();
+    for (f, cell) in cells.schema().fields().iter().zip(cells.columns()) {
+        if f.name() == "_id" {
+            continue;
+        }
+        let base = match fields.iter().position(|x| x.name() == f.name()) {
+            Some(k) if columns[k].data_type() == cell.data_type() => k,
+            Some(_) => return Ok(Fold::TypeDiffers),
+            None => {
+                fields.push(f.clone());
+                columns.push(new_null_array(cell.data_type(), rows.num_rows()));
+                columns.len() - 1
+            }
+        };
+        let sources: [&dyn Array; 2] = [columns[base].as_ref(), cell.as_ref()];
+        let picks: Vec<(usize, usize)> = from
+            .iter()
+            .enumerate()
+            .map(|(i, f)| f.map_or((0, i), |j| (1, j)))
+            .collect();
+        columns[base] = arrow::compute::interleave(&sources, &picks).map_err(Error::storage)?;
+    }
+    let schema = std::sync::Arc::new(arrow::datatypes::Schema::new_with_metadata(
+        fields,
+        rows.schema().metadata().clone(),
+    ));
+    *rows = RecordBatch::try_new(schema, columns).map_err(Error::storage)?;
+    Ok(Fold::Folded)
 }
 
 #[cfg(test)]
@@ -403,27 +519,54 @@ mod tests {
         RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
     }
 
+    fn ints(b: &RecordBatch, column: &str) -> Vec<Option<i64>> {
+        let c = b.column_by_name(column).unwrap();
+        c.as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .iter()
+            .collect()
+    }
+
     #[test]
     fn cells_of_rows_written_in_the_same_commit_join_them() {
-        let mut groups = vec![Write::Upsert(batch(
-            &[("_id", vec!["a", "b", "c"])],
-            &[("x", vec![1, 2, 3])],
-        ))];
-        let cells = batch(&[("_id", vec!["c", "z", "a"])], &[("y", vec![30, 99, 10])]);
-        let rest = fold_cells(&mut groups, cells).unwrap().unwrap();
-        assert_eq!(rest.num_rows(), 1);
-        let Write::Upsert(rows) = &groups[0] else {
+        let rows = || {
+            Write::Upsert(batch(
+                &[("_id", vec!["a", "b", "c"])],
+                &[("x", vec![1, 2, 3])],
+            ))
+        };
+        let cells = || {
+            Write::Cells(batch(
+                &[("_id", vec!["c", "z", "a"])],
+                &[("y", vec![30, 99, 10])],
+            ))
+        };
+        let groups = group(vec![rows(), cells()]).unwrap();
+        let [Write::Upsert(joined), Write::Cells(rest)] = &groups[..] else {
             panic!()
         };
-        let y = rows
-            .column_by_name("y")
-            .unwrap()
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap();
-        assert_eq!((y.value(0), y.is_null(1), y.value(2)), (10, true, 30));
-        let only = batch(&[("_id", vec!["b"])], &[("y", vec![20])]);
-        assert!(fold_cells(&mut groups, only).unwrap().is_none());
+        assert_eq!(ints(joined, "y"), [Some(10), None, Some(30)]);
+        assert_eq!(rest.num_rows(), 1);
+        let only = Write::Cells(batch(&[("_id", vec!["b"])], &[("y", vec![20])]));
+        let groups = group(vec![rows(), only]).unwrap();
+        let [Write::Upsert(joined)] = &groups[..] else {
+            panic!()
+        };
+        assert_eq!(ints(joined, "y"), [None, Some(20), None]);
+    }
+
+    #[test]
+    fn rows_join_in_one_batch_and_cells_of_some_leave_the_others_null() {
+        let rows = |id: &str, x: i64| Write::Append(batch(&[("_id", vec![id])], &[("x", vec![x])]));
+        let cells = Write::Cells(batch(&[("_id", vec!["b"])], &[("y", vec![20])]));
+        let groups = group(vec![rows("a", 1), rows("b", 2), cells, rows("c", 3)]).unwrap();
+        let [Write::Append(first), Write::Append(after)] = &groups[..] else {
+            panic!()
+        };
+        assert_eq!(ints(first, "x"), [Some(1), Some(2)]);
+        assert_eq!(ints(first, "y"), [None, Some(20)]);
+        assert_eq!(ints(after, "x"), [Some(3)]);
     }
 
     #[test]
