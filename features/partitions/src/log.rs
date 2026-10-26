@@ -9,7 +9,7 @@
 //! └──────────────┴──────────────┴─────┴──────────────────┴──────────────┴──────────┘
 //! ```
 //!
-//! The footer indexes every entry (job, lease generation, table, partitions, byte range),
+//! The footer indexes every entry (job, lease generations, table, partitions, byte range),
 //! so a reader fetches only the entries it wants with ranged reads.
 
 use arrow::array::RecordBatch;

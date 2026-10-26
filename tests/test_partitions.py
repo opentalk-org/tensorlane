@@ -567,10 +567,11 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         logs = c.tmp / "store" / p.name / "logs"
         per_node = {d.name: len(list(d.glob("*.fglog"))) for d in logs.iterdir()}
         assert set(per_node) and all(n >= 1 for n in per_node.values())
-        # One log per interval while committing, plus the logs ending each partition lease.
+        # One log per interval while committing and the last one: the ends of a node's
+        # partition leases wait for its next tick. One more for stale cells sent again.
         [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
         for node, n in per_node.items():
-            assert n <= seconds / 1.0 + 2 * leases + 2, (node, n, seconds, leases)
+            assert n <= seconds / 1.0 + 3, (node, n, seconds, leases)
         # A lease's writes to one table in one log are one entry (one manifest commit), or
         # one per column of cells.
         for log in logs.glob("*/*.fglog"):

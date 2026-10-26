@@ -92,8 +92,9 @@ side).
   two logs' worth (128 MB) wait: when the coordinator builds logs slower than the node
   writes them, the stages writing wait (one commit larger than that goes alone).
 - A log is self-describing (`features/partitions/src/log.rs`): entries, then a JSON footer
-  naming the project, node, sequence and, per entry, the job, lease generation, table,
-  kind, partitions and byte range, then the footer length and a magic. Readers fetch the
+  naming the project, node, sequence and, per entry, the job, lease generation (and the
+  `merged` generations whose cells it holds too), table, kind, partitions and byte range,
+  then the footer length and a magic. Readers fetch the
   footer and the entries they want with ranged reads.
 - Appends and cells of project tables are written in two phases. Before writing the log,
   the node runtime writes them as Lance files on the table's latest version: new rows of

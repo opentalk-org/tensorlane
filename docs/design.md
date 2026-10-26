@@ -983,8 +983,9 @@ changes only how v1 is laid out across machines, never what a user sees.
   machine first, so their entries carry only file references and the coordinator commits
   manifests; other writes, cache entries and system records among them, carry their rows
   and the coordinator builds their Lance files.
-- **Fencing.** Every log and commit carries its lease generation; the coordinator rejects
-  stale ones, and readers find logs only through the coordinator.
+- **Fencing.** Every log entry and commit carries the lease generations it holds; the
+  coordinator rejects an entry with a stale one, and readers find logs only through the
+  coordinator.
 - **Blob packs.** All blobs live in one Lance dataset, `store/blobs.lance`. Each commit
   of a node writes the blobs it references as one fragment (one pack), so 10 000 files of
   one commit are two objects (the data file and one `.blob` file), not 10 000. A hash the

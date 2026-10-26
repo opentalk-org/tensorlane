@@ -2696,11 +2696,16 @@ impl Outlet for PushOutlet {
 
 /// How a run ended, as the coordinator records it.
 /// Write the node's log now with the ends of the leases waiting for a tick, and wait for them.
+/// With none waiting it writes nothing: the log is the project's, other jobs' writes in it
+/// keep their tick.
 async fn end_now(
     more: &AtomicBool,
     log: &NodeLog,
     ending: &mut std::collections::VecDeque<AbortOnDrop<Result<()>>>,
 ) -> Result<()> {
+    if ending.is_empty() {
+        return Ok(());
+    }
     more.store(false, Ordering::SeqCst);
     log.flush().await;
     while let Some(end) = ending.pop_front() {
