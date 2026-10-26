@@ -29,6 +29,16 @@ use crate::util::{
 };
 use crate::worker::{RowsRequest, YieldChunk};
 
+/// When a job deletes the children of parents gone from its input (design §4, validity
+/// rule 3). At the start, so a new parent may reuse their ids; a live input's parents can
+/// also go during the job. A job with a `limit` read part of its input and deletes none.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Orphans {
+    AtStart,
+    AtStartAndEnd,
+    Kept,
+}
+
 pub struct ExpandStage {
     node: String,
     op: OpSpec,
@@ -96,6 +106,15 @@ impl ExpandStage {
         };
         self.had_rows = !ctx.plan.new_tables.contains(&self.table)
             && ctx.tables.latest(&self.table).await?.is_some();
+        let orphans = match ctx.plan.limit {
+            Some(_) => Orphans::Kept,
+            None if ctx.plan.fixed.contains_key(&self.parent) => Orphans::AtStart,
+            None => Orphans::AtStartAndEnd,
+        };
+        if orphans != Orphans::Kept {
+            self.delete_orphans(&ctx).await?;
+            ctx.sink(&self.table).flush().await?;
+        }
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
@@ -116,7 +135,7 @@ impl ExpandStage {
         drop(out);
         let sink = ctx.sink(&self.table);
         sink.finish().await?;
-        if ctx.plan.limit.is_none() {
+        if orphans == Orphans::AtStartAndEnd {
             self.delete_orphans(&ctx).await?;
             sink.finish().await?;
         }
