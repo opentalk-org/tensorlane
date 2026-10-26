@@ -16,7 +16,7 @@ use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
 use fg_store::Store;
 use fg_tables::Tables;
 use futures::future::BoxFuture;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::node::{CoordLink, JobState};
@@ -302,52 +302,7 @@ async fn flush(
 ) -> Result<Vec<Unit>> {
     // A log is the commit: every blob its rows name is in the object store first (§7).
     store.blobs().settle().await?;
-    // Pendings of one job, lease and table that follow each other in a table's order are
-    // prepared together: one entry and one manifest commit each, and none of them is stale
-    // against another prepared on the same version. Cells of the job's other leases on this
-    // node join them too (a lease ending shares the log with the next one): one column file
-    // per fragment and log, where one per lease would be stale against the first.
-    // A commit with no writes (a flush) resolves with the log, in no entry.
-    let mut groups: Vec<Unit> = stale;
-    for i in 0..batch.len() {
-        let p = &batch[i];
-        if p.writes.is_empty() {
-            continue;
-        }
-        let joins = groups
-            .iter()
-            .rposition(|u| batch[u.members[0]].table == p.table)
-            .filter(|&g| {
-                let u = &groups[g];
-                let q = &batch[u.members[0]];
-                let leases = u
-                    .members
-                    .iter()
-                    .any(|&m| batch[m].generation != q.generation);
-                let same =
-                    (&q.job, q.generation, q.partitions) == (&p.job, p.generation, p.partitions);
-                (same && !leases)
-                    || (q.job == p.job && !u.alone && cells(&u.writes) && cells(&p.writes))
-            });
-        let writes = std::mem::take(&mut batch[i].writes);
-        let g = match joins {
-            Some(g) => g,
-            None => {
-                groups.push(Unit::new(vec![], vec![], false));
-                groups.len() - 1
-            }
-        };
-        let u = &mut groups[g];
-        if !u.members.contains(&i) {
-            u.members.push(i);
-        }
-        for w in &writes {
-            if let Write::Cells(b) = w {
-                u.own.push((i, b.clone()));
-            }
-        }
-        u.writes.extend(writes);
-    }
+    let mut groups = units(batch, stale);
     // (its unit, the write as logged, the write to prepare again if it is stale)
     let mut logged: Vec<(usize, Write, Option<Write>)> = Vec::new();
     for (g, u) in groups.iter_mut().enumerate() {
@@ -403,11 +358,80 @@ async fn flush(
     let entries = reply["entries"]
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    let results = entries
+        .iter()
+        .zip(sources)
+        .zip(&written.entries)
+        .map(|((e, (g, source)), entry)| (e, g, source, !entry.merged.is_empty()))
+        .collect();
+    Ok(resolve(&path, batch, &groups, results))
+}
+
+/// The units of a log: `stale` first, then the batch's writes joined into units.
+fn units(batch: &mut [Pending], stale: Vec<Unit>) -> Vec<Unit> {
+    // Pendings of one job, lease and table that follow each other in a table's order are
+    // prepared together: one entry and one manifest commit each, and none of them is stale
+    // against another prepared on the same version. Cells of the job's other leases on this
+    // node join them too (a lease ending shares the log with the next one): one column file
+    // per fragment and log, where one per lease would be stale against the first.
+    // A commit with no writes (a flush) resolves with the log, in no entry.
+    let mut groups: Vec<Unit> = stale;
+    for i in 0..batch.len() {
+        let p = &batch[i];
+        if p.writes.is_empty() {
+            continue;
+        }
+        let joins = groups
+            .iter()
+            .rposition(|u| batch[u.members[0]].table == p.table)
+            .filter(|&g| {
+                let u = &groups[g];
+                let q = &batch[u.members[0]];
+                let leases = u
+                    .members
+                    .iter()
+                    .any(|&m| batch[m].generation != q.generation);
+                let same =
+                    (&q.job, q.generation, q.partitions) == (&p.job, p.generation, p.partitions);
+                (same && !leases)
+                    || (q.job == p.job && !u.alone && cells(&u.writes) && cells(&p.writes))
+            });
+        let writes = std::mem::take(&mut batch[i].writes);
+        let g = match joins {
+            Some(g) => g,
+            None => {
+                groups.push(Unit::new(vec![], vec![], false));
+                groups.len() - 1
+            }
+        };
+        let u = &mut groups[g];
+        if !u.members.contains(&i) {
+            u.members.push(i);
+        }
+        for w in &writes {
+            if let Write::Cells(b) = w {
+                u.own.push((i, b.clone()));
+            }
+        }
+        u.writes.extend(writes);
+    }
+    groups
+}
+
+/// Each entry's result in the coordinator's reply added to the pendings of its unit
+/// (`results`: per entry, the reply, its unit, the write to prepare again if it is stale,
+/// and whether it held several leases' cells). Returns the units that go again.
+fn resolve(
+    path: &str,
+    batch: &mut [Pending],
+    groups: &[Unit],
+    results: Vec<(&Value, usize, Option<Write>, bool)>,
+) -> Vec<Unit> {
     let mut again = Vec::new();
     // Units of several leases refused: each lease's cells go again alone, once per unit.
     let mut split: Vec<usize> = Vec::new();
-    for ((e, (g, source)), entry) in entries.iter().zip(sources).zip(&written.entries) {
-        if e["error"].is_string() && !entry.merged.is_empty() {
+    for (e, g, source, merged) in results {
+        if e["error"].is_string() && merged {
             if !split.contains(&g) {
                 split.push(g);
             }
@@ -446,7 +470,7 @@ async fn flush(
             again.push(Unit::new(vec![m], writes, true));
         }
     }
-    Ok(again)
+    again
 }
 
 /// A job's (or a partition lease's) view of the machine's commit log.
@@ -527,6 +551,87 @@ mod tests {
         assert_eq!(kept, ["b", "d"]);
         let members: Vec<Vec<usize>> = again.into_iter().map(|u| u.members).collect();
         assert_eq!(members, [vec![0, 1], vec![1]]);
+    }
+
+    #[test]
+    fn a_refused_entry_of_two_leases_cells_goes_again_lease_by_lease() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let cells = |id: &str| {
+            RecordBatch::try_from_iter([(
+                "_id",
+                Arc::new(arrow_array::StringArray::from(vec![id])) as arrow_array::ArrayRef,
+            )])
+            .unwrap()
+        };
+        let pending = |generation, id: &str| {
+            let (done, rx) = oneshot::channel();
+            let p = Pending {
+                job: "job-1".into(),
+                generation,
+                partitions: None,
+                table: "t".into(),
+                writes: vec![Write::Cells(cells(id))],
+                due: Due::Tick,
+                result: Ok(None),
+                done,
+                _held: Held {
+                    holder: Arc::new(budget.holder()),
+                    bytes: 0,
+                },
+            };
+            (p, rx)
+        };
+        let ids = |u: &Unit| -> Vec<String> {
+            u.writes
+                .iter()
+                .map(|w| match w {
+                    Write::Cells(b) => b
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<arrow_array::StringArray>()
+                        .unwrap()
+                        .value(0)
+                        .to_string(),
+                    _ => panic!("cells only"),
+                })
+                .collect()
+        };
+        // A lease ending (generation 1) and the next one (2) share one entry.
+        let (ended, mut ended_rx) = pending(1, "a");
+        let (next, mut next_rx) = pending(2, "b");
+        let mut batch = vec![ended, next];
+        let groups = units(&mut batch, vec![]);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].members, [0, 1]);
+        let refused = json!({"error": "stale lease generation 1"});
+        let again = resolve("log", &mut batch, &groups, vec![(&refused, 0, None, true)]);
+        assert_eq!(again.len(), 2, "one unit per lease");
+        assert!(again.iter().all(|u| u.alone));
+        assert_eq!(again.iter().map(ids).collect::<Vec<_>>(), [["a"], ["b"]]);
+        // The next log: the leases' cells in an entry each, and only lease 1 is refused.
+        let (done, mut batch, stale) = carry(batch, again);
+        assert!(done.is_empty());
+        let groups = units(&mut batch, stale);
+        assert_eq!(groups.len(), 2, "never merged again");
+        let (refused, applied) = (
+            json!({"error": "stale lease generation 1"}),
+            json!({"version": 7}),
+        );
+        let again = resolve(
+            "log",
+            &mut batch,
+            &groups,
+            vec![(&refused, 0, None, false), (&applied, 1, None, false)],
+        );
+        assert!(again.is_empty());
+        for p in batch {
+            let _ = p.done.send(p.result);
+        }
+        assert!(matches!(
+            ended_rx.try_recv(),
+            Ok(Err(Error::PermissionDenied(_)))
+        ));
+        assert!(matches!(next_rx.try_recv(), Ok(Ok(Some(7)))));
     }
 
     #[tokio::test]
