@@ -88,7 +88,12 @@ impl TableProvider for LanceProvider {
                 .collect();
             scan.project(&columns)?;
         }
-        if let Some(filter) = filters.iter().cloned().reduce(Expr::and) {
+        if let Some(filter) = filters
+            .iter()
+            .cloned()
+            .map(crate::current::unwrap_current)
+            .reduce(Expr::and)
+        {
             scan.filter_expr(filter);
             scan.materialization_style(MaterializationStyle::AllLate);
         }

@@ -950,7 +950,7 @@ fn add_exclude(ex: &mut Option<ExcludeSelectItem>, hidden: &[Ident]) {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{ArrayRef, Int64Array};
+    use arrow::array::{ArrayRef, AsArray, Int64Array};
     use fg_tables::{SystemColumns, with_system_columns};
     use futures::TryStreamExt;
 
@@ -1017,6 +1017,54 @@ mod tests {
         }
         let p = plan(&sql, "SELECT x FROM t WHERE x + 1 = 5").await;
         assert!(!p.contains("ScalarIndexQuery"), "{p}");
+    }
+
+    #[tokio::test]
+    async fn filters_on_computed_columns_read_their_indexes_under_the_current_recipe() {
+        let (_tmp, sql, tables) = setup().await;
+        let n = fg_tables::FRAGMENT_ROWS as i64 + 10;
+        let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (old, current) = (fg_core::Key::of(b"old"), fg_core::Key::of(b"current"));
+        let base = rows(&ids, &(0..n).collect::<Vec<_>>());
+        let mut columns = base.columns().to_vec();
+        let mut fields: Vec<_> = base.schema().fields().iter().cloned().collect();
+        // `y` is `x % 100`, computed under the current recipe for even rows only.
+        columns.push(Arc::new(Int64Array::from_iter_values((0..n).map(|i| i % 100))));
+        fields.push(Arc::new(arrow::datatypes::Field::new("y", arrow::datatypes::DataType::Int64, true)));
+        columns.push(fg_tables::key_array(
+            (0..n).map(|i| Some(if i % 2 == 0 { current } else { old })),
+        ));
+        fields.push(Arc::new(arrow::datatypes::Field::new(
+            fg_tables::internal_recipe_column("y"),
+            fg_tables::key_type(),
+            true,
+        )));
+        let batch = RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
+            .unwrap();
+        tables.append_rows("t", vec![batch]).await.unwrap();
+        let snapshot = Snapshot {
+            recipes: Some(HashMap::from([("t.y".to_string(), current.to_hex())])),
+            ..Snapshot::default()
+        };
+        for (query, expected) in [
+            ("SELECT count(*) AS c FROM t WHERE y = 7", 0),
+            (
+                "SELECT count(*) AS c FROM t WHERE y BETWEEN 6 AND 8",
+                (0..n).filter(|i| i % 2 == 0 && (6..=8).contains(&(i % 100))).count(),
+            ),
+            ("SELECT count(*) AS c FROM t WHERE y IN (4, 5) AND x < 1000", 10),
+        ] {
+            let df = sql.dataframe(query, &Params::None, &snapshot).await.unwrap();
+            let physical = df.clone().create_physical_plan().await.unwrap();
+            let p = datafusion::physical_plan::displayable(physical.as_ref())
+                .indent(true)
+                .to_string();
+            assert!(p.contains("__fg_zone_y"), "{query}: {p}");
+            let out = df.collect().await.unwrap();
+            let c = out[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            assert_eq!(c as usize, expected, "{query}");
+        }
     }
 
     #[test]

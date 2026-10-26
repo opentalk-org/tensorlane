@@ -28,8 +28,8 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   a `DuplicateId` row in `fg.errors`.
 
 **Indexes** (`indexes.rs`). The process that commits to a table maintains its Lance scalar
-indexes right after the commit: the node runtime in test mode, the coordinator for commit
-logs on a cluster.
+indexes right after the commit: on a cluster, the coordinator for what commit logs carry,
+and the node runtime that wrote an edit for the edit.
 - `__fg_id_idx` is a BTREE on `_id`, built at 50 000 rows. `__fg_btree_<c>` is a BTREE on an
   `index=` column, built at the table's first rows. Rows appended later are folded into a
   BTREE once the unindexed rows reach 50 000 and a quarter of the indexed ones, since a fold
@@ -37,17 +37,20 @@ logs on a cluster.
 - `__fg_zone_<c>` is a ZONEMAP (minimum, maximum and null count of each 8 192 rows) on every
   other column of type number, string, boolean, date or timestamp, system columns
   included. Lists, structs, binary and file columns get none. A table gets them at 65 536
-  rows, and every 65 536 rows not yet covered are folded in: a fold reads only those rows
-  and appends their zones.
+  rows, and every 65 536 appended rows are folded in: a fold reads only the rows not
+  covered and appends their zones.
 - A column has one index: Lance answers a filter with the first index it finds on the
   column, and a zone map in front of a BTREE would turn an exact lookup into a scan of
   zones.
 - Each pass commits once for the indexes it builds or drops and once for the ones it
   folds. Another process maintaining them first is a commit conflict, taken as done.
 - Rewriting a column's cells withdraws its indexes from the fragments rewritten (Lance
-  does), so those rows are scanned until the next fold. A zone map's fold appends zones
-  for the rewritten fragments and keeps the old ones: they can only add fragments to read,
-  and the filter is checked on every row read.
+  does), so those rows are scanned until the next fold. Cells trickling into one fragment
+  withdraw it again at each commit, so a zone map folds rewritten fragments only once they
+  hold a quarter of its indexed rows, as a BTREE does; folding each one at once took the
+  coordinator from 4.9% to 12% of a core (`benches/README.md`, "Zone maps and `index=`").
+  A fold appends zones for the rewritten fragments and keeps the old ones: they can only add
+  fragments to read, and the filter is checked on every row read.
 - Compaction drops zone maps from the fragments it rewrites (Lance cannot remap them); the
   next folds read those fragments again.
 - The `index=` list of a table (`Tables::set_index`) is held by the process that planned

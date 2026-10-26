@@ -1086,8 +1086,8 @@ the index selects. Zone maps help where values cluster: a run's `_job`, a growin
 or time. `index=` is for exact lookups of values that do not (`WHERE key = x` on a random
 key). Both are speed options: `index=` enters no key, and changing it builds or drops a
 BTREE and changes no result. A view with `index=` stores its rows rather than references.
-Filters on computed columns read through `p.sql` use no index: the query reads them through
-the check of their current recipe (section 3.3). Numbers are in `benches/README.md`
+A comparison of a computed column with literals reads its index too, with the check of the
+cell's current recipe (section 3.3) beside it. Numbers are in `benches/README.md`
 ("Zone maps and `index=`").
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is

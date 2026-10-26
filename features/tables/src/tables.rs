@@ -2975,7 +2975,7 @@ mod upsert_tests {
             .await
             .unwrap();
         let t = Tables::new(store);
-        let n = ID_INDEX_MIN_ROWS as u64 + 10;
+        let n = ID_INDEX_MIN_ROWS + 10;
         let pos: Vec<u64> = (0..n).collect();
         t.upsert_rows("t", vec![rows(&ids(0..n), &pos, "job-a")])
             .await
@@ -3010,7 +3010,7 @@ mod upsert_tests {
             .await
             .unwrap();
         let t = Tables::new(store);
-        let n = ID_INDEX_MIN_ROWS as u64 + 10;
+        let n = ID_INDEX_MIN_ROWS + 10;
         let pos: Vec<u64> = (0..n).collect();
         t.upsert_rows("t", vec![rows(&ids(0..n), &pos, "job-a")])
             .await

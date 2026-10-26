@@ -224,22 +224,36 @@ impl Tables {
                         .is_some_and(|b| b.contains(id as u32))
                 })
             };
-            let (mut indexed, mut unindexed) = (0u64, 0u64);
+            // Fragments past the last one covered are appended rows; the others had a column
+            // rewritten (computed cells), which withdraws the fragment from its indexes.
+            let last = segs
+                .iter()
+                .filter_map(|s| s.fragment_bitmap.as_ref().and_then(|b| b.max()))
+                .max()
+                .map_or(0, u64::from);
+            let (mut indexed, mut appended, mut rewritten) = (0u64, 0u64, 0u64);
             for f in ds.fragments().iter() {
                 if covered(f.id) {
                     indexed += rows(f);
+                } else if f.id > last {
+                    appended += rows(f);
                 } else {
-                    unindexed += rows(f);
+                    rewritten += rows(f);
                 }
             }
+            let unindexed = appended + rewritten;
             // Folding rows into a BTREE costs a pass over it, so it waits until the
             // unindexed rows are a quarter of the indexed ones: amortized, each row is folded
-            // in O(1) times. A zone map's fold reads the new rows and its zones alone.
+            // in O(1) times. A zone map's fold reads the unindexed rows and its zones alone,
+            // so appended rows are folded at once; a fragment cells trickle into is withdrawn
+            // again by each commit, so rewritten ones wait like a BTREE's.
             let due = match w.kind {
-                Kind::BTree => ID_INDEX_MIN_ROWS.max(indexed / 4),
-                Kind::Zone => ZONE_ROWS,
+                Kind::BTree => unindexed >= ID_INDEX_MIN_ROWS.max(indexed / 4),
+                Kind::Zone => {
+                    appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4)
+                }
             };
-            if unindexed >= due {
+            if due {
                 fold.push(w.name.clone());
             }
         }
@@ -460,10 +474,9 @@ mod tests {
     #[tokio::test]
     async fn rewritten_cells_read_the_same_with_and_without_zone_maps() {
         let (_tmp, t) = tables().await;
-        t.append_rows("t", vec![rows(0, ZONE_ROWS + 10, "job-a")])
+        t.append_rows("t", vec![rows(0, 6 * ZONE_ROWS, "job-a")])
             .await
             .unwrap();
-        t.maintain_indexes("t").await.unwrap();
         assert!(names(&t, "t").await.contains(&"__fg_zone_x".to_string()));
         for value in [7, 1_000_000] {
             let ids: Vec<String> = (0..5).map(|i| format!("r{i}")).collect();
@@ -473,6 +486,11 @@ mod tests {
             ])
             .unwrap();
             t.write_cells("t", vec![CellWrite { batch }]).await.unwrap();
+            assert_eq!(
+                unindexed(&t, "t", "__fg_zone_x").await,
+                1,
+                "a rewritten fragment waits for a quarter of the table before its fold"
+            );
             for filter in ["x = 7", "x = 1000000", "x = 3", "x BETWEEN 2 AND 9"] {
                 let (indexed, scanned) = both_ways(&t, "t", filter).await;
                 assert_eq!(indexed, scanned, "{filter} after writing {value}");

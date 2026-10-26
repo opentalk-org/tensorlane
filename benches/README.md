@@ -45,6 +45,8 @@ uv run --project python python benches/storage.py 200000          # bytes a stor
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
+python/.venv/bin/python benches/zone_maps.py gen STORE 2000000 20 [key]  # zone maps and index=
+python/.venv/bin/python benches/zone_maps.py query STORE
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -996,6 +998,53 @@ rows (40 MB each), the table load of
 
 - Test mode (no transport) stays at 0.047 s per append.
 - The test itself went from 39.0 s to 34.9 s.
+
+## Zone maps and `index=`
+
+`benches/zone_maps.py` (test mode, debug `dev` build): a metrics table of 20 training runs,
+each a generator call yielding 100 000 records (`step` int, `time` float, `value` float,
+`key` 16 random hex digits), 2 000 000 rows. Run 0 is its own job, runs 1–19 a second one.
+Before is `e4b4c54` (only `__fg_id_idx`); after is zone maps on every scalar column, and in
+the last column `index=["key"]` too. Medians of 5 runs of `p.sql(...).to_arrow()`, load 1–2:
+
+| Query | Before | After | After, `index=["key"]` |
+| --- | --- | --- | --- |
+| `WHERE _job = '<run 0>'` (100 000 rows): `count(*)`, `avg(value)` | 52.2 ms | 4.86 ms | 4.78 ms |
+| `WHERE step BETWEEN` a 10 000-step range (all runs): `count(*)`, `avg(value)` | 16.4 ms | 9.23 ms | 7.98 ms |
+| 2 000 buckets of run 0: `GROUP BY step / 50`, `min(value)`, `max(value)` | 50.8 ms | 7.38 ms | 7.57 ms |
+| `WHERE key = '<one row's key>'` | 65.4 ms | 74.2 ms | 1.59 ms |
+
+| Index bytes per row | Before | After | After, `index=["key"]` |
+| --- | --- | --- | --- |
+| `_indices/` of the table | 13.94 | 14.10 | 32.09 |
+
+- The zone maps of 8 columns (`_job`, `_call`, `_parent`, `type`, `step`, `time`, `value`,
+  `key`) take 299 KB, 0.15 bytes per row; 257 KB of it is the null bitmap of `_call`, NULL
+  in every row of a 1→N table. The BTREE on a random 16-character string adds 18 bytes per
+  row; the `_id` BTREE is the 14 bytes already there (27 MB).
+- A zone map does not help a random-valued column: `key = x` reads every zone and scans
+  the whole column either way (65 → 74 ms is noise and the zone pass).
+- Generating the table (both jobs) took 16.9 s before, 16.0 and 16.1 s after: within the
+  noise of one run each.
+- Commit time, measured apart (`t.append` of 10 000 rows (`step`, `value`, `key`), 100
+  appends to one editable table, test mode, two runs each): before 27.3 / 28.3 ms median
+  and 33.7 / 36.2 ms mean per append; after 30.1 / 30.1 ms median and 40.0 / 40.3 ms mean.
+  The mean carries the folds: every 6 or 7 appends, 65 536 new rows are folded into each
+  zone map.
+- Coordinator CPU (`benches/coordinator_cpu.py 3 20 2`, 3 nodes, 20 s windows, about 10
+  commits/s): before 4.90 / 4.95 % of a core (rerun 4.85 / 5.00 %); after 6.97 / 6.80 % at
+  load 4.6, then 5.55 / 5.85 % and 4.65 % back to back at load 2. Folding each 65 536 new
+  rows into the zone maps at once took 11.7 / 12.75 %; a fold waits for a quarter of the
+  indexed rows (BTREE) or 65 536 appended rows (zone maps) since.
+- 10M and 100M rows were not measured: a test-mode job's memory grows with the rows it
+  writes (about 1 GB at 1M rows in one call, 3.1 GB for 1.9M rows in 19 calls) and with the
+  rows already in the table (3.1 GB for a 500 000-row run onto 4M rows), and this host's
+  out-of-memory killer stopped jobs past about 3 GB. Not investigated.
+- `p.sql` reaches the indexes through `fg-sql`'s Lance provider, which pushes filters into
+  the Lance scan; `fg-sql`'s `filters_on_indexed_columns_read_the_indexes` checks that the
+  physical plan holds a `ScalarIndexQuery` on `__fg_zone_x` and `__fg_id_idx`. Comparisons on
+  a computed column (`=`, ranges, `BETWEEN`, `IN`) read its index too
+  (`filters_on_computed_columns_read_their_indexes_under_the_current_recipe`).
 
 ## Known limits these numbers show
 

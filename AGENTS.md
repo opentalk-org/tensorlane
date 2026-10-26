@@ -7,8 +7,9 @@ API in `docs/api/fieldgraph.pyi`.
 Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in one process)
 runs editable tables, per-row (1→1) and 1→N ops, sources, views (row-local ones stream,
 set-based ones wait; stored views are kept up to date from version diffs), external
-Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, system tables,
-dynamic batching in the node runtime, async ops, classes with `init` Values, `@fg.graph`
+Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, zone maps and
+`index=` BTREEs, system tables, dynamic batching in the node runtime, async ops, classes
+with `init` Values, `@fg.graph`
 (fusion is recorded; in test mode every step already runs in one process), `store=False`
 per-row ops, sealed secrets, `fg sql`, `fg gc` and `fg diagram`, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
