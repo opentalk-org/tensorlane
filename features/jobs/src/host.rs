@@ -120,23 +120,30 @@ impl ProjectHost {
                 .await?;
             return Ok(built);
         }
-        let mut verdicts: Vec<std::result::Result<(), String>> = footer
-            .entries
-            .iter()
-            .map(|e| fresh(&e.job, &e.table, e.generation).map_err(|err| err.to_string()))
-            .collect();
-        // A stale lease's entries go whole: its system records (fg.calls, fg.logs) with them.
-        let stale: HashMap<(&str, u64), String> = footer
-            .entries
-            .iter()
-            .zip(&verdicts)
-            .filter_map(|(e, v)| Some(((e.job.as_str(), e.generation), v.clone().err()?)))
-            .collect();
-        for (e, v) in footer.entries.iter().zip(&mut verdicts) {
-            if let Some(err) = stale.get(&(e.job.as_str(), e.generation)) {
-                *v = Err(err.clone());
+        // A stale lease's entries go whole: its system records (fg.calls, fg.logs) with them,
+        // and the cells it shares an entry with other leases' (each comes again alone).
+        let mut stale: HashMap<(&str, u64), String> = HashMap::new();
+        for e in &footer.entries {
+            for g in e.generations() {
+                if let Err(err) = fresh(&e.job, &e.table, g) {
+                    stale.insert((e.job.as_str(), g), err.to_string());
+                    break;
+                }
             }
         }
+        let verdicts: Vec<std::result::Result<(), String>> = footer
+            .entries
+            .iter()
+            .map(|e| {
+                match e
+                    .generations()
+                    .find_map(|g| stale.get(&(e.job.as_str(), g)))
+                {
+                    Some(err) => Err(err.clone()),
+                    None => Ok(()),
+                }
+            })
+            .collect();
         let fresh =
             fg_partitions::read_entries(&self.store, path, &footer, |i, _| verdicts[i].is_ok());
         let fresh_index: Vec<usize> = (0..verdicts.len())
@@ -742,6 +749,7 @@ mod tests {
         let entry = |table: &str, generation: u64| fg_partitions::LogEntry {
             job: "job-1".into(),
             generation,
+            merged: vec![],
             table: table.into(),
             kind: String::new(),
             partitions: None,
@@ -879,5 +887,42 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(index(&rebuilt).await, vec![(path.into(), "n".into(), 1, 2)]);
+
+        // Cells of two leases in one entry go only if both are fresh; the fresh lease's
+        // other entries go whatever its neighbour's fate.
+        let footer = fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq: 4,
+            written: 0,
+            entries: vec![],
+            built: None,
+        };
+        let both = fg_partitions::LogEntry {
+            merged: vec![1],
+            ..entry("merged", 2)
+        };
+        let writes = vec![(both, refs()), (entry("fg.calls", 2), refs())];
+        fg_partitions::write_log(&rebuilt.store, "logs/n/4.fglog", footer, writes)
+            .await
+            .unwrap();
+        let built = rebuilt
+            .compact_log(
+                "logs/n/4.fglog",
+                |_, _, generation| match generation {
+                    2 => Ok(()),
+                    _ => Err(Error::Planning("stale lease".into())),
+                },
+                |_, _| fg_partitions::Rows::MayExist,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(built[0], fg_partitions::Built::Refused(_))
+                && matches!(built[1], fg_partitions::Built::Applied(Some(_))),
+            "{built:?}"
+        );
+        assert!(rebuilt.tables.latest("merged").await.unwrap().is_none());
     }
 }

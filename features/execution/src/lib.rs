@@ -12,7 +12,7 @@ mod stages;
 mod util;
 mod worker;
 
-pub use commit::{CommitLog, Write};
+pub use commit::{CommitLog, When, Write};
 pub use edge::{EdgeKind, Msg, Receiver, Sender, edge};
 pub use reorder::ReorderBuffer;
 

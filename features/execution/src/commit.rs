@@ -20,19 +20,30 @@ pub use fg_partitions::Write;
 /// the coordinator builds the Lance versions (design §7). One per job (or partition lease).
 pub trait CommitLog: Send + Sync {
     /// Queue a table's writes for the next log. Resolves once their Lance version exists
-    /// (`None`: nothing changed); a stale lease generation resolves to an error. `urgent`:
-    /// someone waits for it (a flush), so the log is written now, not at the interval.
+    /// (`None`: nothing changed); a stale lease generation resolves to an error.
     fn submit(
         &self,
         table: &str,
         writes: Vec<Write>,
-        urgent: bool,
+        when: When,
     ) -> futures::future::BoxFuture<'_, oneshot::Receiver<Result<Option<u64>>>>;
+}
+
+/// When the log holding a commit is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum When {
+    /// At the node's next tick.
+    Tick,
+    /// Now: someone waits for it (a flush).
+    Now,
+    /// The last writes of a stage or run: now, unless the node runs another partition
+    /// lease of the job after this one, whose time the wait for the next tick overlaps.
+    End,
 }
 
 enum Cmd {
     Write(Write),
-    Flush(oneshot::Sender<Result<()>>),
+    Flush(When, oneshot::Sender<Result<()>>),
     /// Queue the buffered writes for commit now, without waiting for it.
     Hand(oneshot::Sender<()>),
 }
@@ -83,9 +94,18 @@ impl CommitSink {
 
     /// Commit everything written so far.
     pub async fn flush(&self) -> Result<()> {
+        self.flush_at(When::Now).await
+    }
+
+    /// Commit everything written so far, as a stage's last writes (`When::End`).
+    pub async fn finish(&self) -> Result<()> {
+        self.flush_at(When::End).await
+    }
+
+    async fn flush_at(&self, when: When) -> Result<()> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(Cmd::Flush(tx))
+            .send(Cmd::Flush(when, tx))
             .await
             .map_err(|_| self.stopped())?;
         rx.await.map_err(|_| self.stopped())?
@@ -131,7 +151,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             c = rx.recv() => c,
             _ = tokio::time::sleep(wait), if !buf.is_empty() => {
                 hand_caches().await;
-                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
+                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, When::Tick).await?;
                 bytes = 0;
                 last = Instant::now();
                 continue;
@@ -140,14 +160,21 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
         match cmd {
             None => {
                 hand_caches().await;
-                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await?;
+                total += apply(
+                    &table,
+                    &ctx,
+                    std::mem::take(&mut buf),
+                    &mut pending,
+                    When::End,
+                )
+                .await?;
                 settle(&mut pending).await?;
                 return Ok(total);
             }
             // The node's commit log batches writes on its own tick: each goes at once.
             Some(Cmd::Write(w)) if ctx.log.is_some() => {
                 hand_caches().await;
-                total += apply(&table, &ctx, vec![w], &mut pending, false).await?;
+                total += apply(&table, &ctx, vec![w], &mut pending, When::Tick).await?;
             }
             Some(Cmd::Write(w)) => {
                 if buf.is_empty() {
@@ -157,22 +184,35 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 buf.push(w);
                 if bytes >= ctx.config.commit_bytes {
                     hand_caches().await;
-                    total +=
-                        apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
+                    total += apply(
+                        &table,
+                        &ctx,
+                        std::mem::take(&mut buf),
+                        &mut pending,
+                        When::Tick,
+                    )
+                    .await?;
                     bytes = 0;
                     last = Instant::now();
                 }
             }
             Some(Cmd::Hand(done)) => {
-                total += apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, false).await?;
+                total += apply(
+                    &table,
+                    &ctx,
+                    std::mem::take(&mut buf),
+                    &mut pending,
+                    When::Tick,
+                )
+                .await?;
                 bytes = 0;
                 last = Instant::now();
                 let _ = done.send(());
             }
-            Some(Cmd::Flush(done)) => {
+            Some(Cmd::Flush(when, done)) => {
                 hand_caches().await;
                 let r =
-                    match apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, true).await {
+                    match apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, when).await {
                         Ok(n) => settle(&mut pending).await.map(|()| n),
                         Err(e) => Err(e),
                     };
@@ -229,17 +269,17 @@ async fn apply(
     ctx: &Ctx,
     writes: Vec<Write>,
     pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>,
-    urgent: bool,
+    when: When,
 ) -> Result<u64> {
     if let Some(log) = &ctx.log {
         settled(pending)?;
         // A flush of writes already queued writes their log now.
-        if writes.is_empty() && !(urgent && !pending.is_empty()) {
+        if writes.is_empty() && (when == When::Tick || pending.is_empty()) {
             return Ok(0);
         }
         ctx.keep_blobs(table, &writes);
         let rows = writes.iter().map(Write::rows).sum();
-        pending.push(log.submit(table, writes, urgent).await);
+        pending.push(log.submit(table, writes, when).await);
         ctx.system.flush().await?;
         return Ok(rows);
     }

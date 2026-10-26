@@ -34,6 +34,10 @@ pub struct LogEntry {
     pub job: String,
     /// The lease generation the writer held; the coordinator refuses stale ones.
     pub generation: u64,
+    /// The job's other lease generations whose cells this entry holds too (a node's lease
+    /// ending in the log of its next one); the entry is applied only if all are fresh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<u64>,
     pub table: String,
     pub kind: String,
     /// The partitions the rows belong to (`None`: the job is not partitioned).
@@ -42,6 +46,13 @@ pub struct LogEntry {
     pub offset: u64,
     pub len: u64,
     pub predicate: Option<String>,
+}
+
+impl LogEntry {
+    /// Every lease generation whose writes the entry holds.
+    pub fn generations(&self) -> impl Iterator<Item = u64> + '_ {
+        std::iter::once(self.generation).chain(self.merged.iter().copied())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,6 +238,7 @@ mod tests {
         LogEntry {
             job: "job-1".into(),
             generation: 3,
+            merged: vec![],
             table: table.into(),
             kind: String::new(),
             partitions: Some(PartitionRange {

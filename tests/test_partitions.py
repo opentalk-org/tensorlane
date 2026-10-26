@@ -581,6 +581,27 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         c.close()
 
 
+def test_lease_ends_wait_for_the_nodes_next_log(tmp_path, monkeypatch, module, counter):
+    # No tick is due within the run: a node writes a log when it has no next lease, or when
+    # three of its leases ended since its last log, not one at the end of every lease.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="600000", FG_HANDOFF_MS="1200000")
+    try:
+        c.node("a")
+        c.node("b")
+        m = ops(module, counter.path)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(400)])
+        t["d"] = fg.op(m.double)(t.x)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
+        logs = sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"))
+        assert leases >= 8 and len(logs) < leases, (leases, [f"{f.parent.name}/{f.name}" for f in logs])
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 400
+        assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] > 0
+    finally:
+        c.close()
+
+
 def test_waiting_for_a_worker_process_does_not_make_an_op_slow(tmp_path, monkeypatch, module, counter):
     # Each call computes 0.6 s and waits ~1.8 s for the one process (4 batches in flight):
     # only the compute counts against the 2 s interval, so cells wait for the interval.

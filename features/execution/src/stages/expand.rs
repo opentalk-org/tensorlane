@@ -115,12 +115,14 @@ impl ExpandStage {
         }
         drop(out);
         let sink = ctx.sink(&self.table);
-        sink.flush().await?;
+        sink.finish().await?;
         if ctx.plan.limit.is_none() {
             self.delete_orphans(&ctx).await?;
-            sink.flush().await?;
+            sink.finish().await?;
         }
-        ctx.sink(&format!("cache:{}", self.op.name)).flush().await?;
+        ctx.sink(&format!("cache:{}", self.op.name))
+            .finish()
+            .await?;
         super::yields::ensure_declared(&ctx, &self.table, &self.op).await
     }
 

@@ -662,7 +662,7 @@ impl Tables {
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
         let mut version = None;
         for w in writes {
-            if let Some(p) = self.prepare_cells_at(&ds, &w.batch).await? {
+            if let Some((p, _)) = self.prepare_cells_at(&ds, &w.batch).await? {
                 ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
                     .execute(p.tx)
                     .await
@@ -691,7 +691,7 @@ impl Tables {
             let schema = Arc::new(Schema::new(fields));
             let aligned = align_to_schema(&batch, &schema)?;
             let params = self.create_params().await?;
-            if let Some(tx) = Box::pin(prepare_columns(&ds, aligned, addrs, params)).await? {
+            if let (Some(tx), _) = Box::pin(prepare_columns(&ds, aligned, addrs, params)).await? {
                 ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
                     .execute(tx)
                     .await
@@ -703,15 +703,17 @@ impl Tables {
     }
 
     /// Write computed cells of existing rows as column files without committing them (the
-    /// first phase of [`Tables::write_cells`]), against the latest version. `None` when the
-    /// table does not exist, the cells add a column, or none of their rows exist: those are
-    /// written as cells. The commit is refused as stale if another commit rewrote one of the
-    /// fragments' columns since (`is_commit_conflict`); prepare it again then.
+    /// first phase of [`Tables::write_cells`]), against the latest version, with the cells of
+    /// rows the version does not hold (rows written in the same commit log), to write as
+    /// cells after those rows. `None` when the table does not exist, the cells widen a
+    /// column's type, or none of their rows exist: those are written as cells. The commit is
+    /// refused as stale if another commit rewrote one of the fragments' columns since
+    /// (`is_commit_conflict`); prepare it again then.
     pub async fn prepare_cells(
         &self,
         table: &str,
         cells: &RecordBatch,
-    ) -> Result<Option<Prepared>> {
+    ) -> Result<Option<(Prepared, Option<RecordBatch>)>> {
         let Some(ds) = self.latest(table).await? else {
             return Ok(None);
         };
@@ -722,7 +724,7 @@ impl Tables {
         &self,
         ds: &Dataset,
         cells: &RecordBatch,
-    ) -> Result<Option<Prepared>> {
+    ) -> Result<Option<(Prepared, Option<RecordBatch>)>> {
         let (batch, addrs) = split_addresses(last_per_id(cells)?)?;
         let batch = drop_null_columns(&batch);
         let full = Schema::from(ds.schema());
@@ -751,7 +753,7 @@ impl Tables {
             fields.extend(stored.into_iter().flatten().cloned());
             align_to_schema(&batch, &Arc::new(Schema::new(fields)))?
         } else {
-            batch
+            batch.clone()
         };
         let params = self.create_params().await?;
         let cells = values
@@ -759,12 +761,20 @@ impl Tables {
             .map(|f| f.name().clone())
             .filter(|n| !n.starts_with('_'))
             .collect();
-        let tx = Box::pin(prepare_columns(ds, aligned, addrs, params)).await?;
-        Ok(tx.map(|tx| Prepared {
+        let (tx, missing) = Box::pin(prepare_columns(ds, aligned, addrs, params)).await?;
+        let Some(tx) = tx else {
+            return Ok(None);
+        };
+        let rest = match missing.is_empty() {
+            true => None,
+            false => Some(take_rows(&batch, &missing)?),
+        };
+        let prepared = Prepared {
             tx,
-            rows,
+            rows: rows - missing.len() as u64,
             cells: Some(cells),
-        }))
+        };
+        Ok(Some((prepared, rest)))
     }
 
     /// The cells of `column` in `ds` (a version of a table), for the rows whose `_id` is in
@@ -1148,13 +1158,14 @@ impl Prepared {
 /// addresses they were read at (`addrs`), else through the `_id` index. Cells of rows the
 /// table lacks are dropped. `params` carry the store's credentials for the new files.
 /// Columns the table does not have yet are added by the same commit (a Lance `Merge`
-/// carrying the new schema). Returns the transaction, uncommitted (`None`: no row exists).
+/// carrying the new schema). Returns the transaction, uncommitted (`None`: no row exists),
+/// and the indices of the cells whose row `ds` does not hold.
 async fn prepare_columns(
     ds: &Dataset,
     cells: RecordBatch,
     addrs: Option<UInt64Array>,
     params: WriteParams,
-) -> Result<Option<lance::dataset::transaction::Transaction>> {
+) -> Result<(Option<lance::dataset::transaction::Transaction>, Vec<u32>)> {
     use lance::dataset::fragment::write::FragmentCreateBuilder;
     use lance::dataset::transaction::{DataReplacementGroup, Operation};
 
@@ -1175,13 +1186,15 @@ async fn prepare_columns(
     }
     // Rows per fragment, each with its address.
     let mut by_fragment: std::collections::BTreeMap<u64, Vec<(u32, u64)>> = Default::default();
+    let mut missing = Vec::new();
     for (i, a) in at.iter().enumerate() {
-        if let Some(a) = a {
-            by_fragment.entry(a >> 32).or_default().push((i as u32, *a));
+        match a {
+            Some(a) => by_fragment.entry(a >> 32).or_default().push((i as u32, *a)),
+            None => missing.push(i as u32),
         }
     }
     if by_fragment.is_empty() {
-        return Ok(None);
+        return Ok((None, missing));
     }
     let cells_schema = cells.schema();
     let names: Vec<&str> = cells_schema
@@ -1281,10 +1294,9 @@ async fn prepare_columns(
             preserves_nullability: true,
         }
     };
-    Ok(Some(
-        lance::dataset::transaction::TransactionBuilder::new(ds.version().version, operation)
-            .build(),
-    ))
+    let tx = lance::dataset::transaction::TransactionBuilder::new(ds.version().version, operation)
+        .build();
+    Ok((Some(tx), missing))
 }
 
 /// A fragment's new column file as a stream, in row order: the fragment's stored values of
@@ -2513,6 +2525,28 @@ mod layout_tests {
     }
 
     #[tokio::test]
+    async fn cells_of_rows_not_stored_yet_come_back_as_cells() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.append_rows("t", vec![rows(0..6)]).await.unwrap();
+        t.write_cells("t", vec![cells(&["r0"])]).await.unwrap();
+        // r9 is a row of the same commit log, not in the table yet.
+        let (p, rest) = t
+            .prepare_cells("t", &cells(&["r1", "r9"]).batch)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.rows(), 1);
+        let rest = rest.unwrap();
+        let ids = rest.column_by_name("_id").unwrap().as_string::<i32>();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), [Some("r9")]);
+        assert!(rest.column_by_name("y").is_some());
+    }
+
+    #[tokio::test]
     async fn cell_writes_prepared_from_one_version_conflict() {
         let tmp = fg_testing::TempStore::new();
         let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
@@ -2526,12 +2560,14 @@ mod layout_tests {
             .prepare_cells("t", &cells(&["r1"]).batch)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         let b = t
             .prepare_cells("t", &cells(&["r2"]).batch)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         // Across a commit log, it still names the columns it writes (`Applied::columns`).
         let a = Prepared::decode(&a.encode()).unwrap();
         assert_eq!(a.cells(), Some(&["y".to_string()][..]));
@@ -2546,7 +2582,8 @@ mod layout_tests {
             .prepare_cells("t", &cells(&["r2"]).batch)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+            .0;
         t.commit_prepared("t", b).await.unwrap();
         assert_eq!(ys(&t).await, vec![y(0), y(1), y(2), None, None, None]);
         // Cells of a new column add it in the same commit. Two node runtimes adding it at
@@ -2561,12 +2598,12 @@ mod layout_tests {
             ])
             .unwrap()
         };
-        let a = t.prepare_cells("t", &z("r3")).await.unwrap().unwrap();
-        let b = t.prepare_cells("t", &z("r4")).await.unwrap().unwrap();
+        let a = t.prepare_cells("t", &z("r3")).await.unwrap().unwrap().0;
+        let b = t.prepare_cells("t", &z("r4")).await.unwrap().unwrap().0;
         t.commit_prepared("t", a).await.unwrap();
         let stale = t.commit_prepared("t", b).await;
         assert!(stale.as_ref().is_err_and(is_commit_conflict), "{stale:?}");
-        let b = t.prepare_cells("t", &z("r4")).await.unwrap().unwrap();
+        let b = t.prepare_cells("t", &z("r4")).await.unwrap().unwrap().0;
         t.commit_prepared("t", b).await.unwrap();
         // Two different new columns prepared on one version: the second is stale too.
         let col = |name: &str| {
@@ -2579,12 +2616,12 @@ mod layout_tests {
             ])
             .unwrap()
         };
-        let u = t.prepare_cells("t", &col("u")).await.unwrap().unwrap();
-        let v = t.prepare_cells("t", &col("v")).await.unwrap().unwrap();
+        let u = t.prepare_cells("t", &col("u")).await.unwrap().unwrap().0;
+        let v = t.prepare_cells("t", &col("v")).await.unwrap().unwrap().0;
         t.commit_prepared("t", u).await.unwrap();
         let stale = t.commit_prepared("t", v).await;
         assert!(stale.as_ref().is_err_and(is_stale), "{stale:?}");
-        let v = t.prepare_cells("t", &col("v")).await.unwrap().unwrap();
+        let v = t.prepare_cells("t", &col("v")).await.unwrap().unwrap().0;
         t.commit_prepared("t", v).await.unwrap();
         let ds = t.latest("t").await.unwrap().unwrap();
         assert!(ds.schema().field("u").is_some() && ds.schema().field("v").is_some());
@@ -2596,11 +2633,11 @@ mod layout_tests {
             .collect();
         assert_eq!(got, vec![None, None, None, Some("Zr3"), Some("Zr4"), None]);
         // A new column prepared before rows were appended in a new fragment: stale too.
-        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap();
+        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap().0;
         t.append_rows("t", vec![rows(6..8)]).await.unwrap();
         let stale = t.commit_prepared("t", w).await;
         assert!(stale.as_ref().is_err_and(is_stale), "{stale:?}");
-        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap();
+        let w = t.prepare_cells("t", &col("w")).await.unwrap().unwrap().0;
         t.commit_prepared("t", w).await.unwrap();
         assert_eq!(
             t.latest("t")

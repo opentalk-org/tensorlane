@@ -14,7 +14,7 @@ use fg_tables::Tables;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use crate::commit::{CommitLog, CommitSink};
+use crate::commit::{CommitLog, CommitSink, When};
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
 use crate::stages::actor::{self, Actors};
 use crate::stages::feed::Kept;
@@ -334,15 +334,15 @@ impl fg_system::SystemSink for SystemLog {
             } else {
                 crate::Write::Append(rows)
             };
-            let done = self.log.submit(table, vec![w], false).await;
+            let done = self.log.submit(table, vec![w], When::Tick).await;
             self.pending.lock().unwrap().push(done);
         })
     }
 
     fn settle(&self) -> futures::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            // An urgent empty commit writes the log now, with everything queued before it.
-            let now = self.log.submit("fg.calls", Vec::new(), true).await;
+            // An empty commit due at the run's end takes everything queued before it along.
+            let now = self.log.submit("fg.calls", Vec::new(), When::End).await;
             let pending = std::mem::take(&mut *self.pending.lock().unwrap());
             for rx in pending.into_iter().chain([now]) {
                 rx.await
@@ -730,7 +730,7 @@ impl NodeRuntime {
         for (name, sink) in sinks {
             let r = match Arc::try_unwrap(sink) {
                 Ok(s) => s.close().await.map(|_| ()),
-                Err(s) => s.flush().await,
+                Err(s) => s.finish().await,
             };
             if let Err(e) = r {
                 first_err.get_or_insert(e);

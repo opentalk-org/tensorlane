@@ -6,17 +6,18 @@
 //! that is done.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use fg_core::{Error, PartitionRange, Result};
-use fg_execution::{CommitLog, Write};
+use fg_execution::{CommitLog, When, Write};
 use fg_partitions::{LOG_DIR, LogEntry, LogFooter, write_log};
 use fg_store::Store;
 use fg_tables::Tables;
 use futures::future::BoxFuture;
 use serde_json::json;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::node::{CoordLink, JobState};
 
@@ -26,13 +27,33 @@ const QUEUE: usize = 256;
 /// How long an urgent commit waits for others to share its log.
 const URGENT_WINDOW: Duration = Duration::from_millis(20);
 
+/// When a queued commit's log is due.
+enum Due {
+    Tick,
+    Now,
+    /// At the next tick while the flag holds (the node runs more leases of the job), else
+    /// now. Read as the log task takes the commit, so a lease loop that clears the flag
+    /// and then flushes leaves no such commit waiting for a tick.
+    UnlessDone(Arc<AtomicBool>),
+}
+
+impl Due {
+    fn urgent(&self) -> bool {
+        match self {
+            Due::Tick => false,
+            Due::Now => true,
+            Due::UnlessDone(more) => !more.load(Ordering::SeqCst),
+        }
+    }
+}
+
 struct Pending {
     job: String,
     generation: u64,
     partitions: Option<PartitionRange>,
     table: String,
     writes: Vec<Write>,
-    urgent: bool,
+    due: Due,
     /// What its writes built so far: the newest version, or the first refusal.
     result: Result<Option<u64>>,
     done: oneshot::Sender<Result<Option<u64>>>,
@@ -82,6 +103,25 @@ impl NodeLog {
             holder: Arc::new(memory.holder()),
             cap: 2 * max_bytes,
         })
+    }
+
+    /// Write the log now with every commit queued so far.
+    pub async fn flush(&self) {
+        let (done, rx) = oneshot::channel();
+        let p = Pending {
+            job: String::new(),
+            generation: 0,
+            partitions: None,
+            table: String::new(),
+            writes: Vec::new(),
+            due: Due::Now,
+            result: Ok(None),
+            done,
+            _held: self.hold(0).await,
+        };
+        if self.tx.send(p).await.is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Hold `bytes` of the budget; the first queued commit always gets them.
@@ -141,7 +181,7 @@ async fn run(
         }
         let now = tokio::time::Instant::now();
         let mut bytes: usize = batch.iter().flat_map(|p| &p.writes).map(Write::bytes).sum();
-        let mut deadline = if batch.iter().any(|p| p.urgent) {
+        let mut deadline = if batch.iter().any(|p| p.due.urgent()) {
             now + URGENT_WINDOW
         } else {
             next_tick(now)
@@ -150,7 +190,7 @@ async fn run(
             match tokio::time::timeout_at(deadline, rx.recv()).await {
                 Ok(Some(p)) => {
                     bytes += p.writes.iter().map(Write::bytes).sum::<usize>();
-                    if p.urgent {
+                    if p.due.urgent() {
                         deadline = deadline.min(tokio::time::Instant::now() + URGENT_WINDOW);
                     }
                     batch.push(p);
@@ -194,8 +234,31 @@ async fn run(
     }
 }
 
-/// Writes of the pendings at these indices of a batch, in their order.
-type Unit = (Vec<usize>, Vec<Write>);
+/// Writes of the pendings at these indices of a batch, in their order, logged together.
+struct Unit {
+    members: Vec<usize>,
+    writes: Vec<Write>,
+    /// Each member's own cells, while the unit holds cells of several of the job's leases:
+    /// refused, they go again lease by lease.
+    own: Vec<(usize, RecordBatch)>,
+    /// Sent again apart from the leases it shared an entry with: it joins no other lease's.
+    alone: bool,
+}
+
+impl Unit {
+    fn new(members: Vec<usize>, writes: Vec<Write>, alone: bool) -> Unit {
+        Unit {
+            members,
+            writes,
+            own: Vec::new(),
+            alone,
+        }
+    }
+}
+
+fn cells(writes: &[Write]) -> bool {
+    !writes.is_empty() && writes.iter().all(|w| matches!(w, Write::Cells(_)))
+}
 
 /// Split a written log's batch: the pendings that are done, and those with a write in
 /// `again` (stale), which stay for the next log, in order, with `again`'s indices into them.
@@ -203,7 +266,7 @@ fn carry<P>(batch: Vec<P>, again: Vec<Unit>) -> (Vec<P>, Vec<P>, Vec<Unit>) {
     let (mut done, mut kept) = (Vec::new(), Vec::new());
     let mut index = vec![usize::MAX; batch.len()];
     for (i, p) in batch.into_iter().enumerate() {
-        if again.iter().any(|(members, _)| members.contains(&i)) {
+        if again.iter().any(|u| u.members.contains(&i)) {
             index[i] = kept.len();
             kept.push(p);
         } else {
@@ -212,7 +275,11 @@ fn carry<P>(batch: Vec<P>, again: Vec<Unit>) -> (Vec<P>, Vec<P>, Vec<Unit>) {
     }
     let again = again
         .into_iter()
-        .map(|(members, w)| (members.into_iter().map(|i| index[i]).collect(), w))
+        .map(|mut u| {
+            u.members = u.members.into_iter().map(|i| index[i]).collect();
+            u.own = u.own.into_iter().map(|(i, b)| (index[i], b)).collect();
+            u
+        })
         .collect();
     (done, kept, again)
 }
@@ -237,47 +304,77 @@ async fn flush(
     store.blobs().settle().await?;
     // Pendings of one job, lease and table that follow each other in a table's order are
     // prepared together: one entry and one manifest commit each, and none of them is stale
-    // against another prepared on the same version.
+    // against another prepared on the same version. Cells of the job's other leases on this
+    // node join them too (a lease ending shares the log with the next one): one column file
+    // per fragment and log, where one per lease would be stale against the first.
+    // A commit with no writes (a flush) resolves with the log, in no entry.
     let mut groups: Vec<Unit> = stale;
     for i in 0..batch.len() {
-        let same = |j: usize| {
-            let (a, b) = (&batch[i], &batch[j]);
-            (&a.job, a.generation, a.partitions) == (&b.job, b.generation, b.partitions)
-        };
+        let p = &batch[i];
+        if p.writes.is_empty() {
+            continue;
+        }
         let joins = groups
             .iter()
-            .rposition(|(members, _)| batch[members[0]].table == batch[i].table)
-            .filter(|&g| same(groups[g].0[0]));
+            .rposition(|u| batch[u.members[0]].table == p.table)
+            .filter(|&g| {
+                let u = &groups[g];
+                let q = &batch[u.members[0]];
+                let leases = u
+                    .members
+                    .iter()
+                    .any(|&m| batch[m].generation != q.generation);
+                let same =
+                    (&q.job, q.generation, q.partitions) == (&p.job, p.generation, p.partitions);
+                (same && !leases)
+                    || (q.job == p.job && !u.alone && cells(&u.writes) && cells(&p.writes))
+            });
         let writes = std::mem::take(&mut batch[i].writes);
-        match joins {
-            Some(g) => {
-                if !groups[g].0.contains(&i) {
-                    groups[g].0.push(i);
-                }
-                groups[g].1.extend(writes);
+        let g = match joins {
+            Some(g) => g,
+            None => {
+                groups.push(Unit::new(vec![], vec![], false));
+                groups.len() - 1
             }
-            None => groups.push((vec![i], writes)),
+        };
+        let u = &mut groups[g];
+        if !u.members.contains(&i) {
+            u.members.push(i);
         }
+        for w in &writes {
+            if let Write::Cells(b) = w {
+                u.own.push((i, b.clone()));
+            }
+        }
+        u.writes.extend(writes);
     }
-    // (pendings, the write as logged, the write to prepare again if it is stale)
-    let mut units: Vec<(Vec<usize>, Write, Option<Write>)> = Vec::new();
-    for (members, writes) in groups {
-        let table = &batch[members[0]].table;
-        for (w, source) in fg_partitions::prepare(tables, table, writes).await? {
-            units.push((members.clone(), w, source));
+    // (its unit, the write as logged, the write to prepare again if it is stale)
+    let mut logged: Vec<(usize, Write, Option<Write>)> = Vec::new();
+    for (g, u) in groups.iter_mut().enumerate() {
+        let table = batch[u.members[0]].table.clone();
+        for (w, source) in
+            fg_partitions::prepare(tables, &table, std::mem::take(&mut u.writes)).await?
+        {
+            logged.push((g, w, source));
         }
     }
     *seq = (*seq).max(fg_catalog::now_micros() as u64);
     let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
     *seq += 1;
-    let mut writes = Vec::with_capacity(units.len());
-    let mut sources = Vec::with_capacity(units.len());
-    for (members, w, source) in units {
+    let mut writes = Vec::with_capacity(logged.len());
+    let mut sources = Vec::with_capacity(logged.len());
+    for (g, w, source) in logged {
+        let members = &groups[g].members;
         let p = &batch[members[0]];
+        let mut merged: Vec<u64> = members.iter().map(|&m| batch[m].generation).collect();
+        merged.sort_unstable();
+        merged.dedup();
+        merged.retain(|&g| g != p.generation);
         writes.push((
             LogEntry {
                 job: p.job.clone(),
                 generation: p.generation,
+                merged,
                 table: p.table.clone(),
                 kind: String::new(),
                 partitions: p.partitions,
@@ -288,7 +385,7 @@ async fn flush(
             },
             w,
         ));
-        sources.push((members, source));
+        sources.push((g, source));
     }
     let footer = LogFooter {
         format: 1,
@@ -299,7 +396,7 @@ async fn flush(
         entries: vec![],
         built: None,
     };
-    write_log(store, &path, footer, writes).await?;
+    let written = write_log(store, &path, footer, writes).await?;
     let reply = coord
         .call("log", json!({"project": project, "path": path}))
         .await?;
@@ -307,12 +404,26 @@ async fn flush(
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
     let mut again = Vec::new();
-    for (e, (members, source)) in entries.iter().zip(sources) {
-        if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
-            again.push((members, vec![source]));
+    // Units of several leases refused: each lease's cells go again alone, once per unit.
+    let mut split: Vec<usize> = Vec::new();
+    for ((e, (g, source)), entry) in entries.iter().zip(sources).zip(&written.entries) {
+        if e["error"].is_string() && !entry.merged.is_empty() {
+            if !split.contains(&g) {
+                split.push(g);
+            }
             continue;
         }
-        for i in members {
+        if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
+            let u = &groups[g];
+            again.push(Unit {
+                members: u.members.clone(),
+                writes: vec![source],
+                own: u.own.clone(),
+                alone: u.alone,
+            });
+            continue;
+        }
+        for &i in &groups[g].members {
             let p = &mut batch[i];
             if let Some(err) = e["stale"].as_str() {
                 p.result = Err(Error::Storage(format!(
@@ -327,6 +438,14 @@ async fn flush(
             }
         }
     }
+    for g in split {
+        again.retain(|u: &Unit| u.members != groups[g].members);
+        for &m in &groups[g].members {
+            let own = groups[g].own.iter().filter(|(i, _)| *i == m);
+            let writes = own.map(|(_, b)| Write::Cells(b.clone())).collect();
+            again.push(Unit::new(vec![m], writes, true));
+        }
+    }
     Ok(again)
 }
 
@@ -337,6 +456,16 @@ pub(crate) struct JobLog {
     pub partitions: Option<PartitionRange>,
     /// The lease generation of a partition lease; `None`: the job's.
     pub generation: Option<u64>,
+    /// A partition lease's: its end's writes wait for the node's next tick while the node
+    /// runs its next lease.
+    pub end: Option<LeaseEnd>,
+}
+
+pub(crate) struct LeaseEnd {
+    /// The node runs more leases of the job after this one.
+    pub more: Arc<AtomicBool>,
+    /// Told when the lease's run hands over its last writes and waits for a tick.
+    pub waiting: Arc<Notify>,
 }
 
 impl CommitLog for JobLog {
@@ -346,11 +475,19 @@ impl CommitLog for JobLog {
         &self,
         table: &str,
         writes: Vec<Write>,
-        urgent: bool,
+        when: When,
     ) -> BoxFuture<'_, oneshot::Receiver<Result<Option<u64>>>> {
         let (done, rx) = oneshot::channel();
         let bytes = writes.iter().map(Write::bytes).sum();
         let table = table.to_string();
+        let due = match (when, &self.end) {
+            (When::Tick, _) => Due::Tick,
+            (When::Now, _) | (When::End, None) => Due::Now,
+            (When::End, Some(end)) => {
+                end.waiting.notify_one();
+                Due::UnlessDone(end.more.clone())
+            }
+        };
         Box::pin(async move {
             let p = Pending {
                 job: self.job.plan.job_id.clone(),
@@ -360,7 +497,7 @@ impl CommitLog for JobLog {
                 partitions: self.partitions,
                 table,
                 writes,
-                urgent,
+                due,
                 result: Ok(None),
                 done,
                 _held: self.log.hold(bytes).await,
@@ -381,11 +518,14 @@ mod tests {
 
     #[test]
     fn pendings_with_a_stale_write_stay_for_the_next_log() {
-        let again = vec![(vec![1, 3], vec![]), (vec![3], vec![])];
+        let again = vec![
+            Unit::new(vec![1, 3], vec![], false),
+            Unit::new(vec![3], vec![], false),
+        ];
         let (done, kept, again) = carry(vec!["a", "b", "c", "d"], again);
         assert_eq!(done, ["a", "c"]);
         assert_eq!(kept, ["b", "d"]);
-        let members: Vec<Vec<usize>> = again.into_iter().map(|(m, _)| m).collect();
+        let members: Vec<Vec<usize>> = again.into_iter().map(|u| u.members).collect();
         assert_eq!(members, [vec![0, 1], vec![1]]);
     }
 

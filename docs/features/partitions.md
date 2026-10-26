@@ -76,9 +76,18 @@ side).
   written on ticks `FG_COMMIT_INTERVAL_MS` apart, at a phase taken from the node's name (so
   nodes started together do not build logs at the same moment), or at 64 MB, in one PUT,
   or within 20 ms when a sink flushes (a stage ends, a reader needs the rows).
+- A partition lease's end is no flush: its last writes go in the node's next tick log,
+  while the node runs its next lease. The log goes within 20 ms instead when the
+  coordinator has no next lease for the node (none left, or "wait"), or when three of the
+  node's leases ended since its last log. The node reports the lease done (`chunk_done`)
+  once that log is built, so the coordinator never counts a lease done whose rows are not
+  in Lance.
 - Writes of one job, lease generation and table that follow each other in a log are
   prepared together: one entry and one manifest commit per table and log, or one per
-  column for cells of several columns.
+  column for cells of several columns. Cells of the job's other leases on the node join
+  them: the entry lists those generations too (`merged`), so a lease ending and the next
+  one write one column file per fragment and log, where two would be stale against each
+  other.
 - Commits waiting for their log hold their bytes of the node's buffer budget, and at most
   two logs' worth (128 MB) wait: when the coordinator builds logs slower than the node
   writes them, the stages writing wait (one commit larger than that goes alone).
@@ -92,7 +101,9 @@ side).
   file per fragment touched (`docs/features/tables.md`); the commit of a column's first
   cells also adds the column.
   The entry (`prepared`) carries the Lance transaction naming those files, no rows, and the
-  coordinator commits it as a manifest commit. Every other write carries its rows as Arrow
+  coordinator commits it as a manifest commit. Cells of rows the table does not hold yet
+  (rows written earlier in the same log) follow it as an entry of their own carrying them
+  as rows, which the coordinator writes once it built those rows. Every other write carries its rows as Arrow
   IPC and is applied by the coordinator: upserts, deletes, views, the first rows of a
   table, rows adding a column, cells widening a column's type, and appends of up to 4 MB
   to op caches and `fg.*` tables (cache entries, system records). A log then costs its
@@ -172,7 +183,10 @@ once their log is built into Lance.
 
 An entry is refused when its job is no longer running (except the ended job's own system
 records), or when its generation is neither the job's lease generation nor that of a
-partition lease still running. Refused entries are
+partition lease still running. An entry holding several leases' cells is applied only if
+every generation it lists passes; refused, it goes again in the node's next log as one
+entry per lease, never merged again, so a lease handed off does not take a fresh lease's
+cells with it. Refused entries are
 never applied, so no row computed after a lease moved appears in any version.
 
 ## Rebuilding the catalog

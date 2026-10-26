@@ -793,28 +793,38 @@ range of 2–3 runs:
 
 `benches/commit_logs.py N`: a 1→1 op over N rows at 30 ms per row on 3 local node
 runtimes (default 10 s commit interval, debug builds), with the store on moto S3 behind a
-counting proxy per node (acceptance check C-SCALE-004/005). The first two rows are 6000
-rows before the script existed; the others `benches/commit_logs.py 3600`, about 60 s of
-work, load 1–8:
+counting proxy per node and one for the coordinator (acceptance check C-SCALE-004/005).
+The first two rows are 6000 rows before the script existed; the others
+`benches/commit_logs.py 3600`, about 60 s of work, load 1–8:
 
-| | Logs per node | Non-blob PUTs/s per node |
-| --- | --- | --- |
-| Sinks on their own 10 s timers, the log 10 s after its first commit | 8 in 66 s, in pairs every ~16 s | 0.67–0.75 |
-| Writes go to the log at once; one tick per node; one entry per lease and table | 10–11 in 65 s (6 ticks, the rest at lease ends) | 0.57–0.69 |
-| The same, at `c0846b9`, 2 runs | 12–17 in 57–71 s (6 ticks, 4 lease ends, 2–6 stale cells sent again at once) | 0.59–0.94 |
-| Stale cells go in the node's next log | 9–11 in 56–57 s | 0.64–0.75 |
+| | Logs per node | Non-blob PUTs/s per node | Coordinator PUTs/s |
+| --- | --- | --- | --- |
+| Sinks on their own 10 s timers, the log 10 s after its first commit | 8 in 66 s, in pairs every ~16 s | 0.67–0.75 | not counted |
+| Writes go to the log at once; one tick per node; one entry per lease and table | 10–11 in 65 s (6 ticks, the rest at lease ends) | 0.57–0.69 | not counted |
+| The same, at `c0846b9`, 2 runs | 12–17 in 57–71 s (6 ticks, 4 lease ends, 2–6 stale cells sent again at once) | 0.59–0.94 | not counted |
+| Stale cells go in the node's next log, 2 runs | 9–11 in 56–57 s | 0.57–0.75 | 3.07 (one run) |
+| Cache entries and `fg.calls` ride in the log as rows | 8–11 in 52 s | 0.40–0.46 (two nodes still PUT a cache index) | 4.26 |
+| The coordinator keeps the op cache's key index | 10–11 in 56 s | 0.36–0.39 | 4.45 |
+| Lease ends go in the next tick's log; a node's leases share one cells entry, 2 runs | 6–7 in 49–50 s | 0.24–0.28 | 3.08–3.27 |
 
-- Each log costs one PUT for itself and one data file per table it writes (here the
-  table's cells, the op's cache entries and `fg.calls`): about 0.4 PUTs/s per node at one
-  log per 10 s, before the logs that end partition leases.
+- Each log costs one PUT for itself and one data file per fragment its project tables'
+  writes touch (here one: the table's cells). Cache entries and `fg.calls` records ride in
+  the log as rows, and the coordinator writes their files (ruling N-06 lets it write its
+  own system tables, not project table bytes). The coordinator also writes every
+  manifest commit (a `_transactions` and a `_versions` PUT each) and the sealed log.
 - Cells of one fragment written by two nodes still conflict: the later one is prepared
   again in the node's next log. Ticks at a phase of each node's own do not keep that
   rare: at `c0846b9` each node had 2–6 stale cell writes in 60 s, most at lease ends,
   which come at the same moments on every node (each node runs 4 equal leases).
-- The logs above 6 are the 4 that end each node's partition leases (`LEASES_PER_NODE`),
-  so a 60 s job is the worst case. At about 3.5 PUTs per log, 6 logs per 60 s would still
-  be about 0.35 PUTs/s per node; 0.2 needs at most 2 PUTs per log.
-- At 100 machines this projects to about 64–75 non-blob PUTs/s, not measured.
+- A partition lease's end goes in the node's next tick log; the node writes one at once
+  only when the coordinator has no next lease for it. Over 50 s that is 5 ticks and one
+  last log, sometimes one more when stale cells of another node's commit go again at once.
+- At 2 PUTs per log and one log per 10 s, 0.2 PUTs/s per node is the floor of this
+  design; the measured 0.24–0.28 include the last log of a 50 s job. A table of many
+  fragments costs one cell file per fragment a log touches: a lease's rows spread over
+  every fragment, so there a log costs more than 2 PUTs (not measured).
+- At 100 machines this projects to about 24–28 non-blob PUTs/s from nodes and, from the
+  coordinator at about one PUT/s per node, about 100 PUTs/s; neither is measured.
 
 ## Code bundle per job
 

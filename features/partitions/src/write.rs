@@ -374,20 +374,28 @@ pub async fn prepare(
     let system = table.starts_with("cache:") || table.starts_with("fg.");
     let mut out = Vec::new();
     for w in group(writes)? {
-        let prepared = match &w {
-            Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => None,
-            Write::Append(b) => {
+        let (prepared, rest) = match &w {
+            Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => (None, None),
+            Write::Append(b) => (
                 tables
                     .prepare_append(table, std::slice::from_ref(b))
-                    .await?
-            }
-            Write::Cells(b) => tables.prepare_cells(table, b).await?,
-            _ => None,
+                    .await?,
+                None,
+            ),
+            Write::Cells(b) => match tables.prepare_cells(table, b).await? {
+                Some((p, rest)) => (Some(p), rest),
+                None => (None, None),
+            },
+            _ => (None, None),
         };
-        out.push(match prepared {
-            Some(p) => (Write::Prepared(Box::new(p)), Some(w)),
-            None => (w, None),
-        });
+        match prepared {
+            Some(p) => out.push((Write::Prepared(Box::new(p)), Some(w))),
+            None => out.push((w, None)),
+        }
+        // Cells of rows the log writes too: the coordinator joins them once it built those.
+        if let Some(rest) = rest {
+            out.push((Write::Cells(rest), None));
+        }
     }
     Ok(out)
 }

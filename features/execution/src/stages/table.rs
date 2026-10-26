@@ -572,11 +572,11 @@ impl TableStage {
         }
         // The rows' sink hands the cache entries of their cells to the same log first.
         if ctx.has_sink(&this.table) {
-            ctx.sink(&this.table).flush().await?;
+            ctx.sink(&this.table).finish().await?;
         }
         for c in &this.columns {
             if ctx.has_sink(&format!("cache:{}", c.op.name)) {
-                ctx.sink(&format!("cache:{}", c.op.name)).flush().await?;
+                ctx.sink(&format!("cache:{}", c.op.name)).finish().await?;
             }
         }
         for c in &this.columns {

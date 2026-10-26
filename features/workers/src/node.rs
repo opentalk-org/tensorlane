@@ -27,7 +27,7 @@ use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-use crate::commit_log::{JobLog, NodeLog};
+use crate::commit_log::{JobLog, LeaseEnd, NodeLog};
 use crate::launch::{
     Launch, Mode, cgroup_wrapper, docker_create, docker_image, k3s_pod, oom_score_wrapper,
 };
@@ -858,7 +858,8 @@ impl NodeHost {
         });
         let runtime = |partitions: Option<PartitionRange>,
                        lease: Option<u64>,
-                       split: Option<SplitSide>| NodeRuntime {
+                       split: Option<SplitSide>,
+                       end: Option<LeaseEnd>| NodeRuntime {
             tables: pn.tables.clone(),
             sql: pn.sql.clone(),
             workers: Arc::new(JobPool::new(self.clone(), job.clone())),
@@ -870,6 +871,7 @@ impl NodeHost {
                 job: job.clone(),
                 partitions,
                 generation: lease,
+                end,
             })),
             split,
         };
@@ -879,7 +881,13 @@ impl NodeHost {
             }
             // A split job's leases run its per-row part and push its rows to the home node.
             let part = plan.producer_part().unwrap_or_else(|| plan.clone());
-            // Partition leases, one at a time, until the coordinator has none left for us.
+            // Partition leases until the coordinator has none left for us. A lease's last
+            // writes wait for the node's next tick while the next lease runs; the log goes
+            // at once when the coordinator has no next lease for this node, or when three
+            // leases ended within one interval.
+            let more = Arc::new(AtomicBool::new(true));
+            let mut ending: std::collections::VecDeque<AbortOnDrop<Result<()>>> =
+                Default::default();
             loop {
                 let next = self
                     .coord
@@ -888,13 +896,17 @@ impl NodeHost {
                         json!({"project": project, "job": job_id, "node": self.id}),
                     )
                     .await?;
-                if next.is_null() || job.cancelled.load(Ordering::SeqCst) {
-                    break;
-                }
-                if next["wait"].as_bool() == Some(true) {
+                let over = next.is_null() || job.cancelled.load(Ordering::SeqCst);
+                let wait = next["wait"].as_bool() == Some(true);
+                if over || wait {
+                    end_now(&more, &pn.log, &mut ending).await?;
+                    if over {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
+                more.store(true, Ordering::SeqCst);
                 let range: PartitionRange =
                     serde_json::from_value(next["range"].clone()).map_err(Error::protocol)?;
                 let lease = next["generation"].as_u64().unwrap_or(0);
@@ -913,31 +925,48 @@ impl NodeHost {
                 let side = outlet
                     .clone()
                     .map(|o| SplitSide::Lease(o as Arc<dyn Outlet>));
-                let mut r = runtime(Some(range), Some(lease), side)
-                    .run(run, control.clone())
-                    .await;
-                // Its rows are committed: the home node may count this lease's stream done.
-                if let (Ok(()), Some(o), Some(split)) = (&r, &outlet, &plan.split) {
-                    for t in &split.tables {
-                        if let Err(e) = o.push(t, None).await {
-                            r = Err(e);
-                            break;
+                let waiting = Arc::new(Notify::new());
+                let end = LeaseEnd {
+                    more: more.clone(),
+                    waiting: waiting.clone(),
+                };
+                let rt = runtime(Some(range), Some(lease), side, Some(end));
+                let (coord, control) = (self.coord.clone(), control.clone());
+                let split_tables = plan.split.as_ref().map(|s| s.tables.clone());
+                let (project, job_id) = (project.clone(), job_id.clone());
+                let mut task = AbortOnDrop(tokio::spawn(async move {
+                    let mut r = rt.run(run, control).await;
+                    // Its rows are committed: the home node may count this lease's stream done.
+                    if let (Ok(()), Some(o), Some(tables)) = (&r, &outlet, &split_tables) {
+                        for t in tables {
+                            if let Err(e) = o.push(t, None).await {
+                                r = Err(e);
+                                break;
+                            }
                         }
                     }
+                    let (status, error) = outcome(&r);
+                    coord
+                        .call(
+                            "chunk_done",
+                            json!({
+                                "project": project,
+                                "job": job_id,
+                                "generation": lease,
+                                "status": status,
+                                "error": error,
+                            }),
+                        )
+                        .await?;
+                    Ok(())
+                }));
+                tokio::select! {
+                    r = &mut task.0 => r.map_err(|e| Error::Worker(format!("a partition lease panicked: {e}")))??,
+                    () = waiting.notified() => ending.push_back(task),
                 }
-                let (status, error) = outcome(&r);
-                self.coord
-                    .call(
-                        "chunk_done",
-                        json!({
-                            "project": project,
-                            "job": job_id,
-                            "generation": lease,
-                            "status": status,
-                            "error": error,
-                        }),
-                    )
-                    .await?;
+                if ending.len() > 2 {
+                    end_now(&more, &pn.log, &mut ending).await?;
+                }
             }
             Ok(())
         };
@@ -946,7 +975,7 @@ impl NodeHost {
                 return Ok::<_, Error>(());
             }
             let side = job.inbox.clone().map(SplitSide::Home);
-            let r = runtime(None, None, side)
+            let r = runtime(None, None, side, None)
                 .run(plan.clone(), control.clone())
                 .await;
             flush.send().await;
@@ -2666,6 +2695,20 @@ impl Outlet for PushOutlet {
 }
 
 /// How a run ended, as the coordinator records it.
+/// Write the node's log now with the ends of the leases waiting for a tick, and wait for them.
+async fn end_now(
+    more: &AtomicBool,
+    log: &NodeLog,
+    ending: &mut std::collections::VecDeque<AbortOnDrop<Result<()>>>,
+) -> Result<()> {
+    more.store(false, Ordering::SeqCst);
+    log.flush().await;
+    while let Some(end) = ending.pop_front() {
+        end.join().await?;
+    }
+    Ok(())
+}
+
 fn outcome(r: &Result<()>) -> (&'static str, Option<String>) {
     match r {
         Ok(()) => ("succeeded", None),
@@ -2721,11 +2764,19 @@ impl ProgressReports {
     }
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+impl AbortOnDrop<Result<()>> {
+    async fn join(mut self) -> Result<()> {
+        (&mut self.0)
+            .await
+            .map_err(|e| Error::Worker(format!("a partition lease panicked: {e}")))?
     }
 }
 

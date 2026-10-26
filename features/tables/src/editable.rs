@@ -200,7 +200,7 @@ impl Tables {
                 let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
                     .map_err(Error::storage)?;
                 match self.prepare_cells(table, &batch).await? {
-                    Some(p) => edit.prepared.push(p),
+                    Some((p, _)) => edit.prepared.push(p),
                     None => edit.unprepared = Some(Unprepared::Cells(batch)),
                 }
                 edit.rows = 1;
