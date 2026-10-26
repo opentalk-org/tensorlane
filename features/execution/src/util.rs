@@ -9,6 +9,7 @@ use arrow::array::{
 use arrow::compute::{cast, take};
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_core::{Error, Result};
+use futures::{Stream, TryStreamExt};
 
 /// Columns that are not user data in a stage batch: system (`_x`), internal (`__fg_x`) and
 /// unnamed computed columns (`~node`).
@@ -188,6 +189,28 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Delete the `_id`s of each batch, up to 1000 to a predicate, before reading the next.
+pub async fn delete_ids<F, Fut>(
+    mut batches: impl Stream<Item = Result<RecordBatch>> + Unpin,
+    mut delete: F,
+) -> Result<()>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    while let Some(b) = batches.try_next().await? {
+        let ids: Vec<String> = strings(&b, "_id")
+            .into_iter()
+            .flatten()
+            .map(|s| quote(&s))
+            .collect();
+        for chunk in ids.chunks(1000) {
+            delete(format!("_id IN ({})", chunk.join(","))).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Bring batches with different user columns to one schema: the union of their columns,
 /// each with the first non-null type (missing columns are null).
 pub fn unify(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
@@ -254,5 +277,34 @@ pub fn u32s(batch: &RecordBatch, name: &str) -> Vec<Option<u32>> {
                 .map(|i| (!p.is_null(i)).then(|| p.value(i)))
                 .collect()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use futures::StreamExt;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn ids_are_deleted_before_the_next_batch_is_read() {
+        let deleted = Mutex::new(Vec::<String>::new());
+        let batches = futures::stream::iter(0..3).map(|i: usize| {
+            if deleted.lock().unwrap().len() != 2 * i {
+                return Err(Error::Storage(format!("batch {i} read before deletes")));
+            }
+            let ids = str_array(vec![Some(format!("a{i}")), Some(format!("b{i}"))]);
+            Ok(RecordBatch::try_from_iter([("_id", ids)]).unwrap())
+        });
+        delete_ids(batches, |p| {
+            let n = p.matches(',').count() + 1;
+            deleted.lock().unwrap().extend((0..n).map(|_| p.clone()));
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(deleted.lock().unwrap()[0], "_id IN ('a0','b0')");
     }
 }

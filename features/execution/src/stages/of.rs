@@ -14,7 +14,7 @@ use futures::TryStreamExt;
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
-use crate::util::{is_user_column, positions, quote, strings};
+use crate::util::{delete_ids, is_user_column, positions, quote, strings};
 
 pub struct OfStage {
     base: String,
@@ -119,25 +119,13 @@ impl OfStage {
                 self.base,
                 quote(&self.type_name)
             );
-            let gone: Vec<RecordBatch> = ctx
+            let gone = ctx
                 .sql
                 .query(&sql, &Params::None, &Snapshot::default())
                 .await?
-                .try_collect()
-                .await
-                .map_err(Error::sql)?;
-            for b in gone {
-                let ids: Vec<String> = strings(&b, "_id")
-                    .into_iter()
-                    .flatten()
-                    .map(|s| quote(&s))
-                    .collect();
-                for chunk in ids.chunks(1000) {
-                    ctx.sink(&self.table)
-                        .write(Write::Delete(format!("_id IN ({})", chunk.join(","))))
-                        .await?;
-                }
-            }
+                .map_err(Error::sql);
+            let sink = ctx.sink(&self.table);
+            delete_ids(gone, |p| sink.write(Write::Delete(p))).await?;
             ctx.sink(&self.table).flush().await?;
         }
         Ok(())

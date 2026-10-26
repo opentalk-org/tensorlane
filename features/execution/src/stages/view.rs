@@ -26,8 +26,8 @@ use fg_sql::{
 };
 use fg_system::ErrorEvent;
 use fg_tables::{
-    HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, diff_versions, internal_recipe_column,
-    key_array, pos_array, with_system_columns,
+    DIFF_ROWS, Diff, HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, diff_versions,
+    internal_recipe_column, key_array, pos_array, with_system_columns,
 };
 use futures::{StreamExt, TryStreamExt};
 
@@ -654,8 +654,10 @@ impl ViewStage {
         sink.flush().await?;
         let changed = match (before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
-                let d = diff_versions(&old, &new, hash_row_values).await?;
-                Some(d.ids().cloned().collect::<HashSet<String>>())
+                match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
+                    Diff::Rows(d) => Some(d.ids().cloned().collect::<HashSet<String>>()),
+                    Diff::TooLarge => None,
+                }
             }
             _ => None,
         };
@@ -782,10 +784,11 @@ impl ViewStage {
             else {
                 return Ok(None);
             };
-            let diff = diff_versions(&old, &new, hash_row_values).await?;
-            if diff.is_empty() {
-                continue;
-            }
+            let diff = match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
+                Diff::Rows(d) if d.is_empty() => continue,
+                Diff::Rows(d) => d,
+                Diff::TooLarge => return Ok(None),
+            };
             let ids: Vec<String> = diff.ids().cloned().collect();
             let mut snap = new_snap.clone();
             snap.only.insert(t.clone(), ids.clone());

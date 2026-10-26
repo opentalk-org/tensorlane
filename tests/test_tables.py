@@ -1,6 +1,7 @@
 """Tables: ids, order, versions, editing, yields (design section 3.3, 8)."""
 
 import dataclasses
+import json
 import pathlib
 from collections.abc import Iterator
 
@@ -261,6 +262,13 @@ def test_reading_contract(p):
     assert tbl.schema.field("_pos").type == pa.list_(pa.int64())
     cursor = tbl.schema.field("_cursor").type.value_type
     assert [cursor.field(n).type for n in ("version", "pass", "offset")] == [pa.int64()] * 3
+    contract = json.loads((store / "_fieldgraph.json").read_text())
+    assert contract["contract"] == 3
+    described = contract["system_columns"]
+    assert described["_pos"] == "list<int64>"
+    assert described["_cursor"] == (
+        "list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>"
+    )
     t.append([{"id": "b", "x": 5}])
     assert lance.dataset(str(store / "tables" / "t.lance"), version=j.id).count_rows() == 1
 

@@ -9,8 +9,8 @@ themselves (direct call, shared-memory arena, Unix socket, TCP with TLS) are des
 `FG_LOG=fgp=trace` logs one line per FGP message, sent or received, to stderr. Combine it
 with other directives as usual: `FG_LOG=warn,fgp=trace`.
 
-- Set it on `fg server` and `fg node`. A node starts its workers with a cleared
-  environment, so workers do not trace; the node logs both directions of every worker
+- Set it on `fg server` and `fg node`. A node starts its workers without its own `FG_*`
+  variables, so workers do not trace; the node logs both directions of every worker
   connection.
 - Test mode (`fg.project(store=...)`) calls its workers inside the client process and
   opens no FGP connection, so it logs nothing.
@@ -36,5 +36,7 @@ TRACE fgp: conn=7 recv Hello transport=unix seq=- frame=279 body=none body_bytes
 or `unset`. Other messages show no field values, because requests can carry secrets
 (`fg secret set`) and bodies carry rows.
 
-Python workers send `ops=[]` and zero resources in their `Hello`: the node learns which
-ops a worker serves from the worker definition and tells it with `Assign`.
+A Python worker the node starts sends its definition's ops and resources in its `Hello`;
+a worker with no ops listed (the `default` worker above) or started by hand with
+`fg worker` sends `ops=[]` and zero resources. The node tells each worker its work with
+`Assign`.

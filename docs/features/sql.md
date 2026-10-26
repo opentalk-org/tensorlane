@@ -108,7 +108,9 @@ A view or `p.sql` names an external table by kind:
 ## `fg sql`
 
 `fg sql "<query>"` reads the project named by `FG_PROJECT`. Its store is `FG_STORE` (default
-`~/.fieldgraph/<project>`). `FG_SQL_FORMAT` picks the output:
+`~/.fieldgraph/<project>`). With `FG_CLUSTER` set, it asks that cluster's coordinator for a
+node runtime of the project and runs the query there, as `p.sql` does (`FG_CA` and
+`FG_TOKEN` as for a client). `FG_SQL_FORMAT` picks the output:
 
 - `table` (the default)
 - `csv` (with a header)

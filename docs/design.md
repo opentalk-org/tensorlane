@@ -594,7 +594,8 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   another node if needed). It restores from the last committed `resume=` value and catches
   up through the committed log. The client resends its kept calls in order: the ones the
   log holds are hits, the rest run, and their Futures resolve from the new run.
-  The user sees latency, not an error.
+  The user sees latency, not an error, unless the actor restarts more than 8 times in a
+  row without answering or stays unreachable for 180 s: then its unanswered Futures fail.
 - A method that raises restarts nothing: the Future re-raises the exception, the row is
   logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
   `retries=` is the attempts per call: an attempt ends when its process dies or the call
@@ -870,6 +871,17 @@ changes only how v1 is laid out across machines, never what a user sees.
     cache evicts committed blobs; index builds (`_id`, cache keys) sort in 64 MB and spill
     the rest to local disk; blocking IO threads are one per core. Storage of stored outputs is not bounded: it is the
     data you asked to keep.
+  - **Version diffs** (a stored view after its commit or kept up to date from its inputs, a
+    node runtime catching up a live editable table) read the changed fragments in at most
+    4 passes, holding an `_id` and a hash for about 262 144 rows of each version at once.
+    When more than 262 144 rows differ, or the changed fragments hold more than 4 × 262 144
+    rows, the diff stops: the view sends every row downstream as changed or is recomputed,
+    and a job following the table live deletes every row it read and reads the table
+    again, a batch at a time.
+  - **Gone and orphan rows** (rows of a `t.of(T)` table gone from its yields table, 1→N
+    children whose parent is gone) are deleted as their query streams, 1000 `_id`s at a time. Not
+    bounded: the query's `_id NOT IN (SELECT _id …)` builds a DataFusion hash table of
+    one side's `_id`s in memory, without a limit (DataFusion's hash join does not spill).
   - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
     used first. The bound is soft: blobs waiting for their commit (256 MB, plus one blob
     per producer writing when that fills) and the file being handed to a reader are never
@@ -895,7 +907,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Order.** Workers finish out of order; results are committed as they finish, with
     their position stored. Only ordered readers sort, at delivery, through a reorder
     buffer that spills to disk.
-  - **Dynamic batching** (1→1 ops with `batch`): one queue per op per machine; it takes a
+  - **Dynamic batching** (1→1 ops with `batch`): one queue per machine for each op, call
+    arguments and input schema; it takes a
     window of pending rows, sorts by `cost`, and packs up to `max_items` / `max_cost` /
     `max_wait_ms`. A batch that runs out of GPU memory is split in half and retried; a row
     too big on its own runs alone.
@@ -1071,12 +1084,13 @@ frozen and versioned like the API:
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
 - `store/_fieldgraph.json` describes the contract for readers: `contract` (its version,
-  2), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
+  3), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
   above), `internal_columns` (`__fg_*`), `blobs` (`dataset` and its `columns`) and
   `versions`. A change within a contract version is additive; any other change bumps
   `contract`.
 - Everything else under `store` is internal and may change without a contract bump:
-  `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`), `logs/`
+  `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`, and `fg.tracebacks`: each
+  distinct traceback of `fg.errors` once), `logs/`
   (per-machine commit logs), `_running/` and, in test mode, `_catalog.sqlite`.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
   compacted versions.

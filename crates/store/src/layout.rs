@@ -10,7 +10,7 @@ use crate::disk::{BlockCache, BlockWrap, DiskCache};
 use crate::{BlobStore, LanceSession};
 
 /// Version of the reading contract written to `store/_fieldgraph.json`.
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 
 /// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
 const DISK_CACHE: u64 = 64 << 30;
@@ -306,9 +306,9 @@ impl Store {
                             "written": "int64, microseconds since the epoch"}
             },
             "system_columns": {
-                "_id": "utf8", "_pos": "list<uint64>", "_job": "utf8",
+                "_id": "utf8", "_pos": "list<int64>", "_job": "utf8",
                 "_parent": "utf8", "_call": "utf8",
-                "_cursor": "list<struct<param: utf8, table: utf8, version: uint64, pass: uint64, offset: uint64>>"
+                "_cursor": "list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>"
             },
             "internal_columns": "__fg_*",
             "versions": "each commit is a Lance version; job and call ids are Lance tags"
