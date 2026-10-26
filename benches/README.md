@@ -628,6 +628,13 @@ builds running (load 5–6):
 | 6 | 8.4 | 12.3% | 0.10% | 14.6 ms |
 
 - The debug build misses the 5%-of-a-core target at 10 commits/s (C-PERF-006).
+- With cache entries and `fg.calls` records riding in the logs as rows (`8b34682`), the
+  coordinator writes their data files too: 3 nodes, load about 1, 6.40% of a core and
+  6.38 ms per commit at `e7ddd59` (one run), 8.00% / 8.10% and 8.03 / 8.13 ms at
+  `6a80969` (two runs). Each log still costs one commit per table it writes. Logs arrive
+  about one at a time (about 10 a second, about 8 ms each), so a commit grouping several
+  logs' rows would rarely find two to join; it is not built, and neither is a compaction
+  of the op caches and system tables during a job.
 
 Release `fg` (`cargo build --release` with the `lance*` crates at `opt-level = 1`, so that
 one rustc fits this host's memory; Fieldgraph and every other crate at full optimization),
