@@ -300,6 +300,7 @@ impl ProjectHost {
                     finished: Some(*last),
                     git_commit: None,
                     git_dirty_hash: None,
+                    bundle: None,
                     client_host: None,
                     targets: "[]".into(),
                     pinned: false,
@@ -575,6 +576,11 @@ impl ProjectHost {
     /// names it starts (`settle`).
     pub async fn put_blob(&self, path: &Path) -> Result<String> {
         self.store.blobs().put_file_later(path).await
+    }
+
+    /// `put_blob` for bytes in memory.
+    pub async fn put_blob_bytes(&self, bytes: Vec<u8>) -> Result<String> {
+        self.store.blobs().put_bytes_later(bytes).await
     }
 
     /// A local path holding a blob.

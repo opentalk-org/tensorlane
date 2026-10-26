@@ -268,7 +268,9 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   branches would rebuild.
 - **Seed a new worktree's `target/` with hard links to a built one** before its first build:
   `cp -al <built worktree>/target <new>/target && find <new>/target -name '.cargo-*lock'
-  -delete && rm -rf <new>/target/debug/incremental` (1–2 s, no extra disk). The lock files
+  -delete && rm -rf <new>/target/debug/incremental <new>/target/debug/.fingerprint/fg[-_]*`
+  (1–2 s, no extra disk). Without the last part, cargo trusts the seed's newer timestamps and
+  keeps old builds of workspace crates whose sources the worktree already changed. The lock files
   and incremental state must not stay linked: a lock is held per file, so linked locks make
   every worktree wait on every other's build. The new worktree then compiles only
   the workspace crates and relinks `libfg_deps_dylib.so` into a new file, leaving the

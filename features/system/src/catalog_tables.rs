@@ -90,6 +90,7 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("finished", ts(), true),
                 Field::new("git_commit", DataType::Utf8, true),
                 Field::new("git_dirty_hash", DataType::Utf8, true),
+                Field::new("bundle", DataType::Utf8, true),
                 Field::new("client_host", DataType::Utf8, true),
                 Field::new(
                     "targets",
@@ -118,6 +119,7 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     times(jobs.iter().map(|j| j.finished).collect()),
                     strings(jobs.iter().map(|j| j.git_commit.clone()).collect()),
                     strings(jobs.iter().map(|j| j.git_dirty_hash.clone()).collect()),
+                    strings(jobs.iter().map(|j| j.bundle.clone()).collect()),
                     strings(jobs.iter().map(|j| j.client_host.clone()).collect()),
                     string_list(jobs.iter().map(|j| json_strings(&j.targets)).collect()),
                     Arc::new(BooleanArray::from(

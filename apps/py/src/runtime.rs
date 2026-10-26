@@ -395,6 +395,12 @@ impl Runtime {
         })
     }
 
+    /// Store bytes as a blob; returns its hash.
+    fn put_blob_bytes(&self, py: Python<'_>, data: &[u8]) -> PyResult<String> {
+        let (h, data) = (self.host.clone(), data.to_vec());
+        block(py, &self.rt, async move { h.put_blob_bytes(data).await })
+    }
+
     /// A local path holding a blob.
     fn blob_path(&self, py: Python<'_>, hash: String) -> PyResult<String> {
         let h = self.host.clone();

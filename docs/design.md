@@ -53,7 +53,7 @@ with them, not with new features.
 | --- | --- | --- |
 | Store metrics | generator `yield`, `t.of(T)` | Yields are rows; `of` selects one type with its fields as columns |
 | Store checkpoints | `yield` a value with `Path`s, `p.get` | Files upload before the yield commits; `p.get` downloads |
-| History: job, checkpoint, step, config, code, data | `fg.jobs` (incl. `inputs`), `fg.calls`, `fg.ops`, `_job`, `_call`, `_cursor`, `FOR VERSION AS OF`, `job.pin` | Code hash, args, env, git commit; versions read by every job; read positions per yield |
+| History: job, checkpoint, step, config, code, data | `fg.jobs` (incl. `inputs`, `bundle`), `fg.calls`, `fg.ops`, `_job`, `_call`, `_cursor`, `FOR VERSION AS OF`, `job.pin`, `p.get` | Code hash, args, env, git commit; every job's exact source as a blob, uncommitted edits included (section 6); versions read by every job; read positions per yield |
 | Serve data with SQL | `p.view`, `p.sql`, `fg sql`, `Result` | Any SQL (DataFusion) over committed data, including time travel |
 | Open data | none (storage format) | Tables are Lance datasets with a published reading contract (section 8) |
 | Smart cache | automatic; `store=`, `refresh=` | Per-cell keys; op versions come from the code each op reaches and the packages it imports (section 4) |
@@ -796,10 +796,14 @@ Messages and semantics are identical on all of them. v1 has three:
 | Same machine | Shared-memory arena of Arrow buffers; queues pass handles. Fallback: Unix socket |
 | Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU are not implemented) |
 
-**Code moves as a blob.** The client packs the project's own code (`uv build`) into a
-content-addressed bundle; workers fetch it by hash like any blob, so the same code runs in
-every deployment mode. In test mode and on the client's own machine, workers import from
-the working directory.
+**Code moves as a blob.** At every `p.run`, the client packs the project's Python source,
+`pyproject.toml` and `uv.lock` files, uncommitted edits included, into a tar archive with
+fixed metadata: a content-addressed bundle. `fg.jobs.bundle` holds its hash, in test mode
+too, so an unchanged tree adds nothing to the store, and `fg gc` never erases a bundle a
+job names. Workers on other machines fetch it by hash like any blob, so the same code runs
+in every deployment mode. In test mode and on the client's own machine, workers import
+from the working directory. A job's code comes back with
+`tarfile.open(p.get(<fg.jobs.bundle>))`.
 
 **Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
 its local disk cache, then the peer that announced it, then the object store. A worker on

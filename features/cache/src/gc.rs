@@ -4,8 +4,8 @@
 //! window. GC keeps the latest version of every table, the versions kept jobs read or wrote
 //! (their Lance tags), and the input versions that kept versions of reference views name.
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
-//! cache entries and blobs nothing kept refers to. Job, call, error and log records are
-//! never removed; reading a removed version is `VersionGone`.
+//! cache entries and blobs nothing kept refers to. Job, call, error and log records, and
+//! the code bundles of jobs, are never removed; reading a removed version is `VersionGone`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -388,7 +388,8 @@ async fn prune_cache(
     Ok(removed)
 }
 
-/// Erase blobs older than `cutoff` that no kept version and no call result refers to.
+/// Erase blobs older than `cutoff` that no kept version, no call result and no job's code
+/// bundle refers to.
 /// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
 /// so memory stays bounded however many blobs there are; one merge finds the difference.
 async fn prune_blobs(
@@ -428,6 +429,11 @@ async fn prune_blobs(
             }
         }
         if let Some(k) = Key::from_hex(&h) {
+            referenced.push(k)?;
+        }
+    }
+    for job in catalog.jobs().await? {
+        if let Some(k) = job.bundle.as_deref().and_then(Key::from_hex) {
             referenced.push(k)?;
         }
     }
