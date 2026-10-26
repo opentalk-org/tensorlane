@@ -231,7 +231,14 @@ uv run --project python ruff check . && uv run --project python ruff format --ch
 ```
 
 - Unit tests sit in the file they test (`#[cfg(test)] mod tests`). Feature integration
-  tests go in `features/<name>/tests/`. End-to-end behavior goes in `tests/`.
+  tests go in `features/<name>/tests/<name>.rs`, one file per feature; more of them are
+  modules of that file (`tests/<name>/<part>.rs`). End-to-end behavior goes in `tests/`.
+- Cargo links one debug binary per test target (up to 350 MB), so test targets are few:
+  one per crate with unit tests, plus one per feature integration file. A crate without
+  unit tests sets `test = false` on its lib or bin. Every lib sets `doctest = false`: doc
+  comments hold no Rust doctests (examples go in ```` ```text ```` fences or in tests).
+  There is no workspace-wide test crate: unit tests reach `pub(crate)` items that it
+  cannot see.
 - Add a test to the existing file for the code you change; create a file only for a new
   feature.
 - Acceptance tests run in test mode (`fg.project(store=<tmp dir>)`), the same semantics as
