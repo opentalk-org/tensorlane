@@ -687,12 +687,27 @@ debug (`coordinator_cpu.py 3 8 7`, load about 1; one run each; before is `b4ebe3
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Before, CPU per commit | 8.00 ms | 8.85 ms | 9.88 ms | 10.26 ms | 11.63 ms | 12.91 ms | 13.29 ms |
 | After, CPU per commit | 7.25 ms | 8.59 ms | 7.75 ms | 7.97 ms | 7.97 ms | 8.86 ms | 8.75 ms |
+| `8fade07`, rerun (load about 1) | 6.84 ms | 7.47 ms | 6.88 ms | 7.22 ms | 7.34 ms | 8.50 ms | 7.72 ms |
+| Stepping to the latest version, run 1 (load 1–2) | 6.00 ms | 7.44 ms | 6.79 ms | 6.54 ms | 6.75 ms | 7.47 ms | 6.71 ms |
+| Stepping to the latest version, run 2 (load 3–5) | 6.71 ms | 8.85 ms | 7.75 ms | 7.09 ms | 7.09 ms | 8.61 ms | 6.87 ms |
 
-- About 3 µs more per earlier commit after (11 µs before, debug). With timing spans, the
-  op cache and `fg.calls` appends still grow from about 2.5 to 3.1 ms per log over 440
-  logs while their fragment counts stay at 65 or fewer, and opening a dataset from 0.5 to
-  0.85 ms. What grows is not traced; the project table, which nothing compacts during a
-  job, gains a cell file per fragment its commits touch.
+- About 3 µs more per earlier commit at `efc1a34` (11 µs before, debug); the least-squares
+  slope of the `8fade07` rerun is 2.3 µs.
+- What grew: `Tables::latest` opened a table in a local directory by listing every
+  manifest in its `_versions` (Lance reads the whole directory to find the newest), and
+  each op cache, `fg.*` table and project table gains a version per log. A scratch test
+  (one process, debug, not in `benches/`) measured an open at 150 µs with 10 versions and
+  480 µs with 1 000.
+- A table opened before now steps from the version it had: one probe for the next
+  manifest, and a manifest read per version since. `fg gc` changes the store's `_gc`
+  file before it removes versions; a process that sees it changed lists the versions
+  again. The same scratch test: 15–30 µs per open from 10 to 1 000 versions, and an
+  append 0.65–0.8 ms instead of 1.2–1.5 ms.
+- Slopes after: 1.0 and −0.3 µs per earlier commit, inside the noise of one 8 s window
+  (about ±0.8 ms). Means: 7.42 ms before, 6.81 and 7.57 ms after (run 2 under load 3–5).
+- A project table's computed cells replace the column's file in each fragment they touch
+  (Lance `DataReplacement`), so its manifest does not grow with commits; the files they
+  replace stay in the store until `fg gc`.
 - Projection, an extrapolation of the debug line, not a measurement: from 7.5 ms per
   commit, 50% of a core at 10 commits/s after about 13 000 commits (22 min), one core
   after about 29 000 (48 min); before, about 3 800 (6 min) and 8 400 (14 min). The first

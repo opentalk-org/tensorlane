@@ -29,6 +29,10 @@ use crate::columns::ROWADDR_COLUMN;
 use crate::columns::null_column;
 use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
 
+/// Versions `Tables::latest` steps through before it lists them instead.
+const STEPS: usize = 8;
+/// A local store's file that changes before GC removes versions (`Tables::removing_versions`).
+const GC_MARKER: &str = "_gc";
 /// Name of the scalar index over `_id`.
 pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
@@ -54,6 +58,9 @@ pub struct Tables {
     store: Store,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
+    /// The latest version of each table opened so far, with the GC marker read before it
+    /// was found (`latest`).
+    opened: Mutex<HashMap<String, (Dataset, String)>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -66,6 +73,7 @@ impl Tables {
             store,
             locks: Mutex::new(HashMap::new()),
             changes: Default::default(),
+            opened: Mutex::default(),
         }
     }
 
@@ -131,7 +139,54 @@ impl Tables {
     }
 
     /// The latest version, or `None` if the table has never been written.
+    /// The latest version of `table`. In a local directory finding it lists every version,
+    /// so a table opened before steps from the version it had then: one probe for a newer
+    /// manifest, and one manifest read per version committed since. Versions above it are
+    /// contiguous unless GC removed some since, which changes the store's GC marker first
+    /// (`removing_versions`); then the versions are listed.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
+        let Some(dir) = self.store.local_dir() else {
+            return self.open_latest(table).await;
+        };
+        let opened = self.opened.lock().unwrap().get(table).cloned();
+        if let Some((ds, marker)) = opened
+            && let Some(ds) = step_to_latest(ds).await
+            && gc_marker(dir) == marker
+        {
+            self.opened
+                .lock()
+                .unwrap()
+                .insert(table.to_string(), (ds.clone(), marker));
+            return Ok(Some(ds));
+        }
+        let marker = gc_marker(dir);
+        let ds = self.open_latest(table).await?;
+        let mut opened = self.opened.lock().unwrap();
+        match &ds {
+            Some(ds) => opened.insert(table.to_string(), (ds.clone(), marker)),
+            None => opened.remove(table),
+        };
+        Ok(ds)
+    }
+
+    /// Change the store's GC marker: called before versions of a table are removed, so no
+    /// process steps over the gap they leave (`latest`).
+    pub fn removing_versions(&self) -> Result<()> {
+        let Some(dir) = self.store.local_dir() else {
+            return Ok(());
+        };
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let marker = format!("{nanos}.{}", std::process::id());
+        let tmp = dir.join(format!("{GC_MARKER}.{marker}"));
+        std::fs::write(&tmp, marker)?;
+        std::fs::rename(tmp, dir.join(GC_MARKER))?;
+        Ok(())
+    }
+
+    async fn open_latest(&self, table: &str) -> Result<Option<Dataset>> {
         let open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
             .with_session(self.store.lance().session())
             .with_store_params(self.store.object_params().await?);
@@ -1480,6 +1535,22 @@ fn fragment_column(
     arrow::compute::interleave(&sources, &picks).map_err(Error::storage)
 }
 
+/// The GC marker of the local store at `dir` (empty before the first GC).
+fn gc_marker(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join(GC_MARKER)).unwrap_or_default()
+}
+
+/// `ds` moved to the version with no next one; `None` after `STEPS` versions or an error.
+async fn step_to_latest(mut ds: Dataset) -> Option<Dataset> {
+    for _ in 0..STEPS {
+        if !ds.has_successor_version().await.ok()? {
+            return Some(ds);
+        }
+        ds = ds.checkout_version(ds.version().version + 1).await.ok()?;
+    }
+    None
+}
+
 fn write_params() -> WriteParams {
     WriteParams {
         max_rows_per_file: FRAGMENT_ROWS,
@@ -1981,6 +2052,54 @@ mod tests {
             &user,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_latest_version_follows_commits_of_other_processes() {
+        let tmp = fg_testing::TempStore::new();
+        let (root, cache) = (tmp.store().to_str().unwrap().to_string(), tmp.cache());
+        let (mine, theirs) = (
+            Tables::new(Store::open(&root, &cache).await.unwrap()),
+            Tables::new(Store::open(&root, &cache).await.unwrap()),
+        );
+        let row = |x: i64| {
+            RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(arrow::array::Int64Array::from(vec![x])) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        mine.append_rows("t", vec![row(0)]).await.unwrap();
+        assert_eq!(mine.latest_version("t").await.unwrap(), Some(1));
+        for commits in [1, STEPS + 3] {
+            let mut last = 0;
+            for i in 0..commits {
+                last = theirs
+                    .append_rows("t", vec![row(i as i64)])
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(mine.latest_version("t").await.unwrap(), Some(last));
+        }
+        // GC removes the versions above a tagged one this process saw last.
+        let seen = mine.latest_version("t").await.unwrap().unwrap();
+        theirs.tag("t", "kept", seen).await.unwrap();
+        for i in 0..3 {
+            theirs.append_rows("t", vec![row(i)]).await.unwrap();
+        }
+        let ds = theirs.latest("t").await.unwrap().unwrap();
+        let policy = lance::dataset::cleanup::CleanupPolicyBuilder::default()
+            .before_timestamp(ds.version().timestamp)
+            .error_if_tagged_old_versions(false)
+            .build();
+        theirs.removing_versions().unwrap();
+        let removed = ds.cleanup_with_policy(policy).await.unwrap().old_versions;
+        assert!(removed >= 2, "{removed}");
+        assert_eq!(
+            mine.latest_version("t").await.unwrap(),
+            Some(ds.version().version)
+        );
     }
 
     #[tokio::test]

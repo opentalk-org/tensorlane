@@ -1097,7 +1097,9 @@ frozen and versioned like the API:
 - Everything else under `store` is internal and may change without a contract bump:
   `cache/` (op caches), `system/` (`fg.calls`, `fg.logs`, `fg.errors`, and `fg.tracebacks`: each
   distinct traceback of `fg.errors` once), `logs/`
-  (per-machine commit logs), `_running/` and, in test mode, `_catalog.sqlite`.
+  (per-machine commit logs), `_running/`, `_gc` (in a local directory: changed before
+  `fg gc` removes versions, so processes holding a table's latest version list its
+  versions again) and, in test mode, `_catalog.sqlite`.
 - Only Fieldgraph writes. With per-machine logs (section 7), outside readers see
   compacted versions.
 - A stored view of references has `fg.ref.table` in its schema metadata. Its rows are
