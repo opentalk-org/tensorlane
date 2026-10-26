@@ -638,9 +638,7 @@ builds running (load 5–6):
 - With cache entries and `fg.calls` records riding in the logs as rows (`8b34682`), the
   coordinator writes their data files too: 3 nodes, load about 1, 6.40% of a core and
   6.38 ms per commit at `e7ddd59` (one run), 8.00% / 8.10% and 8.03 / 8.13 ms at
-  `6a80969` (two runs). Each log still costs one commit per table it writes. Logs arrive
-  about one at a time (about 10 a second, about 8 ms each), so a commit grouping several
-  logs' rows would rarely find two to join; it is not built.
+  `6a80969` (two runs). Each log cost one commit per table it writes.
 - The coordinator compacting op caches and `fg.*` tables every 64 commits of rows to each,
   and appending their rows with one dataset open instead of three (`fg.*`) or two (op
   caches): 3 nodes 8.70% / 8.85%
@@ -654,6 +652,22 @@ builds running (load 5–6):
   call stacks (DWARF unwinding stops after one or two frames in the dependency dylib); the
   flat profile is spread out: Lance 19%, allocation 11%, tokio 9%, `memmove` 7%, Fieldgraph
   code 6%, Arrow 5%, TLS (ring) 4%, sqlx 4%, serde_json 3%.
+- CPU, not wall time, by thread (`/proc/<pid>/task`, 3 nodes): the SQLite workers take
+  0.38 ms per commit, the tokio workers the other 6 ms. Leaving out the `fg.calls` append
+  (a temporary experiment) took 6.7 ms per commit to 5.0 ms: each append to an op cache
+  or `fg.*` table costs about 1.8 ms of CPU, debug, whatever its rows.
+- Joining the appends of logs that arrive within 100 ms into one commit per table
+  (`coordinator_cpu.py 3 8 6`, `6 8 4`, which print logs/s and CPU per log; one run each,
+  load 2–4; "before" is the same code with the joining turned off): 2.95 logs per joined
+  commit at 3 nodes (at most one per node).
+
+  | Nodes | Logs/s | Before: % of a core, per log | After: % of a core, per log |
+  | --- | --- | --- | --- |
+  | 3 | 13–17 | 7.24–9.37%, 4.43–6.00 ms | 4.50–6.37%, 2.96–5.48 ms |
+  | 6 | 13–15 | not measured | 4.25–5.25%, 2.88–3.96 ms |
+
+  At 3 nodes about half the windows are under 5%; the target is met at neither node count
+  in every window.
 
 Release `fg` (`cargo build --release` with the `lance*` crates at `opt-level = 1`, so that
 one rustc fits this host's memory; Fieldgraph and every other crate at full optimization),

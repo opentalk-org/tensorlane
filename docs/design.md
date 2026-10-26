@@ -1005,11 +1005,11 @@ changes only how v1 is laid out across machines, never what a user sees.
 rate) and on how many machines.
 - Cache entries: ~30B over all ops, ~1–2 TB of keys, stored with the outputs and probed
   through a key index one batch at a time, never held in RAM.
-- Coordinator: about 10 commits/s, none per row. Measured on one host (debug): 7–8 ms of
-  CPU per commit on fresh tables, about 3 µs more per earlier commit. The coordinator
-  compacts op caches and `fg.*` tables every 64 commits of rows to each; the growth left
-  is not traced. One core then lasts about 29 000 commits (48 min
-  at 10/s) (section 10). `fg.calls` for 1→N ops is per parent row,
+- Coordinator: about 10 commits/s, none per row. Measured on one host (debug, 3–6 nodes):
+  4.3–6.4% of a core at 10 commits/s, flat over 520 commits within the noise of the
+  measurement. The coordinator joins the op cache and `fg.*` rows of logs arriving within
+  100 ms into one commit per table, and compacts those tables every 64 commits.
+  `fg.calls` for 1→N ops is per parent row,
   so it lives in Lance like `fg.logs` and `fg.errors`.
 - Python overhead on cheap ops is ~55 CPU-hours per 1B rows; the trainer's input is ~1 GB/s,
   which fits 25 GbE.
@@ -1214,8 +1214,6 @@ run again, so a non-deterministic method's logged reply can differ from the one 
 already received, and their side effects can repeat (3.11); a reply or argument whose type
 does not unify with what the call log holds (a method returning a str where another returned
 an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
-coordinator's CPU per commit still grows with the commits before it, so at 10 commits/s one
-core runs out after about 48 minutes of commits (debug; 7, "Scale check"); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
 
 ## 11 Library (`examples/speech/library/`)

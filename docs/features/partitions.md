@@ -141,6 +141,14 @@ side).
   background after every 64 of them (one compaction per table at a time). It does not
   compact project tables: the rewrite would make the cells nodes prepared on those
   fragments stale.
+- A log's appends to an op cache, `fg.calls`, `fg.errors` or `fg.logs` wait up to 100 ms
+  for other logs' appends to the same table, and all go in one commit (a commit costs
+  about 1.8 ms of coordinator CPU, debug, whatever its rows). At most one log per node
+  joins a commit, since a node waits for its log's reply. The log is durable before its
+  build, so the wait delays only the reply and when the rows become visible (up to 100 ms
+  after the log's project table commits). When the joined commit fails, each log's rows
+  go alone, so one log's rows never fail another's. A log built again after a crash
+  appends at once.
 - Test mode keeps committing to Lance directly.
 
 ## Streaming into the home node
