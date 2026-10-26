@@ -633,8 +633,19 @@ builds running (load 5–6):
   6.38 ms per commit at `e7ddd59` (one run), 8.00% / 8.10% and 8.03 / 8.13 ms at
   `6a80969` (two runs). Each log still costs one commit per table it writes. Logs arrive
   about one at a time (about 10 a second, about 8 ms each), so a commit grouping several
-  logs' rows would rarely find two to join; it is not built, and neither is a compaction
-  of the op caches and system tables during a job.
+  logs' rows would rarely find two to join; it is not built.
+- The coordinator compacting op caches and `fg.*` tables every 64 commits of rows to each,
+  and appending their rows with one dataset open instead of three: 3 nodes 8.70% / 8.85%
+  of a core and 8.69 / 8.84 ms per commit before (`b4ebe34`, two runs), 7.15% and 7.22 ms
+  after; 6 nodes 9.05% and 9.00 ms before, 7.85% and 7.79 ms after (one run each, load
+  1–2). Still above the 5% target.
+- Where a log's build spends its time (temporary timing spans, 3 nodes, wall time per log,
+  tables built in parallel): about 2.5 ms for each of the op cache and `fg.calls` appends,
+  2 ms for the project table's prepared cells, 1 ms for the catalog's commit record, 0.8 ms
+  for the `logs` row, 0.5 ms for the footer, entries and seal. `perf record` gave no usable
+  call stacks (DWARF unwinding stops after one or two frames in the dependency dylib); the
+  flat profile is spread out: Lance 19%, allocation 11%, tokio 9%, `memmove` 7%, Fieldgraph
+  code 6%, Arrow 5%, TLS (ring) 4%, sqlx 4%, serde_json 3%.
 
 Release `fg` (`cargo build --release` with the `lance*` crates at `opt-level = 1`, so that
 one rustc fits this host's memory; Fieldgraph and every other crate at full optimization),
@@ -648,7 +659,8 @@ and read every fragment's deletion file on each commit (`a384952`); two runs:
 | 3 | 9.9–10.0 | 7.20%, 7.22 ms | 6.60% / 6.35%, 6.52 / 6.22 ms |
 | 6 | 9.9 | 7.35%, 7.32 ms | 8.05% / 4.90%, 8.08 / 4.85 ms |
 
-The cost per commit grows with the commits before it. 3 nodes, 8 s windows of one job:
+The cost per commit grows with the commits before it. 3 nodes, 8 s windows of one job,
+release at `a384952` (before: `69ac56e`), before the coordinator compacted during a job:
 
 | Commits so far | 124 | 283 | 442 | 600 | 679 |
 | --- | --- | --- | --- | --- | --- |
@@ -658,13 +670,26 @@ The cost per commit grows with the commits before it. 3 nodes, 8 s windows of on
 - About 6 µs more per earlier commit (9 µs before). The profile (`perf record`, release)
   is led by copies and allocation (`memmove` 7.6%, mimalloc about 10%), then decoding and
   cloning Lance manifests (`prost` merges, `DataFile` clone and drop): every commit reads
-  and writes a manifest that lists each fragment and data file the table has. Only
-  `fg gc` compacts, so the manifests grow until it runs.
-- Projection for 100 machines at one commit each per 10 s (10 commits/s), an extrapolation
-  of the line above, not a measurement: 4–8% of a core while the tables are fresh, 50% after
-  about 8 000 commits since the last compaction (13 min at that rate), one core after about
-  16 000 (27 min). The first limit at 100 machines is this growth, not the commit rate.
-  Running `fg gc` (compaction) resets it; no compaction runs during a job.
+  and writes a manifest that lists each fragment and data file the table has.
+
+The same with the coordinator compacting op caches and `fg.*` tables during the job,
+debug (`coordinator_cpu.py 3 8 7`, load about 1; one run each; before is `b4ebe34`):
+
+| Commits before the window | 43 | 123 | 201 | 282 | 360 | 440 | 519 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Before, CPU per commit | 8.00 ms | 8.85 ms | 9.88 ms | 10.26 ms | 11.63 ms | 12.91 ms | 13.29 ms |
+| After, CPU per commit | 7.25 ms | 8.59 ms | 7.75 ms | 7.97 ms | 7.97 ms | 8.86 ms | 8.75 ms |
+
+- About 3 µs more per earlier commit after (11 µs before, debug). With timing spans, the
+  op cache and `fg.calls` appends still grow from about 2.5 to 3.1 ms per log over 440
+  logs while their fragment counts stay at 65 or fewer, and opening a dataset from 0.5 to
+  0.85 ms. What grows is not traced; the project table, which nothing compacts during a
+  job, gains a cell file per fragment its commits touch.
+- Projection, an extrapolation of the debug line, not a measurement: from 7.5 ms per
+  commit, 50% of a core at 10 commits/s after about 13 000 commits (22 min), one core
+  after about 29 000 (48 min); before, about 3 800 (6 min) and 8 400 (14 min). The first
+  limit at 100 machines is still this growth, not the commit rate. Release after this
+  change was not measured (no release build in this run).
 
 ## Local-cluster first row and rerun
 

@@ -136,6 +136,11 @@ side).
   their log, except at the end of a run, which waits until they are in Lance. An op
   cache's key index the coordinator brings up to date too (`index_cache`), when a node
   runtime asks: before a run probes the cache and after it wrote entries.
+- Each commit of rows to an op cache or `fg.*` table adds a fragment, and every commit reads
+  and writes a manifest listing them all. The coordinator compacts such a table in the
+  background after every 64 of them (one compaction per table at a time). It does not
+  compact project tables: the rewrite would make the cells nodes prepared on those
+  fragments stale.
 - Test mode keeps committing to Lance directly.
 
 ## Streaming into the home node

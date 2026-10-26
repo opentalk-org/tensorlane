@@ -303,25 +303,22 @@ impl Tables {
                     Err(e) => Err(lerr(e)),
                 }
             }
-            Some(mut ds) => {
-                for b in &batches {
-                    Box::pin(add_missing_columns(&mut ds, &drop_null_columns(b))).await?;
+            Some(mut ds) if !merge => {
+                let batch = Self::aligned_to(&mut ds, &batches).await?;
+                let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+                ds.append(reader, Some(write_params()))
+                    .await
+                    .map_err(lerr)?;
+                let version = ds.version().version;
+                // An op cache is probed by key, never by `_id`.
+                if !table.starts_with("cache:") {
+                    Box::pin(Self::maintain_id_index_at(ds)).await?;
                 }
-                let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
-                let aligned = batches
-                    .iter()
-                    .map(|b| align_to_schema(&drop_null_columns(b), &schema))
-                    .collect::<Result<Vec<_>>>()?;
-                let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
-                let version = if merge {
-                    Box::pin(self.merge_rows(table, ds, batch)).await?
-                } else {
-                    let reader = RecordBatchIterator::new([Ok(batch)], schema);
-                    ds.append(reader, Some(write_params()))
-                        .await
-                        .map_err(lerr)?;
-                    ds.version().version
-                };
+                Ok(Some(version))
+            }
+            Some(mut ds) => {
+                let batch = Self::aligned_to(&mut ds, &batches).await?;
+                let version = Box::pin(self.merge_rows(table, ds, batch)).await?;
                 Box::pin(self.maintain_id_index(table)).await?;
                 Ok(Some(version))
             }
@@ -553,24 +550,60 @@ impl Tables {
         Ok(ds.version().version)
     }
 
+    /// Rewrite `table`'s small fragments into large ones, so its manifest, which every
+    /// commit reads and writes, stays small. Indexes follow the rows. Commits made meanwhile
+    /// keep theirs: a conflicting one makes this a no-op.
+    pub async fn compact(&self, table: &str) -> Result<()> {
+        use lance::dataset::optimize::{CompactionOptions, compact_files};
+        let Some(mut ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        let options = CompactionOptions {
+            target_rows_per_fragment: FRAGMENT_ROWS,
+            ..CompactionOptions::default()
+        };
+        match compact_files(&mut ds, options, None).await.map_err(lerr) {
+            Err(e) if is_commit_conflict(&e) => Ok(()),
+            r => r.map(|_| ()),
+        }
+    }
+
     /// Index `_id` once a table is large enough for scans to cost more than the index, and
     /// fold rows appended since into it; lookups and upsert probes then read the index.
     pub async fn maintain_id_index(&self, table: &str) -> Result<()> {
-        match self.maintain_id_index_now(table).await {
+        // An op cache is probed by key (`fg_cache::OpCache`), never by `_id`.
+        if table.starts_with("cache:") {
+            return Ok(());
+        }
+        match self.latest(table).await? {
+            Some(ds) => Self::maintain_id_index_at(ds).await,
+            None => Ok(()),
+        }
+    }
+
+    /// `batches` as one batch of `ds`'s schema, after adding the columns they bring to `ds`.
+    async fn aligned_to(ds: &mut Dataset, batches: &[RecordBatch]) -> Result<RecordBatch> {
+        for b in batches {
+            Box::pin(add_missing_columns(ds, &drop_null_columns(b))).await?;
+        }
+        let schema: SchemaRef = Arc::new(Schema::from(ds.schema()));
+        let aligned = batches
+            .iter()
+            .map(|b| align_to_schema(&drop_null_columns(b), &schema))
+            .collect::<Result<Vec<_>>>()?;
+        concat_batches(&schema, &aligned).map_err(Error::storage)
+    }
+
+    /// [`Tables::maintain_id_index`] on `ds`, a table's version just committed.
+    async fn maintain_id_index_at(ds: Dataset) -> Result<()> {
+        match Self::maintain_id_index_now(ds).await {
             // Another process maintained it first.
             Err(e) if is_commit_conflict(&e) => Ok(()),
             r => r,
         }
     }
 
-    async fn maintain_id_index_now(&self, table: &str) -> Result<()> {
-        // An op cache is probed by key (`fg_cache::OpCache`), never by `_id`.
-        if table.starts_with("cache:") {
-            return Ok(());
-        }
-        let Some(mut ds) = self.latest(table).await? else {
-            return Ok(());
-        };
+    async fn maintain_id_index_now(mut ds: Dataset) -> Result<()> {
         if ds.schema().field("_id").is_none() {
             return Ok(());
         }

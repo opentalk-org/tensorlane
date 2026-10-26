@@ -451,6 +451,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_compacted_cache_keeps_its_key_index() {
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let tables = Tables::new(store);
+        let keys: Vec<Key> = (0..40u8).map(|i| Key::of(&[i])).collect();
+        let entry = |i: usize| {
+            RecordBatch::try_from_iter([
+                (CACHE_KEY, fg_tables::key_array([Some(keys[i])])),
+                (
+                    "value",
+                    Arc::new(Int64Array::from(vec![i as i64])) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+        };
+        for i in 0..40 {
+            if i == 20 {
+                index(&tables, "cache:count").await.unwrap();
+            }
+            tables
+                .append_rows("cache:count", vec![entry(i)])
+                .await
+                .unwrap();
+        }
+        tables.compact("cache:count").await.unwrap();
+        let ds = tables.latest("cache:count").await.unwrap().unwrap();
+        // Indexed and unindexed entries compact apart: one fragment each.
+        assert_eq!(ds.get_fragments().len(), 2);
+        let cache = OpCache::open(&tables, "count").await.unwrap();
+        let got = cache.lookup(&keys).await.unwrap();
+        let mut found: Vec<Key> = got.iter().flat_map(entry_keys).flatten().collect();
+        found.sort();
+        let mut all = keys.clone();
+        all.sort();
+        assert_eq!(found, all);
+    }
+
+    #[tokio::test]
     async fn entries_naming_cells_and_holding_values_share_a_dataset() {
         let tmp = fg_testing::TempStore::new();
         let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())

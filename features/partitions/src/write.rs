@@ -195,9 +195,11 @@ pub async fn apply(
 /// Commit one write that is not prepared.
 async fn commit(tables: &Tables, table: &str, w: &Write, rows_are: Rows) -> Result<Option<u64>> {
     match w {
-        Write::Upsert(b) if rows_are == Rows::New => append(tables, table, b.clone()).await,
+        Write::Upsert(b) if rows_are == Rows::New => {
+            tables.append_rows(table, vec![b.clone()]).await
+        }
         Write::Upsert(b) => tables.upsert_rows(table, vec![b.clone()]).await,
-        Write::Append(b) => append(tables, table, b.clone()).await,
+        Write::Append(b) => tables.append_rows(table, vec![b.clone()]).await,
         Write::Sync(b) => tables.sync_rows(table, vec![b.clone()]).await,
         Write::Cells(b) => {
             tables
@@ -338,22 +340,6 @@ fn concat_aligned(mut parts: Vec<RecordBatch>) -> Result<RecordBatch> {
         })
         .collect::<Result<_>>()?;
     concat_batches(&schema, &aligned).map_err(Error::storage)
-}
-
-/// Append rows in two phases, as a node runtime does on a cluster (`prepare`), unless the
-/// table is new or the rows add columns.
-async fn append(tables: &Tables, table: &str, rows: RecordBatch) -> Result<Option<u64>> {
-    match tables
-        .prepare_append(table, std::slice::from_ref(&rows))
-        .await?
-    {
-        Some(p) => {
-            let v = tables.commit_prepared(table, p).await?;
-            Box::pin(tables.maintain_id_index(table)).await?;
-            Ok(Some(v))
-        }
-        None => tables.append_rows(table, vec![rows]).await,
-    }
 }
 
 /// Appends of cache entries and system records up to this size travel in the log as rows,
