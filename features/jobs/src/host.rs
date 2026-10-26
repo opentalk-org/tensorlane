@@ -44,8 +44,10 @@ fn refused(built: &[fg_partitions::Built]) -> usize {
 /// re-leased), or, for writes of the job's own generation (no range), under a higher one
 /// with no range either (the job leased again).
 struct Superseded {
-    /// Per job: every generation the logs name, with its range.
+    /// Per job: every generation the logs (and the catalog's leases) name, with its range.
     leases: HashMap<String, Vec<(u64, Option<PartitionRange>)>>,
+    /// Partition leases the catalog records as handed off or put back in the queue.
+    moved: std::collections::HashSet<(String, u64)>,
 }
 
 impl Superseded {
@@ -57,10 +59,29 @@ impl Superseded {
                 known.push((e.generation, e.partitions));
             }
         }
-        Superseded { leases }
+        Superseded {
+            leases,
+            moved: Default::default(),
+        }
+    }
+
+    /// A partition lease the catalog records; `moved`: handed off or put back in the queue.
+    fn lease(&mut self, job: &str, generation: u64, range: PartitionRange, moved: bool) {
+        let known = self.leases.entry(job.to_string()).or_default();
+        if !known.contains(&(generation, Some(range))) {
+            known.push((generation, Some(range)));
+        }
+        if moved {
+            self.moved.insert((job.to_string(), generation));
+        }
     }
 
     fn check(&self, job: &str, generation: u64) -> Result<()> {
+        if self.moved.contains(&(job.to_string(), generation)) {
+            return Err(Error::PermissionDenied(format!(
+                "lease generation {generation} of {job}: the lease moved"
+            )));
+        }
         let leases = self.leases.get(job).map_or(&[][..], Vec::as_slice);
         // A generation only merged into others' entries has no range of its own here: no
         // log shows it superseded.
@@ -213,69 +234,87 @@ impl ProjectHost {
         // Consecutive row writes of one job to one table become one commit; each prepared
         // write is its own (it alone is stale when its files are). Each table's commits run
         // in log order; tables are independent of each other.
-        let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
-        for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
-            let prepared = matches!(w, fg_partitions::Write::Prepared(_));
-            let lane = match lanes.iter().position(|l| l.0 == e.table) {
-                Some(l) => &mut lanes[l].1,
-                None => {
-                    lanes.push((e.table.clone(), Vec::new()));
-                    &mut lanes.last_mut().unwrap().1
+        let build =
+            async {
+                let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
+                for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
+                    let prepared = matches!(w, fg_partitions::Write::Prepared(_));
+                    let lane = match lanes.iter().position(|l| l.0 == e.table) {
+                        Some(l) => &mut lanes[l].1,
+                        None => {
+                            lanes.push((e.table.clone(), Vec::new()));
+                            &mut lanes.last_mut().unwrap().1
+                        }
+                    };
+                    match lane.last_mut() {
+                        Some(g) if !prepared && !g.prepared && g.job == e.job => {
+                            g.members.push(i);
+                            g.writes.push(w);
+                        }
+                        _ => lane.push(LogGroup {
+                            job: e.job,
+                            members: vec![i],
+                            writes: vec![w],
+                            prepared,
+                        }),
+                    }
                 }
-            };
-            match lane.last_mut() {
-                Some(g) if !prepared && !g.prepared && g.job == e.job => {
-                    g.members.push(i);
-                    g.writes.push(w);
-                }
-                _ => lane.push(LogGroup {
-                    job: e.job,
-                    members: vec![i],
-                    writes: vec![w],
-                    prepared,
-                }),
-            }
-        }
-        let built = futures::future::try_join_all(lanes.into_iter().map(|(table, groups)| {
-            let rows_are = &rows_are;
-            async move {
-                let mut results = Vec::new();
-                for g in groups {
-                    let rows = rows_are(&g.job, &table);
-                    let applied =
-                        match fg_partitions::apply(&self.tables, &table, g.writes, rows).await {
-                            Ok(a) => a,
-                            Err(e) if g.prepared && fg_tables::is_stale(&e) => {
-                                let stale = fg_partitions::Built::Stale(e.to_string());
-                                results.extend(g.members.into_iter().map(|m| (m, stale.clone())));
-                                continue;
+                futures::future::try_join_all(lanes.into_iter().map(|(table, groups)| {
+                    let rows_are = &rows_are;
+                    async move {
+                        let mut results = Vec::new();
+                        for g in groups {
+                            let rows = rows_are(&g.job, &table);
+                            let applied =
+                                match fg_partitions::apply(&self.tables, &table, g.writes, rows)
+                                    .await
+                                {
+                                    Ok(a) => a,
+                                    Err(e) if g.prepared && fg_tables::is_stale(&e) => {
+                                        let stale = fg_partitions::Built::Stale(e.to_string());
+                                        results.extend(
+                                            g.members.into_iter().map(|m| (m, stale.clone())),
+                                        );
+                                        continue;
+                                    }
+                                    Err(e) => return Err(e),
+                                };
+                            let system = table.starts_with("cache:") || table.starts_with("fg.");
+                            if system && applied.version.is_some() {
+                                self.appended(&table);
                             }
-                            Err(e) => return Err(e),
-                        };
-                    let system = table.starts_with("cache:") || table.starts_with("fg.");
-                    if system && applied.version.is_some() {
-                        self.appended(&table);
+                            if let Some(v) = applied.version
+                                && !system
+                            {
+                                self.coordinator
+                                    .committed(fg_protocol::CommitRecord {
+                                        job_id: g.job,
+                                        table: table.clone(),
+                                        lance_version: v,
+                                        rows: applied.rows,
+                                        columns: applied.columns,
+                                    })
+                                    .await?;
+                            }
+                            let done = fg_partitions::Built::Applied(applied.version);
+                            results.extend(g.members.into_iter().map(|m| (m, done.clone())));
+                        }
+                        Ok::<_, Error>(results)
                     }
-                    if let Some(v) = applied.version
-                        && !system
-                    {
-                        self.coordinator
-                            .committed(fg_protocol::CommitRecord {
-                                job_id: g.job,
-                                table: table.clone(),
-                                lance_version: v,
-                                rows: applied.rows,
-                                columns: applied.columns,
-                            })
-                            .await?;
-                    }
-                    let done = fg_partitions::Built::Applied(applied.version);
-                    results.extend(g.members.into_iter().map(|m| (m, done.clone())));
-                }
-                Ok::<_, Error>(results)
+                }))
+                .await
+            };
+        let built = match build.await {
+            Ok(built) => built,
+            // A failed build is final, as for its node, whose commits fail: no later open of
+            // the project builds the log again. Lanes that finished are in Lance anyway.
+            Err(e) => {
+                let failed = fg_partitions::Built::Refused(format!("building the log failed: {e}"));
+                let failed = vec![failed; footer.entries.len()];
+                fg_partitions::seal_log(&self.store, path, footer, failed).await?;
+                return Err(e);
             }
-        }))
-        .await?;
+        };
         for (m, b) in built.into_iter().flatten() {
             out[m] = b;
         }
@@ -328,45 +367,70 @@ impl ProjectHost {
     /// were written, fenced by the logs themselves (`Superseded`). A node retrying such a
     /// log gets its results, as for any built log.
     async fn recover_logs(&self) -> Result<()> {
-        let mut paths: Vec<String> = self
-            .store
-            .list_objects(fg_partitions::LOG_DIR)
-            .await?
-            .into_iter()
-            .filter(|p| p.ends_with(".fglog"))
-            .collect();
-        if paths.is_empty() {
-            return Ok(());
-        }
-        let empty = self.catalog.tables().await?.is_empty();
-        if !empty {
-            let indexed: std::collections::HashSet<String> = self
-                .catalog
-                .logs()
-                .await?
-                .into_iter()
-                .map(|l| l.0)
-                .collect();
-            let unindexed: Vec<String> = paths
-                .iter()
-                .filter(|p| !indexed.contains(*p))
-                .cloned()
-                .collect();
-            if !self
-                .footers(&unindexed)
-                .await?
-                .iter()
-                .any(|(_, f)| f.built.is_none())
-            {
+        let is_log = |p: &String| p.ends_with(".fglog");
+        if self.catalog.tables().await?.is_empty() {
+            let paths: Vec<String> = self.store.list_objects(fg_partitions::LOG_DIR).await?;
+            let paths: Vec<String> = paths.into_iter().filter(is_log).collect();
+            if paths.is_empty() {
                 return Ok(());
             }
-        }
-        paths.sort();
-        let footers = self.footers(&paths).await?;
-        if empty {
+            let footers = self.footers(&paths).await?;
             self.rebuild(&footers).await?;
+            let superseded = Superseded::of(footers.iter().map(|(_, f)| f));
+            return self.build_unbuilt(&footers, &superseded).await;
         }
-        let superseded = Superseded::of(footers.iter().map(|(_, f)| f));
+        // With a catalog: each node's logs after its newest registered one. A node waits for
+        // a log's reply before it writes the next, so these are few: the unbuilt one, and logs
+        // refused whole.
+        let last: HashMap<String, String> = self
+            .catalog
+            .last_logs()
+            .await?
+            .into_iter()
+            .filter_map(|p| Some((p.rsplit_once('/')?.0.to_string(), p)))
+            .collect();
+        let mut paths = Vec::new();
+        for dir in self.store.list_dirs(fg_partitions::LOG_DIR).await? {
+            let listed = match last.get(&dir) {
+                Some(after) => self.store.list_objects_after(&dir, after).await?,
+                None => self.store.list_objects(&dir).await?,
+            };
+            paths.extend(listed.into_iter().filter(is_log));
+        }
+        let footers = self.footers(&paths).await?;
+        if footers.iter().all(|(_, f)| f.built.is_some()) {
+            return Ok(());
+        }
+        // Their fence: these logs, and the catalog's partition leases of their jobs.
+        let mut superseded = Superseded::of(footers.iter().map(|(_, f)| f));
+        let count = self.catalog.partitions(None).await?;
+        let mut jobs: Vec<&str> = footers
+            .iter()
+            .filter(|(_, f)| f.built.is_none())
+            .flat_map(|(_, f)| f.entries.iter().map(|e| e.job.as_str()))
+            .collect();
+        jobs.sort_unstable();
+        jobs.dedup();
+        for job in jobs {
+            for (generation, lo, hi, status) in self.catalog.leases(job).await? {
+                let range = PartitionRange { count, lo, hi };
+                superseded.lease(
+                    job,
+                    generation,
+                    range,
+                    matches!(status.as_str(), "moved" | "requeued"),
+                );
+            }
+        }
+        self.build_unbuilt(&footers, &superseded).await
+    }
+
+    /// Build the logs among `footers` no coordinator built, in the order they were written.
+    async fn build_unbuilt(
+        &self,
+        footers: &[(String, fg_partitions::LogFooter)],
+        superseded: &Superseded,
+    ) -> Result<()> {
         let mut unbuilt: Vec<&(String, fg_partitions::LogFooter)> =
             footers.iter().filter(|(_, f)| f.built.is_none()).collect();
         unbuilt.sort_by_key(|(path, f)| (f.written, f.seq, path.clone()));
@@ -1083,6 +1147,7 @@ mod tests {
         assert_eq!(index(&restarted).await.len(), 3);
         assert_eq!(version(restarted).await, after.version().version + 1);
         let rebuilt = open().await.unwrap();
+        let rebuilt_count = rebuilt.catalog.partitions(None).await.unwrap();
         assert_eq!(index(&rebuilt).await.len(), 3);
         assert_eq!(
             version(open().await.unwrap()).await,
@@ -1125,6 +1190,66 @@ mod tests {
             "{built:?}"
         );
         assert!(rebuilt.tables.latest("merged").await.unwrap().is_none());
+
+        // A restart with its catalog fences an unbuilt log by the catalog's leases: lease 3
+        // was handed off.
+        rebuilt
+            .catalog
+            .record_lease("job-1", 3, 0, 512, "n", "moved")
+            .await
+            .unwrap();
+        let ranged = |table: &str, generation| fg_partitions::LogEntry {
+            partitions: Some(PartitionRange {
+                count: rebuilt_count,
+                lo: 0,
+                hi: 512,
+            }),
+            ..entry(table, generation)
+        };
+        let footer = |seq| fg_partitions::LogFooter {
+            format: 1,
+            project: "p".into(),
+            node: "n".into(),
+            seq,
+            written: seq as i64,
+            entries: vec![],
+            built: None,
+        };
+        let writes = vec![(ranged("moved", 3), refs())];
+        fg_partitions::write_log(&rebuilt.store, "logs/n/6.fglog", footer(6), writes)
+            .await
+            .unwrap();
+        // A log whose build fails stays failed: its entry bytes are not Arrow.
+        let writes = vec![(entry("broken", 2), refs())];
+        let written = fg_partitions::write_log(&rebuilt.store, "logs/n/7.fglog", footer(7), writes)
+            .await
+            .unwrap();
+        let file = dir.path().join("store/logs/n/7.fglog");
+        let mut bytes = std::fs::read(&file).unwrap();
+        let e = &written.entries[0];
+        bytes[e.offset as usize..(e.offset + e.len) as usize].fill(0xff);
+        std::fs::write(&file, bytes).unwrap();
+        assert!(
+            rebuilt
+                .compact_log(
+                    "logs/n/7.fglog",
+                    |_, _, _| Ok(()),
+                    |_, _| fg_partitions::Rows::MayExist
+                )
+                .await
+                .is_err()
+        );
+        drop(rebuilt);
+        let restarted = open().await.unwrap();
+        assert!(restarted.tables.latest("moved").await.unwrap().is_none());
+        assert!(restarted.tables.latest("broken").await.unwrap().is_none());
+        let (sealed, _) = fg_partitions::read_footer(&restarted.store, "logs/n/6.fglog")
+            .await
+            .unwrap();
+        assert!(matches!(
+            sealed.built.as_deref(),
+            Some([fg_partitions::Built::Refused(_)])
+        ));
     }
 
     #[tokio::test]

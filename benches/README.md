@@ -642,7 +642,8 @@ builds running (load 5–6):
   about one at a time (about 10 a second, about 8 ms each), so a commit grouping several
   logs' rows would rarely find two to join; it is not built.
 - The coordinator compacting op caches and `fg.*` tables every 64 commits of rows to each,
-  and appending their rows with one dataset open instead of three: 3 nodes 8.70% / 8.85%
+  and appending their rows with one dataset open instead of three (`fg.*`) or two (op
+  caches): 3 nodes 8.70% / 8.85%
   of a core and 8.69 / 8.84 ms per commit before (`b4ebe34`, two runs), 7.15% and 7.22 ms
   after; 6 nodes 9.05% and 9.00 ms before, 7.85% and 7.79 ms after (one run each, load
   1–2). Still above the 5% target.
@@ -697,6 +698,9 @@ debug (`coordinator_cpu.py 3 8 7`, load about 1; one run each; before is `b4ebe3
   after about 29 000 (48 min); before, about 3 800 (6 min) and 8 400 (14 min). The first
   limit at 100 machines is still this growth, not the commit rate. Release after this
   change was not measured (no release build in this run).
+- The projections are linear in what was measured: about 520 commits, about 7 800 rows
+  per op cache and `fg.calls`. Each compaction rewrites every fragment below 65 536 rows
+  again, so its cost grows until the fragments reach that size, beyond these windows.
 
 ## Local-cluster first row and rerun
 

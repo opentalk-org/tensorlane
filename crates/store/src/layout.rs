@@ -262,21 +262,49 @@ impl Store {
     pub async fn list_objects(&self, rel: &str) -> Result<Vec<String>> {
         use futures::TryStreamExt;
         let prefix = self.object_path(rel)?;
-        let mut out: Vec<String> = self
+        let listed = self.objects.list(Some(&prefix));
+        let out = listed.map_ok(|m| m.location.to_string()).try_collect();
+        Ok(self.relative(out.await.map_err(Error::storage)?))
+    }
+
+    /// Paths of the objects under `rel` that sort after `after` (a path under `rel`),
+    /// sorted: one listing from there, however many objects come before it.
+    pub async fn list_objects_after(&self, rel: &str, after: &str) -> Result<Vec<String>> {
+        use futures::TryStreamExt;
+        let prefix = self.object_path(rel)?;
+        let offset = self.object_path(after)?;
+        let listed = self.objects.list_with_offset(Some(&prefix), &offset);
+        let out = listed.map_ok(|m| m.location.to_string()).try_collect();
+        Ok(self.relative(out.await.map_err(Error::storage)?))
+    }
+
+    /// The directories right under `rel`, as paths relative to the store root, sorted.
+    pub async fn list_dirs(&self, rel: &str) -> Result<Vec<String>> {
+        let prefix = self.object_path(rel)?;
+        let listed = self
             .objects
-            .list(Some(&prefix))
-            .map_ok(|m| m.location.to_string())
-            .try_collect()
+            .list_with_delimiter(Some(&prefix))
             .await
             .map_err(Error::storage)?;
+        Ok(self.relative(
+            listed
+                .common_prefixes
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
+        ))
+    }
+
+    /// Store paths relative to the store root, sorted.
+    fn relative(&self, mut paths: Vec<String>) -> Vec<String> {
         let root = format!("{}/", self.prefix);
-        for p in &mut out {
+        for p in &mut paths {
             if let Some(r) = p.strip_prefix(&root) {
                 *p = r.to_string();
             }
         }
-        out.sort();
-        Ok(out)
+        paths.sort();
+        paths
     }
 
     fn object_path(&self, rel: &str) -> Result<object_store::path::Path> {

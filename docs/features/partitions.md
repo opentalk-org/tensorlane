@@ -207,18 +207,26 @@ Lance from the moment it was built, before it was replaced by its footer.
 recipes, ops, calls and job inputs, which only the coordinator records.
 
 A log no coordinator built (it died between the node's PUT and the build) is built when the
-project opens, after the rebuild, or on a restart with the catalog when the log is not in
-its index:
+project opens:
+- After a rebuild, every log the store holds is a candidate. With a catalog, each node's
+  logs after its newest one in the index are: a node waits for a log's reply before it
+  writes the next, so they are few.
 - Logs are built in the order they were written, one at a time.
-- The logs fence them, since no lease record says which lease was current: a generation of
-  a job is stale when a log holds an entry of that job under a higher generation over an
-  overlapping partition range (a hand-off, a re-lease), or, for the job's own generation (no
-  range), under a higher one with no range.
+- Logs and leases fence them: a generation of a job is stale when the catalog records its
+  lease as handed off or put back in the queue, or when a log or catalog lease of that job
+  holds a higher generation over an overlapping partition range. The job's own generation
+  (no range) is stale when a log holds a higher one with no range; the catalog does not
+  record those.
 - Rows upserted are taken to possibly exist.
-- A node retrying the log gets the results of that build, so nothing is applied twice.
+- A node retrying the log gets the results of that build.
 - A prepared cell write found stale then stays unapplied: only its node holds its cells,
   and a job the coordinator no longer runs does not take them again. A rerun computes
   those cells.
+- A build that fails is final: the log is sealed with every entry refused (its node's
+  commits failed), and no later open builds it again.
+- Not covered: a coordinator that dies during a build. The log is not sealed, so the node's
+  retry or the next open builds it again, and the op cache and `fg.*` rows of the tables
+  built before the crash are appended twice.
 
 ## Generator calls across machines
 

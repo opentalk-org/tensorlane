@@ -330,6 +330,40 @@ impl Catalog {
             .collect()
     }
 
+    /// The newest registered commit log of each node.
+    pub async fn last_logs(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT MAX(path) FROM logs WHERE project = $1 GROUP BY node")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| r.try_get::<String, _>(0).map_err(err))
+            .collect()
+    }
+
+    /// A job's partition leases: `(generation, lo, hi, status)`.
+    pub async fn leases(&self, job: &str) -> Result<Vec<(u64, u32, u32, String)>> {
+        let rows = sqlx::query(
+            "SELECT generation, lo, hi, status FROM leases WHERE project = $1 AND job = $2",
+        )
+        .bind(&self.project)
+        .bind(job)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<i64, _>(0).map_err(err)? as u64,
+                    r.try_get::<i64, _>(1).map_err(err)? as u32,
+                    r.try_get::<i64, _>(2).map_err(err)? as u32,
+                    r.try_get(3).map_err(err)?,
+                ))
+            })
+            .collect()
+    }
+
     /// The tables a job has committed to so far.
     pub async fn tables_committed_by(&self, job: &str) -> Result<Vec<String>> {
         let rows =
