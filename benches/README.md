@@ -817,8 +817,10 @@ interval, debug builds), with the store on moto S3 behind a counting proxy per n
 - **Small messages** over shared memory reach 222–228k msg/s (median) with 64 in flight
   at load 2; the slowest run of five drops to 174–181k.
 - **Coordinator CPU** at about 10 commits/s is 6.5–12% of a core with the debug `fg`
-  (10–15 ms of CPU per commit), above the 5% target; the release build is not measured
-  yet (see "Coordinator CPU per commit").
+  (10–15 ms of CPU per commit), above the 5% target. The release build meets it at 1 node
+  (3.85–3.90%) and misses it at 3 nodes (6.35–6.60%) and 6 nodes (4.90–8.05%), and its CPU
+  per commit grows about 6 µs per earlier commit until `fg gc` (see "Coordinator CPU per
+  commit").
 - **Pack count** grows by one per commit of a node and per durable put (about 864 000 a
   day at 100 machines committing every 10 s) until `fg gc` merges small packs; between
   two GCs, commit cost grows with the packs added (`packs` phase above).

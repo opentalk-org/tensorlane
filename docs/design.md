@@ -793,7 +793,7 @@ Messages and semantics are identical on all of them. v1 has three:
 | Peers | Transport |
 | --- | --- |
 | Same process (SQL, keyed routing, commits in the node runtime; fused graph steps; test mode) | Direct call |
-| Same machine | Shared-memory arena of Arrow buffers, pinned for GPU copies; queues pass handles. Fallback: Unix socket |
+| Same machine | Shared-memory arena of Arrow buffers; queues pass handles. Fallback: Unix socket |
 | Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU are not implemented) |
 
 **Code moves as a blob.** The client packs the project's own code (`uv build`) into a
