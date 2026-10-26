@@ -354,7 +354,9 @@ class Project:
             if not isinstance(r, Op):
                 raise TypeError("refresh= takes Ops")
         request = self._run_request(targets, follow=follow, refresh=refresh, limit=limit, name=name)
-        return Job(self, self._runtime.submit(request))
+        job = Job(self, self._runtime.submit(request))
+        self._bundles.recorded()
+        return job
 
     def _run_request(
         self,

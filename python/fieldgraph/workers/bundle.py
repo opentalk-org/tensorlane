@@ -63,18 +63,26 @@ def sources(root: pathlib.Path) -> list[pathlib.Path]:
 
 class Bundles:
     """A project's bundle hash, packed and uploaded again only when a file's path, size or
-    mtime changes."""
+    mtime changes. `hash` reuses an upload only after `recorded`: gc keeps the bundles that
+    jobs name, so the upload of a refused run may be gone. An actor's job starts at its first
+    call, so its upload is never reused."""
 
     def __init__(self) -> None:
-        self._stamp: tuple[Any, ...] | None = None
-        self._hash = ""
+        self._kept: tuple[tuple[Any, ...], str] | None = None
+        self._sent: tuple[tuple[Any, ...], str] | None = None
 
     def hash(self, client: Any, root: pathlib.Path) -> str:
         files = sources(root)
         stamp = (root, *((p, s.st_size, s.st_mtime_ns) for p in files for s in [p.stat()]))
-        if stamp != self._stamp:
-            self._hash, self._stamp = client.put_blob_bytes(pack(root, files)), stamp
-        return self._hash
+        if self._kept is None or self._kept[0] != stamp:
+            self._sent = stamp, client.put_blob_bytes(pack(root, files))
+            return self._sent[1]
+        return self._kept[1]
+
+    def recorded(self) -> None:
+        """A job names the bundle the last `hash` uploaded."""
+        if self._sent is not None:
+            self._kept, self._sent = self._sent, None
 
 
 def pack(root: pathlib.Path, files: list[pathlib.Path]) -> bytes:

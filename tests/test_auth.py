@@ -566,6 +566,9 @@ def test_a_client_owned_store_holds_the_project(tmp_path, monkeypatch, s3):
         ]
         assert any(k.startswith("pp/tables/nums.lance/") for k in keys)
         assert "pp/_fieldgraph.json" in keys
+        # The coordinator keeps the bucket's catalog in its state directory, not in a cache
+        # that outlives the cluster.
+        assert (cluster.tmp / "state" / "projects" / "pp" / "pp.sqlite").exists()
         # Naming a different bucket for the project later is refused.
         with pytest.raises(fg.PermissionDenied):
             client(cluster, monkeypatch, "pp", None, store="s3://elsewhere/pp")

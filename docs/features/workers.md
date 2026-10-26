@@ -76,7 +76,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | --- | --- | --- | --- |
 | `FG_LISTEN` | `fg server` | Bind address for clients and nodes | `0.0.0.0:7333` |
 | `FG_CATALOG` | `fg server`, `fg gc`, `fg sql` | Postgres URL of the catalog | SQLite in each project's store |
-| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`) | `~/.fieldgraph/server` |
+| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`), and the SQLite catalog and disk cache of each project whose store is not a local directory (`projects/<project>/`) | `~/.fieldgraph/server` |
 | `FG_CA` | client, `fg node` | The cluster CA (PEM file) | `~/.fieldgraph/ca.pem` |
 | `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker --connect fg://`: a node token) | `~/.fieldgraph/credentials` |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
@@ -203,7 +203,8 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 - At `p.run` the client packs its project's Python source, `pyproject.toml` and `uv.lock`
   files into a tar archive with fixed metadata, so the same source gives the same hash
   (design §6; `fg.jobs.bundle`). A `Project` packs and uploads it again only when a
-  file's path, size or mtime changes. On a cluster the client also pickles the job's call
+  file's path, size or mtime changes, or when no job names its last upload (a refused
+  `p.run`, an actor; `fg gc` may have erased it). On a cluster the client also pickles the job's call
   sites (ops and constant arguments). Both are blobs.
 - `Assign` names both hashes. A worker on the client's host imports from the client's
   directories; elsewhere it unpacks the bundle and imports from it.
@@ -289,17 +290,22 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 
 A worker is any process speaking FGP; `features/workers/examples/rust_worker.rs` is one in
 Rust serving the per-row op `double`.
-- The client defines the op by its signature: a Python function of the same name whose
-  body never runs, in a `p.worker(...)` the process joins.
+- The client defines the op by its signature: a Python function of the same name (its
+  body runs only as described below), in a `p.worker(...)` the process joins.
 - The process is started by hand on the node's machine with `FG_NODE_SOCKET`,
   `FG_PROJECT` and `FG_WORKER_NAME`. Its `Hello` names the ops it serves (`ops`) and, for
   each, the version of the code serving it (`code`: here a hash of its source file and the
   workspace `Cargo.lock`, its reached code and dependency versions).
-- Ops a process names in `Hello` go to such processes only, never to the worker's Python
-  processes.
 - The declared version joins the op key of every cell (`fg.calls.op_key`), so a change of
   the source or of a dependency recomputes the op's cells. Processes declaring different
-  versions of one op are an error. The process must be connected before `p.run`.
+  versions of one op are an error.
+- A job fixes the version when its stage keys the op, from the processes of its home node
+  connected then. Only processes declaring that version run the op's batches, all on the
+  home node. Once none of them is connected, the op's rows fail with a `WorkerError`
+  naming the op and the version (`fg.errors`), rather than wait.
+- With no such process connected then, the job keys the op by the stub, and the worker's
+  Python processes run it, on any node, even after a declaring process connects. That
+  process serves the op from the next job on, so it must be connected before `p.run`.
 - Only per-row (1→1) ops are served this way.
 
 ## Failures

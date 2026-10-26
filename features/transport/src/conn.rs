@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use fg_core::{Error, Result};
 use fg_protocol::{
-    BodyKind, Frame, FrameSplitter, Message, RawFrame, decode_raw, encode_raw, ipc_bytes,
-    ipc_decode,
+    BodyKind, Frame, FrameSplitter, Message, RawFrame, decode_raw, encode_frame, encode_raw,
+    ipc_bytes, ipc_decode,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Mutex, mpsc};
@@ -134,7 +134,6 @@ enum RxInner {
     Stream {
         r: Reader,
         split: FrameSplitter,
-        buf: Vec<u8>,
         shm: Option<Arc<PathBuf>>,
         arena: ArenaSlot,
         mapped: Mapped,
@@ -219,12 +218,10 @@ impl Tx {
                             }
                         }
                     }
-                    (Some(b), _) => {
-                        let ipc = ipc_bytes(b)?;
-                        (
-                            encode_raw(&frame.message, BodyKind::Inline, &ipc)?,
-                            ("inline", ipc.len()),
-                        )
+                    (Some(_), _) => {
+                        let bytes = encode_frame(&frame)?;
+                        let n = bytes.len();
+                        (bytes, ("inline", n))
                     }
                 };
                 let kind = if shm.is_some() {
@@ -274,7 +271,6 @@ impl Rx {
             RxInner::Stream {
                 r,
                 split,
-                buf,
                 shm,
                 arena,
                 mapped,
@@ -312,13 +308,12 @@ impl Rx {
                     }
                     return decode(raw, shm.as_deref(), mapped, release.as_ref()).map(Some);
                 }
-                let n = r.read(buf).await?;
+                let n = r.read_buf(split.buffer()).await?;
                 if n == 0 {
                     // The peer is gone: nothing it was lent will come back.
                     lending.held.lock().unwrap().clear();
                     return Ok(None);
                 }
-                split.push(&buf[..n]);
             },
         }
     }
@@ -502,7 +497,6 @@ impl Conn {
                 inner: RxInner::Stream {
                     r: Box::new(r),
                     split: FrameSplitter::default(),
-                    buf: vec![0; 256 << 10],
                     shm: None,
                     arena,
                     mapped: Mapped::default(),

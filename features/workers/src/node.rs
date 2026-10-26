@@ -98,6 +98,20 @@ pub(crate) struct Declared {
     pub code: std::collections::BTreeMap<String, String>,
 }
 
+impl Declared {
+    /// The code version the process runs `op` with, if it runs `op`: a Python process (no
+    /// `ops`) runs each op of its worker with none.
+    pub fn runs(&self, op: &str) -> Option<Option<&str>> {
+        if self.ops.is_empty() {
+            return Some(None);
+        }
+        self.ops
+            .iter()
+            .any(|o| o == op)
+            .then(|| self.code.get(op).map(String::as_str))
+    }
+}
+
 impl Proc {
     pub fn connected(&self) -> Option<Arc<Peer>> {
         self.peer.lock().unwrap().clone().filter(|p| !p.is_closed())
@@ -116,11 +130,47 @@ pub(crate) struct JobState {
     pub cancelled: AtomicBool,
     /// On the home node of a split job: the rows its partition leases push here.
     inbox: Option<Arc<Inbox>>,
+    /// The code version each op is keyed by (`None`: none declared), fixed when the job
+    /// first asks: only processes declaring it run the op's batches, so a worker that
+    /// connects later never computes cells under another code's key.
+    code: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl JobState {
     pub fn placement(&self) -> Vec<Placement> {
         self.placement.lock().unwrap().clone()
+    }
+
+    /// The code version `op` is keyed by in this job, fixed at the first call from the
+    /// processes connected then.
+    pub fn code(&self, node: &NodeHost, op: &str) -> Result<Option<String>> {
+        let mut code = self.code.lock().unwrap();
+        if let Some(c) = code.get(op) {
+            return Ok(c.clone());
+        }
+        let procs: Vec<Arc<Proc>> = node.procs.lock().unwrap().values().cloned().collect();
+        let mut versions: Vec<String> = procs
+            .iter()
+            .filter(|p| p.project == self.project && p.connected().is_some())
+            .filter_map(|p| {
+                p.declared
+                    .lock()
+                    .unwrap()
+                    .runs(op)
+                    .flatten()
+                    .map(str::to_string)
+            })
+            .collect();
+        versions.sort();
+        versions.dedup();
+        if versions.len() > 1 {
+            return Err(Error::Planning(format!(
+                "op {op:?}: its workers declare different code versions {versions:?}; its key would depend on routing"
+            )));
+        }
+        let c = versions.pop();
+        code.insert(op.to_string(), c.clone());
+        Ok(c)
     }
 
     /// Worker definitions that serve an op.
@@ -762,6 +812,7 @@ impl NodeHost {
                 .as_ref()
                 .filter(|s| s.home == self.id)
                 .map(|_| Arc::new(Inbox::new(&self.memory))),
+            code: Mutex::default(),
         });
         self.jobs
             .lock()

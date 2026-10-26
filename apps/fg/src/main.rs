@@ -280,7 +280,8 @@ fn env_or(name: &str, default: impl Into<String>) -> String {
 
 /// `fg server`: the coordinator. `FG_LISTEN` (default `0.0.0.0:7333`) is where clients and
 /// nodes connect, `FG_CATALOG` a Postgres URL (default: SQLite in each project's store),
-/// `FG_STATE_DIR` holds the cluster's certificate authority.
+/// `FG_STATE_DIR` holds the cluster's certificate authority and the catalogs and disk caches of
+/// projects in client-owned stores (`projects/<project>/`).
 async fn server(store: Option<String>) -> Result<()> {
     let store = store.unwrap_or_else(|| home().join(".fieldgraph/cluster").display().to_string());
     let state = state_dir();
@@ -289,7 +290,7 @@ async fn server(store: Option<String>) -> Result<()> {
         catalog: std::env::var("FG_CATALOG").ok(),
         listen: env_or("FG_LISTEN", "0.0.0.0:7333"),
         state_dir: state.clone(),
-        cache_dir: home().join(".cache/fieldgraph/server"),
+        cache_dir: state.join("projects"),
     })?;
     let addr = server.start().await?;
     println!(
