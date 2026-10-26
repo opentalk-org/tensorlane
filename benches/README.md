@@ -569,13 +569,21 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
   50 and 246 at 100 (speedup 2.28, 0.54, 0.27). The κ term comes from the 6-machine point,
   which this host limits (above): the fit describes the host, and its 50/100 projection
   is not evidence about Fieldgraph.
-- **Coordinator CPU**, from the measured 18–33 µs per row (rising with machines, as each
-  node adds commit logs): at 915 rows/s per machine and linear scaling, 50 machines make
-  45 750 rows/s and need 0.8–1.5 cores (0.6–1.2 with the release build and the shared object store);
-  100 machines need 1.6–3.0 (1.2–2.4). One core runs out at about 33–60 machines for this
-  1 ms op (42–84 with the release build and the shared object store). The cost is per commit log and dataset
-  open (above), about 17 ms of coordinator CPU per node-second at 3 machines, so it
-  scales with machines, not rows.
+- **Coordinator CPU**, from the per-commit measurements below (debug, the coordinator
+  compacting op caches and `fg.*` tables during the job). At the default 10 s interval a
+  node writes 0.10–0.14 logs a second (0.14 by `commit_logs.py 3000`, lease ends
+  included), so 50 machines send 5–7 logs a second and 100 send 10–14. At 7.2–7.8 ms per
+  log on fresh tables that is 4–5% of one core at 50 machines and 7–11% at 100. The cost
+  per log grows about 3 µs per earlier log: at 100 machines (12 logs a second) half a core
+  after about 11 000 logs (15 min of a job), one core after about 24 000 (33 min). The
+  per-row figures above (18–33 µs) come from a 2 s interval and an older build; they do
+  not project a 10 s interval.
+- **Coordinator PUTs**: 8.4 per log (`commit_logs.py 3000`, debug, 3 nodes: 134 PUTs for
+  16 logs in 37.7 s). Per log: the sealed log; per op cache and `fg.calls` a data file, a
+  `_transactions` and a `_versions` file; per project table a `_transactions` and a
+  `_versions` file. A compaction every 64 commits per table adds a data file and a commit
+  (none in that 38 s job). That is 42–59 coordinator PUTs a second at 50 machines and
+  84–118 at 100.
 - **Commits and catalog writes**: 0.85 commit logs per node per second at a 2 s commit
   interval (5.1/s at 6). At the default 10 s interval that is about 0.2 per node per
   second: 10/s at 50 machines and 20/s at 100. Each log is one Postgres insert into
@@ -585,10 +593,9 @@ An extrapolation from 4 points on one 6-core host under load, not a measurement.
 - **Object store**: 36 requests/s per machine at a 2 s interval (215/s at 6): 1 800
   requests/s at 50 machines and 3 600 at 100, if it stays linear. Bytes were not
   measured in this run.
-- **First to saturate**: the coordinator's single core, at roughly 33–60 machines for a
-  1 ms op in debug and 42–84 in release with the shared object store, because its CPU
-  grows with the number of nodes committing. Its CPU per commit also grows with the
-  commits since the last compaction ([below](#coordinator-cpu-per-commit)).
+- **First to saturate**: the coordinator's single core, through the growth of its CPU
+  per log over a job (about 33 min at 100 machines, debug), not the log rate (7–11% of a
+  core at 100 machines on fresh tables) ([below](#coordinator-cpu-per-commit)).
 
 ## Network bytes per audio hour
 
@@ -838,6 +845,7 @@ The first two rows are 6000 rows before the script existed; the others
 | Cache entries and `fg.calls` ride in the log as rows | 8–11 in 52 s | 0.40–0.46 (two nodes still PUT a cache index) | 4.26 |
 | The coordinator keeps the op cache's key index | 10–11 in 56 s | 0.36–0.39 | 4.45 |
 | Lease ends go in the next tick's log; a node's leases share one cells entry, 2 runs | 6–7 in 49–50 s | 0.24–0.28 | 3.08–3.27 |
+| The coordinator compacts op caches and `fg.*` tables every 64 commits (none in this job); `commit_logs.py 3000` | 5–6 in 38 s | 0.27–0.32 | 3.56 |
 
 - Each log costs one PUT for itself and one data file per fragment its project tables'
   writes touch (here one: the table's cells). Cache entries and `fg.calls` records ride in
@@ -855,8 +863,9 @@ The first two rows are 6000 rows before the script existed; the others
   design; the measured 0.24–0.28 include the last log of a 50 s job. A table of many
   fragments costs one cell file per fragment a log touches: a lease's rows spread over
   every fragment, so there a log costs more than 2 PUTs (not measured).
-- At 100 machines this projects to about 24–28 non-blob PUTs/s from nodes and, from the
-  coordinator at about one PUT/s per node, about 100 PUTs/s; neither is measured.
+- At 100 machines this projects to about 24–28 non-blob PUTs/s from nodes and 84–118
+  from the coordinator (8.4 PUTs per log, "Projection to 50 and 100 machines" above);
+  neither is measured.
 
 ## Code bundle per job
 
