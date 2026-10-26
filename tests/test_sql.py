@@ -137,7 +137,7 @@ def test_now_needs_store_false(p):
 
 
 SYSTEM_COLUMNS = {
-    "jobs": "id name status submitted started finished git_commit git_dirty_hash client_host targets pinned inputs",
+    "jobs": "id name status submitted started finished git_commit git_dirty_hash bundle client_host targets pinned inputs",
     "calls": "id job op op_key call_key partition worker attempt started finished status rows_in rows_out "
     "rows_cached cursor gpu_seconds",
     "ops": "name op_key code_hash packages reaches init args defined_in_job doc",

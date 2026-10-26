@@ -40,6 +40,8 @@ pub struct JobRow {
     pub finished: Option<i64>,
     pub git_commit: Option<String>,
     pub git_dirty_hash: Option<String>,
+    /// The hash of the job's code bundle; `None` for jobs rebuilt from commit logs.
+    pub bundle: Option<String>,
     pub client_host: Option<String>,
     /// JSON list of target descriptions.
     pub targets: String,

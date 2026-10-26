@@ -6,6 +6,7 @@ import os
 import signal
 import subprocess
 import sys
+import tarfile
 import textwrap
 import time
 from collections.abc import Iterable, Iterator
@@ -37,6 +38,28 @@ def test_unlisted_inputs_read_at_job_start_and_recorded(p):
     assert job["status"] == "succeeded"
     assert job["targets"] == ["t.e"]
     assert {i["table"] for i in job["inputs"]} == {"t"}
+
+
+def bundled(p, job_id: str, name: str) -> str:
+    """A file of the code bundle `fg.jobs` records for a job."""
+    [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])
+    with tarfile.open(p.get(job["bundle"])) as tar:
+        return tar.extractfile(name).read().decode()
+
+
+def test_every_job_records_its_code_uncommitted_edits_included(p, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    (tmp_path / "settings.py").write_text("LR = 1\n")
+    monkeypatch.chdir(tmp_path)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    j1 = p.run(t.d).wait()
+    (tmp_path / "settings.py").write_text("LR = 2\n")
+    j2 = p.run(t.d).wait()
+    [b1], [b2] = (rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [j.id]) for j in (j1, j2))
+    assert b1["bundle"] != b2["bundle"]
+    assert bundled(p, j1.id, "settings.py") == "LR = 1\n"
+    assert bundled(p, j2.id, "settings.py") == "LR = 2\n"
 
 
 def test_listing_a_column_reads_its_unlisted_inputs_as_committed(p):

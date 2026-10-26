@@ -172,6 +172,7 @@ class Project:
         self._declared: set[str] = set()
         self._nodes: dict[str, CallNode] = {}
         self._workers: dict[str, dict[str, Any]] = {}
+        self._bundles = _bundle.Bundles()
         if cluster is None:
             self._runtime.register_worker(
                 "default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB", [], "direct"
@@ -395,6 +396,7 @@ class Project:
                 "direct",
             )
         commit, dirty = git_state()
+        root = _bundle.project_root().resolve()
         request = {
             "graph": spec,
             "targets": target_specs,
@@ -404,11 +406,12 @@ class Project:
             "name": name,
             "git_commit": commit,
             "git_dirty_hash": dirty,
+            "bundle": self._bundles.hash(self._runtime, root),
             "client_host": socket.gethostname(),
             "idle_ms": idle_ms,
         }
         if self._cluster is not None:
-            request["code"] = _bundle.code_ref(self._runtime, b.node_objs)
+            request["code"] = _bundle.code_ref(self._runtime, b.node_objs, root)
         return json.dumps(request)
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> Actor:

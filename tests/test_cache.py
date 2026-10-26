@@ -4,6 +4,7 @@ import os
 import pathlib
 import socket
 import sys
+import tarfile
 import warnings
 from collections.abc import Iterator
 
@@ -411,6 +412,22 @@ def test_gc_keeps_latest_and_pinned_versions(p):
     with pytest.raises(fg.VersionGone, match=j2.id):
         p.run(v)
     assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j2.id]) == [{"status": "succeeded"}]
+
+
+def test_gc_keeps_the_code_bundle_of_every_job(p, tmp_path, monkeypatch):
+    (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    (tmp_path / "settings.py").write_text("LR = 1\n")
+    monkeypatch.chdir(tmp_path)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    j1 = p.run(t.y).wait()
+    (tmp_path / "settings.py").write_text("LR = 2\n")
+    p.run(t.y).wait()
+    fg_cli(p, "gc", FG_RETENTION="0")
+    [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [j1.id])
+    assert job["bundle"] in stored_blobs(p._runtime.store_uri)
+    with tarfile.open(p.get(job["bundle"])) as tar:
+        assert tar.extractfile("settings.py").read() == b"LR = 1\n"
 
 
 def test_gc_keeps_versions_within_the_retention_window(p):

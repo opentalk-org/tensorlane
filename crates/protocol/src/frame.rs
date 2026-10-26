@@ -285,6 +285,7 @@ mod tests {
             follow: false,
             calls: Default::default(),
             loops: Default::default(),
+            bundle: "ab".into(),
             code: None,
             partition: None,
             new_tables: Default::default(),

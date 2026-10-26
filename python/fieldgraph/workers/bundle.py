@@ -1,5 +1,6 @@
 """Code bundles (design §6): the project's own source, packed into a content-addressed
-tar archive that workers fetch by hash, plus the pickled call sites of a job. Both are
+tar archive that every job records (`fg.jobs.bundle`) and process workers fetch by hash,
+plus the pickled call sites of a job. Both are
 built deterministically, so the same code gives the same hashes."""
 
 from __future__ import annotations
@@ -48,8 +49,8 @@ def project_root() -> pathlib.Path:
     return pathlib.Path.cwd()
 
 
-def pack(root: pathlib.Path) -> bytes:
-    """A reproducible tar of the project's Python source and lockfiles."""
+def sources(root: pathlib.Path) -> list[pathlib.Path]:
+    """The project's Python source and lockfiles, in bundle order."""
     files = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info"))
@@ -57,6 +58,27 @@ def pack(root: pathlib.Path) -> bytes:
             p = pathlib.Path(dirpath) / f
             if f in KEEP_NAMES or p.suffix in KEEP_SUFFIXES:
                 files.append(p)
+    return files
+
+
+class Bundles:
+    """A project's bundle hash, packed and uploaded again only when a file's path, size or
+    mtime changes."""
+
+    def __init__(self) -> None:
+        self._stamp: tuple[Any, ...] | None = None
+        self._hash = ""
+
+    def hash(self, client: Any, root: pathlib.Path) -> str:
+        files = sources(root)
+        stamp = (root, *((p, s.st_size, s.st_mtime_ns) for p in files for s in [p.stat()]))
+        if stamp != self._stamp:
+            self._hash, self._stamp = client.put_blob_bytes(pack(root, files)), stamp
+        return self._hash
+
+
+def pack(root: pathlib.Path, files: list[pathlib.Path]) -> bytes:
+    """A reproducible tar of `files` under `root`."""
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
         for p in files:
@@ -85,14 +107,12 @@ def _import_paths(root: pathlib.Path) -> list[str]:
     return out
 
 
-def code_ref(client: Any, nodes: dict[str, Any]) -> dict[str, Any]:
-    """Upload the bundle and the job's call sites; returns the run request's `code`."""
+def code_ref(client: Any, nodes: dict[str, Any], root: pathlib.Path) -> dict[str, Any]:
+    """Upload the job's call sites; returns the run request's `code`."""
     from fieldgraph.graph.refs import CallNode
 
-    root = project_root().resolve()
     sites = {nid: n for nid, n in nodes.items() if isinstance(n, CallNode)}
     return {
-        "bundle": client.put_blob_bytes(pack(root)),
         "entry": client.put_blob_bytes(_pickle_sites(sites, root)),
         "root": str(root),
         "paths": _import_paths(root),
