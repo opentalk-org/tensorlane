@@ -166,7 +166,13 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>> {
         return encode_raw(&frame.message, BodyKind::None, &[]);
     };
     let header = serde_json::to_vec(&frame.message).map_err(Error::protocol)?;
-    let mut out = Vec::with_capacity(4 + 1 + 4 + header.len() + b.get_array_memory_size() + 1024);
+    // The rows' own bytes: a slice of a large batch does not reserve its parent's buffers.
+    let rows: usize = b
+        .columns()
+        .iter()
+        .map(|c| c.to_data().get_slice_memory_size().unwrap_or(0))
+        .sum();
+    let mut out = Vec::with_capacity(4 + 1 + 4 + header.len() + rows + 1024);
     out.extend_from_slice(&[0; 4]);
     out.push(BodyKind::Inline as u8);
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());

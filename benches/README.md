@@ -820,7 +820,6 @@ rows (40 MB each), the table load of
 | IPC stream written in place after the header; a large frame read into a buffer of its size, which becomes the body | 0.137 s | 0.174 s | 2.86 s |
 
 - Test mode (no transport) stays at 0.047 s per append.
-- Of the 0.137 s, a temporary timer in the node put its edit (Lance write, `_id` index) at 45–75 ms; building the batch in Python takes 15 ms.
 - The test itself went from 39.0 s to 34.9 s.
 
 ## Known limits these numbers show
