@@ -612,6 +612,26 @@ fn free_capacity(n: &Candidate<'_>, specs: &[WorkerSpec], placed: &[Placement]) 
 }
 
 /// The nodes running the producers of the steps a worker serves, among those placed.
+/// A job failure no node runtime recorded (one that came before its steps ran): its row
+/// in `fg.errors`.
+async fn record_failure(host: &ProjectHost, job: &str, error_type: &str, message: &str) {
+    let system = fg_system::SystemWriter::new(host.tables.clone(), None);
+    system.error(fg_system::ErrorEvent {
+        job: job.to_string(),
+        op: String::new(),
+        call: None,
+        row_id: None,
+        attempt: 1,
+        error_type: error_type.to_string(),
+        message: message.to_string(),
+        traceback: String::new(),
+        time: fg_catalog::now_micros(),
+    });
+    if let Err(e) = system.settle().await {
+        tracing::warn!(%job, "recording the failure of a job: {e}");
+    }
+}
+
 fn producer_nodes(
     index: &fg_graph::GraphIndex<'_>,
     plan: &JobPlan,
@@ -1221,6 +1241,7 @@ impl Server {
             if let Ok(host) = self.project(&project).await {
                 let lost =
                     format!("the node runtime running its non-per-row steps ({node}) was lost");
+                record_failure(&host, &id, "NodeLost", &lost).await;
                 let _ = host.finish(&id, JobOutcome::Failed(lost)).await;
             }
             self.job_done(&id).await;
@@ -2194,6 +2215,10 @@ impl Server {
                     "cancelled" => JobOutcome::Cancelled,
                     _ => JobOutcome::Failed(args["error"].as_str().unwrap_or("").to_string()),
                 };
+                if let (JobOutcome::Failed(e), Some(kind)) = (&outcome, args["unrecorded"].as_str())
+                {
+                    record_failure(&host, job, kind, e).await;
+                }
                 // A split job's home node finished its steps: the job ends with its leases.
                 let split = {
                     let mut jobs = self.jobs.lock().unwrap();
