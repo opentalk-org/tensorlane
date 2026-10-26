@@ -72,7 +72,11 @@ impl Ctx {
             .await?;
         let mut named = Vec::new();
         fg_store::batch_blobs(value, &mut named);
-        let named: Vec<String> = named.iter().map(|k| k.to_hex()).chain([hash.clone()]).collect();
+        let named: Vec<String> = named
+            .iter()
+            .map(|k| k.to_hex())
+            .chain([hash.clone()])
+            .collect();
         // A value is kept with its call record, in the project's store, with the files it names.
         blobs.settle_these(&named).await?;
         if op.options.disk_cache {

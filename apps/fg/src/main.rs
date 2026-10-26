@@ -148,7 +148,10 @@ fn project_name(project: Option<String>) -> Result<String> {
 /// A local project (`project`, else `FG_PROJECT`) in `store`, else `FG_STORE`, else
 /// `~/.fieldgraph/<project>`; its catalog at `FG_CATALOG`, else SQLite in the store.
 /// Tables kept in other stores (`store=` a URI) are placed from the catalog.
-async fn local_project(project: Option<String>, store: Option<String>) -> Result<(Tables, Catalog)> {
+async fn local_project(
+    project: Option<String>,
+    store: Option<String>,
+) -> Result<(Tables, Catalog)> {
     let project = project_name(project)?;
     let store = match store.or_else(|| std::env::var("FG_STORE").ok()) {
         Some(s) => s,

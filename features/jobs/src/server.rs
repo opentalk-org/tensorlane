@@ -107,7 +107,12 @@ fn roots_of<'a>(
         .filter(|n| matches!(&n.kind, fg_protocol::NodeKind::Call { op, .. } if ops.contains(op)))
         .map(|n| n.id.as_str())
         .collect();
-    for n in plan.graph.nodes.iter().filter(|n| calls.contains(n.id.as_str())) {
+    for n in plan
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| calls.contains(n.id.as_str()))
+    {
         if let fg_protocol::NodeKind::Call {
             args, row_table, ..
         } = &n.kind
@@ -209,7 +214,11 @@ fn store_error(
         if candidates.is_empty() {
             "no node".to_string()
         } else {
-            candidates.iter().map(|n| n.host.as_str()).collect::<Vec<_>>().join(", ")
+            candidates
+                .iter()
+                .map(|n| n.host.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         },
         if seen.is_empty() {
             "no node sees it".to_string()
@@ -1279,7 +1288,12 @@ impl Server {
         let mut stores: BTreeSet<String> = BTreeSet::new();
         for (name, host) in self.projects.lock().await.iter() {
             if access.allows(name) {
-                stores.extend(host.tables.other_stores().iter().map(|s| s.uri().to_string()));
+                stores.extend(
+                    host.tables
+                        .other_stores()
+                        .iter()
+                        .map(|s| s.uri().to_string()),
+                );
             }
         }
         Ok(json!({
@@ -1637,10 +1651,17 @@ impl Server {
                     continue;
                 }
                 if accepting.is_empty() {
-                    return Err(no_host_accepts(&spec, plan, &nodes.iter().collect::<Vec<_>>()));
+                    return Err(no_host_accepts(
+                        &spec,
+                        plan,
+                        &nodes.iter().collect::<Vec<_>>(),
+                    ));
                 }
-                let seeing: Vec<&Arc<NodeEntry>> =
-                    accepting.iter().copied().filter(|n| sees(n, &roots)).collect();
+                let seeing: Vec<&Arc<NodeEntry>> = accepting
+                    .iter()
+                    .copied()
+                    .filter(|n| sees(n, &roots))
+                    .collect();
                 let n = seeing
                     .iter()
                     .find(|n| n.id == home.id)
@@ -1835,7 +1856,8 @@ impl Server {
         self.ensure_seen(&project, &plan.stores).await;
         let nodes = self.ready_nodes(&project);
         let roots = roots_of(&plan, None);
-        let seeing: Vec<Arc<NodeEntry>> = nodes.iter().filter(|n| sees(n, &roots)).cloned().collect();
+        let seeing: Vec<Arc<NodeEntry>> =
+            nodes.iter().filter(|n| sees(n, &roots)).cloned().collect();
         if seeing.len() > 1 && partitionable(&plan) {
             return self
                 .lease_chunked(job_id, &project, &host, plan, seeing)
@@ -2810,7 +2832,13 @@ impl Server {
             .iter()
             .map(|s| {
                 let id = s.id().to_string();
-                (s.uri().to_string(), fg_protocol::StoreUse { id, datasets: BTreeSet::new() })
+                (
+                    s.uri().to_string(),
+                    fg_protocol::StoreUse {
+                        id,
+                        datasets: BTreeSet::new(),
+                    },
+                )
             })
             .collect();
         self.ensure_seen(project, &stores).await;
@@ -2831,7 +2859,9 @@ impl Server {
                         .map(|(u, s)| {
                             let why: Vec<String> = ready
                                 .iter()
-                                .filter_map(|n| unseen(n, u, &s.id).map(|w| format!("{}: {w}", n.host)))
+                                .filter_map(|n| {
+                                    unseen(n, u, &s.id).map(|w| format!("{}: {w}", n.host))
+                                })
                                 .collect();
                             format!("{u} ({})", why.join("; "))
                         })

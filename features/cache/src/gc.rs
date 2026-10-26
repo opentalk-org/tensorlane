@@ -310,8 +310,14 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .map(|(_, v)| v)
             .collect();
         let home = root.is_none();
-        report.blobs_removed +=
-            prune_blobs(tables, store, home.then_some(catalog), &kept, jobs.blob_cutoff).await?;
+        report.blobs_removed += prune_blobs(
+            tables,
+            store,
+            home.then_some(catalog),
+            &kept,
+            jobs.blob_cutoff,
+        )
+        .await?;
     }
 
     for job in &jobs.dropped {
@@ -456,8 +462,7 @@ async fn prune_blobs(
         for call in catalog.calls().await? {
             let Some(h) = call.result_blob else { continue };
             if let Ok(bytes) = blobs.read(&h).await
-                && let Ok(reader) =
-                    arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
+                && let Ok(reader) = arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
             {
                 for b in reader.flatten() {
                     batch_blobs(&b, &mut found);

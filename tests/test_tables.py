@@ -351,7 +351,9 @@ def test_a_table_in_another_store_keeps_its_rows_cache_and_files_there(p, tmp_pa
     home = pathlib.Path(p._runtime.store_uri)
     assert store_id(local) != store_id(home)
     assert (local / "tables" / "files.lance").is_dir() and (local / "cache" / "make_file.lance").is_dir()
-    assert not (home / "tables" / "files.lance").exists() and not (home / "cache" / "make_file.lance").exists()
+    assert (
+        not (home / "tables" / "files.lance").exists() and not (home / "cache" / "make_file.lance").exists()
+    )
     assert (home / "tables" / "tags.lance").is_dir()
     [r] = rows(p, "SELECT f.made, t.tag FROM files f JOIN tags t ON f._id = t._id")
     assert r["tag"] == "greeting"
@@ -401,7 +403,9 @@ def test_gc_removes_what_a_move_left_in_the_old_store(p, tmp_path):
     assert r["made"] in stored_blobs(local)
     out = fg_cli(p, "gc", FG_RETENTION="0").stdout
     assert "2 moved copies" in out, out
-    assert not (local / "tables" / "files.lance").exists() and not (local / "cache" / "make_file.lance").exists()
+    assert (
+        not (local / "tables" / "files.lance").exists() and not (local / "cache" / "make_file.lance").exists()
+    )
     assert stored_blobs(local) == set()
     assert rows(p, "SELECT made FROM files") == [r]
     assert p.get(r["made"]).read_text() == "HELLO"

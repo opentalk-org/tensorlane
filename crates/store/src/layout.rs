@@ -80,7 +80,11 @@ enum Contract {
 }
 
 /// An object store and the root prefix of a store in it; `local` for a directory.
-type Located = (Arc<dyn ObjectStore>, object_store::path::Path, Option<PathBuf>);
+type Located = (
+    Arc<dyn ObjectStore>,
+    object_store::path::Path,
+    Option<PathBuf>,
+);
 
 impl Store {
     /// Open (and initialise) a store at a local directory or an object-store URL.
@@ -124,7 +128,11 @@ impl Store {
                 .write_contract()
                 .await
                 .map_err(|e| fail(Unseen::NotWritable(e.to_string())))?,
-            Some(id) => match store.contract().await.map_err(|e| fail(Unseen::Unreachable(e.to_string())))? {
+            Some(id) => match store
+                .contract()
+                .await
+                .map_err(|e| fail(Unseen::Unreachable(e.to_string())))?
+            {
                 Contract::Id(found) if found == id => found,
                 Contract::Id(found) => return Err(fail(Unseen::OtherStore(found))),
                 Contract::Absent | Contract::NoId => return Err(fail(Unseen::Missing)),
@@ -517,7 +525,10 @@ impl Store {
             Ok(_) => Ok(id),
             Err(object_store::Error::AlreadyExists { .. }) => match self.contract().await? {
                 Contract::Id(id) => Ok(id),
-                _ => Err(Error::Storage(format!("{}: {CONTRACT_FILE} has no store_id", self.uri))),
+                _ => Err(Error::Storage(format!(
+                    "{}: {CONTRACT_FILE} has no store_id",
+                    self.uri
+                ))),
             },
             Err(e) => Err(Error::storage(e)),
         }
@@ -525,7 +536,11 @@ impl Store {
 }
 
 /// Where the store at `uri` is, creating a local directory when `create`.
-async fn locate(uri: &str, credentials: Option<&Arc<Credentials>>, create: bool) -> Result<Located> {
+async fn locate(
+    uri: &str,
+    credentials: Option<&Arc<Credentials>>,
+    create: bool,
+) -> Result<Located> {
     if let Some(c) = credentials {
         let url = url::Url::parse(uri).map_err(Error::storage)?;
         if url.scheme() != "s3" {
@@ -575,7 +590,10 @@ async fn locate(uri: &str, credentials: Option<&Arc<Credentials>>, create: bool)
     }
     let dir = dir.canonicalize()?;
     if !dir.is_dir() {
-        return Err(Error::Storage(format!("{}: not a directory", dir.display())));
+        return Err(Error::Storage(format!(
+            "{}: not a directory",
+            dir.display()
+        )));
     }
     Ok((
         Arc::new(LocalFileSystem::new()),

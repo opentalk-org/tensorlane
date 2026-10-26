@@ -57,7 +57,10 @@ const DELETE_CHUNK: usize = 8192;
 enum Placed {
     In(Arc<Store>),
     /// Its root is not seen here: every use fails with why.
-    Lost { uri: String, why: String },
+    Lost {
+        uri: String,
+        why: String,
+    },
 }
 
 impl Placed {
@@ -308,7 +311,9 @@ impl Tables {
         }
         let mut placed = self.placed.write().unwrap();
         match to {
-            Some(s) if s.uri() != self.store.uri() => placed.insert(name.to_string(), Placed::In(s)),
+            Some(s) if s.uri() != self.store.uri() => {
+                placed.insert(name.to_string(), Placed::In(s))
+            }
             _ => placed.remove(name),
         };
         self.opened.lock().unwrap().remove(name);

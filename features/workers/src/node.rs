@@ -545,7 +545,8 @@ impl NodeHost {
             labels.join(",")
         ));
 
-        let first: Vec<String> = serde_json::from_value(joined["stores"].clone()).unwrap_or_default();
+        let first: Vec<String> =
+            serde_json::from_value(joined["stores"].clone()).unwrap_or_default();
         node.clone().watch_stores(first);
         loop {
             while let Some(frame) = incoming.recv().await {

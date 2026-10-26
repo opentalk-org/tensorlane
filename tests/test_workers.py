@@ -195,7 +195,15 @@ def test_placement_errors_fail_at_run(cluster, monkeypatch, module, counter):
 def other_disk_at(path: pathlib.Path, disk: pathlib.Path) -> tuple[str, ...]:
     """A node prefix: the node runs in a mount namespace where `path` is `disk`, as on a
     machine whose disk holds another store at the same path."""
-    return ("unshare", "-rm", "sh", "-c", 'mount --bind "$0" "$1" && shift && exec "$@"', str(disk), str(path))
+    return (
+        "unshare",
+        "-rm",
+        "sh",
+        "-c",
+        'mount --bind "$0" "$1" && shift && exec "$@"',
+        str(disk),
+        str(path),
+    )
 
 
 def test_steps_over_a_store_run_only_on_nodes_that_see_it(tmp_path, monkeypatch, module, counter):
