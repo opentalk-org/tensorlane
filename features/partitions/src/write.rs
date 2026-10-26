@@ -131,7 +131,8 @@ pub struct Applied {
 pub enum Rows {
     /// They may already be there (a retry, a moved lease): merge by `_id`.
     MayExist,
-    /// None of them can be there (a table new to the job, no work done twice): append.
+    /// None of them should be there (a table new to the job, no work done twice): append,
+    /// failing on a row of the job with the same `_id` at another position.
     New,
 }
 
@@ -285,7 +286,7 @@ async fn commit(
             tables.append_rows_with(table, vec![b.clone()], p).await
         }
         Write::Upsert(b) if rows_are == Rows::New => {
-            tables.append_rows(table, vec![b.clone()]).await
+            tables.append_new_rows(table, vec![b.clone()]).await
         }
         Write::Upsert(b) => tables.upsert_rows(table, vec![b.clone()]).await,
         Write::Append(b) => tables.append_rows(table, vec![b.clone()]).await,

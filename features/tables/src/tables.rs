@@ -33,6 +33,17 @@ use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
 const STEPS: usize = 8;
 /// A local store's file that changes before GC removes versions (`Tables::removing_versions`).
 const GC_MARKER: &str = "_gc";
+/// How `Tables::write_rows` relates rows to the table's.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rows {
+    /// Replace rows with the same `_id`.
+    Merge,
+    /// Append, unchecked (cache entries, system records).
+    Append,
+    /// Append, failing on a row of the same job with the same `_id` at another position.
+    New,
+}
+
 /// Name of the scalar index over `_id`.
 pub const ID_INDEX: &str = "__fg_id_idx";
 /// Tables smaller than this are scanned; from here on `_id` is indexed.
@@ -305,12 +316,23 @@ impl Tables {
     /// Insert rows (system columns first), idempotent by `_id`: a row whose `_id` exists
     /// replaces it. Returns the new Lance version.
     pub async fn upsert_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, true, None).await
+        self.write_rows(table, batches, Rows::Merge, None).await
     }
 
     /// Append rows known to be new (no `_id` check). Returns the new Lance version.
     pub async fn append_rows(&self, table: &str, batches: Vec<RecordBatch>) -> Result<Option<u64>> {
-        self.write_rows(table, batches, false, None).await
+        self.write_rows(table, batches, Rows::Append, None).await
+    }
+
+    /// Append rows of a job none of which can be in `table` yet: a row of the same job with
+    /// the same `_id` at another position fails the commit (`duplicate _id`), and nothing
+    /// is written. Returns the new Lance version.
+    pub async fn append_new_rows(
+        &self,
+        table: &str,
+        batches: Vec<RecordBatch>,
+    ) -> Result<Option<u64>> {
+        self.write_rows(table, batches, Rows::New, None).await
     }
 
     /// [`Tables::append_rows`] with `properties` in the commit's transaction
@@ -321,7 +343,7 @@ impl Tables {
         batches: Vec<RecordBatch>,
         properties: HashMap<String, String>,
     ) -> Result<Option<u64>> {
-        self.write_rows(table, batches, false, Some(Arc::new(properties)))
+        self.write_rows(table, batches, Rows::Append, Some(Arc::new(properties)))
             .await
     }
 
@@ -354,7 +376,7 @@ impl Tables {
         &self,
         table: &str,
         batches: Vec<RecordBatch>,
-        merge: bool,
+        rows: Rows,
         properties: Option<Arc<HashMap<String, String>>>,
     ) -> Result<Option<u64>> {
         let batches: Vec<_> = batches.into_iter().filter(|b| b.num_rows() > 0).collect();
@@ -374,7 +396,7 @@ impl Tables {
                     .iter()
                     .map(|b| align_to_schema(&drop_null_columns(b), &schema))
                     .collect::<Result<Vec<_>>>()?;
-                if merge {
+                if rows != Rows::Append {
                     let all = concat_batches(&schema, &aligned).map_err(Error::storage)?;
                     aligned = vec![dedupe_rows(table, &all)?];
                 }
@@ -392,13 +414,17 @@ impl Tables {
                     // Another process (a node runtime) created it first: write into it.
                     Err(e) if e.to_string().contains("already exists") => {
                         drop(_guard);
-                        Box::pin(self.write_rows(table, batches, merge, properties)).await
+                        Box::pin(self.write_rows(table, batches, rows, properties)).await
                     }
                     Err(e) => Err(lerr(e)),
                 }
             }
-            Some(mut ds) if !merge => {
-                let batch = Self::aligned_to(&mut ds, &batches).await?;
+            Some(mut ds) if rows != Rows::Merge => {
+                let mut batch = Self::aligned_to(&mut ds, &batches).await?;
+                if rows == Rows::New {
+                    batch = dedupe_rows(table, &batch)?;
+                    check_duplicates(table, &batch, &existing_rows(&ds, &batch).await?)?;
+                }
                 let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
                 let params = WriteParams {
                     transaction_properties: properties,

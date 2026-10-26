@@ -129,7 +129,9 @@ side).
   coordinator restart gets the same results without the log being built twice.
 - Building a log, cells of rows the same log writes join those rows, and rows upserted into
   a table that had no version when the job was planned are appended when none of the
-  job's work was handed out twice (they cannot exist yet).
+  job's work was handed out twice (they cannot exist yet). Their `_id`s are looked up
+  first: a row of the job with the same `_id` at another position fails the build, and
+  the job, with `DuplicateId` in `fg.errors`.
 - Everything a node runtime commits goes through it: rows and cells of tables, cache
   entries, set-based views (one prepared write of the whole view: files, no rows), and
   system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
