@@ -257,6 +257,10 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
 - **Never share `target/`** (no common `CARGO_TARGET_DIR`). Cargo locks the build
   directory, so worktrees building in parallel would wait on each other, and switching
   branches would rebuild.
+- **Seed a new worktree's `target/` with a copy of a built one** before its first build:
+  `cp -a --reflink=auto <built worktree>/target .claude/worktrees/<name>/target`. An empty
+  `target/` compiles all ~680 dependency crates (lance, DataFusion) again, 10–20 min; a
+  seeded one rebuilds only the changed workspace crates, seconds for `cargo check`.
 - **Python packages** come from the uv cache (`~/.cache/uv`), shared by default. uv
   hard-links from it, so each worktree's `.venv` costs almost no disk. Each worktree has
   its own `.venv` (it holds that worktree's build of `fieldgraph._native`); never share
