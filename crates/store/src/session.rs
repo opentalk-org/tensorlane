@@ -14,9 +14,11 @@ use lance::io::{ObjectStore, ObjectStoreRegistry};
 use lance::session::Session;
 
 /// Bytes of index pages the session caches.
-const INDEX_CACHE: usize = 512 << 20;
-/// Bytes of manifests, file metadata and deletion vectors the session caches.
-const METADATA_CACHE: usize = 256 << 20;
+const INDEX_CACHE: usize = 64 << 20;
+/// Bytes of manifests, file metadata and deletion vectors the session caches. It keeps
+/// the manifest of every version it saw, each as large as the table's fragment list: at
+/// 256 MB a job yielding 5M rows into one table held 1.5 GB (`benches/README.md`).
+const METADATA_CACHE: usize = 64 << 20;
 
 pub struct LanceSession {
     registry: Arc<ObjectStoreRegistry>,
