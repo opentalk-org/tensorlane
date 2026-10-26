@@ -388,6 +388,25 @@ def test_moving_a_table_to_another_store_keeps_its_results_versions_and_cache(p,
     assert (local / "tables" / "words.lance").is_dir(), "the old copy stays until fg gc"
 
 
+def test_gc_removes_what_a_move_left_in_the_old_store(p, tmp_path):
+    local = tmp_path / "local"
+    src = tmp_path / "a.txt"
+    src.write_text("hello")
+    for store in (str(local), None):
+        files = p.table("files", [{"id": "a", "path": str(src)}], store=store)
+        files["made"] = fg.op(make_file)(files.path)
+        j = p.run(files.made).wait()
+        assert j.status == "succeeded", j._error
+    [r] = rows(p, "SELECT made FROM files")
+    assert r["made"] in stored_blobs(local)
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "2 moved copies" in out, out
+    assert not (local / "tables" / "files.lance").exists() and not (local / "cache" / "make_file.lance").exists()
+    assert stored_blobs(local) == set()
+    assert rows(p, "SELECT made FROM files") == [r]
+    assert p.get(r["made"]).read_text() == "HELLO"
+
+
 def test_a_store_that_cannot_hold_a_table_fails_at_definition(p, tmp_path):
     with pytest.raises(ValueError, match="store=False"):
         p.table("t", [{"id": "a"}], store=False)

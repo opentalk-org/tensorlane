@@ -408,8 +408,14 @@ impl Store {
         Ok(bytes)
     }
 
-    /// Remove every object under `rel`.
+    /// Remove every object under `rel`, and in a local dir the directory too.
     pub async fn delete_tree(&self, rel: &str) -> Result<()> {
+        if let Some(dir) = self.local_dir() {
+            return match tokio::fs::remove_dir_all(dir.join(rel)).await {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Error::storage(e)),
+                _ => Ok(()),
+            };
+        }
         for p in self.list_objects(rel).await? {
             self.objects
                 .delete(&self.object_path(&p)?)

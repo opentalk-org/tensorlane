@@ -147,7 +147,8 @@ fn project_name(project: Option<String>) -> Result<String> {
 
 /// A local project (`project`, else `FG_PROJECT`) in `store`, else `FG_STORE`, else
 /// `~/.fieldgraph/<project>`; its catalog at `FG_CATALOG`, else SQLite in the store.
-async fn local_project(project: Option<String>, store: Option<String>) -> Result<(Store, Catalog)> {
+/// Tables kept in other stores (`store=` a URI) are placed from the catalog.
+async fn local_project(project: Option<String>, store: Option<String>) -> Result<(Tables, Catalog)> {
     let project = project_name(project)?;
     let store = match store.or_else(|| std::env::var("FG_STORE").ok()) {
         Some(s) => s,
@@ -167,7 +168,9 @@ async fn local_project(project: Option<String>, store: Option<String>) -> Result
     let url = std::env::var("FG_CATALOG")
         .unwrap_or_else(|_| format!("sqlite://{}", dir.join("_catalog.sqlite").display()));
     let catalog = Catalog::open(&url, &project, store.uri()).await?;
-    Ok((store, catalog))
+    let tables = Tables::new(store);
+    tables.load_placement(&catalog).await?;
+    Ok((tables, catalog))
 }
 
 /// The coordinator's state directory (CA, tokens): `FG_STATE_DIR`.
@@ -219,8 +222,8 @@ async fn coordinator(
 /// Result batches of `fg sql`: from the local store, or streamed from the cluster.
 async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     let Ok(address) = std::env::var("FG_CLUSTER") else {
-        let (store, catalog) = local_project(None, None).await?;
-        let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog);
+        let (tables, catalog) = local_project(None, None).await?;
+        let engine = SqlEngine::new(Arc::new(tables), catalog);
         let stream = engine
             .query(sql, &Params::None, &Snapshot::default())
             .await?;
@@ -258,8 +261,8 @@ async fn diagram(
         None => cluster.or_else(|| std::env::var("FG_CLUSTER").ok()),
     };
     let Some(address) = cluster else {
-        let (store, catalog) = local_project(project, store).await?;
-        let engine = SqlEngine::new(Arc::new(Tables::new(store)), catalog.clone());
+        let (tables, catalog) = local_project(project, store).await?;
+        let engine = SqlEngine::new(Arc::new(tables), catalog.clone());
         return Ok(fg_jobs::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
     };
     let v = cluster_client(&address, project)
@@ -494,19 +497,20 @@ async fn run() -> Result<()> {
             rows,
         } => print!("{}", diagram(job, store, cluster, project, rows).await?),
         Command::Gc => {
-            let (store, catalog) = local_project(None, None).await?;
+            let (tables, catalog) = local_project(None, None).await?;
             let retention = match std::env::var("FG_RETENTION") {
                 Ok(r) => fg_cache::parse_retention(&r)?,
                 Err(_) => fg_cache::DEFAULT_RETENTION,
             };
-            let report = fg_cache::collect(&Tables::new(store), &catalog, retention).await?;
+            let report = fg_cache::collect(&tables, &catalog, retention).await?;
             println!(
-                "collected {} jobs, {} versions ({} bytes), {} cache entries, {} blobs",
+                "collected {} jobs, {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies",
                 report.jobs_collected.len(),
                 report.versions_removed,
                 report.bytes_removed,
                 report.cache_entries_removed,
-                report.blobs_removed
+                report.blobs_removed,
+                report.copies_removed
             );
             for c in &report.columns_dropped {
                 println!("dropped removed column {c}");

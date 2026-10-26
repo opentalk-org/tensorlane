@@ -315,6 +315,23 @@ impl Tables {
         Ok(copied)
     }
 
+    /// Delete the copy of `name` that `root` keeps although `name` lives in another root:
+    /// what a move left behind. Returns whether there was one.
+    pub async fn remove_moved_copy(&self, name: &str, root: &Store) -> Result<bool> {
+        let lock = self.lock(name);
+        let _one = lock.lock().await;
+        let here = self.store_of(name)?;
+        if here.as_deref().unwrap_or(&self.store).uri() == root.uri() {
+            return Ok(false);
+        }
+        let rel = Tables::dataset_rel(name);
+        if root.list_objects(&rel).await?.is_empty() {
+            return Ok(false);
+        }
+        root.delete_tree(&rel).await?;
+        Ok(true)
+    }
+
     /// The project's other store roots in use, each once.
     pub fn other_stores(&self) -> Vec<Arc<Store>> {
         let mut out: Vec<Arc<Store>> = Vec::new();

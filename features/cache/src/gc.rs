@@ -4,8 +4,9 @@
 //! window. GC keeps the latest version of every table, the versions kept jobs read or wrote
 //! (their Lance tags), and the input versions that kept versions of reference views name.
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
-//! cache entries and blobs nothing kept refers to. Job, call, error and log records, and
-//! the code bundles of jobs, are never removed; reading a removed version is `VersionGone`.
+//! cache entries and blobs nothing kept refers to, in every store root, and the copies a
+//! move to another root left behind. Job, call, error and log records, and the code
+//! bundles of jobs, are never removed; reading a removed version is `VersionGone`.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
@@ -44,6 +45,8 @@ pub struct GcReport {
     pub columns_dropped: Vec<String>,
     pub cache_entries_removed: u64,
     pub blobs_removed: u64,
+    /// Copies of tables and caches left in a store root they moved away from.
+    pub copies_removed: u64,
 }
 
 /// `"0"`, `"90"` (seconds), `"30s"`, `"15m"`, `"2h"`, `"7d"`.
@@ -158,8 +161,9 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     let names: Vec<String> = refs_first.into_iter().map(|(_, n)| n).collect();
     // (input, version) that kept reference views name.
     let mut kept_ref_versions: HashSet<(String, u64)> = HashSet::new();
-    // Each kept version (project tables and caches), for the reference scans below.
-    let mut kept_versions: Vec<Dataset> = Vec::new();
+    // Each kept version (project tables and caches) by the uri of its store root, for the
+    // reference scans below.
+    let mut kept_versions: Vec<(String, Dataset)> = Vec::new();
     let mut kept_tables: Vec<Dataset> = Vec::new();
     for name in &names {
         let Some(mut ds) = tables.latest(name).await? else {
@@ -277,10 +281,38 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         if !name.starts_with("cache:") {
             kept_tables.extend(versions.iter().cloned());
         }
-        kept_versions.extend(versions);
+        let root = match tables.store_of(name)? {
+            Some(s) => s.uri().to_string(),
+            None => tables.store().uri().to_string(),
+        };
+        kept_versions.extend(versions.into_iter().map(|v| (root.clone(), v)));
     }
 
-    report.blobs_removed = prune_blobs(tables, catalog, &kept_versions, jobs.blob_cutoff).await?;
+    // A root no process here sees keeps what it holds; the tables in it failed above.
+    let mut roots = vec![None];
+    for (uri, id) in catalog.stores().await? {
+        if uri != tables.store().uri()
+            && let Ok(s) = tables.attach(&uri, Some(&id)).await
+        {
+            roots.push(Some(s));
+        }
+    }
+    for root in &roots {
+        let store = root.as_deref().unwrap_or(tables.store());
+        for name in &names {
+            if tables.remove_moved_copy(name, store).await? {
+                report.copies_removed += 1;
+            }
+        }
+        let kept: Vec<&Dataset> = kept_versions
+            .iter()
+            .filter(|(r, _)| r == store.uri())
+            .map(|(_, v)| v)
+            .collect();
+        let home = root.is_none();
+        report.blobs_removed +=
+            prune_blobs(tables, store, home.then_some(catalog), &kept, jobs.blob_cutoff).await?;
+    }
 
     for job in &jobs.dropped {
         catalog.mark_collected(job).await?;
@@ -389,14 +421,15 @@ async fn prune_cache(
     Ok(removed)
 }
 
-/// Erase blobs older than `cutoff` that no kept version, no call result and no job's code
-/// bundle refers to.
+/// Erase blobs of `store` older than `cutoff` that no kept version in it refers to, nor, in
+/// the project's store (`catalog`), a call result or a job's code bundle.
 /// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
 /// so memory stays bounded however many blobs there are; one merge finds the difference.
 async fn prune_blobs(
     tables: &Tables,
-    catalog: &Catalog,
-    kept: &[Dataset],
+    store: &fg_store::Store,
+    catalog: Option<&Catalog>,
+    kept: &[&Dataset],
     cutoff: i64,
 ) -> Result<u64> {
     let mut referenced = KeySet::new(KEYSET_CAP);
@@ -418,24 +451,27 @@ async fn prune_blobs(
             referenced.extend(found.drain(..))?;
         }
     }
-    let blobs = tables.store().blobs();
-    for call in catalog.calls().await? {
-        let Some(h) = call.result_blob else { continue };
-        if let Ok(bytes) = blobs.read(&h).await
-            && let Ok(reader) = arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
-        {
-            for b in reader.flatten() {
-                batch_blobs(&b, &mut found);
-                referenced.extend(found.drain(..))?;
+    let blobs = store.blobs();
+    if let Some(catalog) = catalog {
+        for call in catalog.calls().await? {
+            let Some(h) = call.result_blob else { continue };
+            if let Ok(bytes) = blobs.read(&h).await
+                && let Ok(reader) =
+                    arrow_ipc::reader::StreamReader::try_new(bytes.as_slice(), None)
+            {
+                for b in reader.flatten() {
+                    batch_blobs(&b, &mut found);
+                    referenced.extend(found.drain(..))?;
+                }
+            }
+            if let Some(k) = Key::from_hex(&h) {
+                referenced.push(k)?;
             }
         }
-        if let Some(k) = Key::from_hex(&h) {
-            referenced.push(k)?;
-        }
-    }
-    for job in catalog.jobs().await? {
-        if let Some(k) = job.bundle.as_deref().and_then(Key::from_hex) {
-            referenced.push(k)?;
+        for job in catalog.jobs().await? {
+            if let Some(k) = job.bundle.as_deref().and_then(Key::from_hex) {
+                referenced.push(k)?;
+            }
         }
     }
     let mut old = KeySet::new(KEYSET_CAP);
