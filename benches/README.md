@@ -41,6 +41,7 @@ uv run --project python python benches/audio_network.py 1 1,4     # network byte
 uv run --project python python benches/tensor_handoff.py        # tensors between workers, local cluster
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
+uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -773,6 +774,20 @@ interval, debug builds), with the store on moto S3 behind a counting proxy per n
   again and sent in a log of its own. Ticks at a phase of each node's own keep that rare
   when nodes start together.
 - At 100 machines this projects to about 60–70 non-blob PUTs/s, not measured.
+
+## Code bundle per job
+
+Every job records its packed project source (`fg.jobs.bundle`, design §6).
+`benches/bundle.py 50` runs from the repository root, the worst case of the test suite:
+94 files, 2.8 MB packed. A 10-row all-hit rerun in test mode, two runs of 50 jobs each:
+
+| Bundle | Median | p99 |
+| --- | --- | --- |
+| none | 14.5–15.1 ms | 44–56 ms |
+| packed and uploaded every run | 30.0–32.2 ms | 56–82 ms |
+| packed only when a file's path, size or mtime changes (`Bundles`) | 17.6–17.7 ms | 33–47 ms |
+
+The remaining 3 ms are the walk and `stat` of the project's files.
 
 ## Known limits these numbers show
 

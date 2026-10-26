@@ -2439,7 +2439,7 @@ impl Server {
     ) -> Result<String> {
         if req.code.is_none() {
             return Err(Error::Definition(
-                "a cluster run needs the job's code bundle".into(),
+                "a cluster run needs the job's call sites and import paths (`code`)".into(),
             ));
         }
         // Workers must fit the cluster before anything is recorded.
