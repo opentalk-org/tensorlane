@@ -536,7 +536,9 @@ impl Conn {
         } = &mut self.rx.inner
         {
             if shm.is_some() && release.is_none() {
-                // Regions and lent buffers this side is done with go back to the peer.
+                // Regions and lent buffers this side is done with go back to the peer. `Held`
+                // sends from `Drop`, so the channel cannot block; it holds at most one entry
+                // per region of the peer's arena still unreused and per buffer it still lends.
                 let (rel_tx, mut rel_rx) = mpsc::unbounded_channel::<Back>();
                 tokio::spawn(async move {
                     while let Some(back) = rel_rx.recv().await {

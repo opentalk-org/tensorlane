@@ -859,7 +859,8 @@ changes only how v1 is laid out across machines, never what a user sees.
     the total. Every queue keeps its next 4 batches in memory and shares the rest of the
     limit, a stored queue up to 64 MB; past that, stored queues spill to local disk and
     `store=False` queues block.
-  - **Bounded resources.** Every in-memory queue is bounded; a worker gets its next
+  - **Bounded resources.** Every in-memory queue is bounded, including a stage's finished
+    batches waiting for its readers; a worker gets its next
     `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
     waiting for upload are bounded, so a slow object store blocks the producer; the disk
     cache evicts committed blobs; index builds (`_id`, cache keys) sort in 64 MB and spill

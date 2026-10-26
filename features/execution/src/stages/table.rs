@@ -617,8 +617,7 @@ impl TableStage {
         outs: &[Reader],
     ) -> Result<()> {
         let inflight = ctx.config.inflight_batches.max(1);
-        let permits = Arc::new(tokio::sync::Semaphore::new(inflight));
-        let (tx, mut done) = tokio::sync::mpsc::unbounded_channel::<(u64, Result<Option<Msg>>)>();
+        let (slots, mut done) = Inflight::new(inflight);
         let chunk = Arc::new(self.chunk_rows(ctx.config.batch_rows));
         let feeder = async {
             let mut seq = 0u64;
@@ -641,39 +640,28 @@ impl TableStage {
                     msg
                 };
                 if msg.kind.is_deleted() {
-                    let all = permits
-                        .clone()
-                        .acquire_many_owned(inflight as u32)
-                        .await
-                        .map_err(Error::worker)?;
-                    let _ = tx.send((seq, Ok(Some(msg))));
-                    drop(all);
+                    slots.all().await?.finish(seq, Ok(Some(msg))).await;
                 } else {
-                    let permit = permits
-                        .clone()
-                        .acquire_owned()
-                        .await
-                        .map_err(Error::worker)?;
-                    let (this, ctx, tx) = (self.clone(), ctx.clone(), tx.clone());
+                    let slot = slots.one().await?;
+                    let (this, ctx) = (self.clone(), ctx.clone());
                     let chunk = chunk.clone();
                     tokio::spawn(async move {
                         let (rows, started) = (msg.batch.num_rows(), Instant::now());
                         let r = this.process(&ctx, msg).await;
                         chunk.finished(rows, started.elapsed());
-                        let _ = tx.send((seq, r));
-                        drop(permit);
+                        slot.finish(seq, r).await;
                     });
                 }
                 seq += 1;
             }
-            drop(tx);
+            drop(slots);
             Ok::<_, Error>(())
         };
         let (ordered, unordered): (Vec<&Reader>, Vec<&Reader>) =
             outs.iter().partition(|r| r.out.is_ordered());
         let drain = async {
             let mut reorder = ReorderBuffer::new(&ctx.memory);
-            while let Some((seq, r)) = done.recv().await {
+            while let Some((seq, r, permit)) = done.recv().await {
                 let m = r?;
                 if let Some(m) = &m {
                     send(&unordered, m).await?;
@@ -684,6 +672,7 @@ impl TableStage {
                         send(&ordered, &m).await?;
                     }
                 }
+                drop(permit);
             }
             if reorder.waiting() > 0 {
                 return Err(Error::Worker(format!(
@@ -1392,6 +1381,55 @@ fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBa
 /// How long a chunk of a stage batch should take through the table's columns.
 const CHUNK_TIME: Duration = Duration::from_millis(100);
 
+type Done = (u64, Result<Option<Msg>>, tokio::sync::OwnedSemaphorePermit);
+
+/// Batches being processed or finished and not yet taken by the drain: at most `n`. A
+/// finished batch's result carries its permit, so a drain blocked on a slow reader stops the
+/// feeder instead of letting results pile up.
+struct Inflight {
+    permits: Arc<tokio::sync::Semaphore>,
+    n: u32,
+    tx: tokio::sync::mpsc::Sender<Done>,
+}
+
+/// A place for one batch's result (or, for a delete, all of them).
+struct Slot {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    tx: tokio::sync::mpsc::Sender<Done>,
+}
+
+impl Inflight {
+    fn new(n: usize) -> (Inflight, tokio::sync::mpsc::Receiver<Done>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(n);
+        let permits = Arc::new(tokio::sync::Semaphore::new(n));
+        let n = n as u32;
+        (Inflight { permits, n, tx }, rx)
+    }
+
+    async fn one(&self) -> Result<Slot> {
+        self.slot(1).await
+    }
+
+    /// Waits for every batch before it to be taken by the drain.
+    async fn all(&self) -> Result<Slot> {
+        self.slot(self.n).await
+    }
+
+    async fn slot(&self, n: u32) -> Result<Slot> {
+        let permit = self.permits.clone().acquire_many_owned(n).await;
+        Ok(Slot {
+            permit: permit.map_err(Error::worker)?,
+            tx: self.tx.clone(),
+        })
+    }
+}
+
+impl Slot {
+    async fn finish(self, seq: u64, r: Result<Option<Msg>>) {
+        let _ = self.tx.send((seq, r, self.permit)).await;
+    }
+}
+
 /// The rows per chunk: starts at the smallest, at most doubles after each chunk that
 /// finished within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one.
 struct ChunkRows {
@@ -1424,6 +1462,27 @@ impl ChunkRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn finished_batches_hold_their_slot_until_the_drain_takes_them() {
+        let (slots, mut done) = Inflight::new(2);
+        for seq in 0..2 {
+            slots.one().await.unwrap().finish(seq, Ok(None)).await;
+        }
+        assert!(
+            slots.one().now_or_never().is_none(),
+            "two results wait for the drain: no third batch starts"
+        );
+        let taken = done.recv().await.unwrap();
+        assert!(slots.one().now_or_never().is_none());
+        drop(taken);
+        assert!(slots.one().now_or_never().is_some());
+        assert!(
+            slots.all().now_or_never().is_none(),
+            "a delete waits for the drain"
+        );
+    }
 
     #[test]
     fn chunks_grow_while_fast_and_shrink_to_fit_slow_rows() {

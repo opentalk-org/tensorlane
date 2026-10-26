@@ -28,7 +28,9 @@ edges (`edge.rs`):
   cell keys → probe 1 (the row's own `__fg_key_<c>` under the pinned recipe) → probe 2
   (the op cache) → misses to `WorkerPool::call_rows` → cells and cache entries to the sinks.
   Up to `inflight_batches` (4) batches run at once and leave as they finish; ordered
-  readers get them back in input order through the reorder buffer (`reorder.rs`).
+  readers get them back in input order through the reorder buffer (`reorder.rs`). A
+  finished batch keeps its slot until the readers take it, so a slow reader stops the
+  stage after 4 batches.
   - **Chunks.** Each batch is cut into chunks that take about 100 ms through all the
     columns (`ChunkRows`): 1 row at first, at most doubling after each faster chunk,
     shrinking to fit after a slower one. A column 10 ms per row gets chunks of about 10
