@@ -211,7 +211,7 @@ impl Tables {
         let total: u64 = ds.fragments().iter().map(rows).sum();
         let mut create = Vec::new();
         // Indexes to fold, by the segments each fold merges (`OptimizeOptions`).
-        let mut fold: HashMap<Option<usize>, Vec<String>> = HashMap::new();
+        let mut fold: HashMap<usize, Vec<String>> = HashMap::new();
         for w in &wanted {
             let Some(segs) = segments.get(w.name.as_str()) else {
                 let due = match w.kind {
@@ -255,39 +255,44 @@ impl Tables {
                 }
             }
             let unindexed = appended + rewritten;
-            // Merging rows into a BTREE costs a pass over it, so it waits until the rows
-            // outside its largest segment are a quarter of that segment's: amortized, each row
-            // is merged in O(1) times. Until then the unindexed fragments get delta segments,
-            // so no commit scans more than a few. A zone map's fold reads the unindexed rows
-            // and its zones alone, so appended rows are folded at once; a fragment cells
-            // trickle into is withdrawn again by each commit, so rewritten ones wait like a
-            // BTREE's.
-            let options = match w.kind {
-                Kind::BTree => {
-                    let base = segs
+            // Merging rows into an index costs a pass over it, so a full merge waits until the
+            // rows outside its largest segment are a quarter of that segment's: amortized,
+            // each row is merged in O(1) times. Until then new rows get delta segments, and
+            // past `DELTAS` the deltas merge. A BTREE gets a delta every few fragments, so no
+            // commit scans more than a few; a zone map every `ZONE_ROWS` appended rows. A
+            // fragment cells trickle into is withdrawn again by each commit, so rewritten
+            // fragments wait for a quarter of the indexed rows before a zone map takes them.
+            let base = segs
+                .iter()
+                .map(|s| {
+                    let b = s.fragment_bitmap.as_ref();
+                    ds.fragments()
                         .iter()
-                        .map(|s| {
-                            let b = s.fragment_bitmap.as_ref();
-                            ds.fragments()
-                                .iter()
-                                .filter(|f| b.is_some_and(|b| b.contains(f.id as u32)))
-                                .map(rows)
-                                .sum::<u64>()
-                        })
-                        .max()
-                        .unwrap_or(0);
-                    if unindexed + indexed - base >= ID_INDEX_MIN_ROWS.max(base / 4) {
-                        Some(Some(segs.len()))
-                    } else if segs.len() > DELTAS {
-                        Some(Some(segs.len() - 1))
-                    } else if unindexed_fragments >= UNINDEXED_FRAGMENTS {
-                        Some(Some(0))
-                    } else {
-                        None
-                    }
-                }
-                Kind::Zone => (appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4))
-                    .then_some(None),
+                        .filter(|f| b.is_some_and(|b| b.contains(f.id as u32)))
+                        .map(rows)
+                        .sum::<u64>()
+                })
+                .max()
+                .unwrap_or(0);
+            let (min_rows, due) = match w.kind {
+                Kind::BTree => (
+                    ID_INDEX_MIN_ROWS,
+                    unindexed_fragments >= UNINDEXED_FRAGMENTS,
+                ),
+                Kind::Zone => (
+                    ZONE_ROWS,
+                    appended >= ZONE_ROWS || rewritten >= ZONE_ROWS.max(indexed / 4),
+                ),
+            };
+            let full = unindexed + indexed - base >= min_rows.max(base / 4);
+            let options = if full && (due || matches!(w.kind, Kind::BTree)) {
+                Some(segs.len())
+            } else if segs.len() > DELTAS {
+                Some(segs.len() - 1)
+            } else if due {
+                Some(0)
+            } else {
+                None
             };
             if let Some(merged) = options {
                 fold.entry(merged).or_default().push(w.name.clone());
@@ -330,7 +335,7 @@ impl Tables {
         }
         for (merged, names) in fold {
             let options = OptimizeOptions::new()
-                .num_indices_to_merge(merged)
+                .num_indices_to_merge(Some(merged))
                 .index_names(names);
             ds.optimize_indices(&options).await.map_err(lerr)?;
         }
@@ -422,6 +427,21 @@ mod tests {
         n.sort();
         n.dedup();
         n
+    }
+
+    /// The segments of index `name` of `table`, by uuid.
+    async fn segments(t: &Tables, table: &str, name: &str) -> Vec<String> {
+        let ds = t.latest(table).await.unwrap().unwrap();
+        let mut ids: Vec<String> = ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|i| i.name == name)
+            .map(|i| i.uuid.to_string())
+            .collect();
+        ids.sort();
+        ids
     }
 
     /// Fragments of `table` that index `name` does not cover.
@@ -533,6 +553,36 @@ mod tests {
         let (indexed, scanned) = both_ways(&t, "t", "_id IN ('r3', 'r395')").await;
         assert_eq!(indexed, ["r3", "r395"]);
         assert_eq!(indexed, scanned);
+    }
+
+    #[tokio::test]
+    async fn appended_rows_get_zone_map_deltas_until_a_quarter_of_its_rows() {
+        let (_tmp, t) = tables().await;
+        let z = ZONE_ROWS;
+        t.append_rows("t", vec![rows(0, 5 * z, "job-a")])
+            .await
+            .unwrap();
+        let base = segments(&t, "t", "__fg_zone_x").await;
+        t.append_rows("t", vec![rows(5 * z, 6 * z, "job-b")])
+            .await
+            .unwrap();
+        let now = segments(&t, "t", "__fg_zone_x").await;
+        assert_eq!(now.len(), 2, "a delta, the base left as it is");
+        assert!(now.contains(&base[0]));
+        assert_eq!(unindexed(&t, "t", "__fg_zone_x").await, 0);
+        for filter in [
+            "x >= 327600 AND x < 327700",
+            "x >= 393100 AND x < 393200",
+            "x = 5",
+        ] {
+            let (indexed, scanned) = both_ways(&t, "t", filter).await;
+            assert!(!indexed.is_empty());
+            assert_eq!(indexed, scanned, "{filter}");
+        }
+        t.append_rows("t", vec![rows(6 * z, 7 * z, "job-b")])
+            .await
+            .unwrap();
+        assert_eq!(segments(&t, "t", "__fg_zone_x").await.len(), 1, "merged");
     }
 
     #[tokio::test]

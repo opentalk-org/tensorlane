@@ -40,8 +40,9 @@ and the node runtime that wrote an edit for the edit.
 - `__fg_zone_<c>` is a ZONEMAP (minimum, maximum and null count of each 8 192 rows) on every
   other column of type number, string, boolean, date or timestamp, system columns
   included. Lists, structs, binary and file columns get none. A table gets them at 65 536
-  rows, and every 65 536 appended rows are folded in: a fold reads only the rows not
-  covered and appends their zones.
+  rows, and every 65 536 appended rows get a delta segment holding their zones. Segments
+  merge as a BTREE's do, so each zone is written a bounded number of times, not once per
+  fold.
 - A column has one index: Lance answers a filter with the first index it finds on the
   column, and a zone map in front of a BTREE would turn an exact lookup into a scan of
   zones.
