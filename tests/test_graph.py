@@ -3,6 +3,7 @@
 import asyncio
 import os
 import pathlib
+import secrets
 import subprocess
 from collections.abc import Iterable, Iterator
 
@@ -515,20 +516,21 @@ def test_an_unset_secret_fails_naming_it(p, monkeypatch):
     assert "FG_NOT_SET" in errs[0]["message"]
 
 
-@pytest.mark.in_process("the secret is a literal in this file, which a cluster run ships in its code bundle")
 def test_stored_secrets_are_sealed_everywhere(p, monkeypatch, tmp_path):
+    # Not a literal: the job's code bundle holds this file.
+    value = secrets.token_hex(16)
     monkeypatch.setenv("FG_SECRET_KEY_FILE", str(tmp_path / "keys" / "secret.key"))
     monkeypatch.delenv("FG_STORED", raising=False)
-    p._runtime.set_secret("FG_STORED", "s3cr3t-stored-value")
+    p._runtime.set_secret("FG_STORED", value)
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(uses_secret)(t.x, token=fg.secret("FG_STORED"))
     j = p.run(t.y).wait()
     assert j.status == "succeeded", j._error
-    assert rows(p, "SELECT y FROM t") == [{"y": f"1:{len('s3cr3t-stored-value')}"}]
+    assert rows(p, "SELECT y FROM t") == [{"y": f"1:{len(value)}"}]
     store = pathlib.Path(p._runtime.store_uri.removeprefix("file://"))
     for f in store.rglob("*"):
         if f.is_file():
-            assert b"s3cr3t" not in f.read_bytes(), f
+            assert value.encode() not in f.read_bytes(), f
 
 
 def test_secret_placeholders_show_only_their_name(monkeypatch):

@@ -554,8 +554,10 @@ def test_each_distinct_traceback_is_stored_once(p):
 
 
 def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
+    # Not a literal: the job's code bundle holds this file.
+    gone = os.urandom(1000)
     secret = tmp_path / "takedown.bin"
-    secret.write_bytes(b"remove me " * 100)
+    secret.write_bytes(gone)
     keep = tmp_path / "keep.bin"
     keep.write_bytes(b"keep me")
     t = p.table(
@@ -580,8 +582,9 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
                 .to_pylist()
             )
             assert "gone" not in ids, f"{path.name} version {v['version']}"
-    assert len(stored_blobs(store)) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
-    left = [f for f in store.rglob("*") if f.is_file() and b"remove me remove me" in f.read_bytes()]
+    bundles = {r["bundle"] for r in rows(p, "SELECT bundle FROM fg.jobs")}
+    assert len(stored_blobs(store) - bundles) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
+    left = [f for f in store.rglob("*") if f.is_file() and gone in f.read_bytes()]
     assert left == [], "the deleted blob's bytes are erased, not only hidden by a deletion vector"
     left = [f for f in (store / "tables").rglob("*") if f.is_file() and b"SECRETNOTE" in f.read_bytes()]
     assert left == [], "no kept version references a data file that holds the deleted row"
