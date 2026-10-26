@@ -712,8 +712,9 @@ impl TableStage {
 
     /// A listed editable table is read live (design §3.4): edits after the version read at
     /// job start flow through the columns to the readers. An updated row is sent as a delete
-    /// then the new row; a deleted row as a delete. A finite job takes the edits made until
-    /// its scan ends; a continuous job follows edits until it is cancelled.
+    /// then the new row; a deleted row as a delete. Edits not known by `_id` (too many, or
+    /// one too large to diff) send the table again (`reread`). A finite job takes the edits
+    /// made until its scan ends; a continuous job follows edits until it is cancelled.
     async fn follow_edits(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
@@ -723,15 +724,10 @@ impl TableStage {
         let mut rx = ctx.tables.subscribe(&self.table);
         loop {
             ctx.check_cancelled()?;
-            let changes = ctx
-                .tables
-                .changes_since(&self.table, version)
-                .ok_or_else(|| {
-                    Error::Storage(format!(
-                        "{}: too many edits since version {version} to follow live",
-                        self.table
-                    ))
-                })?;
+            let Some(changes) = ctx.tables.changes_since(&self.table, version) else {
+                version = self.reread(ctx, outs, version).await?;
+                continue;
+            };
             if changes.version > version {
                 let gone: Vec<String> = changes
                     .deleted
@@ -768,6 +764,32 @@ impl TableStage {
             }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await;
         }
+    }
+
+    /// Send every row of the table again after a delete of every row of `version`; returns
+    /// the version read.
+    async fn reread(&self, ctx: &Arc<Ctx>, outs: &[Reader], version: u64) -> Result<u64> {
+        let readers: Vec<&Reader> = outs.iter().collect();
+        let (read, msgs) = reread(&ctx.tables, &self.table, version, ctx.config.batch_rows).await?;
+        let mut msgs = std::pin::pin!(msgs);
+        while let Some(m) = msgs.try_next().await? {
+            let mut b = m.batch;
+            if let Some(r) = ctx.plan.partition {
+                b = in_partitions(&b, r)?;
+            }
+            if m.kind.is_deleted() {
+                let ids = b.project(&[b.schema().index_of("_id").map_err(Error::storage)?]);
+                send(&readers, &Msg::deleted_rows(ids.map_err(Error::storage)?)).await?;
+                continue;
+            }
+            if let Some(m) = self
+                .process(ctx, Msg::rows(self.mask_stale(ctx, b)?, true))
+                .await?
+            {
+                send(&readers, &m).await?;
+            }
+        }
+        Ok(read)
     }
 
     /// A growing system table read live in a continuous job (design §3.7): its rows, then
@@ -1357,6 +1379,37 @@ fn lazy_args_failed(columns: &[ColumnPlan], c: &ColumnPlan, lazy: &Lazy, i: usiz
 
 /// The rows of `b` in partitions `r`: a row's partition follows its root `_id` (its
 /// `_parent` for a 1→N child).
+/// The `_id`s (and `_parent`s) of `table` at `version` as deletes, then the rows of its latest version, a
+/// batch at a time; and the version those rows are from.
+async fn reread(
+    tables: &fg_tables::Tables,
+    table: &str,
+    version: u64,
+    batch_rows: usize,
+) -> Result<(u64, impl futures::Stream<Item = Result<Msg>> + use<>)> {
+    let gone = match version {
+        0 => None,
+        v => {
+            let mut scan = tables.at(table, v).await?.scan();
+            scan.project(&["_id", "_parent"]).map_err(Error::storage)?;
+            scan.batch_size(batch_rows);
+            Some(scan.try_into_stream().await.map_err(Error::storage)?)
+        }
+    };
+    let gone = futures::stream::iter(gone)
+        .flatten()
+        .map(|b| b.map(Msg::deleted_rows).map_err(Error::storage));
+    let Some(ds) = tables.latest(table).await? else {
+        return Ok((0, gone.boxed()));
+    };
+    let read = ds.version().version;
+    let rows = tables
+        .scan_addressed(&ds, batch_rows)
+        .await?
+        .map(|b| b.map(|b| Msg::rows(b, true)));
+    Ok((read, gone.chain(rows).boxed()))
+}
+
 fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBatch> {
     use arrow::array::{BooleanArray, StringArray};
     let ids = b
@@ -1482,6 +1535,73 @@ mod tests {
             slots.all().now_or_never().is_none(),
             "a delete waits for the drain"
         );
+    }
+
+    #[tokio::test]
+    async fn a_reread_deletes_what_was_read_then_sends_the_latest_rows() {
+        use arrow::array::Int64Array;
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = fg_tables::Tables::new(store);
+        let rows = |ids: &[&str], x: &[i64]| {
+            let user = RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from(x.to_vec())) as ArrayRef,
+            )])
+            .unwrap();
+            fg_tables::with_system_columns(
+                fg_tables::SystemColumns {
+                    ids: ids.iter().map(|s| s.to_string()).collect(),
+                    positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
+                    job: None,
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        let v1 = t
+            .upsert_rows("t", vec![rows(&["a", "b", "c"], &[1, 2, 3])])
+            .await
+            .unwrap();
+        t.upsert_rows("t", vec![rows(&["b", "d"], &[20, 4])])
+            .await
+            .unwrap();
+        let v2 = t.delete("t", "_id = 'c'").await.unwrap().unwrap();
+        let (read, msgs) = reread(&t, "t", v1.unwrap(), 2).await.unwrap();
+        assert_eq!(read, v2);
+        let msgs: Vec<Msg> = msgs.try_collect().await.unwrap();
+        let ids = |deleted: bool| -> Vec<String> {
+            let mut v: Vec<String> = msgs
+                .iter()
+                .filter(|m| m.kind.is_deleted() == deleted)
+                .flat_map(|m| strings(&m.batch, "_id").into_iter().flatten())
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(ids(true), ["a", "b", "c"]);
+        assert_eq!(ids(false), ["a", "b", "d"]);
+        let first_row = msgs.iter().position(|m| !m.kind.is_deleted()).unwrap();
+        assert!(msgs[first_row..].iter().all(|m| !m.kind.is_deleted()));
+        let b = msgs
+            .iter()
+            .find(|m| !m.kind.is_deleted() && strings(&m.batch, "_id").contains(&Some("b".into())));
+        let b = &b.unwrap().batch;
+        let i = strings(b, "_id")
+            .iter()
+            .position(|s| s.as_deref() == Some("b"))
+            .unwrap();
+        let x = b
+            .column_by_name("x")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert_eq!(x.value(i), 20);
     }
 
     #[test]

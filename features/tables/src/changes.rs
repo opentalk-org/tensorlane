@@ -1,7 +1,8 @@
 //! Edits of editable tables as they happen, for jobs that list a table and read it live
 //! (design §3.4): each edit is a version plus the `_id`s it wrote or deleted. Readers ask for
 //! the edits since the version they last read. The journal is bounded; a reader that falls
-//! further behind than it reads the table again.
+//! further behind than it, or before an edit too large to diff (`reset`), reads the table
+//! again.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

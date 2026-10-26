@@ -87,12 +87,13 @@ impl Tables {
     }
 
     /// An edit another process made, too large to record by `_id`: readers of an earlier
-    /// version fail to follow the table live.
+    /// version read the table again.
     pub fn record_reset(&self, table: &str, version: u64) {
         self.changes.reset(table, version);
     }
 
-    /// Edits of an editable table after `version`; `None` once they are too far back.
+    /// Edits of an editable table after `version`; `None` when they are not known by `_id`
+    /// (too far back, or before a reset): the reader reads the table again.
     pub fn changes_since(&self, table: &str, version: u64) -> Option<crate::changes::Changes> {
         self.changes.since(table, version)
     }

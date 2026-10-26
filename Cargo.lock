@@ -2678,6 +2678,7 @@ dependencies = [
  "fg-streaming",
  "fg-system",
  "fg-tables",
+ "fg-testing",
  "futures",
  "lance",
  "serde",

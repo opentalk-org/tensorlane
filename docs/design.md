@@ -876,7 +876,8 @@ changes only how v1 is laid out across machines, never what a user sees.
     4 passes, holding an `_id` and a hash for about 262 144 rows of each version at once.
     When more than 262 144 rows differ, or the changed fragments hold more than 4 × 262 144
     rows, the diff stops: the view sends every row downstream as changed or is recomputed,
-    and a job following the table live fails with "too many edits".
+    and a job following the table live deletes every row it read and reads the table
+    again, a batch at a time.
   - **Gone and orphan rows** (rows of a `t.of(T)` table gone from its yields table, 1→N
     children whose parent is gone) are deleted as their query streams, 1000 `_id`s at a time. Not
     bounded: the query's `_id NOT IN (SELECT _id …)` builds a DataFusion hash table of
