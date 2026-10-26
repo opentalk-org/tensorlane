@@ -379,10 +379,6 @@ struct Ticket {
     until: std::time::Instant,
 }
 
-fn overlap(a: &PartitionRange, b: &PartitionRange) -> bool {
-    a.count == b.count && a.lo < b.hi && b.lo < a.hi
-}
-
 /// How long a client has to present its data ticket to the node runtime it names.
 const TICKET_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -1837,7 +1833,7 @@ impl Server {
             let mine = self.held.lock().unwrap().get(&project).and_then(|held| {
                 c.queue
                     .iter()
-                    .position(|r| held.iter().any(|(h, n)| n == node && overlap(h, r)))
+                    .position(|r| held.iter().any(|(h, n)| n == node && h.overlaps(r)))
             });
             let next = match mine {
                 Some(i) => c.queue.remove(i),
@@ -1934,7 +1930,7 @@ impl Server {
                     c.left -= 1;
                     let mut held = self.held.lock().unwrap();
                     let held = held.entry(project.clone()).or_default();
-                    held.retain(|(r, _)| !overlap(r, &lease.range));
+                    held.retain(|(r, _)| !r.overlaps(&lease.range));
                     held.push((lease.range, lease.node.clone()));
                 }
                 "cancelled" => c.cancel(),

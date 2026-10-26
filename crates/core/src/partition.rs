@@ -31,6 +31,10 @@ impl PartitionRange {
         self.lo <= p && p < self.hi
     }
 
+    pub fn overlaps(&self, other: &PartitionRange) -> bool {
+        self.count == other.count && self.lo < other.hi && other.lo < self.hi
+    }
+
     /// Split `count` partitions into `n` contiguous ranges of near-equal size.
     pub fn split(count: u32, n: u32) -> Vec<PartitionRange> {
         let n = n.clamp(1, count);

@@ -789,6 +789,81 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         c.close()
 
 
+def footer(f: pathlib.Path) -> dict:
+    b = f.read_bytes()
+    n = int.from_bytes(b[-16:-8], "little")
+    return json.loads(b[-16 - n : -16])
+
+
+def test_a_log_no_coordinator_built_is_built_by_the_rebuild(tmp_path, monkeypatch, module, counter):
+    import lance
+
+    c = Cluster(tmp_path, FG_LOG="warn,fg_jobs=debug")
+    try:
+        node = c.node("a")
+        m = ops(module, counter.path, slow_host="a", delay=0.01)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(300)])
+        t["d"] = fg.op(m.double)(t.x)
+        p.run(t.d)
+        wait_for(lambda: len(counter()) > 30, what="rows computed")
+        logs = c.tmp / "store" / p.name / "logs"
+
+        def paths(what):
+            plain = (re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in c.server.lines)
+            return {re.search(r"path=(\S+)", ln)[1] for ln in plain if what in ln}
+
+        # Stop the coordinator between builds: the node's next log then waits, unbuilt.
+        deadline = time.monotonic() + 30
+        while True:
+            os.kill(c.server.p.pid, signal.SIGSTOP)
+            building = paths("building a commit log") - paths("built a commit log into Lance")
+            if not building:
+                break
+            assert time.monotonic() < deadline, building
+            os.kill(c.server.p.pid, signal.SIGCONT)
+            wait_for(lambda b=building: b <= paths("built a commit log into Lance"), what="the build")
+        unbuilt = wait_for(
+            lambda: [f for f in logs.rglob("*.fglog") if footer(f)["built"] is None],
+            what="a log the coordinator did not build",
+        )
+        assert len(unbuilt) == 1, unbuilt
+        tables = {e["table"] for e in footer(unbuilt[0])["entries"] if e["rows"] > 0}
+        assert {"nums", "cache:double"} <= tables, tables
+        c.kill_server()
+        node.p.kill()
+        drop_catalog(c, p)
+        (c.tmp / "state" / "jobs.json").unlink()
+        c.start_server()
+        c.node("b")
+        p2 = fg.project(p.name, cluster=c.address)
+        # The catalog keeps no recipes: the client's definition reads the column.
+        t2 = p2.table("nums")
+        t2["d"] = fg.op(m.double)(t2.x)
+
+        def logged(table):
+            return sum(
+                e["rows"]
+                for f in logs.rglob("*.fglog")
+                for e, b in zip(footer(f)["entries"], footer(f)["built"], strict=True)
+                if e["table"] == table and "Applied" in b
+            )
+
+        # Every row the logs hold is in Lance once: the unbuilt log's too.
+        n = rows(p2, "SELECT count(d) AS n, count(DISTINCT _id) AS i FROM nums")[0]
+        built = footer(unbuilt[0])["built"]
+        assert built and all("Applied" in b for b in built), built
+        assert n["n"] == logged("nums") and n["i"] == 300, (n, logged("nums"))
+        cache = lance.dataset(str(c.tmp / "store" / p.name / "cache" / "double.lance")).to_table()
+        assert cache.num_rows == logged("cache:double") == n["n"], (cache.num_rows, n)
+        job = p2.run(t2.d).wait(120)
+        assert job.status == "succeeded", job._error
+        assert progress(job)["double"]["done"] == 300 - n["n"], "the rebuilt rows are hits"
+        assert rows(p2, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 300
+    finally:
+        c.close()
+
+
 def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:

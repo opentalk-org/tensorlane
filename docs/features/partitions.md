@@ -197,12 +197,23 @@ logs rebuilds the records from the store (the logs' footers and the Lance datase
 wrote it, else editable), each Lance version as a commit (with the job whose tag is on
 it), one job per job id in the logs (`succeeded` when it tagged an output, else
 `failed`), and the log index. The rows a log carried (cache entries, system records) are in
-Lance from the moment it was built, before it was replaced by its footer. A log the
-coordinator never built is left out of the index and not applied: its lease may have been
-stale, which no record says any more, and its node's retry gets it refused (its job is no
-longer running) but for its system records. `FOR VERSION AS OF '<job>'` then reads what it read before.
-Not rebuilt: view definitions, recipes, ops, calls and job inputs, which only the
-coordinator records.
+Lance from the moment it was built, before it was replaced by its footer.
+`FOR VERSION AS OF '<job>'` then reads what it read before. Not rebuilt: view definitions,
+recipes, ops, calls and job inputs, which only the coordinator records.
+
+A log no coordinator built (it died between the node's PUT and the build) is built when the
+project opens, after the rebuild, or on a restart with the catalog when the log is not in
+its index:
+- Logs are built in the order they were written, one at a time.
+- The logs fence them, since no lease record says which lease was current: a generation of
+  a job is stale when a log holds an entry of that job under a higher generation over an
+  overlapping partition range (a hand-off, a re-lease), or, for the job's own generation (no
+  range), under a higher one with no range.
+- Rows upserted are taken to possibly exist.
+- A node retrying the log gets the results of that build, so nothing is applied twice.
+- A prepared cell write found stale then stays unapplied: only its node holds its cells,
+  and a job the coordinator no longer runs does not take them again. A rerun computes
+  those cells.
 
 ## Generator calls across machines
 
