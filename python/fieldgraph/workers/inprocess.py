@@ -138,7 +138,8 @@ class _FdCapture:
                         else:
                             os.write(out, text + b"\n")
                     if mark:
-                        self.seen[fd] = int(n)
+                        # Calls running at once write their marks in any order.
+                        self.seen[fd] = max(self.seen[fd], int(n))
                         self.cond.notify_all()
 
     def push(self, lines: list[tuple[str, str]]) -> None:
