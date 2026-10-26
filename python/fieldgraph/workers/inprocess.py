@@ -1160,6 +1160,7 @@ class _StreamRun:
         items: list[Any] = []
         cursors: list[str] = []
         errors: list[tuple[int, int, str, str, str, bool]] = []
+        ended = False
         with _Logged() as logs, self._env():
             try:
                 if self.gen is None and not self.done:
@@ -1173,6 +1174,7 @@ class _StreamRun:
                     except StopIteration:
                         self.gen = None
                         self.done = True
+                        ended = True
                     if self.done and self.gen is not None:
                         self.gen.close()  # closed by another thread while it ran
                         self.gen = None
@@ -1181,7 +1183,9 @@ class _StreamRun:
                 errors.append((0, 1, f.error_type, f.message, f.tb, f.oom))
                 self.gen = None
                 self.done = True
-        if not items and not errors and self.done:
+        # The end of a generator sends what it read after its last yield: the call's cursor
+        # then says it read its streams to the end, so a rerun continues it.
+        if not items and not errors and self.done and not ended:
             return None
         records = self.worker._records(self.node, items, 0)
         for k, r in enumerate(records):
