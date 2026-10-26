@@ -45,11 +45,12 @@ def op(fn: Callable, *,
        by: str | None = None,            # stream ops: all rows with equal values of this column go to the same process
        key: str | None = "id",           # field of yielded records used as _id; missing field or None = parent _id + index
        stream: Sequence[str] = (),       # parameter names to treat as streams (for unannotated functions)
-       store: bool | None = None,        # None: stored when p.table names an output (a column, a t.of(T)),
+       store: bool | str | None = None,  # None: stored when p.table names an output (a column, a t.of(T)),
                                          # with resume=, disk_cache=True, p.actor or as a DDP group; else as
                                          # False. False: no cache entry or version; runs inside whoever
-                                         # reads it; naming its output Table with p.table is an error
-                                         # (docs/design.md 4)
+                                         # reads it; naming its output Table with p.table is an error.
+                                         # A URI (dir, file://, s3://, gs://): stored, its outputs and
+                                         # cache in that store root; placement only (docs/design.md 4, 8)
        disk_cache: bool = False,         # True: machines keep its stored outputs on local disk for later reads
        concurrency: int = 1,             # async def only: calls in flight per worker process
        retries: int = 3,                 # attempts per row/call before it is recorded as an error
@@ -104,17 +105,21 @@ class Project:
     name: str
 
     def table(self, name: str, source: "Iterable[Mapping | Any] | Table | None" = None, *,
+              store: bool | str | None = None,
               index: Sequence[str] = ()) -> "Table":
         """Name a table. source = literal rows (an editable table; _id from their `id`),
         an op's output Table, or None (an empty editable table filled by append). A table
         declared with None can later be given a source under the same name; nodes that read
         it before then form a feedback loop (docs/design.md 3.10).
+        store: a URI keeps the table, its blobs, and the outputs and cache of the op it names
+        in that store root instead of the project's (False is an error: a named table is
+        stored). Placement only: moving a table keeps its results and cache (docs/design.md 8).
         index: columns that get a BTREE for exact lookups (`WHERE col = x`); every other
         number, string, boolean or timestamp column has a zone map. Speed only: changing it
         builds or drops indexes and never changes a key or a result (docs/design.md 8)."""
 
     def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None,
-             store: bool = True, index: Sequence[str] = ()) -> "Table":
+             store: bool | str = True, index: Sequence[str] = ()) -> "Table":
         """A SQL node: any SQL (DataFusion dialect) over other tables, including
         `t FOR VERSION AS OF '<job or call>'`. Must select a unique _id; `*` means _id plus
         user columns. Stored and versioned like any node. Filters, projections, UNION ALL,
@@ -123,7 +128,8 @@ class Project:
         :name placeholders are bound from params (values enter the cache key).
         System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
         Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.
-        index: as for p.table; a view with index= stores its rows."""
+        index: as for p.table; a view with index= stores its rows. store: as for p.table, or
+        False: computed for its readers, never kept."""
 
     def worker(self, name: str, *, ops: Sequence["Op | Callable | str"], env: str | None = None,
                cpu: float = 1, gpu: float = 0, memory: str = "4GB", count: int = 1,

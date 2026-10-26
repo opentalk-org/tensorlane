@@ -84,6 +84,7 @@ with them, not with new features.
 | Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
 | Run only some stages; finetune; new-data-only; batch plans | rules 3–4 + SQL | Section 9 |
 | Control what is cached | `p.table` names, `store=` on ops and views, `job.pin`, `fg gc` | Named outputs are stored, unnamed ones run inside their readers (section 4) |
+| Control where data is kept | `store=` a URI on `p.table`, `p.view` and ops | A table, its blobs and its op's cache live in that store root; placement only (section 8) |
 
 ## 2 API
 
@@ -664,7 +665,8 @@ Limits are in section 10.
   - **Options.** `key=`, `stream=` and the function's shape change results and are in the
     key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `store`,
     `disk_cache`, `retries`, `timeout`, workers, fusion) are not in the op's key (rule 5);
-    `store=False` does change the keys of same-table cells computed from it (below).
+    `store=False` does change the keys of same-table cells computed from it (below). Where
+    a table is kept (`store=` a URI) enters no key at all.
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
   - `fg.ops` records `code_hash`, `packages` and `reaches`. Each entry of `reaches` is a
     qualified name followed and the hash of what it adds to the key, as `name=hash`: a
@@ -734,6 +736,7 @@ so their draws can depend on each other.
 | --- | --- |
 | Keep an op's outputs | Name one with `p.table`, or pass `store=True` (below) |
 | Don't keep an op's or view's outputs | Leave them unnamed, or pass `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
+| Keep a table, its blobs and its op's cache in another store root | `store="<uri>"` on `p.table`, `p.view` or `fg.op`: stored there; placement only (section 8, "Other store roots") |
 | Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
@@ -751,7 +754,8 @@ planned, never per row:
   `by=` runs on a worker with `count` > 1: a DDP group runs on its own ranks, never inside
   its reader (section 3.5).
 - Otherwise not stored, like `store=False`. An op used both named and unnamed is stored.
-- `store=True` or `store=False` wins over the rule. `p.table(name, op(...))` over an op
+- `store=True`, `store=False` or a URI (which counts as `store=True`) wins over the rule.
+  `p.table(name, store=False)` is an error: a named table is stored. `p.table(name, op(...))` over an op
   with `store=False` is an error: read the output unnamed to keep it unstored. A
   `store=False` column of a named table and a `store=False` call with named `t.of(T)`
   tables stay allowed.
@@ -1045,11 +1049,11 @@ rate) and on how many machines.
 
 | Thing | Where |
 | --- | --- |
-| Tables, columns, cache, yields, read positions | Lance datasets under `store` |
+| Tables, columns, cache, yields, read positions | Lance datasets under `store`, or under the store root a table's `store=` names (below) |
 | Computed columns | Fragments aligned with their table's fragments: same rows, same order, so reading a table with its columns is a sequential scan |
 | Stored views | A filter over one input that keeps its `_id` and plain columns, read by no other node, whose rows form runs of at least 4096 input rows on average: one reference per run into the input at a fixed version (below). Every other stored view: its rows |
 | Versions | A commit number; unchanged fragments are shared |
-| Files (audio, checkpoints, large yielded state) | Content-addressed rows of `store/blobs.lance`, one pack per commit, plus node disk caches |
+| Files (audio, checkpoints, large yielded state) | Content-addressed rows of `blobs.lance` in the store root of the table that names them, one pack per commit, plus node disk caches |
 | Catalog | Postgres (SQLite when local) |
 | `fg.calls`, `fg.logs`, `fg.errors` | Lance tables; each distinct traceback stored once |
 | Secrets | Coordinator secret store (`fg secret set`) or worker environment |
@@ -1069,8 +1073,8 @@ recompute adds 4.9 MB of table data files, 4.6 MB of cache data and 8.2 MB of ca
 index (the index is written again over both recipes' entries). After `fg gc` the table
 holds one copy again (7.4 MB), and the cache holds one recipe's entries (4.6 MB) and their
 index (4.1 MB). Per output row, an int64 column costs 91 bytes, a string column 98, a 1→N
-child 49 and a file column 182 plus its payload (`benches/storage.py`). Blobs are never
-duplicated.
+child 49 and a file column 182 plus its payload (`benches/storage.py`). Within one store
+root, blobs are never duplicated.
 
 **Indexes.** Every table and stored view gets them with no option:
 - a ZONEMAP (each 8 192 rows' minimum, maximum and null count) on every column of type
@@ -1143,7 +1147,7 @@ frozen and versioned like the API:
 - NumPy arrays and tensors are structs `{data: list<T>, shape: list<int64>, dtype: utf8}`
   (C-order elements); `pyarrow` arrays are lists.
 - `store/_fieldgraph.json` describes the contract for readers: `contract` (its version,
-  4), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
+  4), `store_id` (below), `lance_format`, `tables` (the path pattern), `system_columns` (name → type, as
   above), `internal_columns` (`__fg_*`), `blobs` (`dataset` and its `columns`) and
   `versions`. A change within a contract version is additive; any other change bumps
   `contract`.
@@ -1157,11 +1161,51 @@ frozen and versioned like the API:
   compacted versions.
 - A stored view of references has `fg.ref.table` in its schema metadata. Its rows are
   `(fragment, offset, rows)`. An outside reader opens the input
-  `store/tables/<fg.ref.table>.lance` at version `fg.ref.version` and reads, for each row
+  `<root>/tables/<fg.ref.table>.lance` (in the input's store root) at version `fg.ref.version` and reads, for each row
   in order, `ds.get_fragment(fragment).to_table(offset=offset, limit=rows)` (offsets count
   rows after deletions). `fg.ref.columns` maps input columns to view columns
   (`[[input, view], ...]`); `_id` and `_pos` are the input's, and `_job` is
   `fg.ref.job`. Plain readers that ignore the metadata see only the references.
+
+**Other store roots.** `store=` a URI on `p.table`, `p.view` or `fg.op` keeps a table in
+another store root: a local directory, `file://`, `s3://` or `gs://` (R2 through an S3
+endpoint). On a cluster a local path is absolute.
+- The root holds the table's dataset `<root>/tables/<t>.lance`, the blobs its rows name
+  (`<root>/blobs.lance`), and the outputs and cache (`<root>/cache/<op>.lance`) of the op
+  that fills it. An op and the table it fills name one root: two URIs are an error at
+  `p.table`, and an op whose outputs go to two roots fails when the job is planned.
+- System tables, the catalog, commit logs, job records, call results and code bundles
+  stay in the project store.
+- Each root is a contract root of its own: `_fieldgraph.json` with a `store_id`, 32 random
+  hex digits written once when Fieldgraph creates the root. The catalog records each
+  root's URI with its `store_id`. A root holds the tables of one project.
+- Placement only: the URI enters no op, recipe or cell key, so the same definitions hit
+  the cache wherever their tables live.
+- **Moving.** When a table's `store=` changes, the next `p.run` (for a literal table, its
+  definition) copies its dataset, with every version and tag, and the blobs its latest and
+  tagged versions name into the new root, then reads and writes there. Results, versions,
+  `FOR VERSION AS OF` and cache hits stay. The old copy stays in the old root, readable by
+  outside readers, until `fg gc` deletes it and the blobs nothing left in that root names.
+  Moving a table while another job writes it is not supported.
+- **Who sees a root.** The coordinator applies commits to Lance, so it must see every root:
+  the definition that names a root it cannot create or write fails with the reason, in
+  test mode too. Each node runtime reports the roots it sees, with a matching `store_id`
+  and a probe write, when it registers and every 2 s (`FG_STORE_PROBE_MS`). Steps,
+  partition leases, `by=` buckets, DDP ranks and the node that serves `p.sql`, uploads and
+  downloads go only to nodes that see every root they touch. When no node fits, `p.run`
+  fails before any work, naming the table, the root, the nodes that see it and why each
+  other one does not (`missing path`, `different store_id (<id>)`, `no write permission
+  (...)`, `unreachable (...)`):
+
+  ```text
+  table "nums" is in store /data/b (store_id 9f…); p.worker("on_b") may run on b; it is
+  seen only by a; b: different store_id (4c…)
+  ```
+- **Losing a root.** Each use of a table in another local root checks, with one `stat`,
+  that its directory is still the one holding its `store_id`; a failed check stops the job with `store <uri> (store_id <id>) is gone: ...`
+  in `fg.errors`. A node whose report shows a root lost first hands its partition leases
+  over that root to nodes that still see it, and a job whose home node lost it fails with
+  `node runtime <host> lost store <uri>: <why>`. Nothing writes to another place instead.
 
 **Retention.** GC keeps the latest version, versions within the retention window, the
 versions pinned jobs read or wrote, and the input versions that kept versions of reference
@@ -1170,7 +1214,8 @@ refers to them). GC compacts each table, rewriting fragments that hold deleted r
 names of the latest version move to the compacted one. With retention 0, no version but
 the latest and the pinned ones stays, so a deleted row's data files are removed. Reading a
 version GC removed is an error naming the job (`VersionGone`), never silently another
-version.
+version. GC prunes the blobs of every store root against what that root's kept versions
+name, and deletes the copies a move left behind.
 
 ## 9 Use cases (acceptance: each uses only the rules above)
 
@@ -1267,6 +1312,9 @@ run again, so a non-deterministic method's logged reply can differ from the one 
 already received, and their side effects can repeat (3.11); a reply or argument whose type
 does not unify with what the call log holds (a method returning a str where another returned
 an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
+coordinator applies every commit, so a store root on local disk works only on the
+coordinator's machine or a mount it shares, rows of commit logs pass through the project
+store, and moving a table while another job writes it is unsupported (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
 
 ## 11 Library (`examples/speech/library/`)

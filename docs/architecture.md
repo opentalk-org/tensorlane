@@ -230,7 +230,7 @@ A table declared empty and filled later closes a loop. The whole loop runs as on
 
 ```
 store/
-├── _fieldgraph.json            the reading contract: version, paths, column types
+├── _fieldgraph.json            the reading contract: version, store_id, paths, column types
 ├── tables/<table>.lance        rows + computed columns as aligned fragments
 │                               (_id, _pos, _job, _parent, _call, _cursor)
 ├── blobs.lance                 content-addressed blobs: one pack (fragment) per commit
@@ -238,7 +238,14 @@ store/
 ├── system/                     internal: fg.calls, fg.logs, fg.errors, fg.tracebacks
 │                               (Lance)
 └── logs/, _running/            internal: per-machine commit logs, test-mode job locks
-catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases
+catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases,
+                                store roots and which tables live in them
+
+<root>/                         another store root (`store=` a URI): its own
+├── _fieldgraph.json            _fieldgraph.json, store_id,
+├── tables/<table>.lance        the tables placed there,
+├── blobs.lance                 the blobs they name,
+└── cache/<op>.lance            and the caches of the ops that fill them
 ```
 
 **Versions.**

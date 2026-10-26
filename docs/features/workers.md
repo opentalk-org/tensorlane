@@ -113,6 +113,12 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A GPU worker whose processes do not all fit the free GPUs is a planning error: three
   nodes with 1, 2 and 3 GPUs take `count=6, gpu=1` as 1/2/3, and `count=7` fails with
   "needs 7 GPUs; the hosts it may run on have … free".
+- A worker whose steps touch a table in another store root (design §8, "Other store
+  roots") goes only to nodes that see that root: the same `store_id` and a probe write,
+  reported at registration and every `FG_STORE_PROBE_MS` (2000). Partition leases, `by=`
+  buckets, DDP ranks, the home node and the node serving `p.sql`, uploads and downloads
+  follow the same rule. When none fits, the planning error names the table, the root, the
+  nodes that see it and each other node's reason.
 - No match is a planning error naming the worker: "no host labelled …", "no host with
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs, preferring one that holds a
