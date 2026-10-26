@@ -290,22 +290,22 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 
 A worker is any process speaking FGP; `features/workers/examples/rust_worker.rs` is one in
 Rust serving the per-row op `double`.
-- The client defines the op by its signature: a Python function of the same name whose
-  body never runs, in a `p.worker(...)` the process joins.
+- The client defines the op by its signature: a Python function of the same name (its
+  body runs only as described below), in a `p.worker(...)` the process joins.
 - The process is started by hand on the node's machine with `FG_NODE_SOCKET`,
   `FG_PROJECT` and `FG_WORKER_NAME`. Its `Hello` names the ops it serves (`ops`) and, for
   each, the version of the code serving it (`code`: here a hash of its source file and the
   workspace `Cargo.lock`, its reached code and dependency versions).
-- Ops a process names in `Hello` go to such processes only, never to the worker's Python
-  processes.
 - The declared version joins the op key of every cell (`fg.calls.op_key`), so a change of
   the source or of a dependency recomputes the op's cells. Processes declaring different
   versions of one op are an error.
-- A job fixes the version when its stage keys the op, from the processes connected then,
-  and each `Batch` names it (`code`): only processes declaring that version run the op's
-  batches, on this node or a peer. A process that connects later serves the op from the
-  next job on; until then the worker's Python processes run the stub. So the process must
-  be connected before `p.run`.
+- A job fixes the version when its stage keys the op, from the processes of its home node
+  connected then. Only processes declaring that version run the op's batches, all on the
+  home node. Once none of them is connected, the op's rows fail with a `WorkerError`
+  naming the op and the version (`fg.errors`), rather than wait.
+- With no such process connected then, the job keys the op by the stub, and the worker's
+  Python processes run it, on any node, even after a declaring process connects. That
+  process serves the op from the next job on, so it must be connected before `p.run`.
 - Only per-row (1→1) ops are served this way.
 
 ## Failures

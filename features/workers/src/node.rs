@@ -2278,10 +2278,9 @@ impl NodeHost {
                 op,
                 mode,
                 process,
-                code,
                 ..
             } => {
-                let (op, mode, process, code) = (op.clone(), *mode, *process, code.clone());
+                let (op, mode, process) = (op.clone(), *mode, *process);
                 let job = self.relayed_job(job).await?;
                 let (proc, hold) = match (mode, process) {
                     (fg_protocol::BatchMode::Stream | fg_protocol::BatchMode::Source, Some(k)) => {
@@ -2308,7 +2307,7 @@ impl NodeHost {
                         (p, Hold::Busy)
                     }
                     (_, None) => (
-                        crate::pool::acquire_local(self, &job, &op, code.as_deref()).await?,
+                        crate::pool::acquire_local(self, &job, &op).await?,
                         Hold::Busy,
                     ),
                 };

@@ -1064,6 +1064,41 @@ def test_a_worker_connecting_during_a_job_never_serves_it(cluster, monkeypatch, 
         worker.kill()
 
 
+def test_rows_fail_when_the_worker_their_key_names_goes_away(cluster, monkeypatch, rust_worker, tmp_path):
+    # The job keys `double` by the Rust worker's code: once that worker is gone its rows
+    # fail, naming the op, instead of waiting or running other code under that key.
+    node = cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    gate = tmp_path / "gate"
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(50)])
+    op = fg.op(double)
+    t["g"] = fg.op(wait_file)(t.x, gate=str(gate))
+    t["d"] = op(t.g)
+    p.worker("rust", ops=[op])
+    env = {"FG_NODE_SOCKET": node.socket, "FG_PROJECT": p.name, "FG_WORKER_NAME": "rust"}
+    worker = cluster._start([str(rust_worker)], env)
+    pid = str(worker.p.pid)
+    try:
+        wait_for(
+            lambda: pid in {r["process"] for r in rows(p, "SELECT process FROM fg.workers WHERE alive")},
+            what="the Rust worker to connect",
+        )
+        job = p.run(t.g, t.d)
+        wait_for(lambda: pathlib.Path(f"{gate}.started").exists(), what="the job to key its ops")
+    finally:
+        worker.kill()
+    wait_for(
+        lambda: pid not in {r["process"] for r in rows(p, "SELECT process FROM fg.workers WHERE alive")},
+        what="the Rust worker to be gone",
+    )
+    gate.touch()
+    job.wait(60)
+    errors = rows(p, "SELECT DISTINCT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert [(e["op"], e["error_type"]) for e in errors] == [("double", "WorkerError")]
+    assert "code version" in errors[0]["message"]
+    assert rows(p, "SELECT count(d) AS n FROM nums")[0]["n"] == 0
+
+
 # Debian trixie: its glibc is new enough for the extension built here.
 IMAGE = "python:3.13-slim-trixie@sha256:27b7c9d4f13ca20bb1170148f02095d50a5dfce1f7f2dabf5ca273727e43b7ea"
 

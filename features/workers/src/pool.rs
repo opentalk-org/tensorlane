@@ -141,19 +141,15 @@ pub(crate) async fn acquire_local_shared(
     }
 }
 
-/// Wait for an idle local process serving `op` with `code` (relayed batches run here).
-pub(crate) async fn acquire_local(
-    node: &NodeHost,
-    job: &JobState,
-    op: &str,
-    code: Option<&str>,
-) -> Result<Arc<Proc>> {
+/// Wait for an idle local process serving `op` (relayed batches run here). An op keyed by a
+/// declared code version runs on the job's home node only, so these run the Python code.
+pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> Result<Arc<Proc>> {
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
         let woken = node.notify.notified();
-        if let Some(p) = try_local(node, job, op, code) {
+        if let Some(p) = try_local(node, job, op, None) {
             return Ok(p);
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
@@ -283,9 +279,13 @@ impl Inner {
                     if let Some(p) = try_local(&self.node, &self.job, op, code.as_deref()) {
                         return Ok(Exec::Local(p));
                     }
-                    if let Some(r) = self.try_remote(op) {
+                    // A declared version was fixed from this node's processes: it runs here.
+                    if code.is_none()
+                        && let Some(r) = self.try_remote(op)
+                    {
                         return Ok(r);
                     }
+                    self.check_declared(op, code.as_deref())?;
                 }
                 Target::Local => {
                     let names = self.job.workers_of(op);
@@ -302,6 +302,7 @@ impl Inner {
                     if let Some(p) = try_local(&self.node, &self.job, op, code.as_deref()) {
                         return Ok(Exec::Local(p));
                     }
+                    self.check_declared(op, code.as_deref())?;
                 }
                 Target::Slot { worker, slot } => {
                     let (i, p, k) = self.slot_of(worker, *slot).ok_or_else(|| {
@@ -322,6 +323,23 @@ impl Inner {
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
         }
+    }
+
+    /// An op keyed by a declared code version fails once no process of this node that
+    /// declares it is connected, rather than wait for one.
+    fn check_declared(&self, op: &str, code: Option<&str>) -> Result<()> {
+        let Some(code) = code else { return Ok(()) };
+        let procs: Vec<Arc<Proc>> = self.node.procs.lock().unwrap().values().cloned().collect();
+        if procs.iter().any(|p| {
+            p.project == self.job.project
+                && p.connected().is_some()
+                && p.declared.lock().unwrap().runs(op) == Some(Some(code))
+        }) {
+            return Ok(());
+        }
+        Err(Error::Worker(format!(
+            "op {op:?}: no connected process declares code version {code:?}, the version this job keys it by"
+        )))
     }
 
     /// A process for a generator call: on this node, the one running the fewest calls, or
@@ -537,7 +555,6 @@ impl Inner {
                 process: None,
                 stream: None,
                 feed: req.streams.is_some(),
-                code: self.job.code(&self.node, &req.op)?,
             };
             // A fused graph's router places rows by root `_id`; any other worker gets the
             // op's columns alone.
@@ -847,7 +864,6 @@ impl WorkerPool for JobPool {
                     group: None,
                 }),
                 feed: false,
-                code: None,
             };
             let started = this.run(&exec, msg, None, None).await;
             let (f, _) = match started {
@@ -906,7 +922,6 @@ impl WorkerPool for JobPool {
                     group: this.rank_place(&req, &target),
                 }),
                 feed: true,
-                code: None,
             };
             let started = match stream_body(&req) {
                 Ok(body) => this.run(&exec, msg, Some(body), Some(&req.feed)).await,
