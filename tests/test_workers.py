@@ -1626,7 +1626,9 @@ def test_a_node_writes_only_table_data_and_its_commit_logs(tmp_path, monkeypatch
         job = p.run(t.d).wait(120)
         assert job.status == "succeeded", job._error
         puts = [path for method, path in proxy.requests if method in ("PUT", "POST")]
-        other = [path for path in puts if not re.search(r"/(tables/[^/]+\.lance/data|blobs\.lance|logs)/", path)]
+        other = [
+            path for path in puts if not re.search(r"/(tables/[^/]+\.lance/data|blobs\.lance|logs)/", path)
+        ]
         assert puts and other == [], other
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
         assert progress(p.run(t.d).wait(120))["double"]["done"] == 0, "every cell a cache hit"
