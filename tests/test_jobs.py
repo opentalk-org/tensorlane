@@ -9,12 +9,13 @@ import sys
 import tarfile
 import textwrap
 import time
+import uuid
 from collections.abc import Iterable, Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import progress, rows, wait_for
+from conftest import StoreProxy, progress, rows, wait_for
 
 
 def double(x: int) -> int:
@@ -678,3 +679,46 @@ def test_progress_of_a_job_reads_the_same_from_another_process(tmp_path):
     job_id, there = json.loads(out.stdout.strip().splitlines()[-1])
     p = fg.project("other", store=str(store))
     assert there and p.job(job_id).progress().to_pylist() == there
+
+
+def _project_behind(monkeypatch, delay):
+    """A test-mode project on S3 behind a proxy that delays each request by `delay` s."""
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    name = f"t{uuid.uuid4().hex[:8]}"
+    p = fg.project(name, store=f"s3://fgblobs/{name}")
+    proxy.delay = delay
+    return proxy, p
+
+
+def test_a_job_tags_the_versions_of_its_inputs_all_at_once(monkeypatch, s3_store):
+    proxy, p = _project_behind(monkeypatch, 0)
+    p.table("a", [{"id": str(i), "x": i} for i in range(4)])
+    p.table("b", [{"id": str(i), "y": i} for i in range(4)])
+    v = p.view("v", "SELECT a._id, a.x + b.y AS s FROM a JOIN b ON a._id = b._id")
+    proxy.delay = 0.05
+    job = p.run(v).wait(120)
+    assert job.status == "succeeded", job._error
+    assert proxy.peak(r"/tables/[ab]\.lance/_refs/tags/") >= 2, "one input after another"
+    proxy.close()
+
+
+def test_a_job_commits_its_rows_with_their_cache_entries_and_tags_them_once(monkeypatch, s3_store):
+    proxy, p = _project_behind(monkeypatch, 0)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(8)])
+    t["d"] = fg.op(double)(t.x)
+    proxy.delay = 0.05
+    since = len(proxy.requests)
+    job = p.run(t.d).wait(120)
+    assert job.status == "succeeded", job._error
+    assert p.get(t.d) == [2 * i for i in range(8)]
+    job_reqs = proxy.requests[since:]
+    cache_done = min(
+        b for m, path, a, b in job_reqs if m == "PUT" and "/cache/double.lance/_versions/" in path
+    )
+    rows_start = min(a for m, path, a, b in job_reqs if m == "PUT" and "/tables/nums.lance/data/" in path)
+    assert rows_start < cache_done, "the rows waited for the cache entries' commit"
+    tag = r"/tables/nums\.lance/_refs/tags/"
+    asks = sum(proxy.count(m, tag, since) for m in ("HEAD", "GET"))
+    assert asks <= 4, f"{asks} reads of the job's tag"
+    proxy.close()

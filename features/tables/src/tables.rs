@@ -546,7 +546,7 @@ impl Tables {
     /// The version tagged with a job or call id.
     pub async fn at_tag(&self, table: &str, tag: &str) -> Result<Dataset> {
         let ds = self
-            .latest(table)
+            .handle(table)
             .await?
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
         ds.checkout_version(Ref::Tag(tag.to_string()))
@@ -555,7 +555,7 @@ impl Tables {
     }
 
     pub async fn tag_version(&self, table: &str, tag: &str) -> Result<Option<u64>> {
-        let Some(ds) = self.latest(table).await? else {
+        let Some(ds) = self.handle(table).await? else {
             return Ok(None);
         };
         Ok(ds.tags().get_version(tag).await.ok())
@@ -584,16 +584,29 @@ impl Tables {
     /// Tag `version` with a job or call id (the reading contract: `lance.dataset(path,
     /// version="<job id>")`). Re-tagging the same id moves it.
     pub async fn tag(&self, table: &str, tag: &str, version: u64) -> Result<()> {
-        let Some(ds) = self.latest(table).await? else {
+        let Some(ds) = self.handle(table).await? else {
             return Ok(());
         };
         let tags = ds.tags();
-        if tags.get_version(tag).await.is_ok() {
-            tags.update(tag, version).await.map_err(lerr)?;
-        } else {
-            tags.create(tag, version).await.map_err(lerr)?;
+        match tags.update(tag, version).await {
+            Err(lance::Error::RefNotFound { .. }) => tags.create(tag, version).await.map_err(lerr),
+            r => r.map_err(lerr),
         }
-        Ok(())
+    }
+
+    /// A version of `table` to reach its tags through: the one held here, else the latest.
+    /// Tags are files beside the versions, so any version reads and writes the current ones.
+    async fn handle(&self, table: &str) -> Result<Option<Dataset>> {
+        let held = self
+            .opened
+            .lock()
+            .unwrap()
+            .get(table)
+            .map(|(ds, _)| ds.clone());
+        match held {
+            Some(ds) => Ok(Some(ds)),
+            None => self.latest(table).await,
+        }
     }
 
     /// Insert rows (system columns first), idempotent by `_id`: a row whose `_id` exists

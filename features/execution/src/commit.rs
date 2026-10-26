@@ -49,7 +49,7 @@ enum Cmd {
     Flush(When, oneshot::Sender<Result<()>>),
     /// Queue the buffered writes for commit now, without waiting for it.
     Hand(oneshot::Sender<()>),
-    /// Commit the buffered writes now, cache entries first; nobody waits for it.
+    /// Commit the buffered writes now, with the cache entries; nobody waits for it.
     Soon,
 }
 
@@ -130,7 +130,7 @@ impl CommitSink {
         }
     }
 
-    /// Commit everything written so far (cache entries first) without waiting for it.
+    /// Commit everything written so far (with the cache entries) without waiting for it.
     pub async fn soon(&self) {
         let _ = self.tx.send(Cmd::Soon).await;
     }
@@ -152,16 +152,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
     let mut inflight: Option<JoinHandle<Result<u64>>> = None;
     let mut last = Instant::now();
     let interval = ctx.config.commit_interval;
-    // A stored column's cache entries point at its cells: they are queued first, so a
-    // node that dies after committing cells has their entries too (no recompute).
-    let caches_first = !table.starts_with("cache:") && !table.starts_with("fg.");
-    let hand_caches = || async {
-        if caches_first {
-            for c in ctx.sinks_of(|t| t.starts_with("cache:")) {
-                c.hand().await;
-            }
-        }
-    };
+    let with_caches = !table.starts_with("cache:") && !table.starts_with("fg.");
     let joined =
         |r: std::result::Result<Result<u64>, tokio::task::JoinError>| r.map_err(Error::storage)?;
     loop {
@@ -169,10 +160,9 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             && !buf.is_empty()
             && (bytes >= ctx.config.commit_bytes || last.elapsed() >= interval)
         {
-            hand_caches().await;
             let (writes, t, c) = (std::mem::take(&mut buf), table.clone(), ctx.clone());
             inflight = Some(tokio::spawn(async move {
-                apply(&t, &c, writes, &mut Vec::new(), When::Tick).await
+                commit(&t, &c, with_caches, writes, &mut Vec::new(), When::Tick).await
             }));
             bytes = 0;
             last = Instant::now();
@@ -196,10 +186,10 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
         }
         match cmd {
             None => {
-                hand_caches().await;
-                total += apply(
+                total += commit(
                     &table,
                     &ctx,
+                    with_caches,
                     std::mem::take(&mut buf),
                     &mut pending,
                     When::End,
@@ -210,8 +200,8 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             }
             // The node's commit log batches writes on its own tick: each goes at once.
             Some(Cmd::Write(w)) if ctx.log.is_some() => {
-                hand_caches().await;
-                total += apply(&table, &ctx, vec![w], &mut pending, When::Tick).await?;
+                total +=
+                    commit(&table, &ctx, with_caches, vec![w], &mut pending, When::Tick).await?;
             }
             Some(Cmd::Write(w)) => {
                 if buf.is_empty() {
@@ -234,10 +224,10 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 let _ = done.send(());
             }
             Some(Cmd::Soon) => {
-                hand_caches().await;
-                total += apply(
+                total += commit(
                     &table,
                     &ctx,
+                    with_caches,
                     std::mem::take(&mut buf),
                     &mut pending,
                     When::Tick,
@@ -247,12 +237,11 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                 last = Instant::now();
             }
             Some(Cmd::Flush(when, done)) => {
-                hand_caches().await;
-                let r =
-                    match apply(&table, &ctx, std::mem::take(&mut buf), &mut pending, when).await {
-                        Ok(n) => settle(&mut pending).await.map(|()| n),
-                        Err(e) => Err(e),
-                    };
+                let writes = std::mem::take(&mut buf);
+                let r = match commit(&table, &ctx, with_caches, writes, &mut pending, when).await {
+                    Ok(n) => settle(&mut pending).await.map(|()| n),
+                    Err(e) => Err(e),
+                };
                 bytes = 0;
                 last = Instant::now();
                 match r {
@@ -269,6 +258,30 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             }
         }
     }
+}
+
+/// [`apply`], with the cache entries written so far when `with_caches`: in the node's
+/// commit log they go first, which costs nothing; in Lance they commit at the same time, as
+/// the order cannot change a result: an entry naming a cell not committed yet is a miss
+/// (`OpCache::cells`), and a stored cell without its entry is found by its row's own key.
+async fn commit(
+    table: &str,
+    ctx: &Ctx,
+    with_caches: bool,
+    writes: Vec<Write>,
+    pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>,
+    when: When,
+) -> Result<u64> {
+    if !with_caches {
+        return apply(table, ctx, writes, pending, when).await;
+    }
+    let caches = ctx.sinks_of(|t| t.starts_with("cache:"));
+    let hand = futures::future::join_all(caches.iter().map(|c| c.hand()));
+    if ctx.log.is_some() {
+        hand.await;
+        return apply(table, ctx, writes, pending, when).await;
+    }
+    tokio::join!(hand, apply(table, ctx, writes, pending, when)).1
 }
 
 /// Wait until every queued log commit has its Lance version.

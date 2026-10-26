@@ -829,22 +829,32 @@ impl NodeRuntime {
         // Batching queues hold the context through their dispatch: dropping them ends them.
         ctx.batchers.lock().unwrap().clear();
         let sinks: Vec<(String, Arc<CommitSink>)> = ctx.sinks.lock().unwrap().drain().collect();
-        for (name, sink) in sinks {
+        let closed = futures::future::join_all(sinks.into_iter().map(|(name, sink)| async {
             let r = match Arc::try_unwrap(sink) {
                 Ok(s) => s.close().await.map(|_| ()),
                 Err(s) => s.finish().await,
             };
+            (name, r)
+        }))
+        .await;
+        let caches: Vec<String> = closed
+            .iter()
+            .filter_map(|(name, _)| Some(name.strip_prefix("cache:")?.to_string()))
+            .collect();
+        // The key indexes of the caches written are folded while the calls are recorded.
+        let control = &ctx.control;
+        let index_caches = futures::future::join_all(caches.iter().map(|op| async move {
+            if let Err(e) = control.index_cache(op).await {
+                tracing::warn!("cache index for {op}: {e}");
+            }
+        }));
+        for (name, r) in closed {
             if let Err(error) = r {
                 let op = match name.strip_prefix("cache:") {
                     Some(op) => op.to_string(),
                     None => blame_table(&index, &name),
                 };
                 first_err.get_or_insert(Failure { op, error });
-            }
-            if let Some(op) = name.strip_prefix("cache:")
-                && let Err(e) = ctx.control.index_cache(op).await
-            {
-                tracing::warn!("cache index for {op}: {e}");
             }
         }
         // A loop is one call in `fg.calls` (design §3.10), its key the call key; a hit too.
@@ -876,7 +886,7 @@ impl NodeRuntime {
                 gpu_seconds: 0.0,
             });
         }
-        if let Err(e) = ctx.system.settle().await {
+        if let (Err(e), _) = tokio::join!(ctx.system.settle(), index_caches) {
             first_err.get_or_insert(e.into());
         }
         if !ctx.disk_cached.is_empty()

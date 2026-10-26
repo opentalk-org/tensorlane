@@ -445,6 +445,7 @@ impl Coordinator {
         // Unlisted inputs are read at the version committed now (rule 4).
         let mut fixed = BTreeMap::new();
         let mut inputs = Vec::new();
+        let mut unread = Vec::new();
         for id in &listed {
             let node = index.node(id)?;
             if let NodeKind::View { sql, store, .. } = &node.kind {
@@ -497,15 +498,23 @@ impl Coordinator {
                 {
                     continue;
                 }
-                let version = self.tables.latest_version(&input.table).await?.unwrap_or(0);
-                if version > 0 {
-                    self.tables.tag(&input.table, &job_id, version).await?;
-                }
-                fixed.insert(input.table.clone(), version);
-                inputs.push(
-                    serde_json::json!({"node": id, "table": input.table, "version": version}),
-                );
+                fixed.insert(input.table.clone(), 0);
+                unread.push((inputs.len(), input.table.clone()));
+                inputs.push(serde_json::json!({"node": id, "table": input.table}));
             }
+        }
+        // Their versions and tags, all tables at once.
+        let read = futures::future::try_join_all(unread.iter().map(|(_, t)| async {
+            let version = self.tables.latest_version(t).await?.unwrap_or(0);
+            if version > 0 {
+                self.tables.tag(t, &job_id, version).await?;
+            }
+            Ok::<_, Error>(version)
+        }))
+        .await?;
+        for ((at, t), version) in unread.into_iter().zip(read) {
+            fixed.insert(t, version);
+            inputs[at]["version"] = version.into();
         }
         // A fixed table's identity is that of the nodes whose succeeded run wrote what it
         // holds (as if they were listed), else the version of what its readers take from it:
@@ -540,12 +549,16 @@ impl Coordinator {
                 recorded.insert(t.clone(), ids);
             }
         }
-        for t in &live_tables {
+        let live = futures::future::try_join_all(live_tables.iter().map(|t| async {
             let version = self.tables.latest_version(t).await?.unwrap_or(0);
             if version > 0 {
                 // `FOR VERSION AS OF '<job>'`: the version the job started reading.
                 self.tables.tag(t, &job_id, version).await?;
             }
+            Ok::<_, Error>(version)
+        }))
+        .await?;
+        for (t, version) in live_tables.iter().zip(live) {
             versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
@@ -623,11 +636,13 @@ impl Coordinator {
         let running = self.running.lock().unwrap().remove(job_id);
         if let Some(r) = &running {
             let outputs = r.outputs.lock().unwrap().clone();
-            for t in outputs {
-                if let Some(v) = self.tables.latest_version(&t).await? {
-                    self.tables.tag(&t, job_id, v).await?;
+            futures::future::try_join_all(outputs.iter().map(|t| async move {
+                match self.tables.latest_version(t).await? {
+                    Some(v) => self.tables.tag(t, job_id, v).await,
+                    None => Ok(()),
                 }
-            }
+            }))
+            .await?;
             let progress =
                 serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
             self.catalog.set_job_progress(job_id, &progress).await?;

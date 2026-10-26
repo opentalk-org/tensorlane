@@ -1435,6 +1435,25 @@ def test_rows_the_store_slows_commit_on_the_interval_not_each_on_its_own(
     proxy.close()
 
 
+def test_a_blob_pack_commit_does_not_wait_for_its_hash_index(tmp_path, monkeypatch, module, s3_store):
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"], delay=0.05)
+    monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
+    m = module(BLOB_OPS)
+    (tmp_path / "src").mkdir()
+    name = f"t{uuid.uuid4().hex[:8]}"
+    p = fg.project(name, store=f"s3://fgblobs/{name}")
+    t = p.table("rows", [{"id": str(i), "x": i} for i in range(4)])
+    t["f"] = fg.op(m.write)(t.x, folder=str(tmp_path / "src"))
+    job = p.run(t.f).wait(120)
+    assert job.status == "succeeded", job._error
+    packs = [r for r in proxy.requests if r[0] == "PUT" and "/blobs.lance/_versions/" in r[1]]
+    # The first pack's second version is its hash index.
+    pack_done, index_done = sorted(r[3] for r in packs)[:2]
+    after_pack = [r for r in proxy.requests if "/tables/" in r[1] and pack_done < r[2] < index_done]
+    assert after_pack, "the job waited for the blob store's hash index"
+    proxy.close()
+
+
 def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monkeypatch, module, s3_store):
     c = Cluster(tmp_path, store="s3://fgblobs/root")
     try:

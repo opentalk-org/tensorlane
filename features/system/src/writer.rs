@@ -143,46 +143,59 @@ impl SystemWriter {
         }
     }
 
+    /// Write the buffered records, each table at the same time.
     pub async fn flush(&self) -> Result<()> {
         let Buffers {
             calls,
             errors,
             logs,
         } = std::mem::take(&mut *self.buf.lock().unwrap());
-        if !calls.is_empty() {
-            self.write("fg.calls", calls_batch(&calls)?, false).await?;
-        }
-        if !errors.is_empty() {
-            let mut new_tb = Vec::new();
-            let mut hashes = Vec::with_capacity(errors.len());
-            {
-                let mut seen = self.tracebacks.lock().unwrap();
-                for e in &errors {
-                    let k = Key::of(e.traceback.as_bytes());
-                    if seen.insert(k) {
-                        new_tb.push((k.to_hex(), e.traceback.clone()));
-                    }
-                    hashes.push(k.to_hex());
-                }
+        let calls = async {
+            match calls.is_empty() {
+                true => Ok(()),
+                false => self.write("fg.calls", calls_batch(&calls)?, false).await,
             }
-            if !new_tb.is_empty() {
-                let b = RecordBatch::try_from_iter([
-                    ("_id", s(new_tb.iter().map(|x| Some(x.0.clone())).collect())),
-                    (
-                        "text",
-                        s(new_tb.iter().map(|x| Some(x.1.clone())).collect()),
-                    ),
-                ])
-                .map_err(Error::storage)?;
-                self.write("fg.tracebacks", b, true).await?;
+        };
+        let logs = async {
+            match logs.is_empty() {
+                true => Ok(()),
+                false => self.write("fg.logs", logs_batch(&logs)?, false).await,
             }
-            self.write("fg.errors", errors_batch(&errors, hashes)?, false)
-                .await?;
-        }
-        if !logs.is_empty() {
-            self.write("fg.logs", logs_batch(&logs)?, false).await?;
-        }
+        };
+        tokio::try_join!(calls, self.write_errors(errors), logs)?;
         Ok(())
+    }
+
+    /// Errors, after the tracebacks they name.
+    async fn write_errors(&self, errors: Vec<ErrorEvent>) -> Result<()> {
+        if errors.is_empty() {
+            return Ok(());
+        }
+        let mut new_tb = Vec::new();
+        let mut hashes = Vec::with_capacity(errors.len());
+        {
+            let mut seen = self.tracebacks.lock().unwrap();
+            for e in &errors {
+                let k = Key::of(e.traceback.as_bytes());
+                if seen.insert(k) {
+                    new_tb.push((k.to_hex(), e.traceback.clone()));
+                }
+                hashes.push(k.to_hex());
+            }
+        }
+        if !new_tb.is_empty() {
+            let b = RecordBatch::try_from_iter([
+                ("_id", s(new_tb.iter().map(|x| Some(x.0.clone())).collect())),
+                (
+                    "text",
+                    s(new_tb.iter().map(|x| Some(x.1.clone())).collect()),
+                ),
+            ])
+            .map_err(Error::storage)?;
+            self.write("fg.tracebacks", b, true).await?;
+        }
+        self.write("fg.errors", errors_batch(&errors, hashes)?, false)
+            .await
     }
 }
 
