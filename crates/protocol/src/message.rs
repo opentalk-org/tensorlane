@@ -125,6 +125,10 @@ pub enum Message {
         /// The call reads stream parameters: the worker asks for their rows with `Read`.
         #[serde(default)]
         feed: bool,
+        /// The code version the job keys the op by: only a process that declared it in
+        /// `Hello` runs the batch (`None`: one that declared none).
+        #[serde(default)]
+        code: Option<String>,
     },
     /// Body: outputs (`Rows`: column `value`; `Expand`: yielded records), per-row errors in
     /// `errors`.

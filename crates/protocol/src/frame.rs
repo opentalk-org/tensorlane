@@ -347,6 +347,7 @@ mod tests {
                     }),
                 }),
                 feed: true,
+                code: None,
             },
             Message::Result {
                 seq: 1,

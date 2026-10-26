@@ -67,27 +67,13 @@ fn serves(job: &JobState, proc: &Proc, op: &str) -> bool {
         && proc.connected().is_some()
 }
 
-/// Processes of this job's project that named `op` in their `Hello` (workers in another
-/// language). When there are any, they alone serve it.
-fn declaring(procs: &[Arc<Proc>], job: &JobState, op: &str) -> Vec<Arc<Proc>> {
-    procs
-        .iter()
-        .filter(|p| {
-            p.project == job.project
-                && p.connected().is_some()
-                && p.declared.lock().unwrap().ops.iter().any(|o| o == op)
-        })
-        .cloned()
-        .collect()
-}
-
-/// Claim an idle local process serving `op`, if there is one now.
-fn try_local(node: &NodeHost, job: &JobState, op: &str) -> Option<Arc<Proc>> {
+/// Claim an idle local process serving `op` with `code` (the version the job keys it by),
+/// if there is one now.
+fn try_local(node: &NodeHost, job: &JobState, op: &str, code: Option<&str>) -> Option<Arc<Proc>> {
     let procs: Vec<Arc<Proc>> = node.procs.lock().unwrap().values().cloned().collect();
-    let declared = declaring(&procs, job, op);
-    let procs = if declared.is_empty() { procs } else { declared };
     procs.into_iter().find(|p| {
         serves(job, p, op)
+            && p.declared.lock().unwrap().runs(op) == Some(code)
             && p.busy
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
@@ -155,14 +141,19 @@ pub(crate) async fn acquire_local_shared(
     }
 }
 
-/// Wait for an idle local process serving `op` (relayed batches run here).
-pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> Result<Arc<Proc>> {
+/// Wait for an idle local process serving `op` with `code` (relayed batches run here).
+pub(crate) async fn acquire_local(
+    node: &NodeHost,
+    job: &JobState,
+    op: &str,
+    code: Option<&str>,
+) -> Result<Arc<Proc>> {
     loop {
         if job.cancelled.load(Ordering::SeqCst) {
             return Err(Error::Cancelled);
         }
         let woken = node.notify.notified();
-        if let Some(p) = try_local(node, job, op) {
+        if let Some(p) = try_local(node, job, op, code) {
             return Ok(p);
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
@@ -281,6 +272,7 @@ impl Inner {
         if self.job.workers_of(op).is_empty() {
             return Err(Error::Planning(format!("no worker serves op {op:?}")));
         }
+        let code = self.job.code(&self.node, op)?;
         loop {
             if self.job.cancelled.load(Ordering::SeqCst) {
                 return Err(Error::Cancelled);
@@ -288,7 +280,7 @@ impl Inner {
             let woken = self.node.notify.notified();
             match target {
                 Target::Any => {
-                    if let Some(p) = try_local(&self.node, &self.job, op) {
+                    if let Some(p) = try_local(&self.node, &self.job, op, code.as_deref()) {
                         return Ok(Exec::Local(p));
                     }
                     if let Some(r) = self.try_remote(op) {
@@ -307,7 +299,7 @@ impl Inner {
                             "op {op:?} reads streams, so it runs on workers of the job's home node, and none is placed there"
                         )));
                     }
-                    if let Some(p) = try_local(&self.node, &self.job, op) {
+                    if let Some(p) = try_local(&self.node, &self.job, op, code.as_deref()) {
                         return Ok(Exec::Local(p));
                     }
                 }
@@ -545,6 +537,7 @@ impl Inner {
                 process: None,
                 stream: None,
                 feed: req.streams.is_some(),
+                code: self.job.code(&self.node, &req.op)?,
             };
             // A fused graph's router places rows by root `_id`; any other worker gets the
             // op's columns alone.
@@ -754,28 +747,7 @@ fn reply_errors(f: &Frame) -> Result<(Vec<RowError>, String)> {
 
 impl WorkerPool for JobPool {
     fn code_version(&self, op: &str) -> Result<Option<String>> {
-        let procs: Vec<Arc<Proc>> = self
-            .0
-            .node
-            .procs
-            .lock()
-            .unwrap()
-            .values()
-            .cloned()
-            .collect();
-        let mut versions: Vec<String> = declaring(&procs, &self.0.job, op)
-            .iter()
-            .filter_map(|p| p.declared.lock().unwrap().code.get(op).cloned())
-            .collect();
-        versions.sort();
-        versions.dedup();
-        match versions.len() {
-            0 => Ok(None),
-            1 => Ok(versions.pop()),
-            _ => Err(Error::Planning(format!(
-                "op {op:?}: its workers declare different code versions {versions:?}; its key would depend on routing"
-            ))),
-        }
+        self.0.job.code(&self.0.node, op)
     }
 
     fn call_rows(&self, req: RowsRequest) -> BoxFuture<'_, Result<RowsResponse>> {
@@ -875,6 +847,7 @@ impl WorkerPool for JobPool {
                     group: None,
                 }),
                 feed: false,
+                code: None,
             };
             let started = this.run(&exec, msg, None, None).await;
             let (f, _) = match started {
@@ -933,6 +906,7 @@ impl WorkerPool for JobPool {
                     group: this.rank_place(&req, &target),
                 }),
                 feed: true,
+                code: None,
             };
             let started = match stream_body(&req) {
                 Ok(body) => this.run(&exec, msg, Some(body), Some(&req.feed)).await,

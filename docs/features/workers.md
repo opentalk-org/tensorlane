@@ -300,7 +300,12 @@ Rust serving the per-row op `double`.
   processes.
 - The declared version joins the op key of every cell (`fg.calls.op_key`), so a change of
   the source or of a dependency recomputes the op's cells. Processes declaring different
-  versions of one op are an error. The process must be connected before `p.run`.
+  versions of one op are an error.
+- A job fixes the version when its stage keys the op, from the processes connected then,
+  and each `Batch` names it (`code`): only processes declaring that version run the op's
+  batches, on this node or a peer. A process that connects later serves the op from the
+  next job on; until then the worker's Python processes run the stub. So the process must
+  be connected before `p.run`.
 - Only per-row (1→1) ops are served this way.
 
 ## Failures
