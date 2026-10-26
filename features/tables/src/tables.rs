@@ -419,7 +419,9 @@ impl Tables {
         let opened = self.opened.lock().unwrap().get(table).cloned();
         if let Some((mut ds, marker)) = opened {
             let fresh = match dir.as_deref() {
-                Some(dir) => step_to_latest(ds).await.filter(|_| gc_marker(dir) == marker),
+                Some(dir) => step_to_latest(ds)
+                    .await
+                    .filter(|_| gc_marker(dir) == marker),
                 None => ds.checkout_latest().await.is_ok().then_some(ds),
             };
             if let Some(ds) = fresh {
