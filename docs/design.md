@@ -872,15 +872,15 @@ changes only how v1 is laid out across machines, never what a user sees.
     the rest to local disk; blocking IO threads are one per core. Storage of stored outputs is not bounded: it is the
     data you asked to keep.
   - **Version diffs** (a stored view after its commit or kept up to date from its inputs, a
-    node runtime catching up a live editable table) read the changed fragments in passes,
-    holding an `_id` and a hash for about 262 144 rows of each version at once. When more
-    than 262 144 rows differ, the diff stops: the view sends every row downstream as
-    changed or is recomputed, and a job following the table live fails with "too many
-    edits".
+    node runtime catching up a live editable table) read the changed fragments in at most
+    4 passes, holding an `_id` and a hash for about 262 144 rows of each version at once.
+    When more than 262 144 rows differ, or the changed fragments hold more than 4 × 262 144
+    rows, the diff stops: the view sends every row downstream as changed or is recomputed,
+    and a job following the table live fails with "too many edits".
   - **Gone and orphan rows** (rows of a `t.of(T)` table gone from its yields table, 1→N
     children whose parent is gone) are deleted as their query streams, 1000 `_id`s at a time. Not
     bounded: the query's `_id NOT IN (SELECT _id …)` builds a DataFusion hash table of
-    one side's `_id`s, which does not spill.
+    one side's `_id`s in memory, without a limit (DataFusion's hash join does not spill).
   - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
     used first. The bound is soft: blobs waiting for their commit (256 MB, plus one blob
     per producer writing when that fills) and the file being handed to a reader are never

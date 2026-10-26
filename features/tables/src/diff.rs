@@ -44,6 +44,10 @@ pub enum Diff {
 /// rows of each version at once, and returns at most this many `_id`s.
 pub const DIFF_ROWS: usize = 1 << 18;
 
+/// Passes a diff makes at most; past them it is `TooLarge` before reading anything, so a
+/// diff reads each changed fragment at most this many times.
+const PASSES: u64 = 4;
+
 /// Hash of the user-visible values of each row (`fg_cache::hash_row_values`).
 pub type RowHasher = fn(&[ArrayRef], usize) -> Vec<Key>;
 
@@ -136,7 +140,8 @@ async fn hash_batches(
 }
 
 /// The rows that differ between two versions of one dataset, or `TooLarge` when more than
-/// `limit` do. The changed fragments are read in passes of about `limit` rows each.
+/// `limit` do or the changed fragments hold more than `PASSES` times `limit` rows. The
+/// changed fragments are read in passes of about `limit` rows each.
 pub async fn diff_versions(
     old: &Dataset,
     new: &Dataset,
@@ -147,6 +152,9 @@ pub async fn diff_versions(
     let rows =
         |fs: &[Fragment]| -> usize { fs.iter().map(|f| f.physical_rows.unwrap_or(limit)).sum() };
     let count = rows(&gone).max(rows(&came)).div_ceil(limit.max(1)).max(1) as u64;
+    if count > PASSES {
+        return Ok(Diff::TooLarge);
+    }
     let mut diff = VersionDiff::default();
     for index in 0..count {
         let part = Part { index, count };
@@ -270,7 +278,7 @@ mod tests {
     #[tokio::test]
     async fn a_diff_reads_a_large_change_in_passes_of_its_limit() {
         let (_tmp, old, new) = two_versions(2000, 5).await;
-        let d = diff_versions(&old, &new, by_x, 200).await.unwrap();
+        let d = diff_versions(&old, &new, by_x, 600).await.unwrap();
         let ids: Vec<String> = (0..5).map(|i| format!("r{i}")).collect();
         assert_eq!(
             d,
@@ -281,16 +289,31 @@ mod tests {
         );
         let most = MOST.load(Ordering::SeqCst);
         assert!(
-            most <= 300,
-            "{most} rows hashed at once with a limit of 200"
+            most <= 750,
+            "{most} rows hashed at once with a limit of 600"
         );
+    }
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    fn calls(_: &[ArrayRef], rows: usize) -> Vec<Key> {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        vec![Key::of(&[]); rows]
+    }
+
+    #[tokio::test]
+    async fn a_diff_past_its_passes_reads_nothing() {
+        let (_tmp, old, new) = two_versions(100, 1).await;
+        let d = diff_versions(&old, &new, calls, 100 / PASSES as usize - 1).await;
+        assert_eq!(d.unwrap(), Diff::TooLarge);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
     async fn a_diff_of_more_rows_than_its_limit_is_too_large() {
         let (_tmp, old, new) = two_versions(100, 100).await;
         assert_eq!(
-            diff_versions(&old, &new, by_x, 10).await.unwrap(),
+            diff_versions(&old, &new, by_x, 60).await.unwrap(),
             Diff::TooLarge
         );
         assert!(matches!(
