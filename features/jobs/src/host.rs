@@ -164,6 +164,7 @@ impl ProjectHost {
         let catalog = Catalog::open(&url, project, store.uri()).await?;
         let catalog_url = url;
         let tables = Arc::new(Tables::new(store.clone()));
+        tables.load_placement(&catalog).await?;
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone()));
         let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
         let host = ProjectHost {
@@ -658,12 +659,115 @@ impl ProjectHost {
         self.coordinator.clone()
     }
 
-    /// Declare an editable table (`p.table(name)`).
-    pub async fn declare(&self, table: &str) -> Result<()> {
+    /// Declare an editable table (`p.table(name)`), kept in the store root at `location`
+    /// (`None`: the project's store).
+    pub async fn declare(&self, table: &str, location: Option<&str>) -> Result<()> {
         if self.catalog.table(table).await?.is_none() {
             self.catalog.ensure_table(table, "editable").await?;
         }
-        Ok(())
+        self.place(table, location).await
+    }
+
+    /// The store root a definition names (`store=` a URI), created if this is the first
+    /// one to name it, and checked: this process must see it and write it. Returns its
+    /// root (its URI is a local directory's absolute path); `None` for the project's own
+    /// store.
+    pub async fn open_store(&self, uri: &str) -> Result<Option<Arc<Store>>> {
+        let known: HashMap<String, String> = self.catalog.stores().await?.into_iter().collect();
+        let s = self.tables.attach(uri, known.get(uri).map(String::as_str)).await?;
+        if s.uri() == self.store.uri() {
+            return Ok(None);
+        }
+        match known.get(s.uri()) {
+            Some(id) if id != s.id() => {
+                return Err(Error::Definition(format!(
+                    "store {uri}: it holds store_id {}, but the project's store {} there is {id}: \
+                     another store is at that path now",
+                    s.id(),
+                    s.uri()
+                )));
+            }
+            Some(_) => {}
+            None => self.catalog.record_store(s.uri(), s.id()).await?,
+        }
+        Ok(Some(s))
+    }
+
+    /// Keep `name` (a table or `cache:<op>`) in the store root at `location` (`None`: the
+    /// project's store), moving what it holds there if it was kept elsewhere.
+    async fn place(&self, name: &str, location: Option<&str>) -> Result<()> {
+        let current = self.catalog.locations().await?;
+        if current.get(name).map(String::as_str) == location {
+            return Ok(());
+        }
+        let to = match location {
+            Some(uri) => self.open_store(uri).await?,
+            None => None,
+        };
+        let uri = to.as_ref().map(|s| s.uri().to_string());
+        let copied = self.tables.relocate(name, to).await?;
+        if copied > 0 {
+            tracing::info!(%name, to = uri.as_deref().unwrap_or(self.store.uri()), copied, "moved to another store");
+        }
+        self.catalog.set_location(name, uri.as_deref()).await
+    }
+
+    /// The store roots other than the project's that `graph`'s datasets are in: where its
+    /// definitions put them (`store=`), and for tables it does not define, where the
+    /// catalog has them.
+    pub async fn plan_stores(
+        &self,
+        graph: &fg_protocol::GraphSpec,
+    ) -> Result<std::collections::BTreeMap<String, fg_protocol::StoreUse>> {
+        let kept = self.catalog.locations().await?;
+        let mut at: Vec<(String, Option<String>)> = graph
+            .tables
+            .iter()
+            .map(|t| match t.source {
+                fg_protocol::TableSource::Existing => (t.name.clone(), kept.get(&t.name).cloned()),
+                _ => (t.name.clone(), t.location.clone()),
+            })
+            .collect();
+        at.extend(
+            graph
+                .ops
+                .iter()
+                .filter(|o| o.options.store)
+                .map(|o| (format!("cache:{}", o.name), o.location.clone())),
+        );
+        let mut out: std::collections::BTreeMap<String, fg_protocol::StoreUse> = Default::default();
+        for (name, uri) in at {
+            let Some(uri) = uri else { continue };
+            if !out.contains_key(&uri) {
+                let Some(s) = self.open_store(&uri).await? else {
+                    continue;
+                };
+                out.insert(
+                    uri.clone(),
+                    fg_protocol::StoreUse {
+                        id: s.id().to_string(),
+                        datasets: Default::default(),
+                    },
+                );
+            }
+            out.get_mut(&uri).expect("inserted").datasets.insert(name);
+        }
+        Ok(out)
+    }
+
+    /// Record where every dataset a job's graph writes lives, moving those whose `store=`
+    /// changed (design §8).
+    async fn place_graph(&self, graph: &fg_protocol::GraphSpec) -> Result<()> {
+        for t in &graph.tables {
+            if !matches!(t.source, fg_protocol::TableSource::Existing) {
+                self.place(&t.name, t.location.as_deref()).await?;
+            }
+        }
+        for o in graph.ops.iter().filter(|o| o.options.store) {
+            self.place(&format!("cache:{}", o.name), o.location.as_deref())
+                .await?;
+        }
+        self.tables.load_placement(&self.catalog).await
     }
 
     /// The `index=` columns of a table at its definition (`p.table`, `p.view`): a column of
@@ -689,7 +793,8 @@ impl ProjectHost {
     /// A client's edit of an editable table, run in this process (test mode). On a cluster
     /// the data node runs it, and calls `reserve` and `commit_edit` here.
     pub async fn edit(&self, table: &str, req: fg_tables::EditRequest) -> Result<Option<u64>> {
-        self.store.blobs().settle().await?;
+        let batch: Vec<_> = req.batch().into_iter().collect();
+        self.tables.settle_blobs(table, &batch).await?;
         self.tables.edit(self, table, req).await
     }
 
@@ -727,7 +832,10 @@ impl ProjectHost {
         // The job's code bundle and every literal's files are in the store before any node
         // reads them.
         self.store.blobs().settle().await?;
-        let plan = self.coordinator.submit(req).await?;
+        self.place_graph(&req.graph).await?;
+        let stores = self.plan_stores(&req.graph).await?;
+        let mut plan = self.coordinator.submit(req).await?;
+        plan.stores = stores;
         self.ends
             .lock()
             .unwrap()
@@ -928,7 +1036,7 @@ impl ProjectHost {
     /// A local path holding a blob.
     pub async fn blob_path(&self, hash: &str) -> Result<PathBuf> {
         self.own_blob(hash).await?;
-        self.store.blobs().path(hash).await
+        self.tables.blob_path(hash).await
     }
 
     /// A local path holding a blob that `p.get` hands to the client: it stays cached.
@@ -938,7 +1046,7 @@ impl ProjectHost {
     }
 
     async fn own_blob(&self, hash: &str) -> Result<()> {
-        if self.store.blobs().exists(hash).await? {
+        if self.tables.blob_exists(hash).await? {
             Ok(())
         } else {
             Err(self.not_ours(&format!("blob {hash}")))

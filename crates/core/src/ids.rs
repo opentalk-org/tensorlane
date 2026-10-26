@@ -26,6 +26,11 @@ pub fn new_job_id() -> String {
     format!("job-{}", unique_hex("job", 12))
 }
 
+/// A store root's identity in its `_fieldgraph.json` (design §8): 32 hex.
+pub fn new_store_id() -> String {
+    unique_hex("store", 32)
+}
+
 /// `call-<16 hex>`: also a valid Lance tag name.
 pub fn new_call_id() -> String {
     format!("call-{}", unique_hex("call", 16))

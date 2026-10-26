@@ -336,6 +336,7 @@ mod tests {
             new_tables: Default::default(),
             split: None,
             idle_ms: None,
+            stores: Default::default(),
         };
         vec![
             Message::Hello {

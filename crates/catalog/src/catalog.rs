@@ -179,6 +179,61 @@ impl Catalog {
             .collect()
     }
 
+    // ── store roots (`p.table(store=)`) ──────────────────────────────────────────
+
+    /// Every other store root the project has used (URI → store_id), kept after its
+    /// datasets moved away, so `fg gc` finds what they hold.
+    pub async fn stores(&self) -> Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT uri, store_id FROM stores WHERE project = $1 ORDER BY uri")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .collect()
+    }
+
+    pub async fn record_store(&self, uri: &str, store_id: &str) -> Result<()> {
+        sqlx::query("INSERT INTO stores (project, uri, store_id) VALUES ($1, $2, $3) ON CONFLICT (project, uri) DO NOTHING")
+            .bind(&self.project)
+            .bind(uri)
+            .bind(store_id)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Datasets (tables and `cache:<op>`) in another store root: name → its URI.
+    pub async fn locations(&self) -> Result<BTreeMap<String, String>> {
+        let rows = sqlx::query("SELECT name, store FROM locations WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .collect()
+    }
+
+    /// Keep `name` in the store root at `uri`; `None`: in the project's store.
+    pub async fn set_location(&self, name: &str, uri: Option<&str>) -> Result<()> {
+        match uri {
+            Some(u) => sqlx::query("INSERT INTO locations (project, name, store) VALUES ($1, $2, $3) ON CONFLICT (project, name) DO UPDATE SET store = excluded.store")
+                .bind(&self.project)
+                .bind(name)
+                .bind(u),
+            None => sqlx::query("DELETE FROM locations WHERE project = $1 AND name = $2")
+                .bind(&self.project)
+                .bind(name),
+        }
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
     /// Reserve `n` append positions of an editable table; returns the first.
     pub async fn reserve_positions(&self, table: &str, n: i64) -> Result<i64> {
         let row = sqlx::query("UPDATE tables SET next_pos = next_pos + $3 WHERE project = $1 AND name = $2 RETURNING next_pos")

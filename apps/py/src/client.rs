@@ -213,14 +213,21 @@ impl Client {
         Ok(())
     }
 
-    fn declare(&self, py: Python<'_>, table: String) -> PyResult<()> {
-        self.call(py, "declare", json!({"table": table}))?;
+    #[pyo3(signature = (table, location=None))]
+    fn declare(&self, py: Python<'_>, table: String, location: Option<String>) -> PyResult<()> {
+        self.call(py, "declare", json!({"table": table, "location": location}))?;
         Ok(())
     }
 
     fn set_index(&self, py: Python<'_>, table: String, columns: Vec<String>) -> PyResult<()> {
         self.call(py, "set_index", json!({"table": table, "columns": columns}))?;
         Ok(())
+    }
+
+    /// The store root a definition names, as the coordinator stores it (`None`: the
+    /// project's store); the coordinator creates it if needed and must see and write it.
+    fn open_store(&self, py: Python<'_>, uri: String) -> PyResult<Option<String>> {
+        de(self.call(py, "open_store", json!({"uri": uri}))?)
     }
 
     fn define_view(

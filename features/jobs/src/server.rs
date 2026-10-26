@@ -54,6 +54,170 @@ struct NodeEntry {
     access: Access,
     /// What its host accepts (`fg node --policy`, or its token's policy).
     policy: Option<Policy>,
+    /// What it sees at each store root URI it was asked to probe (design §7).
+    stores: Arc<Mutex<HashMap<String, Seen>>>,
+}
+
+/// What a node runtime sees at a store root's URI: its store_id, or why it sees none.
+#[derive(Clone, Debug, PartialEq)]
+enum Seen {
+    Id(String),
+    Unseen(String),
+}
+
+impl Seen {
+    fn from_wire(v: &Value) -> Seen {
+        match v["id"].as_str() {
+            Some(id) => Seen::Id(id.to_string()),
+            None => Seen::Unseen(v["unseen"].as_str().unwrap_or("no answer").to_string()),
+        }
+    }
+}
+
+/// How long a node runtime has to answer a probe of store roots.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Why `n` may not touch the store root `uri` whose store_id is `id`, if it may not.
+fn unseen(n: &NodeEntry, uri: &str, id: &str) -> Option<String> {
+    match n.stores.lock().unwrap().get(uri) {
+        Some(Seen::Id(x)) if x == id => None,
+        Some(Seen::Id(x)) => Some(format!("different store_id ({x})")),
+        Some(Seen::Unseen(why)) => Some(why.clone()),
+        None => Some("did not report it".into()),
+    }
+}
+
+/// The store roots `plan`'s steps of `ops` touch (`None`: every step, the home node's
+/// part): those holding a table one of their nodes reads or writes, or their op caches.
+fn roots_of<'a>(
+    plan: &'a JobPlan,
+    ops: Option<&[String]>,
+) -> Vec<(&'a str, &'a fg_protocol::StoreUse)> {
+    if plan.stores.is_empty() {
+        return Vec::new();
+    }
+    let Some(ops) = ops else {
+        return plan.stores.iter().map(|(u, s)| (u.as_str(), s)).collect();
+    };
+    let mut touched: BTreeSet<String> = ops.iter().map(|o| format!("cache:{o}")).collect();
+    let calls: BTreeSet<&str> = plan
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(&n.kind, fg_protocol::NodeKind::Call { op, .. } if ops.contains(op)))
+        .map(|n| n.id.as_str())
+        .collect();
+    for n in plan.graph.nodes.iter().filter(|n| calls.contains(n.id.as_str())) {
+        if let fg_protocol::NodeKind::Call {
+            args, row_table, ..
+        } = &n.kind
+        {
+            touched.extend(row_table.iter().cloned());
+            for a in args {
+                if let Some(t) = a.value.table() {
+                    touched.insert(t.to_string());
+                }
+            }
+        }
+    }
+    for t in &plan.graph.tables {
+        let writes = matches!(&t.source, fg_protocol::TableSource::Node { node } if calls.contains(node.as_str()))
+            || t.columns.iter().any(|c| calls.contains(c.node.as_str()));
+        if writes {
+            touched.insert(t.name.clone());
+        }
+    }
+    plan.stores
+        .iter()
+        .filter(|(_, s)| s.datasets.iter().any(|d| touched.contains(d)))
+        .map(|(u, s)| (u.as_str(), s))
+        .collect()
+}
+
+/// A probe reply saying `why` for each of `roots`.
+fn all_unseen(roots: &[String], why: &str) -> Value {
+    Value::Object(
+        roots
+            .iter()
+            .map(|r| (r.clone(), json!({"unseen": why})))
+            .collect(),
+    )
+}
+
+/// The store roots a partition lease of `plan` touches: those of its per-row part when the
+/// job is split, else every one.
+fn lease_roots(plan: &JobPlan) -> Vec<(&str, &fg_protocol::StoreUse)> {
+    match &plan.split {
+        Some(split) => {
+            let ops: Vec<String> = plan
+                .graph
+                .nodes
+                .iter()
+                .filter(|n| split.producers.contains(&n.id))
+                .filter_map(|n| match &n.kind {
+                    fg_protocol::NodeKind::Call { op, .. } => Some(op.clone()),
+                    _ => None,
+                })
+                .collect();
+            roots_of(plan, Some(&ops))
+        }
+        None => roots_of(plan, None),
+    }
+}
+
+/// Whether `n` sees every one of `roots`.
+fn sees(n: &NodeEntry, roots: &[(&str, &fg_protocol::StoreUse)]) -> bool {
+    roots.iter().all(|(u, s)| unseen(n, u, &s.id).is_none())
+}
+
+/// The planning error for steps (`who`) that may run on `candidates` by their other
+/// constraints, none of which sees one of `roots` (design §7): it names the store, the
+/// nodes that see it, and each candidate's reason.
+fn store_error(
+    who: &str,
+    roots: &[(&str, &fg_protocol::StoreUse)],
+    candidates: &[&Arc<NodeEntry>],
+    all: &[Arc<NodeEntry>],
+) -> Error {
+    let (uri, root) = roots
+        .iter()
+        .find(|(u, s)| candidates.iter().all(|n| unseen(n, u, &s.id).is_some()))
+        .or(roots.first())
+        .copied()
+        .expect("a store error names a store");
+    let table = root
+        .datasets
+        .iter()
+        .find(|d| !d.starts_with("cache:"))
+        .or(root.datasets.first())
+        .map_or(String::new(), |d| match d.strip_prefix("cache:") {
+            Some(op) => format!("the cache of op {op:?}"),
+            None => format!("table {d:?}"),
+        });
+    let seen: Vec<&str> = all
+        .iter()
+        .filter(|n| unseen(n, uri, &root.id).is_none())
+        .map(|n| n.host.as_str())
+        .collect();
+    let reasons: Vec<String> = candidates
+        .iter()
+        .filter_map(|n| unseen(n, uri, &root.id).map(|r| format!("{}: {r}", n.host)))
+        .collect();
+    Error::Planning(format!(
+        "{table} is in store {uri} (store_id {}); {who} may run on {}; {}; {}",
+        root.id,
+        if candidates.is_empty() {
+            "no node".to_string()
+        } else {
+            candidates.iter().map(|n| n.host.as_str()).collect::<Vec<_>>().join(", ")
+        },
+        if seen.is_empty() {
+            "no node sees it".to_string()
+        } else {
+            format!("it is seen only by {}", seen.join(", "))
+        },
+        reasons.join("; ")
+    ))
 }
 
 /// Why a node's host policy rejects a worker of `plan`, if it does.
@@ -1108,15 +1272,132 @@ impl Server {
                 peer: peer.clone(),
                 access: access.clone(),
                 policy,
+                stores: Arc::default(),
             }),
         );
+        // The store roots of the projects it serves: it probes them and reports what it sees.
+        let mut stores: BTreeSet<String> = BTreeSet::new();
+        for (name, host) in self.projects.lock().await.iter() {
+            if access.allows(name) {
+                stores.extend(host.tables.other_stores().iter().map(|s| s.uri().to_string()));
+            }
+        }
         Ok(json!({
             "node": id,
             "cert": identity.cert_pem,
             "key": identity.key_pem,
             "ca": self.authority.cert_pem,
             "labels": labels,
+            "stores": stores,
         }))
+    }
+
+    /// Ask nodes what they see at store roots (URI, store_id): each probes them (reads
+    /// the root's `_fieldgraph.json`, writes a probe file), keeps probing them from then
+    /// on, and reports changes (`stores`).
+    async fn probe_stores(&self, nodes: &[Arc<NodeEntry>], roots: &[String]) {
+        if roots.is_empty() {
+            return;
+        }
+        let probes = nodes.iter().map(|n| async move {
+            let asked = n.peer.call("probe_stores", json!({"uris": roots}));
+            let seen = match tokio::time::timeout(PROBE_TIMEOUT, asked).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => all_unseen(roots, &format!("probe failed: {e}")),
+                Err(_) => all_unseen(roots, "did not answer the probe"),
+            };
+            let mut stores = n.stores.lock().unwrap();
+            for uri in roots {
+                stores.insert(uri.clone(), Seen::from_wire(&seen[uri]));
+            }
+        });
+        futures::future::join_all(probes).await;
+    }
+
+    /// Make sure every ready node of `project` reported what it sees at `stores`, probing
+    /// the ones that did not.
+    async fn ensure_seen(&self, project: &str, stores: &BTreeMap<String, fg_protocol::StoreUse>) {
+        let roots: Vec<String> = stores.keys().cloned().collect();
+        if roots.is_empty() {
+            return;
+        }
+        let nodes: Vec<Arc<NodeEntry>> = self
+            .ready_nodes(project)
+            .into_iter()
+            .filter(|n| {
+                let stores = n.stores.lock().unwrap();
+                roots.iter().any(|r| !stores.contains_key(r))
+            })
+            .collect();
+        self.probe_stores(&nodes, &roots).await;
+    }
+
+    /// A node's report that what it sees at store roots changed. A job whose home node
+    /// lost a root it uses fails with the reason; partition leases on that node go back to
+    /// the queue, for nodes that see the root.
+    async fn stores_changed(&self, node: &str, seen: &Value) {
+        let Some(n) = self.nodes.lock().unwrap().get(node).cloned() else {
+            return;
+        };
+        if let Some(m) = seen.as_object() {
+            let mut stores = n.stores.lock().unwrap();
+            for (uri, v) in m {
+                stores.insert(uri.clone(), Seen::from_wire(v));
+            }
+        }
+        let mut failed = Vec::new();
+        let mut leases_lost = Vec::new();
+        {
+            let mut jobs = self.jobs.lock().unwrap();
+            for (id, j) in jobs.iter_mut() {
+                let lost = |roots: Vec<(&str, &fg_protocol::StoreUse)>| {
+                    roots
+                        .into_iter()
+                        .find_map(|(u, s)| unseen(&n, u, &s.id).map(|why| (u.to_string(), why)))
+                };
+                if let Some(c) = j.chunks.as_mut()
+                    && c.running.iter().any(|l| l.node == node)
+                    && lost(lease_roots(&j.plan)).is_some()
+                {
+                    let (gone, kept): (Vec<_>, Vec<_>) =
+                        c.running.drain(..).partition(|l| l.node == node);
+                    c.running = kept;
+                    j.redone = true;
+                    for l in gone.into_iter().rev() {
+                        c.queue.push_front(l.range);
+                    }
+                    leases_lost.push(id.clone());
+                }
+                let runs_home = j.home.as_deref() == Some(node)
+                    && j.chunks
+                        .as_ref()
+                        .is_none_or(|c| matches!(c.home, HomePart::Running));
+                if runs_home && let Some((uri, why)) = lost(roots_of(&j.plan, None)) {
+                    failed.push((
+                        id.clone(),
+                        j.project.clone(),
+                        format!("node runtime {} lost store {uri}: {why}", n.host),
+                    ));
+                }
+            }
+            for (id, _, _) in &failed {
+                jobs.remove(id);
+            }
+        }
+        for id in leases_lost {
+            tracing::warn!(job = %id, %node, "its partition leases there go to other nodes");
+            self.cancel_on(&[node.to_string()], &id).await;
+        }
+        for (id, project, why) in failed {
+            tracing::warn!(job = %id, "{why}");
+            let _ = self.save();
+            self.cancel_on(&[node.to_string()], &id).await;
+            if let Ok(host) = self.project(&project).await {
+                record_failure(&host, &id, "Storage", &why).await;
+                let _ = host.finish(&id, JobOutcome::Failed(why)).await;
+            }
+            self.job_done(&id).await;
+        }
     }
 
     /// A node reports where peers reach it; then it gets work.
@@ -1170,6 +1451,10 @@ impl Server {
         let Some(n) = nodes.iter().find(|n| n.id == node) else {
             return Ok(());
         };
+        self.ensure_seen(&project, &plan.stores).await;
+        if !sees(n, &lease_roots(&plan)) {
+            return Ok(());
+        }
         let placement = self.place(&plan, n, &nodes)?;
         let credentials = host.store.dataset_options().await?;
         n.peer
@@ -1344,16 +1629,29 @@ impl Server {
                 .iter()
                 .filter(|n| policy_rejects(&n.policy, &spec, plan).is_none())
                 .collect();
+            // Each step runs only where its data is: on a node that sees the store roots
+            // of the tables it reads and writes (design §7).
+            let roots = roots_of(plan, Some(&spec.ops));
             if spec.name == DEFAULT_WORKER {
                 if spec.ops.is_empty() {
                     continue;
                 }
-                let n = accepting
+                if accepting.is_empty() {
+                    return Err(no_host_accepts(&spec, plan, &nodes.iter().collect::<Vec<_>>()));
+                }
+                let seeing: Vec<&Arc<NodeEntry>> =
+                    accepting.iter().copied().filter(|n| sees(n, &roots)).collect();
+                let n = seeing
                     .iter()
                     .find(|n| n.id == home.id)
-                    .or(accepting.first())
+                    .or(seeing.first())
                     .ok_or_else(|| {
-                        no_host_accepts(&spec, plan, &nodes.iter().collect::<Vec<_>>())
+                        store_error(
+                            &format!("p.worker({:?})", spec.name),
+                            &roots,
+                            &accepting,
+                            nodes,
+                        )
                     })?;
                 out.push(Placement {
                     worker: spec.name.clone(),
@@ -1408,6 +1706,16 @@ impl Server {
                     spec.memory,
                     limits.join(", ")
                 )));
+            }
+            let able = fits.clone();
+            fits.retain(|n| sees(n, &roots));
+            if fits.is_empty() {
+                return Err(store_error(
+                    &format!("p.worker({:?})", spec.name),
+                    &roots,
+                    &able,
+                    nodes,
+                ));
             }
             let near = producer_nodes(&index, plan, &spec, &all, &out);
             let candidates: Vec<Candidate<'_>> = fits
@@ -1473,6 +1781,17 @@ impl Server {
                 "no node runtime serving project {project:?} is connected (start `fg node`)"
             )));
         }
+        // The home node commits and streams every step: it sees all the job's stores.
+        let roots = roots_of(plan, None);
+        homes.retain(|n| sees(n, &roots));
+        if homes.is_empty() {
+            return Err(store_error(
+                "the job's home node",
+                &roots,
+                &nodes.iter().collect::<Vec<_>>(),
+                &nodes,
+            ));
+        }
         homes.sort_by_key(|n| (busy.get(&n.id).copied().unwrap_or(0), n.id.clone()));
         // Generator calls run on workers of the home node: the least busy node that holds
         // a worker of every generator op is home (with host policies, often the only one).
@@ -1513,10 +1832,13 @@ impl Server {
         plan.split = None;
         let host = self.project(&project).await?;
         host.coordinator.adopt(&plan).await?;
+        self.ensure_seen(&project, &plan.stores).await;
         let nodes = self.ready_nodes(&project);
-        if nodes.len() > 1 && partitionable(&plan) {
+        let roots = roots_of(&plan, None);
+        let seeing: Vec<Arc<NodeEntry>> = nodes.iter().filter(|n| sees(n, &roots)).cloned().collect();
+        if seeing.len() > 1 && partitionable(&plan) {
             return self
-                .lease_chunked(job_id, &project, &host, plan, nodes)
+                .lease_chunked(job_id, &project, &host, plan, seeing)
                 .await;
         }
         if nodes.len() > 1
@@ -1850,6 +2172,14 @@ impl Server {
             if c.stopping() {
                 return Ok(None);
             }
+            // A node that lost a store root of the lease's data takes no more leases.
+            let roots = lease_roots(&j.plan);
+            if !roots.is_empty()
+                && let Some(n) = self.nodes.lock().unwrap().get(node)
+                && !sees(n, &roots)
+            {
+                return Ok(None);
+            }
             let mut moved = None;
             let mine = self.held.lock().unwrap().get(&project).and_then(|held| {
                 c.queue
@@ -2154,6 +2484,11 @@ impl Server {
                     .collect();
                 Ok(json!({"entries": entries}))
             }
+            "stores" => {
+                self.stores_changed(arg_str(args, "node")?, &args["seen"])
+                    .await;
+                Ok(Value::Null)
+            }
             "next_chunk" => {
                 let next = self
                     .next_chunk(arg_str(args, "job")?, arg_str(args, "node")?)
@@ -2328,7 +2663,8 @@ impl Server {
         let host = self.project(project).await?;
         let v: Value = match method {
             "declare" => {
-                host.declare(arg_str(&args, "table")?).await?;
+                host.declare(arg_str(&args, "table")?, args["location"].as_str())
+                    .await?;
                 Value::Null
             }
             "set_index" => {
@@ -2336,6 +2672,19 @@ impl Server {
                     .map_err(|e| Error::Protocol(format!("set_index columns: {e}")))?;
                 host.set_index(arg_str(&args, "table")?, &columns).await?;
                 Value::Null
+            }
+            "open_store" => {
+                let uri = arg_str(&args, "uri")?;
+                let store = host.open_store(uri).await.map_err(|e| {
+                    Error::Definition(format!(
+                        "the coordinator applies every commit and must see each store: {e}"
+                    ))
+                })?;
+                if let Some(s) = &store {
+                    let nodes = self.ready_nodes(project);
+                    self.probe_stores(&nodes, &[s.uri().to_string()]).await;
+                }
+                json!(store.map(|s| s.uri().to_string()))
             }
             "define_view" => {
                 host.define_view(
@@ -2453,10 +2802,42 @@ impl Server {
     /// rejoin a restarted coordinator within it).
     async fn data_node(&self, project: &str) -> Result<Value> {
         let deadline = std::time::Instant::now() + rejoin_grace();
+        // Queries, uploads and downloads may touch any of the project's store roots.
+        let host = self.project(project).await?;
+        let stores: BTreeMap<String, fg_protocol::StoreUse> = host
+            .tables
+            .other_stores()
+            .iter()
+            .map(|s| {
+                let id = s.id().to_string();
+                (s.uri().to_string(), fg_protocol::StoreUse { id, datasets: BTreeSet::new() })
+            })
+            .collect();
+        self.ensure_seen(project, &stores).await;
+        let roots: Vec<(&str, &fg_protocol::StoreUse)> =
+            stores.iter().map(|(u, s)| (u.as_str(), s)).collect();
         let nodes = loop {
-            let nodes = self.ready_nodes(project);
+            let ready = self.ready_nodes(project);
+            let nodes: Vec<Arc<NodeEntry>> =
+                ready.iter().filter(|n| sees(n, &roots)).cloned().collect();
             if !nodes.is_empty() {
                 break nodes;
+            }
+            if !ready.is_empty() {
+                return Err(Error::Planning(format!(
+                    "no node runtime of project {project:?} sees all its stores, and queries and uploads run on one: {}",
+                    roots
+                        .iter()
+                        .map(|(u, s)| {
+                            let why: Vec<String> = ready
+                                .iter()
+                                .filter_map(|n| unseen(n, u, &s.id).map(|w| format!("{}: {w}", n.host)))
+                                .collect();
+                            format!("{u} ({})", why.join("; "))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
             }
             if std::time::Instant::now() >= deadline {
                 return Err(Error::Planning(format!(
@@ -2500,7 +2881,9 @@ impl Server {
             new_tables: Default::default(),
             split: None,
             idle_ms: None,
+            stores: host.plan_stores(&req.graph).await?,
         };
+        self.ensure_seen(project, &probe.stores).await;
         self.plan_placement(project, &probe)?;
         let plan = host.plan(req).await?;
         let id = plan.job_id.clone();

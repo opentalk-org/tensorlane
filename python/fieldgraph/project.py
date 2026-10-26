@@ -173,6 +173,8 @@ class Project:
         self._nodes: dict[str, CallNode] = {}
         self._workers: dict[str, dict[str, Any]] = {}
         self._bundles = _bundle.Bundles()
+        # Store roots named by `store=`, as the runtime keeps them (None: the project's own).
+        self._locations: dict[str, str | None] = {}
         if cluster is None:
             self._runtime.register_worker(
                 "default", str(os.getpid()), socket.gethostname(), None, 1.0, 0.0, "4GB", [], "direct"
@@ -181,6 +183,20 @@ class Project:
     def __repr__(self) -> str:
         return f"Project({self.name})"
 
+    def _location(self, store: str) -> str | None:
+        """The store root a `store=` URI names, as the runtime keeps it (`None`: the
+        project's own store). The first use creates it if needed; it must be writable."""
+        if store in self._locations:
+            return self._locations[store]
+        if self._cluster is not None and "://" not in store and not os.path.isabs(store):
+            raise ValueError(f"store={store!r}: on a cluster a local store path is absolute")
+        try:
+            at = self._runtime.open_store(store)
+        except Exception as e:
+            raise ValueError(f"store={store!r}: {e}") from None
+        self._locations[store] = at
+        return at
+
     def _all_tables(self) -> Iterable[Table]:
         yield from self._tables.values()
         yield from self._anonymous
@@ -188,22 +204,38 @@ class Project:
     # ── tables ──────────────────────────────────────────────────────────────
 
     def table(
-        self, name: str, source: Iterable[Mapping | Any] | Table | None = None, *, index: Sequence[str] = ()
+        self,
+        name: str,
+        source: Iterable[Mapping | Any] | Table | None = None,
+        *,
+        store: bool | str | None = None,
+        index: Sequence[str] = (),
     ) -> Table:
         """Name a table: literal rows (editable), an op's output Table, or None (empty editable)."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("table names are non-empty, contain no '.', and do not start with '_'")
+        if store is False:
+            raise ValueError(
+                f"p.table({name!r}, store=False): a named table is stored; "
+                "read an op's output unnamed to keep it unstored"
+            )
+        if not (store is None or store is True or (isinstance(store, str) and store)):
+            raise TypeError(f"p.table({name!r}): store= is True, None or a store URI")
         columns = _index_columns(name, index)
-        t = self._named_table(name, source)
+        t = self._named_table(name, source, store)
+        object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_index", columns)
         self._runtime.set_index(name, columns)
         return t
 
-    def _named_table(self, name: str, source: Iterable[Mapping | Any] | Table | None) -> Table:
+    def _named_table(
+        self, name: str, source: Iterable[Mapping | Any] | Table | None, store: bool | str | None
+    ) -> Table:
+        location = self._location(store) if isinstance(store, str) else None
         if source is None:
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
-            self._runtime.declare(name)
+            self._runtime.declare(name, location)
             t = Table(self, name=name, editable=True)
             self._tables[name] = t
             self._declared.add(name)
@@ -213,10 +245,21 @@ class Project:
                 raise ValueError(f"that table is already named {source.name!r}")
             if source._node is None:
                 raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
-            if isinstance(source._node, CallNode) and source._node.op._store is False:
+            op = source._node.op if isinstance(source._node, CallNode) else None
+            if op is not None and op._store is False:
                 raise ValueError(
-                    f"op {source._node.op.name!r} has store=False, but p.table stores the table it names: "
+                    f"op {op.name!r} has store=False, but p.table stores the table it names: "
                     "read the op's output directly, unnamed, to keep it unstored"
+                )
+            if (
+                op is not None
+                and isinstance(op._store, str)
+                and isinstance(store, str)
+                and self._location(op._store) != location
+            ):
+                raise ValueError(
+                    f"p.table({name!r}, store={store!r}) over op {op.name!r} with store={op._store!r}: "
+                    "an op's outputs and its cache are in one store; name one store"
                 )
             if name in self._declared:
                 # Filling a declared table closes a feedback loop (design 3.10): readers of the
@@ -234,6 +277,7 @@ class Project:
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, batch.schema) as w:
             w.write_batch(batch)
+        self._runtime.declare(name, location)
         self._runtime.sync_literal(name, batch, blake3_hex(sink.getvalue().to_pybytes()))
         t = Table(self, name=name, editable=True)
         self._tables[name] = t
@@ -264,10 +308,14 @@ class Project:
         sql: str,
         *,
         params: Mapping[str, Any] | None = None,
-        store: bool = True,
+        store: bool | str = True,
         index: Sequence[str] = (),
     ) -> Table:
         """A SQL node over other tables."""
+        if not (isinstance(store, bool) or (isinstance(store, str) and store)):
+            raise TypeError(f"p.view({name!r}): store= is True, False or a store URI")
+        if isinstance(store, str):
+            self._location(store)
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("view names are non-empty, contain no '.', and do not start with '_'")
         columns = _index_columns(name, index)
@@ -282,7 +330,8 @@ class Project:
         inputs = _native.referenced_tables(sql)
         if not store:
             self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))
-        t = Table(self, name=name, node=ViewNode(sql, params or {}, store, inputs))
+        t = Table(self, name=name, node=ViewNode(sql, params or {}, store is not False, inputs))
+        object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_index", columns)
         self._runtime.set_index(name, columns)
         self._tables[name] = t

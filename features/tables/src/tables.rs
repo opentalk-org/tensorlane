@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{
@@ -51,6 +52,23 @@ const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
 const DELETE_CHUNK: usize = 8192;
 
+/// Where a dataset outside the project's store is.
+#[derive(Clone)]
+enum Placed {
+    In(Arc<Store>),
+    /// Its root is not seen here: every use fails with why.
+    Lost { uri: String, why: String },
+}
+
+impl Placed {
+    fn uri(&self) -> &str {
+        match self {
+            Placed::In(s) => s.uri(),
+            Placed::Lost { uri, .. } => uri,
+        }
+    }
+}
+
 /// New values of one computed column: a batch of `_id`, the column, and its internal
 /// `__fg_key_<c>` / `__fg_recipe_<c>` columns.
 pub struct CellWrite {
@@ -61,6 +79,11 @@ pub struct CellWrite {
 /// table per process); reads never block writes.
 pub struct Tables {
     store: Store,
+    /// Datasets kept in another store root of the project (`p.table(store=)`), by table
+    /// name or `cache:<op>`; every other dataset is in `store`.
+    placed: std::sync::RwLock<HashMap<String, Placed>>,
+    /// The other store roots this process opened, by URI.
+    others: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
     /// The latest version of each table opened so far, with the GC marker read before it
@@ -78,6 +101,8 @@ impl Tables {
     pub fn new(store: Store) -> Tables {
         Tables {
             store,
+            placed: Default::default(),
+            others: Default::default(),
             locks: Mutex::new(HashMap::new()),
             changes: Default::default(),
             opened: Mutex::default(),
@@ -118,12 +143,206 @@ impl Tables {
         &self.store
     }
 
-    /// Parameters for creating a dataset: with the store's object-store parameters (writes
-    /// to an opened dataset use the store it was opened with).
-    pub(crate) async fn create_params(&self) -> Result<WriteParams> {
+    /// Read from the catalog which datasets live in other store roots, and open those
+    /// roots, each checked against its store_id and never created here. A root this
+    /// process does not see fails each use of its datasets, with the reason.
+    pub async fn load_placement(&self, catalog: &fg_catalog::Catalog) -> Result<()> {
+        let ids: HashMap<String, String> = catalog.stores().await?.into_iter().collect();
+        let mut placed = HashMap::new();
+        for (name, uri) in catalog.locations().await? {
+            let at = match ids.get(&uri) {
+                Some(id) => match self.attach(&uri, Some(id)).await {
+                    Ok(s) => Placed::In(s),
+                    Err(e) => Placed::Lost {
+                        uri,
+                        why: e.to_string(),
+                    },
+                },
+                None => Placed::Lost {
+                    why: format!("store {uri} is not in the catalog"),
+                    uri,
+                },
+            };
+            placed.insert(name, at);
+        }
+        let mut old = self.placed.write().unwrap();
+        let mut opened = self.opened.lock().unwrap();
+        for name in old.keys().chain(placed.keys()) {
+            if old.get(name).map(Placed::uri) != placed.get(name).map(Placed::uri) {
+                opened.remove(name);
+            }
+        }
+        *old = placed;
+        Ok(())
+    }
+
+    /// The store root at `uri`, opened once per process. `id`: its store_id from the
+    /// catalog; `None` creates the root if needed (when a definition names it).
+    pub async fn attach(&self, uri: &str, id: Option<&str>) -> Result<Arc<Store>> {
+        let mut others = self.others.lock().await;
+        if let Some(s) = others.get(uri)
+            && id.is_none_or(|id| id == s.id())
+            && s.verify().is_ok()
+        {
+            return Ok(s.clone());
+        }
+        let s = Arc::new(self.store.open_other(uri, id).await?);
+        others.insert(uri.to_string(), s.clone());
+        others.insert(s.uri().to_string(), s.clone());
+        Ok(s)
+    }
+
+    /// The store root holding `name` (a table or `cache:<op>`) when it is not the
+    /// project's store; system tables are always there.
+    pub fn store_of(&self, name: &str) -> Result<Option<Arc<Store>>> {
+        match self.placed.read().unwrap().get(name) {
+            None => Ok(None),
+            Some(Placed::In(s)) => {
+                s.verify()?;
+                Ok(Some(s.clone()))
+            }
+            Some(Placed::Lost { why, .. }) => Err(Error::Storage(why.clone())),
+        }
+    }
+
+    /// Before a commit of `batches` to `name`: every blob they name is durable in the store
+    /// holding `name` (design §8), and the other blobs waiting here in the project's store.
+    pub async fn settle_blobs(&self, name: &str, batches: &[&RecordBatch]) -> Result<()> {
+        if let Some(s) = self.store_of(name)? {
+            let mut named = Vec::new();
+            for b in batches {
+                fg_store::batch_blobs(b, &mut named);
+            }
+            let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
+            self.store.blobs().settle_into(s.blobs(), &hashes).await?;
+        }
+        self.store.blobs().settle().await
+    }
+
+    /// A local path holding the blob, from whichever of the project's store roots has it
+    /// (a hash names no table, so the project's store is asked first).
+    pub async fn blob_path(&self, hash: &str) -> Result<std::path::PathBuf> {
+        let first = self.store.blobs().path(hash).await;
+        if first.is_ok() {
+            return first;
+        }
+        for s in self.other_stores() {
+            if let Ok(p) = s.blobs().path(hash).await {
+                return Ok(p);
+            }
+        }
+        first
+    }
+
+    /// Whether any of the project's store roots holds the blob (or has it waiting).
+    pub async fn blob_exists(&self, hash: &str) -> Result<bool> {
+        if self.store.blobs().exists(hash).await? {
+            return Ok(true);
+        }
+        for s in self.other_stores() {
+            if s.blobs().exists(hash).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `tables/<t>.lance` or `cache/<op>.lance`: where `name` is under its store root.
+    fn dataset_rel(name: &str) -> String {
+        match name.strip_prefix("cache:") {
+            Some(op) => format!("cache/{op}.lance"),
+            None => format!("tables/{name}.lance"),
+        }
+    }
+
+    /// Keep `name` (a table or `cache:<op>`) in `to` from now on (`None`: the project's
+    /// store). What it holds moves along: its files, so every version and tag, and the
+    /// blobs its latest and tagged versions name. The old copy stays where it was until
+    /// `fg gc`. Returns the bytes of files copied.
+    pub async fn relocate(&self, name: &str, to: Option<Arc<Store>>) -> Result<u64> {
+        let lock = self.lock(name);
+        let _one = lock.lock().await;
+        let from = self.store_of(name)?;
+        let from_store = from.as_deref().unwrap_or(&self.store);
+        let to_store = to.as_deref().unwrap_or(&self.store);
+        let rel = Tables::dataset_rel(name);
+        let mut copied = 0;
+        if from_store.uri() != to_store.uri() {
+            match self.latest(name).await? {
+                Some(ds) => {
+                    let mut versions = vec![ds.clone()];
+                    for (_, t) in ds.tags().list().await.map_err(lerr)? {
+                        if t.version != ds.version().version
+                            && let Ok(v) = ds.checkout_version(t.version).await
+                        {
+                            versions.push(v);
+                        }
+                    }
+                    for v in &versions {
+                        let cols: Vec<String> = Schema::from(v.schema())
+                            .fields()
+                            .iter()
+                            .filter(|f| fg_store::has_blob_fields(f))
+                            .map(|f| f.name().clone())
+                            .collect();
+                        if cols.is_empty() {
+                            continue;
+                        }
+                        let mut stream = self.scan_stream(v, Some(&cols), None, 8192).await?;
+                        while let Some(b) = stream.try_next().await.map_err(lerr)? {
+                            let mut named = Vec::new();
+                            fg_store::batch_blobs(&b, &mut named);
+                            let hashes: Vec<String> =
+                                named.iter().map(fg_core::Key::to_hex).collect();
+                            from_store
+                                .blobs()
+                                .settle_into(to_store.blobs(), &hashes)
+                                .await?;
+                        }
+                    }
+                    copied = from_store.copy_tree(&rel, to_store).await?;
+                }
+                None => to_store.delete_tree(&rel).await?,
+            }
+        }
+        let mut placed = self.placed.write().unwrap();
+        match to {
+            Some(s) if s.uri() != self.store.uri() => placed.insert(name.to_string(), Placed::In(s)),
+            _ => placed.remove(name),
+        };
+        self.opened.lock().unwrap().remove(name);
+        Ok(copied)
+    }
+
+    /// The project's other store roots in use, each once.
+    pub fn other_stores(&self) -> Vec<Arc<Store>> {
+        let mut out: Vec<Arc<Store>> = Vec::new();
+        for p in self.placed.read().unwrap().values() {
+            if let Placed::In(s) = p
+                && !out.iter().any(|o| o.uri() == s.uri())
+            {
+                out.push(s.clone());
+            }
+        }
+        out
+    }
+
+    /// Run `f` with the store holding `name`, failing if its root is not seen here.
+    fn with_store<T>(&self, name: &str, f: impl FnOnce(&Store) -> T) -> Result<T> {
+        Ok(match self.store_of(name)? {
+            Some(s) => f(&s),
+            None => f(&self.store),
+        })
+    }
+
+    /// Parameters for creating a dataset of `table`: with its store's object-store
+    /// parameters (writes to an opened dataset use the store it was opened with).
+    pub(crate) async fn create_params(&self, table: &str) -> Result<WriteParams> {
+        let store = self.store_of(table)?;
+        let store = store.as_deref().unwrap_or(&self.store);
         let mut params = write_params();
-        params.session = Some(self.store.lance().session());
-        params.store_params = Some(self.store.object_params().await?);
+        params.session = Some(store.lance().session());
+        params.store_params = Some(store.object_params().await?);
         Ok(params)
     }
 
@@ -131,10 +350,12 @@ impl Tables {
         if let Some(sys) = table.strip_prefix("fg.") {
             return self.store.system_uri(sys);
         }
-        if let Some(op) = table.strip_prefix("cache:") {
-            return self.store.cache_uri(op);
+        let placed = self.placed.read().unwrap();
+        let root = placed.get(table).map_or(self.store.uri(), Placed::uri);
+        match table.strip_prefix("cache:") {
+            Some(op) => fg_store::cache_uri(root, op),
+            None => fg_store::table_uri(root, table),
         }
-        self.store.table_uri(table)
     }
 
     pub(crate) fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -153,9 +374,10 @@ impl Tables {
     /// contiguous unless GC removed some since, which changes the store's GC marker first
     /// (`removing_versions`); then the versions are listed.
     pub async fn latest(&self, table: &str) -> Result<Option<Dataset>> {
-        let Some(dir) = self.store.local_dir() else {
+        let Some(dir) = self.with_store(table, |s| s.local_dir().map(Path::to_path_buf))? else {
             return self.open_latest(table).await;
         };
+        let dir = dir.as_path();
         let opened = self.opened.lock().unwrap().get(table).cloned();
         if let Some((ds, marker)) = opened
             && let Some(ds) = step_to_latest(ds).await
@@ -179,8 +401,8 @@ impl Tables {
 
     /// Change the store's GC marker: called before versions of a table are removed, so no
     /// process steps over the gap they leave (`latest`).
-    pub fn removing_versions(&self) -> Result<()> {
-        let Some(dir) = self.store.local_dir() else {
+    pub fn removing_versions(&self, table: &str) -> Result<()> {
+        let Some(dir) = self.with_store(table, |s| s.local_dir().map(Path::to_path_buf))? else {
             return Ok(());
         };
         let nanos = std::time::SystemTime::now()
@@ -195,12 +417,14 @@ impl Tables {
     }
 
     async fn open_latest(&self, table: &str) -> Result<Option<Dataset>> {
+        let placed = self.store_of(table)?;
+        let store = placed.as_deref().unwrap_or(&self.store);
         let open = lance::dataset::builder::DatasetBuilder::from_uri(self.uri(table))
-            .with_session(self.store.lance().session())
-            .with_store_params(self.store.object_params().await?);
+            .with_session(store.lance().session())
+            .with_store_params(store.object_params().await?);
         match open.load().await {
             Ok(ds) => {
-                self.store.lance().hold(&ds).await;
+                store.lance().hold(&ds).await;
                 Ok(Some(ds))
             }
             Err(lance::Error::DatasetNotFound { .. }) | Err(lance::Error::NotFound { .. }) => {
@@ -401,7 +625,7 @@ impl Tables {
                 let params = WriteParams {
                     mode: WriteMode::Create,
                     transaction_properties: properties.clone(),
-                    ..self.create_params().await?
+                    ..self.create_params(table).await?
                 };
                 match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
                     Ok(ds) => {
@@ -464,11 +688,12 @@ impl Tables {
         let Some(ds) = self.latest(table).await? else {
             return Ok(None);
         };
-        self.prepare_append_at(ds, &batches).await
+        self.prepare_append_at(table, ds, &batches).await
     }
 
     async fn prepare_append_at(
         &self,
+        table: &str,
         ds: Dataset,
         batches: &[RecordBatch],
     ) -> Result<Option<Prepared>> {
@@ -492,7 +717,7 @@ impl Tables {
         let params = WriteParams {
             mode: WriteMode::Append,
             session: Some(ds.session()),
-            ..self.create_params().await?
+            ..self.create_params(table).await?
         };
         let tx = lance::dataset::InsertBuilder::new(Arc::new(ds))
             .with_params(&params)
@@ -522,7 +747,7 @@ impl Tables {
         let Some(ds) = self.latest(table).await? else {
             let params = WriteParams {
                 mode: WriteMode::Create,
-                ..self.create_params().await?
+                ..self.create_params(table).await?
             };
             let uri = self.uri(table);
             let tx = lance::dataset::InsertBuilder::new(uri.as_str())
@@ -539,7 +764,7 @@ impl Tables {
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
         let Some(append) = self
-            .prepare_append_at(ds.clone(), std::slice::from_ref(&batch))
+            .prepare_append_at(table, ds.clone(), std::slice::from_ref(&batch))
             .await?
         else {
             return Ok(None);
@@ -623,11 +848,11 @@ impl Tables {
             }
             Some(ds) => lance::dataset::CommitBuilder::new(Arc::new(ds)),
             None if creates => {
-                let params = self.create_params().await?;
+                let params = self.create_params(table).await?;
                 let uri = self.uri(table);
                 let ds = lance::dataset::CommitBuilder::new(uri.as_str())
                     .with_store_params(params.store_params.unwrap_or_default())
-                    .with_session(self.store.lance().session())
+                    .with_session(params.session.expect("create_params sets a session"))
                     .execute(prepared.tx)
                     .await
                     .map_err(lerr)?;
@@ -710,7 +935,7 @@ impl Tables {
         let reader = RecordBatchIterator::new(std::iter::empty(), schema);
         let params = WriteParams {
             mode: WriteMode::Create,
-            ..self.create_params().await?
+            ..self.create_params(table).await?
         };
         match Dataset::write(reader, self.uri(table).as_str(), Some(params)).await {
             Err(e) if !e.to_string().contains("already exists") => Err(lerr(e)),
@@ -737,7 +962,7 @@ impl Tables {
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
         let mut version = None;
         for w in writes {
-            if let Some((p, _)) = self.prepare_cells_at(&ds, &w.batch).await? {
+            if let Some((p, _)) = self.prepare_cells_at(table, &ds, &w.batch).await? {
                 ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
                     .execute(p.tx)
                     .await
@@ -765,7 +990,7 @@ impl Tables {
                 .collect::<Result<_>>()?;
             let schema = Arc::new(Schema::new(fields));
             let aligned = align_to_schema(&batch, &schema)?;
-            let params = self.create_params().await?;
+            let params = self.create_params(table).await?;
             if let (Some(tx), _) = Box::pin(prepare_columns(&ds, aligned, addrs, params)).await? {
                 ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
                     .execute(tx)
@@ -795,11 +1020,12 @@ impl Tables {
         let Some(ds) = self.latest(table).await? else {
             return Ok(None);
         };
-        self.prepare_cells_at(&ds, cells).await
+        self.prepare_cells_at(table, &ds, cells).await
     }
 
     async fn prepare_cells_at(
         &self,
+        table: &str,
         ds: &Dataset,
         cells: &RecordBatch,
     ) -> Result<Option<(Prepared, Option<RecordBatch>)>> {
@@ -833,7 +1059,7 @@ impl Tables {
         } else {
             batch.clone()
         };
-        let params = self.create_params().await?;
+        let params = self.create_params(table).await?;
         let cells = values
             .iter()
             .map(|f| f.name().clone())
@@ -932,7 +1158,7 @@ impl Tables {
             None => {
                 let params = WriteParams {
                     mode: WriteMode::Create,
-                    ..self.create_params().await?
+                    ..self.create_params(table).await?
                 };
                 let tx = lance::dataset::InsertBuilder::new(self.uri(table).as_str())
                     .with_params(&params)
@@ -954,7 +1180,7 @@ impl Tables {
             let params = WriteParams {
                 mode: WriteMode::Overwrite,
                 session: Some(ds.session()),
-                ..self.create_params().await?
+                ..self.create_params(table).await?
             };
             let tx = lance::dataset::InsertBuilder::new(Arc::new(ds))
                 .with_params(&params)
@@ -2067,7 +2293,7 @@ mod tests {
             .before_timestamp(ds.version().timestamp)
             .error_if_tagged_old_versions(false)
             .build();
-        theirs.removing_versions().unwrap();
+        theirs.removing_versions("t").unwrap();
         let removed = ds.cleanup_with_policy(policy).await.unwrap().old_versions;
         assert!(removed >= 2, "{removed}");
         assert_eq!(

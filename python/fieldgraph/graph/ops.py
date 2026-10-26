@@ -109,7 +109,7 @@ class Op:
         by: str | None,
         key: str | None,
         stream: Sequence[str],
-        store: bool | None,
+        store: bool | str | None,
         disk_cache: bool,
         concurrency: int,
         retries: int,
@@ -181,6 +181,8 @@ class Op:
             )
         if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
+        if not (store is None or isinstance(store, bool) or (isinstance(store, str) and store)):
+            raise TypeError(f"op {self.name!r}: store= is True, False, None or a store URI")
         if disk_cache and store is False:
             raise ValueError(f"op {self.name!r}: disk_cache= keeps stored outputs; store=False stores none")
         self._init = dict(init or {})
@@ -250,7 +252,7 @@ class Op:
         """Whether its outputs are stored: `store=` if given, else whether any output is
         named (an actor's log is), it is a DDP group, it resumes or keeps a disk cache."""
         if self._store is not None:
-            return self._store
+            return self._store is not False
         return default or self._resume is not None or self._disk_cache
 
     def _spec(self, store: bool) -> dict[str, Any]:
@@ -379,6 +381,9 @@ class Op:
             ).encode()
         )
         node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
+        if isinstance(self._store, str):
+            # The store root must exist (or be creatable) and be writable before any run.
+            (row_table._project if row_table is not None else _project_of(arg_specs))._location(self._store)
         if shape in ("row", "row_stream"):
             col = Column(row_table, f"~{node.id}", node)
             row_table._hidden[node.id] = node
@@ -490,7 +495,7 @@ def op(
     by: str | None = None,
     key: str | None = "id",
     stream: Sequence[str] = (),
-    store: bool | None = None,
+    store: bool | str | None = None,
     disk_cache: bool = False,
     concurrency: int = 1,
     retries: int = 3,

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use arrow::array::RecordBatch;
 use fg_core::{Error, Result};
 use fg_protocol::CommitRecord;
 use tokio::sync::{mpsc, oneshot};
@@ -293,7 +294,8 @@ async fn apply(
     }
     ctx.keep_blobs(table, &writes);
     // A commit is durable only after every blob it references is in the store (§7).
-    ctx.tables.store().blobs().settle().await?;
+    let batches: Vec<&RecordBatch> = writes.iter().filter_map(Write::batch).collect();
+    ctx.tables.settle_blobs(table, &batches).await?;
     let applied = fg_partitions::apply(
         &ctx.tables,
         table,

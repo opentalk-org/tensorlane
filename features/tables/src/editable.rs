@@ -70,6 +70,17 @@ pub enum EditRequest {
     Delete(String),
 }
 
+impl EditRequest {
+    /// The rows it writes.
+    pub fn batch(&self) -> Option<&RecordBatch> {
+        match self {
+            EditRequest::Append(b) | EditRequest::Update(b) => Some(b),
+            EditRequest::Literal { rows, .. } => Some(rows),
+            EditRequest::Delete(_) => None,
+        }
+    }
+}
+
 /// Rows an edit could not write as files (they add or widen columns): the commit writes
 /// them as rows.
 pub(crate) enum Unprepared {

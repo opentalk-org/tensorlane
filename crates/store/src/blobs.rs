@@ -204,6 +204,49 @@ impl BlobStore {
         self.evict().await
     }
 
+    /// Make the blobs among `hashes` durable in `to`, the blob store of the table whose
+    /// rows name them (design §8: blobs go to the store of the table that holds them): the
+    /// ones waiting here move to `to`, and those `to` lacks otherwise are copied there from
+    /// this store. Returns once `to` holds them all.
+    pub async fn settle_into(&self, to: &BlobStore, hashes: &[String]) -> Result<()> {
+        if hashes.is_empty() {
+            return Ok(());
+        }
+        let mut rest: HashSet<&str> = hashes.iter().map(String::as_str).collect();
+        let moved: Vec<(String, PathBuf)> = {
+            let _one = self.writing.lock().await;
+            let mut guard = self.pending.lock().await;
+            let p = &mut *guard;
+            let (moved, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut p.blobs)
+                .into_iter()
+                .partition(|(h, _)| rest.contains(h.as_str()));
+            p.blobs = kept;
+            for (h, path) in &moved {
+                p.hashes.remove(h);
+                let len = std::fs::metadata(path).map_or(0, |m| m.len() as usize);
+                p.bytes -= len.min(p.bytes);
+            }
+            moved
+        };
+        for (h, path) in moved {
+            rest.remove(h.as_str());
+            // Still pinned: the disk cache is shared, and `to` unpins it once written.
+            let len = std::fs::metadata(&path)?.len() as usize;
+            to.wait_for_commit(&h, len).await?;
+        }
+        let rest: Vec<String> = rest.into_iter().map(str::to_string).collect();
+        if !rest.is_empty() {
+            let (stored, _) = to.lookup(&rest, true).await?;
+            for h in rest.iter().filter(|h| !stored.contains_key(*h)) {
+                let path = self.path(h).await?;
+                let len = std::fs::metadata(&path)?.len() as usize;
+                self.disk.pin(&path);
+                to.wait_for_commit(h, len).await?;
+            }
+        }
+        to.settle().await
+    }
+
     /// Past `FG_DISK_CACHE`, make room (`DiskCache::evict`). An evicted blob is fetched again
     /// from the store when read.
     async fn evict(&self) -> Result<()> {

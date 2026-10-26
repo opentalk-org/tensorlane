@@ -202,7 +202,7 @@ impl Tables {
         };
         let params = WriteParams {
             mode,
-            ..self.create_params().await?
+            ..self.create_params(table).await?
         };
         let reader =
             arrow::record_batch::RecordBatchIterator::new(batches.into_iter().map(Ok), schema);

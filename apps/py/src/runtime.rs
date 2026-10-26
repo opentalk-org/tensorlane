@@ -234,10 +234,22 @@ impl Runtime {
         self.host.store.uri().to_string()
     }
 
-    /// Declare an editable table (`p.table(name)`).
-    fn declare(&self, py: Python<'_>, table: String) -> PyResult<()> {
+    /// Declare an editable table (`p.table(name)`), kept in the store root at `location`.
+    #[pyo3(signature = (table, location=None))]
+    fn declare(&self, py: Python<'_>, table: String, location: Option<String>) -> PyResult<()> {
         let h = self.host.clone();
-        block(py, &self.rt, async move { h.declare(&table).await })
+        block(py, &self.rt, async move {
+            h.declare(&table, location.as_deref()).await
+        })
+    }
+
+    /// The store root a definition names, created if needed and checked writable; its URI
+    /// as stored (`None`: the project's store).
+    fn open_store(&self, py: Python<'_>, uri: String) -> PyResult<Option<String>> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move {
+            Ok(h.open_store(&uri).await?.map(|s| s.uri().to_string()))
+        })
     }
 
     /// The `index=` columns of a table (`p.table`, `p.view`).

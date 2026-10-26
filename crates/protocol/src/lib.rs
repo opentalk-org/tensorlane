@@ -16,7 +16,8 @@ pub use frame::{
 };
 pub use graph::{
     ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, Cost, GraphSpec, JobPlan,
-    LoopPlan, NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SplitPlan, TableSource, TableSpec,
+    LoopPlan, NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SplitPlan, StoreUse, TableSource,
+    TableSpec,
     Target, WorkerSpec, group_op_key,
 };
 

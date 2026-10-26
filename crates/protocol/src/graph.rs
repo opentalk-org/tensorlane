@@ -43,6 +43,9 @@ pub struct OpSpec {
     pub is_generator: bool,
     pub params: Vec<ParamSpec>,
     pub options: OpOptions,
+    /// The store root holding its cache entries: that of its outputs. Placement only.
+    #[serde(default)]
+    pub location: Option<String>,
     /// `init` arguments that are Values: resolved before the process loads (§3.1).
     #[serde(default)]
     pub init_values: Vec<InitValue>,
@@ -233,6 +236,18 @@ pub enum ArgValue {
     Secret { name: String },
 }
 
+impl ArgValue {
+    /// The table it reads, if it reads one.
+    pub fn table(&self) -> Option<&str> {
+        match self {
+            ArgValue::Column { table, .. }
+            | ArgValue::Rows { table }
+            | ArgValue::Stream { table, .. } => Some(table),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TableSpec {
     pub name: String,
@@ -244,6 +259,10 @@ pub struct TableSpec {
     /// Columns with a BTREE (`index=`). A speed option: it enters no key.
     #[serde(default)]
     pub index: Vec<String>,
+    /// The store root holding it (`store=` a URI); `None`: the project's store. Placement
+    /// only: in no key.
+    #[serde(default)]
+    pub location: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -367,6 +386,19 @@ pub struct JobPlan {
     /// An actor's job: its idle stop (`RunRequest::idle_ms`).
     #[serde(default)]
     pub idle_ms: Option<u64>,
+    /// The store roots other than the project's that its datasets are in, by URI: who may
+    /// run which step (design §7).
+    #[serde(default)]
+    pub stores: BTreeMap<String, StoreUse>,
+}
+
+/// A store root a job's datasets are in.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoreUse {
+    /// Its `store_id`: a node runtime may touch it only where it sees this one.
+    pub id: String,
+    /// The job's tables and op caches (`cache:<op>`) there.
+    pub datasets: BTreeSet<String>,
 }
 
 /// How a split job crosses machines: the node runtimes running its partition leases push

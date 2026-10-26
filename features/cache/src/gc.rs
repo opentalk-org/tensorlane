@@ -250,7 +250,7 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .before_timestamp(until)
             .error_if_tagged_old_versions(false)
             .build();
-        tables.removing_versions()?;
+        tables.removing_versions(name)?;
         let stats = ds.cleanup_with_policy(policy).await.map_err(lerr)?;
         report.versions_removed += stats.old_versions;
         report.bytes_removed += stats.bytes_removed;

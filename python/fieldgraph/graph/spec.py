@@ -255,6 +255,50 @@ class Builder:
                 named.update(n.op.name for n in t._columns.values() if isinstance(n, CallNode))
         return named
 
+    def location(self, t: Table) -> str | None:
+        """The store root holding `t` (`None`: the project's store): its `store=` URI, else
+        its op's, else that of the table whose yields it selects."""
+        if isinstance(t._store, str):
+            return self.project._location(t._store)
+        node = t._node
+        if isinstance(node, CallNode) and isinstance(node.op._store, str):
+            return self.project._location(node.op._store)
+        if isinstance(node, OfNode):
+            return self.location(node.base)
+        return None
+
+    def op_locations(self) -> dict[str, str | None]:
+        """Where each op's cache entries go: the one store root of its stored outputs (its
+        table, its `t.of(T)` tables, its named columns) and of its own `store=` URI."""
+        found: dict[str, set[str | None]] = {}
+        for name, entry in self.tables.items():
+            t = self.table_objs.get(name)
+            if t is None:
+                continue
+            loc = self.location(t)
+            node = t._node.base._node if isinstance(t._node, OfNode) else t._node
+            ops = [node.op] if isinstance(node, CallNode) else []
+            ops += [
+                self.node_objs[c["node"]].op
+                for c in entry["columns"]
+                if c["stored"] and isinstance(self.node_objs.get(c["node"]), CallNode)
+            ]
+            for o in ops:
+                found.setdefault(o.name, set()).add(loc)
+        out: dict[str, str | None] = {}
+        for o in self.ops.values():
+            locs = found.get(o.name, set())
+            if isinstance(o._store, str):
+                locs = locs | {self.project._location(o._store)}
+            if len(locs) > 1:
+                where = ", ".join(sorted(loc or "the project's store" for loc in locs))
+                raise ValueError(
+                    f"op {o.name!r} writes to several stores ({where}): an op's outputs and its "
+                    "cache are in one store"
+                )
+            out[o.name] = next(iter(locs), None)
+        return out
+
     def spec(self) -> dict[str, Any]:
         workers = self.project._worker_specs(set(self.ops))
         count = {o: w["count"] for w in workers for o in w["ops"]}
@@ -267,8 +311,15 @@ class Builder:
             and n.op._by is None
             and count.get(n.op.name, 1) > 1
         }
+        for name, entry in self.tables.items():
+            t = self.table_objs.get(name)
+            entry["location"] = self.location(t) if t is not None else None
+        located = self.op_locations()
         return {
-            "ops": [o._spec(o._stores(o.name in stored)) for o in self.ops.values()],
+            "ops": [
+                {**o._spec(o._stores(o.name in stored)), "location": located[o.name]}
+                for o in self.ops.values()
+            ],
             "nodes": list(self.nodes.values()),
             "tables": list(self.tables.values()),
             "workers": workers,

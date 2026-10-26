@@ -613,6 +613,7 @@ impl Coordinator {
             partition: None,
             split: None,
             idle_ms: req.idle_ms,
+            stores: Default::default(),
         })
     }
 

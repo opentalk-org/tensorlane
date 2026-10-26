@@ -14,6 +14,9 @@ pub const CONTRACT_VERSION: u32 = 4;
 /// Lance file format of every dataset Fieldgraph creates, named in `store/_fieldgraph.json`.
 pub const LANCE_FORMAT: &str = "2.2";
 
+/// The file at a store root that describes it (and names it: `store_id`).
+const CONTRACT_FILE: &str = "_fieldgraph.json";
+
 /// Bytes of committed blobs a disk cache keeps unless `FG_DISK_CACHE` says otherwise.
 const DISK_CACHE: u64 = 64 << 30;
 
@@ -21,6 +24,10 @@ const DISK_CACHE: u64 = 64 << 30;
 #[derive(Clone)]
 pub struct Store {
     uri: String,
+    /// The root's `store_id` (`_fieldgraph.json`).
+    id: String,
+    /// Device and inode of a local root's `_fieldgraph.json` when opened (`verify`).
+    marker: Option<(u64, u64)>,
     local: Option<PathBuf>,
     objects: Arc<dyn ObjectStore>,
     prefix: object_store::path::Path,
@@ -40,6 +47,41 @@ pub struct Store {
 /// Options of an S3 store that are settings, not credentials.
 const LOCATION_OPTIONS: [&str; 3] = ["aws_endpoint", "aws_region", "allow_http"];
 
+/// Why a process does not see a store root at a URI (`Store::see`, `Store::probe`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unseen {
+    /// No store there: the path does not exist or holds no `_fieldgraph.json`.
+    Missing,
+    /// `_fieldgraph.json` there names another store (another disk at the same path).
+    OtherStore(String),
+    /// The store is there, but a probe write failed.
+    NotWritable(String),
+    /// The object store did not answer (credentials, network).
+    Unreachable(String),
+}
+
+impl std::fmt::Display for Unseen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unseen::Missing => write!(f, "missing path"),
+            Unseen::OtherStore(id) => write!(f, "different store_id ({id})"),
+            Unseen::NotWritable(e) => write!(f, "no write permission ({e})"),
+            Unseen::Unreachable(e) => write!(f, "unreachable ({e})"),
+        }
+    }
+}
+
+/// What `_fieldgraph.json` at a root says about its identity.
+enum Contract {
+    Absent,
+    /// Written before stores had ids.
+    NoId,
+    Id(String),
+}
+
+/// An object store and the root prefix of a store in it; `local` for a directory.
+type Located = (Arc<dyn ObjectStore>, object_store::path::Path, Option<PathBuf>);
+
 impl Store {
     /// Open (and initialise) a store at a local directory or an object-store URL.
     /// `cache_dir` holds downloaded blobs for remote stores.
@@ -53,69 +95,74 @@ impl Store {
         cache_dir: &Path,
         credentials: Option<Arc<Credentials>>,
     ) -> Result<Store> {
-        let (objects, prefix, local): (Arc<dyn ObjectStore>, _, _) = if let Some(c) = &credentials {
-            let url = url::Url::parse(uri).map_err(Error::storage)?;
-            if url.scheme() != "s3" {
-                return Err(Error::Storage(format!(
-                    "{uri}: stores with their own credentials are s3:// buckets"
-                )));
-            }
-            let first = c.options().await?;
-            let mut b = object_store::aws::AmazonS3Builder::new().with_url(uri);
-            for k in LOCATION_OPTIONS {
-                if let Some(v) = first.get(k) {
-                    b = b.with_config(k.parse().map_err(Error::storage)?, v);
-                }
-            }
-            let s3 = b
-                .with_credentials(Arc::new(S3Credentials(c.clone())))
-                .build()
-                .map_err(Error::storage)?;
-            let prefix =
-                object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
-            (Arc::new(s3), prefix, None)
-        } else if uri.contains("://") {
-            let url = url::Url::parse(uri).map_err(Error::storage)?;
-            let path =
-                object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
-            // Buckets take this process's credentials and endpoint from its environment
-            // (AWS_*, GOOGLE_*), as the SDKs do.
-            let store: Arc<dyn ObjectStore> = match url.scheme() {
-                "s3" | "s3a" => Arc::new(
-                    object_store::aws::AmazonS3Builder::from_env()
-                        .with_url(uri)
-                        .build()
-                        .map_err(Error::storage)?,
-                ),
-                "gs" => Arc::new(
-                    object_store::gcp::GoogleCloudStorageBuilder::from_env()
-                        .with_url(uri)
-                        .build()
-                        .map_err(Error::storage)?,
-                ),
-                _ => Arc::from(object_store::parse_url(&url).map_err(Error::storage)?.0),
-            };
-            (store, path, None)
-        } else {
-            let dir = PathBuf::from(uri);
-            std::fs::create_dir_all(&dir)?;
-            let dir = dir.canonicalize()?;
-            (
-                Arc::new(LocalFileSystem::new()),
-                object_store::path::Path::from_filesystem_path(&dir).map_err(Error::storage)?,
-                Some(dir),
-            )
-        };
-        let uri = match &local {
-            Some(dir) => dir.to_string_lossy().into_owned(),
-            None => uri.trim_end_matches('/').to_string(),
-        };
         let cache_limit = match std::env::var("FG_DISK_CACHE") {
             Ok(v) => fg_core::parse_size(&v)?,
             Err(_) => DISK_CACHE,
         };
-        let lance = Arc::new(LanceSession::default());
         let disk = Arc::new(DiskCache::new(cache_dir.to_path_buf(), cache_limit));
+        let located = locate(uri, credentials.as_ref(), true).await?;
+        let mut store = Store::assemble(uri, located, disk, credentials);
+        store.id = store.write_contract().await?;
+        store.marker = store.mark();
+        Ok(store)
+    }
+
+    /// Another store root of this store's project (`p.table(store=)`), sharing its disk
+    /// cache. `expected`: the store_id the catalog has for it; `None` creates the root if
+    /// needed (definition time), and fails unless this process can write it.
+    pub async fn open_other(&self, uri: &str, expected: Option<&str>) -> Result<Store> {
+        let fail = |why: Unseen| Error::Storage(format!("store {uri}: {why}"));
+        let located = locate(uri, None, expected.is_none())
+            .await
+            .map_err(|e| match expected {
+                Some(_) => fail(Unseen::Missing),
+                None => Error::Storage(format!("store {uri}: cannot create it ({e})")),
+            })?;
+        let mut store = Store::assemble(uri, located, self.disk.clone(), None);
+        store.id = match expected {
+            None => store
+                .write_contract()
+                .await
+                .map_err(|e| fail(Unseen::NotWritable(e.to_string())))?,
+            Some(id) => match store.contract().await.map_err(|e| fail(Unseen::Unreachable(e.to_string())))? {
+                Contract::Id(found) if found == id => found,
+                Contract::Id(found) => return Err(fail(Unseen::OtherStore(found))),
+                Contract::Absent | Contract::NoId => return Err(fail(Unseen::Missing)),
+            },
+        };
+        store.probe_write().await.map_err(fail)?;
+        store.marker = store.mark();
+        Ok(store)
+    }
+
+    /// The store_id of the store at `uri` as this process sees it, after a probe write;
+    /// never creates anything (a node runtime reports what it sees, design §7).
+    pub async fn see(uri: &str) -> std::result::Result<String, Unseen> {
+        let located = locate(uri, None, false)
+            .await
+            .map_err(|_| Unseen::Missing)?;
+        let disk = Arc::new(DiskCache::new(std::env::temp_dir(), 0));
+        let store = Store::assemble(uri, located, disk, None);
+        let id = match store.contract().await {
+            Ok(Contract::Id(id)) => id,
+            Ok(_) => return Err(Unseen::Missing),
+            Err(e) => return Err(Unseen::Unreachable(e.to_string())),
+        };
+        store.probe_write().await?;
+        Ok(id)
+    }
+
+    fn assemble(
+        uri: &str,
+        (objects, prefix, local): Located,
+        disk: Arc<DiskCache>,
+        credentials: Option<Arc<Credentials>>,
+    ) -> Store {
+        let uri = match &local {
+            Some(dir) => dir.to_string_lossy().into_owned(),
+            None => uri.trim_end_matches('/').to_string(),
+        };
+        let lance = Arc::new(LanceSession::default());
         let blobs = BlobStore::new(
             format!("{uri}/blobs.lance"),
             disk.clone(),
@@ -125,8 +172,10 @@ impl Store {
         let blocks = local
             .is_none()
             .then(|| Arc::new(BlockCache::new(disk.clone(), prefix.to_string())));
-        let store = Store {
+        Store {
             uri,
+            id: String::new(),
+            marker: None,
             local,
             objects,
             prefix,
@@ -138,9 +187,65 @@ impl Store {
                 .map(|b| Arc::new(BlockWrap(b)) as Arc<dyn lance::io::WrappingObjectStore>),
             blocks,
             credentials,
+        }
+    }
+
+    /// This root's identity, from its `_fieldgraph.json`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Fail unless the directory this local store was opened at is still the same one:
+    /// a vanished mount fails here instead of a write creating an empty store in its
+    /// place. One `stat`; stores in a bucket pass.
+    pub fn verify(&self) -> Result<()> {
+        let (Some(dir), Some(marker)) = (&self.local, self.marker) else {
+            return Ok(());
         };
-        store.write_contract().await?;
-        Ok(store)
+        match file_identity(&dir.join(CONTRACT_FILE)) {
+            Some(m) if m == marker => Ok(()),
+            _ => Err(Error::Storage(format!(
+                "store {} (store_id {}) is gone: {} no longer holds it",
+                self.uri,
+                self.id,
+                dir.display()
+            ))),
+        }
+    }
+
+    /// Whether this process still sees this store: its `_fieldgraph.json` names it, and a
+    /// probe write succeeds.
+    pub async fn probe(&self) -> std::result::Result<(), Unseen> {
+        if self.local.as_ref().is_some_and(|d| !d.is_dir()) {
+            return Err(Unseen::Missing);
+        }
+        match self.contract().await {
+            Ok(Contract::Id(id)) if id == self.id => {}
+            Ok(Contract::Id(id)) => return Err(Unseen::OtherStore(id)),
+            Ok(_) => return Err(Unseen::Missing),
+            Err(e) => return Err(Unseen::Unreachable(e.to_string())),
+        }
+        self.probe_write().await
+    }
+
+    async fn probe_write(&self) -> std::result::Result<(), Unseen> {
+        let path = self
+            .prefix
+            .clone()
+            .join("_probe")
+            .join(fg_core::new_call_id());
+        self.objects
+            .put(&path, b"probe".to_vec().into())
+            .await
+            .map_err(|e| Unseen::NotWritable(e.to_string()))?;
+        self.objects
+            .delete(&path)
+            .await
+            .map_err(|e| Unseen::NotWritable(e.to_string()))
+    }
+
+    fn mark(&self) -> Option<(u64, u64)> {
+        file_identity(&self.local.as_ref()?.join(CONTRACT_FILE))
     }
 
     pub fn uri(&self) -> &str {
@@ -222,12 +327,12 @@ impl Store {
 
     /// `store/tables/<table>.lance`
     pub fn table_uri(&self, table: &str) -> String {
-        format!("{}/tables/{table}.lance", self.uri)
+        table_uri(&self.uri, table)
     }
 
     /// `store/cache/<op>.lance`: an op's cache entries.
     pub fn cache_uri(&self, op: &str) -> String {
-        format!("{}/cache/{op}.lance", self.uri)
+        cache_uri(&self.uri, op)
     }
 
     /// `store/system/<name>.lance`: `fg.calls`, `fg.logs`, `fg.errors`.
@@ -280,6 +385,40 @@ impl Store {
         Ok(self.relative(out.await.map_err(Error::storage)?))
     }
 
+    /// Copy every object under `rel` to the same paths in `to`, after removing what `to`
+    /// held there. Returns the bytes copied.
+    pub async fn copy_tree(&self, rel: &str, to: &Store) -> Result<u64> {
+        to.delete_tree(rel).await?;
+        let mut bytes = 0;
+        for p in self.list_objects(rel).await? {
+            let body = self
+                .objects
+                .get(&self.object_path(&p)?)
+                .await
+                .map_err(Error::storage)?
+                .bytes()
+                .await
+                .map_err(Error::storage)?;
+            bytes += body.len() as u64;
+            to.objects
+                .put(&to.object_path(&p)?, body.into())
+                .await
+                .map_err(Error::storage)?;
+        }
+        Ok(bytes)
+    }
+
+    /// Remove every object under `rel`.
+    pub async fn delete_tree(&self, rel: &str) -> Result<()> {
+        for p in self.list_objects(rel).await? {
+            self.objects
+                .delete(&self.object_path(&p)?)
+                .await
+                .map_err(Error::storage)?;
+        }
+        Ok(())
+    }
+
     /// The directories right under `rel`, as paths relative to the store root, sorted.
     pub async fn list_dirs(&self, rel: &str) -> Result<Vec<String>> {
         let prefix = self.object_path(rel)?;
@@ -320,13 +459,33 @@ impl Store {
         Ok(path)
     }
 
-    async fn write_contract(&self) -> Result<()> {
-        let path = self.prefix.clone().join("_fieldgraph.json");
-        if self.objects.head(&path).await.is_ok() {
-            return Ok(());
-        }
+    async fn contract(&self) -> Result<Contract> {
+        let path = self.prefix.clone().join(CONTRACT_FILE);
+        let bytes = match self.objects.get(&path).await {
+            Ok(r) => r.bytes().await.map_err(Error::storage)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(Contract::Absent),
+            Err(e) => return Err(Error::storage(e)),
+        };
+        let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(Error::storage)?;
+        Ok(match v["store_id"].as_str() {
+            Some(id) => Contract::Id(id.to_string()),
+            None => Contract::NoId,
+        })
+    }
+
+    /// Write `_fieldgraph.json` unless it names this root already; returns its store_id.
+    /// Two processes creating one root at once agree: the first write wins.
+    async fn write_contract(&self) -> Result<String> {
+        let path = self.prefix.clone().join(CONTRACT_FILE);
+        let mode = match self.contract().await? {
+            Contract::Id(id) => return Ok(id),
+            Contract::Absent => object_store::PutMode::Create,
+            Contract::NoId => object_store::PutMode::Overwrite,
+        };
+        let id = fg_core::new_store_id();
         let body = serde_json::json!({
             "contract": CONTRACT_VERSION,
+            "store_id": id,
             "lance_format": LANCE_FORMAT,
             "tables": "tables/<table>.lance",
             "blobs": {
@@ -344,10 +503,94 @@ impl Store {
             "versions": "each commit is a Lance version; job and call ids are Lance tags"
         });
         let bytes = serde_json::to_vec_pretty(&body).map_err(Error::storage)?;
-        self.objects
-            .put(&path, bytes.into())
-            .await
-            .map_err(Error::storage)?;
-        Ok(())
+        let opts = object_store::PutOptions {
+            mode,
+            ..Default::default()
+        };
+        match self.objects.put_opts(&path, bytes.into(), opts).await {
+            Ok(_) => Ok(id),
+            Err(object_store::Error::AlreadyExists { .. }) => match self.contract().await? {
+                Contract::Id(id) => Ok(id),
+                _ => Err(Error::Storage(format!("{}: {CONTRACT_FILE} has no store_id", self.uri))),
+            },
+            Err(e) => Err(Error::storage(e)),
+        }
     }
+}
+
+/// Where the store at `uri` is, creating a local directory when `create`.
+async fn locate(uri: &str, credentials: Option<&Arc<Credentials>>, create: bool) -> Result<Located> {
+    if let Some(c) = credentials {
+        let url = url::Url::parse(uri).map_err(Error::storage)?;
+        if url.scheme() != "s3" {
+            return Err(Error::Storage(format!(
+                "{uri}: stores with their own credentials are s3:// buckets"
+            )));
+        }
+        let first = c.options().await?;
+        let mut b = object_store::aws::AmazonS3Builder::new().with_url(uri);
+        for k in LOCATION_OPTIONS {
+            if let Some(v) = first.get(k) {
+                b = b.with_config(k.parse().map_err(Error::storage)?, v);
+            }
+        }
+        let s3 = b
+            .with_credentials(Arc::new(S3Credentials(c.clone())))
+            .build()
+            .map_err(Error::storage)?;
+        let prefix = object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
+        return Ok((Arc::new(s3), prefix, None));
+    }
+    if uri.contains("://") && !uri.starts_with("file://") {
+        let url = url::Url::parse(uri).map_err(Error::storage)?;
+        let path = object_store::path::Path::from_url_path(url.path()).map_err(Error::storage)?;
+        // Buckets take this process's credentials and endpoint from its environment
+        // (AWS_*, GOOGLE_*), as the SDKs do.
+        let store: Arc<dyn ObjectStore> = match url.scheme() {
+            "s3" | "s3a" => Arc::new(
+                object_store::aws::AmazonS3Builder::from_env()
+                    .with_url(uri)
+                    .build()
+                    .map_err(Error::storage)?,
+            ),
+            "gs" => Arc::new(
+                object_store::gcp::GoogleCloudStorageBuilder::from_env()
+                    .with_url(uri)
+                    .build()
+                    .map_err(Error::storage)?,
+            ),
+            _ => Arc::from(object_store::parse_url(&url).map_err(Error::storage)?.0),
+        };
+        return Ok((store, path, None));
+    }
+    let dir = PathBuf::from(uri.strip_prefix("file://").unwrap_or(uri));
+    if create {
+        std::fs::create_dir_all(&dir)?;
+    }
+    let dir = dir.canonicalize()?;
+    if !dir.is_dir() {
+        return Err(Error::Storage(format!("{}: not a directory", dir.display())));
+    }
+    Ok((
+        Arc::new(LocalFileSystem::new()),
+        object_store::path::Path::from_filesystem_path(&dir).map_err(Error::storage)?,
+        Some(dir),
+    ))
+}
+
+/// `<root>/tables/<table>.lance` (the reading contract).
+pub fn table_uri(root: &str, table: &str) -> String {
+    format!("{root}/tables/{table}.lance")
+}
+
+/// `<root>/cache/<op>.lance`.
+pub fn cache_uri(root: &str, op: &str) -> String {
+    format!("{root}/cache/{op}.lance")
+}
+
+/// Device and inode of a file.
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.dev(), m.ino()))
 }

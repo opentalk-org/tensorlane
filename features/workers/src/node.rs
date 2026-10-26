@@ -185,6 +185,7 @@ impl JobState {
 
 struct ProjectNode {
     tables: Arc<Tables>,
+    catalog: Catalog,
     sql: Arc<SqlEngine>,
     store: Store,
     log: Arc<NodeLog>,
@@ -204,6 +205,9 @@ pub struct NodeHost {
     pub(crate) coord: Arc<CoordLink>,
     socket: PathBuf,
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectNode>>>,
+    /// Store roots the coordinator asked about, by URI, with what this node last saw
+    /// there (`{"id": …}` or `{"unseen": why}`); probed again every `FG_STORE_PROBE_MS`.
+    stores: tokio::sync::Mutex<BTreeMap<String, Value>>,
     pub(crate) procs: Mutex<BTreeMap<String, Arc<Proc>>>,
     pub(crate) jobs: Mutex<HashMap<String, Arc<JobState>>>,
     /// Woken when a job's lease arrives: a peer may relay its rows here first.
@@ -488,6 +492,7 @@ impl NodeHost {
             }),
             socket: socket.clone(),
             projects: Default::default(),
+            stores: Default::default(),
             procs: Mutex::default(),
             jobs: Mutex::default(),
             job_added: Notify::new(),
@@ -540,6 +545,8 @@ impl NodeHost {
             labels.join(",")
         ));
 
+        let first: Vec<String> = serde_json::from_value(joined["stores"].clone()).unwrap_or_default();
+        node.clone().watch_stores(first);
         loop {
             while let Some(frame) = incoming.recv().await {
                 node.clone().handle_coordinator(frame).await;
@@ -548,6 +555,64 @@ impl NodeHost {
             tracing::warn!("coordinator connection lost; reconnecting");
             incoming = node.rejoin(&addr).await;
         }
+    }
+
+    /// What this node sees at a store root: its store_id after a probe write, or why not.
+    async fn see_store(uri: &str) -> Value {
+        match fg_store::Store::see(uri).await {
+            Ok(id) => json!({"id": id}),
+            Err(why) => json!({"unseen": why.to_string()}),
+        }
+    }
+
+    /// Probe `uris` and keep probing every store root asked about, reporting each change
+    /// to the coordinator (design §7: a node that loses a store stops reporting it).
+    fn watch_stores(self: Arc<Self>, uris: Vec<String>) {
+        let every = Duration::from_millis(
+            std::env::var("FG_STORE_PROBE_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2000),
+        );
+        tokio::spawn(async move {
+            {
+                let mut stores = self.stores.lock().await;
+                for u in uris {
+                    stores.entry(u).or_insert(Value::Null);
+                }
+            }
+            loop {
+                let uris: Vec<String> = self.stores.lock().await.keys().cloned().collect();
+                let mut changed = serde_json::Map::new();
+                for u in uris {
+                    let seen = NodeHost::see_store(&u).await;
+                    let mut stores = self.stores.lock().await;
+                    if stores.get(&u) != Some(&seen) {
+                        stores.insert(u.clone(), seen.clone());
+                        changed.insert(u, seen);
+                    }
+                }
+                if !changed.is_empty() {
+                    let report = json!({"node": self.id, "seen": changed});
+                    if let Err(e) = self.coord.call("stores", report).await {
+                        tracing::warn!("reporting store roots: {e}");
+                    }
+                }
+                tokio::time::sleep(every).await;
+            }
+        });
+    }
+
+    /// The coordinator asks what this node sees at store roots: probed now, and watched
+    /// from now on.
+    async fn probe_stores(&self, uris: Vec<String>) -> Value {
+        let mut out = serde_json::Map::new();
+        for u in uris {
+            let seen = NodeHost::see_store(&u).await;
+            self.stores.lock().await.insert(u.clone(), seen.clone());
+            out.insert(u, seen);
+        }
+        Value::Object(out)
     }
 
     /// Dial the coordinator until it answers, rejoin under this node's id with the jobs it
@@ -675,6 +740,14 @@ impl NodeHost {
                     });
                 }
                 Message::Cancel { job } => node.cancel(&job).await,
+                Message::Request { seq, method, args } if method == "probe_stores" => {
+                    let me = node.clone();
+                    tokio::spawn(async move {
+                        let uris = serde_json::from_value(args["uris"].clone()).unwrap_or_default();
+                        let seen = me.probe_stores(uris).await;
+                        let _ = me.coord.current().reply(seq, Ok(seen)).await;
+                    });
+                }
                 Message::Request { method, args, .. } if method == "job_done" => {
                     let job = args["job"].as_str().unwrap_or_default().to_string();
                     let gone = node.jobs.lock().unwrap().remove(&job);
@@ -723,7 +796,8 @@ impl NodeHost {
         let store = Store::open_with(&store, &cache, credentials).await?;
         let cat = Catalog::open(catalog, name, store.uri()).await?;
         let tables = Arc::new(Tables::new(store.clone()));
-        let sql = Arc::new(SqlEngine::new(tables.clone(), cat));
+        tables.load_placement(&cat).await?;
+        let sql = Arc::new(SqlEngine::new(tables.clone(), cat.clone()));
         let log = NodeLog::start(
             name.to_string(),
             self.id.clone(),
@@ -736,6 +810,7 @@ impl NodeHost {
         );
         let p = Arc::new(ProjectNode {
             tables,
+            catalog: cat,
             sql,
             store,
             log,
@@ -797,6 +872,8 @@ impl NodeHost {
             }
         }
         let pn = self.project(&project, store, &catalog).await?;
+        // Where the coordinator placed the plan's datasets as it planned the job.
+        pn.tables.load_placement(&pn.catalog).await?;
         // Edits of live tables reach this node from the coordinator from now on; the
         // journal starts at the version the table has now.
         for t in &plan.live_tables {
@@ -1820,7 +1897,7 @@ impl NodeHost {
                 Err(e) => tracing::debug!(%hash, peer = %node, "peer fetch: {e}"),
             }
         }
-        let p = blobs.path(hash).await?;
+        let p = pn.tables.blob_path(hash).await?;
         tracing::info!(%hash, "blob from the object store");
         Ok(p.display().to_string())
     }
@@ -2422,6 +2499,7 @@ async fn client_sql(
         .as_str()
         .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
     let params = fg_sql::Params::from_json(args["params"].as_str())?;
+    pn.tables.load_placement(&pn.catalog).await?;
     let snap = pn.sql.client_snapshot(args["recipes"].as_str()).await?;
     let mut stream = pn.sql.query(query, &params, &snap).await?;
     let mut batch = Some(arrow::array::RecordBatch::new_empty(stream.schema()));
@@ -2457,12 +2535,12 @@ async fn client_request(
             offset,
             len,
         } => {
-            if !blobs.exists(hash).await? {
+            if !pn.tables.blob_exists(hash).await? {
                 return Err(Error::PermissionDenied(format!(
                     "blob {hash} is not in project {project:?}"
                 )));
             }
-            let bytes = blobs.read(hash).await?;
+            let bytes = tokio::fs::read(pn.tables.blob_path(hash).await?).await?;
             peer.send(Frame::with_body(
                 Message::Blob {
                     seq: *seq,
@@ -2516,7 +2594,9 @@ async fn client_request(
                             args["row_id"].as_str().unwrap_or_default().to_string(),
                         ),
                     };
-                    blobs.settle().await?;
+                    pn.tables.load_placement(&pn.catalog).await?;
+                    let batch: Vec<_> = req.batch().into_iter().collect();
+                    pn.tables.settle_blobs(table, &batch).await?;
                     let edits = RemoteEdits { coord, project };
                     json!(pn.tables.edit(&edits, table, req).await?)
                 }
