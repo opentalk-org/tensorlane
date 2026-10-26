@@ -16,7 +16,8 @@ use futures::TryStreamExt;
 /// glibc's per-thread arenas keep freed memory of the many Lance IO threads: at 4M rows of a
 /// volume run the coordinator held 1.6 GB RSS for a 475 MB heap peak (benches/README.md).
 /// Release only: a debug build links std dynamically (`crates/deps-dylib`), and every
-/// allocation goes to the allocator inside `libstd.so`.
+/// allocation goes to glibc's malloc inside `libstd.so`, which `fg_core::MEMORY_SETTINGS`
+/// tunes instead.
 #[cfg(not(debug_assertions))]
 #[global_allocator]
 static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -407,6 +408,11 @@ async fn worker(name: String, connect: String) -> Result<()> {
     cmd.args(["-m", "fieldgraph.workers"])
         .env("FG_WORKER_NAME", &name)
         .env("FG_PROJECT", &project);
+    for (k, v) in fg_core::MEMORY_SETTINGS {
+        if std::env::var(k).is_ok_and(|set| set == *v) {
+            cmd.env_remove(k);
+        }
+    }
     if let Some(path) = connect.strip_prefix("unix://") {
         cmd.env("FG_NODE_SOCKET", path);
     } else {
@@ -425,22 +431,21 @@ async fn worker(name: String, connect: String) -> Result<()> {
     bail!("starting {python}: {err}")
 }
 
-/// Bytes a Lance index build sorts in memory before it spills to local disk. Lance reads
-/// `LANCE_MEM_POOL_SIZE` when it builds an index, and its default (150 MB per core) made
-/// a node's peak grow with the rows of the op cache it indexes.
-const LANCE_SORT_BYTES: &str = "67108864";
-
 fn main() -> Result<()> {
-    if std::env::var_os("LANCE_MEM_POOL_SIZE").is_none() {
+    let unset: Vec<_> = fg_core::MEMORY_SETTINGS
+        .iter()
+        .filter(|(k, _)| std::env::var_os(k).is_none())
+        .collect();
+    if !unset.is_empty() {
         use std::os::unix::process::CommandExt;
         let mut args = std::env::args_os();
         let exe = std::env::current_exe().unwrap_or_else(|_| "/proc/self/exe".into());
         let err = std::process::Command::new(exe)
             .arg0(args.next().unwrap_or_else(|| "fg".into()))
             .args(args)
-            .env("LANCE_MEM_POOL_SIZE", LANCE_SORT_BYTES)
+            .envs(unset.iter().copied().copied())
             .exec();
-        bail!("restarting fg with LANCE_MEM_POOL_SIZE set: {err}");
+        bail!("restarting fg with its memory settings: {err}");
     }
     // Each thread keeps memory it freed for reuse; blocking threads (Lance's local IO) are
     // capped at one per core so that kept memory does not grow with a run's length.

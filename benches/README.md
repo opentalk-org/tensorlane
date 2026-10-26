@@ -756,9 +756,35 @@ handed off, so the table supports the coordinator's figures only.
 
 - glibc's per-thread arenas keep memory the Lance IO threads freed: the coordinator's heap
   peak grows 368 → 475 MiB from 1M to 4M while its RSS doubles.
-- `fg` uses mimalloc. `MALLOC_ARENA_MAX=2` measured as well, but setting it from `fg` needs
-  an `unsafe` `mallopt` outside the two crates that may use `unsafe`.
 - About 100 MiB of each RSS is file-backed (the debug binary).
+
+Since debug builds link the third-party crates as one dylib (`e533a7d`), a debug `fg` runs
+on glibc's malloc inside `libstd.so` whatever its `#[global_allocator]`, and 180–200 MiB of
+each RSS is file-backed (the 517 MB dylib and the 107 MB binary). `fg` sets its allocator's
+settings in its environment and executes itself again (`fg_core::MEMORY_SETTINGS`); its
+workers do not inherit them. `benches/volume.py 1000000 first` at `c0846b9`, debug, load
+2–8, other agents building; peak RSS (anonymous) in MiB, first run, one cell per run or the
+range of 2–3 runs:
+
+| Allocator | Coordinator | Node a | First run |
+| --- | --- | --- | --- |
+| glibc, defaults (before) | 696–770 (504–578) | 1102–1147 (858–893) | 23.3 s |
+| glibc, `MALLOC_MMAP_THRESHOLD_=131072` (what debug `fg` sets) | 447–480 (181–243) | 538–548 (278–292) | 24.0–28.7 s |
+| glibc, `MALLOC_MMAP_THRESHOLD_=1048576` | 447 (243) | 907 (631) | 24.3 s |
+| glibc, `MALLOC_ARENA_MAX=2` | 388–419 (183–226) | 889–913 (618–714) | 27.7–29.1 s |
+| mimalloc 3.3 preloaded, defaults | 644–682 (452–489) | 747–859 (537–545) | 23.3–26.8 s |
+| mimalloc 3.3 preloaded, `MIMALLOC_PURGE_DELAY=0` (what release `fg` sets) | 409–415 (190–195) | 513–543 (287–321) | 26.0–31.8 s |
+
+- The coordinator's heap peak in the same run, under heaptrack, is 140 MiB: the rest of its
+  anonymous memory with the defaults is freed memory the allocator keeps. glibc raises its
+  mmap threshold up to 32 MB as large buffers are freed and keeps those buffers in
+  per-thread arenas after that; mimalloc keeps freed pages for 10 ms.
+- The fixed threshold costs CPU: the coordinator used 9–13 CPU s in the runs with it
+  against 6–7 with the defaults; node a's 35–37 CPU s did not change but in one run (54).
+  The release figures are in "Coordinator CPU per commit".
+- Pass 4 measured 429 MiB at 1M rows (`ed49b45`, mimalloc built in). With mimalloc's
+  defaults the coordinator's anonymous memory is 452–489 MiB now; that residual is not
+  bisected.
 
 ## Commit logs and PUTs per node
 
@@ -831,7 +857,7 @@ rows (40 MB each), the table load of
 
   | Rows | Coordinator | Node a |
   | --- | --- | --- |
-  | 1M | 368 | 606–640 |
+  | 1M | 368 (447–480 since the dylib, above) | 606–640 (538–548) |
   | 2M | 436 | 807 |
   | 3M | 455 | 790 |
   | 10M | 564 | 856 |
@@ -840,7 +866,8 @@ rows (40 MB each), the table load of
   sorting in 64 MB, stored queues holding at most 64 MB in memory and the view's duplicate
   `_id` check grouping and spilling. Before those, node a reached 1.1 GB at 1M and 2.7–4.0
   GB at 10M, the coordinator 1.3 GB at 10M. The coordinator stays above the 200 MB of
-  C-SCALE-014; most of it is commit-log entries and view syncs it applies.
+  C-SCALE-014; most of it is commit-log entries and view syncs it applies, and in a debug
+  build 180–200 MiB of it is file-backed (the dylib and the binary).
 - **Split jobs are slower** than the same job on one node when the 1→1 op is cheap:
   `benches/volume.py 4000000 first` takes 175-215 s split (leases on nodes b and c, the
   rest on node a) against 124-155 s with `... first 1`, under a load average of 10-13.

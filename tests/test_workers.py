@@ -1716,11 +1716,25 @@ def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypat
     assert planned["process"][0].startswith("double=")
 
 
-def test_fg_bounds_the_memory_of_lance_index_builds(shared_cluster):
-    # An index build of a cache or `_id` column sorts in 64 MB and spills the rest.
-    procs = [shared_cluster.server, *shared_cluster.nodes.values()]
+def test_fg_sets_its_memory_settings_and_its_workers_do_not_inherit_them(cluster, monkeypatch, module):
+    # An index build of a cache or `_id` column sorts in 64 MB and spills the rest; the
+    # debug build's glibc returns large buffers to the system when they are freed.
+    cluster.node("h1")
+    procs = [cluster.server, *cluster.nodes.values()]
     for proc in procs:
         env = pathlib.Path(f"/proc/{proc.p.pid}/environ").read_bytes().split(b"\0")
         assert b"LANCE_MEM_POOL_SIZE=67108864" in env
-        # It sets it by executing itself again, under its own name.
+        assert b"MALLOC_MMAP_THRESHOLD_=131072" in env
+        # It sets them by executing itself again, under its own name.
         assert pathlib.Path(f"/proc/{proc.p.pid}/comm").read_text().strip() == "fg"
+    m = module("""
+        import os
+        def settings(x: int) -> str:
+            return ",".join(k for k in ("LANCE_MEM_POOL_SIZE", "MALLOC_MMAP_THRESHOLD_") if k in os.environ)
+    """)
+    p = cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["s"] = fg.op(m.settings)(t.x)
+    j = p.run(t.s).wait(120)
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT s FROM t")[0]["s"] == ""

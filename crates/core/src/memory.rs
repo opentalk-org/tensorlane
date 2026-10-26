@@ -21,6 +21,25 @@ pub const FLOOR_BATCHES: usize = 4;
 /// Bytes a stored queue keeps in memory (its floor aside); the rest spills to local disk.
 pub const STORED_WINDOW: usize = 64 << 20;
 
+/// Variables `fg` sets before it starts, by executing itself again with them (each one the
+/// environment does not set already): the allocators and Lance read them only at start.
+/// Workers do not inherit them.
+/// - `LANCE_MEM_POOL_SIZE`: bytes a Lance index build sorts in memory before it spills.
+///   Its default, 150 MB per core, made a node's peak grow with the rows of the op cache it
+///   indexes.
+/// - mimalloc (release builds) keeps freed pages for 10 ms by default, and glibc (debug
+///   builds) raises its mmap threshold up to 32 MB as large buffers are freed, keeping
+///   them in per-thread arenas after that. With either default, a coordinator's anonymous
+///   memory peaked at 3–4x its heap peak (benches/README.md, "Allocator and memory at
+///   volume").
+pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
+    ("LANCE_MEM_POOL_SIZE", "67108864"),
+    #[cfg(not(debug_assertions))]
+    ("MIMALLOC_PURGE_DELAY", "0"),
+    #[cfg(debug_assertions)]
+    ("MALLOC_MMAP_THRESHOLD_", "131072"),
+];
+
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
 /// `MemTotal`.
 pub fn machine_memory() -> usize {
