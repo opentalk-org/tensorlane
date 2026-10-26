@@ -39,9 +39,21 @@ os.environ["XDG_CACHE_HOME"] = os.path.join(TMP.name, "xdg")
 MOTO = """
 import sys, threading, logging, time
 import boto3
+from moto.s3 import models
 from moto.server import DomainDispatcherApplication, create_backend_app
 from waitress import serve
 port = int(sys.argv[1])
+# moto copies an object's whole value for each ranged GET (64 ms for 128 MB); keep the
+# bytes, so a ranged read costs what it does on S3.
+value = models.FakeKey.value
+def get(key):
+    if "_fg_value" not in key.__dict__:
+        key.__dict__["_fg_value"] = value.fget(key)
+    return key.__dict__["_fg_value"]
+def put(key, new):
+    key.__dict__.pop("_fg_value", None)
+    value.fset(key, new)
+models.FakeKey.value = property(get, put)
 logging.getLogger("waitress").setLevel(logging.ERROR)
 app = DomainDispatcherApplication(create_backend_app)
 # waitress keeps HTTP/1.1 connections alive; werkzeug closes each one.
