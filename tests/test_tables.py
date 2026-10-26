@@ -8,7 +8,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import progress, rows, stored_blobs
+from conftest import fg_cli, progress, rows, stored_blobs
 
 
 def test_literal_rows_and_edits(p):
@@ -728,3 +728,23 @@ def test_changing_index_keeps_the_cache_and_the_results(p):
             f"__fg_btree_{c}" for c in index
         }
         assert [rows(p, q) for q in queries] == before, index
+
+
+def test_gc_removes_replaced_index_files(p):
+    import lance
+
+    t = p.table("t", None)
+    for i in range(3):
+        t.append([{"id": f"r{i}_{j}", "x": j} for j in range(70_000)])
+    path = pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance"
+
+    def files() -> set[str]:
+        return {d.name for d in (path / "_indices").iterdir()}
+
+    def live() -> set[str]:
+        return {s.uuid for i in lance.dataset(str(path)).describe_indices() for s in i.segments}
+
+    assert files() > live(), "folds replaced segments"
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert files() == live()
+    assert rows(p, "SELECT count(*) AS n FROM t WHERE x = 5")[0]["n"] == 3
