@@ -287,12 +287,12 @@ impl ProjectHost {
                         }
                     };
                     let mut results = Vec::new();
-                    for (group, g) in groups.into_iter().enumerate() {
+                    for g in groups {
                         let rows = rows_are(&g.job, &table);
                         let mark = fg_partitions::Mark {
                             node,
                             seq,
-                            group,
+                            entries: &g.members,
                             done: &done,
                         };
                         let applied = match fg_partitions::apply(
@@ -318,7 +318,7 @@ impl ProjectHost {
                         }
                         let recorded = match (build, applied.version) {
                             (Build::Again, Some(v)) if !system => {
-                                self.catalog.has_version(&table, v).await?
+                                self.catalog.commits_of(&table, v).await? > 0
                             }
                             _ => false,
                         };
@@ -1295,6 +1295,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_log_built_again_after_a_partial_build_writes_each_row_once() {
+        build_again_after_a_partial_build(false).await;
+        build_again_after_a_partial_build(true).await;
+    }
+
+    /// The coordinator died after a log's op cache and project table commits, before its
+    /// fg.calls commit and the seal; the next one opens the project with the catalog it
+    /// left (`catalog_kept`, before the project table's commit was recorded) or rebuilds it
+    /// from the store.
+    async fn build_again_after_a_partial_build(catalog_kept: bool) {
         let dir = tempfile::tempdir().unwrap();
         let store = dir.path().join("store");
         let (store_uri, cache) = (
@@ -1369,12 +1378,13 @@ mod tests {
             .await
             .unwrap();
         let unbuilt = std::fs::read(store.join(path)).unwrap();
+        host.catalog.ensure_table("t", "op_output").await.unwrap();
+        host.catalog.checkpoint().await.unwrap();
+        let catalog = std::fs::read(store.join("_catalog.sqlite")).unwrap();
         host.compact_log(path, |_, _, _| Ok(()), |_, _| fg_partitions::Rows::MayExist)
             .await
             .unwrap();
         drop(host);
-        // The coordinator died after the op cache's and the project table's commits, before
-        // fg.calls' and the seal; the catalog is rebuilt from the store.
         std::fs::write(store.join(path), unbuilt).unwrap();
         std::fs::remove_dir_all(store.join("system/calls.lance")).unwrap();
         for f in [
@@ -1383,6 +1393,9 @@ mod tests {
             "_catalog.sqlite-shm",
         ] {
             let _ = std::fs::remove_file(store.join(f));
+        }
+        if catalog_kept {
+            std::fs::write(store.join("_catalog.sqlite"), catalog).unwrap();
         }
         let host = open().await.unwrap();
         let count = |table: &'static str| {
@@ -1396,7 +1409,7 @@ mod tests {
         assert_eq!(count("fg.calls").await, 5);
         assert_eq!(count("t").await, 20);
         let t = host.tables.latest_version("t").await.unwrap().unwrap();
-        assert!(host.catalog.has_version("t", t).await.unwrap());
+        assert_eq!(host.catalog.commits_of("t", t).await.unwrap(), 1);
         let (sealed, _) = fg_partitions::read_footer(&host.store, path).await.unwrap();
         let built = sealed.built.unwrap();
         assert!(

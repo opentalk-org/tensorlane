@@ -227,10 +227,11 @@ project opens:
 - A coordinator that dies during a build leaves the log unsealed, so the next open builds
   it again, writing each row once:
   - Every Lance commit of a build that adds rows (op cache and `fg.*` appends, prepared
-    writes) carries the log's node, its sequence number and the commit's place in the
-    build in its transaction properties.
+    writes) carries the log's node, its sequence number, the log entries its writes come
+    from and its index among their commits in its transaction properties.
   - The second build reads those properties of each table's versions, newest first, back
-    to a commit of the node's previous log, and skips the commits it finds.
+    to a commit of the node's previous log, and skips a commit when any of its entries
+    holds it (the fence may group the entries otherwise the second time).
   - A skipped project table commit is recorded in the catalog when the catalog lacks it.
   - Every other write (upserts, cells, deletes, views) runs again: each is idempotent.
 
