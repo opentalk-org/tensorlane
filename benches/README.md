@@ -1176,8 +1176,7 @@ most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 
 mode, debug build, load about 1), RTT 50 and 100 ms. Before is `1e0d596`, after is
 `63a22ab`: a table stage sizes its chunks by its workers' compute time
 (`RowsResponse::compute`) instead of by each chunk's wall time less its blob fetch. Medians
-of 3 runs for the H workloads, 2 for A and D. `.blob` GETs are equal in every run of a
-workload.
+of 3 runs for the H workloads, 2 for A and D.
 
 | Workload | RTT | items/s | `.blob` GETs | requests | MB |
 | --- | --- | --- | --- | --- | --- |
@@ -1200,7 +1199,7 @@ workload.
   (`cache:size`). H runs first against an empty cache: its probes read nothing. H's job end
   builds the cache's key index, so H_alt's probes read index pages, which stay in memory
   after the first read. H_alt's own 3 entry fragments stay out of the index (a fold waits
-  for 10 000 unindexed entries, `UNINDEXED_ROWS`), so each probe of H_seq scans them in the
+  for at least 10 000 unindexed entries and a quarter of the indexed ones, `UNINDEXED_ROWS`), so each probe of H_seq scans them in the
   store: 3 data GETs per chunk, 600 in all, the 3 files H_alt wrote. That is one or more
   round trips per chunk, over the 100 ms chunk time alone, so every chunk shrank back to 1
   row. The row order of H_seq plays no part; the order the workloads run in does.
@@ -1208,9 +1207,9 @@ workload.
   it. H_seq's chunks grow as H's did, its blobs come in 12 GETs, and it reads 4.7× (RTT 50)
   and 5.0× (RTT 100) as many blobs a second. H_seq64 and H_alt64 already ran chunks of 64
   rows and do not change.
-- A and D do not change beyond run-to-run spread: A's 20k rows already ran in whole
-  batches, and D's yields go through no chunked column. D at RTT 50 ran 2 442 and 2 348
-  rows/s before, 2 556 and 1 981 after.
+- A and D change within run-to-run spread. D's `metrics` table has no listed column, so
+  its stage keeps batches whole (`chunk_rows`). D at RTT 50 ran 2 442 and 2 348 rows/s
+  before, 2 556 and 1 981 after.
 - The test-mode worker times a call from when its thread holds the GIL, so chunks waiting
   for each other's Python calls do not count as compute either.
 
