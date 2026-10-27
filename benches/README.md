@@ -1158,9 +1158,8 @@ most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 
 
 - A merge happens only among the blobs of one fetch, which is one chunk of a table's rows.
   H_seq runs chunks of 1 row at RTT 50 and 100 (one `.blob` GET at a time in its log), so
-  nothing merges, before or after. Its log shows cache table reads and commits between
-  the GETs. H's chunks grow: its largest burst is 94–176 GETs. Why H_seq's chunks stay
-  at 1 row is not explained.
+  nothing merges, before or after. The cause and its fix are in
+  [Chunks timed by compute](#chunks-timed-by-compute).
 - Before, Lance merged reads of one `.blob` file that were in flight together and at most
   its block size (64 KB on S3) apart, with no bound on the bytes between them: 82–146 GETs
   for 200 blobs, varying from run to run. After, the plan is fixed by the blobs' places in
@@ -1170,6 +1169,50 @@ most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 
   allows half of 13.1 MB.
 - Wall time follows the GETs only when a chunk waits for them: with 64 GETs in flight, H
   and H_alt barely change.
+
+## Chunks timed by compute
+
+`store_latency.py RTT EH 3 OUT.csv` and `store_latency.py RTT AD 2 OUT.csv` (H=200, test
+mode, debug build, load about 1), RTT 50 and 100 ms. Before is `1e0d596`, after is
+`63a22ab`: a table stage sizes its chunks by its workers' compute time
+(`RowsResponse::compute`) instead of by each chunk's wall time less its blob fetch. Medians
+of 3 runs for the H workloads, 2 for A and D. `.blob` GETs are equal in every run of a
+workload.
+
+| Workload | RTT | items/s | `.blob` GETs | requests | MB |
+| --- | --- | --- | --- | --- | --- |
+| H shuffled | 50 | 58.5 → 64.3 | 194 → 192 | 318 → 300 | 15.7 → 15.1 |
+| H_alt every other | 50 | 70.9 → 76.6 | 105 → 103 | 212 → 193 | 21.0 → 20.7 |
+| H_seq in order | 50 | 15.4 → 73.3 | 200 → 12 | 1 542 → 126 | 34.9 → 14.3 |
+| H_alt64 | 50 | 83.9 → 82.2 | 98 → 99 | 155 → 156 | 20.2 → 20.1 |
+| H_seq64 | 50 | 94.5 → 93.2 | 4 → 4 | 59 → 59 | 13.6 → 13.5 |
+| A 1→1 first run | 50 | 6 916 → 6 978 | | 66 → 66 | 0.9 → 0.9 |
+| D streaming yields | 50 | 2 269 → 2 395 | | 180 → 195 | 1.8 → 2.7 |
+| H | 100 | 32.0 → 36.1 | 194 → 192 | 319 → 300 | 15.7 → 15.2 |
+| H_alt | 100 | 38.3 → 38.5 | 105 → 103 | 212 → 198 | 21.0 → 20.8 |
+| H_seq | 100 | 7.9 → 39.2 | 200 → 12 | 1 572 → 126 | 35.0 → 14.4 |
+| H_alt64 | 100 | 43.7 → 43.9 | 98–99 → 99–100 | 156 → 157 | 20.2 → 20.2 |
+| H_seq64 | 100 | 49.6 → 49.8 | 4 → 4 | 59 → 59 | 13.6 → 13.6 |
+| A | 100 | 3 638 → 3 625 | | 66 → 66 | 0.9 → 0.9 |
+| D | 100 | 1 819 → 1 827 | | 131 → 130 | 1.2 → 1.2 |
+
+- **Why H_seq stayed at 1 row.** The H workloads share one op, so one op cache
+  (`cache:size`). H runs first against an empty cache: its probes read nothing. H's job end
+  builds the cache's key index, so H_alt's probes read index pages, which stay in memory
+  after the first read. H_alt's own 3 entry fragments stay out of the index (a fold waits
+  for 10 000 unindexed entries, `UNINDEXED_ROWS`), so each probe of H_seq scans them in the
+  store: 3 data GETs per chunk, 600 in all, the 3 files H_alt wrote. That is one or more
+  round trips per chunk, over the 100 ms chunk time alone, so every chunk shrank back to 1
+  row. The row order of H_seq plays no part; the order the workloads run in does.
+- **After**, a probe, a blob fetch and a commit cost a chunk's round trips but do not size
+  it. H_seq's chunks grow as H's did, its blobs come in 12 GETs, and it reads 4.7× (RTT 50)
+  and 5.0× (RTT 100) as many blobs a second. H_seq64 and H_alt64 already ran chunks of 64
+  rows and do not change.
+- A and D do not change beyond run-to-run spread: A's 20k rows already ran in whole
+  batches, and D's yields go through no chunked column. D at RTT 50 ran 2 442 and 2 348
+  rows/s before, 2 556 and 1 981 after.
+- The test-mode worker times a call from when its thread holds the GIL, so chunks waiting
+  for each other's Python calls do not count as compute either.
 
 ## Compaction during a job
 
