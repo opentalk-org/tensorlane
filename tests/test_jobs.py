@@ -698,12 +698,14 @@ def test_calls_errors_and_logs_show_while_nothing_commits(p, tmp_path):
     gate.write_text("")
     t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
     t["y"] = fg.op(loud_failure, retries=1)(t.x)
+    # Another table's stage holds the job open; a worker of its own leaves loud_failure one.
+    u = p.table("u", [{"id": str(i), "x": i} for i in range(3)])
     held_op = fg.op(gated)
-    p.worker("held", ops=[held_op])  # a process of its own, so loud_failure always gets one
-    t["z"] = held_op(t.x, gate=str(gate))
+    p.worker("held", ops=[held_op])
+    u["z"] = held_op(u.x, gate=str(gate))
     with open(gate) as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        j = p.run(t.y, t.z)
+        j = p.run(t.y, u.z)
         for table in ("fg.calls", "fg.errors", "fg.logs"):
             n = "sum(rows_in)" if table == "fg.calls" else "count(*)"
             query = f"SELECT {n} AS n FROM {table} WHERE job = ? AND op = 'loud_failure'"
