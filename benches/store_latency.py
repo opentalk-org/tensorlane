@@ -14,7 +14,8 @@ e.g. `... store_latency.py 50 ABFGCDEH 3 /tmp/latency.csv H=50 GS=20` (`K=N` set
   queries.
 - H: a 1->1 op opening 200 of E's blobs in shuffled order with a cold disk cache (the
   training-loader pattern); H_alt: every other one of E's blobs, in order; H_seq: E's first
-  200 blobs, in order.
+  200 blobs, in order; H_alt64 and H_seq64: the same with `batch=fg.Batch(max_items=64)`, so
+  one fetch takes 64 blobs.
 Each run prints one line and appends a CSV row: wall time, items/s, requests, the requests
 issued back to back (`requests * RTT / wall`: about 1 means one request in flight).
 `FG_BENCH_LOG_DIR` keeps each run's request log (`[conn, time, method, path]`) there.
@@ -57,9 +58,11 @@ def put(key, new):
 models.FakeKey.value = property(get, put)
 logging.getLogger("waitress").setLevel(logging.ERROR)
 app = DomainDispatcherApplication(create_backend_app)
-# waitress keeps HTTP/1.1 connections alive; werkzeug closes each one.
+# waitress keeps HTTP/1.1 connections alive; werkzeug closes each one. Past waitress's default
+# of 100 open connections, a request waits for the client's 30 s timeout.
 threading.Thread(target=serve, args=(app,), daemon=True,
-                 kwargs=dict(host="127.0.0.1", port=port, threads=16, channel_timeout=600)).start()
+                 kwargs=dict(host="127.0.0.1", port=port, threads=16, channel_timeout=600,
+                 connection_limit=1000)).start()
 for _ in range(200):
     try:
         boto3.client("s3", endpoint_url=f"http://127.0.0.1:{port}", aws_access_key_id="fg",
@@ -151,6 +154,10 @@ def blob(x: int, folder: str) -> pathlib.Path:
 def size(b: pathlib.Path, tag: str) -> int:
     with open(b, "rb") as f:
         return len(f.read())
+
+
+def sizes(bs: list[pathlib.Path], tag: str) -> list[int]:
+    return [size(b, tag) for b in bs]
 
 
 def timed(fn) -> tuple[float, dict]:
@@ -250,18 +257,28 @@ def rep(group: str, n_rep: int, rtt: float, out: csv.DictWriter) -> None:
         wall, s = timed(lambda: run(p, t.b))
         row("E", n, wall, s, f"{n * 65536 / 1e6 / wall:.2f} MB/s")
         # Blob hashes sort in no relation to the rows: the first H rows by hash are a shuffle.
-        # `x` follows the rows' order in the packs.
-        for work, where, order in (("H", "true", "b"), ("H_alt", "x % 2 = 0", "x"), ("H_seq", "true", "x")):
-            plan = p.view(f"plan_{work}", f"SELECT _id, b FROM rows WHERE {where} ORDER BY {order} LIMIT {SIZES['H']}")
+        # `x` order is about the order of the blobs in the packs.
+        by_row = fg.op(size)
+        by_64 = fg.op(sizes, batch=fg.Batch(max_items=64))
+        for work, where, order, op in (
+            ("H", "true", "b", by_row),
+            ("H_alt", "x % 2 = 0", "x", by_row),
+            ("H_seq", "true", "x", by_row),
+            ("H_alt64", "x % 2 = 0", "x", by_64),
+            ("H_seq64", "true", "x", by_64),
+        ):
+            plan = p.view(
+                f"plan_{work}", f"SELECT _id, b FROM rows WHERE {where} ORDER BY {order} LIMIT {SIZES['H']}"
+            )
             PROXY.cmd("rtt 0")
             run(p, plan)
             # A tag of its own per workload: no cell is a hit of an earlier workload's.
-            plan["size"] = fg.op(size)(plan.b, tag=work)
+            plan["size"] = op(plan.b, tag=work)
             for f in (pathlib.Path(os.environ["XDG_CACHE_HOME"]) / "fieldgraph").rglob("blobs/*"):
                 if f.is_file():
                     f.unlink()
             PROXY.cmd(f"rtt {rtt}")
-            wall, s = timed(lambda: run(p, plan.size))
+            wall, s = timed(lambda plan=plan: run(p, plan.size))
             got = p.get(plan.size)
             assert len(got) == SIZES["H"] and set(got) == {65536}, got[:5]
             row(work, SIZES["H"], wall, s, f"{SIZES['H'] * 65536 / 1e6 / wall:.2f} MB/s")
