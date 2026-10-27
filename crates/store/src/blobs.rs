@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use lance::table::format::Fragment;
 use lance_index::IndexType;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::ScalarIndexParams;
+use object_store::ObjectStoreExt as _;
 
 use crate::LanceSession;
 use crate::credentials::Credentials;
@@ -53,8 +55,8 @@ const UNINDEXED_PACKS: u64 = 32;
 pub const BLOB_READS: usize = 64;
 
 /// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
-/// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes only that blob's
-/// byte range) and `written`. Each `settle` writes the blobs waiting for it as one fragment,
+/// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes a byte range of the
+/// pack's `.blob` file) and `written`. Each `settle` writes the blobs waiting for it as one fragment,
 /// so a commit of a node is one pack, and a hash already stored is never written again.
 ///
 /// Every blob passes through this process's disk cache: a worker on the same machine gets
@@ -524,8 +526,9 @@ impl BlobStore {
     }
 
     /// Bring blobs into this process's disk cache ahead of their readers: one lookup for
-    /// all the uncached ones, then their ranged reads, `BLOB_READS` in flight per process. A
-    /// blob not found or not read here is left to `path`, which fetches it or fails.
+    /// all the uncached ones, then their ranged reads (`spans`: neighbors in a pack share
+    /// one), `BLOB_READS` in flight per process. A blob not found or not read here is left to
+    /// `path`, which fetches it or fails.
     pub async fn fetch_many(&self, hashes: &[String]) -> Result<()> {
         let mut want: Vec<String> = hashes
             .iter()
@@ -549,15 +552,42 @@ impl BlobStore {
             .take_blobs_by_addresses(&addrs, BYTES)
             .await
             .map_err(Error::storage)?;
-        futures::stream::iter(hashes.into_iter().zip(files))
-            .map(|(hash, file)| async move {
-                let Some(file) = file else {
-                    return Ok(());
-                };
-                let _slot = self.reads.acquire().await.map_err(Error::storage)?;
-                let bytes = file.read().await.map_err(Error::storage)?;
-                let p = self.cache_bytes(&hash, &bytes).await?;
-                self.disk.evict_but(Some(&p))
+        let blobs = hashes.into_iter().zip(files).filter_map(|(hash, file)| {
+            let file = file?;
+            let at = file.position()..file.position() + file.size();
+            Some((file.data_path().clone(), at, hash))
+        });
+        let store = ds.object_store(None).await.map_err(Error::storage)?;
+        futures::stream::iter(spans(blobs.collect()))
+            .map(|span| {
+                let store = store.clone();
+                async move {
+                    let _slot = self.reads.acquire().await.map_err(Error::storage)?;
+                    let bytes = if span.range.is_empty() {
+                        bytes::Bytes::new()
+                    } else {
+                        store
+                            .inner
+                            .get_range(&span.path, span.range.clone())
+                            .await
+                            .map_err(Error::storage)?
+                    };
+                    if bytes.len() as u64 != span.range.end - span.range.start {
+                        return Err(Error::Storage(format!(
+                            "{}: {} bytes read of {:?}",
+                            span.path,
+                            bytes.len(),
+                            span.range
+                        )));
+                    }
+                    for (at, hash) in span.blobs {
+                        let at = (at.start - span.range.start) as usize
+                            ..(at.end - span.range.start) as usize;
+                        let p = self.cache_bytes(&hash, &bytes[at]).await?;
+                        self.disk.evict_but(Some(&p))?;
+                    }
+                    Ok(())
+                }
             })
             .buffer_unordered(BLOB_READS)
             .try_collect::<()>()
@@ -741,6 +771,50 @@ async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
         .flatten()
         .ok_or_else(|| Error::NotFound(format!("blob at row {addr}")))?;
     Ok(file.read().await.map_err(Error::storage)?.to_vec())
+}
+
+/// Bytes of one merged ranged read of `fetch_many` at most: with `BLOB_READS` in flight, a
+/// process holds 512 MB of them at most, or more only for blobs larger than this.
+const SPAN_BYTES: u64 = 8 << 20;
+
+/// One ranged read of a pack file: `range` holds the blobs `blobs` (hash and byte range in
+/// the file), `wanted` bytes in all.
+#[derive(Debug)]
+struct Span {
+    path: object_store::path::Path,
+    range: Range<u64>,
+    wanted: u64,
+    blobs: Vec<(Range<u64>, String)>,
+}
+
+/// The ranged reads of `blobs` (file, byte range, hash): neighbors in one file share a read
+/// while the bytes it reads between them are at most half of its blob bytes, and the read
+/// is at most `SPAN_BYTES` (a larger blob is read alone).
+fn spans(mut blobs: Vec<(object_store::path::Path, Range<u64>, String)>) -> Vec<Span> {
+    blobs.sort_by(|a, b| (&a.0, a.1.start).cmp(&(&b.0, b.1.start)));
+    let mut out: Vec<Span> = Vec::new();
+    for (path, at, hash) in blobs {
+        let len = at.end - at.start;
+        if let Some(s) = out.last_mut()
+            && s.path == path
+            && at.start >= s.range.end
+        {
+            let (read, wanted) = (at.end - s.range.start, s.wanted + len);
+            if read <= SPAN_BYTES && 2 * (read - wanted) <= wanted {
+                s.range.end = at.end;
+                s.wanted = wanted;
+                s.blobs.push((at, hash));
+                continue;
+            }
+        }
+        out.push(Span {
+            path,
+            range: at.clone(),
+            wanted: len,
+            blobs: vec![(at, hash)],
+        });
+    }
+    out
 }
 
 /// `fg gc` merges runs of adjacent packs smaller than this into packs of about this size.
@@ -1078,6 +1152,111 @@ mod tests {
         );
         let listed: Vec<_> = fresh.blobs().list_stream().try_collect().await.unwrap();
         assert_eq!(listed.len(), 44);
+    }
+
+    fn blob(file: &str, start: u64, len: u64) -> (object_store::path::Path, Range<u64>, String) {
+        (file.into(), start..start + len, format!("{file}@{start}"))
+    }
+
+    fn reads(spans: &[Span]) -> Vec<usize> {
+        spans.iter().map(|s| s.blobs.len()).collect()
+    }
+
+    #[test]
+    fn neighboring_blobs_share_a_read_unless_it_wastes_more_than_half() {
+        let k = 1000;
+        let adjacent = (0..100).map(|i| blob("a", i * k, k)).collect();
+        assert_eq!(reads(&spans(adjacent)), [100]);
+        let every_other = (0..10).rev().map(|i| blob("a", 2 * i * k, k)).collect();
+        let s = spans(every_other);
+        assert_eq!(reads(&s), [2; 5], "a gap of one blob per two: half wasted");
+        assert_eq!(s[0].range, 0..3 * k);
+        let every_third = (0..10).map(|i| blob("a", 3 * i * k, k)).collect();
+        assert_eq!(reads(&spans(every_third)), [1; 10]);
+        let two_files = vec![blob("a", 0, k), blob("b", k, k)];
+        assert_eq!(reads(&spans(two_files)), [1, 1]);
+        let big = 5 << 20;
+        let large = vec![
+            blob("a", 0, big),
+            blob("a", big, big),
+            blob("a", 2 * big, 4 * big),
+        ];
+        assert_eq!(
+            reads(&spans(large)),
+            [1, 1, 1],
+            "a read is SPAN_BYTES at most"
+        );
+        let empty = vec![blob("a", 0, 0), blob("a", 0, k)];
+        assert_eq!(reads(&spans(empty)), [2]);
+
+        // Random layouts: every blob is read once, inside its read, and every read of more
+        // than one blob wastes at most half of its blob bytes.
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for _ in 0..200 {
+            let mut blobs = Vec::new();
+            let mut at = 0;
+            for _ in 0..next(300) {
+                let bits = next(23);
+                let len = next(1 << bits);
+                if next(3) > 0 {
+                    blobs.push(blob(["a", "b"][next(2) as usize], at, len));
+                }
+                at += len;
+            }
+            let n = blobs.len();
+            let s = spans(blobs);
+            assert_eq!(s.iter().map(|s| s.blobs.len()).sum::<usize>(), n);
+            for s in &s {
+                let wanted: u64 = s.blobs.iter().map(|(r, _)| r.end - r.start).sum();
+                assert_eq!(wanted, s.wanted);
+                assert!(s.blobs.iter().all(|(r, h)| {
+                    s.range.start <= r.start
+                        && r.end <= s.range.end
+                        && h.starts_with(s.path.as_ref())
+                }));
+                if s.blobs.len() > 1 {
+                    let read = s.range.end - s.range.start;
+                    assert!(read <= SPAN_BYTES);
+                    assert!(2 * (read - wanted) <= wanted, "{read} read for {wanted}");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_many_reads_neighbors_together_and_caches_their_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "cache-a").await;
+        let mut blobs = Vec::new();
+        for i in 0..60u32 {
+            let bytes: Vec<u8> = (0..(i * 997 % 5000)).map(|j| (i + j) as u8).collect();
+            let h = s.blobs().put_bytes_later(bytes.clone()).await.unwrap();
+            blobs.push((h, bytes));
+        }
+        s.blobs().settle().await.unwrap();
+        let other = store(dir.path(), "cache-b").await;
+        let every_other: Vec<String> = blobs.iter().step_by(2).map(|(h, _)| h.clone()).collect();
+        other.blobs().fetch_many(&every_other).await.unwrap();
+        for (i, (h, bytes)) in blobs.iter().enumerate() {
+            match other.blobs().cached(h) {
+                Some(p) => assert_eq!(&std::fs::read(p).unwrap(), bytes),
+                None => assert!(i % 2 == 1, "blob {i} fetched"),
+            }
+        }
+        let all: Vec<String> = blobs.iter().map(|(h, _)| h.clone()).collect();
+        other.blobs().fetch_many(&all).await.unwrap();
+        for (h, bytes) in &blobs {
+            assert_eq!(
+                &std::fs::read(other.blobs().cached(h).unwrap()).unwrap(),
+                bytes
+            );
+        }
     }
 
     #[tokio::test]

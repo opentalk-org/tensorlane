@@ -42,7 +42,9 @@ edges (`edge.rs`):
     (design section 3.3).
   - **Blobs.** Before a column's misses go to the worker, the node runtime fetches the
     blobs they read into its disk cache (`BlobStore::fetch_many`): one lookup for the
-    chunk, then 64 ranged reads in flight per process. The worker then opens local files.
+    chunk, then ranged reads, 64 in flight per process. Neighbors in one pack share a read
+    of at most 8 MB while the bytes read between them are at most half of its blob bytes.
+    The worker then opens local files.
     A chunk's time leaves this fetch out, so a high-latency store does not shrink chunks;
     the other chunks in flight fetch meanwhile.
   - **Slow ops.** A chunk whose column computed longer than `commit_interval` commits as

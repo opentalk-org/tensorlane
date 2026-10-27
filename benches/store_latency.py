@@ -13,7 +13,8 @@ e.g. `... store_latency.py 50 ABFGCDEH 3 /tmp/latency.csv H=50 GS=20` (`K=N` set
 - F: `count(*)` and a 10k-row range query; G: one `IN` query of 1000 `_id`s and 100 point
   queries.
 - H: a 1->1 op opening 200 of E's blobs in shuffled order with a cold disk cache (the
-  training-loader pattern).
+  training-loader pattern); H_alt: every other one of E's blobs, in order; H_seq: E's first
+  200 blobs, in order.
 Each run prints one line and appends a CSV row: wall time, items/s, requests, the requests
 issued back to back (`requests * RTT / wall`: about 1 means one request in flight).
 `FG_BENCH_LOG_DIR` keeps each run's request log (`[conn, time, method, path]`) there.
@@ -147,7 +148,7 @@ def blob(x: int, folder: str) -> pathlib.Path:
     return path
 
 
-def size(b: pathlib.Path) -> int:
+def size(b: pathlib.Path, tag: str) -> int:
     with open(b, "rb") as f:
         return len(f.read())
 
@@ -249,18 +250,21 @@ def rep(group: str, n_rep: int, rtt: float, out: csv.DictWriter) -> None:
         wall, s = timed(lambda: run(p, t.b))
         row("E", n, wall, s, f"{n * 65536 / 1e6 / wall:.2f} MB/s")
         # Blob hashes sort in no relation to the rows: the first H rows by hash are a shuffle.
-        plan = p.view("plan", f"SELECT _id, b FROM rows ORDER BY b LIMIT {SIZES['H']}")
-        PROXY.cmd("rtt 0")
-        run(p, plan)
-        plan["size"] = fg.op(size)(plan.b)
-        for f in (pathlib.Path(os.environ["XDG_CACHE_HOME"]) / "fieldgraph").rglob("blobs/*"):
-            if f.is_file():
-                f.unlink()
-        PROXY.cmd(f"rtt {rtt}")
-        wall, s = timed(lambda: run(p, plan.size))
-        got = p.get(plan.size)
-        assert len(got) == SIZES["H"] and set(got) == {65536}, got[:5]
-        row("H", SIZES["H"], wall, s, f"{SIZES['H'] * 65536 / 1e6 / wall:.2f} MB/s")
+        # `x` follows the rows' order in the packs.
+        for work, where, order in (("H", "true", "b"), ("H_alt", "x % 2 = 0", "x"), ("H_seq", "true", "x")):
+            plan = p.view(f"plan_{work}", f"SELECT _id, b FROM rows WHERE {where} ORDER BY {order} LIMIT {SIZES['H']}")
+            PROXY.cmd("rtt 0")
+            run(p, plan)
+            # A tag of its own per workload: no cell is a hit of an earlier workload's.
+            plan["size"] = fg.op(size)(plan.b, tag=work)
+            for f in (pathlib.Path(os.environ["XDG_CACHE_HOME"]) / "fieldgraph").rglob("blobs/*"):
+                if f.is_file():
+                    f.unlink()
+            PROXY.cmd(f"rtt {rtt}")
+            wall, s = timed(lambda: run(p, plan.size))
+            got = p.get(plan.size)
+            assert len(got) == SIZES["H"] and set(got) == {65536}, got[:5]
+            row(work, SIZES["H"], wall, s, f"{SIZES['H'] * 65536 / 1e6 / wall:.2f} MB/s")
         for f in folder.iterdir():
             f.unlink()
     else:
