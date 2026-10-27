@@ -313,7 +313,8 @@ when its client's process exits).
 - `gpu_seconds` is 0: GPU time is not measured.
 - Rows of `fg.calls`, `fg.errors` and `fg.logs` commit with the outputs they describe, and
   every commit interval (section 7) while none commit, so a running job's calls, errors
-  and logs show within one interval.
+  and logs show within two intervals of happening (one in test mode, which has no commit
+  log).
 
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
 - two different ops with the same `name` in the job (wrap one class twice with distinct
