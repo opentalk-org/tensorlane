@@ -409,14 +409,14 @@ impl TableStage {
         mut batch: RecordBatch,
         rows: &'a [u32],
         lazy: &'a mut Lazy,
-        computing: &'a mut Duration,
+        worked: &'a mut Worked,
     ) -> futures::future::BoxFuture<'a, Result<RecordBatch>> {
         Box::pin(async move {
             for a in &c.args {
                 if let ArgValue::Column { column, .. } = &a.value
                     && let Some(l) = self.columns.iter().find(|o| &o.name == column && o.lazy)
                 {
-                    batch = self.fill(ctx, l, batch, rows, lazy, computing).await?;
+                    batch = self.fill(ctx, l, batch, rows, lazy, worked).await?;
                 }
             }
             Ok(batch)
@@ -431,7 +431,7 @@ impl TableStage {
         batch: RecordBatch,
         rows: &[u32],
         lazy: &mut Lazy,
-        computing: &mut Duration,
+        worked: &mut Worked,
     ) -> Result<RecordBatch> {
         let need: Vec<u32> = {
             let st = &lazy[&l.name];
@@ -443,9 +443,7 @@ impl TableStage {
         if need.is_empty() {
             return Ok(batch);
         }
-        let batch = self
-            .fill_args(ctx, l, batch, &need, lazy, computing)
-            .await?;
+        let batch = self.fill_args(ctx, l, batch, &need, lazy, worked).await?;
         let mut run = Vec::with_capacity(need.len());
         for i in need {
             if lazy_args_failed(&self.columns, l, lazy, i as usize) {
@@ -459,7 +457,7 @@ impl TableStage {
         }
         let mut skip = vec![false; run.len()];
         let (sub, _) =
-            Box::pin(self.compute(ctx, l, take_rows(&batch, &run)?, &mut skip, None, computing))
+            Box::pin(self.compute(ctx, l, take_rows(&batch, &run)?, &mut skip, None, worked))
                 .await?;
         let (sub, handles) = fg_protocol::split_handles(&sub);
         for (h, producer) in handles {
@@ -655,10 +653,10 @@ impl TableStage {
                     tokio::spawn(async move {
                         let rows = msg.batch.num_rows();
                         let started = Instant::now();
-                        let mut computing = Duration::ZERO;
-                        let r = this.process(&ctx, msg, &mut computing).await;
+                        let mut worked = Worked::default();
+                        let r = this.process(&ctx, msg, &mut worked).await;
                         drop(lane);
-                        chunk.finished(rows, computing, started.elapsed());
+                        chunk.finished(rows, worked, started.elapsed());
                         slot.finish(seq, r).await;
                     });
                 }
@@ -762,7 +760,7 @@ impl TableStage {
                         {
                             let b = self.mask_stale(ctx, b)?;
                             if let Some(m) = self
-                                .process(ctx, Msg::rows(b, true), &mut Duration::default())
+                                .process(ctx, Msg::rows(b, true), &mut Worked::default())
                                 .await?
                             {
                                 send(&outs.iter().collect::<Vec<_>>(), &m).await?;
@@ -799,7 +797,7 @@ impl TableStage {
                 .process(
                     ctx,
                     Msg::rows(self.mask_stale(ctx, b)?, true),
-                    &mut Duration::default(),
+                    &mut Worked::default(),
                 )
                 .await?
             {
@@ -863,13 +861,9 @@ impl TableStage {
         Ok(out)
     }
 
-    /// Compute the columns of a batch; `computing` grows by the time its workers computed.
-    async fn process(
-        &self,
-        ctx: &Arc<Ctx>,
-        msg: Msg,
-        computing: &mut Duration,
-    ) -> Result<Option<Msg>> {
+    /// Compute the columns of a batch; `worked` grows by the time its workers computed and
+    /// the time its calls waited for them.
+    async fn process(&self, ctx: &Arc<Ctx>, msg: Msg, worked: &mut Worked) -> Result<Option<Msg>> {
         if msg.kind.is_deleted() {
             return Ok(Some(msg));
         }
@@ -903,7 +897,7 @@ impl TableStage {
                 continue;
             }
             let (b, computed) = self
-                .compute(ctx, c, batch, &mut skip, Some(&mut lazy), computing)
+                .compute(ctx, c, batch, &mut skip, Some(&mut lazy), worked)
                 .await?;
             batch = b;
             fresh |= computed;
@@ -993,7 +987,7 @@ impl TableStage {
         batch: RecordBatch,
         failed: &mut [bool],
         lazy: Option<&mut Lazy>,
-        computing: &mut Duration,
+        worked: &mut Worked,
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
         let arrays = self.key_arrays(c, &batch)?;
@@ -1067,9 +1061,7 @@ impl TableStage {
             .collect();
         let batch = match lazy {
             Some(lazy) if !misses.is_empty() => {
-                let batch = self
-                    .fill_args(ctx, c, batch, &misses, lazy, computing)
-                    .await?;
+                let batch = self.fill_args(ctx, c, batch, &misses, lazy, worked).await?;
                 for i in &misses {
                     if lazy_args_failed(&self.columns, c, lazy, *i as usize) {
                         failed[*i as usize] = true;
@@ -1145,7 +1137,8 @@ impl TableStage {
                             tracing::debug!("fetching blobs ahead of {}: {e}", c.op.name);
                         }
                     }
-                    super::misses::call(
+                    let calling = Instant::now();
+                    let resp = super::misses::call(
                         ctx,
                         c,
                         &batch,
@@ -1160,12 +1153,14 @@ impl TableStage {
                             .as_ref()
                             .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
                     )
-                    .await?
+                    .await?;
+                    worked.queued += calling.elapsed().saturating_sub(resp.compute);
+                    resp
                 }
             };
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| ids[*i as usize].clone()).collect();
-            *computing += resp.compute;
+            worked.compute += resp.compute;
             report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);
             let mut bad = vec![false; misses.len()];
             for e in &resp.errors {
@@ -1527,14 +1522,24 @@ impl Slot {
     }
 }
 
+/// Time a chunk's worker calls took: computing, and waiting for a free process (or a
+/// `batch=` queue).
+#[derive(Clone, Copy, Default)]
+struct Worked {
+    compute: Duration,
+    queued: Duration,
+}
+
 /// The rows per chunk: starts at the smallest, at most doubles after each chunk computed
 /// within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one. Only compute
 /// counts: a probe, blob fetch or commit takes its round trips whatever the chunk's size.
 /// And the chunks processed at once (lanes): `inflight_batches` at first, then one more
 /// after each finished chunk while lanes are fewer than `inflight_batches` times its wall
-/// time over its compute, up to `CHUNKS`. A chunk that waits for the store ten times as long
-/// as it computes needs ten times the lanes to keep its workers as busy as one that never
-/// waits; one lane at a time lets chunk sizes grow before the lanes fill.
+/// time, less its wait for busy workers, over its compute, up to `CHUNKS`. A chunk that
+/// waits for the store ten times as long as it computes needs ten times the lanes to keep
+/// its workers as busy as one that never waits; more lanes for busy workers only queue more
+/// chunks for them, out of table order. One lane at a time lets chunk sizes grow before the
+/// lanes fill.
 struct ChunkRows {
     rows: AtomicUsize,
     min: usize,
@@ -1570,14 +1575,15 @@ impl ChunkRows {
             .map_err(Error::worker)
     }
 
-    /// A chunk of `rows` finished: its workers computed for `took`, in a chunk that took
-    /// `wall` from its start.
-    fn finished(&self, rows: usize, took: Duration, wall: Duration) {
-        let took = took.as_secs_f64().max(1e-6);
+    /// A chunk of `rows` finished: its workers `worked`, in a chunk that took `wall` from
+    /// its start.
+    fn finished(&self, rows: usize, worked: Worked, wall: Duration) {
+        let took = worked.compute.as_secs_f64().max(1e-6);
         let fit = (rows as f64 * CHUNK_TIME.as_secs_f64() / took) as usize;
         let next = fit.min(2 * self.rows()).clamp(self.min, self.max);
         self.rows.store(next, Ordering::Relaxed);
-        let want = (self.first as f64 * wall.as_secs_f64() / took) as usize;
+        let wall = wall.saturating_sub(worked.queued).as_secs_f64();
+        let want = (self.first as f64 * wall / took) as usize;
         let want = want.clamp(self.first, CHUNKS);
         let more = |n: usize| (n < want).then_some(n + 1);
         if self
@@ -1686,19 +1692,34 @@ mod tests {
     fn chunks_grow_while_fast_and_shrink_to_fit_slow_rows() {
         let ms = Duration::from_millis;
         let c = ChunkRows::new(1, 1024, 4);
-        c.finished(1, ms(1), ms(1));
+        c.finished(1, computed(ms(1)), ms(1));
         assert_eq!(c.rows(), 2, "growth at most doubles");
         for _ in 0..20 {
-            c.finished(c.rows(), ms(1), ms(1));
+            c.finished(c.rows(), computed(ms(1)), ms(1));
         }
         assert_eq!(c.rows(), 1024);
-        c.finished(1024, ms(10 * 1024), ms(10 * 1024));
+        c.finished(1024, computed(ms(10 * 1024)), ms(10 * 1024));
         assert_eq!(c.rows(), 10, "10 ms per row: 100 ms chunks");
-        c.finished(10, Duration::from_secs(30), Duration::from_secs(30));
+        c.finished(
+            10,
+            computed(Duration::from_secs(30)),
+            Duration::from_secs(30),
+        );
         assert_eq!(c.rows(), 1);
         let batched = ChunkRows::new(64, 1024, 4);
-        batched.finished(64, Duration::from_secs(10), Duration::from_secs(10));
+        batched.finished(
+            64,
+            computed(Duration::from_secs(10)),
+            Duration::from_secs(10),
+        );
         assert_eq!(batched.rows(), 64, "never below a batch= max_items");
+    }
+
+    fn computed(compute: Duration) -> Worked {
+        Worked {
+            compute,
+            queued: Duration::ZERO,
+        }
     }
 
     #[test]
@@ -1709,23 +1730,54 @@ mod tests {
             .map(|_| c.lane().now_or_never().unwrap().unwrap())
             .collect();
         assert!(c.lane().now_or_never().is_none(), "4 lanes at first");
-        c.finished(1, ms(100), ms(110));
+        c.finished(1, computed(ms(100)), ms(110));
         assert!(
             c.lane().now_or_never().is_none(),
             "a chunk that barely waits opens none"
         );
-        c.finished(10, ms(100), ms(500));
+        c.finished(10, computed(ms(100)), ms(500));
         assert_eq!(c.lanes.available_permits(), 1, "one lane at a time");
         for _ in 0..30 {
-            c.finished(10, ms(100), ms(500));
+            c.finished(10, computed(ms(100)), ms(500));
         }
         assert_eq!(c.lanes.available_permits(), 16, "5 times as long: 20 lanes");
-        c.finished(10, ms(100), ms(200));
+        c.finished(10, computed(ms(100)), ms(200));
         assert_eq!(c.lanes.available_permits(), 16, "lanes never close");
         for _ in 0..2 * CHUNKS {
-            c.finished(10, ms(1), Duration::from_secs(1));
+            c.finished(10, computed(ms(1)), Duration::from_secs(1));
         }
         drop(held);
         assert_eq!(c.lanes.available_permits(), CHUNKS);
+    }
+
+    #[test]
+    fn chunks_waiting_for_busy_workers_open_no_lanes() {
+        let ms = Duration::from_millis;
+        let c = ChunkRows::new(1, 1024, 4);
+        let queued = Worked {
+            compute: ms(100),
+            queued: ms(400),
+        };
+        for _ in 0..10 {
+            c.finished(10, queued, ms(500));
+        }
+        assert_eq!(
+            c.lanes.available_permits(),
+            4,
+            "the workers are the bottleneck"
+        );
+        c.finished(
+            10,
+            Worked {
+                compute: ms(100),
+                queued: ms(100),
+            },
+            ms(500),
+        );
+        assert_eq!(
+            c.lanes.available_permits(),
+            5,
+            "300 ms waiting for the store"
+        );
     }
 }

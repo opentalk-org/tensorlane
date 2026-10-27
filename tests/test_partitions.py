@@ -715,7 +715,8 @@ def test_a_downstream_op_reads_rows_before_they_are_committed(tmp_path, monkeypa
 
 def test_outside_readers_see_rows_once_their_log_is_built(tmp_path, monkeypatch, module, counter):
     # design 8: the second op reads rows as the first makes them; an outside reader of the
-    # Lance dataset sees only the versions the coordinator built from commit logs.
+    # Lance dataset sees only the versions the coordinator built from commit logs. Rows
+    # reach the second op in no set order, so it holds from its 101st row on.
     import lance
 
     gate = tmp_path / "gate"
@@ -732,8 +733,10 @@ def test_outside_readers_see_rows_once_their_log_is_built(tmp_path, monkeypatch,
             def second(y: int) -> int:
                 with open({counter.path!r}, "a") as f:
                     f.write(json.dumps({{"op": "second", "x": y}}) + "\\n")
+                with open({counter.path!r}) as f:
+                    seen = sum(1 for _ in f)
                 deadline = time.monotonic() + 60
-                while y > 150 and not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
+                while seen > 100 and not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
                     time.sleep(0.01)
                 return y * 10
             """

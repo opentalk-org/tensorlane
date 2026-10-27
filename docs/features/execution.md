@@ -30,7 +30,9 @@ edges (`edge.rs`):
   Chunks of batches (below) run at once and leave as they finish, as many as hold
   `inflight_batches` (4) batches of rows (4 096 rows, `Inflight`) and as `ChunkRows` has
   lanes: 4 at first, then one more per finished chunk up to 4 times that chunk's wall time
-  over its compute, and 64 at most (`CHUNKS`). Chunks that wait 500 ms for their probes and
+  over its compute, and 64 at most (`CHUNKS`). The wall time leaves out the chunk's wait for
+  a free worker process or a `batch=` queue: more lanes for busy workers only queue more
+  chunks for them, out of table order. Chunks that wait 500 ms for their probes and
   blob reads around 100 ms of compute open up to 20 lanes; chunks that never wait open none.
   One lane at a time lets chunk sizes grow before the lanes fill. Ordered readers get them
   back in input order through the reorder buffer (`reorder.rs`).
