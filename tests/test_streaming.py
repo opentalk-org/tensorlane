@@ -826,6 +826,11 @@ def test_by_routes_each_key_to_one_call(p):
     assert all(v <= 10 for v in per_speaker.values())
     with pytest.raises(TypeError, match="by="):
         run.result  # noqa: B018 - one call per process
+    again = p.run(run, admitted).wait()
+    hits = rows(p, "SELECT call_key, rows_in, rows_cached FROM fg.calls WHERE job = ?", [again.id])
+    assert hits == [{"call_key": None, "rows_in": 0, "rows_cached": len(calls)}], (
+        "the buckets that hit, as one row"
+    )
 
 
 def test_by_quota_continues_and_matches_a_fresh_run(p, tmp_path):

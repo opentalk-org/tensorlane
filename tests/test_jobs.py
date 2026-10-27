@@ -703,8 +703,11 @@ def test_calls_errors_and_logs_show_while_nothing_commits(p, tmp_path):
         fcntl.flock(held, fcntl.LOCK_EX)
         j = p.run(t.y, t.z)
         for table in ("fg.calls", "fg.errors", "fg.logs"):
-            query = f"SELECT count(*) AS n FROM {table} WHERE job = ? AND op = 'loud_failure'"
-            wait_for(lambda q=query: rows(p, q, [j.id])[0]["n"] >= 3, what=f"{table} of the running job")
+            n = "sum(rows_in)" if table == "fg.calls" else "count(*)"
+            query = f"SELECT {n} AS n FROM {table} WHERE job = ? AND op = 'loud_failure'"
+            wait_for(
+                lambda q=query: (rows(p, q, [j.id])[0]["n"] or 0) >= 3, what=f"{table} of the running job"
+            )
         assert j.status == "running"
         fcntl.flock(held, fcntl.LOCK_UN)
     assert j.wait(60).status == "succeeded", j._error

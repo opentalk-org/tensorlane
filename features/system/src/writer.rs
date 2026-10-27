@@ -75,13 +75,14 @@ pub struct SystemWriter {
 
 /// Where a node runtime's system records go instead of Lance (its commit log).
 pub trait SystemSink: Send + Sync {
-    /// Queue rows for `table` (`upsert`: replace rows with the same `_id`).
+    /// Queue rows for `table` (`upsert`: replace rows with the same `_id`); fails with the
+    /// error of an earlier write whose log failed.
     fn write<'a>(
         &'a self,
         table: &'a str,
         rows: RecordBatch,
         upsert: bool,
-    ) -> futures::future::BoxFuture<'a, ()>;
+    ) -> futures::future::BoxFuture<'a, Result<()>>;
     /// Resolves once everything queued so far is in Lance.
     fn settle(&self) -> futures::future::BoxFuture<'_, Result<()>>;
 }
@@ -110,10 +111,7 @@ impl SystemWriter {
 
     async fn write(&self, table: &str, b: RecordBatch, upsert: bool) -> Result<()> {
         match (&self.via, upsert) {
-            (Some(via), _) => {
-                via.write(table, b, upsert).await;
-                Ok(())
-            }
+            (Some(via), _) => via.write(table, b, upsert).await,
             (None, upsert) => {
                 let version = match upsert {
                     true => self.tables.upsert_rows(table, vec![b]).await?,

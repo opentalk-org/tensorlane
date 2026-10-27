@@ -321,7 +321,8 @@ impl Ctx {
 }
 
 /// System records into the commit log, fenced like the outputs they describe. They do not
-/// wait for their log to be built, except when a run ends (`settle`).
+/// wait for their log to be built, except when a run ends (`settle`); the logs built are
+/// dropped from `pending` as records go on, so a continuous job holds only those in flight.
 struct SystemLog {
     log: Arc<dyn CommitLog>,
     pending: Mutex<Vec<tokio::sync::oneshot::Receiver<Result<Option<u64>>>>>,
@@ -333,7 +334,7 @@ impl fg_system::SystemSink for SystemLog {
         table: &'a str,
         rows: RecordBatch,
         upsert: bool,
-    ) -> futures::future::BoxFuture<'a, ()> {
+    ) -> futures::future::BoxFuture<'a, Result<()>> {
         Box::pin(async move {
             let w = if upsert {
                 crate::Write::Upsert(rows)
@@ -341,7 +342,10 @@ impl fg_system::SystemSink for SystemLog {
                 crate::Write::Append(rows)
             };
             let done = self.log.submit(table, vec![w], When::Tick).await;
-            self.pending.lock().unwrap().push(done);
+            let mut pending = self.pending.lock().unwrap();
+            crate::commit::settled(&mut pending)?;
+            pending.push(done);
+            Ok(())
         })
     }
 

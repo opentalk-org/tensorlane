@@ -294,7 +294,7 @@ async fn settle(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Re
 }
 
 /// Drop the queued log commits that have their Lance version; the first error of one.
-fn settled(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Result<()> {
+pub(crate) fn settled(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Result<()> {
     let mut failed = None;
     pending.retain_mut(|rx| match rx.try_recv() {
         Ok(r) => {
