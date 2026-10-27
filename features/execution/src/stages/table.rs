@@ -409,13 +409,14 @@ impl TableStage {
         mut batch: RecordBatch,
         rows: &'a [u32],
         lazy: &'a mut Lazy,
+        computing: &'a mut Duration,
     ) -> futures::future::BoxFuture<'a, Result<RecordBatch>> {
         Box::pin(async move {
             for a in &c.args {
                 if let ArgValue::Column { column, .. } = &a.value
                     && let Some(l) = self.columns.iter().find(|o| &o.name == column && o.lazy)
                 {
-                    batch = self.fill(ctx, l, batch, rows, lazy).await?;
+                    batch = self.fill(ctx, l, batch, rows, lazy, computing).await?;
                 }
             }
             Ok(batch)
@@ -430,6 +431,7 @@ impl TableStage {
         batch: RecordBatch,
         rows: &[u32],
         lazy: &mut Lazy,
+        computing: &mut Duration,
     ) -> Result<RecordBatch> {
         let need: Vec<u32> = {
             let st = &lazy[&l.name];
@@ -441,7 +443,9 @@ impl TableStage {
         if need.is_empty() {
             return Ok(batch);
         }
-        let batch = self.fill_args(ctx, l, batch, &need, lazy).await?;
+        let batch = self
+            .fill_args(ctx, l, batch, &need, lazy, computing)
+            .await?;
         let mut run = Vec::with_capacity(need.len());
         for i in need {
             if lazy_args_failed(&self.columns, l, lazy, i as usize) {
@@ -454,15 +458,9 @@ impl TableStage {
             return Ok(batch);
         }
         let mut skip = vec![false; run.len()];
-        let (sub, _) = Box::pin(self.compute(
-            ctx,
-            l,
-            take_rows(&batch, &run)?,
-            &mut skip,
-            None,
-            &mut Duration::default(),
-        ))
-        .await?;
+        let (sub, _) =
+            Box::pin(self.compute(ctx, l, take_rows(&batch, &run)?, &mut skip, None, computing))
+                .await?;
         let (sub, handles) = fg_protocol::split_handles(&sub);
         for (h, producer) in handles {
             ctx.workers.discard(&producer, h).await;
@@ -614,8 +612,8 @@ impl TableStage {
     /// Run batches `inflight` at a time; they finish out of order. Per-row readers take each
     /// as it finishes; ordered readers get them back in input order through the reorder
     /// buffer. A delete waits for the batches before it, so an updated row's delete never
-    /// overtakes its new version. Batches are cut into chunks that take about `CHUNK_TIME`
-    /// through all the columns, so the rows of slow ops reach the next column and the
+    /// overtakes its new version. Batches are cut into chunks that the columns compute in
+    /// about `CHUNK_TIME`, so the rows of slow ops reach the next column and the
     /// readers as they finish, not a whole batch later.
     async fn drive(
         self: &Arc<Self>,
@@ -653,10 +651,10 @@ impl TableStage {
                     let (this, ctx) = (self.clone(), ctx.clone());
                     let chunk = chunk.clone();
                     tokio::spawn(async move {
-                        let (rows, started) = (msg.batch.num_rows(), Instant::now());
-                        let mut fetching = Duration::ZERO;
-                        let r = this.process(&ctx, msg, &mut fetching).await;
-                        chunk.finished(rows, started.elapsed().saturating_sub(fetching));
+                        let rows = msg.batch.num_rows();
+                        let mut computing = Duration::ZERO;
+                        let r = this.process(&ctx, msg, &mut computing).await;
+                        chunk.finished(rows, computing);
                         slot.finish(seq, r).await;
                     });
                 }
@@ -861,13 +859,12 @@ impl TableStage {
         Ok(out)
     }
 
-    /// Compute the columns of a batch; `fetching` grows by the time spent fetching the blobs
-    /// the workers read.
+    /// Compute the columns of a batch; `computing` grows by the time its workers computed.
     async fn process(
         &self,
         ctx: &Arc<Ctx>,
         msg: Msg,
-        fetching: &mut Duration,
+        computing: &mut Duration,
     ) -> Result<Option<Msg>> {
         if msg.kind.is_deleted() {
             return Ok(Some(msg));
@@ -902,7 +899,7 @@ impl TableStage {
                 continue;
             }
             let (b, computed) = self
-                .compute(ctx, c, batch, &mut skip, Some(&mut lazy), fetching)
+                .compute(ctx, c, batch, &mut skip, Some(&mut lazy), computing)
                 .await?;
             batch = b;
             fresh |= computed;
@@ -992,7 +989,7 @@ impl TableStage {
         batch: RecordBatch,
         failed: &mut [bool],
         lazy: Option<&mut Lazy>,
-        fetching: &mut Duration,
+        computing: &mut Duration,
     ) -> Result<(RecordBatch, bool)> {
         let n = batch.num_rows();
         let arrays = self.key_arrays(c, &batch)?;
@@ -1066,7 +1063,9 @@ impl TableStage {
             .collect();
         let batch = match lazy {
             Some(lazy) if !misses.is_empty() => {
-                let batch = self.fill_args(ctx, c, batch, &misses, lazy).await?;
+                let batch = self
+                    .fill_args(ctx, c, batch, &misses, lazy, computing)
+                    .await?;
                 for i in &misses {
                     if lazy_args_failed(&self.columns, c, lazy, *i as usize) {
                         failed[*i as usize] = true;
@@ -1133,7 +1132,6 @@ impl TableStage {
                         .await?
                 }
                 None => {
-                    let fetch = Instant::now();
                     let mut blobs = Vec::new();
                     fg_store::batch_blobs(&req_input, &mut blobs);
                     if !blobs.is_empty() {
@@ -1143,7 +1141,6 @@ impl TableStage {
                             tracing::debug!("fetching blobs ahead of {}: {e}", c.op.name);
                         }
                     }
-                    *fetching += fetch.elapsed();
                     super::misses::call(
                         ctx,
                         c,
@@ -1164,6 +1161,7 @@ impl TableStage {
             };
             let miss_ids: Vec<Option<String>> =
                 misses.iter().map(|i| ids[*i as usize].clone()).collect();
+            *computing += resp.compute;
             report_errors(ctx, &c.op.name, Some(&call_id), &miss_ids, &resp.errors);
             let mut bad = vec![false; misses.len()];
             for e in &resp.errors {
@@ -1468,7 +1466,7 @@ fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBa
     arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
 }
 
-/// How long a chunk of a stage batch should take through the table's columns.
+/// How long the workers should compute a chunk of a stage batch, over the table's columns.
 const CHUNK_TIME: Duration = Duration::from_millis(100);
 
 type Done = (u64, Result<Option<Msg>>, tokio::sync::OwnedSemaphorePermit);
@@ -1520,8 +1518,9 @@ impl Slot {
     }
 }
 
-/// The rows per chunk: starts at the smallest, at most doubles after each chunk that
-/// finished within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one.
+/// The rows per chunk: starts at the smallest, at most doubles after each chunk computed
+/// within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one. Only compute
+/// counts: a probe, blob fetch or commit takes its round trips whatever the chunk's size.
 struct ChunkRows {
     rows: AtomicUsize,
     min: usize,

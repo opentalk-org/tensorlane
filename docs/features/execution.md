@@ -31,11 +31,14 @@ edges (`edge.rs`):
   readers get them back in input order through the reorder buffer (`reorder.rs`). A
   finished batch keeps its slot until the readers take it, so a slow reader stops the
   stage after 4 batches.
-  - **Chunks.** Each batch is cut into chunks that take about 100 ms through all the
-    columns (`ChunkRows`): 1 row at first, at most doubling after each faster chunk,
-    shrinking to fit after a slower one. A column 10 ms per row gets chunks of about 10
-    rows, so the next column and the readers start on the first rows while later ones still
-    compute; cheap columns grow to whole batches. Chunks are never smaller than the largest
+  - **Chunks.** Each batch is cut into chunks that the workers of all the columns compute
+    in about 100 ms (`ChunkRows`): 1 row at first, at most doubling after each faster chunk,
+    shrinking to fit after a slower one. Only compute counts (`RowsResponse::compute`, not
+    the wait for a free process): an op cache probe, a blob fetch or a commit takes its
+    round trips whatever a chunk's size, so a high-latency store does not shrink chunks.
+    A column 10 ms per row gets chunks of about 10 rows, so the next column and the readers
+    start on the first rows while later ones still compute; cheap columns grow to whole
+    batches. Chunks are never smaller than the largest
     `batch=` `max_items`, so dynamic batches fill. A table with a `timeout=` column runs
     chunks of that smallest size (1 row unless a column has `batch=` or `concurrency` above
     1): a row that hangs holds up no other row while another process of the worker is free
@@ -44,9 +47,7 @@ edges (`edge.rs`):
     blobs they read into its disk cache (`BlobStore::fetch_many`): one lookup for the
     chunk, then ranged reads, 64 in flight per process. Neighbors in one pack share a read
     of at most 8 MB while the bytes read between them are at most half of its blob bytes.
-    The worker then opens local files.
-    A chunk's time leaves this fetch out, so a high-latency store does not shrink chunks;
-    the other chunks in flight fetch meanwhile.
+    The worker then opens local files, while the other chunks in flight fetch.
   - **Slow ops.** A chunk whose column computed longer than `commit_interval` commits as
     soon as it finishes (cells, then cache entries), so a crash repeats only the rows in
     flight. The chunk goes on without waiting for that commit.
