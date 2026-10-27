@@ -108,13 +108,19 @@ class Proc:
             self.lines.append(line.rstrip("\n"))
 
     def line(self, prefix, timeout=60.0):
+        return self._first(lambda ln: ln.startswith(prefix), timeout, repr(prefix))
+
+    def line_containing(self, text, timeout=60.0):
+        return self._first(lambda ln: text in ln, timeout, repr(text))
+
+    def _first(self, match, timeout, what):
         def found():
-            hit = next((ln for ln in self.lines if ln.startswith(prefix)), None)
+            hit = next((ln for ln in self.lines if match(ln)), None)
             if hit is None and self.p.poll() is not None:
                 raise RuntimeError(f"{self.p.args} exited:\n" + "\n".join(self.lines[-30:]))
             return hit
 
-        return wait_for(found, timeout, f"{prefix!r} from {self.p.args}")
+        return wait_for(found, timeout, f"{what} from {self.p.args}")
 
     def kill(self):
         if self.p.poll() is None:
