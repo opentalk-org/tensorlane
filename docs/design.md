@@ -970,9 +970,9 @@ changes only how v1 is laid out across machines, never what a user sees.
     exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
     calls; the wait for a free process and the fetch of its blobs do not count) commit each row as it finishes, without waiting for the commit, so a crash repeats at most the rows in flight.
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
-  pinned recipe, then the op cache. The batch's cell keys go in `IN (...)` lists of 2048
-  to a scan of `cache:<op>` through its scalar key index, and the entries found go into a
-  hash map for that batch only. Memory follows the batch, not the cache. A job probes the
+  pinned recipe, then the op cache. The batch's cell keys go in one search of the scalar
+  key index of `cache:<op>` (entries the index does not cover yet are scanned with `IN
+  (...)` lists of 2048), and the entries found go into a hash map for that batch only. Memory follows the batch, not the cache. A job probes the
   version of `cache:<op>` that was latest when it was planned, tagged with its id.
 - **`by=` routing.** Keys hash to 4096 fixed buckets: bucket = `u64_le(h[0..8]) mod 4096`,
   where `h = BLAKE3.keyed_hash(BLAKE3("fg-cell" ‖ 32 zero bytes), v)` and `v` is the key's

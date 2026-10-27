@@ -365,7 +365,8 @@ Rust serving the per-row op `double`.
 - A node writes a commit log, or replies to a peer's batch, only after it has written the
   waiting blobs as one fragment of `store/blobs.lance` (`BlobStore::settle`): a commit is
   never durable before the blobs it names (design §7). The coordinator settles before a
-  literal table write and before planning a job (its code bundle); test mode settles
+  literal table write, and while it plans a job (its code bundle), before the job's plan
+  goes to any node; a job whose bundle fails to settle ends failed. Test mode settles
   before each commit.
 - A blob whose hash `blobs.lance` already holds is not written again. Two nodes settling
   the same new hash at the same moment can each write it: the lookup and the append are

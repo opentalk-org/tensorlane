@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -525,6 +526,22 @@ def test_cancel(p):
     j.cancel()
     gate.set()
     assert j.wait(30).status == "cancelled"
+
+
+@pytest.mark.in_process("breaks the store of a test-mode project")
+def test_a_job_whose_code_cannot_be_stored_is_not_left_running(tmp_path):
+    store = tmp_path / "store"
+    p = fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(store))
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    # A file where the blob store goes: the job's code bundle cannot be stored.
+    shutil.rmtree(store / "blobs.lance", ignore_errors=True)
+    (store / "blobs.lance").write_text("in the way")
+    with pytest.raises(Exception, match="blobs.lance"):
+        p.run(t.y)
+    assert rows(p, "SELECT id FROM fg.jobs WHERE status IN ('queued', 'running')") == []
+    [err] = rows(p, "SELECT message FROM fg.errors")
+    assert "storing the job's code" in err["message"]
 
 
 @pytest.mark.in_process("blocks the op on a threading.Event of this process")
