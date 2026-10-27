@@ -698,7 +698,9 @@ def test_calls_errors_and_logs_show_while_nothing_commits(p, tmp_path):
     gate.write_text("")
     t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
     t["y"] = fg.op(loud_failure, retries=1)(t.x)
-    t["z"] = fg.op(gated)(t.x, gate=str(gate))
+    held_op = fg.op(gated)
+    p.worker("held", ops=[held_op])  # a process of its own, so loud_failure always gets one
+    t["z"] = held_op(t.x, gate=str(gate))
     with open(gate) as held:
         fcntl.flock(held, fcntl.LOCK_EX)
         j = p.run(t.y, t.z)
