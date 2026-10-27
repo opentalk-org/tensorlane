@@ -1084,7 +1084,8 @@ sometimes running beside them. The last column counts requests at RTT 0.
   MB each. That makes one-`_id` queries 9 requests → 3: the LIST and two index or data
   GETs.
 - Runs of both builds sometimes stall 30 s: a request to moto hangs until the client's
-  timeout, then retries. The medians of D at RTT 20 and 100 before include such stalls. E at
+  timeout, then retries. waitress served at most 100 open connections; the script sets
+  1000 since the blob range reads below, and their runs did not stall. The medians of D at RTT 20 and 100 before include such stalls. E at
   RTT 50 and 100 is a rerun of 3 runs per build, because 2 of the 3 first after-runs
   stalled; a 1M-row yield job ran beside the first half of the rerun.
 - Plot: `latency_after.png` was drawn from these CSVs and is not committed.
@@ -1127,10 +1128,48 @@ benches running beside most runs):
 - E: RTT 50 runs of 6.0, 26.6 and 121.5 s (before: 7.7, 7.5, 11.2); RTT 100 9.7, 107 and
   9.8 s (before: 12.1 to 16.3). 126 → 121 requests. The long runs are moto stalls (above).
   More uploads in flight hit them more often.
-- H: RTT 50 4.24 → 3.43 s. Its `.blob` GETs went from 99 to 198 per run for 200 blobs.
-  Not explained.
+- H: RTT 50 26 → 58 blobs/s. The before runs read 100 blobs (`H=100`, as in the command
+  above), the after runs 200 (the script's default): 99 and 198 `.blob` GETs are one GET
+  per blob in both.
 - G one `_id`: unchanged, 3 requests in a row (the LIST, then the two fragments one after
   another).
+
+## Blob range reads
+
+`store_latency.py RTT EH 3 OUT.csv` (H=200, test mode, debug build, load 1–3), RTT 50 and
+100 ms. Before is `3160611`, after is this section's commit: `fetch_many` reads blobs that
+lie near each other in one pack with one GET while the bytes it reads between them are at
+most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 200 blobs of
+64 KB (13.1 MB) with a cold disk cache. Medians of 6 runs per build for H, H_alt and H_seq,
+3 for the `64` ones. MB counts every byte the store sent in the run, lookups included.
+
+| Workload | RTT | blobs/s | `.blob` GETs | requests | MB |
+| --- | --- | --- | --- | --- | --- |
+| H shuffled, 1 per batch | 50 | 58.3 → 58.4 | 198 → 194 | 322 → 319 | 15.4 → 15.7 |
+| H_alt every other | 50 | 69.2 → 70.5 | 107 (84–112) → 105 | 215 → 212 | 20.9 → 21.0 |
+| H_seq in order | 50 | 15.2 → 15.2 | 200 → 200 | 1 547 → 1 542 | 34.1 → 34.9 |
+| H_alt64 every other, batches of 64 | 50 | 70.7 → 82.2 | 140 → 99 | 199 → 156 | 17.5 → 20.2 |
+| H_seq64 in order, batches of 64 | 50 | 75.4 → 94.6 | 105 → 4 | 171 → 59 | 15.8 → 13.6 |
+| H | 100 | 30.7 → 30.3 | 199 → 194 | 326 → 320 | 15.5 → 15.7 |
+| H_alt | 100 | 35.9 → 37.7 | 112 (98–128) → 105 | 223 → 214 | 20.6 → 21.0 |
+| H_seq | 100 | 7.9 → 7.8 | 200 → 200 | 1 669 → 1 667 | 35.0 → 34.9 |
+| H_alt64 | 100 | 37.8 → 40.8 | 146 → 99 | 215 → 156 | 17.2 → 20.2 |
+| H_seq64 | 100 | 41.0 → 48.5 | 104 → 4 | 170 → 59 | 15.8 → 13.6 |
+
+- A merge happens only among the blobs of one fetch, which is one chunk of a table's rows.
+  H_seq runs chunks of 1 row at RTT 50 and 100 (one `.blob` GET at a time in its log), so
+  nothing merges. Without the fetch, a chunk still takes longer than the 100 ms chunk
+  time (its log shows cache table reads and commits between the GETs), so chunks never
+  grow. H's chunks grow: its largest burst is 94–176 GETs. Not investigated further.
+- Before, Lance merged reads of one `.blob` file that were in flight together and at most
+  its block size (64 KB on S3) apart, with no bound on the bytes between them: 82–146 GETs
+  for 200 blobs, varying from run to run. After, the plan is fixed by the blobs' places in
+  the pack: every other 64 KB blob is read in pairs (100 GETs: three in one GET would read
+  two 64 KB gaps for three blobs, over half), and runs of neighbors in one GET of up to 8 MB.
+- H_alt64 reads 2.7 MB more than before, and about 6.5 MB more than it wants: the bound
+  allows half of 13.1 MB.
+- Wall time follows the GETs only when a chunk waits for them: with 64 GETs in flight, H
+  and H_alt barely change.
 
 ## Compaction during a job
 
