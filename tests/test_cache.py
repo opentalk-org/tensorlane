@@ -709,6 +709,66 @@ def test_a_rerun_of_a_column_on_children_writes_nothing(p):
     assert progress(job)["plus_one"]["cached"] == 100
 
 
+def kids_of(x: int) -> Iterator[dict]:
+    for i in range(x % 4):
+        yield {"k": x * 10 + i}
+
+
+def test_an_unchanged_1_to_n_rerun_finds_its_children_in_the_output_table(p):
+    import lance
+
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(40)])
+    kids = p.table("kids", fg.op(kids_of, name="kids_of", key=None)(t.x))
+    assert p.run(kids).wait().status == "succeeded"
+    want = rows(p, "SELECT _id, _parent, k FROM kids ORDER BY _pos")
+    lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "cache" / "kids_of.lance")).delete("true")
+    job = p.run(kids).wait()
+    assert job.status == "succeeded", job._error
+    # Parents without children leave no rows to find: only they run again.
+    assert (progress(job)["kids_of"]["done"], progress(job)["kids_of"]["cached"]) == (10, 30)
+    assert rows(p, "SELECT _id, _parent, k FROM kids ORDER BY _pos") == want
+
+
+def test_1_to_n_reruns_after_changed_parents_keep_every_child_once(p):
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(40)])
+    kids = p.table("kids", fg.op(kids_of, name="kids_of", key=None)(t.x))
+    kids["k2"] = fg.op(lambda k: k * 2, name="twice")(kids.k)
+    assert p.run(kids, kids.k2).wait().status == "succeeded"
+    # Changed parents get their children rewritten at the end of the table; parents gone and
+    # new ones change which children exist.
+    for row_id, x in (("r5", 105), ("r21", 122), ("r30", 132)):
+        t.update(row_id, x=x)
+    t.delete("r9")
+    t.delete("r10")
+    t.append([{"id": "r40", "x": 43}])
+    xs = {f"r{i}": i for i in range(41) if i not in (9, 10)} | {"r5": 105, "r21": 122, "r30": 132, "r40": 43}
+    want = sorted((f"{r}:{i}", r, x * 10 + i, (x * 10 + i) * 2) for r, x in xs.items() for i in range(x % 4))
+    sql = "SELECT _id, _parent, k, k2 FROM kids"
+    for done, cached in ((4, 35), (0, 39)):
+        job = p.run(kids, kids.k2).wait()
+        assert job.status == "succeeded", job._error
+        assert (progress(job)["kids_of"]["done"], progress(job)["kids_of"]["cached"]) == (done, cached)
+        assert sorted(tuple(r.values()) for r in rows(p, sql)) == want
+
+
+def test_a_refreshed_1_to_n_parent_keeps_only_its_new_children(p, tmp_path):
+    flag = tmp_path / "fewer"
+
+    def some(x: int) -> Iterator[dict]:
+        for i in range(1 if flag.exists() else 3):
+            yield {"k": x * 10 + i}
+
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(4)])
+    op = fg.op(some, name="some", key=None)
+    kids = p.table("kids", op(t.x))
+    assert p.run(kids).wait().status == "succeeded"
+    flag.touch()
+    assert p.run(kids, refresh=[op]).wait().status == "succeeded"
+    for _ in range(2):
+        assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM kids")) == [f"r{i}:0" for i in range(4)]
+        assert p.run(kids).wait().status == "succeeded"
+
+
 def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
     # A store=False column read by a 1→N op is computed on every run; its values are the same, so the
     # children made from it and a join view over them are hits on an unchanged rerun.

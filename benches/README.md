@@ -865,16 +865,21 @@ Time of the first run (write; one sample each), then medians of 5 runs, ms, befo
 - Reads and writes take the same time within the spread of one build: two more runs of
   the 1→N class after the change gave point reads of 4.6 and 1.7 ms and scans of 9.4 and
   9.1 ms.
-- The 1→N unchanged rerun (200k children of 50k parents, debug, timed inside the stage)
-  costs about 20 ms per batch of 1 024 parents, 49 batches in a row: 4–6 ms to search the
-  op cache's key index for the parents' keys, 7–13 ms to find the 4 096 children in the
-  output table by `_id`, and 5 ms for the rest. The cost grows with the keys, not the calls:
-  15 batches joined into one call took 45–73 ms to search 15 360 keys. The 1→1 rerun finds
-  its cells by a merge of the table's own stored keys (44 ms for 200k rows) and searches no
-  index. Searching both indexes directly and taking each match once (instead of a
-  DataFusion `IN` filter, and a second take of `_id`) gave 1 091 → 962 ms wall and
-  1 053 → 925 ms CPU (medians of 3 alternating rounds of 5 reruns, load 2.8–5.9), within
-  the spread of the rounds (876–1 312 ms).
+- The 1→N unchanged rerun (200k children of 50k parents, debug) reads the output table
+  beside the parents and finds each parent's children in place (design §7), without an
+  index search. `benches/storage.py 200000`, medians of 3 alternating rounds of 5 reruns,
+  load 1.3–2.1, commit `3999e90` → the in-place probe: 847 → 166 ms (rounds 822–863 →
+  165–182). The 1→1 int rerun in the same rounds took 55–82 ms.
+  - Inside the stage, per batch of 1 024 parents: about 1.5 ms to read and check the
+    children (the scan of the 200k rows is 17–19 ms of the run), 0.3 ms for the cell keys
+    and 0.2 ms to put the children in parent order. The orphan check at the stage's start
+    takes 22 ms.
+  - Before, each batch searched the op cache's key index for the parents' keys (4–6 ms) and
+    found the 4 096 children in the output table by `_id` (7–13 ms). Parents whose children
+    are not in place (recomputed since, or without children) still take that search.
+  - Batches of parents reach the stage in the order they finished, and the first run wrote
+    their children in that order: the 200k-row table above had 8 places where position
+    order breaks, all at batch boundaries. The stage reads up to 4 batches ahead and keeps 8.
 
 ## Allocator and memory at volume
 

@@ -2,11 +2,13 @@
 //! parent position ++ index`). The cache entry of a parent is its children, keyed by the
 //! parent's cell key.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 
-use arrow::array::{AsArray, RecordBatch, UInt32Array};
+use arrow::array::{Array, AsArray, FixedSizeBinaryArray, RecordBatch, StringArray, UInt32Array};
+use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat_batches;
+use arrow::datatypes::Int64Type;
 use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
 use fg_core::{Error, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
@@ -14,7 +16,8 @@ use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
 use fg_system::CallEvent;
 use fg_tables::{KEY_COLUMN, key_array, key_at};
-use futures::TryStreamExt;
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
 use super::{
@@ -118,6 +121,10 @@ impl ExpandStage {
             self.delete_orphans(&ctx).await?;
             ctx.sink(&self.table).flush().await?;
         }
+        let mut in_place = match self.had_rows && !ctx.refresh(&self.op.name) {
+            true => InPlace::open(&ctx, &self.table, out.is_some()).await?,
+            false => None,
+        };
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
@@ -129,7 +136,7 @@ impl ExpandStage {
                 }
                 continue;
             }
-            if let Some(children) = self.process(&ctx, msg).await?
+            if let Some(children) = self.process(&ctx, msg, in_place.as_mut()).await?
                 && let Some(o) = &out
             {
                 o.send(children).await?;
@@ -224,7 +231,12 @@ impl ExpandStage {
         Ok(())
     }
 
-    async fn process(&self, ctx: &Arc<Ctx>, msg: Msg) -> Result<Option<Msg>> {
+    async fn process(
+        &self,
+        ctx: &Arc<Ctx>,
+        msg: Msg,
+        in_place: Option<&mut InPlace>,
+    ) -> Result<Option<Msg>> {
         let batch = msg.batch;
         let n = batch.num_rows();
         let (arrays, input) =
@@ -240,11 +252,22 @@ impl ExpandStage {
         let pids = strings(&batch, "_id");
         let pos = positions(&batch);
 
-        // Probe the cache: a parent's entries are its children (or one marker row if none).
+        // Probe 1: the parent's children in the output table, in place under its key.
+        let found = match in_place {
+            Some(s) => s.blocks(&pos, &pids, &keys).await?,
+            None => Found {
+                runs: Vec::new(),
+                rows: vec![None; n],
+            },
+        };
+        let rest: Vec<usize> = (0..n).filter(|i| found.rows[*i].is_none()).collect();
+
+        // Probe 2: the op cache: a parent's entries are its children (or one marker row if none).
         let mut from_cache: HashMap<StoredKey, Vec<usize>> = HashMap::new();
         let mut cached: Option<RecordBatch> = None;
-        if !ctx.refresh(&self.op.name) {
-            let found = ctx.op_cache(&self.op.name).await?.lookup(&keys).await?;
+        if !ctx.refresh(&self.op.name) && !rest.is_empty() {
+            let want: Vec<Key> = rest.iter().map(|i| keys[*i]).collect();
+            let found = ctx.op_cache(&self.op.name).await?.lookup(&want).await?;
             if !found.is_empty() {
                 let cb = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
                 let idx = u32s(&cb, INDEX);
@@ -271,8 +294,10 @@ impl ExpandStage {
                 cached = Some(cb);
             }
         }
-        let misses: Vec<u32> = (0..n as u32)
-            .filter(|i| !from_cache.contains_key(&keys[*i as usize].stored()))
+        let misses: Vec<u32> = rest
+            .iter()
+            .filter(|i| !from_cache.contains_key(&keys[**i].stored()))
+            .map(|i| *i as u32)
             .collect();
         if misses.len() < n {
             let children: usize = keys
@@ -400,7 +425,7 @@ impl ExpandStage {
         let mut owner_of = Vec::new();
         let mut fresh_parents = Vec::new();
         for i in 0..n {
-            if failed[i] {
+            if failed[i] || found.rows[i].is_some() {
                 continue;
             }
             let picks: Vec<(usize, usize)> = match from_cache.get(&keys[i].stored()) {
@@ -478,13 +503,24 @@ impl ExpandStage {
         }
 
         // Write children to the output table unless it already holds them under these keys.
-        let mut wrote = false;
-        if let Some(ch) = &children.clone() {
+        // A parent's children are written together, after its old ones are deleted, so they
+        // stay one block under one key: what probe 1 finds.
+        let mut rewrite = vec![false; n];
+        for i in fresh_parents
+            .iter()
+            .copied()
+            .chain((0..n).filter(|i| failed[*i]))
+        {
+            rewrite[i] = true;
+        }
+        let mut need: Vec<u32> = Vec::new();
+        let mut kept: Option<(RecordBatch, Vec<Option<usize>>)> = None;
+        if let Some(ch) = &children {
             let (present, stored) = self.present(ctx, ch).await?;
             let ids = strings(ch, "_id");
             let ks = ch.column_by_name(KEY_COLUMN).unwrap();
             // For each child, the stored row holding it under the same key.
-            let same: Vec<Option<usize>> = (0..ch.num_rows())
+            let mut same: Vec<Option<usize>> = (0..ch.num_rows())
                 .map(|j| {
                     present
                         .get(ids[j].as_deref().unwrap_or(""))
@@ -492,44 +528,49 @@ impl ExpandStage {
                         .map(|(_, r)| *r)
                 })
                 .collect();
-            let need: Vec<u32> = (0..ch.num_rows() as u32)
+            for (j, s) in same.iter().enumerate() {
+                if s.is_none() {
+                    rewrite[owner_of[j]] = true;
+                }
+            }
+            for (j, s) in same.iter_mut().enumerate() {
+                if rewrite[owner_of[j]] {
+                    *s = None;
+                }
+            }
+            need = (0..ch.num_rows() as u32)
                 .filter(|j| same[*j as usize].is_none())
                 .collect();
-            if !need.is_empty() {
-                ctx.sink(&self.table)
-                    .write(Write::Upsert(take_rows(ch, &need)?))
-                    .await?;
-                wrote = true;
-            }
             if let Some(stored) = stored
                 && same.iter().any(Option::is_some)
             {
-                children = Some(with_stored_cells(ch, &stored, &same)?);
+                kept = Some((stored, same));
             }
         }
-        let rewrite: Vec<usize> = fresh_parents
-            .iter()
-            .copied()
-            .chain((0..n).filter(|i| failed[*i]))
-            .collect();
-        if !rewrite.is_empty() && self.had_rows {
-            let pred = rewrite
-                .iter()
-                .map(|i| {
-                    let p = quote(pids[*i].as_deref().unwrap_or(""));
-                    if failed[*i] {
-                        format!("_parent = {p}")
-                    } else {
-                        format!(
-                            "(_parent = {p} AND {KEY_COLUMN} <> X'{}')",
-                            keys[*i].stored().to_hex()
-                        )
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" OR ");
-            ctx.sink(&self.table).write(Write::Delete(pred)).await?;
+        if self.had_rows {
+            let gone: Vec<String> = (0..n)
+                .filter(|i| rewrite[*i])
+                .map(|i| quote(pids[i].as_deref().unwrap_or("")))
+                .collect();
+            for chunk in gone.chunks(1000) {
+                ctx.sink(&self.table)
+                    .write(Write::Delete(format!("_parent IN ({})", chunk.join(","))))
+                    .await?;
+            }
         }
+        let mut wrote = false;
+        if let Some(ch) = &children
+            && !need.is_empty()
+        {
+            ctx.sink(&self.table)
+                .write(Write::Upsert(take_rows(ch, &need)?))
+                .await?;
+            wrote = true;
+        }
+        if let (Some(ch), Some((stored, same))) = (&children, kept) {
+            children = Some(with_stored_cells(ch, &stored, &same)?);
+        }
+        let children = in_order(children, &owner_of, found)?;
         ctx.control.progress(
             &ctx.job_id,
             &self.op.name,
@@ -614,4 +655,513 @@ fn with_stored_cells(
     }
     RecordBatch::try_new(Arc::new(arrow::datatypes::Schema::new(fields)), columns)
         .map_err(Error::storage)
+}
+
+/// The output table as the job found it, read beside the parents (design §7). A parent's
+/// children are one block at the parent's position, written together under its cell key: a
+/// parent whose block is there under that key is a hit without the op cache. Batches of
+/// parents reach the stage, and their blocks the table, in the order the batches finished:
+/// blocks of other batches wait in `pending` (read ahead up to [`AHEAD`] batches for one
+/// batch, kept up to [`KEEP`], the oldest dropped first). Parents whose block is outside that
+/// window, parents without children and parents recomputed since take the op cache.
+struct InPlace {
+    scan: BoxStream<'static, Result<RecordBatch>>,
+    cur: Option<Scanned>,
+    pending: BTreeMap<Vec<i64>, Block>,
+    arrived: VecDeque<Vec<i64>>,
+    /// A reader downstream gets the children: keep their rows.
+    rows: bool,
+    batch_rows: usize,
+    batches: u64,
+}
+
+const AHEAD: usize = 4;
+const KEEP: usize = 8;
+
+struct Block {
+    parent: Option<String>,
+    key: Option<StoredKey>,
+    /// One block, indexes 0, 1, … in order, under one parent and key.
+    whole: bool,
+    len: usize,
+    parts: Vec<RecordBatch>,
+}
+
+struct Scanned {
+    batch: RecordBatch,
+    /// `_pos`: row `r` is `values[offsets[r]..offsets[r + 1]]`.
+    offsets: OffsetBuffer<i32>,
+    values: ScalarBuffer<i64>,
+    parent: StringArray,
+    key: FixedSizeBinaryArray,
+    at: usize,
+    seq: u64,
+}
+
+/// The block at the scan's current row, for one parent.
+enum Here {
+    /// Its block, rows `at..end` of the current batch.
+    Hit(usize),
+    /// A block at its position, but not its children under its key.
+    Stale(usize),
+    /// The block of an earlier position: one of a batch of parents still to come.
+    Earlier,
+    /// A block at its position that goes on in the next batch.
+    Crosses,
+    /// The block of a later position: the parent has none here.
+    Later,
+}
+
+/// The children found in place: `runs` in parent order, and per parent their count.
+struct Found {
+    runs: Vec<RecordBatch>,
+    rows: Vec<Option<usize>>,
+}
+
+impl InPlace {
+    async fn open(ctx: &Ctx, table: &str, rows: bool) -> Result<Option<InPlace>> {
+        let Some(ds) = ctx.tables.latest(table).await? else {
+            return Ok(None);
+        };
+        if ds.schema().field(KEY_COLUMN).is_none() || ds.schema().field("_parent").is_none() {
+            return Ok(None);
+        }
+        let columns = ["_pos", "_parent", KEY_COLUMN].map(String::from);
+        let columns = (!rows).then_some(&columns[..]);
+        let batch_rows = ctx.config.batch_rows;
+        let scan = ctx
+            .tables
+            .scan_stream(&ds, columns, None, batch_rows)
+            .await?
+            .map(|b| b.map_err(Error::storage))
+            .boxed();
+        Ok(Some(InPlace::new(scan, rows, batch_rows)))
+    }
+
+    fn new(scan: BoxStream<'static, Result<RecordBatch>>, rows: bool, batch_rows: usize) -> Self {
+        InPlace {
+            scan,
+            cur: None,
+            pending: BTreeMap::new(),
+            arrived: VecDeque::new(),
+            rows,
+            batch_rows,
+            batches: 0,
+        }
+    }
+
+    async fn blocks(
+        &mut self,
+        pos: &[Vec<u64>],
+        ids: &[Option<String>],
+        keys: &[Key],
+    ) -> Result<Found> {
+        let mut found = Found {
+            runs: Vec::new(),
+            rows: vec![None; pos.len()],
+        };
+        let pos: Vec<Vec<i64>> = pos
+            .iter()
+            .map(|p| p.iter().map(|v| *v as i64).collect())
+            .collect();
+        let (Some(lo), Some(hi)) = (pos.iter().min(), pos.iter().max()) else {
+            return Ok(found);
+        };
+        // Read ahead to this batch's blocks, unless they are at the scan or read already.
+        let mut ahead = AHEAD * self.batch_rows.max(pos.len());
+        while ahead > 0 && self.pending.range(lo.clone()..=hi.clone()).next().is_none() {
+            let Some(c) = self.current().await? else {
+                break;
+            };
+            let at = c.prefix(c.at);
+            if at >= &lo[..] && at <= &hi[..] {
+                break;
+            }
+            let Some((at, block)) = self.read().await? else {
+                break;
+            };
+            self.keep(at, block);
+            ahead -= 1;
+        }
+        let keep = self.rows;
+        let mut last: Option<(u64, usize, usize)> = None;
+        for i in 0..pos.len() {
+            let (Some(id), key) = (ids[i].as_deref(), keys[i].stored()) else {
+                continue;
+            };
+            if !self.pending.is_empty()
+                && let Some(b) = self.pending.remove(&pos[i])
+            {
+                if b.whole && b.parent.as_deref() == Some(id) && b.key == Some(key) {
+                    found.rows[i] = Some(b.len);
+                    found.runs.extend(b.parts);
+                    last = None;
+                }
+                continue;
+            }
+            loop {
+                let Some(c) = self.current().await? else {
+                    break;
+                };
+                match c.here(&pos[i], id, key) {
+                    Here::Hit(end) => {
+                        found.rows[i] = Some(end - c.at);
+                        if keep {
+                            last = match last {
+                                Some((seq, start, e)) if seq == c.seq && e == c.at => {
+                                    found.runs.pop();
+                                    Some((seq, start, end))
+                                }
+                                _ => Some((c.seq, c.at, end)),
+                            };
+                            let (_, start, end) = last.expect("a run");
+                            found.runs.push(c.batch.slice(start, end - start));
+                        }
+                        c.at = end;
+                        break;
+                    }
+                    Here::Stale(end) => {
+                        c.at = end;
+                        break;
+                    }
+                    Here::Later => break,
+                    Here::Earlier if ahead == 0 => break,
+                    Here::Earlier | Here::Crosses => {
+                        ahead = ahead.saturating_sub(1);
+                        let Some((at, b)) = self.read().await? else {
+                            break;
+                        };
+                        if at != pos[i] {
+                            self.keep(at, b);
+                            continue;
+                        }
+                        if b.whole && b.parent.as_deref() == Some(id) && b.key == Some(key) {
+                            found.rows[i] = Some(b.len);
+                            found.runs.extend(b.parts);
+                            last = None;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    fn keep(&mut self, at: Vec<i64>, block: Block) {
+        while self.arrived.len() >= KEEP * self.batch_rows {
+            if let Some(old) = self.arrived.pop_front() {
+                self.pending.remove(&old);
+            }
+        }
+        self.arrived.push_back(at.clone());
+        self.pending.insert(at, block);
+    }
+
+    /// The next block of the scan: its parent's position and its rows.
+    async fn read(&mut self) -> Result<Option<(Vec<i64>, Block)>> {
+        let keep = self.rows;
+        let mut block: Option<(Vec<i64>, Block)> = None;
+        while let Some(c) = self.current().await? {
+            let start = c.at;
+            let (at, b) = block.get_or_insert_with(|| c.block());
+            while c.at < c.batch.num_rows() && c.extends(at, b) {
+                c.at += 1;
+            }
+            if keep && c.at > start {
+                b.parts.push(c.batch.slice(start, c.at - start));
+            }
+            if c.at < c.batch.num_rows() {
+                break;
+            }
+        }
+        Ok(block)
+    }
+
+    /// The batch holding the next row of the scan, `None` at its end.
+    async fn current(&mut self) -> Result<Option<&mut Scanned>> {
+        while self.cur.as_ref().is_none_or(|c| c.at >= c.batch.num_rows()) {
+            let Some(b) = self.scan.next().await else {
+                self.cur = None;
+                return Ok(None);
+            };
+            self.batches += 1;
+            self.cur = Scanned::new(b?, self.batches);
+            if self.cur.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(self.cur.as_mut())
+    }
+}
+
+impl Scanned {
+    fn new(batch: RecordBatch, seq: u64) -> Option<Scanned> {
+        let col = |n: &str| batch.column_by_name(n).cloned();
+        let pos = col("_pos")?;
+        let pos = pos.as_list_opt::<i32>()?;
+        Some(Scanned {
+            offsets: pos.offsets().clone(),
+            values: pos
+                .values()
+                .as_primitive_opt::<Int64Type>()?
+                .values()
+                .clone(),
+            parent: col("_parent")?.as_string_opt::<i32>()?.clone(),
+            key: col(KEY_COLUMN)?.as_fixed_size_binary_opt()?.clone(),
+            batch,
+            at: 0,
+            seq,
+        })
+    }
+
+    fn here(&self, pos: &[i64], id: &str, key: StoredKey) -> Here {
+        match self.prefix(self.at).cmp(pos) {
+            std::cmp::Ordering::Less => return Here::Earlier,
+            std::cmp::Ordering::Greater => return Here::Later,
+            std::cmp::Ordering::Equal => {}
+        }
+        let mut whole = true;
+        let mut r = self.at;
+        while r < self.batch.num_rows() && self.prefix(r) == pos {
+            whole &= self.index(r) == Some((r - self.at) as u64)
+                && self.parent.is_valid(r)
+                && self.parent.value(r) == id
+                && self.key.is_valid(r)
+                && self.key.value(r) == key.0;
+            r += 1;
+        }
+        match (r == self.batch.num_rows(), whole) {
+            (true, _) => Here::Crosses,
+            (false, true) => Here::Hit(r),
+            (false, false) => Here::Stale(r),
+        }
+    }
+
+    /// A block starting at the current row.
+    fn block(&self) -> (Vec<i64>, Block) {
+        let r = self.at;
+        let block = Block {
+            parent: self
+                .parent
+                .is_valid(r)
+                .then(|| self.parent.value(r).to_string()),
+            key: self
+                .key
+                .is_valid(r)
+                .then(|| StoredKey(self.key.value(r).try_into().expect("16-byte key"))),
+            whole: true,
+            len: 0,
+            parts: Vec::new(),
+        };
+        (self.prefix(r).to_vec(), block)
+    }
+
+    /// Whether the current row belongs to the block at `at`, adding it.
+    fn extends(&self, at: &[i64], b: &mut Block) -> bool {
+        let r = self.at;
+        if self.prefix(r) != at {
+            return false;
+        }
+        b.whole &= self.index(r) == Some(b.len as u64)
+            && self.parent.is_valid(r)
+            && b.parent.as_deref() == Some(self.parent.value(r))
+            && self.key.is_valid(r)
+            && b.key.is_some_and(|k| k.0 == self.key.value(r));
+        b.len += 1;
+        true
+    }
+
+    /// Row `r`'s position without its last element: its parent's position.
+    fn prefix(&self, r: usize) -> &[i64] {
+        let (start, end) = (self.offsets[r] as usize, self.offsets[r + 1] as usize);
+        &self.values[start..end.max(start + 1) - 1]
+    }
+
+    /// Row `r`'s last position element: its index under its parent.
+    fn index(&self, r: usize) -> Option<u64> {
+        let (start, end) = (self.offsets[r] as usize, self.offsets[r + 1] as usize);
+        (end > start).then(|| self.values[end - 1] as u64)
+    }
+}
+
+/// The children of the batch's parents in parent order: `children` (row `j` is a child of
+/// parent `owner_of[j]`) and those found in place.
+fn in_order(
+    children: Option<RecordBatch>,
+    owner_of: &[usize],
+    found: Found,
+) -> Result<Option<RecordBatch>> {
+    let Some(first) = found.runs.first() else {
+        return Ok(children);
+    };
+    let hits = concat_batches(&first.schema(), &found.runs).map_err(Error::storage)?;
+    let Some(children) = children else {
+        return Ok(Some(hits));
+    };
+    let mut order = Vec::with_capacity(hits.num_rows() + children.num_rows());
+    let (mut h, mut j) = (0, 0);
+    for (i, n) in found.rows.iter().enumerate() {
+        match n {
+            Some(n) => {
+                order.extend((h..h + n).map(|r| (0, r)));
+                h += n;
+            }
+            None => {
+                while j < owner_of.len() && owner_of[j] == i {
+                    order.push((1, j));
+                    j += 1;
+                }
+            }
+        }
+    }
+    Ok(Some(gather(&unify(&[hits, children])?, &order)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow::array::{ArrayRef, Int64Array, ListArray};
+
+    use super::*;
+
+    /// Child rows `(parent position, parent, key, index)` as the output table holds them.
+    fn table(rows: &[(i64, &str, u8, i64)]) -> RecordBatch {
+        let pos = ListArray::from_iter_primitive::<Int64Type, _, _>(
+            rows.iter().map(|r| Some(vec![Some(r.0), Some(r.3)])),
+        );
+        let parents = StringArray::from(rows.iter().map(|r| r.1).collect::<Vec<_>>());
+        let keys = key_array(rows.iter().map(|r| Some(Key::of(&[r.2]))));
+        let v = Int64Array::from(rows.iter().map(|r| r.0 * 10 + r.3).collect::<Vec<_>>());
+        RecordBatch::try_from_iter([
+            ("_pos", Arc::new(pos) as ArrayRef),
+            ("_parent", Arc::new(parents) as ArrayRef),
+            (KEY_COLUMN, keys),
+            ("v", Arc::new(v) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    /// `rows` scanned in batches of `size`.
+    fn in_place(rows: &[(i64, &str, u8, i64)], size: usize, batch_rows: usize) -> InPlace {
+        let all = table(rows);
+        let batches: Vec<Result<RecordBatch>> = (0..all.num_rows())
+            .step_by(size)
+            .map(|s| Ok(all.slice(s, size.min(all.num_rows() - s))))
+            .collect();
+        InPlace::new(futures::stream::iter(batches).boxed(), true, batch_rows)
+    }
+
+    /// Probe parents `(position, id, key)`; per parent the `v` of its children found.
+    async fn probe(s: &mut InPlace, parents: &[(u64, &str, u8)]) -> Vec<Option<Vec<i64>>> {
+        let pos: Vec<Vec<u64>> = parents.iter().map(|p| vec![p.0]).collect();
+        let ids: Vec<Option<String>> = parents.iter().map(|p| Some(p.1.to_string())).collect();
+        let keys: Vec<Key> = parents.iter().map(|p| Key::of(&[p.2])).collect();
+        let found = s.blocks(&pos, &ids, &keys).await.unwrap();
+        let hits = in_order(
+            None,
+            &[],
+            Found {
+                runs: found.runs,
+                rows: found.rows.clone(),
+            },
+        )
+        .unwrap();
+        let v: Vec<i64> = hits.map_or_else(Vec::new, |h| {
+            h.column_by_name("v")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values()
+                .to_vec()
+        });
+        let mut at = 0;
+        found
+            .rows
+            .iter()
+            .map(|n| {
+                n.map(|n| {
+                    at += n;
+                    v[at - n..at].to_vec()
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn blocks_in_place_hit_across_batches_and_skip_parents_without_children() {
+        let rows = [
+            (0, "a", 1, 0),
+            (0, "a", 1, 1),
+            (0, "a", 1, 2),
+            (2, "c", 3, 0),
+            (3, "d", 4, 0),
+            (3, "d", 4, 1),
+        ];
+        let mut s = in_place(&rows, 2, 16);
+        let got = probe(
+            &mut s,
+            &[(0, "a", 1), (1, "b", 2), (2, "c", 3), (3, "d", 9)],
+        )
+        .await;
+        assert_eq!(
+            got,
+            vec![Some(vec![0, 1, 2]), None, Some(vec![20]), None],
+            "d's key differs"
+        );
+    }
+
+    #[tokio::test]
+    async fn blocks_of_batches_that_finished_out_of_order_are_found_ahead_and_behind() {
+        // Parents 2 and 3 were written before parents 0 and 1, and arrive after them.
+        let rows = [
+            (2, "c", 3, 0),
+            (3, "d", 4, 0),
+            (0, "a", 1, 0),
+            (1, "b", 2, 0),
+            (1, "b", 2, 1),
+        ];
+        let mut s = in_place(&rows, 2, 2);
+        assert_eq!(
+            probe(&mut s, &[(0, "a", 1), (1, "b", 2)]).await,
+            vec![Some(vec![0]), Some(vec![10, 11])]
+        );
+        assert_eq!(
+            probe(&mut s, &[(2, "c", 3), (3, "d", 4)]).await,
+            vec![Some(vec![20]), Some(vec![30])]
+        );
+    }
+
+    #[tokio::test]
+    async fn broken_blocks_are_misses() {
+        let rows = [
+            (0, "a", 1, 0),
+            (0, "a", 1, 2), // index 1 missing
+            (1, "x", 2, 0), // another parent's id at b's position
+            (2, "c", 3, 0),
+            (2, "c", 4, 1), // two keys
+            (3, "d", 4, 0),
+        ];
+        let mut s = in_place(&rows, 3, 16);
+        let got = probe(
+            &mut s,
+            &[
+                (0, "a", 1),
+                (1, "b", 2),
+                (2, "c", 3),
+                (3, "d", 4),
+                (4, "e", 5),
+            ],
+        )
+        .await;
+        assert_eq!(got, vec![None, None, None, Some(vec![30]), None]);
+    }
+
+    #[tokio::test]
+    async fn a_parent_reads_at_most_its_window_ahead() {
+        // Parent 0's block sits behind 40 blocks of later parents; the window is 4 × 2.
+        let mut rows: Vec<(i64, &str, u8, i64)> = (1..=40).map(|p| (p, "z", 9, 0)).collect();
+        rows.push((0, "a", 1, 0));
+        let mut s = in_place(&rows, 4, 2);
+        assert_eq!(probe(&mut s, &[(0, "a", 1)]).await, vec![None]);
+        assert!(s.pending.len() <= KEEP * 2);
+    }
 }

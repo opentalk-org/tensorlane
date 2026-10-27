@@ -63,8 +63,9 @@ edges (`edge.rs`):
     soon as it finishes (cells, then cache entries), so a crash repeats only the rows in
     flight. The chunk goes on without waiting for that commit.
 - **Expand** (`stages/expand.rs`): a 1→N call per parent row; the cache entry of a parent is
-  its children. Stale children of a recomputed parent and children of deleted parents are
-  deleted.
+  its children. A recomputed parent's old children are deleted before its new ones are
+  written, and children of deleted parents are deleted. `InPlace` scans the output table
+  beside the parents for the probe of [design §7](../design.md).
 - **Source** (`stages/source.rs`): a generator with no table input. Its call key is
   `hash(key_base)`; a finished call with that key is a hit and its rows are replayed. The
   worker runs the generator on its own thread and returns a chunk at 256 yields or 50 ms
