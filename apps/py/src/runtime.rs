@@ -218,6 +218,7 @@ impl Runtime {
             )
             .await?;
             host.fail_orphans().await?;
+            host.serve_in_process(&memory).await?;
             Ok(host)
         })?;
         let host = Arc::new(host);

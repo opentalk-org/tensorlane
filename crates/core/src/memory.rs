@@ -40,6 +40,21 @@ pub const MEMORY_SETTINGS: &[(&str, &str)] = &[
     ("MALLOC_MMAP_THRESHOLD_", "131072"),
 ];
 
+/// The NVIDIA GPUs of this machine (`/dev/nvidia<N>`).
+pub fn machine_gpus() -> usize {
+    std::fs::read_dir("/dev")
+        .map(|d| {
+            d.flatten()
+                .filter(|e| {
+                    let n = e.file_name().to_string_lossy().into_owned();
+                    n.strip_prefix("nvidia")
+                        .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
+                })
+                .count()
+        })
+        .unwrap_or(0)
+}
+
 /// The memory of the machine a node runs on: its cgroup's `memory.max` when set, else
 /// `MemTotal`.
 pub fn machine_memory() -> usize {

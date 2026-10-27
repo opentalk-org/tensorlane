@@ -304,6 +304,19 @@ class PermissionDenied(Exception):
 #              status ("starting" | "running" | "waiting" | "exited"),
 #              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
 # fg.recipes   table_name, column, op_key, job, defined
+# fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
+#              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
+#              one), op (the op or view moving rows along it; NULL for .of(T)), label (the
+#              lines `fg diagram <job>` writes on the edge), rows_in (rows the op has read),
+#              queued (rows it has read and not finished); rows_in and queued are the op's,
+#              live while the job runs, NULL before it reads
+# fg.projects  name, store, created, opened (when a client last connected)
+# fg.nodes     id, host (as in fg.workers.host), labels, cpu, gpu, memory (the machine's),
+#              budget (fg node --memory), started, alive,
+#              leases (list of {project, job, generation, lo, hi}: a job's home, lo/hi NULL,
+#              or a partition lease over partitions lo..hi)
+#              fg.projects and fg.nodes show the caller's project and the nodes serving it;
+#              every project and node for a cluster without tokens, test mode, or an owner token
 # Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
 #   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
@@ -321,7 +334,9 @@ class PermissionDenied(Exception):
 # fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
 #                                         the pipeline as a box diagram (markdown); with JOB,
 #                                         what that job ran, with done/cached counts per op
-# fg token create (--project P | --node --hosts H [--policy F])   credentials (shared clusters)
+# fg token create (--project P | --node --hosts H [--policy F] | --owner)
+#                                         credentials (shared clusters); --owner: a client of
+#                                         every project that sees the whole cluster
 # fg node --policy FILE                   ops and envs this host accepts
 # fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
 # fg store set PROJECT --role ARN         use a client-owned bucket as the project store

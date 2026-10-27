@@ -57,7 +57,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/streaming/` - Streaming calls: passes, continue, rewind, `resume=`, DDP groups, feedback loops (§3.5, §3.10, §5); actors run as a stage of `features/execution` (§3.11)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
-- `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes` (§2)
+- `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
 - `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7)
 - `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6); QUIC is not implemented
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)

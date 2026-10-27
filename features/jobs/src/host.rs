@@ -122,6 +122,51 @@ pub struct ProjectHost {
     gc: tokio::sync::Mutex<()>,
 }
 
+/// Test mode's fleet: its project, and this process as the one node runtime, holding every
+/// running job.
+struct InProcess {
+    project: fg_system::ProjectRow,
+    node: fg_system::NodeRow,
+    coordinator: Arc<Coordinator>,
+}
+
+impl fg_system::Fleet for InProcess {
+    fn projects(
+        &self,
+        _: fg_system::Scope,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_system::ProjectRow>>> {
+        Box::pin(async move { Ok(vec![self.project.clone()]) })
+    }
+
+    fn nodes(
+        &self,
+        _: fg_system::Scope,
+    ) -> futures::future::BoxFuture<'_, Result<Vec<fg_system::NodeRow>>> {
+        Box::pin(async move {
+            let leases = self
+                .coordinator
+                .running()
+                .into_keys()
+                .map(|job| fg_system::LeaseRow {
+                    project: self.project.name.clone(),
+                    job,
+                    generation: None,
+                    lo: None,
+                    hi: None,
+                })
+                .collect();
+            Ok(vec![fg_system::NodeRow {
+                leases,
+                ..self.node.clone()
+            }])
+        })
+    }
+
+    fn running(&self) -> futures::future::BoxFuture<'_, Result<fg_system::Running>> {
+        Box::pin(async move { Ok(self.coordinator.running()) })
+    }
+}
+
 /// Apply retention to `host` at each tick, until it is closed.
 async fn collect_on(
     host: Weak<ProjectHost>,
@@ -201,6 +246,35 @@ impl ProjectHost {
         };
         host.recover_logs().await?;
         Ok(host)
+    }
+
+    /// Serve the fleet tables of test mode, where this process runs everything with
+    /// `budget` as its memory limit.
+    pub async fn serve_in_process(&self, budget: &fg_core::Budget) -> Result<()> {
+        let now = now_micros();
+        let fleet = InProcess {
+            project: fg_system::ProjectRow {
+                name: self.name.clone(),
+                store: self.store.uri().to_string(),
+                created: self.catalog.created().await?,
+                opened: Some(now),
+            },
+            node: fg_system::NodeRow {
+                id: "in-process".into(),
+                host: fg_transport::tls::hostname().unwrap_or_default(),
+                labels: vec![],
+                cpu: std::thread::available_parallelism().map_or(1, |n| n.get()) as f64,
+                gpu: fg_core::machine_gpus() as f64,
+                memory: fg_core::machine_memory() as u64,
+                budget: budget.limit() as u64,
+                started: now,
+                alive: true,
+                leases: vec![],
+            },
+            coordinator: self.coordinator.clone(),
+        };
+        self.sql.serve_fleet(Arc::new(fleet));
+        Ok(())
     }
 
     /// Apply retention now, one run at a time per project.

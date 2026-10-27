@@ -364,6 +364,7 @@ async fn join_coordinator(
                 "node": node,
                 "jobs": jobs,
                 "names": [public_host(&opts.listen)?],
+                "memory": fg_core::machine_memory() as u64,
             }),
         )
         .await?;
@@ -803,6 +804,10 @@ impl NodeHost {
             cat.clone(),
             self.memory.clone(),
         ));
+        sql.serve_fleet(Arc::new(CoordFleet {
+            coord: self.coord.clone(),
+            project: name.to_string(),
+        }));
         let log = NodeLog::start(
             name.to_string(),
             self.id.clone(),
@@ -2211,8 +2216,10 @@ impl NodeHost {
             .coord
             .call("check_ticket", json!({"ticket": ticket}))
             .await;
+        let mut scope = fg_system::Scope::Project;
         let pn = match checked {
             Ok(v) => {
+                scope = serde_json::from_value(v["scope"].clone()).unwrap_or_default();
                 let project = v["project"].as_str().unwrap_or_default().to_string();
                 let store = v["store"].as_str().unwrap_or_default().to_string();
                 let credentials: Option<StoreOptions> =
@@ -2278,7 +2285,7 @@ impl NodeHost {
             tokio::spawn(async move {
                 let r = match (&frame.message, window) {
                     (Message::Request { args, .. }, Some(w)) => {
-                        let r = client_sql(&peer, &pn, seq, args, &w).await;
+                        let r = client_sql(&peer, &pn, seq, args, scope, &w).await;
                         windows.lock().unwrap().remove(&seq);
                         r
                     }
@@ -2544,6 +2551,7 @@ async fn client_sql(
     pn: &ProjectNode,
     seq: u64,
     args: &Value,
+    scope: fg_system::Scope,
     window: &tokio::sync::Semaphore,
 ) -> Result<()> {
     let query = args["query"]
@@ -2551,7 +2559,10 @@ async fn client_sql(
         .ok_or_else(|| Error::Protocol("sql needs a query".into()))?;
     let params = fg_sql::Params::from_json(args["params"].as_str())?;
     pn.tables.load_placement(&pn.catalog).await?;
-    let snap = pn.sql.client_snapshot(args["recipes"].as_str()).await?;
+    let snap = fg_sql::Snapshot {
+        scope,
+        ..pn.sql.client_snapshot(args["recipes"].as_str()).await?
+    };
     let mut stream = pn.sql.query(query, &params, &snap).await?;
     let mut batch = Some(arrow::array::RecordBatch::new_empty(stream.schema()));
     while let Some(b) = batch {
@@ -2861,6 +2872,46 @@ struct RemoteControl {
     project: String,
     job: Arc<JobState>,
     progress: Arc<ProgressReports>,
+}
+
+/// The fleet tables of a project's queries here: the coordinator holds them (`fleet`).
+struct CoordFleet {
+    coord: Arc<CoordLink>,
+    project: String,
+}
+
+impl CoordFleet {
+    async fn ask<T: serde::de::DeserializeOwned>(
+        &self,
+        table: &str,
+        scope: fg_system::Scope,
+    ) -> Result<T> {
+        let v = self
+            .coord
+            .call(
+                "fleet",
+                json!({"project": self.project, "table": table, "scope": scope}),
+            )
+            .await?;
+        serde_json::from_value(v).map_err(Error::protocol)
+    }
+}
+
+impl fg_system::Fleet for CoordFleet {
+    fn projects(
+        &self,
+        scope: fg_system::Scope,
+    ) -> BoxFuture<'_, Result<Vec<fg_system::ProjectRow>>> {
+        Box::pin(self.ask("projects", scope))
+    }
+
+    fn nodes(&self, scope: fg_system::Scope) -> BoxFuture<'_, Result<Vec<fg_system::NodeRow>>> {
+        Box::pin(self.ask("nodes", scope))
+    }
+
+    fn running(&self) -> BoxFuture<'_, Result<fg_system::Running>> {
+        Box::pin(self.ask("running", fg_system::Scope::Project))
+    }
 }
 
 /// A job's progress deltas on their way to the coordinator. Deltas of one op add up while a

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use arrow_array::{BinaryArray, RecordBatch};
 use fg_auth::{Access, Grant, Policy, Registry};
-use fg_catalog::WorkerRow;
+use fg_catalog::{WorkerRow, now_micros};
 use fg_core::{Error, PartitionRange, Result};
 use fg_protocol::{
     CallRecord, CommitRecord, ControlPlane, Frame, JobPlan, Message, Placement, Progress,
@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use crate::{JobOutcome, ProjectHost};
 
 mod actors;
+mod fleet;
 
 /// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
 pub const DEFAULT_WORKER: &str = "default";
@@ -56,6 +57,10 @@ struct NodeEntry {
     policy: Option<Policy>,
     /// What it sees at each store root URI it was asked to probe (design §7).
     stores: Arc<Mutex<HashMap<String, Seen>>>,
+    /// When it joined.
+    started: i64,
+    /// Its machine's memory in bytes (`resources` holds its limit).
+    memory: u64,
 }
 
 /// What a node runtime sees at a store root's URI: its store_id, or why it sees none.
@@ -542,6 +547,9 @@ pub struct Server {
     tickets: Mutex<HashMap<String, Ticket>>,
     /// Picks the node runtime of the next client's data connection, in turn.
     next_data_node: AtomicU64,
+    /// Every project this coordinator opened (`fg.projects`).
+    known: Mutex<BTreeMap<String, fleet::Known>>,
+    departed: Mutex<fleet::Departed>,
 }
 
 /// A client's one-time pass to a node runtime's data port.
@@ -549,6 +557,8 @@ struct Ticket {
     project: String,
     /// The data port of the node it is for: a relayed connection goes only there.
     node: String,
+    /// What the client's queries of `fg.projects` and `fg.nodes` see.
+    scope: fg_system::Scope,
     until: std::time::Instant,
 }
 
@@ -574,6 +584,9 @@ struct Join {
     policy: Option<Policy>,
     /// Names peers dial the node's data port by.
     names: Vec<String>,
+    /// The machine's memory in bytes.
+    #[serde(default)]
+    memory: u64,
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a Value> {
@@ -876,6 +889,7 @@ impl Server {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Durable::default(),
             Err(e) => return Err(e.into()),
         };
+        let known = fleet::load_known(&opts.state_dir.join("projects.json"))?;
         if !durable.jobs.is_empty() {
             tracing::info!(jobs = durable.jobs.len(), "reloaded unfinished jobs");
         }
@@ -894,6 +908,8 @@ impl Server {
             clock: std::sync::OnceLock::new(),
             tickets: Mutex::default(),
             next_data_node: AtomicU64::new(0),
+            known: Mutex::new(known),
+            departed: Mutex::default(),
         }))
     }
 
@@ -1018,6 +1034,11 @@ impl Server {
             };
         host.catalog.partitions(requested).await?;
         host.retain()?;
+        let (uri, created) = (host.store.uri().to_string(), host.catalog.created().await?);
+        self.record_project(name, |k| {
+            k.store = Some(uri);
+            k.created = created;
+        });
         projects.insert(name.to_string(), host.clone());
         Ok(host)
     }
@@ -1085,6 +1106,9 @@ impl Server {
             return;
         };
         let (peer, mut incoming) = Peer::start(conn, hello);
+        if role == "client" {
+            self.record_project(&project, |k| k.opened = Some(now_micros()));
+        }
         let mut node_id = None;
         while let Some(frame) = incoming.recv().await {
             if let Message::Fetch {
@@ -1126,7 +1150,7 @@ impl Server {
             let access = access.clone();
             tokio::spawn(async move {
                 let r = match role.as_str() {
-                    "client" => me.client_call(&project, &method, &frame).await,
+                    "client" => me.client_call(&project, &access, &method, &frame).await,
                     "node" => {
                         me.node_call(&access, &method, &frame.message_args(), frame.body.clone())
                             .await
@@ -1172,13 +1196,14 @@ impl Server {
     }
 
     /// A one-time ticket for a client of `project` to the node runtime at `node`.
-    fn ticket(&self, project: &str, node: &str) -> Result<String> {
+    fn ticket(&self, project: &str, node: &str, scope: fg_system::Scope) -> Result<String> {
         let ticket = fg_auth::random_hex(24)?;
         self.tickets.lock().unwrap().insert(
             ticket.clone(),
             Ticket {
                 project: project.to_string(),
                 node: node.to_string(),
+                scope,
                 until: std::time::Instant::now() + TICKET_TTL,
             },
         );
@@ -1272,6 +1297,7 @@ impl Server {
         }
         let addr = args["listen"].as_str().map(str::to_string);
         tracing::info!(node = %id, host = %j.host, ?labels, policy = policy.is_some(), "node joined");
+        self.rejoined(&j.host);
         self.nodes.lock().unwrap().insert(
             id.clone(),
             Arc::new(NodeEntry {
@@ -1284,6 +1310,8 @@ impl Server {
                 access: access.clone(),
                 policy,
                 stores: Arc::default(),
+                started: now_micros(),
+                memory: j.memory,
             }),
         );
         // The store roots of the projects it serves: it probes them and reports what it sees.
@@ -1489,7 +1517,10 @@ impl Server {
     }
 
     async fn node_left(&self, node: &str) {
-        self.nodes.lock().unwrap().remove(node);
+        let left = self.nodes.lock().unwrap().remove(node);
+        if let Some(n) = left {
+            self.depart(&n);
+        }
         tracing::warn!(%node, "node left; re-leasing its jobs");
         let affected = {
             let mut jobs = self.jobs.lock().unwrap();
@@ -2633,16 +2664,17 @@ impl Server {
                 // A client's data connection to a node runtime: the project its ticket is
                 // for, and where that project's store and catalog are.
                 let ticket = arg_str(args, "ticket")?;
-                let project = {
+                let (project, scope) = {
                     let mut tickets = self.tickets.lock().unwrap();
                     tickets.retain(|_, t| t.until > std::time::Instant::now());
-                    tickets.remove(ticket).map(|t| t.project)
+                    tickets.remove(ticket).map(|t| (t.project, t.scope))
                 }
                 .ok_or_else(|| Error::PermissionDenied("unknown or expired data ticket".into()))?;
                 access.check(&project)?;
                 let host = self.project(&project).await?;
                 Ok(json!({
                     "project": project,
+                    "scope": scope,
                     "store": host.store.uri(),
                     "catalog": host.catalog_url,
                     "credentials": host.store.dataset_options().await?,
@@ -2669,6 +2701,7 @@ impl Server {
                     },
                 })
             }
+            "fleet" => self.fleet(access, args).await,
             other => Err(Error::Protocol(format!("unknown node call {other:?}"))),
         }
     }
@@ -2677,7 +2710,13 @@ impl Server {
 
     /// Serve one client request: control only. Its data requests go to a node runtime
     /// (`data_node`).
-    async fn client_call(&self, project: &str, method: &str, frame: &Frame) -> Result<Value> {
+    async fn client_call(
+        &self,
+        project: &str,
+        access: &Access,
+        method: &str,
+        frame: &Frame,
+    ) -> Result<Value> {
         let args = frame.message_args();
         if method == "use_store" {
             self.project_in(project, Some(arg_str(&args, "store")?))
@@ -2773,7 +2812,7 @@ impl Server {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
                 json!(host.diagram(job, rows).await?)
             }
-            "data_node" => json!(self.data_node(project).await?),
+            "data_node" => json!(self.data_node(project, access).await?),
             "call_blob" => json!(host.call_blob(arg_str(&args, "key_base")?).await?),
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),
             "table_kind" => json!(host.table_kind(arg_str(&args, "table")?).await?),
@@ -2829,7 +2868,7 @@ impl Server {
     /// ready nodes in turn, with a one-time ticket the node checks with `check_ticket`.
     /// With none connected, it waits for one up to `FG_REJOIN_GRACE_MS` (node runtimes
     /// rejoin a restarted coordinator within it).
-    async fn data_node(&self, project: &str) -> Result<Value> {
+    async fn data_node(&self, project: &str, access: &Access) -> Result<Value> {
         let deadline = std::time::Instant::now() + rejoin_grace();
         // Queries, uploads and downloads may touch any of the project's store roots.
         let host = self.project(project).await?;
@@ -2885,7 +2924,11 @@ impl Server {
         };
         let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
         let addr = n.addr.as_deref().unwrap_or_default();
-        Ok(json!({"addr": addr, "ticket": self.ticket(project, addr)?}))
+        let scope = match access.sees_cluster() {
+            true => fg_system::Scope::Cluster,
+            false => fg_system::Scope::Project,
+        };
+        Ok(json!({"addr": addr, "ticket": self.ticket(project, addr, scope)?}))
     }
 
     async fn submit(

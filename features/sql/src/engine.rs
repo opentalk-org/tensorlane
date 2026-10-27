@@ -20,7 +20,9 @@ use datafusion::sql::sqlparser::ast::{
 };
 use fg_catalog::Catalog;
 use fg_core::{Budget, Error, Result, SYSTEM_COLUMNS};
-use fg_system::{CATALOG_TABLES, catalog_table, empty_system_table};
+use fg_system::{
+    CATALOG_TABLES, FLEET_TABLES, Fleet, Scope, catalog_table, empty_system_table, fleet_table,
+};
 use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
 
@@ -54,6 +56,8 @@ pub struct Snapshot {
     pub driving: Option<String>,
     /// The relation read with its rows' addresses as `_rowaddr` (a view's references).
     pub addressed: Option<String>,
+    /// Whose rows `fg.projects` and `fg.nodes` show.
+    pub scope: Scope,
 }
 
 /// The column carrying the driving relation's `_pos` through a row-local query.
@@ -66,6 +70,7 @@ pub struct SqlEngine {
     tables: Arc<Tables>,
     catalog: Catalog,
     memory: Budget,
+    fleet: std::sync::OnceLock<Arc<dyn Fleet>>,
 }
 
 fn derr(e: datafusion::error::DataFusionError) -> Error {
@@ -99,7 +104,14 @@ impl SqlEngine {
             tables,
             catalog,
             memory,
+            fleet: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Where `fg.edges` gets live counters and `fg.projects` and `fg.nodes` their rows; set
+    /// once, by the process that serves the project's queries.
+    pub fn serve_fleet(&self, fleet: Arc<dyn Fleet>) {
+        let _ = self.fleet.set(fleet);
     }
 
     /// A runtime whose memory-hungry operators spill to disk past the budget's limit.
@@ -210,6 +222,17 @@ impl SqlEngine {
                     continue;
                 }
                 if let Some(sys) = name.strip_prefix("fg.") {
+                    if FLEET_TABLES.contains(&sys) {
+                        let fleet = self.fleet.get().map(|f| f.as_ref());
+                        let batch = fleet_table(&self.catalog, fleet, snapshot.scope, sys).await?;
+                        let raw = format!("__fg_raw_{sys}");
+                        let mem =
+                            MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
+                        ctx.register_table(raw.as_str(), Arc::new(mem))
+                            .map_err(derr)?;
+                        with_row_columns(&ctx, sys, &raw, name, 0).await?;
+                        continue;
+                    }
                     self.register_system(&ctx, sys, 0).await?;
                     continue;
                 }

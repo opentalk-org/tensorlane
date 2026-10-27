@@ -114,13 +114,16 @@ enum SecretAction {
 enum TokenAction {
     /// Print a new token. `--project P`: a project token (define, run, query P).
     /// `--node --hosts H`: an operator node token (any project, host labels H, within
-    /// `--policy F`); with `--project P` too, a node token for P only. Run it where
-    /// `fg server` runs (it writes `FG_STATE_DIR`).
+    /// `--policy F`); with `--project P` too, a node token for P only. `--owner`: the
+    /// cluster owner's client token (any project; every project and node in `fg.projects`
+    /// and `fg.nodes`). Run it where `fg server` runs (it writes `FG_STATE_DIR`).
     Create {
         #[arg(long)]
         project: Option<String>,
         #[arg(long)]
         node: bool,
+        #[arg(long)]
+        owner: bool,
         #[arg(long)]
         hosts: Option<String>,
         #[arg(long)]
@@ -326,17 +329,7 @@ fn cluster_ca() -> Result<String> {
 /// This machine's CPUs and GPUs, and the node's memory limit.
 fn machine_resources(memory_bytes: u64) -> fg_protocol::Resources {
     let cpu = std::thread::available_parallelism().map_or(1, |n| n.get()) as f64;
-    let gpu = std::fs::read_dir("/dev")
-        .map(|d| {
-            d.flatten()
-                .filter(|e| {
-                    let n = e.file_name().to_string_lossy().into_owned();
-                    n.strip_prefix("nvidia")
-                        .is_some_and(|r| !r.is_empty() && r.chars().all(|c| c.is_ascii_digit()))
-                })
-                .count()
-        })
-        .unwrap_or(0) as f64;
+    let gpu = fg_core::machine_gpus() as f64;
     fg_protocol::Resources {
         cpu,
         gpu,
@@ -572,6 +565,7 @@ async fn run() -> Result<()> {
                 TokenAction::Create {
                     project,
                     node,
+                    owner,
                     hosts,
                     policy,
                 },
@@ -584,6 +578,13 @@ async fn run() -> Result<()> {
                 .map(str::to_string)
                 .collect();
             let grant = match (project, node) {
+                (None, false) if owner => {
+                    if !hosts.is_empty() || policy.is_some() {
+                        bail!("--owner takes no other option");
+                    }
+                    fg_auth::Grant::Owner
+                }
+                _ if owner => bail!("--owner takes no other option"),
                 (Some(project), false) => {
                     if !hosts.is_empty() || policy.is_some() {
                         bail!("--hosts and --policy are for node tokens (--node)");
@@ -600,7 +601,9 @@ async fn run() -> Result<()> {
                         policy: policy.map(|p| fg_auth::Policy::load(&p)).transpose()?,
                     }
                 }
-                (None, false) => bail!("fg token create needs --project P or --node --hosts H"),
+                (None, false) => {
+                    bail!("fg token create needs --project P, --node --hosts H or --owner")
+                }
             };
             println!(
                 "{}",

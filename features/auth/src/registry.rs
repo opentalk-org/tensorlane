@@ -13,6 +13,9 @@ use crate::Policy;
 pub enum Grant {
     /// Defines, runs and queries one project.
     Project { project: String },
+    /// The cluster owner's client: any project, and every project and node in `fg.projects`
+    /// and `fg.nodes`.
+    Owner,
     /// Joins as a node runtime with host labels `hosts`: for one project, or for every
     /// project (`project: None`, an operator node), within `policy` if one is set.
     Node {
@@ -37,7 +40,11 @@ impl Access {
     /// Whether this peer may act for `project`.
     pub fn allows(&self, project: &str) -> bool {
         match self {
-            Access::Local => true,
+            Access::Local
+            | Access::Token {
+                grant: Grant::Owner,
+                ..
+            } => true,
             Access::Token {
                 grant: Grant::Project { project: p },
                 ..
@@ -67,7 +74,7 @@ impl Access {
             (Access::Local, _)
                 | (
                     Access::Token {
-                        grant: Grant::Project { .. },
+                        grant: Grant::Project { .. } | Grant::Owner,
                         ..
                     },
                     "client"
@@ -87,6 +94,18 @@ impl Access {
                 "these credentials cannot connect as a {role}"
             )))
         }
+    }
+
+    /// Whether it sees every project in `fg.projects` and `fg.nodes`, not only its own.
+    pub fn sees_cluster(&self) -> bool {
+        matches!(
+            self,
+            Access::Local
+                | Access::Token {
+                    grant: Grant::Owner,
+                    ..
+                }
+        )
     }
 
     pub fn token_id(&self) -> Option<&str> {
@@ -312,6 +331,25 @@ mod tests {
             !raw.contains(t.rsplit('_').next().unwrap()),
             "secret stored"
         );
+    }
+
+    #[test]
+    fn an_owner_token_is_a_client_of_every_project_that_sees_the_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::at(dir.path());
+        let owner = r.verify(&r.create_token(Grant::Owner).unwrap()).unwrap();
+        assert!(owner.allows("p") && owner.allows("q") && owner.sees_cluster());
+        owner.check_role("client").unwrap();
+        assert!(owner.check_role("node").is_err());
+        let project = r
+            .verify(
+                &r.create_token(Grant::Project {
+                    project: "p".into(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        assert!(!project.sees_cluster());
     }
 
     #[test]

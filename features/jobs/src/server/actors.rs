@@ -49,7 +49,7 @@ impl Server {
                 && let Some(addr) = &n.addr
             {
                 // The node takes the client with this one-time ticket (`check_ticket`).
-                let ticket = self.ticket(project, addr)?;
+                let ticket = self.ticket(project, addr, fg_system::Scope::Project)?;
                 return Ok(json!({"job": job, "addr": addr, "ticket": ticket}));
             }
             if Instant::now() > until {

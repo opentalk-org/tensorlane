@@ -17,6 +17,7 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   | `fg token create --project P` | project | a client of P: define, run, query |
   | `fg token create --node --project P --hosts H` | node | a node runtime for P only, with host labels H; a worker of P started by hand (`fg worker --connect fg://`) |
   | `fg token create --node --hosts H [--policy F]` | operator node | a node runtime for every project, labels H, within policy F |
+  | `fg token create --owner` | owner | a client of every project; its `fg.projects` and `fg.nodes` list every project and node |
 
 - Clients read `FG_TOKEN`, else `token` in `~/.fieldgraph/credentials` (JSON, with the
   cluster CA as `ca`). Nodes and `fg worker` read `FG_TOKEN`.
@@ -53,6 +54,11 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
 - Jobs (`p.job`, `status`, `wait`, `cancel`, `pin`, `progress`) and blobs (`p.get`, FGP
   `Fetch`) of another project answer `PermissionDenied`, the same answer as for a job or
   blob that exists nowhere.
+- `fg.projects` and `fg.nodes` show a project token its project and the node runtimes
+  whose token serves it, with only that project's leases. The coordinator learns a client's
+  view from its token when it hands out the data ticket (`check_ticket` returns it), and it
+  answers a node's `fleet` request for every project only when the node holds an operator
+  token or the cluster has none: a project's node token never gets other projects' rows.
 - Each project has its own store, catalog rows, secrets, disk-cache directory and worker
   processes. Edits, cancels and job ends go only to nodes that serve the project.
 

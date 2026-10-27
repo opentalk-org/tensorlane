@@ -11,19 +11,19 @@ use fg_core::{Error, Result};
 /// System tables served from the catalog.
 pub const CATALOG_TABLES: [&str; 4] = ["jobs", "ops", "recipes", "workers"];
 
-fn ts() -> DataType {
+pub(crate) fn ts() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
 }
 
-fn strings(v: Vec<Option<String>>) -> ArrayRef {
+pub(crate) fn strings(v: Vec<Option<String>>) -> ArrayRef {
     Arc::new(StringArray::from(v))
 }
 
-fn times(v: Vec<Option<i64>>) -> ArrayRef {
+pub(crate) fn times(v: Vec<Option<i64>>) -> ArrayRef {
     Arc::new(TimestampMicrosecondArray::from(v).with_timezone("UTC"))
 }
 
-fn string_list(values: Vec<Vec<String>>) -> ArrayRef {
+pub(crate) fn string_list(values: Vec<Vec<String>>) -> ArrayRef {
     let mut b = ListBuilder::new(StringBuilder::new());
     for v in values {
         for s in v {

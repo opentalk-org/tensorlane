@@ -681,6 +681,16 @@ impl Coordinator {
         }
     }
 
+    /// Per-op counters of every job this coordinator runs.
+    pub fn running(&self) -> fg_system::Running {
+        self.running
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, r)| (id.clone(), r.progress.lock().unwrap().clone()))
+            .collect()
+    }
+
     pub async fn pin(&self, job_id: &str) -> Result<()> {
         self.catalog.pin_job(job_id).await
     }

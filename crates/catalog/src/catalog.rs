@@ -100,6 +100,17 @@ impl Catalog {
         &self.project
     }
 
+    /// When the project's catalog was first opened (`fg.projects.created`).
+    pub async fn created(&self) -> Result<i64> {
+        sqlx::query("SELECT created FROM projects WHERE name = $1")
+            .bind(&self.project)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(err)?
+            .try_get(0)
+            .map_err(err)
+    }
+
     /// Move SQLite's write-ahead log into the database file and empty it, so the file holds
     /// each page once instead of every version written since the last checkpoint.
     pub async fn checkpoint(&self) -> Result<()> {

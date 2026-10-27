@@ -35,6 +35,20 @@ pub enum Sample {
 pub struct Described {
     pub diagram: Diagram,
     pub samples: BTreeMap<String, Sample>,
+    /// The rows of `fg.edges`: every edge of the diagram, then the ones it draws inside a box.
+    pub flows: Vec<Flow>,
+}
+
+/// One input of a node (a row of `fg.edges`). Besides the diagram's edges, a column computed
+/// from its own table has `upstream` equal to `downstream`, and a box nothing flows into (an
+/// editable or external table, a source or value call) has one flow without `upstream`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Flow {
+    pub upstream: Option<String>,
+    pub downstream: String,
+    /// The op or view whose counters it carries.
+    pub op: Option<String>,
+    pub label: Vec<String>,
 }
 
 /// A call's shape in the API's terms; `+ .result` when something reads its return value.
@@ -85,6 +99,7 @@ struct Builder<'a> {
     boxes: Vec<NodeBox>,
     by_key: BTreeMap<String, usize>,
     edges: Vec<Edge>,
+    flows: Vec<Flow>,
     samples: BTreeMap<String, Sample>,
     /// Table name → box key.
     table_box: BTreeMap<String, String>,
@@ -149,19 +164,26 @@ impl<'a> Builder<'a> {
             .find(|w| w.ops.iter().any(|o| o == op))
     }
 
-    fn edge(&mut self, from: &str, to: &str, label: Vec<String>) {
-        if from != to
-            && !self
-                .edges
-                .iter()
-                .any(|e| e.from == from && e.to == to && e.label == label)
+    fn edge(&mut self, from: Option<&str>, to: &str, op: Option<&str>, label: Vec<String>) {
+        let flow = Flow {
+            upstream: from.map(str::to_string),
+            downstream: to.into(),
+            op: op.map(str::to_string),
+            label,
+        };
+        if self.flows.contains(&flow) {
+            return;
+        }
+        if let Some(from) = from
+            && from != to
         {
             self.edges.push(Edge {
                 from: from.into(),
                 to: to.into(),
-                label,
+                label: flow.label.clone(),
             });
         }
+        self.flows.push(flow);
     }
 
     fn op_name(&self, node: &str) -> &'a str {
@@ -415,10 +437,13 @@ impl<'a> Builder<'a> {
         }
         let mut drawn = false;
         let mut uniq = BTreeSet::new();
+        if sources.is_empty() {
+            self.edge(None, &target, Some(op), label.clone());
+        }
         for s in sources {
-            if s != target && uniq.insert(s.clone()) {
-                self.edge(&s, &target, label.clone());
-                drawn = true;
+            if uniq.insert(s.clone()) {
+                self.edge(Some(&s), &target, Some(op), label.clone());
+                drawn |= s != target;
             }
         }
         // A column, or a call with no input drawn as an edge: two lines in its box.
@@ -439,8 +464,9 @@ impl<'a> Builder<'a> {
                 && let Some(from) = self.value_source(node)
             {
                 self.edge(
-                    &from,
+                    Some(&from),
                     &target,
+                    Some(op),
                     vec![
                         format!("value in ({}=)", a.param),
                         call.clone(),
@@ -453,8 +479,9 @@ impl<'a> Builder<'a> {
             for iv in &o.init_values {
                 if let Some(from) = self.value_source(&iv.node) {
                     self.edge(
-                        &from,
+                        Some(&from),
                         &target,
+                        Some(op),
                         vec![
                             format!("value in (init {}=)", iv.param),
                             call.clone(),
@@ -470,18 +497,18 @@ impl<'a> Builder<'a> {
         let NodeKind::View { inputs, .. } = &n.kind else {
             return;
         };
-        let Some(name) = self.ix.table_of(&n.id) else {
+        let Some(name) = self.ix.table_of(&n.id).map(str::to_string) else {
             return;
         };
-        let Some(target) = self.table_box.get(name).cloned() else {
+        let Some(target) = self.table_box.get(&name).cloned() else {
             return;
         };
-        if let Some(c) = self.counted(name) {
+        if let Some(c) = self.counted(&name) {
             self.note(&target, c);
         }
         for t in inputs {
             let from = self.input_box(t);
-            self.edge(&from, &target, vec!["SQL".into()]);
+            self.edge(Some(&from), &target, Some(&name), vec!["SQL".into()]);
         }
     }
 
@@ -501,8 +528,9 @@ impl<'a> Builder<'a> {
         };
         let from = self.input_box(table);
         self.edge(
-            &from,
+            Some(&from),
             &target,
+            None,
             vec![format!(".of({})", short_type(type_name))],
         );
     }
@@ -573,6 +601,7 @@ pub fn describe(
         boxes: vec![],
         by_key: BTreeMap::new(),
         edges: vec![],
+        flows: vec![],
         samples: BTreeMap::new(),
         table_box: BTreeMap::new(),
         value_box: BTreeMap::new(),
@@ -603,12 +632,24 @@ pub fn describe(
             bx.notes.insert(0, m.join(" · "));
         }
     }
+    let unfed: Vec<String> = b
+        .boxes
+        .iter()
+        .filter(|bx| !b.flows.iter().any(|f| f.downstream == bx.key))
+        .map(|bx| bx.key.clone())
+        .collect();
+    for key in unfed {
+        b.edge(None, &key, None, vec![]);
+    }
+    // The diagram's edges first, in its order.
+    b.flows.sort_by_key(|f| f.upstream.is_none() || f.upstream.as_ref() == Some(&f.downstream));
     Ok(Described {
         diagram: Diagram {
             boxes: b.boxes,
             edges: b.edges,
         },
         samples: b.samples,
+        flows: b.flows,
     })
 }
 
@@ -619,6 +660,8 @@ pub fn merge(jobs: Vec<Described>) -> Described {
     for d in jobs {
         let keys: BTreeSet<&str> = d.diagram.boxes.iter().map(|b| b.key.as_str()).collect();
         out.diagram.edges.retain(|e| !keys.contains(e.to.as_str()));
+        out.flows.retain(|f| !keys.contains(f.downstream.as_str()));
+        out.flows.extend(d.flows);
         for b in d.diagram.boxes {
             match out.diagram.boxes.iter_mut().find(|o| o.key == b.key) {
                 Some(o) => *o = b,
@@ -660,7 +703,68 @@ mod tests {
                     .collect(),
             },
             samples: BTreeMap::new(),
+            flows: vec![],
         }
+    }
+
+    #[test]
+    fn flows_are_the_drawn_edges_then_columns_and_unfed_boxes() {
+        let op = |name: &str, generator: bool| {
+            serde_json::json!({"name": name, "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
+                "is_class": false, "is_async": false, "is_generator": generator, "params": [{"name": "text", "stream": false}],
+                "options": {"batch": null, "by": null, "key": "id", "store": true, "concurrency": 1, "retries": 3, "timeout": null, "resume": null}})
+        };
+        let spec: GraphSpec = serde_json::from_value(serde_json::json!({
+            "ops": [op("words", false), op("split", true)],
+            "nodes": [
+                {"id": "w", "kind": "call", "op": "words", "shape": "row", "key_base": "1".repeat(64), "row_table": "docs",
+                 "args": [{"param": "text", "arg": "column", "table": "docs", "column": "text", "fields": []}]},
+                {"id": "s", "kind": "call", "op": "split", "shape": "expand", "key_base": "2".repeat(64), "row_table": "docs",
+                 "args": [{"param": "text", "arg": "column", "table": "docs", "column": "text", "fields": []}]},
+                {"id": "v", "kind": "view", "sql": "SELECT _id, text FROM parts", "params": {}, "store": true, "inputs": ["parts"]}
+            ],
+            "tables": [
+                {"name": "docs", "source": "editable", "named": true, "columns": [{"name": "words", "node": "w", "stored": true}]},
+                {"name": "parts", "source": "node", "node": "s", "named": true, "columns": []},
+                {"name": "long", "source": "node", "node": "v", "named": true, "columns": []}
+            ]
+        }))
+        .unwrap();
+        let d = describe(&spec, &|_, _, _| false, &Counts::new(), None).unwrap();
+        let flows: Vec<(Option<&str>, &str, Option<&str>, Vec<&str>)> = d
+            .flows
+            .iter()
+            .map(|f| {
+                (
+                    f.upstream.as_deref(),
+                    f.downstream.as_str(),
+                    f.op.as_deref(),
+                    f.label.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        let call = |c| vec![c, "on default"];
+        assert_eq!(
+            flows,
+            [
+                (Some("docs"), "parts", Some("split"), [vec!["1→N (yield)"], call("split(text)")].concat()),
+                (Some("parts"), "long", Some("long"), vec!["SQL"]),
+                (Some("docs"), "docs", Some("words"), [vec!["1→1 (return)"], call("words(text)")].concat()),
+            ]
+        );
+        let drawn: Vec<Edge> = d
+            .flows
+            .iter()
+            .filter_map(|f| {
+                let from = f.upstream.clone().filter(|u| *u != f.downstream)?;
+                Some(Edge {
+                    from,
+                    to: f.downstream.clone(),
+                    label: f.label.clone(),
+                })
+            })
+            .collect();
+        assert_eq!(drawn, d.diagram.edges, "the edges fg diagram draws, in its order");
     }
 
     #[test]

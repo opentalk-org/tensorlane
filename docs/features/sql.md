@@ -47,7 +47,22 @@ listed producer or a listed editable table):
   a `follow=True` job they are live inputs: a table stage polls each one every commit
   interval and passes on the rows appended since the last poll (`SqlEngine::system_since`),
   so a row-local view over them streams and a set-based one is rejected at `p.run`. The
-  catalog-backed ones (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once.
+  catalog-backed ones (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) and the fleet tables
+  (`fg.edges`, `fg.projects`, `fg.nodes`) are read once.
+- **Fleet tables.** `fg.edges`, `fg.projects` and `fg.nodes` are built when a query names
+  them, from the `Fleet` its engine serves (`SqlEngine::serve_fleet`): in test mode the
+  in-process runtime; on a cluster the node runtime asks the coordinator (`fleet`), which
+  holds the projects, the joined node runtimes, the leases and the running jobs' counters
+  in memory. `fg sql` on a store has no fleet: `fg.edges` shows the counters jobs recorded
+  when they ended, `fg.projects` and `fg.nodes` are empty.
+  - `fg.edges` has one row per `fg_graph::Flow` of each job's graph: the edges `fg diagram
+    <job>` draws, in its order, then the columns it draws inside a box (`upstream` =
+    `downstream`), then one row without `upstream` for each box nothing flows into.
+  - `rows_in` and `queued` are the progress counters the job's op (or view) already
+    reports: `queued` is `rows_in − done − cached − failed`, `pending` of `Job.progress()`,
+    the rows the op read that wait for or run in a worker. Rows waiting upstream of the
+    op's reader are not counted. An op with several input edges shows its counters on each.
+    A streaming call reports its counters when it ends.
 - **Positions.** A row-local view inherits the `_pos` of the row it came from (`__fg_pos` is
   carried through the plan). `UNION ALL` and unordered set-based views number rows in
   commit order from the table's position counter. `ORDER BY` numbers rows in order.

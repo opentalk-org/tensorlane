@@ -774,3 +774,30 @@ def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     assert "done 2 · cached 0" in ran and "one two" not in ran, ran
     del docs["words"]
     assert "words =" not in diagram(p), "a removed recipe is no longer drawn"
+
+
+def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
+    docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
+    docs["words"] = fg.op(words)(docs.text)
+    parts = p.table("parts", fg.op(split, key=None)(docs.text))
+    long = p.view("long", "SELECT _id, text FROM parts WHERE length(text) > 4")
+    j = p.run(docs.words, parts, long).wait()
+    assert j.status == "succeeded", j._error
+    edges = rows(
+        p,
+        "SELECT upstream, downstream, op, label, rows_in, queued FROM fg.edges WHERE job = ? ORDER BY _pos",
+        [j.id],
+    )
+    assert edges == [
+        {"upstream": "docs", "downstream": "parts", "op": "split", "label": ["1→N (yield)", "split(text)", "on default"], "rows_in": 2, "queued": 0},
+        {"upstream": "parts", "downstream": "long", "op": "long", "label": ["SQL"], "rows_in": 3, "queued": 0},
+        {"upstream": "docs", "downstream": "docs", "op": "words", "label": ["1→1 (return)", "words(text)", "on default"], "rows_in": 2, "queued": 0},
+    ]
+    # Every edge between two boxes is an arrow of `fg diagram <job>`, labelled with the same
+    # lines; an edge into its own table is the column the diagram writes inside the box.
+    drawn = diagram(p, j.id, "--rows", "0")
+    for e in edges:
+        if e["upstream"] != e["downstream"]:
+            assert all(f"│ {line}" in drawn for line in e["label"]), (e, drawn)
+    assert "words = words(text)" in drawn
+    assert sum(line.strip() == "v" for line in drawn.splitlines()) == 2, drawn

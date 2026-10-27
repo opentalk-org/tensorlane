@@ -101,8 +101,8 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`; per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create`, `fg store set` |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.edges` (each job's graph as `fg diagram` draws it, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -859,12 +859,14 @@ idempotent commits by row key absorb duplicates.
 it.
 - **Tokens** (`fg token create`): a project token defines, runs and queries one project; a
   node token joins one project with a host label; an operator node token serves any project
-  within its host policy. Clients read theirs from `FG_TOKEN` or
-  `~/.fieldgraph/credentials`.
+  within its host policy; the owner token is a client of every project. Clients read theirs
+  from `FG_TOKEN` or `~/.fieldgraph/credentials`.
 - **TLS** on every TCP connection; nodes use mutual TLS bound to their token.
 - **The project is the boundary.** Every message carries its project; `p.sql`, `p.get`,
   system tables, blob fetches and logs see only the caller's project, else
-  `PermissionDenied`. Each project has its own store, cache, secrets, disk-cache directory
+  `PermissionDenied`. `fg.projects` and `fg.nodes` show a project token its own project and
+  the node runtimes serving it, with their leases of that project only; they show the owner
+  token, a cluster without tokens and test mode every project and node. Each project has its own store, cache, secrets, disk-cache directory
   and worker processes; processes are never shared across projects.
 - **Host policies.** `fg node --policy <file>` lists the op names, op keys and envs a host
   accepts; on such hosts code comes from the node's own env, never from a client's bundle. Each step runs only on a host that
@@ -1327,7 +1329,8 @@ Known limits (each explained where it is defined): timing-dependent order across
 retrain on new data, online trainers continue (3.5); a feedback loop is timing-dependent
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
 inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
-system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`) are read once even in a
+system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`, `fg.edges`, `fg.projects`,
+`fg.nodes`) are read once even in a
 continuous job, the computed columns of a `store=False` view are not stored, and set-based SQL waits for complete inputs and recomputes in full when one
 changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views
 using `now()` or unversioned external reads are not stored (3.7); `t.of(T)` matches the

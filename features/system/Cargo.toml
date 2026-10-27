@@ -11,8 +11,11 @@ doctest = false
 futures.workspace = true
 fg-core.workspace = true
 fg-catalog.workspace = true
+fg-graph.workspace = true
+fg-protocol.workspace = true
 fg-tables.workspace = true
 arrow.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
