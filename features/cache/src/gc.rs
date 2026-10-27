@@ -28,6 +28,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
+use lance::dataset::transaction::Operation;
 
 use crate::store::CACHE_KEY;
 
@@ -244,7 +245,7 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         // so they no longer keep the files that hold deleted rows. A commit between the two
         // (a running job's) leaves them where they are.
         if let Some((from, to)) = tables.compact(name, Compaction::Purge).await?
-            && to == from + 1
+            && same_rows(tables, name, from, to).await?
         {
             for (tag, contents) in ds.tags().list().await.map_err(lerr)? {
                 if contents.version == from {
@@ -338,6 +339,21 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     report.jobs_collected = jobs.dropped.into_iter().collect();
     report.jobs_collected.sort();
     Ok(report)
+}
+
+/// Whether version `to` of `table` holds the rows of `from`: the versions between them only
+/// reserved fragment ids (a compaction's own).
+async fn same_rows(tables: &Tables, table: &str, from: u64, to: u64) -> Result<bool> {
+    let Some(ds) = tables.latest(table).await? else {
+        return Ok(false);
+    };
+    for v in from + 1..to {
+        match ds.read_transaction_by_version(v).await.map_err(lerr)? {
+            Some(t) if matches!(t.operation, Operation::ReserveFragments { .. }) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 fn context() -> Result<SessionContext> {

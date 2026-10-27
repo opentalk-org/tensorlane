@@ -1,7 +1,10 @@
 # Retention and `fg gc`
 
 How `features/cache/src/gc.rs` applies retention ([design.md](../design.md) sections 4 and
-8). `fg gc` runs it against the project named by `FG_PROJECT` (store `FG_STORE`).
+8). The coordinator and test mode run it on every open project once an hour
+(`GC_INTERVAL`), with the window `FG_RETENTION` sets in their environment. `fg gc` runs it
+now against the project named by `FG_PROJECT`: on its local store (`FG_STORE`), or, with
+`FG_CLUSTER`, on the coordinator, which uses the `FG_RETENTION` of `fg gc`'s environment.
 
 **Which jobs are kept.** The retention window is `FG_RETENTION`: `0`, a number of seconds,
 or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these holds:
@@ -14,8 +17,12 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
    and `__fg_recipe_c`.
 2. The Lance tags of jobs that are not kept are deleted, except tags on the latest version.
    Internal tags (which literal rows were synced) move to the latest version.
-3. The dataset is compacted. Every version older than the window is removed unless a tag
-   holds it. The latest version always stays.
+3. The dataset is compacted through `Tables::compact`, rewriting every fragment with a
+   deleted row; a commit that conflicts makes it plan again. Job tags move from the
+   compacted version to the compaction's version only when the versions between them only
+   reserved fragment ids, so a job's commit in between leaves them where they are. Every
+   version older than the window is removed unless a tag holds it. The latest version
+   always stays.
 
 **Cache entries and blobs.**
 - An op cache entry is erased when it is older than the window and no kept version of any

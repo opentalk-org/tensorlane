@@ -411,8 +411,7 @@ One rule decides what a listed streaming call does:
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
   The node runtime writes a set-based result batch by batch to local disk, then commits it
-  once. Its sorts and aggregates spill to disk past the node's memory budget (at least
-  256 MB); a hash join's build side does not spill. A duplicate `_id` anywhere in the
+  once. Its query spills like every query (section 7, "Memory"). A duplicate `_id` anywhere in the
   result fails the view before anything is committed.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
   Switching back to an earlier value is a hit while that run's version is kept: its rows
@@ -711,7 +710,8 @@ Limits are in section 10.
 3. **Deletes and updates propagate.** A version of a derived table contains only rows whose
    inputs exist in the versions it read. Per-row outputs of deleted rows disappear,
    set-based nodes recompute, and streaming calls rewind (section 3.5). Physically erasing
-   old versions (e.g. a takedown) is `fg gc` once no pinned job references them.
+   old versions (e.g. a takedown) is retention (hourly, or `fg gc` now) once no pinned job
+   references them.
 4. **Order is part of the data** (section 3.3), so order-dependent functions give the same
    result for the same input version.
 
@@ -740,7 +740,7 @@ so their draws can depend on each other.
 | Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
-| Drop old versions | Retention plus `fg gc`: unreferenced versions and cache entries go |
+| Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
 **Which ops store.** `fg.op(store=None)`, the default, resolves once per op when a job is
@@ -895,6 +895,11 @@ changes only how v1 is laid out across machines, never what a user sees.
     the total. Every queue keeps its next 4 batches in memory and shares the rest of the
     limit, a stored queue up to 64 MB; past that, stored queues spill to local disk and
     `store=False` queues block.
+  - **Queries.** Every SQL query (`p.sql`, `fg sql`, views, the queries of stages) sorts
+    and aggregates in at most the node's buffer budget (at least 256 MB; in test mode and
+    `fg sql` on a local store, the machine's memory less min(10%, 4 GB)) and spills the
+    rest to local disk. A hash join's build side does not spill: past the budget the query
+    fails with DataFusion's resources-exhausted error instead of growing.
   - **Bounded resources.** Every in-memory queue is bounded, including a stage's finished
     batches waiting for its readers; a worker gets its next
     `Batch` only after returning a `Result` (at most `concurrency` in flight); blobs
@@ -912,7 +917,8 @@ changes only how v1 is laid out across machines, never what a user sees.
   - **Gone and orphan rows** (rows of a `t.of(T)` table gone from its yields table, 1→N
     children whose parent is gone) are deleted as their query streams, 1000 `_id`s at a time. Not
     bounded: the query's `_id NOT IN (SELECT _id …)` builds a DataFusion hash table of
-    one side's `_id`s in memory, without a limit (DataFusion's hash join does not spill).
+    one side's `_id`s in memory, which fails the query past the node's buffer budget
+    (DataFusion's hash join does not spill).
   - **Disk cache.** One per machine and store, bounded by `FG_DISK_CACHE`, least recently
     used first. The bound is soft: blobs waiting for their commit (256 MB, plus one blob
     per producer writing when that fills) and the file being handed to a reader are never
@@ -1216,6 +1222,18 @@ the latest and the pinned ones stays, so a deleted row's data files are removed.
 version GC removed is an error naming the job (`VersionGone`), never silently another
 version. GC prunes the blobs of every store root against what that root's kept versions
 name, and deletes the copies a move left behind.
+- **When.** The coordinator (`fg server`) and test mode apply retention to every project
+  they have open once an hour, from an hour after opening it; `fg gc` applies it now
+  (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
+  started is collected once a client or job opens it. Runs of one project never overlap
+  in one process.
+- **Beside running jobs.** GC runs while jobs commit. A running job's tags keep the
+  versions it read, and versions younger than the window keep their files, so a reader
+  of a recent version never loses it. A compaction that conflicts with a job's commit is
+  planned again (as in-job compaction is, [tables.md](features/tables.md)), and job names
+  move to a compacted version only when no commit came between the two. With retention 0
+  every version but the latest and the tagged ones goes at once, so a scan of an older
+  version still running can fail.
 
 ## 9 Use cases (acceptance: each uses only the rules above)
 

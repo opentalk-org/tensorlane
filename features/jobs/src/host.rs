@@ -1225,11 +1225,17 @@ mod tests {
         let done = std::sync::atomic::AtomicBool::new(false);
         let writer = async {
             for i in 0..commits {
-                host.tables
+                let v = host
+                    .tables
                     .append_rows("t", vec![numbered(i * 10, 10)])
                     .await
+                    .unwrap()
                     .unwrap();
                 host.tables.appended("t");
+                // A job that read the table after its first 5 commits.
+                if i == 4 {
+                    host.tables.tag("t", "job-early", v).await.unwrap();
+                }
             }
             done.store(true, std::sync::atomic::Ordering::SeqCst);
         };
@@ -1257,8 +1263,10 @@ mod tests {
             count(&host, "SELECT count(DISTINCT _id) FROM t").await,
             commits * 10
         );
+        let early = host.tables.tag_version("t", "job-early").await.unwrap();
         let ds = host.tables.latest("t").await.unwrap().unwrap();
-        assert_eq!(ds.versions().await.unwrap().len(), 1);
+        let ds = ds.checkout_version(early.unwrap()).await.unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 50);
     }
 
     #[tokio::test]

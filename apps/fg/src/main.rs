@@ -71,7 +71,9 @@ enum Command {
     /// Query from a shell: a local project (`FG_PROJECT`, `FG_STORE`), or one on the
     /// cluster `FG_CLUSTER=fg://host:port` (with `FG_TOKEN`, `FG_CA`).
     Sql { query: String },
-    /// Apply retention now.
+    /// Apply retention now (the coordinator and test mode apply it every hour): to a local
+    /// project (`FG_PROJECT`, `FG_STORE`), or one on the cluster `FG_CLUSTER`. The window
+    /// is `FG_RETENTION` (default 7d).
     Gc,
     /// Print the project's pipeline as a box diagram in a markdown ```text fence: the
     /// definitions its jobs were submitted with, or with JOB what that job ran and its
@@ -166,7 +168,7 @@ async fn local_project(
     let store = Store::open(&store, &cache).await?;
     let dir = store
         .local_dir()
-        .context("fg sql against a remote store needs a cluster")?
+        .context("a remote store is reached through its cluster: set FG_CLUSTER")?
         .to_path_buf();
     let url = std::env::var("FG_CATALOG")
         .unwrap_or_else(|_| format!("sqlite://{}", dir.join("_catalog.sqlite").display()));

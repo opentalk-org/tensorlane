@@ -370,7 +370,7 @@ Rust serving the per-row op `double`.
 - A blob whose hash `blobs.lance` already holds is not written again. Two nodes settling
   the same new hash at the same moment can each write it: the lookup and the append are
   not one transaction. Reads take either row; GC removes both.
-- `fg gc` deletes unreferenced hashes and merges runs of adjacent packs under 32 MB of
+- Retention (hourly, or `fg gc`) deletes unreferenced hashes and merges runs of adjacent packs under 32 MB of
   blob bytes (read from the blob descriptors) into packs of about 32 MB. Larger packs are
   never rewritten: a pack whose blobs are all deleted goes away, a partly deleted one keeps
   its deleted bytes. Pack count stays near bytes stored / 32 MB plus the large packs.

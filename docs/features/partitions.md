@@ -117,7 +117,7 @@ side).
   it waits for that log too, so that log goes within 20 ms. Its commit resolves once that
   log is built.
 - Files of an entry the coordinator refuses (a stale lease, or a node that dies before its
-  log is registered) are referenced by no version; `fg gc` deletes them once they are older
+  log is registered) are referenced by no version; retention deletes them once they are older
   than Lance's 7-day threshold for unreferenced files, so files of a log still in flight
   are never deleted.
 - The node then calls `log` on the coordinator. The coordinator checks every entry's

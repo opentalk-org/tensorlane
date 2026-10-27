@@ -41,7 +41,8 @@ for a job in test mode.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
   holds its row, so the cell finds its row by `_id`.
-- Old versions keep the old files until `fg gc`. A job yielding 1M rows in test mode (200
+- Old versions keep the old files until retention removes the versions (hourly, once
+  they are older than the window; [cache.md](cache.md)). A job yielding 1M rows in test mode (200
   ms commits, 1 455 versions) ends with 48 fragments instead of 1 299 and 12 MB of manifests
   instead of 111 MB, growing linearly with the commits. It stores 147 MB of data files
   instead of 53 MB and 156 MB of index files instead of 74 MB, because each fragment of
