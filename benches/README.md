@@ -48,6 +48,7 @@ uv run --project python python benches/append.py 400000 cluster   # client appen
 python/.venv/bin/python benches/zone_maps.py gen STORE 2000000 20 [key]  # zone maps and index=
 python/.venv/bin/python benches/zone_maps.py query STORE
 FG_BENCH_MOTO_PYTHON=… uv run --project python python benches/store_latency.py 50 ABFGCDEH 3 OUT.csv H=100 GS=20
+FG_BENCH_MOTO_PYTHON=… uv run --project python python benches/store_latency.py 100 HRS 1 OUT.csv E=6000 H=1500 HB=98304 HBMAX=491520 HV=33
 ```
 
 The Python benches use the extension as `uv sync` builds it (the `dev` profile, design
@@ -1212,6 +1213,68 @@ of 3 runs for the H workloads, 2 for A and D.
   before, 2 556 and 1 981 after.
 - The test-mode worker times a call from when its thread holds the GIL, so chunks waiting
   for each other's Python calls do not count as compute either.
+
+## Blob read-ahead
+
+`store_latency.py RTT HRS 1 OUT.csv E=6000 H=1500 S=1500 HV=33` (test mode, debug build,
+moto behind the latency proxy, a shared 6-core host whose load drifted during the runs).
+Before is `77b3a36`, after is this section's commit:
+
+- `fetch_many` keeps 64 MB of blob reads in flight, 256 reads at most, instead of 64 reads.
+- A streaming call's feed reads ahead in 256-row pieces and fetches their blobs, about
+  256 MB ahead of its reader.
+- A table stage opens more chunks at once while its chunks wait longer than they compute.
+
+Blob sizes follow 24 kHz audio clips of 2–10 s: 96 KB, 256 KB, 480 KB, and uniform
+96–480 KB ("mixed", about 290 KB). 64 KB is the old default. Each run reads 1 500 blobs
+(750 of 480 KB, from 3 000 rows: at 6 000 rows of 480 KB moto ran out of memory) with a
+cold disk cache. One run per cell. Items/s count the whole job, its start and end included
+(about 4–5 s at RTT 100); MB/s in brackets count from the first `.blob` GET to the last.
+
+| Size | RTT | R ceiling MB/s | H items/s (MB/s) | H_10ms items/s (MB/s) | S items/s (MB/s) |
+| --- | --- | --- | --- | --- | --- |
+| 64 KB | 0 | 50 | 817 → 756 (64) | 81 → 96 (10) | 120 → 740 (65) |
+| 96 KB | 0 | 78 | 786 → 668 (83) | 79 → 96 (15) | 85 → 690 (96) |
+| 256 KB | 0 | 180 | 706 → 618 (199) | 54 → 95 (41) | 71 → 712 (247) |
+| 480 KB | 0 | 291 | 489 → 343 (216) | 67 → 90 (95) | 16 → 308 (195) |
+| mixed | 0 | 207 | 663 → 581 (208) | 66 → 95 (45) | 16 → 677 (257) |
+| 64 KB | 50 | 51 | 334 → 309 (56) | → 83 (10) | → 360 (63) |
+| 96 KB | 50 | 81 | 326 → 312 (80) | → 83 (15) | → 364 (97) |
+| 256 KB | 50 | 190 | 333 → 308 (191) | → 81 (39) | → 286 (163) |
+| 480 KB | 50 | 319 | → 191 (297) | → 72 (98) | → 233 (462) |
+| mixed | 50 | 133 | 321 → 229 (119) | → 81 (43) | → 329 (229) |
+| 64 KB | 100 | 55 | 204 → 200 (49) | → 74 (10) | 2.2 → 239 (59) |
+| 96 KB | 100 | 77 | 188 → 205 (69) | → 73 (15) | → 225 (73) |
+| 256 KB | 100 | 194 | 175 (108) → 205 (168) | 60 (20) → 74 (39) | → 233 (221) |
+| 480 KB | 100 | 312 | → 116 (241) | → 58 (92) | → 120 (235) |
+| mixed | 100 | 179 | 166 (101) → 197 (162) | 59 (22) → 73 (43) | → 210 (188) |
+
+- **R** is the harness ceiling: the same ranged GETs from 4 processes of 32 threads, through
+  the proxy. It holds at 600–850 GETs/s whatever the RTT, so moto, not the RTT, bounds
+  every cell. 120 MB/s of mixed clips is about 400 GETs/s; moto serves twice that, and
+  120 MB/s of 96 KB clips (1 250 GETs/s) is past it.
+- **S**, a training loader over a stream, is the case this change is for. Before, each row
+  waited for its own blob, and looking a blob up scanned the pack's unindexed fragments:
+  16–20 requests a row. S at 64 KB and RTT 100 read 2.2 rows/s (0.14 MB/s; one run of
+  100 rows, 136 s); the other before cells at RTT 50 and 100 were not run for that reason.
+  After, S fetches its blobs ahead in 64 MB of reads in flight, at 188–235 MB/s from first
+  to last GET at RTT 100 for clips of 256 KB and more.
+- **H** (a 1→1 op) reads its blobs 1.6× as fast from first to last GET at RTT 100 (101 →
+  162 MB/s mixed). Its whole-job rate changes within run-to-run spread: the job's start and
+  end take as long as its reads. At RTT 0 and 50 it runs 4–30 % fewer rows a second than
+  before. The before runs at RTT 0 and 50 come from an earlier session on the same host
+  (480 KB at RTT 0 from a third one), so part of that gap is load.
+- **H_10ms** (10 ms of compute a row) runs 1.2–1.8× as many rows a second: its chunks of
+  about 10 rows each wait for a probe and a fetch, and lanes keep more of them in flight.
+- A, B, D and E at RTT 100, 2 runs each: A 3 601–3 645 → 3 581–3 638 rows/s, B 10 674–
+  10 680 → 10 532–10 688, D 1 549–1 833 → 1 794–1 839, E 171–194 → 205 rows/s.
+
+What these runs do not show:
+
+- A blob lookup scans every pack fragment its index does not cover, and descriptors read
+  each touched pack's data file: 100–600 ms per fetch at RTT 100 in the request logs.
+- A remote DDP rank's feed (`PeerFeed`) and `by=` readers read no blob ahead.
+- Nothing ran on real S3 or across machines.
 
 ## Compaction during a job
 
