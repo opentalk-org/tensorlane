@@ -296,6 +296,34 @@ def test_logging_output_is_captured_per_op(p):
         logging.getLogger("fg-test-lib").removeHandler(handler)
 
 
+def shout(x: int) -> int:
+    print(f"shout {x}")
+    return x
+
+
+def echo(xs: Iterable[dict]) -> Iterator[dict]:
+    for r in xs:
+        print(f"echo {r['s']}")
+        yield {"s": r["s"]}
+
+
+def test_ops_sharing_a_process_keep_their_own_log_lines(p):
+    # One process runs the per-row op's batches and, alongside, the generator call reading
+    # their outputs: each fg.logs line carries the op that printed it.
+    t = p.table("t", [{"id": f"r{i:03d}", "x": i} for i in range(300)])
+    shout_op, echo_op = fg.op(shout), fg.op(echo)
+    t["s"] = shout_op(t.x)
+    out = p.table("echoed", echo_op(t))
+    p.worker("one", ops=[shout_op, echo_op], count=1)
+    j = p.run(t.s, out).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT op, line FROM fg.logs WHERE job = ?", [j.id])
+    assert sorted(r["line"] for r in got) == sorted(
+        [f"shout {i}" for i in range(300)] + [f"echo {i}" for i in range(300)]
+    )
+    assert [r for r in got if r["line"].split()[0] != r["op"]] == []
+
+
 def test_a_process_worker_logs_what_is_written_to_its_file_descriptors(shared_cluster, monkeypatch):
     def raw(x: int) -> int:
         os.write(1, f"fd1 {x}\n".encode())

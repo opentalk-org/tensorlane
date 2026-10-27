@@ -60,6 +60,9 @@ pub struct NodeOptions {
     pub worker_idle: Duration,
 }
 
+/// A job id and an op name.
+pub(crate) type JobOp = (String, String);
+
 /// One worker process slot: `index` of worker `worker` of `project` on this machine.
 pub(crate) struct Proc {
     pub id: String,
@@ -70,7 +73,8 @@ pub(crate) struct Proc {
     pub pid: AtomicU32,
     pub peer: Mutex<Option<Arc<Peer>>>,
     pub busy: AtomicBool,
-    pub logs: Arc<Mutex<Vec<LogLine>>>,
+    /// Lines the process logged, by job and op, until a request of that op takes them.
+    pub logs: Arc<Mutex<Vec<(JobOp, LogLine)>>>,
     /// Jobs this process received `Assign` for.
     pub assigned: Mutex<HashSet<String>>,
     /// Still wanted: a crash restarts it.
@@ -115,6 +119,16 @@ impl Declared {
 impl Proc {
     pub fn connected(&self) -> Option<Arc<Peer>> {
         self.peer.lock().unwrap().clone().filter(|p| !p.is_closed())
+    }
+
+    /// The lines logged so far by calls of op `of.1` in job `of.0`.
+    pub fn take_logs(&self, of: &JobOp) -> Vec<LogLine> {
+        let mut all = self.logs.lock().unwrap();
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all)
+            .into_iter()
+            .partition(|(k, _)| k == of);
+        *all = rest;
+        mine.into_iter().map(|(_, l)| l).collect()
     }
 }
 
@@ -234,6 +248,7 @@ struct Relayed {
     proc: Arc<Proc>,
     /// The call's seq on the process connection.
     call: u64,
+    of: JobOp,
     hold: Hold,
 }
 
@@ -1763,16 +1778,27 @@ impl NodeHost {
             },
             code: code.clone(),
         };
+        // Lines of requests the previous connection never answered.
+        proc.logs.lock().unwrap().clear();
         let logs = proc.logs.clone();
         let (peer, mut incoming) = Peer::start_with_tap(
             conn,
             h,
             Arc::new(move |f: &Frame| {
-                if let Message::Log { stream, line, .. } = &f.message {
-                    logs.lock().unwrap().push(LogLine {
-                        stream: stream.clone(),
-                        line: line.clone(),
-                    });
+                if let Message::Log {
+                    job,
+                    op,
+                    stream,
+                    line,
+                } = &f.message
+                {
+                    logs.lock().unwrap().push((
+                        (job.clone(), op.clone()),
+                        LogLine {
+                            stream: stream.clone(),
+                            line: line.clone(),
+                        },
+                    ));
                 }
             }),
         );
@@ -2426,6 +2452,8 @@ impl NodeHost {
                     *seq = r.proc.connected().map(|p| p.seq()).unwrap_or(0);
                 }
                 let out = crate::pool::exec_on(&r.proc, f).await;
+                // Lines of relayed calls do not reach the peer: they are dropped here.
+                r.proc.take_logs(&r.of);
                 let ends = matches!(&out, Ok(f) if matches!(f.message, Message::Return { .. }));
                 if closing || ends || out.is_err() {
                     self.relayed
@@ -2444,6 +2472,7 @@ impl NodeHost {
                 ..
             } => {
                 let (op, mode, process) = (op.clone(), *mode, *process);
+                let of = (job.clone(), op.clone());
                 let job = self.relayed_job(job).await?;
                 let (proc, hold) = match (mode, process) {
                     (fg_protocol::BatchMode::Stream | fg_protocol::BatchMode::Source, Some(k)) => {
@@ -2490,6 +2519,7 @@ impl NodeHost {
                 let relayed = Relayed {
                     proc: proc.clone(),
                     call: local_seq,
+                    of,
                     hold,
                 };
                 if mode == fg_protocol::BatchMode::Stream {
@@ -2502,6 +2532,7 @@ impl NodeHost {
                     );
                 }
                 let mut r = crate::pool::exec_on(&proc, f).await;
+                proc.take_logs(&relayed.of);
                 // The reply crosses machines: GPU handles stay here, released by their producer.
                 if let Ok(reply) = &mut r
                     && let Some(body) = &reply.body
