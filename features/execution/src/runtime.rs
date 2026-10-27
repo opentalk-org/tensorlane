@@ -179,8 +179,7 @@ impl Ctx {
         if let Some(c) = caches.get(op) {
             return Ok(c.clone());
         }
-        self.control.index_cache(op).await?;
-        let c = Arc::new(fg_cache::OpCache::open(&self.tables, op).await?);
+        let c = Arc::new(fg_cache::OpCache::open(&self.tables, op, &self.job_id).await?);
         caches.insert(op.to_string(), c.clone());
         Ok(c)
     }

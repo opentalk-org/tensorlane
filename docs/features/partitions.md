@@ -137,8 +137,9 @@ side).
   entries, set-based views (one prepared write of the whole view: files, no rows), and
   system records (`fg.calls`, `fg.errors`, `fg.logs`). System records do not wait for
   their log, except at the end of a run, which waits until they are in Lance. An op
-  cache's key index the coordinator brings up to date too (`index_cache`), when a node
-  runtime asks: before a run probes the cache and after it wrote entries.
+  cache's key index the coordinator brings up to date too: when it plans a job, before it
+  tags the version the job probes (`fg_cache::snapshot`), and when a node runtime asks
+  (`index_cache`) after a run wrote entries.
 - The coordinator compacts every table it commits rows to, project tables included,
   after every 64 such commits ([tables.md](tables.md), "Compaction"). Cells nodes prepared
   on the fragments it rewrites are refused as stale and prepared again (above).

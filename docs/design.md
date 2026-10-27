@@ -970,7 +970,8 @@ changes only how v1 is laid out across machines, never what a user sees.
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
   pinned recipe, then the op cache. The batch's cell keys go in `IN (...)` lists of 2048
   to a scan of `cache:<op>` through its scalar key index, and the entries found go into a
-  hash map for that batch only. Memory follows the batch, not the cache.
+  hash map for that batch only. Memory follows the batch, not the cache. A job probes the
+  version of `cache:<op>` that was latest when it was planned, tagged with its id.
 - **`by=` routing.** Keys hash to 4096 fixed buckets: bucket = `u64_le(h[0..8]) mod 4096`,
   where `h = BLAKE3.keyed_hash(BLAKE3("fg-cell" ‖ 32 zero bytes), v)` and `v` is the key's
   encoding: a string is `"s" ‖ u64_le(len) ‖ its UTF-8 bytes`, an integer `"i" ‖ i128_le`,
@@ -1227,10 +1228,16 @@ name, and deletes the copies a move left behind.
   (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
   started is collected once a client or job opens it. Runs on one open project never
   overlap.
-- **Beside running jobs.** GC runs while jobs commit. A running job's tags keep the
-  versions it read, and versions younger than the window keep their files, so a reader
-  of a recent version never loses it. A compaction that conflicts with a job's commit is
-  planned again (as in-job compaction is, [tables.md](features/tables.md)), and job names
+- **Beside running jobs.** GC runs while jobs commit. It never removes what a queued or
+  running job can still read or name:
+  - the versions of its inputs and of the op caches it probes, as they were when it was
+    planned: its tags hold them, with their files and the blobs they name, and stay on
+    them while it runs
+  - every blob written since it was submitted
+
+  Versions younger than the window keep their files, so a reader of a recent version
+  never loses it. A compaction that conflicts with a job's commit is planned again (as
+  in-job compaction is, [tables.md](features/tables.md)), and the names of finished jobs
   move to a compacted version only when no commit came between the two.
 
 ## 9 Use cases (acceptance: each uses only the rules above)

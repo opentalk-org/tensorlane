@@ -103,6 +103,8 @@ fn lerr(e: lance::Error) -> Error {
 }
 
 struct Jobs {
+    /// Queued or running: their tags stay on the versions they read.
+    active: HashSet<String>,
     kept: HashSet<String>,
     dropped: HashSet<String>,
     /// Blobs written after this time (µs) may belong to a job still committing.
@@ -111,6 +113,7 @@ struct Jobs {
 
 async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
     let mut jobs = Jobs {
+        active: HashSet::new(),
         kept: HashSet::new(),
         dropped: HashSet::new(),
         blob_cutoff: cutoff,
@@ -119,6 +122,7 @@ async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
         let active = matches!(j.status.as_str(), "queued" | "running");
         if active {
             jobs.blob_cutoff = jobs.blob_cutoff.min(j.submitted);
+            jobs.active.insert(j.id.clone());
         }
         let ended = j.finished.unwrap_or(j.submitted);
         if active || j.pinned || ended >= cutoff {
@@ -243,12 +247,17 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         }
         // Compaction keeps the rows: the names of the version it replaced move to its result,
         // so they no longer keep the files that hold deleted rows. A commit between the two
-        // (a running job's) leaves them where they are.
+        // (a running job's) leaves them where they are, and so does a running job, which may
+        // be reading the version it named.
         if let Some((from, to)) = tables.compact(name, Compaction::Purge).await?
             && same_rows(tables, name, from, to).await?
         {
             for (tag, contents) in ds.tags().list().await.map_err(lerr)? {
-                if contents.version == from {
+                let reading = match tag_job(catalog, &tag).await? {
+                    Some(job) => jobs.active.contains(&job),
+                    None => false,
+                };
+                if contents.version == from && !reading {
                     ds.tags().update(&tag, to).await.map_err(lerr)?;
                 }
             }

@@ -562,6 +562,13 @@ impl Coordinator {
             versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
+        futures::future::try_join_all(
+            req.graph
+                .ops
+                .iter()
+                .map(|op| fg_cache::snapshot(&self.tables, &op.name, &job_id)),
+        )
+        .await?;
         let streaming = crate::streaming::plan(
             &index,
             &crate::streaming::Inputs {

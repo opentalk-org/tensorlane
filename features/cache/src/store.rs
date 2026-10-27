@@ -36,20 +36,38 @@ const LOOKUP_CHUNK: usize = 2048;
 /// nowhere else, so its entry holds the value (`value`). A 1→N op's entries are its child
 /// rows.
 ///
-/// A job probes the entries as they were when it opened the cache, with the key index
-/// brought up to date just before (`index`): entries the job writes itself are never probed,
-/// so the probe reads the index and never a tail that grows with the job.
+/// A job probes the entries as they were when it was planned (`snapshot`), with the key
+/// index brought up to date just before: entries the job writes itself are never probed, so
+/// the probe reads the index and never a tail that grows with the job.
 #[derive(Clone)]
 pub struct OpCache {
     op: String,
     snapshot: Option<Dataset>,
 }
 
+/// Index `cache:<op>` and tag its latest version with `job`, the version the job probes.
+/// GC keeps it, and the blobs its entries name, while the job is kept.
+pub async fn snapshot(tables: &Tables, op: &str, job: &str) -> Result<()> {
+    let table = format!("cache:{op}");
+    index(tables, &table).await?;
+    if let Some(v) = tables.latest_version(&table).await? {
+        tables.tag(&table, job, v).await?;
+    }
+    Ok(())
+}
+
 impl OpCache {
-    pub async fn open(tables: &Tables, op: &str) -> Result<OpCache> {
+    /// The entries `job` probes: the version `snapshot` tagged, else (the cache was made
+    /// after the job was planned) the latest.
+    pub async fn open(tables: &Tables, op: &str, job: &str) -> Result<OpCache> {
+        let table = format!("cache:{op}");
+        let snapshot = match tables.tag_version(&table, job).await? {
+            Some(_) => Some(tables.at_tag(&table, job).await?),
+            None => tables.latest(&table).await?,
+        };
         Ok(OpCache {
             op: op.to_string(),
-            snapshot: tables.latest(&format!("cache:{op}")).await?,
+            snapshot,
         })
     }
 
@@ -439,7 +457,7 @@ mod tests {
             .await
             .unwrap();
         index(&tables, "cache:count").await.unwrap();
-        let cache = OpCache::open(&tables, "count").await.unwrap();
+        let cache = OpCache::open(&tables, "count", "job-1").await.unwrap();
         let got = cache
             .lookup(&[keys[3], keys[7], Key::of(b"missing")])
             .await
@@ -489,7 +507,7 @@ mod tests {
         let ds = tables.latest("cache:count").await.unwrap().unwrap();
         // Indexed and unindexed entries compact apart: one fragment each.
         assert_eq!(ds.get_fragments().len(), 2);
-        let cache = OpCache::open(&tables, "count").await.unwrap();
+        let cache = OpCache::open(&tables, "count", "job-1").await.unwrap();
         let got = cache.lookup(&keys).await.unwrap();
         let mut found: Vec<StoredKey> = got.iter().flat_map(entry_keys).flatten().collect();
         found.sort();
@@ -571,7 +589,7 @@ mod tests {
         let entries = cell_entries(&[k1, k2], "t", "c", &["x", "y"], "job-1").unwrap();
         tables.append_rows("cache:op", vec![entries]).await.unwrap();
 
-        let cache = OpCache::open(&tables, "op").await.unwrap();
+        let cache = OpCache::open(&tables, "op", "job-1").await.unwrap();
         let got = cache
             .cells(&tables, &[k2, Key::of(b"missing")])
             .await

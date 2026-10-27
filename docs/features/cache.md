@@ -30,9 +30,18 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
   256 MB. Op caches go after every project table, and each is pruned before its own
   compaction, so the erased entries leave the store in the same run; its key index is then
   built again from the entries left.
-- A blob is erased when it is older than the window and nothing refers to it. "Refers"
-  means a kept version holds its hash, a call's `.result` value does, or a job's
-  `fg.jobs.bundle` names it. A job rebuilt from commit logs has no bundle.
+- A blob is erased when it was written before the window and before every queued or
+  running job was submitted, and nothing refers to it. "Refers" means a kept version
+  holds its hash, a call's `.result` value does, or a job's `fg.jobs.bundle` names it. A
+  job rebuilt from commit logs has no bundle.
+
+**Beside running jobs.** When the coordinator plans a job, it brings each op cache's key
+index up to date and tags the cache's latest version with the job id
+(`fg_cache::snapshot`); the job's probes read that version (`OpCache::open`). The job's
+tags on its inputs and caches keep those versions while it is kept, so an entry it hits
+keeps its cell's blobs until the job is collected, even after GC erased the entry from the
+latest version. While the job is queued or running, a compaction leaves its tags where
+they are: the version it holds open keeps its files.
 
 **Records.** Job, call, error and log records are never removed. Each collected job is
 recorded in the catalog. Reading one of its removed versions raises `VersionGone`, naming

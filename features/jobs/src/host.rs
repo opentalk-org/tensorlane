@@ -1270,6 +1270,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_leaves_a_running_jobs_tag_on_the_version_it_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+            budget(),
+        )
+        .await
+        .unwrap();
+        host.declare("t", None).await.unwrap();
+        host.tables
+            .append_rows("t", vec![numbered(0, 10)])
+            .await
+            .unwrap();
+        host.tables.delete("t", "_id = 'r0'").await.unwrap();
+        host.catalog
+            .insert_job(&fg_catalog::JobRow {
+                id: "job-r".into(),
+                name: None,
+                status: "running".into(),
+                submitted: fg_catalog::now_micros(),
+                started: None,
+                finished: None,
+                git_commit: None,
+                git_dirty_hash: None,
+                bundle: None,
+                client_host: None,
+                targets: "[]".into(),
+                pinned: false,
+                inputs: "[]".into(),
+                error: None,
+            })
+            .await
+            .unwrap();
+        let read = host.tables.latest("t").await.unwrap().unwrap();
+        host.tables
+            .tag("t", "job-r", read.version().version)
+            .await
+            .unwrap();
+        host.collect(Duration::ZERO).await.unwrap();
+        assert_eq!(
+            host.tables.tag_version("t", "job-r").await.unwrap(),
+            Some(read.version().version)
+        );
+        let rows: Vec<RecordBatch> = read
+            .scan()
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows.iter().map(|b| b.num_rows()).sum::<usize>(), 9);
+    }
+
+    #[tokio::test]
     async fn retention_is_applied_at_each_tick_while_the_host_is_open() {
         let dir = tempfile::tempdir().unwrap();
         let host = Arc::new(

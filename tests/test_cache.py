@@ -485,6 +485,45 @@ def test_a_bundle_uploaded_for_a_refused_run_is_uploaded_again(p, tmp_path, monk
         assert tar.extractfile("settings.py").read() == b"LR = 2\n"
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
+def test_gc_beside_a_job_keeps_the_blobs_of_cache_entries_it_hits(p, tmp_path):
+    import threading
+
+    started, gate = threading.Event(), threading.Event()
+
+    def shout(path: str) -> pathlib.Path:
+        out = pathlib.Path(path).with_suffix(".out")
+        out.write_text(pathlib.Path(path).read_text().upper())
+        return out
+
+    def first_size(f: pathlib.Path) -> int:
+        return len(f.read_bytes())
+
+    def size_after_gc(f: pathlib.Path) -> int:
+        started.set()
+        gate.wait(60)
+        return len(f.read_bytes())
+
+    src = tmp_path / "a.txt"
+    src.write_text("hello")
+    files = p.table("files", [{"id": "a", "path": str(src)}])
+    # Unnamed: its value lives only in the op cache's entry.
+    shouted = fg.op(shout, name="shout", store=True)(files.path)
+    files["n"] = fg.op(first_size)(shouted)
+    assert p.run(files.n).wait().status == "succeeded"
+    before = stored_blobs(p._runtime.store_uri)
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        files["m"] = fg.op(size_after_gc)(shouted)
+    j = p.run(files.m)
+    assert started.wait(60)
+    fg_cli(p, "gc", FG_RETENTION="0")
+    gate.set()
+    assert j.wait(60).status == "succeeded", j._error
+    assert progress(j)["shout"]["cached"] == 1
+    assert rows(p, "SELECT m FROM files") == [{"m": 5}]
+    assert before <= stored_blobs(p._runtime.store_uri), "a blob the running job hit was erased"
+
+
 def test_gc_keeps_versions_within_the_retention_window(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = DOUBLE(t.x)
