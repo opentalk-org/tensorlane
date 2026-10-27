@@ -1369,3 +1369,48 @@ def test_sim_a_ddp_group_restarts_whole_when_a_machine_dies(sim, module, counter
     assert any(e["rank"] == 0 and e["start"] > 0 for e in again), "rank 0 resumed from a checkpoint"
     steps = [r["step"] for r in rows(p, "SELECT step FROM states ORDER BY _pos")]
     assert steps == sorted(set(steps)) and steps[-1] == 80, steps
+
+
+def test_fg_nodes_show_the_partition_leases_each_node_holds(tmp_path, monkeypatch, module):
+    import fcntl
+
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b"):
+            c.node(h)
+        m = module(
+            """
+            import fcntl
+
+            def gated(x: int, gate: str) -> int:
+                with open(gate) as f:
+                    fcntl.flock(f, fcntl.LOCK_SH)
+                return x
+            """
+        )
+        p = c.project(monkeypatch)
+        gate = tmp_path / "gate"
+        gate.write_text("")
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
+        t["y"] = fg.op(m.gated)(t.x, gate=str(gate))
+        with open(gate) as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            job = p.run(t.y)
+
+            def partition_leases():
+                got = rows(p, "SELECT host, leases FROM fg.nodes")
+                return {
+                    (n["host"], lease["lo"], lease["hi"])
+                    for n in got
+                    for lease in n["leases"]
+                    if lease["job"] == job.id and lease["lo"] is not None
+                }
+
+            leases = wait_for(
+                lambda: {h for h, _, _ in partition_leases()} == {"a", "b"} and partition_leases()
+            )
+            assert all(lo < hi for _, lo, hi in leases), leases
+        assert job.wait(120).status == "succeeded", job._error
+        assert not partition_leases()
+    finally:
+        c.close()

@@ -75,7 +75,80 @@ OPS = """
 
     def secret_of(x: int, value: str) -> str:
         return value
+
+    def gated(x: int, gate: str) -> int:
+        import fcntl
+
+        with open(gate) as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+        return x
 """
+
+
+@contextlib.contextmanager
+def gated_job(p, m, gate: pathlib.Path):
+    """A job of `p` whose op waits while the block runs."""
+    import fcntl
+
+    gate.write_text("")
+    t = p.table("gated", [{"id": str(i), "x": i} for i in range(4)])
+    t["y"] = fg.op(m.gated)(t.x, gate=str(gate))
+    with open(gate) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        job = p.run(t.y)
+        yield job
+    assert job.wait(120).status == "succeeded", job._error
+
+
+def leased(p, job):
+    """The hosts holding a lease of `job`, as `p` sees them in fg.nodes."""
+    nodes = rows(p, "SELECT host, leases FROM fg.nodes")
+    return {n["host"] for n in nodes for lease in n["leases"] if lease["job"] == job.id}
+
+
+def test_fleet_tables_show_every_project_and_node_of_a_cluster_without_tokens(cluster, monkeypatch, tmp_path):
+    cluster.node("h1", ["cpu"])
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+    a, b = client(cluster, monkeypatch, "aa", None), client(cluster, monkeypatch, "bb", None)
+    b.table("nums", [{"id": "a", "x": 1}])
+    for p in (a, b):
+        got = {r["name"]: r for r in rows(p, "SELECT name, store, created, opened FROM fg.projects")}
+        assert set(got) == {"aa", "bb"}
+        assert got["bb"]["store"].endswith("/bb") and got["bb"]["created"] and got["bb"]["opened"]
+    with gated_job(a, m, tmp_path / "gate") as job:
+        assert wait_for(lambda: leased(b, job), what="a lease of the job") == {"h1"}
+        [node] = rows(b, "SELECT id, host, labels, cpu, memory, budget, alive, leases FROM fg.nodes")
+        assert node["host"] == "h1" and node["labels"] == ["cpu"] and node["alive"]
+        assert node["cpu"] >= 1 and node["budget"] == "1024.0 GB" and node["memory"].endswith(" GB")
+        assert {(lease["project"], lease["job"]) for lease in node["leases"]} >= {("aa", job.id)}
+        assert node["id"].startswith("node-h1-")
+    assert not leased(b, job), "a finished job holds no lease"
+
+
+def test_fleet_tables_show_a_project_token_its_project_and_the_nodes_serving_it(
+    cluster, monkeypatch, tmp_path
+):
+    cluster.node("shared", [], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
+    cluster.node("qonly", [], FG_TOKEN=token(cluster, "--node", "--project", "qq", "--hosts", "q"))
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
+    q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
+    owner = client(cluster, monkeypatch, "pp", token(cluster, "--owner"))
+    p.table("nums", [{"id": "a", "x": 1}])
+    with gated_job(q, m, tmp_path / "gate") as job:
+        hosts = wait_for(lambda: leased(q, job), what="a lease of the job")
+        assert hosts <= {"shared", "qonly"}
+        assert {r["name"] for r in rows(p, "SELECT name FROM fg.projects")} == {"pp"}
+        assert {r["name"] for r in rows(q, "SELECT name FROM fg.projects")} == {"qq"}
+        assert {r["host"] for r in rows(p, "SELECT host FROM fg.nodes")} == {"shared"}
+        assert {r["host"] for r in rows(q, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
+        assert not leased(p, job), "pp sees no lease of qq's job"
+        assert not rows(p, "SELECT job FROM fg.edges WHERE job = ?", [job.id])
+        assert {r["name"] for r in rows(owner, "SELECT name FROM fg.projects")} == {"pp", "qq"}
+        assert {r["host"] for r in rows(owner, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
+        assert leased(owner, job) == hosts
+    with pytest.raises(Exception, match="--owner takes no other option"):
+        token(cluster, "--owner", "--project", "pp")
 
 
 def test_project_tokens_keep_projects_apart(cluster, monkeypatch, tmp_path):

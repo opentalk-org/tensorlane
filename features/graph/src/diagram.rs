@@ -642,7 +642,8 @@ pub fn describe(
         b.edge(None, &key, None, vec![]);
     }
     // The diagram's edges first, in its order.
-    b.flows.sort_by_key(|f| f.upstream.is_none() || f.upstream.as_ref() == Some(&f.downstream));
+    b.flows
+        .sort_by_key(|f| f.upstream.is_none() || f.upstream.as_ref() == Some(&f.downstream));
     Ok(Described {
         diagram: Diagram {
             boxes: b.boxes,
@@ -726,30 +727,35 @@ mod tests {
             "tables": [
                 {"name": "docs", "source": "editable", "named": true, "columns": [{"name": "words", "node": "w", "stored": true}]},
                 {"name": "parts", "source": "node", "node": "s", "named": true, "columns": []},
-                {"name": "long", "source": "node", "node": "v", "named": true, "columns": []}
+                {"name": "long", "source": "node", "node": "v", "named": true, "columns": []},
+                {"name": "notes", "source": "editable", "named": true, "columns": []}
             ]
         }))
         .unwrap();
         let d = describe(&spec, &|_, _, _| false, &Counts::new(), None).unwrap();
-        let flows: Vec<(Option<&str>, &str, Option<&str>, Vec<&str>)> = d
-            .flows
-            .iter()
-            .map(|f| {
-                (
-                    f.upstream.as_deref(),
-                    f.downstream.as_str(),
-                    f.op.as_deref(),
-                    f.label.iter().map(String::as_str).collect(),
-                )
-            })
-            .collect();
-        let call = |c| vec![c, "on default"];
+        let flow = |up: Option<&str>, down: &str, op: Option<&str>, label: &[&str]| Flow {
+            upstream: up.map(str::to_string),
+            downstream: down.into(),
+            op: op.map(str::to_string),
+            label: label.iter().map(|l| l.to_string()).collect(),
+        };
         assert_eq!(
-            flows,
+            d.flows,
             [
-                (Some("docs"), "parts", Some("split"), [vec!["1→N (yield)"], call("split(text)")].concat()),
-                (Some("parts"), "long", Some("long"), vec!["SQL"]),
-                (Some("docs"), "docs", Some("words"), [vec!["1→1 (return)"], call("words(text)")].concat()),
+                flow(
+                    Some("docs"),
+                    "parts",
+                    Some("split"),
+                    &["1→N (yield)", "split(text)", "on default"]
+                ),
+                flow(Some("parts"), "long", Some("long"), &["SQL"]),
+                flow(
+                    Some("docs"),
+                    "docs",
+                    Some("words"),
+                    &["1→1 (return)", "words(text)", "on default"]
+                ),
+                flow(None, "notes", None, &[]),
             ]
         );
         let drawn: Vec<Edge> = d
@@ -764,7 +770,10 @@ mod tests {
                 })
             })
             .collect();
-        assert_eq!(drawn, d.diagram.edges, "the edges fg diagram draws, in its order");
+        assert_eq!(
+            drawn, d.diagram.edges,
+            "the edges fg diagram draws, in its order"
+        );
     }
 
     #[test]

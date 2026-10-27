@@ -789,9 +789,30 @@ def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
         [j.id],
     )
     assert edges == [
-        {"upstream": "docs", "downstream": "parts", "op": "split", "label": ["1→N (yield)", "split(text)", "on default"], "rows_in": 2, "queued": 0},
-        {"upstream": "parts", "downstream": "long", "op": "long", "label": ["SQL"], "rows_in": 3, "queued": 0},
-        {"upstream": "docs", "downstream": "docs", "op": "words", "label": ["1→1 (return)", "words(text)", "on default"], "rows_in": 2, "queued": 0},
+        {
+            "upstream": "docs",
+            "downstream": "parts",
+            "op": "split",
+            "label": ["1→N (yield)", "split(text)", "on default"],
+            "rows_in": 2,
+            "queued": 0,
+        },
+        {
+            "upstream": "parts",
+            "downstream": "long",
+            "op": "long",
+            "label": ["SQL"],
+            "rows_in": 3,
+            "queued": 0,
+        },
+        {
+            "upstream": "docs",
+            "downstream": "docs",
+            "op": "words",
+            "label": ["1→1 (return)", "words(text)", "on default"],
+            "rows_in": 2,
+            "queued": 0,
+        },
     ]
     # Every edge between two boxes is an arrow of `fg diagram <job>`, labelled with the same
     # lines; an edge into its own table is the column the diagram writes inside the box.

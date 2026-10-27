@@ -586,6 +586,33 @@ def test_progress_shows_rows_pending_while_they_compute(p):
     assert progress(j.wait())["slow"]["done"] == 60
 
 
+def gated(x: int, gate: str) -> int:
+    """Returns once the test releases its lock on `gate`."""
+    import fcntl
+
+    with open(gate) as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+    return x
+
+
+def test_fg_edges_show_the_rows_an_op_has_queued_while_it_runs(p, tmp_path):
+    import fcntl
+
+    gate = tmp_path / "gate"
+    gate.write_text("")
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(20)])
+    t["y"] = fg.op(gated)(t.x, gate=str(gate))
+    with open(gate) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        j = p.run(t.y)
+        query = "SELECT rows_in, queued FROM fg.edges WHERE job = ? AND op = 'gated'"
+        [live] = wait_for(lambda: [r for r in rows(p, query, [j.id]) if r["queued"]], what="queued rows")
+        assert 0 < live["queued"] <= live["rows_in"] <= 20 and j.status == "running"
+        fcntl.flock(held, fcntl.LOCK_UN)
+    assert j.wait(60).status == "succeeded", j._error
+    assert rows(p, query, [j.id]) == [{"rows_in": 20, "queued": 0}]
+
+
 def six_rows(rows: Iterable[dict]) -> Iterator[dict]:
     for i in range(6):
         yield {"id": str(i)}

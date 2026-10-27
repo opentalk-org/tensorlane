@@ -81,6 +81,19 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     lines = list(j.logs(op=loud))
     shouted = {line for line in lines if line.startswith("shouting")}
     check("job.logs(op=) and fg.logs", shouted == {f"shouting 'item {i}'" for i in range(1, 9)}, lines)
+    edges = p.sql(
+        "SELECT upstream, downstream, rows_in, queued FROM fg.edges WHERE job = ? AND op = 'shout'", [j.id]
+    ).to_pylist()
+    check(
+        "fg.edges: the job's graph with each op's rows in and queued",
+        edges == [{"upstream": "products", "downstream": "products", "rows_in": 8, "queued": 0}],
+        edges,
+    )
+    projects = {r["name"] for r in p.sql("SELECT name FROM fg.projects").to_pylist()}
+    nodes = p.sql("SELECT host, alive FROM fg.nodes").to_pylist()
+    check(
+        "fg.projects and fg.nodes", p.name in projects and any(n["alive"] for n in nodes), (projects, nodes)
+    )
     pr = {r["op"]: r for r in j.progress().to_pylist()}["shout"]
     check(
         "job.progress(): rows in, done, cached, failed",
