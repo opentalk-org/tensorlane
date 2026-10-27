@@ -1269,6 +1269,67 @@ mod tests {
         assert_eq!(ds.count_rows(None).await.unwrap(), 50);
     }
 
+    fn job_row(id: &str, status: &str) -> fg_catalog::JobRow {
+        let now = fg_catalog::now_micros();
+        fg_catalog::JobRow {
+            id: id.into(),
+            name: None,
+            status: status.into(),
+            submitted: now,
+            started: None,
+            finished: (status != "running").then_some(now),
+            git_commit: None,
+            git_dirty_hash: None,
+            bundle: None,
+            client_host: None,
+            targets: "[]".into(),
+            pinned: false,
+            inputs: "[]".into(),
+            error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn retention_removes_a_collected_jobs_tag_once_its_version_is_not_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+            budget(),
+        )
+        .await
+        .unwrap();
+        host.declare("t", None).await.unwrap();
+        let v = host
+            .tables
+            .append_rows("t", vec![numbered(0, 10)])
+            .await
+            .unwrap()
+            .unwrap();
+        host.catalog
+            .insert_job(&job_row("job-f", "succeeded"))
+            .await
+            .unwrap();
+        host.tables.tag("t", "job-f", v).await.unwrap();
+        let report = host.collect(Duration::ZERO).await.unwrap();
+        assert_eq!(report.jobs_collected, ["job-f"]);
+        assert_eq!(
+            host.tables.tag_version("t", "job-f").await.unwrap(),
+            Some(v)
+        );
+        host.tables
+            .append_rows("t", vec![numbered(10, 10)])
+            .await
+            .unwrap();
+        host.collect(Duration::ZERO).await.unwrap();
+        assert_eq!(host.tables.tag_version("t", "job-f").await.unwrap(), None);
+        let ds = host.tables.latest("t").await.unwrap().unwrap();
+        assert_eq!(ds.versions().await.unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn retention_leaves_a_running_jobs_tag_on_the_version_it_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -1289,22 +1350,7 @@ mod tests {
             .unwrap();
         host.tables.delete("t", "_id = 'r0'").await.unwrap();
         host.catalog
-            .insert_job(&fg_catalog::JobRow {
-                id: "job-r".into(),
-                name: None,
-                status: "running".into(),
-                submitted: fg_catalog::now_micros(),
-                started: None,
-                finished: None,
-                git_commit: None,
-                git_dirty_hash: None,
-                bundle: None,
-                client_host: None,
-                targets: "[]".into(),
-                pinned: false,
-                inputs: "[]".into(),
-                error: None,
-            })
+            .insert_job(&job_row("job-r", "running"))
             .await
             .unwrap();
         let read = host.tables.latest("t").await.unwrap().unwrap();

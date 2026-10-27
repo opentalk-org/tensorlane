@@ -1228,15 +1228,20 @@ name, and deletes the copies a move left behind.
   (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
   started is collected once a client or job opens it. Runs on one open project never
   overlap.
-- **Beside running jobs.** GC runs while jobs commit. It never removes what a queued or
-  running job can still read or name:
+- **Beside running jobs.** GC runs while jobs commit. For each queued or running job it
+  keeps:
   - the versions of its inputs and of the op caches it probes, as they were when it was
     planned: its tags hold them, with their files and the blobs they name, and stay on
     them while it runs
   - every blob written since it was submitted
 
   Versions younger than the window keep their files, so a reader of a recent version
-  never loses it. A compaction that conflicts with a job's commit is planned again (as
+  never loses it; the blobs only such a version names, and not the latest or a tagged
+  one, are not kept. Not covered yet: a job or client commit that names a blob the store
+  held from before the job's submission and that nothing kept names (a recomputed value
+  equal to one no version holds any more, an upload of such a file, a commit outside a
+  job with retention 0), and a per-row hit whose cell a concurrent commit replaced. Such
+  a commit can name a blob GC erases. A compaction that conflicts with a job's commit is planned again (as
   in-job compaction is, [tables.md](features/tables.md)), and the names of finished jobs
   move to a compacted version only when no commit came between the two.
 

@@ -15,7 +15,8 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
 **Per table** (project tables and op caches):
 1. The data of removed recipes (`del t["c"]`) is dropped: the column and its `__fg_key_c`
    and `__fg_recipe_c`.
-2. The Lance tags of jobs that are not kept are deleted, except tags on the latest version.
+2. The Lance tags of jobs that are not kept are deleted, except tags on the latest version;
+   a later run deletes those once their version is no longer the latest.
    Internal tags (which literal rows were synced) move to the latest version.
 3. The dataset is compacted through `Tables::compact`, rewriting every fragment with a
    deleted row; a commit that conflicts makes it plan again. Job tags move from the
@@ -39,9 +40,11 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
 index up to date and tags the cache's latest version with the job id
 (`fg_cache::snapshot`); the job's probes read that version (`OpCache::open`). The job's
 tags on its inputs and caches keep those versions while it is kept, so an entry it hits
-keeps its cell's blobs until the job is collected, even after GC erased the entry from the
-latest version. While the job is queued or running, a compaction leaves its tags where
-they are: the version it holds open keeps its files.
+that holds its value (a cell of an unnamed column) keeps the blobs it names until the job
+is collected, even after GC erased the entry from the latest version. While the job is
+queued or running, a compaction leaves its tags where they are: the version it holds open
+keeps its files. What this does not cover is listed in [design.md](../design.md) section
+8, "Beside running jobs".
 
 **Records.** Job, call, error and log records are never removed. Each collected job is
 recorded in the catalog. Reading one of its removed versions raises `VersionGone`, naming

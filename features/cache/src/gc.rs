@@ -105,8 +105,9 @@ fn lerr(e: lance::Error) -> Error {
 struct Jobs {
     /// Queued or running: their tags stay on the versions they read.
     active: HashSet<String>,
-    kept: HashSet<String>,
     dropped: HashSet<String>,
+    /// Collected by an earlier run.
+    collected: HashSet<String>,
     /// Blobs written after this time (µs) may belong to a job still committing.
     blob_cutoff: i64,
 }
@@ -114,8 +115,8 @@ struct Jobs {
 async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
     let mut jobs = Jobs {
         active: HashSet::new(),
-        kept: HashSet::new(),
         dropped: HashSet::new(),
+        collected: HashSet::new(),
         blob_cutoff: cutoff,
     };
     for j in catalog.jobs().await? {
@@ -126,8 +127,11 @@ async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
         }
         let ended = j.finished.unwrap_or(j.submitted);
         if active || j.pinned || ended >= cutoff {
-            jobs.kept.insert(j.id);
-        } else if !catalog.is_collected(&j.id).await? {
+            continue;
+        }
+        if catalog.is_collected(&j.id).await? {
+            jobs.collected.insert(j.id);
+        } else {
             jobs.dropped.insert(j.id);
         }
     }
@@ -233,7 +237,10 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             }
             match tag_job(catalog, &tag).await? {
                 // The latest version stays, and so does every job's name for it.
-                Some(job) if jobs.dropped.contains(&job) && contents.version != latest => {
+                Some(job)
+                    if (jobs.dropped.contains(&job) || jobs.collected.contains(&job))
+                        && contents.version != latest =>
+                {
                     ds.tags().delete(&tag).await.map_err(lerr)?;
                 }
                 Some(_) => kept_tags.push(contents.version),
