@@ -24,6 +24,6 @@ pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 
 pub use schema::{cast_unified, unify};
 pub use tables::{
-    COMPACT_AFTER, CellWrite, Compaction, FRAGMENT_ROWS, Prepared, Tables, is_commit_conflict,
-    is_stale,
+    COMPACT_AFTER, CellWrite, Compaction, FRAGMENT_ROWS, Prepared, Tables, index_search,
+    is_commit_conflict, is_stale,
 };

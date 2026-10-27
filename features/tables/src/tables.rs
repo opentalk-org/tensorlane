@@ -566,9 +566,11 @@ impl Tables {
     }
 
     /// A past version. A version removed by GC is `VersionGone`, never another version.
+    /// Reached from the version held here when there is one: a fixed version needs no
+    /// listing of the latest.
     pub async fn at(&self, table: &str, version: u64) -> Result<Dataset> {
         let ds = self
-            .latest(table)
+            .handle(table)
             .await?
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
         ds.checkout_version(version)
@@ -1477,23 +1479,39 @@ impl Tables {
         Ok((after != before).then_some(after))
     }
 
-    /// The rows of `ds` whose `_id` is in `ids`, with `columns`: found through the `_id`
-    /// index and taken by row address (no scan of indexed fragments).
+    /// The rows of `ds` whose `_id` is in `ids`, with `columns` (which hold `_id`): found
+    /// through the `_id` index and taken by row address in one take (no scan of indexed
+    /// fragments).
     pub async fn lookup_ids(
         &self,
         ds: &Dataset,
         ids: &[&str],
         columns: &[String],
     ) -> Result<Option<RecordBatch>> {
-        let addresses = id_addresses(ds, ids).await?;
-        if addresses.is_empty() {
+        let want: HashSet<&str> = ids.iter().copied().collect();
+        let (mut rows, unindexed) = id_candidates(ds, &want).await?;
+        rows.extend(unindexed.into_values());
+        if rows.is_empty() {
             return Ok(None);
         }
-        let mut rows: Vec<u64> = addresses.into_values().collect();
         rows.sort_unstable();
         let cols: Vec<&str> = columns.iter().map(String::as_str).collect();
         let projection = ds.schema().project(&cols).map_err(lerr)?;
-        Ok(Some(ds.take_rows(&rows, projection).await.map_err(lerr)?))
+        let b = ds.take_rows(&rows, projection).await.map_err(lerr)?;
+        let got = b.column_by_name("_id").unwrap().as_string::<i32>();
+        let keep: arrow::array::BooleanArray = got
+            .iter()
+            .map(|id| Some(id.is_some_and(|id| want.contains(id))))
+            .collect();
+        if keep.true_count() == 0 {
+            return Ok(None);
+        }
+        if keep.true_count() == b.num_rows() {
+            return Ok(Some(b));
+        }
+        Ok(Some(
+            arrow::compute::filter_record_batch(&b, &keep).map_err(Error::storage)?,
+        ))
     }
 
     /// Read a version (or the latest) with optional projection and filter.
@@ -2062,82 +2080,41 @@ async fn existing_rows(ds: &Dataset, batch: &RecordBatch) -> Result<HashMap<Stri
 /// more in expression planning than the lookup. Fragments appended since the index was
 /// last folded, or all of a table too small to be indexed, are scanned.
 async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>> {
-    use lance::index::scalar::open_scalar_index;
-    use lance_index::metrics::NoOpMetricsCollector;
-    use lance_index::scalar::{SargableQuery, SearchResult};
-
     let want: HashSet<&str> = ids.iter().copied().collect();
+    let (indexed, mut out) = id_candidates(ds, &want).await?;
+    if !indexed.is_empty() {
+        let b = ds
+            .take_rows(
+                &indexed,
+                ProjectionRequest::from_columns(["_id"], ds.schema()),
+            )
+            .await
+            .map_err(lerr)?;
+        let got = b.column_by_name("_id").unwrap().as_string::<i32>();
+        for (i, a) in indexed.iter().enumerate() {
+            if want.contains(got.value(i)) {
+                out.insert(got.value(i).to_string(), *a);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The addresses the `_id` index gives for `want`, which may hold rows of other ids, and
+/// the rows of `want` in the fragments it does not cover.
+async fn id_candidates(
+    ds: &Dataset,
+    want: &HashSet<&str>,
+) -> Result<(Vec<u64>, HashMap<String, u64>)> {
     let mut out: HashMap<String, u64> = HashMap::new();
     if want.is_empty() {
-        return Ok(out);
+        return Ok((Vec::new(), out));
     }
-    let indices = ds.load_indices().await.map_err(lerr)?;
-    let segments: Vec<_> = indices.iter().filter(|i| i.name == ID_INDEX).collect();
-    let mut covered = segments
+    let values = want
         .iter()
-        .find_map(|s| s.fragment_bitmap.clone())
-        .unwrap_or_default();
-    for b in segments.iter().filter_map(|s| s.fragment_bitmap.as_ref()) {
-        covered |= b;
-    }
-    let fragments = ds.get_fragments();
-    let unindexed: Vec<_> = fragments
-        .iter()
-        .filter(|f| !covered.contains(f.id() as u32))
-        .map(|f| f.metadata().clone())
+        .map(|s| ScalarValue::Utf8(Some(s.to_string())))
         .collect();
-    if !segments.is_empty() {
-        let query = SargableQuery::IsIn(
-            want.iter()
-                .map(|s| ScalarValue::Utf8(Some(s.to_string())))
-                .collect(),
-        );
-        let mut found = Vec::new();
-        for meta in &segments {
-            let idx = open_scalar_index(ds, "_id", meta, &NoOpMetricsCollector)
-                .await
-                .map_err(lerr)?;
-            match idx
-                .search(&query, &NoOpMetricsCollector)
-                .await
-                .map_err(lerr)?
-            {
-                SearchResult::Exact(s) | SearchResult::AtMost(s) | SearchResult::AtLeast(s) => {
-                    found.extend(s.true_rows().into_addr_iter())
-                }
-            }
-        }
-        // The index may still list rows deleted since it was built.
-        let mut deleted = HashMap::new();
-        for f in &fragments {
-            if covered.contains(f.id() as u32) {
-                deleted.insert(f.id() as u64, f.get_deletion_vector().await.map_err(lerr)?);
-            }
-        }
-        let addrs: Vec<u64> = found
-            .into_iter()
-            .filter(|a| match deleted.get(&(a >> 32)) {
-                Some(Some(dv)) => !dv.contains(*a as u32),
-                Some(None) => true,
-                None => false,
-            })
-            .collect();
-        if !addrs.is_empty() {
-            let b = ds
-                .take_rows(
-                    &addrs,
-                    ProjectionRequest::from_columns(["_id"], ds.schema()),
-                )
-                .await
-                .map_err(lerr)?;
-            let got = b.column_by_name("_id").unwrap().as_string::<i32>();
-            for (i, a) in addrs.iter().enumerate() {
-                if want.contains(got.value(i)) {
-                    out.insert(got.value(i).to_string(), *a);
-                }
-            }
-        }
-    }
+    let (indexed, unindexed) = index_search(ds, ID_INDEX, "_id", values).await?;
     if !unindexed.is_empty() {
         let mut sc = ds.scan();
         sc.with_fragments(unindexed);
@@ -2157,7 +2134,74 @@ async fn id_addresses(ds: &Dataset, ids: &[&str]) -> Result<HashMap<String, u64>
             }
         }
     }
-    Ok(out)
+    Ok((indexed, out))
+}
+
+/// The row addresses the BTREE `index` over `column` gives for `values`, without the rows
+/// deleted since it was built (they may hold other values: callers check), and the
+/// fragments it does not cover, which callers scan. One search per index segment: an `IN`
+/// filter of thousands of values costs more in expression planning and refining than the
+/// search.
+pub async fn index_search(
+    ds: &Dataset,
+    index: &str,
+    column: &str,
+    values: Vec<ScalarValue>,
+) -> Result<(Vec<u64>, Vec<lance::table::format::Fragment>)> {
+    use lance::index::scalar::open_scalar_index;
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::{SargableQuery, SearchResult};
+
+    let indices = ds.load_indices().await.map_err(lerr)?;
+    let segments: Vec<_> = indices.iter().filter(|i| i.name == index).collect();
+    let mut covered = segments
+        .iter()
+        .find_map(|s| s.fragment_bitmap.clone())
+        .unwrap_or_default();
+    for b in segments.iter().filter_map(|s| s.fragment_bitmap.as_ref()) {
+        covered |= b;
+    }
+    let fragments = ds.get_fragments();
+    let unindexed: Vec<_> = fragments
+        .iter()
+        .filter(|f| !covered.contains(f.id() as u32))
+        .map(|f| f.metadata().clone())
+        .collect();
+    if segments.is_empty() {
+        return Ok((Vec::new(), unindexed));
+    }
+    let query = SargableQuery::IsIn(values);
+    let mut found = Vec::new();
+    for meta in &segments {
+        let idx = open_scalar_index(ds, column, meta, &NoOpMetricsCollector)
+            .await
+            .map_err(lerr)?;
+        match idx
+            .search(&query, &NoOpMetricsCollector)
+            .await
+            .map_err(lerr)?
+        {
+            SearchResult::Exact(s) | SearchResult::AtMost(s) | SearchResult::AtLeast(s) => {
+                found.extend(s.true_rows().into_addr_iter())
+            }
+        }
+    }
+    // The index may still list rows deleted since it was built.
+    let mut deleted = HashMap::new();
+    for f in &fragments {
+        if covered.contains(f.id() as u32) {
+            deleted.insert(f.id() as u64, f.get_deletion_vector().await.map_err(lerr)?);
+        }
+    }
+    let indexed = found
+        .into_iter()
+        .filter(|a| match deleted.get(&(a >> 32)) {
+            Some(Some(dv)) => !dv.contains(*a as u32),
+            Some(None) => true,
+            None => false,
+        })
+        .collect();
+    Ok((indexed, unindexed))
 }
 
 /// A written row whose `_id` a committed row holds is a second row with it, or replaces
@@ -3514,6 +3558,19 @@ mod upsert_tests {
         let tail = format!("r{}", n + 1);
         let mut expected = vec!["r3", tail.as_str()];
         expected.sort_unstable();
+        assert_eq!(got, expected);
+        let rows_of = t
+            .lookup_ids(&ds, &want, &["_id".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got: Vec<&str> = rows_of
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .flatten()
+            .collect();
+        got.sort_unstable();
         assert_eq!(got, expected);
         // A deleted id written again is a new row, not a duplicate.
         t.upsert_rows("t", vec![rows(&["r7".into()], &[7], "job-b")])

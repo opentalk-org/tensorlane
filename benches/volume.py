@@ -1,7 +1,10 @@
 """Volume run (checklist C-SCALE-014): N synthetic rows from a source op, then a batched 1→1
 op, a 1→N op, a row-local view and a `by=` dedup over 64 keys, on 3 local node runtimes
 (`--memory 4GB`, the default commit interval). Reports each process's peak RSS (anonymous
-and file-backed), partition leases, catalog size and an all-hit rerun on fresh nodes.
+and file-backed), partition leases, catalog size and an all-hit rerun on fresh nodes, and per op
+the rows computed and the rows found cached. The rerun computes nothing: its time is the
+runtime's work on the cached rows, which with these trivial functions takes about as long as
+the first run.
 
     uv run --project python python benches/volume.py N [first] [NODES]
 
@@ -99,6 +102,8 @@ def run(p, targets, procs) -> tuple[float, dict]:
     stop.set()
     th.join()
     assert job.status == "succeeded", job._error
+    ops = ", ".join(f"{r['op']} {r['done']}/{r['cached']}" for r in job.progress().to_pylist())
+    print(f"  rows done/cached: {ops}")
     return took, peaks
 
 

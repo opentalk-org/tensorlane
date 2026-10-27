@@ -10,7 +10,7 @@ use fg_protocol::{
     Shape, TableSource, Target,
 };
 use fg_tables::Tables;
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, try_join_all};
 
 /// How a job ended.
 #[derive(Clone, Debug)]
@@ -503,15 +503,15 @@ impl Coordinator {
                 inputs.push(serde_json::json!({"node": id, "table": input.table}));
             }
         }
-        // Their versions and tags, all tables at once.
-        let read = futures::future::try_join_all(unread.iter().map(|(_, t)| async {
-            let version = self.tables.latest_version(t).await?.unwrap_or(0);
-            if version > 0 {
-                self.tables.tag(t, &job_id, version).await?;
-            }
-            Ok::<_, Error>(version)
-        }))
-        .await?;
+        // Their versions and tags, the live tables' and the op caches' snapshots, all
+        // tables at once: each is a few round trips to the store.
+        let snapshots = req.graph.ops.iter();
+        let snapshots = snapshots.map(|op| fg_cache::snapshot(&self.tables, &op.name, &job_id));
+        let (read, live, _) = futures::try_join!(
+            try_join_all(unread.iter().map(|(_, t)| self.tag_latest(t, &job_id))),
+            try_join_all(live_tables.iter().map(|t| self.tag_latest(t, &job_id))),
+            try_join_all(snapshots),
+        )?;
         for ((at, t), version) in unread.into_iter().zip(read) {
             fixed.insert(t, version);
             inputs[at]["version"] = version.into();
@@ -549,26 +549,10 @@ impl Coordinator {
                 recorded.insert(t.clone(), ids);
             }
         }
-        let live = futures::future::try_join_all(live_tables.iter().map(|t| async {
-            let version = self.tables.latest_version(t).await?.unwrap_or(0);
-            if version > 0 {
-                // `FOR VERSION AS OF '<job>'`: the version the job started reading.
-                self.tables.tag(t, &job_id, version).await?;
-            }
-            Ok::<_, Error>(version)
-        }))
-        .await?;
         for (t, version) in live_tables.iter().zip(live) {
             versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
-        futures::future::try_join_all(
-            req.graph
-                .ops
-                .iter()
-                .map(|op| fg_cache::snapshot(&self.tables, &op.name, &job_id)),
-        )
-        .await?;
         let streaming = crate::streaming::plan(
             &index,
             &crate::streaming::Inputs {
@@ -644,7 +628,7 @@ impl Coordinator {
         let running = self.running.lock().unwrap().remove(job_id);
         let Some(r) = running else { return Ok(()) };
         let outputs = r.outputs.lock().unwrap().clone();
-        futures::future::try_join_all(outputs.iter().map(|t| async move {
+        try_join_all(outputs.iter().map(|t| async move {
             match self.tables.latest_version(t).await? {
                 Some(v) => self.tables.tag(t, job_id, v).await,
                 None => Ok(()),
@@ -654,6 +638,16 @@ impl Coordinator {
         let progress =
             serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
         self.catalog.set_job_progress(job_id, &progress).await
+    }
+
+    /// Tag the latest version of `table` with `job_id` (`FOR VERSION AS OF '<job>'`: the
+    /// version the job started reading); that version, 0 for no table.
+    async fn tag_latest(&self, table: &str, job_id: &str) -> Result<u64> {
+        let version = self.tables.latest_version(table).await?.unwrap_or(0);
+        if version > 0 {
+            self.tables.tag(table, job_id, version).await?;
+        }
+        Ok(version)
     }
 
     /// Record the end of a job.

@@ -865,6 +865,16 @@ Time of the first run (write; one sample each), then medians of 5 runs, ms, befo
 - Reads and writes take the same time within the spread of one build: two more runs of
   the 1→N class after the change gave point reads of 4.6 and 1.7 ms and scans of 9.4 and
   9.1 ms.
+- The 1→N unchanged rerun (200k children of 50k parents, debug, timed inside the stage)
+  costs about 20 ms per batch of 1 024 parents, 49 batches in a row: 4–6 ms to search the
+  op cache's key index for the parents' keys, 7–13 ms to find the 4 096 children in the
+  output table by `_id`, and 5 ms for the rest. The cost grows with the keys, not the calls:
+  15 batches joined into one call took 45–73 ms to search 15 360 keys. The 1→1 rerun finds
+  its cells by a merge of the table's own stored keys (44 ms for 200k rows) and searches no
+  index. Searching both indexes directly and taking each match once (instead of a
+  DataFusion `IN` filter, and a second take of `_id`) gave 1 091 → 962 ms wall and
+  1 053 → 925 ms CPU (medians of 3 alternating rounds of 5 reruns, load 2.8–5.9), within
+  the spread of the rounds (876–1 312 ms).
 
 ## Allocator and memory at volume
 
@@ -1137,6 +1147,31 @@ benches running beside most runs):
 - G one `_id`: unchanged, 3 requests in a row (the LIST, then the two fragments one after
   another).
 
+**Round 3** (`store_latency.py 100 ABC 1 … GS=2`, RTT 100, debug, before `fff5325`, after
+this round's commit, 3 alternating runs each, load 2.4–4.3; walls are medians, and every
+run of a build was within 2% of its median):
+- A job plans its inputs' tags, its live tables' tags and its op caches' snapshots (key
+  index and tag) at once, while the client's code bundle is written. Before, the three
+  ran one after another, after the bundle.
+- A 5.78 → 4.83 s, B 2.61 → 2.09 s, C 7.48 → 6.40 s, with the same requests (68, 26,
+  100); the round trips in a row (wall / RTT) went 58 → 48, 26 → 21 and 75 → 64.
+- A table read at a fixed version is reached from the version the process holds, without
+  listing the latest first: one run each gave A 4.72 s, B 1.99 s, C 6.30 s, one request
+  fewer each (67, 25, 99).
+- What B's 21 round trips are, from the request log: planning 8 (the tags of the input
+  and the cache, 4–6 each, at once), opening and reading the input 6, the `fg.calls`
+  commit 5 (LIST, data PUT, LIST, transaction PUT, manifest PUT). A and C add their
+  commits, the cache key index at the end (9: Lance reads the new entries' file in 4 GETs
+  in a row) and the end tag (6: Lance checks the tag and the version with 2 HEADs each
+  before the PUT).
+- E (2 000 blobs of 64 KB, 128 MB, 9.1 s, 122 requests): the blobs go in 2 packs of about
+  64 MB, each a multipart upload of about 10 parts at once taking 1.3 s (49 MB/s). The
+  rest is the job's start (1.9 s, half of it the code bundle's pack and its hash index),
+  1.2 s between the packs (the table commit of the first, then the dedup lookup of the
+  second, which reads the first pack's unindexed data file in 3 GETs in a row) and its end
+  (2.7 s: the last table commit, the cache key index, the end tag). Pack commits are not
+  the bound here.
+
 ## Blob range reads
 
 `store_latency.py RTT EH 3 OUT.csv` (H=200, test mode, debug build, load about 1), RTT 50 and
@@ -1364,7 +1399,12 @@ it; the hourly loop is not waited for, `fg gc` runs it.
   The home node runs the 1→N op, the view, the dedup and the merge of the leases' rows.
 - **The all-hit rerun of the whole volume job** grows faster than the rows: 36–50 s at 1M,
   174–216 s at 2M, 280 s at 3M, 389 s at 4M. A `perf` profile shows SipHash of `&str` keys
-  and DataFusion's IN-list filter on top, without call chains; the cause is not found.
+  and DataFusion's IN-list filter on top, without call chains; the 1→N stage's two index
+  searches per batch are part of it (see "What a stored row costs"), and the growth faster
+  than the rows is not explained. At 200k rows every op's rows are cached on the rerun
+  (`rows done/cached`), and it is not faster than the first run: one run gave 12.9 s
+  first, 10.1 s rerun on the same nodes, 4.7 s and 3.4 s on fresh nodes (load 3.8–6.1);
+  3 earlier runs gave 3.9–4.6 s first and 4.6–7.1 s rerun.
 - **One node's per-row job** (`benches/node_memory.py N`, debug: a source and a batched 1→1
   op on one `fg node`) peaks at 556 MiB (node) and 362 MiB (coordinator) at 1M rows, and
   658 and 437 MiB at 10M (1.18x and 1.21x for 10x the rows). Before index builds sorted in

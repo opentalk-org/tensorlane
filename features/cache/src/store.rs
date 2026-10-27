@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
-use arrow::compute::interleave;
+use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, StringArray};
+use arrow::compute::{filter_record_batch, interleave};
 use arrow::datatypes::{Field, Schema};
 use fg_core::{Error, Key, Result, StoredKey};
-use fg_tables::{Tables, cast_unified, internal_key_column, key_array, key_at, unify};
+use fg_tables::{
+    Tables, cast_unified, index_search, internal_key_column, key_array, key_at, unify,
+};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::deps::datafusion::common::ScalarValue;
@@ -81,7 +83,30 @@ impl OpCache {
         let Some(ds) = &self.snapshot else {
             return Ok(Vec::new());
         };
+        let want: HashSet<StoredKey> = keys.iter().map(Key::stored).collect();
+        let values = want
+            .iter()
+            .map(|k| ScalarValue::FixedSizeBinary(16, Some(k.0.to_vec())))
+            .collect();
+        let (mut rows, unindexed) = index_search(ds, CACHE_INDEX, CACHE_KEY, values).await?;
         let mut out = Vec::new();
+        if !rows.is_empty() {
+            rows.sort_unstable();
+            let b = ds
+                .take_rows(&rows, ds.schema().clone())
+                .await
+                .map_err(Error::storage)?;
+            let k = b
+                .column_by_name(CACHE_KEY)
+                .expect("cache entries hold keys");
+            let keep: BooleanArray = (0..b.num_rows())
+                .map(|i| Some(key_at(k.as_ref(), i).is_some_and(|k| want.contains(&k))))
+                .collect();
+            out.push(filter_record_batch(&b, &keep).map_err(Error::storage)?);
+        }
+        if unindexed.is_empty() {
+            return Ok(out);
+        }
         for chunk in keys.chunks(LOOKUP_CHUNK) {
             let list = chunk
                 .iter()
@@ -93,6 +118,7 @@ impl OpCache {
                 })
                 .collect();
             let mut sc = ds.scan();
+            sc.with_fragments(unindexed.clone());
             sc.filter_expr(col(CACHE_KEY).in_list(list, false));
             sc.batch_size(8192);
             let found: Vec<RecordBatch> = sc

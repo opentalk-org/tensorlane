@@ -923,11 +923,20 @@ impl ProjectHost {
     /// reports its end with `finish`.
     pub async fn plan(&self, req: RunRequest) -> Result<JobPlan> {
         // The job's code bundle and every literal's files are in the store before any node
-        // reads them.
-        self.store.blobs().settle().await?;
-        self.place_graph(&req.graph).await?;
-        let stores = self.plan_stores(&req.graph).await?;
-        let mut plan = self.coordinator.submit(req).await?;
+        // reads them: they are written while the job is planned.
+        let (settled, planned) = futures::join!(self.store.blobs().settle(), async {
+            self.place_graph(&req.graph).await?;
+            let stores = self.plan_stores(&req.graph).await?;
+            Ok::<_, Error>((stores, self.coordinator.submit(req).await?))
+        });
+        let (stores, mut plan) = planned?;
+        if let Err(e) = settled {
+            // Submitted, the job is running in the catalog: it ends, failed.
+            let why = format!("storing the job's code: {e}");
+            self.record_error(&plan.job_id, e.kind(), &why).await;
+            self.finish(&plan.job_id, JobOutcome::Failed(why)).await?;
+            return Err(e);
+        }
         plan.stores = stores;
         self.ends
             .lock()
@@ -1002,27 +1011,32 @@ impl ProjectHost {
         system.settle().await
     }
 
+    /// The `fg.errors` row of an error that ends a job and no op caused.
+    async fn record_error(&self, job_id: &str, error_type: &str, message: &str) {
+        let system = SystemWriter::new(self.tables.clone(), None);
+        system.error(ErrorEvent {
+            job: job_id.to_string(),
+            op: String::new(),
+            call: None,
+            row_id: None,
+            attempt: 1,
+            error_type: error_type.into(),
+            message: message.into(),
+            traceback: String::new(),
+            time: now_micros(),
+        });
+        if let Err(e) = system.settle().await {
+            tracing::warn!(job = %job_id, "recording the failure of a job: {e}");
+        }
+    }
+
     /// Record the end of a job and wake its waiters.
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
         let recorded = self.coordinator.record_outputs(job_id).await;
         let outcome = match (&recorded, outcome) {
             (Err(e), JobOutcome::Succeeded | JobOutcome::Cancelled) => {
                 let why = format!("recording the job's outputs: {e}");
-                let system = SystemWriter::new(self.tables.clone(), None);
-                system.error(ErrorEvent {
-                    job: job_id.to_string(),
-                    op: String::new(),
-                    call: None,
-                    row_id: None,
-                    attempt: 1,
-                    error_type: e.kind().into(),
-                    message: why.clone(),
-                    traceback: String::new(),
-                    time: now_micros(),
-                });
-                if let Err(e) = system.settle().await {
-                    tracing::warn!(job = %job_id, "recording the failure of a job: {e}");
-                }
+                self.record_error(job_id, e.kind(), &why).await;
                 JobOutcome::Failed(why)
             }
             (_, outcome) => outcome,
