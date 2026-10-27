@@ -49,18 +49,23 @@ fn node_row(n: &NodeEntry) -> NodeRow {
     }
 }
 
-/// Whose rows a node runtime may ask for: every project's only for a client that sees the
-/// cluster, through a node that serves every project.
-fn scope_for(node: &Access, asked: Scope) -> Scope {
-    let operator = matches!(
+/// Whether a node runtime serves every project (an operator node, or a cluster without
+/// tokens): only such a node gets every project's fleet rows.
+pub(super) fn serves_every_project(node: &Access) -> bool {
+    matches!(
         node,
         Access::Local
             | Access::Token {
                 grant: Grant::Node { project: None, .. },
                 ..
             }
-    );
-    match (asked, operator) {
+    )
+}
+
+/// Whose rows a node runtime may ask for: every project's only for a client that sees the
+/// cluster, through a node that serves every project.
+fn scope_for(node: &Access, asked: Scope) -> Scope {
+    match (asked, serves_every_project(node)) {
         (Scope::Cluster, true) => Scope::Cluster,
         _ => Scope::Project,
     }

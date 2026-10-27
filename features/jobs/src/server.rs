@@ -2922,12 +2922,23 @@ impl Server {
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         };
-        let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
-        let addr = n.addr.as_deref().unwrap_or_default();
         let scope = match access.sees_cluster() {
             true => fg_system::Scope::Cluster,
             false => fg_system::Scope::Project,
         };
+        // A client that sees the cluster gets its fleet rows only through a node serving
+        // every project.
+        let operators: Vec<Arc<NodeEntry>> = nodes
+            .iter()
+            .filter(|n| fleet::serves_every_project(&n.access))
+            .cloned()
+            .collect();
+        let nodes = match scope {
+            fg_system::Scope::Cluster if !operators.is_empty() => operators,
+            _ => nodes,
+        };
+        let n = &nodes[self.next_data_node.fetch_add(1, Ordering::Relaxed) as usize % nodes.len()];
+        let addr = n.addr.as_deref().unwrap_or_default();
         Ok(json!({"addr": addr, "ticket": self.ticket(project, addr, scope)?}))
     }
 

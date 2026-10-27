@@ -1482,8 +1482,8 @@ impl NodeHost {
             if !reported {
                 let reason = format!(
                     "memory: needs {}, {} free on {}",
-                    gigabytes(bytes),
-                    gigabytes(free),
+                    fg_system::gigabytes(bytes),
+                    fg_system::gigabytes(free),
                     self.opts.host
                 );
                 self.report_worker(proc, "", WorkerStatus::Waiting, Some(reason))
@@ -2216,10 +2216,10 @@ impl NodeHost {
             .coord
             .call("check_ticket", json!({"ticket": ticket}))
             .await;
-        let mut scope = fg_system::Scope::Project;
         let pn = match checked {
             Ok(v) => {
-                scope = serde_json::from_value(v["scope"].clone()).unwrap_or_default();
+                let scope: fg_system::Scope =
+                    serde_json::from_value(v["scope"].clone()).unwrap_or_default();
                 let project = v["project"].as_str().unwrap_or_default().to_string();
                 let store = v["store"].as_str().unwrap_or_default().to_string();
                 let credentials: Option<StoreOptions> =
@@ -2227,11 +2227,11 @@ impl NodeHost {
                 let catalog = v["catalog"].as_str().unwrap_or_default().to_string();
                 self.project(&project, (store, credentials), &catalog)
                     .await
-                    .map(|pn| (project, pn))
+                    .map(|pn| (project, pn, scope))
             }
             Err(e) => Err(e),
         };
-        let (project, pn) = match pn {
+        let (project, pn, scope) = match pn {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!("client data connection rejected: {e}");
@@ -3056,10 +3056,6 @@ fn buffers(limit: u64, workers: u64) -> u64 {
         .saturating_sub(workers)
         .saturating_sub(fg_core::headroom(limit as usize) as u64)
         .max(fg_core::MIN_BUFFERS)
-}
-
-fn gigabytes(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 #[cfg(test)]

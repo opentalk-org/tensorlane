@@ -59,6 +59,8 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   view from its token when it hands out the data ticket (`check_ticket` returns it), and it
   answers a node's `fleet` request for every project only when the node holds an operator
   token or the cluster has none: a project's node token never gets other projects' rows.
+  Such a client's data connection goes to a node runtime serving every project when one
+  serves its project; through a node of one project only, it sees that project alone.
 - Each project has its own store, catalog rows, secrets, disk-cache directory and worker
   processes. Edits, cancels and job ends go only to nodes that serve the project.
 

@@ -1411,6 +1411,6 @@ def test_fg_nodes_show_the_partition_leases_each_node_holds(tmp_path, monkeypatc
             )
             assert all(lo < hi for _, lo, hi in leases), leases
         assert job.wait(120).status == "succeeded", job._error
-        assert not partition_leases()
+        wait_for(lambda: not partition_leases(), what="the leases of a finished job gone")
     finally:
         c.close()

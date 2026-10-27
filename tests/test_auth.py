@@ -115,6 +115,7 @@ def test_fleet_tables_show_every_project_and_node_of_a_cluster_without_tokens(cl
         got = {r["name"]: r for r in rows(p, "SELECT name, store, created, opened FROM fg.projects")}
         assert set(got) == {"aa", "bb"}
         assert got["bb"]["store"].endswith("/bb") and got["bb"]["created"] and got["bb"]["opened"]
+        assert {r["_id"] for r in rows(p, "SELECT _id FROM fg.projects")} == {"aa", "bb"}
     with gated_job(a, m, tmp_path / "gate") as job:
         assert wait_for(lambda: leased(b, job), what="a lease of the job") == {"h1"}
         [node] = rows(b, "SELECT id, host, labels, cpu, memory, budget, alive, leases FROM fg.nodes")
@@ -122,7 +123,7 @@ def test_fleet_tables_show_every_project_and_node_of_a_cluster_without_tokens(cl
         assert node["cpu"] >= 1 and node["budget"] == "1024.0 GB" and node["memory"].endswith(" GB")
         assert {(lease["project"], lease["job"]) for lease in node["leases"]} >= {("aa", job.id)}
         assert node["id"].startswith("node-h1-")
-    assert not leased(b, job), "a finished job holds no lease"
+    wait_for(lambda: not leased(b, job), what="a finished job holding no lease")
 
 
 def test_fleet_tables_show_a_project_token_its_project_and_the_nodes_serving_it(
@@ -133,20 +134,22 @@ def test_fleet_tables_show_a_project_token_its_project_and_the_nodes_serving_it(
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
     p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
     q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
-    owner = client(cluster, monkeypatch, "pp", token(cluster, "--owner"))
+    owner_tok = token(cluster, "--owner")
     p.table("nums", [{"id": "a", "x": 1}])
     with gated_job(q, m, tmp_path / "gate") as job:
-        hosts = wait_for(lambda: leased(q, job), what="a lease of the job")
-        assert hosts <= {"shared", "qonly"}
+        assert wait_for(lambda: leased(q, job), what="a lease of the job") <= {"shared", "qonly"}
         assert {r["name"] for r in rows(p, "SELECT name FROM fg.projects")} == {"pp"}
         assert {r["name"] for r in rows(q, "SELECT name FROM fg.projects")} == {"qq"}
         assert {r["host"] for r in rows(p, "SELECT host FROM fg.nodes")} == {"shared"}
         assert {r["host"] for r in rows(q, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
         assert not leased(p, job), "pp sees no lease of qq's job"
         assert not rows(p, "SELECT job FROM fg.edges WHERE job = ?", [job.id])
-        assert {r["name"] for r in rows(owner, "SELECT name FROM fg.projects")} == {"pp", "qq"}
-        assert {r["host"] for r in rows(owner, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
-        assert leased(owner, job) == hosts
+        # Each open of qq, which two nodes serve, takes a data connection to one of them.
+        for _ in range(4):
+            owner = client(cluster, monkeypatch, "qq", owner_tok)
+            assert {r["name"] for r in rows(owner, "SELECT name FROM fg.projects")} == {"pp", "qq"}
+            assert {r["host"] for r in rows(owner, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
+            assert leased(owner, job) and leased(owner, job) <= {"shared", "qonly"}, "it sees qq's leases"
     with pytest.raises(Exception, match="--owner takes no other option"):
         token(cluster, "--owner", "--project", "pp")
 

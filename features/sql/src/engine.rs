@@ -668,6 +668,8 @@ async fn with_row_columns(
         "jobs" | "calls" => "id".to_string(),
         "ops" => "name || ':' || op_key".to_string(),
         "workers" => "name || ':' || process".to_string(),
+        "projects" => "name".to_string(),
+        "nodes" => "id".to_string(),
         "recipes" => {
             "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
                 .to_string()
