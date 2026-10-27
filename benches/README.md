@@ -1238,6 +1238,41 @@ the table's `_versions` bytes and fragment count. Before is `df0afff`, after is 
 - A job of 10M records, which wrote about 10 GB of manifests before, is not measured
   after.
 
+## Retention during a job and client sorts
+
+Scripts outside the repo, debug build, load 2–3, one run each unless noted. Before is
+`77b3a36`, after is the commit of this section.
+
+**Store bytes of a 1M-yield streaming call** (test mode, 200 ms commits, records `step`,
+`time`, `value`). Retention is the same `collect` whether the hourly loop or `fg gc` runs
+it; the hourly loop is not waited for, `fg gc` runs it.
+
+| When | Store | Files | `records` versions |
+| --- | --- | --- | --- |
+| Job end, no gc (what the store kept before: nothing ran retention) | 747.3 MB | 12 206 | 1 793 |
+| After gc, window 7d | 791.5 MB | 12 232 | 1 795 |
+| After gc, window 0 | 117.0 MB | 121 | 2 |
+
+- With the default window every version is younger than 7 days: gc removes nothing and
+  its own compaction adds 44 MB until a later run. The hourly loop frees a long job's
+  versions once they are 7 days old.
+- The same job with `fg gc` (window 30 s) run from another process every 60 s while it
+  commits: the store stays between 38 and 265 MB (sampled every 30 s) and ends at
+  212 MB in 2 010 files, 273 versions; all 5 runs succeeded and the table holds its 1M rows.
+  Without gc it reaches 747 MB.
+
+**Node runtime peak RSS for one client ORDER BY** (`fg sql` with `FG_CLUSTER`, one node
+`--memory 256MB`, 4M generated rows sorted by a 232-byte string, 4M rows streamed back).
+
+| | Node VmHWM at start | after the query | Wall |
+| --- | --- | --- | --- |
+| Before (2 runs) | 116 MB | 2 132–2 134 MB | 4.0–4.6 s |
+| After (2 runs) | 116–118 MB | 415–416 MB | 7.1–8.0 s |
+
+- After, the sort spills past the node's 256 MB budget; the rest of the peak is the
+  process, Lance and result batches in flight. It is 1.8x slower for a sort that fits
+  in RAM, the price of spilling at this budget.
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are
