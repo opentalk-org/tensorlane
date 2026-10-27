@@ -1128,15 +1128,15 @@ benches running beside most runs):
 - E: RTT 50 runs of 6.0, 26.6 and 121.5 s (before: 7.7, 7.5, 11.2); RTT 100 9.7, 107 and
   9.8 s (before: 12.1 to 16.3). 126 → 121 requests. The long runs are moto stalls (above).
   More uploads in flight hit them more often.
-- H: RTT 50 26 → 58 blobs/s. The before runs read 100 blobs (`H=100`, as in the command
-  above), the after runs 200 (the script's default): 99 and 198 `.blob` GETs are one GET
-  per blob in both.
+- H: RTT 50 4.24 → 3.43 s. The before runs read 100 blobs (`H=100`, as in the command
+  above), the after runs 200 (the script's default), so the times do not compare. 99 and
+  198 `.blob` GETs are one GET per blob in both.
 - G one `_id`: unchanged, 3 requests in a row (the LIST, then the two fragments one after
   another).
 
 ## Blob range reads
 
-`store_latency.py RTT EH 3 OUT.csv` (H=200, test mode, debug build, load 1–3), RTT 50 and
+`store_latency.py RTT EH 3 OUT.csv` (H=200, test mode, debug build, load about 1), RTT 50 and
 100 ms. Before is `3160611`, after is this section's commit: `fetch_many` reads blobs that
 lie near each other in one pack with one GET while the bytes it reads between them are at
 most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 200 blobs of
@@ -1158,9 +1158,9 @@ most half of the blob bytes it reads, 8 MB per GET at most. Each workload reads 
 
 - A merge happens only among the blobs of one fetch, which is one chunk of a table's rows.
   H_seq runs chunks of 1 row at RTT 50 and 100 (one `.blob` GET at a time in its log), so
-  nothing merges. Without the fetch, a chunk still takes longer than the 100 ms chunk
-  time (its log shows cache table reads and commits between the GETs), so chunks never
-  grow. H's chunks grow: its largest burst is 94–176 GETs. Not investigated further.
+  nothing merges, before or after. Its log shows cache table reads and commits between
+  the GETs. H's chunks grow: its largest burst is 94–176 GETs. Why H_seq's chunks stay
+  at 1 row is not explained.
 - Before, Lance merged reads of one `.blob` file that were in flight together and at most
   its block size (64 KB on S3) apart, with no bound on the bytes between them: 82–146 GETs
   for 200 blobs, varying from run to run. After, the plan is fixed by the blobs' places in

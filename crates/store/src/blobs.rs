@@ -56,8 +56,9 @@ pub const BLOB_READS: usize = 64;
 
 /// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
 /// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes a byte range of the
-/// pack's `.blob` file) and `written`. Each `settle` writes the blobs waiting for it as one fragment,
-/// so a commit of a node is one pack, and a hash already stored is never written again.
+/// pack's `.blob` file) and `written`. Each `settle` writes the blobs waiting for it as one
+/// fragment, so a commit of a node is one pack, and a hash already stored is never written
+/// again.
 ///
 /// Every blob passes through this process's disk cache: a worker on the same machine gets
 /// the cache file's path, and peers fetch from it (design §6). `put_file` and `put_bytes`
@@ -1230,7 +1231,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_many_reads_neighbors_together_and_caches_their_bytes() {
+    async fn fetch_many_caches_the_bytes_of_blobs_read_together() {
         let dir = tempfile::tempdir().unwrap();
         let s = store(dir.path(), "cache-a").await;
         let mut blobs = Vec::new();
@@ -1250,12 +1251,13 @@ mod tests {
             }
         }
         let all: Vec<String> = blobs.iter().map(|(h, _)| h.clone()).collect();
-        other.blobs().fetch_many(&all).await.unwrap();
-        for (h, bytes) in &blobs {
-            assert_eq!(
-                &std::fs::read(other.blobs().cached(h).unwrap()).unwrap(),
-                bytes
-            );
+        // Half cached, then all from a cold cache: runs of neighbors share a read.
+        for reader in [other, store(dir.path(), "cache-c").await] {
+            reader.blobs().fetch_many(&all).await.unwrap();
+            for (h, bytes) in &blobs {
+                let p = reader.blobs().cached(h).unwrap();
+                assert_eq!(&std::fs::read(p).unwrap(), bytes);
+            }
         }
     }
 
