@@ -32,9 +32,12 @@ or `30s`, `15m`, `2h`, `7d`. The default is `7d`. A job is kept if any of these 
   compaction, so the erased entries leave the store in the same run; its key index is then
   built again from the entries left.
 - A blob is erased when it was written before the window and before every queued or
-  running job was submitted, and nothing refers to it. "Refers" means a kept version
-  holds its hash, a call's `.result` value does, or a job's `fg.jobs.bundle` names it. A
-  job rebuilt from commit logs has no bundle.
+  running job was submitted, and nothing refers to it. "Refers" means a version GC leaves
+  (the latest, one inside the window, a tagged one) holds its hash, a call's `.result`
+  value does, or a job's `fg.jobs.bundle` names it. A job rebuilt from commit logs has no
+  bundle. Versions share fragments: each fragment's
+  blob columns are read once per set of data files and deletions, whatever the number of
+  versions holding it.
 
 **Beside running jobs.** When the coordinator plans a job, it brings each op cache's key
 index up to date and tags the cache's latest version with the job id

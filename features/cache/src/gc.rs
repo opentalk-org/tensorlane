@@ -8,7 +8,7 @@
 //! move to another root left behind. Job, call, error and log records, and the code
 //! bundles of jobs, are never removed; reading a removed version is `VersionGone`.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -192,9 +192,9 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     let names: Vec<String> = refs_first.into_iter().map(|(_, n)| n).collect();
     // (input, version) that kept reference views name.
     let mut kept_ref_versions: HashSet<(String, u64)> = HashSet::new();
-    // Each kept version (project tables and caches) by the uri of its store root, for the
-    // reference scans below.
-    let mut kept_versions: Vec<(String, Dataset)> = Vec::new();
+    // The blobs that the versions left (project tables and caches) name, by the uri of their
+    // store root.
+    let mut referenced: HashMap<String, KeySet> = HashMap::new();
     let mut kept_tables: Vec<Dataset> = Vec::new();
     for name in &names {
         let Some(mut ds) = tables.latest(name).await? else {
@@ -313,7 +313,10 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             Some(s) => s.uri().to_string(),
             None => tables.store().uri().to_string(),
         };
-        kept_versions.extend(versions.into_iter().map(|v| (root.clone(), v)));
+        let refs = referenced
+            .entry(root)
+            .or_insert_with(|| KeySet::new(KEYSET_CAP));
+        version_blobs(&ds, refs).await?;
     }
 
     // A root this process cannot open keeps what it holds: a table placed in one failed
@@ -333,20 +336,12 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 report.copies_removed += 1;
             }
         }
-        let kept: Vec<&Dataset> = kept_versions
-            .iter()
-            .filter(|(r, _)| r == store.uri())
-            .map(|(_, v)| v)
-            .collect();
+        let refs = referenced
+            .remove(store.uri())
+            .unwrap_or_else(|| KeySet::new(KEYSET_CAP));
         let home = root.is_none();
-        report.blobs_removed += prune_blobs(
-            tables,
-            store,
-            home.then_some(catalog),
-            &kept,
-            jobs.blob_cutoff,
-        )
-        .await?;
+        report.blobs_removed +=
+            prune_blobs(store, home.then_some(catalog), refs, jobs.blob_cutoff).await?;
     }
 
     for job in &jobs.dropped {
@@ -471,20 +466,18 @@ async fn prune_cache(
     Ok(removed)
 }
 
-/// Erase blobs of `store` older than `cutoff` that no kept version in it refers to, nor, in
-/// the project's store (`catalog`), a call result or a job's code bundle.
-/// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
-/// so memory stays bounded however many blobs there are; one merge finds the difference.
-async fn prune_blobs(
-    tables: &Tables,
-    store: &fg_store::Store,
-    catalog: Option<&Catalog>,
-    kept: &[&Dataset],
-    cutoff: i64,
-) -> Result<u64> {
-    let mut referenced = KeySet::new(KEYSET_CAP);
+/// Add to `refs` the blobs every version of `latest`'s dataset names: the latest, those
+/// inside the window and the tagged ones. Versions share fragments, so each fragment is read
+/// once per set of data files, deletions and blob columns.
+async fn version_blobs(latest: &Dataset, refs: &mut KeySet) -> Result<()> {
+    type Seen = (u64, Vec<String>, Option<(u64, u64)>, Vec<String>);
+    let mut seen: HashSet<Seen> = HashSet::new();
     let mut found = Vec::new();
-    for ds in kept {
+    for v in latest.versions().await.map_err(lerr)? {
+        let ds = match v.version == latest.version().version {
+            true => latest.clone(),
+            false => latest.checkout_version(v.version).await.map_err(lerr)?,
+        };
         let schema = arrow::datatypes::Schema::from(ds.schema());
         let cols: Vec<String> = schema
             .fields()
@@ -495,12 +488,46 @@ async fn prune_blobs(
         if cols.is_empty() {
             continue;
         }
-        let mut stream = tables.scan_stream(ds, Some(&cols), None, 8192).await?;
+        let fragments: Vec<_> = ds
+            .get_fragments()
+            .iter()
+            .map(|f| f.metadata().clone())
+            .filter(|f| {
+                seen.insert((
+                    f.id,
+                    f.files.iter().map(|d| d.path.clone()).collect(),
+                    f.deletion_file.as_ref().map(|d| (d.read_version, d.id)),
+                    cols.clone(),
+                ))
+            })
+            .collect();
+        if fragments.is_empty() {
+            continue;
+        }
+        let mut scan = ds.scan();
+        scan.project(&cols).map_err(lerr)?;
+        scan.with_fragments(fragments);
+        scan.batch_size(8192);
+        let mut stream = scan.try_into_stream().await.map_err(lerr)?;
         while let Some(b) = stream.try_next().await.map_err(lerr)? {
             batch_blobs(&b, &mut found);
-            referenced.extend(found.drain(..))?;
+            refs.extend(found.drain(..))?;
         }
     }
+    Ok(())
+}
+
+/// Erase blobs of `store` older than `cutoff` that no version in it refers to (`referenced`),
+/// nor, in the project's store (`catalog`), a call result or a job's code bundle.
+/// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
+/// so memory stays bounded however many blobs there are; one merge finds the difference.
+async fn prune_blobs(
+    store: &fg_store::Store,
+    catalog: Option<&Catalog>,
+    mut referenced: KeySet,
+    cutoff: i64,
+) -> Result<u64> {
+    let mut found = Vec::new();
     let blobs = store.blobs();
     if let Some(catalog) = catalog {
         for call in catalog.calls().await? {

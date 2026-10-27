@@ -1331,6 +1331,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_keeps_the_blobs_of_versions_inside_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+            budget(),
+        )
+        .await
+        .unwrap();
+        host.declare("t", None).await.unwrap();
+        let blob = host
+            .store
+            .blobs()
+            .put_bytes(b"in the window".to_vec())
+            .await
+            .unwrap();
+        // The window ends between the blob's write and the version that names it.
+        let window_end = fg_catalog::now_micros();
+        let file = datafusion::arrow::datatypes::Field::new(
+            "f",
+            datafusion::arrow::datatypes::DataType::Utf8,
+            true,
+        )
+        .with_metadata([("fg.blob".to_string(), "1".to_string())].into());
+        let user = RecordBatch::try_new(
+            Arc::new(datafusion::arrow::datatypes::Schema::new(vec![file])),
+            vec![Arc::new(StringArray::from(vec![blob.as_str()])) as ArrayRef],
+        )
+        .unwrap();
+        let rows = with_system_columns(
+            SystemColumns {
+                ids: vec!["a".into()],
+                positions: vec![vec![0]],
+                job: Some("job-0".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap();
+        let named = host
+            .tables
+            .append_rows("t", vec![rows])
+            .await
+            .unwrap()
+            .unwrap();
+        host.tables.delete("t", "_id = 'a'").await.unwrap();
+        let window = (fg_catalog::now_micros() - window_end) as u64;
+        host.collect(Duration::from_micros(window)).await.unwrap();
+        let ds = host.tables.latest("t").await.unwrap().unwrap();
+        assert!(
+            ds.checkout_version(named).await.is_ok(),
+            "inside the window"
+        );
+        assert!(host.store.blobs().exists(&blob).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn retention_leaves_a_running_jobs_tag_on_the_version_it_reads() {
         let dir = tempfile::tempdir().unwrap();
         let host = ProjectHost::open(

@@ -1221,8 +1221,9 @@ refers to them). GC compacts each table, rewriting fragments that hold deleted r
 names of the latest version move to the compacted one. With retention 0, no version but
 the latest and the pinned ones stays, so a deleted row's data files are removed. Reading a
 version GC removed is an error naming the job (`VersionGone`), never silently another
-version. GC prunes the blobs of every store root against what that root's kept versions
-name, and deletes the copies a move left behind.
+version. GC prunes the blobs of every store root against what the versions it leaves in
+that root name (the latest, those inside the window, the tagged ones), and deletes the
+copies a move left behind.
 - **When.** The coordinator (`fg server`) and test mode apply retention to every project
   they have open once an hour, from an hour after opening it; `fg gc` applies it now
   (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
@@ -1235,13 +1236,13 @@ name, and deletes the copies a move left behind.
     them while it runs
   - every blob written since it was submitted
 
-  Versions younger than the window keep their files, so a reader of a recent version
-  never loses it; the blobs only such a version names, and not the latest or a tagged
-  one, are not kept. Not covered yet: a job or client commit that names a blob the store
-  held from before the job's submission and that nothing kept names (a recomputed value
-  equal to one no version holds any more, an upload of such a file, a commit outside a
-  job with retention 0), and a per-row hit whose cell a concurrent commit replaced. Such
-  a commit can name a blob GC erases. A compaction that conflicts with a job's commit is planned again (as
+  Versions younger than the window keep their files and the blobs they name, so a reader
+  of a recent version never loses it. Not covered yet: a job or client commit that names
+  a blob the store held from before the job's submission and that nothing kept names (a
+  recomputed value equal to one no version holds any more, an upload of such a file, a
+  commit outside a job with retention 0), and a per-row hit read from a table's latest
+  version that a concurrent commit replaced while that version was older than the window.
+  Such a commit can name a blob GC erases. A compaction that conflicts with a job's commit is planned again (as
   in-job compaction is, [tables.md](features/tables.md)), and the names of finished jobs
   move to a compacted version only when no commit came between the two.
 
