@@ -163,21 +163,22 @@ no hand-off by reference before: the node re-encoded every body it forwarded, as
 | Unix socket, no shared memory | 64 MB | 426 / 471 ms | 0.16 GB/s | kernel copies, every hop |
 
 End to end on a local cluster (`benches/tensor_handoff.py`; `make` → `keep` (returns its
-input) → `total`, stored columns, all rows in one stage batch). Bytes are each process's
-Result bodies, from `WorkerLink.body_bytes`; a hop is from the producer's last return to the
-reader's first entry, so it includes the node's commit hand-off, cell keys over the tensor,
-probe and the next `Batch`:
+input) → `total`, stored columns). Bytes are each process's Result bodies in shared memory,
+from `WorkerLink.body_bytes`; Unix-socket bodies are Arrow IPC, which the counter does not
+count. Rows stream through the stages in batches, so a reader starts on the first rows
+before the producer returns the last. A row's hop is from the producer's return of that
+row to the reader's entry with it: the rest of its batch, the Result, the node's commit
+hand-off, cell keys over the tensor, probe and the next `Batch`. The table gives the median
+hop over the rows, median of 3 runs (load average 1.1–7.1, other agents compiling):
 
 | Rows | Producer | make → keep | keep → total | `make` copied / named | `keep` copied / named |
 | --- | --- | --- | --- | --- | --- |
-| 64 × 1 MB | memmap of `/dev/shm` | 488 ms | 377 ms | 0 / 1.0 | 0 / 1.0 |
-| 64 × 1 MB | private | 474 ms | 290 ms | 1.0 / 0 | 0 / 1.0 |
-| 64 × 1 MB | private, Unix sockets | 1355 ms | 1504 ms | (socket) | (socket) |
-| 3 × 64 MB | memmap of `/dev/shm` | 998 ms | 1010 ms | 0 / 1.0 | 0 / 1.0 |
-| 3 × 64 MB | private | 3525 ms | 1334 ms | 1.0 / 0 | 0 / 1.0 |
-| 3 × 64 MB | private, Unix sockets | 4105 ms | 4656 ms | (socket) | (socket) |
-
-(Load average 5 during this run; one run per row, so differences under ~30% are noise.)
+| 64 × 1 MB | memmap of `/dev/shm` | 60 ms | 43 ms | 0 / 1.0 | 0 / 1.0 |
+| 64 × 1 MB | private | 81 ms | 61 ms | 1.0 / 0 | 0 / 1.0 |
+| 64 × 1 MB | private, Unix sockets | 117 ms | 83 ms | (socket) | (socket) |
+| 3 × 64 MB | memmap of `/dev/shm` | 219 ms | 212 ms | 0 / 1.0 | 0 / 1.0 |
+| 3 × 64 MB | private | 205 ms | 177 ms | 1.0 / 0 (0.67 in 2 of 3 runs) | 0 / 1.0 |
+| 3 × 64 MB | private, Unix sockets | 478 ms | 489 ms | (socket) | (socket) |
 
 The readers' inputs map the producer's memory (`/dev/shm/fg-bench-…` or the producer's
 arena), so the node copied nothing. The cluster runs the `dev` build of the extension and
@@ -186,7 +187,8 @@ stage, not the hand-off: cell keys over each tensor, and the cells to commit. Co
 beside the stage and do not delay the next hop.
 
 The same 3 × 64 MB memmap row with a release `fg` (median of 3 runs each, interleaved, load
-average 3.6). "Before" takes the committed cells with `take` and widens f32 elements 1024 at
+average 3.6; the hop from the producer's last return to the reader's first entry, all 3 rows
+in one stage batch). "Before" takes the committed cells with `take` and widens f32 elements 1024 at
 a time on one thread; "after" slices the column when the cells are consecutive rows and
 widens up to 4 MB at a time, hashing it on all cores (same keys):
 

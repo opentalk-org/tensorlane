@@ -9,11 +9,14 @@ Variants:
 - `shared`: `make` returns rows of a NumPy memmap of a `/dev/shm` file (already shareable)
 - `private`: `make` allocates its rows (copied once into its Result)
 - `unix`: `private` with shared memory off (`FG_TRANSPORTS=unix`): every hop copies the
-  bytes through the sockets, as without handles
+  bytes through the sockets, as without handles. The byte counters count shared-memory
+  bodies only, so this variant prints none.
 
-Every row is in one stage batch, so a hop is from the producer's last return to the
-reader's first entry: the Result, the node's commit hand-off, cell keys, probe and the next
-Batch. Needs the `fg` binary: `cargo build -p fg`.
+Rows stream through the stages in batches, so a reader may start on the first rows before
+the producer returns the last. A row's hop is from the producer's return of that row to the
+reader's entry with it: the rest of its batch, the Result, the node's commit hand-off, cell
+keys, probe and the next Batch. The bench prints the median hop over the rows. Needs the
+`fg` binary: `cargo build -p fg`.
 
     uv run --project python python benches/tensor_handoff.py
 """
@@ -21,6 +24,7 @@ Batch. Needs the `fg` binary: `cargo build -p fg`.
 import json
 import pathlib
 import shutil
+import statistics
 import sys
 import tempfile
 import textwrap
@@ -137,14 +141,11 @@ def run(variant: str, mb: int, rows: int) -> dict:
     def at(ns, op, edge):
         return [n for n in ns if n["op"] == op and n["edge"] == edge]
 
-    # One stage batch holds every row: a hop is from the producer's last return to the
-    # reader's first entry.
-    hop1 = (
-        min(n["t"] for n in at(measured, "keep", "in")) - max(n["t"] for n in at(measured, "make", "out"))
-    ) / 1e6
-    hop2 = (
-        min(n["t"] for n in at(measured, "total", "in")) - max(n["t"] for n in at(measured, "keep", "out"))
-    ) / 1e6
+    def hop(producer, reader):
+        out = {n["n"]: n["t"] for n in at(measured, producer, "out")}
+        return statistics.median(n["t"] - out[n["n"]] for n in at(measured, reader, "in")) / 1e6
+
+    hop1, hop2 = hop("make", "keep"), hop("keep", "total")
 
     def sent(op):
         first = min(at(measured, op, "in"), key=lambda n: n["t"])
@@ -167,11 +168,17 @@ def main() -> None:
         for variant in ("shared", "private", "unix"):
             r = run(variant, mb, rows)
             total = rows * (mb << 20)
+            if variant == "unix":
+                sent = "socket bodies, not counted"
+            else:
+                sent = (
+                    f"make {r['make'][0] / total:.2f}/{r['make'][1] / total:.2f},"
+                    f" keep {r['keep'][0] / total:.2f}/{r['keep'][1] / total:.2f}"
+                )
             print(
                 f"{mb:>3} MB x {rows:<3} {variant:<8}"
-                f" hop make->keep {r['hop1']:8.2f} ms, keep->total {r['hop2']:8.2f} ms"
-                f" | Result bytes copied/named per row byte: make {r['make'][0] / total:.2f}/{r['make'][1] / total:.2f},"
-                f" keep {r['keep'][0] / total:.2f}/{r['keep'][1] / total:.2f}"
+                f" median hop make->keep {r['hop1']:8.2f} ms, keep->total {r['hop2']:8.2f} ms"
+                f" | Result bytes copied/named per row byte: {sent}"
                 f" | job {r['wall']:6.2f} s | inputs in {r['files']}"
             )
 
