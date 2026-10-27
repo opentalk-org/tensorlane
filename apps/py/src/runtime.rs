@@ -206,13 +206,25 @@ impl Runtime {
         worker: Py<PyAny>,
     ) -> PyResult<Runtime> {
         let rt = new_tokio()?;
+        let memory = fg_core::Budget::of_machine();
         let host = block(py, &rt, async {
-            let host =
-                ProjectHost::open(&project, &store, &PathBuf::from(&cache_dir), None, None).await?;
+            let host = ProjectHost::open(
+                &project,
+                &store,
+                &PathBuf::from(&cache_dir),
+                None,
+                None,
+                memory.clone(),
+            )
+            .await?;
             host.fail_orphans().await?;
             Ok(host)
         })?;
         let host = Arc::new(host);
+        {
+            let _in = rt.enter();
+            host.retain().map_err(to_py)?;
+        }
         let node = Arc::new(NodeRuntime {
             tables: host.tables.clone(),
             sql: host.sql.clone(),
@@ -220,10 +232,7 @@ impl Runtime {
             config: test_config(),
             log: None,
             actors: Arc::default(),
-            memory: {
-                let machine = fg_core::machine_memory();
-                fg_core::Budget::new(machine - fg_core::headroom(machine))
-            },
+            memory,
             split: None,
         });
         Ok(Runtime { rt, host, node })

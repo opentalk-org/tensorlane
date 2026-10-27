@@ -37,9 +37,6 @@ use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
 use crate::util::{is_user_column, positions, quote, set_column, strings};
 
-/// Memory a replay sort may use before it spills to disk.
-const SORT_MEMORY: usize = 256 << 20;
-
 /// A stored filter view is kept as position references when its rows form runs of at least
 /// this many input rows on average; shorter runs read too slowly and are materialized
 /// (`benches/benches/views.rs`).
@@ -437,7 +434,7 @@ impl ViewStage {
             return ref_rows(&ds).await;
         }
         let mut n = 0u64;
-        let mut s = ctx.sql.ordered(&ds, SORT_MEMORY).await?;
+        let mut s = ctx.sql.ordered(&ds).await?;
         while let Some(b) = s.next().await {
             let b = b.map_err(Error::sql)?;
             n += b.num_rows() as u64;
@@ -533,10 +530,7 @@ impl ViewStage {
             },
             ..snap
         };
-        let mut result = ctx
-            .sql
-            .query_spilling(&self.sql, &snap, ctx.memory.limit().max(SORT_MEMORY))
-            .await?;
+        let mut result = ctx.sql.query(&self.sql, &Params::None, &snap).await?;
         let stager = Stager::new()?;
         let fed = async {
             while let Some(b) = result.next().await {
@@ -550,7 +544,7 @@ impl ViewStage {
         .await;
         let staged = stager.finish(fed).await?;
         if let Some(ds) = &staged.rows
-            && let Some(id) = ctx.sql.duplicate_id(ds, SORT_MEMORY).await?
+            && let Some(id) = ctx.sql.duplicate_id(ds).await?
         {
             return Err(Error::Sql(format!(
                 "view {}: duplicate _id {id:?}",
@@ -1063,13 +1057,13 @@ impl ViewStage {
         // Grouped, not `count(DISTINCT)`: the aggregate spills instead of holding every `_id`.
         let dup: Vec<RecordBatch> = ctx
             .sql
-            .query_spilling(
+            .query(
                 &format!(
                     "SELECT _id FROM ({}) AS __fg_q GROUP BY _id HAVING count(*) > 1 LIMIT 1",
                     self.sql
                 ),
+                &Params::None,
                 &snap,
-                SORT_MEMORY,
             )
             .await?
             .try_collect()

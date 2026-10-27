@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use datafusion::execution::SendableRecordBatchStream;
@@ -118,6 +118,31 @@ pub struct ProjectHost {
     /// Locks held on the jobs this process runs itself (`own`), released when it exits.
     owned: Mutex<HashMap<String, File>>,
     appends: Arc<crate::appends::Appends>,
+    /// Held by a run of retention, so runs of one project never overlap.
+    gc: tokio::sync::Mutex<()>,
+}
+
+/// Apply retention to `host` at each tick, until it is closed.
+async fn collect_on(
+    host: Weak<ProjectHost>,
+    retention: Duration,
+    ticks: impl futures::Stream<Item = ()>,
+) {
+    let mut ticks = std::pin::pin!(ticks);
+    while futures::StreamExt::next(&mut ticks).await.is_some() {
+        let Some(host) = host.upgrade() else {
+            return;
+        };
+        match host.collect(retention).await {
+            Ok(r) => tracing::info!(
+                project = %host.name,
+                versions = r.versions_removed,
+                bytes = r.bytes_removed,
+                "applied retention"
+            ),
+            Err(e) => tracing::warn!(project = %host.name, "applying retention failed: {e}"),
+        }
+    }
 }
 
 /// Whether a coordinator may have built part of a commit log before: it died in the middle
@@ -150,6 +175,7 @@ impl ProjectHost {
         cache_dir: &Path,
         catalog: Option<&str>,
         credentials: Option<Arc<Credentials>>,
+        memory: fg_core::Budget,
     ) -> Result<ProjectHost> {
         let store = Store::open_with(store_uri, cache_dir, credentials).await?;
         std::fs::create_dir_all(cache_dir)?;
@@ -158,7 +184,7 @@ impl ProjectHost {
         let catalog_url = url;
         let tables = Arc::new(Tables::new(store.clone()));
         tables.load_placement(&catalog).await?;
-        let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone()));
+        let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone(), memory));
         let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
         let host = ProjectHost {
             name: project.to_string(),
@@ -171,9 +197,31 @@ impl ProjectHost {
             ends: Mutex::default(),
             owned: Mutex::default(),
             appends: Arc::default(),
+            gc: tokio::sync::Mutex::default(),
         };
         host.recover_logs().await?;
         Ok(host)
+    }
+
+    /// Apply retention now, one run at a time per project.
+    pub async fn collect(&self, retention: Duration) -> Result<fg_cache::GcReport> {
+        let _one = self.gc.lock().await;
+        fg_cache::collect(&self.tables, &self.catalog, retention).await
+    }
+
+    /// Apply retention (`FG_RETENTION`) every `GC_INTERVAL` while the host is open, from one
+    /// interval on.
+    pub fn retain(self: &Arc<Self>) -> Result<()> {
+        let retention = fg_cache::retention(std::env::var("FG_RETENTION").ok().as_deref())?;
+        let start = tokio::time::Instant::now() + fg_cache::GC_INTERVAL;
+        let mut every = tokio::time::interval_at(start, fg_cache::GC_INTERVAL);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let ticks = futures::stream::unfold(every, |mut every| async {
+            every.tick().await;
+            Some(((), every))
+        });
+        tokio::spawn(collect_on(Arc::downgrade(self), retention, ticks));
+        Ok(())
     }
 
     /// Register a node runtime's commit log and build the Lance versions of its entries
@@ -1113,8 +1161,146 @@ mod tests {
 
     use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, UInt64Array};
     use fg_tables::{RefTarget, SystemColumns, ref_tag, with_system_columns};
+    use futures::TryStreamExt;
 
     use super::*;
+
+    fn budget() -> fg_core::Budget {
+        fg_core::Budget::new(1 << 30)
+    }
+
+    fn numbered(from: i64, n: i64) -> RecordBatch {
+        let user = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from_iter_values(from..from + n)) as ArrayRef,
+        )])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: (from..from + n).map(|i| format!("r{i}")).collect(),
+                positions: (from..from + n).map(|i| vec![i as u64]).collect(),
+                job: Some("job-0".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    async fn count(host: &ProjectHost, sql: &str) -> i64 {
+        let out: Vec<RecordBatch> = host
+            .sql
+            .query(sql, &Params::None, &fg_sql::Snapshot::default())
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        out[0]
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0)
+    }
+
+    /// Retention with no window, over and over, while a job appends (compacting the table
+    /// every `COMPACT_AFTER` commits) and a reader counts its rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn retention_while_a_job_commits_and_reads_keeps_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+            budget(),
+        )
+        .await
+        .unwrap();
+        host.declare("t", None).await.unwrap();
+        let commits = fg_tables::COMPACT_AFTER as i64 * 3;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let writer = async {
+            for i in 0..commits {
+                host.tables
+                    .append_rows("t", vec![numbered(i * 10, 10)])
+                    .await
+                    .unwrap();
+                host.tables.appended("t");
+            }
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        };
+        let reader = async {
+            let mut seen = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                let n = count(&host, "SELECT count(*) FROM t").await;
+                assert!(n >= seen, "{n} rows after {seen}");
+                seen = n;
+            }
+        };
+        let gc = async {
+            let mut runs = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                host.collect(Duration::ZERO).await.unwrap();
+                runs += 1;
+            }
+            runs
+        };
+        let ((), (), runs) = tokio::join!(writer, reader, gc);
+        assert!(runs > 1, "gc ran {runs} times");
+        host.collect(Duration::ZERO).await.unwrap();
+        assert_eq!(count(&host, "SELECT count(*) FROM t").await, commits * 10);
+        assert_eq!(
+            count(&host, "SELECT count(DISTINCT _id) FROM t").await,
+            commits * 10
+        );
+        let ds = host.tables.latest("t").await.unwrap().unwrap();
+        assert_eq!(ds.versions().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn retention_is_applied_at_each_tick_while_the_host_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(
+            ProjectHost::open(
+                "p",
+                dir.path().join("store").to_str().unwrap(),
+                &dir.path().join("cache"),
+                None,
+                None,
+                budget(),
+            )
+            .await
+            .unwrap(),
+        );
+        host.declare("t", None).await.unwrap();
+        for i in 0..3 {
+            host.tables
+                .append_rows("t", vec![numbered(i * 10, 10)])
+                .await
+                .unwrap();
+        }
+        let versions = || async {
+            let ds = host.tables.latest("t").await.unwrap().unwrap();
+            ds.versions().await.unwrap().len()
+        };
+        assert_eq!(versions().await, 3);
+        collect_on(
+            Arc::downgrade(&host),
+            Duration::ZERO,
+            futures::stream::iter([()]),
+        )
+        .await;
+        assert_eq!(versions().await, 1);
+        assert_eq!(count(&host, "SELECT count(*) FROM t").await, 30);
+        // A closed host ends the loop at its next tick.
+        let closed = Arc::downgrade(&host);
+        drop(host);
+        collect_on(closed, Duration::ZERO, futures::stream::repeat(())).await;
+    }
 
     #[tokio::test]
     async fn a_stale_lease_writes_no_references() {
@@ -1125,6 +1311,7 @@ mod tests {
             &dir.path().join("cache"),
             None,
             None,
+            budget(),
         )
         .await
         .unwrap();
@@ -1299,7 +1486,7 @@ mod tests {
             dir.path().join("store").to_str().unwrap().to_string(),
             dir.path().join("cache"),
         );
-        let open = || ProjectHost::open("p", &store, &cache, None, None);
+        let open = || ProjectHost::open("p", &store, &cache, None, None, budget());
         let rebuilt = open().await.unwrap();
         assert_eq!(
             index(&rebuilt).await,
@@ -1461,7 +1648,7 @@ mod tests {
             store.to_str().unwrap().to_string(),
             dir.path().join("cache"),
         );
-        let open = || ProjectHost::open("p", &store_uri, &cache, None, None);
+        let open = || ProjectHost::open("p", &store_uri, &cache, None, None, budget());
         let host = open().await.unwrap();
         let rows = |from: i64| {
             let user = RecordBatch::try_from_iter([(
@@ -1580,7 +1767,7 @@ mod tests {
             store.to_str().unwrap().to_string(),
             dir.path().join("cache"),
         );
-        let open = || ProjectHost::open("p", &store_uri, &cache, None, None);
+        let open = || ProjectHost::open("p", &store_uri, &cache, None, None, budget());
         let host = open().await.unwrap();
         let records = || {
             RecordBatch::try_from_iter([(
@@ -1663,6 +1850,7 @@ mod tests {
             &dir.path().join("cache"),
             None,
             None,
+            budget(),
         )
         .await
         .unwrap();

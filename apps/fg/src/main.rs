@@ -226,7 +226,7 @@ async fn coordinator(
 async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     let Ok(address) = std::env::var("FG_CLUSTER") else {
         let (tables, catalog) = local_project(None, None).await?;
-        let engine = SqlEngine::new(Arc::new(tables), catalog);
+        let engine = SqlEngine::new(Arc::new(tables), catalog, fg_core::Budget::of_machine());
         let stream = engine
             .query(sql, &Params::None, &Snapshot::default())
             .await?;
@@ -265,7 +265,11 @@ async fn diagram(
     };
     let Some(address) = cluster else {
         let (tables, catalog) = local_project(project, store).await?;
-        let engine = SqlEngine::new(Arc::new(tables), catalog.clone());
+        let engine = SqlEngine::new(
+            Arc::new(tables),
+            catalog.clone(),
+            fg_core::Budget::of_machine(),
+        );
         return Ok(fg_jobs::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
     };
     let v = cluster_client(&address, project)
@@ -500,23 +504,33 @@ async fn run() -> Result<()> {
             rows,
         } => print!("{}", diagram(job, store, cluster, project, rows).await?),
         Command::Gc => {
-            let (tables, catalog) = local_project(None, None).await?;
-            let retention = match std::env::var("FG_RETENTION") {
-                Ok(r) => fg_cache::parse_retention(&r)?,
-                Err(_) => fg_cache::DEFAULT_RETENTION,
+            let retention = std::env::var("FG_RETENTION").ok();
+            let r = match std::env::var("FG_CLUSTER") {
+                Ok(address) => {
+                    cluster_client(&address, None)
+                        .await?
+                        .call("gc", serde_json::json!({"retention": retention}))
+                        .await?
+                }
+                Err(_) => {
+                    let (tables, catalog) = local_project(None, None).await?;
+                    let retention = fg_cache::retention(retention.as_deref())?;
+                    fg_cache::collect(&tables, &catalog, retention)
+                        .await?
+                        .to_json()
+                }
             };
-            let report = fg_cache::collect(&tables, &catalog, retention).await?;
             println!(
                 "collected {} jobs, {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies",
-                report.jobs_collected.len(),
-                report.versions_removed,
-                report.bytes_removed,
-                report.cache_entries_removed,
-                report.blobs_removed,
-                report.copies_removed
+                r["jobs_collected"],
+                r["versions_removed"],
+                r["bytes_removed"],
+                r["cache_entries_removed"],
+                r["blobs_removed"],
+                r["copies_removed"]
             );
-            for c in &report.columns_dropped {
-                println!("dropped removed column {c}");
+            for c in r["columns_dropped"].as_array().into_iter().flatten() {
+                println!("dropped removed column {}", c.as_str().unwrap_or_default());
             }
         }
         Command::Secret {

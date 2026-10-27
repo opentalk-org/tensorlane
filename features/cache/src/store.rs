@@ -482,7 +482,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        tables.compact("cache:count").await.unwrap();
+        tables
+            .compact("cache:count", fg_tables::Compaction::Merge)
+            .await
+            .unwrap();
         let ds = tables.latest("cache:count").await.unwrap().unwrap();
         // Indexed and unindexed entries compact apart: one fragment each.
         assert_eq!(ds.get_fragments().len(), 2);

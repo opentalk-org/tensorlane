@@ -627,7 +627,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(unindexed(&t, "t", "__fg_zone_x").await, 1);
-        t.compact("t").await.unwrap();
+        t.compact("t", crate::Compaction::Merge).await.unwrap();
         let (indexed, scanned) = both_ways(&t, "t", "x BETWEEN 70000 AND 70009").await;
         assert_eq!((indexed.len(), &indexed), (10, &scanned));
         t.maintain_indexes("t").await.unwrap();

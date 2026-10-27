@@ -1005,6 +1005,7 @@ impl Server {
                 &self.opts.cache_dir.join(name),
                 self.opts.catalog.as_deref(),
                 credentials,
+                fg_core::Budget::of_machine(),
             )
             .await?,
         );
@@ -1016,6 +1017,7 @@ impl Server {
                 Err(_) => None,
             };
         host.catalog.partitions(requested).await?;
+        host.retain()?;
         projects.insert(name.to_string(), host.clone());
         Ok(host)
     }
@@ -2792,6 +2794,10 @@ impl Server {
             }
             "table_uri" => json!(host.table_uri(arg_str(&args, "table")?)),
             "store_uri" => json!(host.store.uri()),
+            "gc" => {
+                let retention = fg_cache::retention(args["retention"].as_str())?;
+                host.collect(retention).await?.to_json()
+            }
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),
         };
         Ok(v)

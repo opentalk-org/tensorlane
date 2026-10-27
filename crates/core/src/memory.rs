@@ -149,6 +149,12 @@ impl Budget {
         }))
     }
 
+    /// The budget of a process given no limit: the machine's memory less its headroom.
+    pub fn of_machine() -> Budget {
+        let machine = machine_memory();
+        Budget::new(machine - headroom(machine))
+    }
+
     pub fn limit(&self) -> usize {
         self.0.limit.load(Ordering::Relaxed)
     }

@@ -8,7 +8,7 @@ mod keyset;
 mod probe;
 mod store;
 
-pub use gc::{DEFAULT_RETENTION, collect, parse_retention};
+pub use gc::{GC_INTERVAL, GcReport, collect, retention};
 pub use keys::{cell_keys, hash_row_values};
 pub use keyset::KeySet;
 

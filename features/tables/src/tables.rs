@@ -56,6 +56,16 @@ const ROW_ADDR: &str = "_rowaddr";
 /// Ids per `DELETE ... IN (...)` of replaced rows.
 const DELETE_CHUNK: usize = 8192;
 
+/// What a compaction rewrites.
+#[derive(Clone, Copy, Debug)]
+pub enum Compaction {
+    /// Small fragments, and fragments with many deleted rows.
+    Merge,
+    /// Also every fragment with any deleted row, so deleted values leave the store
+    /// (retention).
+    Purge,
+}
+
 /// Where a dataset outside the project's store is.
 #[derive(Clone)]
 enum Placed {
@@ -1005,18 +1015,23 @@ impl Tables {
     /// beside this process's commits and committed between them. A commit that rewrote one
     /// of the fragments or an index since (another process's index fold) makes it plan
     /// again, up to `COMPACT_TRIES` times; a prepared write against one of the fragments is
-    /// refused as stale (`is_stale`) and prepared again.
-    pub async fn compact(&self, table: &str) -> Result<()> {
+    /// refused as stale (`is_stale`) and prepared again. Returns the version it compacted and
+    /// the version it made, if it committed.
+    pub async fn compact(&self, table: &str, how: Compaction) -> Result<Option<(u64, u64)>> {
         use lance::dataset::index::DatasetIndexRemapperOptions;
         use lance::dataset::optimize::{CompactionOptions, commit_compaction, plan_compaction};
-        let options = CompactionOptions {
+        let mut options = CompactionOptions {
             target_rows_per_fragment: FRAGMENT_ROWS,
             ..CompactionOptions::default()
         };
+        if let Compaction::Purge = how {
+            options.materialize_deletions_threshold = 0.0;
+        }
         for _ in 0..COMPACT_TRIES {
             let Some(mut ds) = self.latest(table).await? else {
-                return Ok(());
+                return Ok(None);
             };
+            let read_version = ds.version().version;
             let plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
             let read = &ds;
             let rewritten: Vec<_> = futures::future::try_join_all(
@@ -1036,11 +1051,11 @@ impl Tables {
                 Err(e) => return Err(e),
                 Ok(_) => {
                     self.committed(table, &ds);
-                    return Ok(());
+                    return Ok(Some((read_version, ds.version().version)));
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Note a commit of rows to `table`: every `COMPACT_AFTER` of them, `table` is compacted
@@ -1058,7 +1073,7 @@ impl Tables {
         }
         let (this, table) = (self.clone(), table.to_string());
         tokio::spawn(async move {
-            if let Err(e) = this.compact(&table).await {
+            if let Err(e) = this.compact(&table, Compaction::Merge).await {
                 tracing::warn!(%table, "compacting failed: {e}");
             }
             if let Some(c) = this.compactions.lock().unwrap().get_mut(&table) {
@@ -3154,7 +3169,7 @@ mod layout_tests {
         )
         .unwrap();
 
-        t.compact("t").await.unwrap();
+        t.compact("t", Compaction::Merge).await.unwrap();
         assert_eq!(
             t.latest("t").await.unwrap().unwrap().get_fragments().len(),
             1

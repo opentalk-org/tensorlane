@@ -19,7 +19,7 @@ use datafusion::sql::sqlparser::ast::{
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
 use fg_catalog::Catalog;
-use fg_core::{Error, Result, SYSTEM_COLUMNS};
+use fg_core::{Budget, Error, Result, SYSTEM_COLUMNS};
 use fg_system::{CATALOG_TABLES, catalog_table, empty_system_table};
 use fg_tables::{Tables, internal_recipe_column, is_internal, system_fields};
 use lance::Dataset;
@@ -60,17 +60,12 @@ pub struct Snapshot {
 pub const POS_CARRY: &str = "__fg_pos";
 
 /// DataFusion over one project's tables. Read-only: a query never starts computation.
+/// Every query's sorts and aggregates spill to disk past the node's memory budget; a hash
+/// join's build side does not spill and fails the query past it.
 pub struct SqlEngine {
     tables: Arc<Tables>,
     catalog: Catalog,
-}
-
-/// A runtime whose memory-hungry operators spill to disk past `memory` bytes.
-fn spilling(memory: usize) -> Result<Arc<RuntimeEnv>> {
-    RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(FairSpillPool::new(memory)))
-        .build_arc()
-        .map_err(derr)
+    memory: Budget,
 }
 
 fn derr(e: datafusion::error::DataFusionError) -> Error {
@@ -99,8 +94,20 @@ pub fn bind(sql: &str, params: &Params) -> Result<String> {
 }
 
 impl SqlEngine {
-    pub fn new(tables: Arc<Tables>, catalog: Catalog) -> SqlEngine {
-        SqlEngine { tables, catalog }
+    pub fn new(tables: Arc<Tables>, catalog: Catalog, memory: Budget) -> SqlEngine {
+        SqlEngine {
+            tables,
+            catalog,
+            memory,
+        }
+    }
+
+    /// A runtime whose memory-hungry operators spill to disk past the budget's limit.
+    fn runtime(&self) -> Result<Arc<RuntimeEnv>> {
+        RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(self.memory.limit())))
+            .build_arc()
+            .map_err(derr)
     }
 
     pub fn catalog(&self) -> &Catalog {
@@ -141,17 +148,6 @@ impl SqlEngine {
         df.execute_stream().await.map_err(derr)
     }
 
-    /// Run a query whose sorts, joins and aggregates spill to disk past `memory` bytes.
-    pub async fn query_spilling(
-        &self,
-        sql: &str,
-        snapshot: &Snapshot,
-        memory: usize,
-    ) -> Result<SendableRecordBatchStream> {
-        let df = self.frame(sql, snapshot, spilling(memory)?, 0).await?;
-        df.execute_stream().await.map_err(derr)
-    }
-
     pub async fn dataframe(
         &self,
         sql: &str,
@@ -159,8 +155,7 @@ impl SqlEngine {
         snapshot: &Snapshot,
     ) -> Result<DataFrame> {
         let bound = bind(sql, params)?;
-        let runtime = Arc::new(RuntimeEnv::default());
-        self.frame(&bound, snapshot, runtime, 0).await
+        self.frame(&bound, snapshot, self.runtime()?, 0).await
     }
 
     fn frame<'a>(
@@ -316,11 +311,11 @@ impl SqlEngine {
     }
 
     /// Every row of a dataset, internal columns included, in `_pos` order. The sort spills
-    /// to disk past `memory` bytes, so no table is ever held whole.
-    pub async fn ordered(&self, ds: &Dataset, memory: usize) -> Result<SendableRecordBatchStream> {
+    /// to disk, so no table is ever held whole.
+    pub async fn ordered(&self, ds: &Dataset) -> Result<SendableRecordBatchStream> {
         let ctx = SessionContext::new_with_config_rt(
             SessionConfig::new().with_target_partitions(1),
-            spilling(memory)?,
+            self.runtime()?,
         );
         let df = ctx
             .read_table(crate::provider::lance_provider(ds.clone()))
@@ -330,10 +325,9 @@ impl SqlEngine {
         df.execute_stream().await.map_err(derr)
     }
 
-    /// An `_id` that occurs more than once in a dataset; the aggregate spills to disk past
-    /// `memory` bytes.
-    pub async fn duplicate_id(&self, ds: &Dataset, memory: usize) -> Result<Option<String>> {
-        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), spilling(memory)?);
+    /// An `_id` that occurs more than once in a dataset; the aggregate spills to disk.
+    pub async fn duplicate_id(&self, ds: &Dataset) -> Result<Option<String>> {
+        let ctx = SessionContext::new_with_config_rt(SessionConfig::new(), self.runtime()?);
         ctx.register_table("rows", crate::provider::lance_provider(ds.clone()))
             .map_err(derr)?;
         let found: Vec<RecordBatch> = ctx
@@ -957,6 +951,10 @@ mod tests {
     use super::*;
 
     async fn setup() -> (fg_testing::TempStore, SqlEngine, Arc<Tables>) {
+        setup_within(1 << 30).await
+    }
+
+    async fn setup_within(memory: usize) -> (fg_testing::TempStore, SqlEngine, Arc<Tables>) {
         let tmp = fg_testing::TempStore::new();
         let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
@@ -965,7 +963,11 @@ mod tests {
             .await
             .unwrap();
         let tables = Arc::new(Tables::new(store));
-        (tmp, SqlEngine::new(tables.clone(), catalog), tables)
+        (
+            tmp,
+            SqlEngine::new(tables.clone(), catalog, Budget::new(memory)),
+            tables,
+        )
     }
 
     fn rows(ids: &[&str], x: &[i64]) -> RecordBatch {
@@ -1017,6 +1019,46 @@ mod tests {
         }
         let p = plan(&sql, "SELECT x FROM t WHERE x + 1 = 5").await;
         assert!(!p.contains("ScalarIndexQuery"), "{p}");
+    }
+
+    /// Spills of a plan and of everything under it.
+    fn spills(plan: &Arc<dyn datafusion::physical_plan::ExecutionPlan>) -> usize {
+        let own = plan.metrics().and_then(|m| m.spill_count()).unwrap_or(0);
+        own + plan.children().into_iter().map(spills).sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn sorts_and_aggregates_past_the_memory_budget_spill() {
+        let (_tmp, sql, tables) = setup_within(24 << 20).await;
+        let n = 1_000_000i64;
+        let ids: Vec<String> = (0..n).map(|i| format!("row-{i:012}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        tables
+            .append_rows("t", vec![rows(&ids, &(0..n).collect::<Vec<_>>())])
+            .await
+            .unwrap();
+        for (query, first) in [
+            ("SELECT _id, x FROM t ORDER BY x DESC", n - 1),
+            ("SELECT _id, max(x) AS x FROM t GROUP BY _id ORDER BY x", 0),
+        ] {
+            let df = sql
+                .dataframe(query, &Params::None, &Snapshot::default())
+                .await
+                .unwrap();
+            let task = Arc::new(df.task_ctx());
+            let plan = df.create_physical_plan().await.unwrap();
+            let out = datafusion::physical_plan::collect(plan.clone(), task)
+                .await
+                .unwrap();
+            assert_eq!(out.iter().map(|b| b.num_rows()).sum::<usize>(), n as usize);
+            let x = out[0]
+                .column_by_name("x")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .value(0);
+            assert_eq!(x, first, "{query}");
+            assert!(spills(&plan) > 0, "{query} did not spill");
+        }
     }
 
     #[tokio::test]

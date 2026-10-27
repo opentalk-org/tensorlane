@@ -798,7 +798,11 @@ impl NodeHost {
         let cat = Catalog::open(catalog, name, store.uri()).await?;
         let tables = Arc::new(Tables::new(store.clone()));
         tables.load_placement(&cat).await?;
-        let sql = Arc::new(SqlEngine::new(tables.clone(), cat.clone()));
+        let sql = Arc::new(SqlEngine::new(
+            tables.clone(),
+            cat.clone(),
+            self.memory.clone(),
+        ));
         let log = NodeLog::start(
             name.to_string(),
             self.id.clone(),

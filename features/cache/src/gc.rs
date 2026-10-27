@@ -21,14 +21,13 @@ use fg_catalog::{Catalog, now_micros};
 use fg_core::{Error, Key, Result};
 use fg_store::{batch_blobs, has_blob_fields};
 use fg_tables::{
-    FRAGMENT_ROWS, KEY_COLUMN, RefTarget, Tables, internal_key_column, internal_recipe_column,
+    Compaction, KEY_COLUMN, RefTarget, Tables, internal_key_column, internal_recipe_column,
     parse_ref_tag,
 };
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::datafusion::LanceTableProvider;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
-use lance::dataset::optimize::{CompactionOptions, compact_files};
 
 use crate::store::CACHE_KEY;
 
@@ -49,8 +48,23 @@ pub struct GcReport {
     pub copies_removed: u64,
 }
 
+impl GcReport {
+    /// What `fg gc` prints, as the coordinator sends it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "jobs_collected": self.jobs_collected.len(),
+            "versions_removed": self.versions_removed,
+            "bytes_removed": self.bytes_removed,
+            "columns_dropped": self.columns_dropped,
+            "cache_entries_removed": self.cache_entries_removed,
+            "blobs_removed": self.blobs_removed,
+            "copies_removed": self.copies_removed,
+        })
+    }
+}
+
 /// `"0"`, `"90"` (seconds), `"30s"`, `"15m"`, `"2h"`, `"7d"`.
-pub fn parse_retention(s: &str) -> Result<Duration> {
+fn parse_retention(s: &str) -> Result<Duration> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
     let n: u64 = num.parse().map_err(|_| {
@@ -73,7 +87,15 @@ pub fn parse_retention(s: &str) -> Result<Duration> {
 }
 
 /// The default retention window: 7 days.
-pub const DEFAULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
+const DEFAULT_RETENTION: Duration = Duration::from_secs(7 * 86_400);
+
+/// How often the coordinator and test mode apply retention to each open project.
+pub const GC_INTERVAL: Duration = Duration::from_secs(3600);
+
+/// The retention window `FG_RETENTION` sets (`value`), else the default.
+pub fn retention(value: Option<&str>) -> Result<Duration> {
+    value.map_or(Ok(DEFAULT_RETENTION), parse_retention)
+}
 
 fn lerr(e: lance::Error) -> Error {
     Error::storage(e)
@@ -218,32 +240,25 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 None => {}
             }
         }
-        // Fragments with any deleted row are rewritten, so deleted values leave the store.
-        let options = CompactionOptions {
-            target_rows_per_fragment: FRAGMENT_ROWS,
-            materialize_deletions_threshold: 0.0,
-            ..CompactionOptions::default()
-        };
-        compact_files(&mut ds, options, None).await.map_err(lerr)?;
         // Compaction keeps the rows: the names of the version it replaced move to its result,
-        // so they no longer keep the files that hold deleted rows.
-        if ds.version().version != latest {
+        // so they no longer keep the files that hold deleted rows. A commit between the two
+        // (a running job's) leaves them where they are.
+        if let Some((from, to)) = tables.compact(name, Compaction::Purge).await?
+            && to == from + 1
+        {
             for (tag, contents) in ds.tags().list().await.map_err(lerr)? {
-                if contents.version == latest {
-                    ds.tags()
-                        .update(&tag, ds.version().version)
-                        .await
-                        .map_err(lerr)?;
+                if contents.version == from {
+                    ds.tags().update(&tag, to).await.map_err(lerr)?;
                 }
             }
         }
         if pruned > 0 {
             crate::store::reindex(tables, name).await?;
-            ds = tables
-                .latest(name)
-                .await?
-                .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
         }
+        let ds = tables
+            .latest(name)
+            .await?
+            .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
         // With no retention window, the versions this run made before its last one go too.
         let until = match retention.is_zero() {
             true => chrono::Utc::now(),
@@ -259,10 +274,6 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         report.versions_removed += stats.old_versions;
         report.bytes_removed += stats.bytes_removed;
 
-        let ds = tables
-            .latest(name)
-            .await?
-            .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
         kept_tags.sort_unstable();
         kept_tags.dedup();
         let mut versions = vec![ds.clone()];
