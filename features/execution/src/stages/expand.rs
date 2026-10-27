@@ -300,10 +300,10 @@ impl ExpandStage {
             .map(|i| *i as u32)
             .collect();
         if misses.len() < n {
-            let children: usize = keys
-                .iter()
-                .filter_map(|k| from_cache.get(&k.stored()))
-                .map(Vec::len)
+            let children: usize = (0..n)
+                .filter_map(|i| {
+                    found.rows[i].or_else(|| from_cache.get(&keys[i].stored()).map(Vec::len))
+                })
                 .sum();
             let parents = (n - misses.len()) as u64;
             self.hits.add(parents, children as u64, parents, None);
