@@ -411,8 +411,8 @@ One rule decides what a listed streaming call does:
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
   The node runtime writes a set-based result batch by batch to local disk, then commits it
-  once. Its query spills like every query (section 7, "Memory"). A duplicate `_id` anywhere in the
-  result fails the view before anything is committed.
+  once. Its query spills like every query (section 7, "Memory"). A duplicate `_id`
+  anywhere in the result fails the view before anything is committed.
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
   Switching back to an earlier value is a hit while that run's version is kept: its rows
   are committed again, and the query does not run.
