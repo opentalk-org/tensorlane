@@ -1210,7 +1210,10 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
         wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 21)
         assert job.status == "running", job._error
         live = rows(p, "SELECT _id, x FROM unique ORDER BY _id")
-        assert rows(p, "SELECT x FROM by_x ORDER BY x") == rows(p, "SELECT x FROM unique ORDER BY x")
+        # `by_x` commits after `unique`: its rows catch up.
+        wait_for(
+            lambda: rows(p, "SELECT x FROM by_x ORDER BY x") == rows(p, "SELECT x FROM unique ORDER BY x")
+        )
     finally:
         job.cancel()
     assert job.wait(30).status == "cancelled"
