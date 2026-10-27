@@ -233,7 +233,9 @@ depends on timing, batching or placement:
 - `t FOR VERSION AS OF '<id>'`, in a view or in `p.sql`:
   - a finished job id: the version that job read, or for its outputs, the version when it
     finished
-  - a call id (`fg.calls.id`): exactly the rows that call read, up to its final cursor
+  - a call id (`fg.calls.id`): exactly the rows that call read, up to its final cursor.
+    The row of a hit is not a call: its id is an error here, and its `call_key` names the
+    call it reused
   - a running job or call is an error.
 
 **Editing.**
@@ -313,8 +315,9 @@ when its client's process exits).
 - `gpu_seconds` is 0: GPU time is not measured.
 - Rows of `fg.calls`, `fg.errors` and `fg.logs` commit with the outputs they describe, and
   every commit interval (section 7) while none commit, so a running job's calls, errors
-  and logs show within two intervals of happening (one in test mode, which has no commit
-  log).
+  and logs show about two intervals after they happen on a cluster (the run's flush, then
+  the node's commit log; 5.4 s at a 3 s interval measured on a local cluster) and one in
+  test mode.
 
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
 - two different ops with the same `name` in the job (wrap one class twice with distinct
