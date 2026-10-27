@@ -84,6 +84,15 @@ async fn unix_socket_settles_shm_on_one_host_and_unix_across_hosts() {
 }
 
 #[tokio::test]
+async fn a_socket_path_longer_than_sun_path_listens_and_dials() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d".repeat(120)).join("s.sock");
+    echo(Listener::unix(path.clone()).unwrap(), "h1");
+    assert!(path.exists(), "the socket is where its address says");
+    assert_eq!(round_trip(&Address::Unix(path), "h1", None, 3).await, "shm");
+}
+
+#[tokio::test]
 async fn tcp_uses_tls_and_refuses_plaintext() {
     let dir = tempfile::tempdir().unwrap();
     let ca = Authority::load_or_create(dir.path()).unwrap();

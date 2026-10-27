@@ -398,6 +398,16 @@ def test_unix_socket_when_shared_memory_is_off(cluster, monkeypatch, module, cou
     assert rows(p, "SELECT d FROM nums ORDER BY _pos")[5]["d"] == 10
 
 
+def test_a_node_dir_longer_than_a_socket_path_runs_ops(cluster, monkeypatch, module, counter):
+    node = cluster.node("h1", FG_NODE_DIR=str(cluster.tmp / ("n" * 120)))
+    assert len(node.socket) > 108
+    m = counted_ops(module, counter.path)
+    p = cluster.project(monkeypatch)
+    t, words = build(p, m)
+    assert p.run(t.d).wait(120).status == "succeeded"
+    assert rows(p, "SELECT d FROM nums ORDER BY _pos")[5]["d"] == 10
+
+
 def test_a_secret_resolves_from_the_node_environment(cluster, monkeypatch, module):
     cluster.node("h1", FG_TEST_NODE_ONLY="hidden", NODE_ONLY_SECRET="s3cr3t")
     m = module("""

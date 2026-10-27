@@ -2,7 +2,7 @@
 //! side checks the peer, picks the fastest transport both support and names it in its
 //! reply, or answers with an `Error` alone.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_buffer::Buffer;
@@ -100,7 +100,7 @@ pub async fn dial(
     let offered = offered(addr)?;
     let stream = match addr {
         Address::Unix(path) => {
-            let s = UnixStream::connect(path)
+            let s = connect_unix(path)
                 .await
                 .map_err(|e| Error::Protocol(format!("connecting to {}: {e}", addr)))?;
             Box::new(s) as Stream
@@ -133,7 +133,7 @@ pub async fn dial_through(
     };
     let mut stream = match relay {
         Address::Unix(path) => Box::new(
-            UnixStream::connect(path)
+            connect_unix(path)
                 .await
                 .map_err(|e| Error::Protocol(format!("connecting to {relay}: {e}")))?,
         ) as Stream,
@@ -238,6 +238,28 @@ async fn write_message(s: &mut Stream, m: &Message) -> Result<()> {
     Ok(())
 }
 
+async fn connect_unix(path: &Path) -> std::io::Result<UnixStream> {
+    let (short, _dir) = sun_path(path)?;
+    UnixStream::connect(short).await
+}
+
+/// `path` as `bind` and `connect` take it. `sun_path` holds 107 bytes and a NUL, so a longer
+/// path goes through its open directory, `/proc/self/fd/<fd>/<name>`, while the returned
+/// `File` stays open.
+fn sun_path(path: &Path) -> std::io::Result<(PathBuf, Option<std::fs::File>)> {
+    if path.as_os_str().len() < 108 {
+        return Ok((path.to_path_buf(), None));
+    }
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok((path.to_path_buf(), None));
+    };
+    let dir = std::fs::File::open(dir)?;
+    let short = Path::new("/proc/self/fd")
+        .join(std::os::fd::AsRawFd::as_raw_fd(&dir).to_string())
+        .join(name);
+    Ok((short, Some(dir)))
+}
+
 /// A listening socket.
 pub enum Listener {
     Unix(UnixListener, PathBuf),
@@ -250,7 +272,8 @@ impl Listener {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d)?;
         }
-        Ok(Listener::Unix(UnixListener::bind(&path)?, path))
+        let (short, _dir) = sun_path(&path)?;
+        Ok(Listener::Unix(UnixListener::bind(short)?, path))
     }
 
     pub async fn tcp(bind: &str, tls: Arc<ServerConfig>) -> Result<Listener> {
