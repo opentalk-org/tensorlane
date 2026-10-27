@@ -3,6 +3,7 @@
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 import tarfile
 import warnings
@@ -11,7 +12,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import Cluster, fg_cli, progress, rows, stored_blobs
+from conftest import FG, Cluster, fg_cli, progress, rows, stored_blobs
 
 CODE = """
 SCALE = {scale}
@@ -412,6 +413,28 @@ def test_gc_keeps_latest_and_pinned_versions(p):
     with pytest.raises(fg.VersionGone, match=j2.id):
         p.run(v)
     assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j2.id]) == [{"status": "succeeded"}]
+
+
+def test_fg_gc_on_a_cluster_applies_retention_on_the_coordinator(shared_cluster, monkeypatch):
+    p = shared_cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    j1 = p.run(t.y).wait()
+    t.append([{"id": "b", "x": 2}])
+    j2 = p.run(t.y).wait()
+    env = {
+        **os.environ,
+        "FG_CLUSTER": shared_cluster.address,
+        "FG_CA": shared_cluster.ca,
+        "FG_PROJECT": p.name,
+        "FG_RETENTION": "0",
+    }
+    env.pop("FG_STORE", None)
+    out = subprocess.run([str(FG), "gc"], env=env, capture_output=True, text=True, check=True).stdout
+    assert out.startswith("collected 2 jobs"), out
+    with pytest.raises(fg.VersionGone, match=j1.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j1.id}'")
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{j2.id}'")) == 2
 
 
 def test_gc_keeps_the_code_bundle_of_every_job(p, tmp_path, monkeypatch):

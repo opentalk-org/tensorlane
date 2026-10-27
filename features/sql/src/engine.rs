@@ -1028,7 +1028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sorts_and_aggregates_past_the_memory_budget_spill() {
+    async fn past_the_memory_budget_sorts_and_aggregates_spill_and_hash_joins_fail() {
         let (_tmp, sql, tables) = setup_within(24 << 20).await;
         let n = 1_000_000i64;
         let ids: Vec<String> = (0..n).map(|i| format!("row-{i:012}")).collect();
@@ -1059,6 +1059,19 @@ mod tests {
             assert_eq!(x, first, "{query}");
             assert!(spills(&plan) > 0, "{query} did not spill");
         }
+        // A hash join's build side does not spill: past the budget the query fails.
+        let joined = sql
+            .query(
+                "SELECT count(*) FROM t AS a JOIN t AS b ON a._id = b._id",
+                &Params::None,
+                &Snapshot::default(),
+            )
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await;
+        let err = joined.unwrap_err().to_string();
+        assert!(err.contains("Resources exhausted"), "{err}");
     }
 
     #[tokio::test]

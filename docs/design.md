@@ -1225,15 +1225,13 @@ name, and deletes the copies a move left behind.
 - **When.** The coordinator (`fg server`) and test mode apply retention to every project
   they have open once an hour, from an hour after opening it; `fg gc` applies it now
   (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
-  started is collected once a client or job opens it. Runs of one project never overlap
-  in one process.
+  started is collected once a client or job opens it. Runs on one open project never
+  overlap.
 - **Beside running jobs.** GC runs while jobs commit. A running job's tags keep the
   versions it read, and versions younger than the window keep their files, so a reader
   of a recent version never loses it. A compaction that conflicts with a job's commit is
   planned again (as in-job compaction is, [tables.md](features/tables.md)), and job names
-  move to a compacted version only when no commit came between the two. With retention 0
-  every version but the latest and the tagged ones goes at once, so a scan of an older
-  version still running can fail.
+  move to a compacted version only when no commit came between the two.
 
 ## 9 Use cases (acceptance: each uses only the rules above)
 
