@@ -109,9 +109,14 @@ impl WorkerPool for PyWorkerPool {
         let streams = feed(req.streams.clone());
         Box::pin(async move {
             blocking(move |py| {
-                let started = std::time::Instant::now();
                 let input = batch_to_reader(py, req.input)?;
-                let (values, errors, logs, worker): (Py<PyAny>, Errors, Logs, String) = w
+                let (values, errors, logs, worker, seconds): (
+                    Py<PyAny>,
+                    Errors,
+                    Logs,
+                    String,
+                    f64,
+                ) = w
                     .call_method1(
                         py,
                         "call_rows",
@@ -125,7 +130,7 @@ impl WorkerPool for PyWorkerPool {
                     errors,
                     logs,
                     worker,
-                    compute: started.elapsed(),
+                    compute: std::time::Duration::from_secs_f64(seconds.max(0.0)),
                 })
             })
             .await

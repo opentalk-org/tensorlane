@@ -101,6 +101,7 @@ pub(crate) async fn resolve_values(ctx: &Arc<Ctx>, node: &NodeSpec) -> Result<Op
 /// and the identity of each stream (part of every cell key).
 pub(crate) async fn row_feed(
     ctx: &Arc<Ctx>,
+    op: &str,
     args: &[fg_protocol::ArgSpec],
 ) -> Result<Option<(Arc<CallFeed>, Vec<Key>)>> {
     let mut params = Vec::new();
@@ -139,7 +140,8 @@ pub(crate) async fn row_feed(
     if params.is_empty() {
         return Ok(None);
     }
-    let feed = CallFeed::new(ctx.clone(), params, Select::All, None, HashSet::new());
+    let feed =
+        CallFeed::new(ctx.clone(), params, Select::All, None, HashSet::new()).fetching_blobs(op);
     Ok(Some((Arc::new(feed), ids)))
 }
 
@@ -1173,7 +1175,8 @@ impl StreamStage {
                         self.select(p, r),
                         self.op.options.by.clone(),
                         skipped.clone(),
-                    );
+                    )
+                    .fetching_blobs(&self.op.name);
                     // Only a first attempt reads the shared reader's rows; a retry reads its
                     // bucket again from the start.
                     if let Some(rows) = pushed.take() {

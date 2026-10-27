@@ -51,8 +51,12 @@ const BATCH_BYTES: usize = 8 << 20;
 const UNINDEXED_ROWS: u64 = 10_000;
 /// Unindexed packs that make a commit index them as a delta.
 const UNINDEXED_PACKS: u64 = 32;
-/// Blob reads in flight per process (`fetch_many`) or per batch's fetch.
+/// Blob fetches from peers in flight per batch's fetch.
 pub const BLOB_READS: usize = 64;
+/// Bytes of the ranged reads of `fetch_many` in flight per process, at most: a read counts
+/// as `READ_MIN` at least (so 256 small reads), and a larger one as its size.
+const READ_BYTES: u64 = 64 << 20;
+const READ_MIN: u64 = 256 << 10;
 
 /// Content-addressed blobs packed into one Lance dataset, `store/blobs.lance` (design §8):
 /// `hash` (BLAKE3, indexed), `bytes` (Lance blob encoding: a read takes a byte range of the
@@ -79,7 +83,7 @@ pub struct BlobStore {
     lance: Arc<LanceSession>,
     /// Blobs named by outputs of `disk_cache=True` ops: kept when cached (until `release`).
     keep: Arc<std::sync::Mutex<HashSet<String>>>,
-    /// Ranged reads of `fetch_many` in flight, `BLOB_READS` at most.
+    /// KB of the ranged reads of `fetch_many` in flight (`READ_BYTES`).
     reads: Arc<tokio::sync::Semaphore>,
     /// The hash index update of the last pack, which runs after its commit.
     indexing: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -109,7 +113,7 @@ impl BlobStore {
             disk,
             lance,
             keep: Default::default(),
-            reads: Arc::new(tokio::sync::Semaphore::new(BLOB_READS)),
+            reads: Arc::new(tokio::sync::Semaphore::new((READ_BYTES >> 10) as usize)),
             indexing: Default::default(),
         }
     }
@@ -528,8 +532,8 @@ impl BlobStore {
 
     /// Bring blobs into this process's disk cache ahead of their readers: one lookup for
     /// all the uncached ones, then their ranged reads (`spans`: neighbors in a pack share
-    /// one), `BLOB_READS` in flight per process. A blob not found or not read here is left to
-    /// `path`, which fetches it or fails.
+    /// one), `READ_BYTES` in flight per process. A blob not found or not read here is left
+    /// to `path`, which fetches it or fails.
     pub async fn fetch_many(&self, hashes: &[String]) -> Result<()> {
         let mut want: Vec<String> = hashes
             .iter()
@@ -563,7 +567,9 @@ impl BlobStore {
             .map(|span| {
                 let store = store.clone();
                 async move {
-                    let _slot = self.reads.acquire().await.map_err(Error::storage)?;
+                    let len = span.range.end - span.range.start;
+                    let kb = (len.clamp(READ_MIN, READ_BYTES) >> 10) as u32;
+                    let _slot = self.reads.acquire_many(kb).await.map_err(Error::storage)?;
                     let bytes = if span.range.is_empty() {
                         bytes::Bytes::new()
                     } else {
@@ -590,7 +596,7 @@ impl BlobStore {
                     Ok(())
                 }
             })
-            .buffer_unordered(BLOB_READS)
+            .buffer_unordered((READ_BYTES / READ_MIN) as usize)
             .try_collect::<()>()
             .await
     }
@@ -774,8 +780,8 @@ async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
     Ok(file.read().await.map_err(Error::storage)?.to_vec())
 }
 
-/// Bytes of one merged ranged read of `fetch_many` at most: with `BLOB_READS` in flight, a
-/// process holds 512 MB of them at most, or more only for blobs larger than this.
+/// Bytes of one merged ranged read of `fetch_many` at most; the reads in flight hold
+/// `READ_BYTES` at most, or one blob larger than that.
 const SPAN_BYTES: u64 = 8 << 20;
 
 /// One ranged read of a pack file: `range` holds the blobs `blobs` (hash and byte range in

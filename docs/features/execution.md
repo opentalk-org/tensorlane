@@ -27,10 +27,15 @@ edges (`edge.rs`):
   the version fixed at job start. Each batch runs through the table's listed columns:
   cell keys → probe 1 (the row's own `__fg_key_<c>` under the pinned recipe) → probe 2
   (the op cache) → misses to `WorkerPool::call_rows` → cells and cache entries to the sinks.
-  Up to `inflight_batches` (4) batches run at once and leave as they finish; ordered
-  readers get them back in input order through the reorder buffer (`reorder.rs`). A
-  finished batch keeps its slot until the readers take it, so a slow reader stops the
-  stage after 4 batches.
+  Chunks of batches (below) run at once and leave as they finish, as many as hold
+  `inflight_batches` (4) batches of rows (4 096 rows, `Inflight`) and as `ChunkRows` has
+  lanes: 4 at first, then one more per finished chunk up to 4 times that chunk's wall time
+  over its compute, and 64 at most (`CHUNKS`). Chunks that wait 500 ms for their probes and
+  blob reads around 100 ms of compute open up to 20 lanes; chunks that never wait open none.
+  One lane at a time lets chunk sizes grow before the lanes fill. Ordered readers get them
+  back in input order through the reorder buffer (`reorder.rs`).
+  A finished chunk keeps its rows until the readers take it, so a slow reader stops the
+  stage after 4 096 rows.
   - **Chunks.** Each batch is cut into chunks that the workers of all the columns compute
     in about 100 ms (`ChunkRows`): 1 row at first, at most doubling after each faster chunk,
     shrinking to fit after a slower one. Only compute counts (`RowsResponse::compute`, not
@@ -45,9 +50,13 @@ edges (`edge.rs`):
     (design section 3.3).
   - **Blobs.** Before a column's misses go to the worker, the node runtime fetches the
     blobs they read into its disk cache (`BlobStore::fetch_many`): one lookup for the
-    chunk, then ranged reads, 64 in flight per process. Neighbors in one pack share a read
-    of at most 8 MB while the bytes read between them are at most half of its blob bytes.
-    The worker then opens local files, while the other chunks in flight fetch.
+    chunk, then ranged reads, 64 MB in flight per process (a read counts as 256 KB at
+    least, so up to 256 reads of small blobs; `READ_BYTES`, `READ_MIN`). Neighbors in one
+    pack share a read of at most 8 MB while the bytes read between them are at most half of
+    its blob bytes.
+    The worker then opens local files, while the other chunks in flight fetch: 64 chunks of
+    a 10 ms column (10 rows each) keep up to 640 blobs reading or read ahead of its worker.
+    A chunk fetches only its misses, after its probes, so a rerun of hits reads no blob.
   - **Slow ops.** A chunk whose column computed longer than `commit_interval` commits as
     soon as it finishes (cells, then cache entries), so a crash repeats only the rows in
     flight. The chunk goes on without waiting for that commit.
@@ -63,6 +72,15 @@ edges (`edge.rs`):
   input it reads row by row and runs per batch; a set-based view, or one over fixed inputs
   only, waits until its inputs are committed and runs once. Details in [sql.md](sql.md).
 - **Of** (`stages/of.rs`): filters yields by `type`.
+- **Stream feeds** (`stages/feed.rs`): a call's stream parameters (`Read` / `Rows`). A feed
+  that serves a worker (`CallFeed::fetching_blobs`) fetches the blobs of the rows it hands
+  out into the disk cache before handing them out, so the worker's `iter()` opens local
+  files instead of reading one blob after another from the store. Over a query (a fixed
+  version), it cuts batches into pieces of 256 rows and fetches the blobs of the pieces
+  ahead of the worker, about 256 MB of them (`AHEAD_BYTES`, from the blob bytes per row
+  handed out so far; 256 rows before any). A live log's rows are fetched as they are read.
+  Reads by the node itself (a `by=` shared reader, the row digests of `resume=`) fetch
+  nothing.
 
 ## Edges and the memory budget
 

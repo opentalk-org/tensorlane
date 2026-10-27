@@ -1379,7 +1379,8 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
 
 
 BLOB_OPS = """
-import pathlib
+import pathlib, time
+from typing import Iterable
 
 def write(x: int, folder: str) -> pathlib.Path:
     path = pathlib.Path(folder) / f"b{x}.bin"
@@ -1388,12 +1389,33 @@ def write(x: int, folder: str) -> pathlib.Path:
 
 def size(b: pathlib.Path) -> int:
     return len(b.read_bytes())
+
+def sizes(rows: Iterable[dict]) -> int:
+    return sum(len(r["f"].read_bytes()) for r in rows)
+
+def total(rows: Iterable[dict], cache: str) -> int:
+    n = 0
+    for i, r in enumerate(rows):
+        if i == 0:
+            # Held at its first row, the reader waits for the blobs of rows past it.
+            deadline = time.monotonic() + 60
+            while len(list(pathlib.Path(cache).rglob("blobs/*"))) <= 258:
+                assert time.monotonic() < deadline, "no blob fetched ahead of the reader"
+                time.sleep(0.05)
+        n += len(r["f"].read_bytes())
+    return n
 """
 
 
-def _blobs_in_s3(tmp_path, monkeypatch, module, n):
+def _cold(tmp_path):
+    for f in (tmp_path / "xdg").rglob("blobs/*"):
+        f.unlink()
+
+
+def _blobs_in_s3(tmp_path, monkeypatch, module, n, **options):
     """A test-mode project on S3 behind a proxy, with a view of `n` file blobs that this
-    process's disk cache no longer holds, in an order unrelated to where they are stored."""
+    process's disk cache no longer holds, in an order unrelated to where they are stored;
+    its column `n` is `size` with `options`."""
     proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
     monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
@@ -1406,9 +1428,8 @@ def _blobs_in_s3(tmp_path, monkeypatch, module, n):
     assert p.run(t.f).wait(120).status == "succeeded"
     shuffled = p.view("shuffled", "SELECT _id, f FROM rows ORDER BY f")
     assert p.run(shuffled).wait(120).status == "succeeded"
-    for f in (tmp_path / "xdg").rglob("blobs/*"):
-        f.unlink()
-    shuffled["n"] = fg.op(m.size)(shuffled.f)
+    _cold(tmp_path)
+    shuffled["n"] = fg.op(m.size, **options)(shuffled.f)
     return proxy, p, shuffled
 
 
@@ -1420,6 +1441,66 @@ def test_a_batch_fetches_the_blobs_its_worker_opens_many_at_a_time(tmp_path, mon
     assert p.get(t.n) == [1 << 18] * 64
     assert proxy.peak(r"\.blob$") >= 8, "one blob read after another"
     proxy.close()
+
+
+def test_chunks_of_one_row_fetch_their_blobs_while_others_compute(tmp_path, monkeypatch, module, s3_store):
+    # `timeout=` cuts chunks of one row.
+    proxy, p, t = _blobs_in_s3(tmp_path, monkeypatch, module, 64, timeout=60)
+    proxy.delay = 0.05
+    job = p.run(t.n).wait(120)
+    assert job.status == "succeeded", job._error
+    assert p.get(t.n) == [1 << 18] * 64
+    assert proxy.peak(r"\.blob$") >= 8, "4 chunks fetch at a time"
+    # A rerun of hits reads no blob, though none is cached.
+    _cold(tmp_path)
+    since = len(proxy.requests)
+    job = p.run(t.n).wait(120)
+    assert job.status == "succeeded", job._error
+    assert proxy.count("GET", r"\.blob$", since) == 0
+    proxy.close()
+
+
+def test_a_stream_fetches_the_blobs_of_rows_ahead_of_its_reader(tmp_path, monkeypatch, module, s3_store):
+    proxy, p, t = _blobs_in_s3(tmp_path, monkeypatch, module, 300)
+    since = len(proxy.requests)
+    total = fg.op(module(BLOB_OPS).total)(t, cache=str(tmp_path / "xdg"))
+    job = p.run(total).wait(120)
+    assert job.status == "succeeded", job._error
+    assert p.get(total) == 300 << 18
+    # Neighbors in a pack share a read of up to 8 MB: 300 blobs of 256 KB, 10 GETs at least.
+    gets = proxy.count("GET", r"\.blob$", since)
+    assert gets <= 60, f"{gets} reads of 300 blobs"
+    proxy.close()
+
+
+def test_a_node_fetches_the_blobs_of_a_stream_together(tmp_path, monkeypatch, module, s3_store):
+    proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
+    c = Cluster(tmp_path, store="s3://fgblobs/root")
+    try:
+        c.node("a", ["a"])
+        m = module(BLOB_OPS)
+        (tmp_path / "src").mkdir()
+        p = c.project(monkeypatch)
+        t = p.table("rows", [{"id": str(i), "x": i} for i in range(64)])
+        write = fg.op(m.write)
+        t["f"] = write(t.x, folder=str(tmp_path / "src"))
+        p.worker("w", ops=[write])
+        assert p.run(t.f).wait(120).status == "succeeded"
+        # A fresh node holds none of the blobs.
+        c.nodes["a"].kill()
+        c.node("a2", ["a"], AWS_ENDPOINT_URL=proxy.url)
+        total = fg.op(m.sizes)
+        p.worker("r", ops=[total])
+        since = len(proxy.requests)
+        out = total(t)
+        job = p.run(out).wait(120)
+        assert job.status == "succeeded", job._error
+        assert p.get(out) == 64 << 18
+        gets = proxy.count("GET", r"\.blob$", since)
+        assert gets <= 16, f"{gets} reads of 64 blobs"
+    finally:
+        c.close()
+        proxy.close()
 
 
 def test_rows_the_store_slows_commit_on_the_interval_not_each_on_its_own(

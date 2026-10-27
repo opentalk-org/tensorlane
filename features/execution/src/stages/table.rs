@@ -609,21 +609,22 @@ impl TableStage {
         Ok(())
     }
 
-    /// Run batches `inflight` at a time; they finish out of order. Per-row readers take each
-    /// as it finishes; ordered readers get them back in input order through the reorder
-    /// buffer. A delete waits for the batches before it, so an updated row's delete never
-    /// overtakes its new version. Batches are cut into chunks that the columns compute in
-    /// about `CHUNK_TIME`, so the rows of slow ops reach the next column and the
-    /// readers as they finish, not a whole batch later.
+    /// Run chunks of batches, as many as hold `inflight_batches` batches of rows and as
+    /// `ChunkRows` opens lanes; they finish out of order. Per-row readers take each as it
+    /// finishes; ordered readers get them back in input order through the reorder buffer.
+    /// A delete waits for the chunks before it, so an updated row's delete never overtakes
+    /// its new version. Chunks are what the columns compute in about `CHUNK_TIME`, so the
+    /// rows of slow ops reach the next column and the readers as they finish, not a whole
+    /// batch later, while the chunks behind them probe and fetch their blobs.
     async fn drive(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
         mut msgs: futures::stream::BoxStream<'static, Result<Msg>>,
         outs: &[Reader],
     ) -> Result<()> {
-        let inflight = ctx.config.inflight_batches.max(1);
-        let (slots, mut done) = Inflight::new(inflight);
-        let chunk = Arc::new(self.chunk_rows(ctx.config.batch_rows));
+        let rows = ctx.config.inflight_batches.max(1) * ctx.config.batch_rows.max(1);
+        let (slots, mut done) = Inflight::new(rows);
+        let chunk = Arc::new(self.chunk_rows(ctx.config.batch_rows, ctx.config.inflight_batches));
         let feeder = async {
             let mut seq = 0u64;
             let mut rest: Option<Msg> = None;
@@ -647,14 +648,17 @@ impl TableStage {
                 if msg.kind.is_deleted() {
                     slots.all().await?.finish(seq, Ok(Some(msg))).await;
                 } else {
-                    let slot = slots.one().await?;
+                    let slot = slots.rows(msg.batch.num_rows()).await?;
+                    let lane = chunk.lane().await?;
                     let (this, ctx) = (self.clone(), ctx.clone());
                     let chunk = chunk.clone();
                     tokio::spawn(async move {
                         let rows = msg.batch.num_rows();
+                        let started = Instant::now();
                         let mut computing = Duration::ZERO;
                         let r = this.process(&ctx, msg, &mut computing).await;
-                        chunk.finished(rows, computing);
+                        drop(lane);
+                        chunk.finished(rows, computing, started.elapsed());
                         slot.finish(seq, r).await;
                     });
                 }
@@ -699,9 +703,9 @@ impl TableStage {
     /// (a slow op) gets the smallest chunks: a row that hangs then holds up no other row
     /// while the worker has a free process (design §3.3). A table with no column to compute
     /// keeps its batches whole.
-    fn chunk_rows(&self, batch_rows: usize) -> ChunkRows {
+    fn chunk_rows(&self, batch_rows: usize, lanes: usize) -> ChunkRows {
         if self.columns.is_empty() {
-            return ChunkRows::new(batch_rows, batch_rows);
+            return ChunkRows::new(batch_rows, batch_rows, lanes);
         }
         let min = self
             .columns
@@ -713,7 +717,7 @@ impl TableStage {
             .max()
             .unwrap_or(1);
         let timed = self.columns.iter().any(|c| c.op.options.timeout.is_some());
-        ChunkRows::new(min, if timed { min } else { batch_rows })
+        ChunkRows::new(min, if timed { min } else { batch_rows }, lanes)
     }
 
     /// A listed editable table is read live (design §3.4): edits after the version read at
@@ -999,7 +1003,7 @@ impl TableStage {
         let in_loop = ctx.loop_logs(&c.node);
         let streams = match in_loop {
             Some(_) => None,
-            None => super::stream::row_feed(ctx, &c.args).await?,
+            None => super::stream::row_feed(ctx, &c.op.name, &c.args).await?,
         };
         // The streams' identity as planned (a listed producer by its node, an unlisted table
         // by its version): a stored view rewritten with the same rows changes no cell key.
@@ -1469,18 +1473,22 @@ fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBa
 /// How long the workers should compute a chunk of a stage batch, over the table's columns.
 const CHUNK_TIME: Duration = Duration::from_millis(100);
 
+/// Chunks being processed in a table stage at most: each one waits for its probe and blob
+/// reads, so many small chunks of a slow op keep the store busy while earlier ones compute.
+const CHUNKS: usize = 64;
+
 type Done = (u64, Result<Option<Msg>>, tokio::sync::OwnedSemaphorePermit);
 
-/// Batches being processed or finished and not yet taken by the drain: at most `n`. A
-/// finished batch's result carries its permit, so a drain blocked on a slow reader stops the
-/// feeder instead of letting results pile up.
+/// Rows of chunks being processed or finished and not yet taken by the drain: at most `n`.
+/// A finished chunk's result carries its permit, so a drain blocked on a slow reader stops
+/// the feeder instead of letting results pile up.
 struct Inflight {
     permits: Arc<tokio::sync::Semaphore>,
     n: u32,
     tx: tokio::sync::mpsc::Sender<Done>,
 }
 
-/// A place for one batch's result (or, for a delete, all of them).
+/// A place for one chunk's result (or, for a delete, all of them).
 struct Slot {
     permit: tokio::sync::OwnedSemaphorePermit,
     tx: tokio::sync::mpsc::Sender<Done>,
@@ -1488,17 +1496,18 @@ struct Slot {
 
 impl Inflight {
     fn new(n: usize) -> (Inflight, tokio::sync::mpsc::Receiver<Done>) {
-        let (tx, rx) = tokio::sync::mpsc::channel(n);
+        let n = n.max(1);
+        let (tx, rx) = tokio::sync::mpsc::channel(CHUNKS);
         let permits = Arc::new(tokio::sync::Semaphore::new(n));
         let n = n as u32;
         (Inflight { permits, n, tx }, rx)
     }
 
-    async fn one(&self) -> Result<Slot> {
-        self.slot(1).await
+    async fn rows(&self, rows: usize) -> Result<Slot> {
+        self.slot((rows as u32).clamp(1, self.n)).await
     }
 
-    /// Waits for every batch before it to be taken by the drain.
+    /// Waits for every chunk before it to be taken by the drain.
     async fn all(&self) -> Result<Slot> {
         self.slot(self.n).await
     }
@@ -1521,19 +1530,31 @@ impl Slot {
 /// The rows per chunk: starts at the smallest, at most doubles after each chunk computed
 /// within `CHUNK_TIME`, and shrinks to fit `CHUNK_TIME` after a slower one. Only compute
 /// counts: a probe, blob fetch or commit takes its round trips whatever the chunk's size.
+/// And the chunks processed at once (lanes): `inflight_batches` at first, then one more
+/// after each finished chunk while lanes are fewer than `inflight_batches` times its wall
+/// time over its compute, up to `CHUNKS`. A chunk that waits for the store ten times as long
+/// as it computes needs ten times the lanes to keep its workers as busy as one that never
+/// waits; one lane at a time lets chunk sizes grow before the lanes fill.
 struct ChunkRows {
     rows: AtomicUsize,
     min: usize,
     max: usize,
+    lanes: Arc<tokio::sync::Semaphore>,
+    first: usize,
+    opened: AtomicUsize,
 }
 
 impl ChunkRows {
-    fn new(min: usize, max: usize) -> ChunkRows {
+    fn new(min: usize, max: usize, lanes: usize) -> ChunkRows {
         let min = min.clamp(1, max.max(1));
+        let lanes = lanes.clamp(1, CHUNKS);
         ChunkRows {
             rows: AtomicUsize::new(min),
             min,
             max: max.max(min),
+            lanes: Arc::new(tokio::sync::Semaphore::new(lanes)),
+            first: lanes,
+            opened: AtomicUsize::new(lanes),
         }
     }
 
@@ -1541,10 +1562,31 @@ impl ChunkRows {
         self.rows.load(Ordering::Relaxed)
     }
 
-    fn finished(&self, rows: usize, took: Duration) {
-        let fit = (rows as f64 * CHUNK_TIME.as_secs_f64() / took.as_secs_f64().max(1e-6)) as usize;
+    async fn lane(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.lanes
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(Error::worker)
+    }
+
+    /// A chunk of `rows` finished: its workers computed for `took`, in a chunk that took
+    /// `wall` from its start.
+    fn finished(&self, rows: usize, took: Duration, wall: Duration) {
+        let took = took.as_secs_f64().max(1e-6);
+        let fit = (rows as f64 * CHUNK_TIME.as_secs_f64() / took) as usize;
         let next = fit.min(2 * self.rows()).clamp(self.min, self.max);
         self.rows.store(next, Ordering::Relaxed);
+        let want = (self.first as f64 * wall.as_secs_f64() / took) as usize;
+        let want = want.clamp(self.first, CHUNKS);
+        let more = |n: usize| (n < want).then_some(n + 1);
+        if self
+            .opened
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, more)
+            .is_ok()
+        {
+            self.lanes.add_permits(1);
+        }
     }
 }
 
@@ -1554,19 +1596,19 @@ mod tests {
     use futures::FutureExt;
 
     #[tokio::test]
-    async fn finished_batches_hold_their_slot_until_the_drain_takes_them() {
-        let (slots, mut done) = Inflight::new(2);
+    async fn finished_chunks_hold_their_rows_until_the_drain_takes_them() {
+        let (slots, mut done) = Inflight::new(2 * 1024);
         for seq in 0..2 {
-            slots.one().await.unwrap().finish(seq, Ok(None)).await;
+            slots.rows(1024).await.unwrap().finish(seq, Ok(None)).await;
         }
         assert!(
-            slots.one().now_or_never().is_none(),
-            "two results wait for the drain: no third batch starts"
+            slots.rows(1).now_or_never().is_none(),
+            "two results wait for the drain: no third chunk starts"
         );
         let taken = done.recv().await.unwrap();
-        assert!(slots.one().now_or_never().is_none());
+        assert!(slots.rows(1).now_or_never().is_none());
         drop(taken);
-        assert!(slots.one().now_or_never().is_some());
+        assert!(slots.rows(1024).now_or_never().is_some());
         assert!(
             slots.all().now_or_never().is_none(),
             "a delete waits for the drain"
@@ -1642,19 +1684,48 @@ mod tests {
 
     #[test]
     fn chunks_grow_while_fast_and_shrink_to_fit_slow_rows() {
-        let c = ChunkRows::new(1, 1024);
-        c.finished(1, Duration::from_millis(1));
+        let ms = Duration::from_millis;
+        let c = ChunkRows::new(1, 1024, 4);
+        c.finished(1, ms(1), ms(1));
         assert_eq!(c.rows(), 2, "growth at most doubles");
         for _ in 0..20 {
-            c.finished(c.rows(), Duration::from_millis(1));
+            c.finished(c.rows(), ms(1), ms(1));
         }
         assert_eq!(c.rows(), 1024);
-        c.finished(1024, Duration::from_millis(10 * 1024));
+        c.finished(1024, ms(10 * 1024), ms(10 * 1024));
         assert_eq!(c.rows(), 10, "10 ms per row: 100 ms chunks");
-        c.finished(10, Duration::from_secs(30));
+        c.finished(10, Duration::from_secs(30), Duration::from_secs(30));
         assert_eq!(c.rows(), 1);
-        let batched = ChunkRows::new(64, 1024);
-        batched.finished(64, Duration::from_secs(10));
+        let batched = ChunkRows::new(64, 1024, 4);
+        batched.finished(64, Duration::from_secs(10), Duration::from_secs(10));
         assert_eq!(batched.rows(), 64, "never below a batch= max_items");
+    }
+
+    #[test]
+    fn lanes_open_while_chunks_wait_longer_than_they_compute() {
+        let ms = Duration::from_millis;
+        let c = ChunkRows::new(1, 1024, 4);
+        let held: Vec<_> = (0..4)
+            .map(|_| c.lane().now_or_never().unwrap().unwrap())
+            .collect();
+        assert!(c.lane().now_or_never().is_none(), "4 lanes at first");
+        c.finished(1, ms(100), ms(110));
+        assert!(
+            c.lane().now_or_never().is_none(),
+            "a chunk that barely waits opens none"
+        );
+        c.finished(10, ms(100), ms(500));
+        assert_eq!(c.lanes.available_permits(), 1, "one lane at a time");
+        for _ in 0..30 {
+            c.finished(10, ms(100), ms(500));
+        }
+        assert_eq!(c.lanes.available_permits(), 16, "5 times as long: 20 lanes");
+        c.finished(10, ms(100), ms(200));
+        assert_eq!(c.lanes.available_permits(), 16, "lanes never close");
+        for _ in 0..2 * CHUNKS {
+            c.finished(10, ms(1), Duration::from_secs(1));
+        }
+        drop(held);
+        assert_eq!(c.lanes.available_permits(), CHUNKS);
     }
 }

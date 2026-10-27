@@ -85,13 +85,10 @@ pub(crate) async fn loop_cells(
         let (ctx, node, op) = (ctx.clone(), node.clone(), op.to_string());
         let params = live_params(&ctx, &streams, logs);
         calls.spawn(async move {
-            let feed = Arc::new(CallFeed::new(
-                ctx.clone(),
-                params,
-                Select::All,
-                None,
-                HashSet::new(),
-            ));
+            let feed = Arc::new(
+                CallFeed::new(ctx.clone(), params, Select::All, None, HashSet::new())
+                    .fetching_blobs(&op),
+            );
             let mut call = ctx
                 .workers
                 .start_stream(StreamRequest {
@@ -305,13 +302,16 @@ impl LoopRowsStage {
         };
         ctx.control.record_call(record(CallStatus::Running)).await?;
         let started = fg_catalog_now();
-        let feed = Arc::new(CallFeed::new(
-            ctx.clone(),
-            self.params(ctx, logs),
-            Select::All,
-            None,
-            HashSet::new(),
-        ));
+        let feed = Arc::new(
+            CallFeed::new(
+                ctx.clone(),
+                self.params(ctx, logs),
+                Select::All,
+                None,
+                HashSet::new(),
+            )
+            .fetching_blobs(&self.op.name),
+        );
         let mut call = ctx
             .workers
             .start_stream(StreamRequest {

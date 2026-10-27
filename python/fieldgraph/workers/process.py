@@ -322,7 +322,7 @@ def main() -> None:
                 link.running(job)
                 feed = _LinkFeed(link, seq) if m.get("feed") else None
                 if mode == "rows":
-                    values, errors, logs, _ = worker.call_rows(job, node, op, body, feed)
+                    values, errors, logs, _, _ = worker.call_rows(job, node, op, body, feed)
                     logs_out(job, op, logs)
                     result(seq, errors, values)
                 elif mode == "expand":

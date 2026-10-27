@@ -225,7 +225,7 @@ impl ExpandStage {
         let n = batch.num_rows();
         let (arrays, input) =
             call_args(&self.node, &self.args, &batch, &self.computed, &self.values)?;
-        let streams = super::stream::row_feed(ctx, &self.args).await?;
+        let streams = super::stream::row_feed(ctx, &self.op.name, &self.args).await?;
         // The streams' identity as planned (a listed producer by its node, an unlisted table
         // by its version): a stored view rewritten with the same rows changes no cell key.
         let stream_ids = match (&streams, ctx.plan.calls.get(&self.node)) {

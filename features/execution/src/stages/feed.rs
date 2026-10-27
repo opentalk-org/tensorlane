@@ -4,7 +4,7 @@
 //! when the pass starts. Rows arrive in table order, after the call's selection: its `by=`
 //! bucket, or its DDP rank (rows dealt round robin, the same number per rank).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow::array::{BooleanArray, RecordBatch};
@@ -106,7 +106,27 @@ struct Pass {
     raw_limit: Option<u64>,
     /// A pushed batch's source position: where `raw` stands after it.
     pushed_raw: Option<u64>,
+    /// Rows of a query read ahead of the worker, in order (a feed that fetches blobs).
+    ahead: VecDeque<Piece>,
+    /// Rows handed out and the bytes of their blobs, which size the read-ahead.
+    rows_out: u64,
+    blob_bytes: u64,
 }
+
+/// Rows read ahead of the worker, and the fetch of their blobs once started.
+struct Piece {
+    rows: RecordBatch,
+    fetch: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Rows a query's batch is cut into when the feed fetches their blobs ahead of the worker.
+const PIECE_ROWS: usize = 256;
+/// Bytes of blobs fetched ahead of a worker reading a stream, per pass, in at most
+/// `AHEAD_ROWS` rows.
+const AHEAD_BYTES: u64 = 256 << 20;
+const AHEAD_ROWS: u64 = 8192;
+/// The bytes of a row's blobs until a pass has handed out rows with blobs.
+const ROW_BYTES: u64 = 1 << 20;
 
 /// (parameter, pass number).
 type PassKey = (String, u64);
@@ -129,6 +149,8 @@ pub(crate) struct CallFeed {
     cancelled: tokio::sync::watch::Sender<bool>,
     /// The first pass's rows, when a shared reader sends them.
     pushed: std::sync::Mutex<Option<Pushed>>,
+    /// The op whose worker reads the rows, when the feed fetches their blobs ahead of it.
+    fetching: Option<String>,
 }
 
 impl CallFeed {
@@ -150,7 +172,16 @@ impl CallFeed {
             raw: Default::default(),
             cancelled: tokio::sync::watch::Sender::new(false),
             pushed: Default::default(),
+            fetching: None,
         }
+    }
+
+    /// Fetch the blobs of the rows that a worker of `op` reads into the disk cache, ahead of
+    /// it: the rows of a query up to `AHEAD_BYTES` of blobs ahead, other rows as they are
+    /// read. The worker then opens local files instead of one blob after another.
+    pub fn fetching_blobs(mut self, op: &str) -> CallFeed {
+        self.fetching = Some(op.to_string());
+        self
     }
 
     /// Read the first pass from a shared reader instead of the source (one stream only).
@@ -256,7 +287,7 @@ impl CallFeed {
         let mut selected = 0u64;
         while st.raw < raw {
             let start = st.raw;
-            let Some(b) = self.next_raw(&mut st).await? else {
+            let Some((b, _)) = self.next_raw(&p, &mut st).await? else {
                 break;
             };
             st.raw += b.num_rows() as u64;
@@ -338,6 +369,9 @@ impl CallFeed {
             reader: Some(reader),
             raw_limit,
             pushed_raw: None,
+            ahead: VecDeque::new(),
+            rows_out: 0,
+            blob_bytes: 0,
         })
     }
 
@@ -375,13 +409,29 @@ impl CallFeed {
             .map_err(Error::storage)? as u64)
     }
 
-    /// The next raw batch of a pass, `None` at its end.
-    async fn next_raw(&self, pass: &mut Pass) -> Result<Option<RecordBatch>> {
+    /// The next raw batch of a pass, `None` at its end, with the fetch of its blobs if it
+    /// was read ahead.
+    async fn next_raw(
+        &self,
+        p: &Param,
+        pass: &mut Pass,
+    ) -> Result<Option<(RecordBatch, Option<tokio::task::JoinHandle<()>>)>> {
         loop {
             if pass.raw_limit.is_some_and(|l| pass.raw >= l) {
                 return Ok(None);
             }
+            let mut fetch = None;
             let batch = match pass.reader.as_mut().expect("open pass") {
+                _ if let Some(piece) = pass.ahead.pop_front() => {
+                    fetch = piece.fetch;
+                    Some(piece.rows)
+                }
+                Reader::Query(_) if self.fetching.is_some() => {
+                    if !self.read_query(p, pass).await? {
+                        return Ok(None);
+                    }
+                    continue;
+                }
                 Reader::Empty => None,
                 Reader::Pushed(rows) => rows.recv().await.map(|(raw, b)| {
                     pass.pushed_raw = Some(raw);
@@ -415,9 +465,90 @@ impl CallFeed {
                 b = b.slice(0, b.num_rows().min(room));
             }
             if b.num_rows() > 0 {
-                return Ok(Some(b));
+                return Ok(Some((b, fetch)));
             }
         }
+    }
+
+    /// Read the query's next batch into `ahead`, in pieces if the parameter's rows hold
+    /// blobs; false at its end.
+    async fn read_query(&self, p: &Param, pass: &mut Pass) -> Result<bool> {
+        let Some(Reader::Query(s)) = pass.reader.as_mut() else {
+            return Ok(false);
+        };
+        let Some(b) = s.next().await else {
+            pass.reader = Some(Reader::Empty);
+            return Ok(false);
+        };
+        let b = b.map_err(Error::sql)?;
+        let piece = match has_blobs(&self.shape(p, &b.slice(0, 0))?) {
+            true => PIECE_ROWS,
+            false => b.num_rows().max(1),
+        };
+        for at in (0..b.num_rows()).step_by(piece) {
+            pass.ahead.push_back(Piece {
+                rows: b.slice(at, piece.min(b.num_rows() - at)),
+                fetch: None,
+            });
+        }
+        Ok(true)
+    }
+
+    /// Start fetching the blobs of the rows ahead of the worker, until those fetched or
+    /// being fetched hold about `AHEAD_BYTES` (from the bytes per row handed out so far),
+    /// reading more of the query when every row ahead is being fetched.
+    async fn read_ahead(&self, op: &str, p: &Param, pass: &mut Pass) -> Result<()> {
+        let row_bytes = match pass.blob_bytes {
+            0 => ROW_BYTES,
+            b => (b / pass.rows_out).max(1),
+        };
+        let budget = (AHEAD_BYTES / row_bytes).min(AHEAD_ROWS) as usize;
+        let mut raw = pass.raw;
+        let mut rows = 0;
+        let mut i = 0;
+        while rows < budget {
+            if i == pass.ahead.len() && !self.read_query(p, pass).await? {
+                break;
+            }
+            let piece = &mut pass.ahead[i];
+            let n = piece.rows.num_rows();
+            if piece.fetch.is_none() {
+                let mask = self.selection(raw, &piece.rows, false)?;
+                let selected = filter_record_batch(&piece.rows, &mask).map_err(Error::storage)?;
+                piece.fetch = Some(self.spawn_fetch(op, &self.shape(p, &selected)?));
+            }
+            raw += n as u64;
+            rows += n;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Bytes of the blobs of `rows` in the disk cache.
+    fn cached_bytes(&self, rows: &RecordBatch) -> u64 {
+        let mut keys = Vec::new();
+        fg_store::batch_blobs(rows, &mut keys);
+        let blobs = self.ctx.tables.store().blobs();
+        keys.iter()
+            .filter_map(|k| std::fs::metadata(blobs.cached(&k.to_hex())?).ok())
+            .map(|m| m.len())
+            .sum()
+    }
+
+    fn spawn_fetch(&self, op: &str, rows: &RecordBatch) -> tokio::task::JoinHandle<()> {
+        let mut keys = Vec::new();
+        fg_store::batch_blobs(rows, &mut keys);
+        let hashes: Vec<String> = keys.iter().map(|k| k.to_hex()).collect();
+        let (ctx, op) = (self.ctx.clone(), op.to_string());
+        tokio::spawn(async move {
+            if hashes.is_empty() {
+                return;
+            }
+            let blobs = ctx.tables.store().blobs();
+            if let Err(e) = ctx.workers.fetch_blobs(&op, blobs, &hashes).await {
+                tracing::debug!("fetching blobs ahead of {op}: {e}");
+            }
+        })
     }
 
     fn selection(&self, raw_start: u64, b: &RecordBatch, pushed: bool) -> Result<BooleanArray> {
@@ -472,6 +603,13 @@ impl CallFeed {
             .collect();
         b.project(&keep).map_err(Error::storage)
     }
+}
+
+fn has_blobs(b: &RecordBatch) -> bool {
+    b.schema()
+        .fields()
+        .iter()
+        .any(|f| fg_store::has_blob_fields(f))
 }
 
 fn quote_ident(name: &str) -> String {
@@ -541,7 +679,7 @@ impl CallFeed {
             }
             loop {
                 let raw_start = st.raw;
-                let Some(b) = self.next_raw(st).await? else {
+                let Some((b, fetch)) = self.next_raw(p, st).await? else {
                     st.complete = true;
                     return Ok(None);
                 };
@@ -558,8 +696,20 @@ impl CallFeed {
                     continue;
                 }
                 let skip = offset.saturating_sub(before) as usize;
-                let b = b.slice(skip, b.num_rows() - skip);
-                return self.shape(p, &b).map(Some);
+                let b = self.shape(p, &b.slice(skip, b.num_rows() - skip))?;
+                if let Some(op) = &self.fetching
+                    && has_blobs(&b)
+                {
+                    let fetch = match fetch {
+                        Some(f) => f,
+                        None => self.spawn_fetch(op, &b),
+                    };
+                    self.read_ahead(op, p, st).await?;
+                    let _ = fetch.await;
+                    st.rows_out += b.num_rows() as u64;
+                    st.blob_bytes += self.cached_bytes(&b);
+                }
+                return Ok(Some(b));
             }
         }
     }
