@@ -359,6 +359,24 @@ impl fg_system::SystemSink for SystemLog {
     }
 }
 
+/// Flush the system records every `every` until `stop` resolves, so calls, errors and
+/// logs show while no output commits (rows that all fail, a slow or stuck op).
+async fn flush_system(
+    system: Arc<SystemWriter>,
+    every: std::time::Duration,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            _ = &mut stop => return Ok(()),
+            _ = tokio::time::sleep(every) => {}
+        }
+        if system.pending() {
+            system.flush().await?;
+        }
+    }
+}
+
 /// One machine's runtime. Holds no per-job state between jobs.
 pub struct NodeRuntime {
     pub tables: Arc<Tables>,
@@ -585,6 +603,12 @@ impl NodeRuntime {
         if !ctx.disk_cached.is_empty() {
             ctx.keep_data_files().await?;
         }
+        let (stop_flushing, stopped) = tokio::sync::oneshot::channel::<()>();
+        let flusher = tokio::spawn(flush_system(
+            ctx.system.clone(),
+            ctx.config.commit_interval,
+            stopped,
+        ));
 
         // Edges: every consumer of a table stage gets its own; producers feed their table.
         let mut table_out: BTreeMap<String, Vec<table::Reader>> = BTreeMap::new();
@@ -885,6 +909,10 @@ impl NodeRuntime {
                 cursor: None,
                 gpu_seconds: 0.0,
             });
+        }
+        drop(stop_flushing);
+        if let Err(e) = flusher.await.map_err(Error::storage).and_then(|r| r) {
+            first_err.get_or_insert(e.into());
         }
         let blobs_indexed = ctx.tables.blobs_indexed();
         if let (Err(e), _, _) = tokio::join!(ctx.system.settle(), index_caches, blobs_indexed) {

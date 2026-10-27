@@ -209,3 +209,77 @@ pub(crate) fn fg_catalog_now() -> i64 {
         .unwrap_or_default()
         .as_micros() as i64
 }
+
+/// What of one op hit in a stage (cells, parents or whole calls): one `fg.calls` row for
+/// the job, written when the stage ends, so an unchanged rerun adds a row per op, not per
+/// batch, parent or call (design §3.4).
+#[derive(Default)]
+pub(crate) struct Hits(std::sync::Mutex<Option<Summed>>);
+
+struct Summed {
+    started: i64,
+    rows_in: u64,
+    rows_out: u64,
+    rows_cached: u64,
+    call_key: HitKey,
+}
+
+/// The call key of a summed row: that of the one call it stands for.
+#[derive(PartialEq)]
+enum HitKey {
+    One(Key),
+    Many,
+}
+
+impl Hits {
+    pub(crate) fn add(&self, rows_in: u64, rows_out: u64, rows_cached: u64, call: Option<Key>) {
+        let key = call.map_or(HitKey::Many, HitKey::One);
+        let mut s = self.0.lock().unwrap();
+        match s.as_mut() {
+            Some(s) => {
+                s.rows_in += rows_in;
+                s.rows_out += rows_out;
+                s.rows_cached += rows_cached;
+                if s.call_key != key {
+                    s.call_key = HitKey::Many;
+                }
+            }
+            None => {
+                *s = Some(Summed {
+                    started: fg_catalog_now(),
+                    rows_in,
+                    rows_out,
+                    rows_cached,
+                    call_key: key,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn record(&self, ctx: &Ctx, op: &str, op_key: Key) {
+        let Some(s) = self.0.lock().unwrap().take() else {
+            return;
+        };
+        ctx.system.call(fg_system::CallEvent {
+            id: fg_core::new_call_id(),
+            job: ctx.job_id.clone(),
+            op: op.to_string(),
+            op_key: op_key.to_hex(),
+            call_key: match s.call_key {
+                HitKey::One(k) => Some(k.to_hex()),
+                HitKey::Many => None,
+            },
+            partition: 0,
+            worker: String::new(),
+            attempt: 1,
+            started: s.started,
+            finished: Some(fg_catalog_now()),
+            status: "succeeded".into(),
+            rows_in: s.rows_in,
+            rows_out: s.rows_out,
+            rows_cached: s.rows_cached,
+            cursor: None,
+            gpu_seconds: 0.0,
+        });
+    }
+}

@@ -217,8 +217,9 @@ depends on timing, batching or placement:
 - `UNION ALL` of independent sources is the one place where timing picks the order. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is recorded in `fg.errors`. Its output cells are NULL,
-  and so are the cells computed from them; the row stays in its table and in views over
-  it. A failed 1→N parent has no children.
+  and so are the cells computed from them, which `job.progress()` counts as failed for
+  their ops; the row stays in its table and in views over it. A failed 1→N parent has no
+  children.
 - A failed row is sent again after a backoff (100 ms, doubling, and at least half as long
   as the failed attempt took) that holds no worker process, so the other rows pass the
   failing one between its attempts, with any `count`. Per-row readers wait at most one
@@ -302,11 +303,17 @@ when its client's process exits).
 - all of a job's batches of one op whose cells all hit, as one row with their counts
   summed. So an unchanged rerun adds one row per listed op, not one per batch: run history
   grows with the number of ops and reruns, never with the rows.
-- a 1→N parent row, in that row's partition.
-- each attempt of a streaming call, and a source call.
+- a 1→N parent row that computes, in that row's partition. The job's parents that hit are
+  one row: `rows_in` and `rows_cached` the parents, `rows_out` their children.
+- each attempt of a streaming call, and a source call. A call that hits is one row with its
+  `call_key`, `rows_in` 0, `rows_cached` 1 and `rows_out` the yields it replays; the
+  buckets of a `by=` op that hit are one row, `call_key` NULL, `rows_cached` the buckets.
 - a feedback loop, as one row with `op` `loop` and the loop's key as `call_key` (section
   3.10): `rows_out` 1 when it ran, `rows_cached` 1 when it was a hit.
 - `gpu_seconds` is 0: GPU time is not measured.
+- Rows of `fg.calls`, `fg.errors` and `fg.logs` commit with the outputs they describe, and
+  every commit interval (section 7) while none commit, so a running job's calls, errors
+  and logs show within one interval.
 
 **Rejected when the job is planned** (instead of hanging or mixing live and stale rows):
 - two different ops with the same `name` in the job (wrap one class twice with distinct

@@ -79,6 +79,9 @@ impl SourceStage {
             && prev.status == CallStatus::Succeeded
             && ctx.tables.latest(&self.table).await?.is_some()
         {
+            let hit = super::Hits::default();
+            hit.add(0, prev.rows_out, 1, Some(self.call_key));
+            hit.record(ctx, &self.op.name, self.op.op_key);
             return self.replay(ctx, &prev.id, out).await;
         }
         let mut attempt = 0;

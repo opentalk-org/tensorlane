@@ -55,6 +55,8 @@ pub struct ExpandStage {
     had_rows: bool,
     /// The project's partition count: a parent's call is in its row's partition.
     partitions: u32,
+    /// Parents whose children came from the cache.
+    hits: super::Hits,
 }
 
 impl ExpandStage {
@@ -86,6 +88,7 @@ impl ExpandStage {
             values: Vec::new(),
             had_rows: false,
             partitions: 1,
+            hits: Default::default(),
         })
     }
 
@@ -142,6 +145,7 @@ impl ExpandStage {
         ctx.sink(&format!("cache:{}", self.op.name))
             .finish()
             .await?;
+        self.hits.record(&ctx, &self.op.name, self.op.op_key);
         super::yields::ensure_declared(&ctx, &self.table, &self.op).await
     }
 
@@ -270,6 +274,15 @@ impl ExpandStage {
         let misses: Vec<u32> = (0..n as u32)
             .filter(|i| !from_cache.contains_key(&keys[*i as usize].stored()))
             .collect();
+        if misses.len() < n {
+            let children: usize = keys
+                .iter()
+                .filter_map(|k| from_cache.get(&k.stored()))
+                .map(Vec::len)
+                .sum();
+            let parents = (n - misses.len()) as u64;
+            self.hits.add(parents, children as u64, parents, None);
+        }
         let mut computed: Option<RecordBatch> = None;
         let mut failed = vec![false; n];
         let started = fg_catalog_now();

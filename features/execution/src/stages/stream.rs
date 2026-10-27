@@ -327,6 +327,8 @@ pub struct StreamStage {
     /// For a `by=` op: each bucket's rows of a stream table at a version, from one scan
     /// that every bucket's continue check shares (`None`: the version is gone).
     sums: Arc<tokio::sync::Mutex<SumsByVersion>>,
+    /// Calls (`by=` buckets) that hit or whose rows did not change.
+    hits: Arc<super::Hits>,
 }
 
 /// Per bucket: how many rows it has, and a hash over their digests in table order.
@@ -369,6 +371,7 @@ impl StreamStage {
             op,
             slots: Arc::new(tokio::sync::Semaphore::new(SETUP_SLOTS)),
             sums: Default::default(),
+            hits: Default::default(),
         })
     }
 
@@ -413,6 +416,11 @@ impl StreamStage {
             Some(_) => this.buckets(&ctx, &logs, values, out).await,
         }
         .err();
+        this.hits.record(
+            &ctx,
+            &this.op.name,
+            group_op_key(this.op.op_key, this.plan.ranks),
+        );
         if let Some(t) = &this.table {
             if ctx.has_sink(t) {
                 ctx.sink(t).flush().await?;
@@ -655,6 +663,7 @@ impl StreamStage {
         };
         if hit && let Some(prev) = &found {
             replay.send(self, ctx, p, out.as_ref()).await?;
+            self.hits.add(0, prev.rows_out, 1, Some(key));
             ctx.control.progress(
                 &ctx.job_id,
                 &self.op.name,
@@ -681,6 +690,7 @@ impl StreamStage {
                 // A `by=` bucket whose rows did not change while others did.
                 Continuation::Unchanged(cursor) => {
                     replay.send(self, ctx, p, out.as_ref()).await?;
+                    self.hits.add(0, prev.rows_out, 1, Some(key));
                     ctx.control
                         .record_call(CallRecord {
                             id: new_call_id(),

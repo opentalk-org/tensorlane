@@ -58,9 +58,8 @@ pub(crate) struct ColumnPlan {
     init_values: Vec<String>,
     /// `Value` arguments, resolved when the stage starts.
     values: Vec<ResolvedValue>,
-    /// Batches whose cells all hit: one `fg.calls` row for the job, written when the stage
-    /// ends, so a rerun adds a row per op, not per batch.
-    hits_only: std::sync::Mutex<Option<HitsOnly>>,
+    /// Batches whose cells all hit.
+    hits_only: super::Hits,
     /// In `refresh=`, or reads a refreshed column by identity: computes every cell.
     refreshed: bool,
     /// Read only by later columns of this stage: computed for the rows where one misses.
@@ -74,12 +73,6 @@ struct LazyCells {
 }
 
 type Lazy = HashMap<String, LazyCells>;
-
-#[derive(Clone, Copy)]
-struct HitsOnly {
-    started: i64,
-    rows: u64,
-}
 
 /// A reader of a table stage's rows and what of them it reads. A row whose cell failed
 /// reaches only the readers that do not read that cell.
@@ -583,26 +576,7 @@ impl TableStage {
             }
         }
         for c in &this.columns {
-            if let Some(h) = *c.hits_only.lock().unwrap() {
-                ctx.system.call(CallEvent {
-                    id: new_call_id(),
-                    job: ctx.job_id.clone(),
-                    op: c.op.name.clone(),
-                    op_key: c.op_key.to_hex(),
-                    call_key: None,
-                    partition: 0,
-                    worker: String::new(),
-                    attempt: 1,
-                    started: h.started,
-                    finished: Some(fg_catalog_now()),
-                    status: "succeeded".into(),
-                    rows_in: h.rows,
-                    rows_out: h.rows,
-                    rows_cached: h.rows,
-                    cursor: None,
-                    gpu_seconds: 0.0,
-                });
-            }
+            c.hits_only.record(&ctx, &c.op.name, c.op_key);
         }
         Ok(())
     }
@@ -1091,7 +1065,8 @@ impl TableStage {
                 }
             }
         }
-        // The batch is pending while its misses run.
+        // The batch is pending while its misses run; a row whose input cell failed is a
+        // failed row of this column too.
         ctx.control.progress(
             &ctx.job_id,
             &c.op.name,
@@ -1099,7 +1074,7 @@ impl TableStage {
                 rows_in: n as u64,
                 done: 0,
                 cached: own_hits + cache_hits,
-                failed: 0,
+                failed: failed.iter().filter(|f| **f).count() as u64,
             },
         );
         if !misses.is_empty() {
@@ -1239,12 +1214,8 @@ impl TableStage {
             slow = resp.compute > ctx.config.commit_interval;
         } else if own_hits + cache_hits > 0 {
             // All hits: no worker ran, but the rows and hits still count.
-            let mut h = c.hits_only.lock().unwrap();
-            let h = h.get_or_insert(HitsOnly {
-                started: fg_catalog_now(),
-                rows: 0,
-            });
-            h.rows += own_hits + cache_hits;
+            let hits = own_hits + cache_hits;
+            c.hits_only.add(hits, hits, hits, None);
         }
 
         // Assemble the column from its three sources.

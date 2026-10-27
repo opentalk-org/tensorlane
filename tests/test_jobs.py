@@ -424,6 +424,26 @@ def test_a_source_is_one_call(p):
     assert calls == [{"op": "numbers", "status": "succeeded", "rows_out": 5}]
 
 
+def test_an_unchanged_rerun_adds_one_call_per_op_of_every_shape(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    kids = p.table("kids", fg.op(split3)(t.x))
+    src = p.table("src", fg.op(numbers)(n=5))
+    out = p.table("out", fg.op(six_rows)(t))
+    n = fg.op(count_rows)(t)
+    targets = (kids, src, out, n)
+    query = (
+        "SELECT op, call_key, rows_in, rows_out, rows_cached FROM fg.calls "
+        "WHERE job = ? AND op <> 'split3' ORDER BY op"
+    )
+    first = rows(p, query, [p.run(*targets).wait().id])
+    j = p.run(*targets).wait()
+    # A call that hits is one row with its call key; 1→N parents that hit sum into one.
+    assert rows(p, query, [j.id]) == [{**c, "rows_in": 0, "rows_cached": 1} for c in first]
+    assert [r["op"] for r in first] == ["count_rows", "numbers", "six_rows"]
+    hits = "SELECT call_key, rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ? AND op = 'split3'"
+    assert rows(p, hits, [j.id]) == [{"call_key": None, "rows_in": 4, "rows_out": 12, "rows_cached": 4}]
+
+
 def test_refreshing_an_op_the_job_does_not_run_is_an_error(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
@@ -654,6 +674,40 @@ def test_fg_edges_show_the_rows_an_op_has_queued_while_it_runs(p, tmp_path):
         fcntl.flock(held, fcntl.LOCK_UN)
     assert j.wait(60).status == "succeeded", j._error
     assert rows(p, query, [j.id]) == [{"rows_in": 20, "queued": 0}]
+
+
+def test_rows_whose_input_cell_failed_are_failed_downstream_not_queued(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    t["y"] = fg.op(always_fails, retries=1)(t.x)
+    t["z"] = fg.op(plus_one)(t.y)
+    j = p.run(t.y, t.z).wait()
+    assert counts_add_up(j)["plus_one"]["failed"] == 2
+    query = "SELECT rows_in, queued FROM fg.edges WHERE job = ? AND op = 'plus_one'"
+    assert rows(p, query, [j.id]) == [{"rows_in": 2, "queued": 0}]
+
+
+def loud_failure(x: int) -> int:
+    print(f"failing {x}")
+    raise ValueError(f"bad row {x}")
+
+
+def test_calls_errors_and_logs_show_while_nothing_commits(p, tmp_path):
+    import fcntl
+
+    gate = tmp_path / "gate"
+    gate.write_text("")
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(loud_failure, retries=1)(t.x)
+    t["z"] = fg.op(gated)(t.x, gate=str(gate))
+    with open(gate) as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        j = p.run(t.y, t.z)
+        for table in ("fg.calls", "fg.errors", "fg.logs"):
+            query = f"SELECT count(*) AS n FROM {table} WHERE job = ? AND op = 'loud_failure'"
+            wait_for(lambda q=query: rows(p, q, [j.id])[0]["n"] >= 3, what=f"{table} of the running job")
+        assert j.status == "running"
+        fcntl.flock(held, fcntl.LOCK_UN)
+    assert j.wait(60).status == "succeeded", j._error
 
 
 def six_rows(rows: Iterable[dict]) -> Iterator[dict]:
