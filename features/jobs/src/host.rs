@@ -1004,12 +1004,39 @@ impl ProjectHost {
 
     /// Record the end of a job and wake its waiters.
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
+        let recorded = self.coordinator.record_outputs(job_id).await;
+        let outcome = match (&recorded, outcome) {
+            (Err(e), JobOutcome::Succeeded | JobOutcome::Cancelled) => {
+                let why = format!("recording the job's outputs: {e}");
+                let system = SystemWriter::new(self.tables.clone(), None);
+                system.error(ErrorEvent {
+                    job: job_id.to_string(),
+                    op: String::new(),
+                    call: None,
+                    row_id: None,
+                    attempt: 1,
+                    error_type: e.kind().into(),
+                    message: why.clone(),
+                    traceback: String::new(),
+                    time: now_micros(),
+                });
+                if let Err(e) = system.settle().await {
+                    tracing::warn!(job = %job_id, "recording the failure of a job: {e}");
+                }
+                JobOutcome::Failed(why)
+            }
+            (_, outcome) => outcome,
+        };
         let status = match &outcome {
             JobOutcome::Succeeded => "succeeded",
             JobOutcome::Failed(_) => "failed",
             JobOutcome::Cancelled => "cancelled",
         };
-        let r = self.coordinator.finish(job_id, outcome).await;
+        let r = self
+            .coordinator
+            .finish(job_id, &outcome)
+            .await
+            .and(recorded);
         if self.owned.lock().unwrap().remove(job_id).is_some()
             && let Some(dir) = self.owners_dir()
         {
@@ -1056,27 +1083,30 @@ impl ProjectHost {
             .map(|tx| tx.subscribe());
         if let Some(mut rx) = rx {
             let fut = rx.wait_for(|s| s.is_some());
-            match deadline {
-                Some(d) => {
-                    let _ = tokio::time::timeout_at(d, fut).await;
-                }
-                None => {
-                    let _ = fut.await;
-                }
+            let ended = match deadline {
+                Some(d) => tokio::time::timeout_at(d, fut)
+                    .await
+                    .is_ok_and(|r| r.is_ok()),
+                None => fut.await.is_ok(),
+            };
+            let status = self.status(job_id).await?.0;
+            if ended && matches!(status.as_str(), "queued" | "running") {
+                return Err(Error::Storage(format!(
+                    "job {job_id} ended but the catalog could not record its end"
+                )));
             }
-        } else {
-            // A job started by another process: follow its record.
-            loop {
-                let (status, _) = self.status(job_id).await?;
-                if !matches!(status.as_str(), "queued" | "running")
-                    || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            return Ok(status);
         }
-        Ok(self.status(job_id).await?.0)
+        // A job started by another process: follow its record.
+        loop {
+            let (status, _) = self.status(job_id).await?;
+            if !matches!(status.as_str(), "queued" | "running")
+                || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+            {
+                return Ok(status);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     pub fn cancel(&self, job_id: &str) {

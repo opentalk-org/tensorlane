@@ -637,24 +637,28 @@ impl Coordinator {
         })
     }
 
-    /// Record the end of a job; its outputs are tagged with the job id at their final
-    /// version (`FOR VERSION AS OF '<job>'`).
-    pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
+    /// Tag a job's outputs with the job id at their final version (`FOR VERSION AS OF
+    /// '<job>'`) and record its last progress. Its end is recorded by `finish`, whatever
+    /// this returns.
+    pub async fn record_outputs(&self, job_id: &str) -> Result<()> {
         let running = self.running.lock().unwrap().remove(job_id);
-        if let Some(r) = &running {
-            let outputs = r.outputs.lock().unwrap().clone();
-            futures::future::try_join_all(outputs.iter().map(|t| async move {
-                match self.tables.latest_version(t).await? {
-                    Some(v) => self.tables.tag(t, job_id, v).await,
-                    None => Ok(()),
-                }
-            }))
-            .await?;
-            let progress =
-                serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
-            self.catalog.set_job_progress(job_id, &progress).await?;
-        }
-        let (status, err) = match &outcome {
+        let Some(r) = running else { return Ok(()) };
+        let outputs = r.outputs.lock().unwrap().clone();
+        futures::future::try_join_all(outputs.iter().map(|t| async move {
+            match self.tables.latest_version(t).await? {
+                Some(v) => self.tables.tag(t, job_id, v).await,
+                None => Ok(()),
+            }
+        }))
+        .await?;
+        let progress =
+            serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
+        self.catalog.set_job_progress(job_id, &progress).await
+    }
+
+    /// Record the end of a job.
+    pub async fn finish(&self, job_id: &str, outcome: &JobOutcome) -> Result<()> {
+        let (status, err) = match outcome {
             JobOutcome::Succeeded => ("succeeded", None),
             JobOutcome::Failed(e) => ("failed", Some(e.as_str())),
             JobOutcome::Cancelled => ("cancelled", None),

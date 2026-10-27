@@ -527,6 +527,32 @@ def test_cancel(p):
     assert j.wait(30).status == "cancelled"
 
 
+@pytest.mark.in_process("blocks the op on a threading.Event of this process")
+def test_a_job_whose_end_cannot_be_recorded_fails_and_wait_says_so(tmp_path):
+    import threading
+
+    store = tmp_path / "store"
+    p = fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(store))
+    gate = threading.Event()
+
+    def blocked(x: int) -> int:
+        gate.wait(30)
+        return x
+
+    t = p.table("t", [{"id": "a", "x": 1}])
+    with pytest.warns(UserWarning, match="cannot be hashed by value"):
+        t["y"] = fg.op(blocked)(t.x)
+    j = p.run(t.y)
+    # A directory where the job's end tags its output `t` makes that tag fail.
+    tag = store / "tables" / "t.lance" / "_refs" / "tags" / f"{j.id}.json"
+    tag.unlink(missing_ok=True)
+    (tag / "in-the-way").mkdir(parents=True)
+    gate.set()
+    assert j.wait(60).status == "failed"
+    [err] = rows(p, "SELECT message FROM fg.errors WHERE job = ?", [j.id])
+    assert "recording the job's outputs" in err["message"]
+
+
 def test_wait_on_a_finished_job_returns_at_once(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
