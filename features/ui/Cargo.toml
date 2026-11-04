@@ -12,6 +12,7 @@ fg-core.workspace = true
 fg-protocol.workspace = true
 fg-catalog.workspace = true
 fg-sql.workspace = true
+fg-tables.workspace = true
 fg-jobs.workspace = true
 fg-transport.workspace = true
 arrow.workspace = true

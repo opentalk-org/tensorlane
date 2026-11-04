@@ -122,6 +122,23 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     assert u.get("/graph")["boxes"], "the definitions without a job"
 
 
+def test_ui_serves_the_bytes_on_disk_of_each_table_and_column(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    u = ui()
+    sizes = u.get("/sizes?tables=t,never_written")
+    if p._cluster:
+        assert sizes is None, "no node runtime call serves sizes"
+        return
+    assert set(sizes) == {"t"}
+    columns = sizes["t"]["columns"]
+    assert {"id", "x", "y"} <= set(columns)
+    assert not [c for c in columns if c.startswith("__fg_")]
+    assert columns["x"] > 0 and columns["y"] > 0
+    assert sizes["t"]["bytes"] >= sum(columns.values())
+
+
 def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):
     gate = tmp_path / "gate"
     gate.write_text("")

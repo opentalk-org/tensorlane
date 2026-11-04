@@ -561,6 +561,36 @@ impl Tables {
             .collect()
     }
 
+    /// Bytes on disk of the latest version of `table` (its data files, every column, after
+    /// compression), and of each column but the internal ones; `None` if it has never been
+    /// written. Blob bytes are in `blobs.lance`, not here.
+    pub async fn bytes_on_disk(&self, table: &str) -> Result<Option<(u64, Vec<(String, u64)>)>> {
+        use lance::dataset::statistics::DatasetStatisticsExt;
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(None);
+        };
+        let ds = Arc::new(ds);
+        let stats = ds.calculate_data_stats().await.map_err(lerr)?;
+        let by_id: HashMap<i32, u64> = stats
+            .fields
+            .iter()
+            .map(|f| (f.id as i32, f.bytes_on_disk))
+            .collect();
+        fn sum(f: &lance::datatypes::Field, by_id: &HashMap<i32, u64>) -> u64 {
+            by_id.get(&f.id).copied().unwrap_or(0)
+                + f.children.iter().map(|c| sum(c, by_id)).sum::<u64>()
+        }
+        let total = by_id.values().sum();
+        let columns = ds
+            .schema()
+            .fields
+            .iter()
+            .filter(|f| !crate::columns::is_internal(&f.name))
+            .map(|f| (f.name.clone(), sum(f, &by_id)))
+            .collect();
+        Ok(Some((total, columns)))
+    }
+
     pub async fn latest_version(&self, table: &str) -> Result<Option<u64>> {
         Ok(self.latest(table).await?.map(|d| d.version().version))
     }

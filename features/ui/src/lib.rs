@@ -13,6 +13,7 @@ use fg_catalog::Catalog;
 use fg_core::{Error, Result};
 use fg_protocol::{Frame, Message, Progress};
 use fg_sql::{Params, Snapshot, SqlEngine};
+use fg_tables::Tables;
 use fg_transport::{Address, Peer};
 use futures::TryStreamExt;
 use futures::future::BoxFuture;
@@ -31,6 +32,9 @@ pub trait Backend: Send + Sync {
     fn progress(&self, job: String) -> BoxFuture<'_, Result<Value>>;
     /// A read-only query, as `fg sql` runs it.
     fn sql(&self, query: String, params: Value) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
+    /// `{table: {"bytes", "columns": {column: bytes}}}` on disk for each of `tables` that
+    /// has been written, or null where this backend cannot read them.
+    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>>;
 }
 
 fn progress_json(status: &str, error: Option<&str>, ops: &BTreeMap<String, Progress>) -> Value {
@@ -41,12 +45,17 @@ fn progress_json(status: &str, error: Option<&str>, ops: &BTreeMap<String, Progr
 /// this process. A running job's counters are as of its last commit.
 pub struct Local {
     catalog: Catalog,
+    tables: Arc<Tables>,
     sql: Arc<SqlEngine>,
 }
 
 impl Local {
-    pub fn new(catalog: Catalog, sql: Arc<SqlEngine>) -> Local {
-        Local { catalog, sql }
+    pub fn new(catalog: Catalog, tables: Arc<Tables>, sql: Arc<SqlEngine>) -> Local {
+        Local {
+            catalog,
+            tables,
+            sql,
+        }
     }
 }
 
@@ -80,6 +89,20 @@ impl Backend for Local {
                 .query(&query, &params, &Snapshot::default())
                 .await?;
             stream.try_collect().await.map_err(Error::storage)
+        })
+    }
+
+    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let mut out = serde_json::Map::new();
+            for t in tables {
+                if let Some((bytes, columns)) = self.tables.bytes_on_disk(&t).await? {
+                    let columns: serde_json::Map<_, _> =
+                        columns.into_iter().map(|(c, b)| (c, json!(b))).collect();
+                    out.insert(t, json!({"bytes": bytes, "columns": columns}));
+                }
+            }
+            Ok(Value::Object(out))
         })
     }
 }
@@ -160,5 +183,9 @@ impl Backend for Cluster {
                 out.extend(f.body);
             }
         })
+    }
+
+    fn sizes(&self, _tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async { Ok(Value::Null) })
     }
 }

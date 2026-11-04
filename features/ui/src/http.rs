@@ -256,6 +256,11 @@ async fn respond(req: &Request, backend: &dyn Backend, token: &str, hosts: &[Str
             None => return Response::error("400 Bad Request", "progress needs ?job="),
         },
         ("POST", "/sql") => sql(&req.body, backend).await,
+        ("GET", "/sizes") => {
+            let tables = req.param("tables").unwrap_or("");
+            let tables = tables.split(',').filter(|t| !t.is_empty());
+            backend.sizes(tables.map(str::to_string).collect()).await
+        }
         _ => return Response::error("404 Not Found", "no such path"),
     };
     match answer {

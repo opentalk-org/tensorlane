@@ -22,7 +22,10 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   its own (`samples.generated`) between the op and the ops and views that read it, so the
   drawing shows rows going into a table and out of it.
 - **Sizes.** A table card shows its rows and a column card the rows that have a value, as
-  committed now (`count` over SQL, every 5 s). ELK's layered algorithm (elkjs 0.9.3, vendored in
+  committed now (`count` over SQL, every 5 s). Each also shows its bytes on disk from
+  `/sizes`: the compressed size of the latest version's data files, all columns for a
+  table, internal ones included. Blob bytes are in `blobs.lance` and count for no table.
+- **Layout.** ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
@@ -79,9 +82,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 ┌──────────────┐  GET /           ┌──────────────────────────┐   --store: the catalog and
 │ browser      │  GET /graph?job  │ fg ui (features/ui)      │   the tables, read in this
 │ boxes, SVG,  │  GET /progress   │ 127.0.0.1:<port>         │   process
-│ estimates    │  POST /sql       │ token + Host check       │   --cluster: the coordinator's
-└──────────────┘  <── JSON        └──────────────────────────┘   graph, status and progress
-                                                                  calls; queries on the node
+│ estimates    │  GET /sizes      │ token + Host check       │   --cluster: the coordinator's
+│              │  POST /sql       │                          │   graph, status and progress
+└──────────────┘  <── JSON        └──────────────────────────┘   calls; queries on the node
                                                                   runtime it names
 ```
 
@@ -94,6 +97,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   - On a local store they are the catalog's. The process running the job writes them at
     each commit when they changed (test mode commits every 200 ms), and the final ones
     when the job ends.
+- `/sizes?tables=a,b` is `{table: {bytes, columns: {column: bytes}}}` for each table that
+  has been written, from Lance's per-field statistics of its latest version. On a cluster
+  it is null: the coordinator holds no table data, and no node runtime call serves it.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
   uses it for the job list and the box details.
 - **Estimates.** The page computes rows/s from each op's counters over the last 60 s,

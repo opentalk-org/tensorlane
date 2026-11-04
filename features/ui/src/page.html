@@ -132,9 +132,12 @@ dl.tree dl.tree { padding-left: 12px; border-left: 2px solid var(--track); }
 .val.nil { color: var(--muted); }
 .scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
 table.fields { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 12px; font-variant-numeric: tabular-nums; }
-table.fields th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 0 8px 6px 0;
+table.fields th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 0 8px 6px;
   border-bottom: 1px solid var(--line); }
-table.fields td { border-bottom: 1px solid var(--track); padding: 6px 8px 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.fields td { border-bottom: 1px solid var(--track); padding: 6px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.fields th + th, table.fields td + td { border-left: 1px solid var(--line); }
+table.fields th:first-child, table.fields td:first-child { padding-left: 0; }
+table.fields th:last-child, table.fields td:last-child { padding-right: 0; }
 table.fields tr:last-child td { border-bottom: none; }
 table.fields td.num { text-align: right; }
 table.fields th:nth-child(1) { width: 34%; } table.fields th:nth-child(2) { width: 18%; }
@@ -229,7 +232,7 @@ let fleet = { workers: [], nodes: [] };
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
-let sizeEls = {};          // box key → {el, sql, fmt}: the row count a table or column card shows
+let sizeEls = {};          // box key → {el, sql, table, column, fmt}: rows and bytes on disk a table or column card shows
 let opEls = {};            // op → [{rate, nums, bar}]
 let view = { x: 24, y: 24, k: 1 };
 let running = false;
@@ -481,7 +484,7 @@ function boxElement(b) {
     const d = el("div", "box column");
     d.title = `${b.table}.${b.column}`;
     d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column), el("span", "csize", ""));
-    sizeEls[b.key] = { el: d.lastChild, sql: `SELECT count(${ident(b.column)}) AS n FROM ${ident(b.table)}`, fmt: (n) => ` · ${fmt(n)}` };
+    sizeEls[b.key] = { el: d.lastChild, sql: `SELECT count(${ident(b.column)}) AS n FROM ${ident(b.table)}`, table: b.table, column: b.column, fmt: (n, by) => ` · ${fmt(n)}` + (by === undefined ? "" : ` · ${bytes(by)}`) };
     d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
     return d;
   }
@@ -492,7 +495,7 @@ function boxElement(b) {
   if (b.kind === "table" && !b.counters && !b.title.startsWith("value")) {
     const size = el("div", "size", "\u00a0");
     d.append(size);
-    sizeEls[b.key] = { el: size, sql: `SELECT count(*) AS n FROM ${ident(t.full)}`, fmt: (n) => `${fmt(n)} rows` };
+    sizeEls[b.key] = { el: size, sql: `SELECT count(*) AS n FROM ${ident(t.full)}`, table: t.full, fmt: (n, by) => `${fmt(n)} rows` + (by === undefined ? "" : ` · ${bytes(by)}`) };
   }
   for (const op of opsOf(b)) {
     const o = el("div", "op");
@@ -649,11 +652,24 @@ async function draw() {
   loadSizes();
 }
 
-// Row counts of the tables and columns drawn, as committed now.
+// Rows and bytes on disk of the tables and columns drawn, as committed now. Bytes are null
+// on a cluster; blob bytes are in blobs.lance, not in a table.
 async function loadSizes() {
+  const tables = [...new Set(Object.values(sizeEls).map((s) => s.table))];
+  let disk = null;
+  try { disk = await api("/sizes?tables=" + tables.map(encodeURIComponent).join(",")); } catch { /* sizes unknown */ }
   await Promise.all(Object.values(sizeEls).map(async (s) => {
-    try { const [r] = await sql(s.sql); s.el.textContent = s.fmt(r.n); } catch { /* not readable yet */ }
+    const t = disk && disk[s.table];
+    const by = !t ? undefined : s.column === undefined ? t.bytes : t.columns[s.column];
+    try { const [r] = await sql(s.sql); s.el.textContent = s.fmt(r.n, by); } catch { /* not readable yet */ }
   }));
+}
+
+function bytes(n) {
+  const units = ["B", "kB", "MB", "GB", "TB"];
+  let i = 0;
+  while (n >= 1000 && i < units.length - 1) { n /= 1000; i++; }
+  return (i ? n.toPrecision(3) : String(n)) + " " + units[i];
 }
 
 // ── machines and workers ────────────────────────────────────────────────────

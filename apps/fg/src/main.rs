@@ -313,12 +313,13 @@ async fn ui(
     let backend: Arc<dyn fg_ui::Backend> = match cluster {
         None => {
             let (tables, catalog) = local_project(project, store).await?;
+            let tables = Arc::new(tables);
             let engine = SqlEngine::new(
-                Arc::new(tables),
+                tables.clone(),
                 catalog.clone(),
                 fg_core::Budget::of_machine(),
             );
-            Arc::new(fg_ui::Local::new(catalog, Arc::new(engine)))
+            Arc::new(fg_ui::Local::new(catalog, tables, Arc::new(engine)))
         }
         Some(address) => {
             let name = project_name(project)?;
