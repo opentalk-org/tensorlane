@@ -1,16 +1,19 @@
 # UI
 
-This document covers `fg ui`: a page on 127.0.0.1 that draws the graph `fg diagram` draws,
-with each op's counters, estimated throughput and cache hits while a job runs. It covers
-what the page shows, where its numbers come from and how the server guards access.
+This document covers `fg ui`: a page that draws the graph `fg diagram` draws, with each
+op's counters, estimated throughput and cache hits while a job runs, what the store holds
+and the machines that run the project. It covers what the page shows, where its numbers
+come from and how the server guards access.
 
 ## Running it
 
 ```text
-fg ui [--store DIR | --cluster URL] [--project P] [--port N]
+fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 ```
 
 - It prints one line, the page's URL with a token: `http://127.0.0.1:7766/?t=<32 hex>`.
+- `--listen` (default `127.0.0.1`) is the address it listens on. `--listen 0.0.0.0` serves
+  other machines; the URL then names this machine's host name.
 - The store, cluster and project default to `FG_STORE`, `FG_CLUSTER` and `FG_PROJECT`, as
   for `fg diagram`. On a cluster it uses `FG_TOKEN`, so it sees only that token's project.
 - `--port 0` takes a free port.
@@ -44,7 +47,10 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   says how many.
 - **Machines and workers** are dashed outlines. An op belongs to the worker process its job's
   calls ran on (`name@host:pid` in `fg.calls`, most calls first); without calls, to its
-  `on <worker>` line and that worker's host in `fg.workers`. Views belong to the job's home
+  `on <worker>` line and that worker's host in `fg.workers`. An op whose calls ran on
+  several machines (partition leases, `by=` buckets, DDP ranks) stays outside them, its card
+  saying on how many machines and processes. The page reads at most 20000 of a job's calls
+  for this, so the count reads `≥` past them. Views belong to the job's home
   node (its lease without partitions in `fg.nodes`), else to the only machine the ops ran
   on. Tables stay outside: they live in the store.
   - A machine's label: its host, up or down, CPU, GPU, memory, `--memory` budget and labels
@@ -53,6 +59,11 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
     transport and environment from `fg.workers`. A machine with one worker has one
     outline with both labels.
   - Labels refresh every 5 s; a change of placement lays the graph out again.
+- **The machines view** ("machines" in the top bar) lists every machine in `fg.nodes`: up or
+  down, CPU, GPU, memory, live and total processes, workers and the leases it holds of the
+  job shown; a click lists its processes from `fg.workers` with their status and reason. It
+  refreshes with the outlines, every 5 s. A list keeps 100 machines readable, where outlines
+  hold only the ops that run on one machine.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
 - **Clicking a card** opens a popup in the middle of the window (Esc or a click outside
@@ -141,11 +152,13 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 
 ## Access
 
-- The server listens on 127.0.0.1 only.
+- The server listens on 127.0.0.1 unless `--listen` names another address.
 - Every request must carry the token: `?t=` for the page, the `X-Fg-Token` header for its
   data requests. Without it the answer is 403.
-- `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, so a page on another site cannot
-  reach the server through DNS rebinding.
+- On 127.0.0.1, `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, so a page on
+  another site cannot reach the server through DNS rebinding. On another address any
+  `Host` is answered, as other machines name this one in their own ways; the token alone
+  guards it, sent over plain HTTP.
 - The page loads nothing from outside; its Content-Security-Policy allows only its own
   inline script and style and requests to its own origin.
 - The endpoints are internal to the page, not an API (design §10).

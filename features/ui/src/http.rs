@@ -33,9 +33,26 @@ pub fn token() -> Result<String> {
 }
 
 /// Answer requests on `listener` until the process ends.
-pub async fn serve(listener: TcpListener, backend: Arc<dyn Backend>, token: String) -> Result<()> {
+/// Who reaches the server, which decides the `Host` names it answers.
+pub enum Reach {
+    /// This machine only: `Host` must be `127.0.0.1:<port>` or `localhost:<port>`, so a
+    /// page on another site cannot reach it through DNS rebinding.
+    Loopback,
+    /// Other machines, under any name they use for this one: the token alone guards it.
+    Network,
+}
+
+pub async fn serve(
+    listener: TcpListener,
+    backend: Arc<dyn Backend>,
+    token: String,
+    reach: Reach,
+) -> Result<()> {
     let port = listener.local_addr()?.port();
-    let hosts = Arc::new([format!("127.0.0.1:{port}"), format!("localhost:{port}")]);
+    let hosts: Arc<Option<[String; 2]>> = Arc::new(match reach {
+        Reach::Loopback => Some([format!("127.0.0.1:{port}"), format!("localhost:{port}")]),
+        Reach::Network => None,
+    });
     let token = Arc::new(token);
     let limit = Arc::new(Semaphore::new(CONNECTIONS));
     loop {
@@ -48,7 +65,13 @@ pub async fn serve(listener: TcpListener, backend: Arc<dyn Backend>, token: Stri
         let (backend, token, hosts) = (backend.clone(), token.clone(), hosts.clone());
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = connection(stream, &*backend, &token, &*hosts).await;
+            let _ = connection(
+                stream,
+                &*backend,
+                &token,
+                hosts.as_ref().as_ref().map(|h| &h[..]),
+            )
+            .await;
         });
     }
 }
@@ -95,7 +118,7 @@ async fn connection(
     mut stream: TcpStream,
     backend: &dyn Backend,
     token: &str,
-    hosts: &[String],
+    hosts: Option<&[String]>,
 ) -> Result<()> {
     let r = match tokio::time::timeout(READ_TIMEOUT, read_request(&mut stream)).await {
         Ok(Ok(req)) => respond(&req, backend, token, hosts).await,
@@ -219,8 +242,15 @@ fn decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-async fn respond(req: &Request, backend: &dyn Backend, token: &str, hosts: &[String]) -> Response {
-    if !req.host.as_ref().is_some_and(|h| hosts.contains(h)) {
+async fn respond(
+    req: &Request,
+    backend: &dyn Backend,
+    token: &str,
+    hosts: Option<&[String]>,
+) -> Response {
+    if let Some(hosts) = hosts
+        && !req.host.as_ref().is_some_and(|h| hosts.contains(h))
+    {
         return Response::error("403 Forbidden", "unknown Host");
     }
     if req.method == "GET" && req.path == "/elk.js" {

@@ -19,7 +19,7 @@ use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
-pub use http::{serve, token};
+pub use http::{Reach, serve, token};
 
 /// Sample rows shown in each stored table's box.
 const SAMPLE_ROWS: usize = 3;

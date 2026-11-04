@@ -37,10 +37,10 @@ def kilobyte(x: int) -> pathlib.Path:
 class Ui:
     """A running `fg ui` for the project of `p`, on a free port."""
 
-    def __init__(self, p):
+    def __init__(self, p, *args):
         where = ["--cluster", p._cluster] if p._cluster else ["--store", p._runtime.store_uri]
         self.proc = subprocess.Popen(
-            [str(FG), "ui", *where, "--project", p.name, "--port", "0"],
+            [str(FG), "ui", *where, "--project", p.name, "--port", "0", *args],
             env=os.environ,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -48,10 +48,9 @@ class Ui:
         )
         ready, _, _ = select.select([self.proc.stdout], [], [], 60)
         assert ready, "fg ui printed no URL within 60 s"
-        url = urllib.parse.urlsplit(self.proc.stdout.readline().strip())
-        assert url.hostname == "127.0.0.1", url
-        self.port = url.port
-        self.token = urllib.parse.parse_qs(url.query)["t"][0]
+        self.url = urllib.parse.urlsplit(self.proc.stdout.readline().strip())
+        self.port = self.url.port
+        self.token = urllib.parse.parse_qs(self.url.query)["t"][0]
 
     def request(self, method, path, body=None, token=True, host=None):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -83,8 +82,8 @@ class Ui:
 def ui(p):
     started = []
 
-    def start():
-        u = Ui(p)
+    def start(*args):
+        u = Ui(p, *args)
         started.append(u)
         return u
 
@@ -195,6 +194,7 @@ def test_ui_answers_only_requests_with_its_token_and_host(p, ui):
     t["y"] = fg.op(double)(t.x)
     p.run(t.y).wait()
     u = ui()
+    assert u.url.hostname == "127.0.0.1"
     assert u.request("GET", "/graph", token=False)[0] == 403
     assert u.request("GET", "/graph", host="evil.example:80")[0] == 403
     assert u.request("GET", "/", token=False)[0] == 403
@@ -204,3 +204,14 @@ def test_ui_answers_only_requests_with_its_token_and_host(p, ui):
     assert status == 200 and b"ELK" in script
     assert u.request("GET", "/elk.js", token=False, host="evil.example:80")[0] == 403
     assert u.request("GET", "/nothing")[0] == 404
+
+
+def test_ui_listening_beyond_loopback_answers_any_host_with_the_token(p, ui):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    u = ui("--listen", "0.0.0.0")
+    assert u.url.hostname not in ("127.0.0.1", "0.0.0.0"), u.url
+    assert u.request("GET", "/graph", host=f"{u.url.hostname}:{u.port}")[0] == 200
+    assert u.request("GET", "/graph", host="10.1.2.3:80")[0] == 200
+    assert u.request("GET", "/graph", token=False, host="10.1.2.3:80")[0] == 403

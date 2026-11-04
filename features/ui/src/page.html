@@ -44,6 +44,7 @@ main.drag { cursor: grabbing; }
   border-radius: 6px; padding: 8px 10px; cursor: pointer; transition: border-color .3s, box-shadow .3s; }
 .box:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
 .box.op { border-radius: 12px; }
+.box .spread { margin-top: 4px; font-size: 11px; color: var(--accent); border-top: 1px dashed var(--accent); padding-top: 3px; }
 .box.column { width: auto; max-width: 220px; padding: 3px 8px; border-radius: 3px; border-style: solid;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
@@ -160,9 +161,9 @@ table.sizes td.share span { position: relative; }
 .views { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .views button { font: inherit; border: none; background: var(--bg); color: var(--muted); padding: 2px 10px; cursor: pointer; }
 .views button.on { background: var(--ink); color: var(--panel); }
-body.storage #stage, body.storage .graph-only { display: none; }
+body.page #stage, body.page .graph-only { display: none; }
 #store { display: none; position: absolute; left: 0; right: 0; bottom: 0; overflow: auto; padding: 20px 16px 40px; }
-body.storage #store { display: block; }
+body.page #store { display: block; }
 #store .page { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
 #store .card { background: var(--panel); border: 1px solid var(--track); border-radius: 12px; }
 #store h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 12px;
@@ -191,7 +192,7 @@ table.store .muted { color: var(--muted); }
 <div id="wrap">
 <header>
   <h1>Fieldgraph</h1>
-  <span class="views"><button id="v-graph" class="on">graph</button><button id="v-storage">storage</button></span>
+  <span class="views"><button id="v-graph" class="on">graph</button><button id="v-storage">storage</button><button id="v-machines">machines</button></span>
   <select id="job" aria-label="job" class="graph-only"></select>
   <label class="graph-only"><input type="checkbox" id="follow" checked> follow newest job</label>
   <button id="fit" class="graph-only" title="fit the graph to the window (f)">fit</button>
@@ -213,6 +214,7 @@ table.store .muted { color: var(--muted); }
 "use strict";
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
 const POLL_MS = 1000;
+const CALLS_SEEN = 20000;
 const JOBS_MS = 5000;
 const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
@@ -260,7 +262,8 @@ let rates = {};            // op → {rDone, rCached, rFailed}, rows/s
 let history = {};          // op → [{t, done, cached, failed}], the last WINDOW_S seconds
 let unit = 1;              // rows per dot
 let moved = {};            // op → when its counters last changed (ms)
-let placement = {};        // op box key → {host, worker}: where its calls ran, else its worker's host
+let placement = {};        // op box key → {host, worker}: the one machine its calls ran on, else its worker's host
+let spread = {};           // op box key → {machines, processes}: an op whose calls ran on several machines
 let fleet = { workers: [], nodes: [] };
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
@@ -301,22 +304,30 @@ async function loadPlacement() {
     [fleet.workers, fleet.nodes, calls] = await Promise.all([
       sql("SELECT name, process, host, env, cpu, gpu, memory, transport, status, reason, alive FROM fg.workers"),
       sql("SELECT id, host, labels, cpu, gpu, memory, budget, alive, leases FROM fg.nodes"),
-      job ? sql(`SELECT op, worker, count(*) AS n FROM fg.calls WHERE job = ${quote(job)} AND worker <> '' GROUP BY op, worker`) : [],
+      // At most CALLS_SEEN calls, whatever the job's size: enough to tell where an op runs.
+      job ? sql(`SELECT op, worker, count(*) AS n FROM (SELECT op, worker FROM fg.calls WHERE job = ${quote(job)} AND worker <> '' LIMIT ${CALLS_SEEN}) GROUP BY op, worker`) : [],
     ]);
   } catch (e) { showError(e); return false; }
+  drawMachines();
   if (asked !== job || !graph) return false;
   const ran = {};
+  const seen = calls.reduce((a, c) => a + c.n, 0);
   for (const c of calls) {
     const m = /^(.*)@([^:@]+)(?::.*)?$/.exec(c.worker);
     if (!m) continue;
-    const best = ran[c.op];
-    if (!best || c.n > best.n) ran[c.op] = { worker: m[1], host: m[2], n: c.n };
+    const r = (ran[c.op] = ran[c.op] || { hosts: new Set(), processes: new Set(), best: null });
+    r.hosts.add(m[2]);
+    r.processes.add(c.worker);
+    if (!r.best || c.n > r.best.n) r.best = { worker: m[1], host: m[2], n: c.n };
   }
-  const next = {};
+  const next = {}, nextSpread = {};
   for (const b of graph.boxes) {
     if (b.kind !== "op" || !b.counters) continue;
     const r = ran[b.counters];
-    if (r) { next[b.key] = { worker: r.worker, host: r.host }; continue; }
+    // An op on several machines (partition leases, by= buckets, DDP ranks) is drawn outside
+    // them, with their count.
+    if (r && r.hosts.size > 1) { nextSpread[b.key] = { machines: r.hosts.size, processes: r.processes.size, atLeast: seen >= CALLS_SEEN }; continue; }
+    if (r) { next[b.key] = { worker: r.best.worker, host: r.best.host }; continue; }
     const on = b.notes.map((n) => / · on (\S+)/.exec(n)).find(Boolean);
     if (!on) continue;
     const hosts = fleet.workers.filter((w) => w.name === on[1]);
@@ -332,8 +343,9 @@ async function loadPlacement() {
   const hosts = new Set(Object.values(next).map((p) => p.host));
   const viewHost = home ? home.host : hosts.size === 1 ? [...hosts][0] : null;
   if (viewHost) for (const b of graph.boxes) if (b.counters && b.title.startsWith("view ")) next[b.key] = { worker: null, host: viewHost };
-  const changed = JSON.stringify(next) !== JSON.stringify(placement);
+  const changed = JSON.stringify([next, nextSpread]) !== JSON.stringify([placement, spread]);
   placement = next;
+  spread = nextSpread;
   return changed;
 }
 
@@ -523,6 +535,8 @@ function boxElement(b) {
   const t = titleParts(b);
   d.title = b.title;
   d.append(el("div", "kind", t.kind), el("div", "title", t.name), el("div", "sub", subtitle(b)));
+  const sp = spread[b.key];
+  if (sp) d.append(el("div", "spread", `${sp.atLeast ? "≥ " : ""}${sp.machines} machines · ${sp.processes} processes`));
   for (const op of opsOf(b)) {
     const o = el("div", "op");
     const rate = el("span", "rate");
@@ -556,7 +570,6 @@ const ELK_OPTIONS = {
   "elk.layered.mergeEdges": "false",
   "elk.spacing.edgeEdge": "8",
   "elk.layered.spacing.edgeEdgeBetweenLayers": "8",
-  "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
   "elk.layered.spacing.nodeNodeBetweenLayers": "56",
   "elk.spacing.nodeNode": "18",
   "elk.spacing.componentComponent": "50",
@@ -1205,15 +1218,79 @@ $("backdrop").addEventListener("click", closePanel);
 // Every table and op cache in the store, and every op of every job with what it still has
 // on disk: sizes from /storage (metadata), which op wrote each column from fg.recipes and
 // fg.ops. Loaded when the view opens, never polled.
+let viewName = "graph";
 function showView(name) {
-  document.body.classList.toggle("storage", name === "storage");
-  $("v-graph").classList.toggle("on", name === "graph");
-  $("v-storage").classList.toggle("on", name === "storage");
+  viewName = name;
+  document.body.classList.toggle("page", name !== "graph");
+  for (const v of ["graph", "storage", "machines"]) $("v-" + v).classList.toggle("on", name === v);
   placeBelowHeader();
   if (name === "storage") loadStorage();
+  if (name === "machines") drawMachines();
 }
-$("v-graph").addEventListener("click", () => showView("graph"));
-$("v-storage").addEventListener("click", () => showView("storage"));
+for (const v of ["graph", "storage", "machines"]) $("v-" + v).addEventListener("click", () => showView(v));
+
+// ── machines view ───────────────────────────────────────────────────────────
+// Every machine (fg.nodes) with its worker processes (fg.workers), as the page last read
+// them (every 5 s); a list, so it reads the same at 1 or 100 machines. A click lists a
+// machine's processes. In test mode one process runs everything and fg.nodes is empty.
+let machinesOpen = new Set();
+function drawMachines() {
+  if (viewName !== "machines") return;
+  const page = $("store").firstElementChild;
+  const nodes = fleet.nodes.length ? fleet.nodes : [...new Set(fleet.workers.map((w) => w.host))].map((h) => ({ host: h, alive: true, test: true }));
+  const procs = (h) => fleet.workers.filter((w) => w.host === h);
+  const live = fleet.workers.filter((w) => w.alive);
+  const sum = (f) => fleet.nodes.reduce((a, n) => a + (Number(f(n)) || 0), 0);
+  // fg.nodes gives memory as text ("21.5 GB"), in units of 2^30 bytes.
+  const gib = (m) => { const x = /^([\d.]+)\s*([KMGT]?)B$/i.exec(String(m || "")); return x ? Number(x[1]) * 2 ** (10 * " KMGT".indexOf(x[2].toUpperCase() || " ")) / 2 ** 30 : 0; };
+  const top = el("div", "card sec");
+  top.append(el("h3", "", "Fleet"));
+  tiles(top, [
+    ["machines", fmt(nodes.length)],
+    ["up", fmt(nodes.filter((n) => n.alive).length)],
+    ["processes", fmt(live.length)],
+    ...(fleet.nodes.length ? [["CPU", fmt(sum((n) => n.cpu))], ["GPU", fmt(sum((n) => n.gpu))], ["memory", `${fmt(fleet.nodes.reduce((a, n) => a + gib(n.memory), 0))} GB`]] : []),
+  ]);
+  const card = el("div", "card sec");
+  card.append(el("h3", "", "Machines"));
+  const t = el("table", "store");
+  t.append(headRow(["machine", "status", "CPU#", "GPU#", "memory#", "processes#", "workers", "leases#"]));
+  const jobLeases = (n) => (n.leases || []).filter((l) => !job || l.job === job).length;
+  for (const n of nodes.sort((a, b) => (b.alive - a.alive) || String(a.host).localeCompare(String(b.host)))) {
+    const ps = procs(n.host);
+    const tr = el("tr", "main");
+    const status = el("td", "", n.test ? "test mode" : n.alive ? "up" : "down");
+    status.style.color = n.alive ? "var(--cached)" : "var(--failed)";
+    tr.append(el("td", "name", n.host), status, el("td", "num", n.test ? "–" : fmt(n.cpu)), el("td", "num", n.test ? "–" : fmt(n.gpu)),
+      el("td", "num", n.test ? "–" : gb(n.memory)), el("td", "num", `${ps.filter((w) => w.alive).length}/${ps.length}`),
+      el("td", "name", [...new Set(ps.map((w) => w.name))].join(", ") || "–"), el("td", "num", n.test ? "–" : fmt(jobLeases(n))));
+    const sub = el("tr", "sub");
+    sub.hidden = !machinesOpen.has(n.host);
+    tr.classList.toggle("open", !sub.hidden);
+    const cell = el("td");
+    cell.colSpan = 8;
+    const pt = el("table", "store");
+    pt.append(headRow(["process", "worker", "status", "env", "transport", "CPU#", "GPU#", "memory#"]));
+    for (const w of ps) {
+      const r = el("tr");
+      const st = el("td", "", (w.alive ? w.status : "exited") + (w.reason ? ` · ${w.reason}` : ""));
+      st.style.color = w.alive ? "" : "var(--failed)";
+      r.append(el("td", "name", w.process), el("td", "name", w.name), st, el("td", "name muted", w.env || "–"),
+        el("td", "muted", w.transport || "–"), el("td", "num", fmt(w.cpu)), el("td", "num", fmt(w.gpu)), el("td", "num", gb(w.memory) || "–"));
+      pt.append(r);
+    }
+    cell.append(pt);
+    sub.append(cell);
+    tr.addEventListener("click", () => {
+      sub.hidden = !sub.hidden;
+      tr.classList.toggle("open", !sub.hidden);
+      if (sub.hidden) machinesOpen.delete(n.host); else machinesOpen.add(n.host);
+    });
+    t.append(tr, sub);
+  }
+  card.append(t);
+  page.replaceChildren(top, card);
+}
 
 async function loadStorage() {
   const page = $("store").firstElementChild;

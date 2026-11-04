@@ -102,7 +102,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg ui`, `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -1330,7 +1330,7 @@ WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
 
 Left out:
 - An HTTP API (clients use `p.sql` and the system tables). `fg ui` serves its page on
-  127.0.0.1 only, and its endpoints are internal.
+  127.0.0.1 unless `--listen` names another address, and its endpoints are internal.
 - Schedule, sensor, check and partition objects (sources, continuous jobs, columns and views
   cover them).
 - Roles within a project; the project is the unit of access.
