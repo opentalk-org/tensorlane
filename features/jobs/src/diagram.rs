@@ -65,16 +65,11 @@ pub async fn graph(
     rows: usize,
 ) -> Result<serde_json::Value> {
     let d = described(catalog, sql, job, rows, &Counts::new()).await?;
-    let places: BTreeMap<String, fg_graph::Placed> = fg_graph::place(&d.diagram)
-        .into_iter()
-        .map(|p| (p.key.clone(), p))
-        .collect();
     let boxes: Vec<serde_json::Value> = d
         .diagram
         .boxes
         .iter()
         .map(|b| {
-            let p = places.get(&b.key);
             serde_json::json!({
                 "key": b.key,
                 "kind": match b.kind {
@@ -86,9 +81,6 @@ pub async fn graph(
                 "columns": b.columns,
                 "rows": b.rows,
                 "counters": d.counters.get(&b.key),
-                "part": p.map(|p| p.part),
-                "layer": p.map(|p| p.layer),
-                "order": p.map(|p| p.order),
             })
         })
         .collect();

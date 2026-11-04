@@ -104,8 +104,8 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     g = u.get("/graph?job=" + first.id)
     [table] = [b for b in g["boxes"] if b["key"] == "t"]
     [op] = [b for b in g["boxes"] if b["counters"] == "double"]
-    assert (table["kind"], table["layer"], op["kind"]) == ("table", 0, "op")
-    assert table["rows"] and op["layer"] > table["layer"]
+    assert (table["kind"], op["kind"]) == ("table", "op")
+    assert table["rows"]
     assert {(e["from"], e["to"]) for e in g["edges"]} >= {("t", op["key"])}
     done = u.get("/progress?job=" + first.id)
     assert done["status"] == "succeeded"

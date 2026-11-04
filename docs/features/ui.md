@@ -18,13 +18,25 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 ## What the page shows
 
 - **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
-  dependency. Cards sit in the layers and order of the text layout (`fg_graph::place`),
-  layers left to right and centred, connected parts one below the other. The graph fits the
-  window when it loads; `fit` or `f` fits it again.
+  dependency, every long one included. The page lays them out itself, left to right,
+  connected parts one below the other:
+  - a card goes one layer right of its furthest input; a card with no inputs sits just
+    before its nearest output;
+  - an edge spanning several layers runs in a lane between the cards of each layer it
+    crosses;
+  - median sweeps order each layer, keeping the order with the fewest crossings;
+  - each card and lane takes the height nearest the centers of its neighbours that the
+    order allows;
+  - a card's edges leave and enter it spread out, in the order of where they go.
+
+  The graph fits the window when it loads; `fit` or `f` fits it again.
 - **A card** shows its kind, its name without the hash suffix, and what the op writes
   (`→ table.column`) or the table's columns. With a job, an op or view card adds the rows it
   finished, a bar of computed, cached and failed, the rows waiting, and while the job runs
-  its rows/s; a card finishing rows has a blue outline.
+  its rows/s.
+- **Running cards** pulse and say `● running`: rows wait for them, or they finished some
+  in the last 5 s. While a job runs, the other cards fade and the edges into running cards
+  turn blue.
 - **Dots** are rows. Each row an op or view finished since the last poll (1 s) is a dot on
   its edges, coloured computed, cached (a hit) or failed, sent out over the next second.
   Above 12 rows/s on the busiest op, one dot stands for several rows; the status line

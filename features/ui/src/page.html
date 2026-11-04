@@ -35,13 +35,20 @@ main.drag { cursor: grabbing; }
 #world { position: absolute; transform-origin: 0 0; }
 #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 #edges path { fill: none; stroke: var(--line); stroke-width: 1.5; }
-#edges path.live { stroke: var(--muted); }
 #edges text { fill: var(--muted); font-size: 11px; }
 .box { position: absolute; width: 220px; background: var(--box); border: 1px solid var(--box-line);
   border-radius: 6px; padding: 8px 10px; cursor: pointer; transition: border-color .3s, box-shadow .3s; }
 .box:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
 .box.op { border-radius: 12px; }
-.box.busy { border-color: var(--computed); box-shadow: 0 0 0 3px color-mix(in srgb, var(--computed) 18%, transparent); }
+.box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
+.box.busy .kind::after { content: " ● running"; color: var(--computed); font-weight: 600; }
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--computed) 20%, transparent); }
+  50% { box-shadow: 0 0 0 7px color-mix(in srgb, var(--computed) 8%, transparent); }
+}
+#world.live .box:not(.busy):not(.sel):not(:hover) { opacity: .45; }
+#edges path.live { stroke: var(--computed); stroke-opacity: .55; stroke-width: 2; }
+@media (prefers-reduced-motion: reduce) { .box.busy { animation: none; } }
 .box.sel { outline: 2px solid var(--accent); outline-offset: 2px; }
 .kind { font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
 .box .title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -122,7 +129,7 @@ const JOBS_MS = 5000;
 const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
 const MAX_DOTS_S = 12;      // above this many rows/s on an edge, one dot stands for several rows
-const BOX_W = 220, GAP_X = 90, GAP_Y = 22, PART_GAP = 50;
+const BOX_W = 220, GAP_X = 110, GAP_Y = 22, PART_GAP = 50;
 const NS = "http://www.w3.org/2000/svg";
 
 const $ = (id) => document.getElementById(id);
@@ -164,6 +171,7 @@ let graph = null;
 let rates = {};            // op → {rDone, rCached, rFailed}, rows/s
 let history = {};          // op → [{t, done, cached, failed}], the last WINDOW_S seconds
 let unit = 1;              // rows per dot
+let moved = {};            // op → when its counters last changed (ms)
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
@@ -194,6 +202,7 @@ async function select(id) {
   $("job").value = job || "";
   rates = {};
   history = {};
+  moved = {};
   progress = { status: "", ops: {} };
   closePanel();
   try {
@@ -252,6 +261,7 @@ async function poll() {
   }
   progress = p;
   queueDots(fresh);
+  for (const [op, n] of Object.entries(fresh)) if (n[0] + n[1] + n[2]) moved[op] = Date.now();
   if (panelBox && running && Date.now() - panelFilled > 3000) { panelFilled = Date.now(); fillPanel(panelBox, $("panel").lastChild, panelSeq); }
   running = p.status === "running" || p.status === "queued";
   if (!running) for (const r of Object.values(rates)) { r.rDone = r.rCached = r.rFailed = 0; }
@@ -266,6 +276,8 @@ function update() {
   for (const r of Object.values(rates)) total += r.rDone + r.rCached + r.rFailed;
   if (running) st.append(` · ~${fmt(total)} rows/s over all ops (estimate) · 1 dot = ${fmt(unit)} row${unit > 1 ? "s" : ""}`);
   if (progress.error) st.append(" · " + progress.error);
+  $("world").classList.toggle("live", running);
+  const busy = {};
   for (const [op, els] of Object.entries(opEls)) {
     const c = (progress.ops || {})[op];
     const r = rates[op];
@@ -274,7 +286,9 @@ function update() {
       const finished = c.done + c.cached + c.failed;
       const queued = Math.max(0, c.rows_in - finished);
       const rate = r ? r.rDone + r.rCached + r.rFailed : 0;
-      e.box.classList.toggle("busy", running && rate > 0);
+      // Running: rows wait for it, or it finished some in the last 5 s.
+      busy[op] = running && (queued > 0 || Date.now() - (moved[op] || 0) < 5000);
+      e.box.classList.toggle("busy", busy[op]);
       e.rate.textContent = running && rate > 0 ? `${fmt(rate)}/s` : "";
       e.head.textContent = "";
       e.head.append(el("span", "big", fmt(finished)), el("span", "of", finished === 1 ? " row" : " rows"));
@@ -292,9 +306,7 @@ function update() {
     }
   }
   for (const e of edges) {
-    const r = e.op && rates[e.op];
-    const rate = r ? r.rDone + r.rCached + r.rFailed : 0;
-    e.path.classList.toggle("live", running && rate > 0);
+    e.path.classList.toggle("live", Boolean(e.op && busy[e.op]));
   }
 }
 
@@ -359,6 +371,133 @@ function boxElement(b) {
   return d;
 }
 
+// ── layout ──────────────────────────────────────────────────────────────────
+// A layered layout, left to right, per connected part:
+// 1. Cycles are broken by reversing the edges a depth-first search finds closing them.
+// 2. A box goes one layer right of its furthest input; a box with no inputs moves right
+//    to just before its nearest output.
+// 3. An edge spanning several layers gets a waypoint in each layer between, so it runs in
+//    a lane between the boxes instead of across them.
+// 4. Median sweeps order each layer to cut crossings; the order with fewest is kept.
+// 5. Each box and waypoint takes the y nearest the centers of its neighbours that the
+//    order allows (isotonic regression), sweeping right, left and both.
+function layoutPart(keys, links, size) {
+  const idx = new Map(keys.map((k, i) => [k, i]));
+  const out = keys.map(() => []);
+  for (const [a, b] of links) if (a !== b) out[idx.get(a)].push(idx.get(b));
+  // 1. back edges
+  const state = keys.map(() => 0), back = new Set();
+  const dfs = (v) => {
+    state[v] = 1;
+    for (const w of out[v]) {
+      if (state[w] === 1) back.add(v + ">" + w);
+      else if (state[w] === 0) dfs(w);
+    }
+    state[v] = 2;
+  };
+  keys.forEach((_, v) => { if (!state[v]) dfs(v); });
+  const dag = [];
+  for (const [a, b] of links) {
+    const u = idx.get(a), v = idx.get(b);
+    if (u === v) continue;
+    dag.push(back.has(u + ">" + v) ? { u: v, v: u, rev: true, key: a + "\u0000" + b } : { u, v, rev: false, key: a + "\u0000" + b });
+  }
+  // 2. layers
+  const preds = keys.map(() => []), succs = keys.map(() => []);
+  for (const e of dag) { preds[e.v].push(e.u); succs[e.u].push(e.v); }
+  const layer = keys.map(() => -1);
+  const lay = (v) => layer[v] >= 0 ? layer[v] : (layer[v] = preds[v].length ? 1 + Math.max(...preds[v].map(lay)) : 0);
+  keys.forEach((_, v) => lay(v));
+  keys.forEach((_, v) => { if (!preds[v].length && succs[v].length) layer[v] = Math.min(...succs[v].map((w) => layer[w])) - 1; });
+  // 3. waypoints: node ids ≥ keys.length are waypoints
+  const nodes = keys.map((k, v) => ({ key: k, layer: layer[v], h: size(k), dummy: false }));
+  const adjUp = keys.map(() => []), adjDown = keys.map(() => []);
+  const chains = [];
+  for (const e of dag) {
+    const chain = [e.u];
+    for (let l = layer[e.u] + 1; l < layer[e.v]; l++) {
+      nodes.push({ layer: l, h: 2, dummy: true }); adjUp.push([]); adjDown.push([]);
+      chain.push(nodes.length - 1);
+    }
+    chain.push(e.v);
+    for (let i = 0; i + 1 < chain.length; i++) { adjDown[chain[i]].push(chain[i + 1]); adjUp[chain[i + 1]].push(chain[i]); }
+    chains.push({ ...e, chain });
+  }
+  const depth = Math.max(...nodes.map((n) => n.layer)) + 1;
+  let order = Array.from({ length: depth }, () => []);
+  // Initial order: depth-first from the boxes in definition order, so related boxes start together.
+  const seen = new Set();
+  const visit = (v) => { if (seen.has(v)) return; seen.add(v); order[nodes[v].layer].push(v); for (const w of adjDown[v]) visit(w); };
+  keys.forEach((_, v) => { if (!adjUp[v].length) visit(v); });
+  nodes.forEach((_, v) => visit(v));
+  // 4. crossings
+  const crossings = (ord) => {
+    let c = 0;
+    for (let l = 0; l + 1 < ord.length; l++) {
+      const at = new Map(ord[l + 1].map((v, i) => [v, i]));
+      const segs = [];
+      ord[l].forEach((v, i) => { for (const w of adjDown[v]) segs.push([i, at.get(w)]); });
+      for (let i = 0; i < segs.length; i++) for (let j = i + 1; j < segs.length; j++)
+        if ((segs[i][0] - segs[j][0]) * (segs[i][1] - segs[j][1]) < 0) c++;
+    }
+    return c;
+  };
+  const median = (xs) => { xs.sort((a, b) => a - b); const m = xs.length >> 1; return xs.length % 2 ? xs[m] : (xs[m - 1] + xs[m]) / 2; };
+  let best = order.map((l) => l.slice()), bestC = crossings(order);
+  for (let it = 0; it < 24 && bestC > 0; it++) {
+    const down = it % 2 === 0;
+    const ls = down ? [...Array(depth).keys()].slice(1) : [...Array(depth).keys()].reverse().slice(1);
+    for (const l of ls) {
+      const ref = order[down ? l - 1 : l + 1];
+      const at = new Map(ref.map((v, i) => [v, i]));
+      const val = new Map(order[l].map((v, i) => {
+        const ns = (down ? adjUp[v] : adjDown[v]).map((w) => at.get(w)).filter((x) => x !== undefined);
+        return [v, ns.length ? median(ns) : i];
+      }));
+      order[l] = order[l].slice().sort((a, b) => val.get(a) - val.get(b));
+    }
+    const c = crossings(order);
+    if (c < bestC) { bestC = c; best = order.map((l) => l.slice()); }
+  }
+  order = best;
+  // 5. y
+  const gap = (a, b) => (nodes[a].dummy && nodes[b].dummy ? 10 : nodes[a].dummy || nodes[b].dummy ? 16 : GAP_Y);
+  const y = new Array(nodes.length).fill(0);
+  for (const l of order) { let t = 0; for (let i = 0; i < l.length; i++) { if (i) t += gap(l[i - 1], l[i]); y[l[i]] = t; t += nodes[l[i]].h; } }
+  const mid = (v) => y[v] + nodes[v].h / 2;
+  const place = (l, want) => {
+    // minimise Σ(center − want)² keeping order and gaps: pool adjacent violators on offsets
+    const off = []; let t = 0;
+    l.forEach((v, i) => { if (i) t += gap(l[i - 1], v); off.push(t + nodes[v].h / 2); t += nodes[v].h; });
+    const blocks = [];
+    l.forEach((v, i) => {
+      blocks.push({ s: want[i] - off[i], n: 1, from: i });
+      while (blocks.length > 1 && blocks[blocks.length - 2].s / blocks[blocks.length - 2].n > blocks[blocks.length - 1].s / blocks[blocks.length - 1].n) {
+        const b = blocks.pop(); blocks[blocks.length - 1].s += b.s; blocks[blocks.length - 1].n += b.n;
+      }
+    });
+    for (const b of blocks) for (let i = b.from; i < b.from + b.n; i++) y[l[i]] = b.s / b.n + off[i] - nodes[l[i]].h / 2;
+  };
+  const sweep = (ls, nbrs) => {
+    for (const l of ls) {
+      const want = order[l].map((v) => { const ns = nbrs(v); return ns.length ? ns.reduce((s, w) => s + mid(w), 0) / ns.length : mid(v); });
+      place(order[l], want);
+    }
+  };
+  const right = [...Array(depth).keys()], left = right.slice().reverse();
+  for (let it = 0; it < 8; it++) {
+    sweep(right, (v) => adjUp[v]);
+    sweep(left, (v) => adjDown[v]);
+  }
+  sweep(right, (v) => [...adjUp[v], ...adjDown[v]]);
+  const top = Math.min(...y);
+  return {
+    pos: Object.fromEntries(keys.map((k, v) => [k, { layer: layer[v], y: y[v] - top, h: nodes[v].h }])),
+    chains: chains.map((c) => ({ key: c.key, rev: c.rev, ys: c.chain.slice(1, -1).map((v) => ({ layer: nodes[v].layer, y: y[v] - top + 1 })) })),
+    height: Math.max(...nodes.map((n, v) => y[v] - top + n.h)),
+  };
+}
+
 function draw() {
   const world = $("world");
   for (const b of Object.values(boxEls)) b.remove();
@@ -370,50 +509,61 @@ function draw() {
     world.append(d);
     boxEls[b.key] = d;
   }
-  // Layers left to right, each layer's boxes top to bottom in the order `fg diagram` uses;
-  // connected parts one below the other.
-  const pos = {};
-  let top = 0;
-  const parts = [...new Set(graph.boxes.map((b) => b.part ?? 0))].sort((a, b) => a - b);
-  let width = 0;
-  for (const part of parts) {
-    const inPart = graph.boxes.filter((b) => (b.part ?? 0) === part);
-    const layers = {};
-    for (const b of inPart) (layers[b.layer ?? 0] = layers[b.layer ?? 0] || []).push(b);
-    let bottom = top;
-    const heightOf = (bs) => bs.reduce((s, b) => s + boxEls[b.key].offsetHeight + GAP_Y, -GAP_Y);
-    const tallest = Math.max(...Object.values(layers).map(heightOf));
-    for (const [l, bs] of Object.entries(layers)) {
-      bs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-      let y = top + (tallest - heightOf(bs)) / 2;
-      for (const b of bs) {
-        const h = boxEls[b.key].offsetHeight;
-        const x = Number(l) * (BOX_W + GAP_X);
-        pos[b.key] = { x, y, h };
-        Object.assign(boxEls[b.key].style, { left: x + "px", top: y + "px" });
-        y += h + GAP_Y;
-        width = Math.max(width, x + BOX_W);
-      }
-      bottom = Math.max(bottom, y);
+  const pos = {}, routes = {};
+  let top = 0, width = 0;
+  // Connected parts, one below the other, in the order of their first box.
+  const root = Object.fromEntries(graph.boxes.map((b) => [b.key, b.key]));
+  const find = (k) => (root[k] === k ? k : (root[k] = find(root[k])));
+  for (const f of graph.edges) if (root[f.from] && root[f.to]) root[find(f.from)] = find(f.to);
+  const parts = new Map();
+  for (const b of graph.boxes) { const r = find(b.key); if (!parts.has(r)) parts.set(r, []); parts.get(r).push(b.key); }
+  for (const keys of parts.values()) {
+    const inPart = new Set(keys);
+    const links = graph.edges.filter((f) => inPart.has(f.from) && inPart.has(f.to)).map((f) => [f.from, f.to]);
+    const r = layoutPart(keys, links, (k) => boxEls[k].offsetHeight);
+    const xOf = (l) => l * (BOX_W + GAP_X);
+    for (const [k, p] of Object.entries(r.pos)) {
+      pos[k] = { x: xOf(p.layer), y: top + p.y, h: p.h };
+      Object.assign(boxEls[k].style, { left: pos[k].x + "px", top: pos[k].y + "px" });
+      width = Math.max(width, pos[k].x + BOX_W);
     }
-    top = bottom + PART_GAP;
+    for (const c of r.chains) routes[c.key] = { rev: c.rev, via: c.ys.map((w) => ({ x: xOf(w.layer), y: top + w.y })) };
+    top += r.height + PART_GAP;
   }
   svg.setAttribute("width", width);
-  svg.setAttribute("height", top);
+  svg.setAttribute("height", Math.max(0, top - PART_GAP));
+  // Ports: a box's edges leave its right side and enter its left side spread out, in the
+  // order of where they go, so they do not cross at the box.
+  const firstY = (f) => { const r = routes[f.from + "\u0000" + f.to]; const v = r && (r.rev ? r.via.slice().reverse() : r.via); return v && v.length ? v[0].y : pos[f.to].y + pos[f.to].h / 2; };
+  const lastY = (f) => { const r = routes[f.from + "\u0000" + f.to]; const v = r && (r.rev ? r.via.slice().reverse() : r.via); return v && v.length ? v[v.length - 1].y : pos[f.from].y + pos[f.from].h / 2; };
+  const ports = {};
+  const spread = (key, list, side) => {
+    const p = pos[key];
+    list.forEach((f, i) => { ports[side + f.from + "\u0000" + f.to] = p.y + p.h * (0.5 + (i - (list.length - 1) / 2) * Math.min(0.12, 0.7 / Math.max(1, list.length))); });
+  };
+  const valid = graph.edges.filter((f) => pos[f.from] && pos[f.to]);
+  for (const b of graph.boxes) {
+    if (!pos[b.key]) continue;
+    spread(b.key, valid.filter((f) => f.from === b.key).sort((a, c) => firstY(a) - firstY(c)), "o");
+    spread(b.key, valid.filter((f) => f.to === b.key).sort((a, c) => lastY(a) - lastY(c)), "i");
+  }
+  const curve = (x1, y1, x2, y2) => { const mx = (x1 + x2) / 2; return ` C${mx},${y1} ${mx},${y2} ${x2},${y2}`; };
   const counters = Object.fromEntries(graph.boxes.map((b) => [b.key, b.counters]));
-  for (const f of graph.edges) {
+  for (const f of valid) {
     const a = pos[f.from], b = pos[f.to];
-    if (!a || !b) continue;
-    const x1 = a.x + BOX_W, y1 = a.y + a.h / 2;
-    const x2 = b.x, y2 = b.y + b.h / 2;
+    const r = routes[f.from + "\u0000" + f.to] || { rev: false, via: [] };
+    const y1 = ports["o" + f.from + "\u0000" + f.to], y2 = ports["i" + f.from + "\u0000" + f.to];
     let d;
-    if (x2 > x1) {
-      const mx = (x1 + x2) / 2;
-      d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+    if (!r.rev) {
+      // Through each waypoint's lane: straight across the layer, curved between layers.
+      d = `M${a.x + BOX_W},${y1}`;
+      let x = a.x + BOX_W, yy = y1;
+      for (const w of r.via) { d += curve(x, yy, w.x, w.y) + ` L${w.x + BOX_W},${w.y}`; x = w.x + BOX_W; yy = w.y; }
+      d += curve(x, yy, b.x, y2);
     } else {
-      // A loop: out of the right side, under both boxes, into the left side.
+      // A loop: out of the right side, back along its lane, into the left side.
       const low = Math.max(a.y + a.h, b.y + b.h) + 30;
-      d = `M${x1},${y1} C${x1 + 80},${y1} ${x1 + 80},${low} ${(x1 + x2) / 2},${low} S${x2 - 80},${y2} ${x2},${y2}`;
+      d = `M${a.x + BOX_W},${y1} C${a.x + BOX_W + 60},${y1} ${a.x + BOX_W + 60},${low} ${a.x + BOX_W},${low} L${b.x},${low} C${b.x - 60},${low} ${b.x - 60},${y2} ${b.x},${y2}`;
     }
     const path = document.createElementNS(NS, "path");
     path.setAttribute("d", d);
@@ -422,8 +572,8 @@ function draw() {
     const label = (f.label || []).join(" · ");
     if (label) {
       const t = document.createElementNS(NS, "text");
-      const mid = path.getPointAtLength(path.getTotalLength() / 2);
-      t.setAttribute("x", mid.x); t.setAttribute("y", mid.y - 6);
+      const m = path.getPointAtLength(path.getTotalLength() / 2);
+      t.setAttribute("x", m.x); t.setAttribute("y", m.y - 6);
       t.setAttribute("text-anchor", "middle");
       t.textContent = label.length > 48 ? label.slice(0, 47) + "…" : label;
       const title = document.createElementNS(NS, "title");
