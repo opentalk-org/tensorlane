@@ -4,6 +4,7 @@ import fcntl
 import http.client
 import json
 import os
+import pathlib
 import select
 import subprocess
 import time
@@ -24,6 +25,13 @@ def gated(x: int, gate: str) -> int:
     with open(gate) as f:
         fcntl.flock(f, fcntl.LOCK_SH)
     return x
+
+
+def kilobyte(x: int) -> pathlib.Path:
+    """A blob of 1000 bytes of its own."""
+    p = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"fg-ui-{os.getpid()}-{x}.bin"
+    p.write_bytes(f"{x:08d}".encode() * 125)
+    return p
 
 
 class Ui:
@@ -122,21 +130,25 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     assert u.get("/graph")["boxes"], "the definitions without a job"
 
 
-def test_ui_serves_the_bytes_on_disk_of_each_table_and_column(p, ui):
-    t = p.table("t", [{"id": str(i), "x": i} for i in range(1000)])
+def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
     t["y"] = fg.op(double)(t.x)
-    assert p.run(t.y).wait().status == "succeeded"
+    t["blob"] = fg.op(kilobyte)(t.x)
+    assert p.run(t.y, t.blob).wait().status == "succeeded"
     u = ui()
-    sizes = u.get("/sizes?tables=t,never_written")
+    sizes = u.get("/sizes?blobs=1&tables=t,never_written")
     if p._cluster:
         assert sizes is None, "no node runtime call serves sizes"
         return
-    assert set(sizes) == {"t"}
-    columns = sizes["t"]["columns"]
-    assert {"id", "x", "y"} <= set(columns)
-    assert not [c for c in columns if c.startswith("__fg_")]
-    assert columns["x"] > 0 and columns["y"] > 0
-    assert sizes["t"]["bytes"] >= sum(columns.values())
+    [d] = sizes["tables"].values()
+    assert set(sizes["tables"]) == {"t"} and d["rows"] == 300
+    assert {"id", "x", "y", "blob"} <= set(d["columns"])
+    assert not [c for c in d["columns"] if c.startswith("__fg_")]
+    assert d["columns"]["x"] > 0 and d["columns"]["y"] > 0
+    assert d["bytes"] >= sum(d["columns"].values())
+    assert d["blobs"] == {"rows": 300, "sampled": 256, "columns": {"blob": 300 * 1000}}
+    assert sizes["blobs"] >= 300 * 1000
+    assert "blobs" not in u.get("/sizes?tables=t")["tables"]["t"], "cards read no blobs"
 
 
 def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):

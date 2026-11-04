@@ -762,6 +762,51 @@ impl BlobStore {
         Ok(false)
     }
 
+    /// The size of each of `hashes` that is stored, from the blobs' descriptions: no blob
+    /// bytes are read.
+    pub async fn sizes(&self, hashes: &[String]) -> Result<HashMap<String, u64>> {
+        let (mut at, mut ds) = self.lookup(hashes, false).await?;
+        if at.len() < hashes.len() {
+            (at, ds) = self.lookup(hashes, true).await?;
+        }
+        let Some(ds) = ds else {
+            return Ok(HashMap::new());
+        };
+        let (hashes, addrs): (Vec<String>, Vec<u64>) = at.into_iter().unzip();
+        let files = ds
+            .take_blobs_by_addresses(&addrs, BYTES)
+            .await
+            .map_err(Error::storage)?;
+        Ok(hashes
+            .into_iter()
+            .zip(files)
+            .filter_map(|(h, f)| Some((h, f?.size())))
+            .collect())
+    }
+
+    /// The latest version of `blobs.lance` and the bytes of every file under its `data/`:
+    /// the pack files and the sidecar files Lance writes large blobs to, which the manifest
+    /// holds no sizes for. One listing, so files not yet removed by `fg gc` count too; none
+    /// while the version is that of `known`, an earlier answer, which is returned again.
+    pub async fn bytes_on_disk(&self, known: Option<(u64, u64)>) -> Result<Option<(u64, u64)>> {
+        let Some(ds) = self.open(true).await? else {
+            return Ok(None);
+        };
+        if let Some((v, _)) = known
+            && v == ds.version().version
+        {
+            return Ok(known);
+        }
+        let store = ds.object_store(None).await.map_err(Error::storage)?;
+        let bytes = store
+            .inner
+            .list(Some(&ds.data_dir()))
+            .try_fold(0, |n, meta| async move { Ok(n + meta.size) })
+            .await
+            .map_err(Error::storage)?;
+        Ok(Some((ds.version().version, bytes)))
+    }
+
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
     }

@@ -144,7 +144,7 @@ table.fields th:nth-child(1) { width: 34%; } table.fields th:nth-child(2) { widt
 table.fields th:nth-child(n+3) { width: 12%; text-align: right; }
 table.fields td.k { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
 table.fields td.val { font-size: 11.5px; }
-table.sizes th:nth-child(1) { width: 50%; } table.sizes th:nth-child(2) { width: 20%; text-align: right; } table.sizes th:nth-child(3) { width: 30%; }
+table.sizes th:nth-child(1) { width: 40%; } table.sizes th:nth-child(2), table.sizes th:nth-child(3) { width: 18%; text-align: right; } table.sizes th:nth-child(4) { width: 24%; }
 table.sizes tr.mine td { font-weight: 650; }
 table.sizes td.share { position: relative; }
 table.sizes td.share i { position: absolute; left: 8px; top: 9px; bottom: 9px; max-width: calc(100% - 52px); background: var(--computed); opacity: .25; border-radius: 2px; }
@@ -237,7 +237,7 @@ let fleet = { workers: [], nodes: [] };
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
-let sizeEls = {};          // box key → {el, sql, table, column, fmt}: rows and bytes on disk a table or column card shows
+let sizeEls = {};          // box key → {el, table, fmt}: rows and bytes on disk a table or column card shows
 let opEls = {};            // op → [{rate, nums, bar}]
 let view = { x: 24, y: 24, k: 1 };
 let running = false;
@@ -489,7 +489,7 @@ function boxElement(b) {
     const d = el("div", "box column");
     d.title = `${b.table}.${b.column}`;
     d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column), el("span", "csize", ""));
-    sizeEls[b.key] = { el: d.lastChild, sql: `SELECT count(${ident(b.column)}) AS n FROM ${ident(b.table)}`, table: b.table, column: b.column, fmt: (n, by) => ` · ${fmt(n)}` + (by === undefined ? "" : ` · ${bytes(by)}`) };
+    sizeEls[b.key] = { el: d.lastChild, table: b.table, fmt: (t) => t.columns[b.column] === undefined ? "" : ` · ${bytes(t.columns[b.column])}` };
     d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
     return d;
   }
@@ -500,7 +500,7 @@ function boxElement(b) {
   if (b.kind === "table" && !b.counters && !b.title.startsWith("value")) {
     const size = el("div", "size", "\u00a0");
     d.append(size);
-    sizeEls[b.key] = { el: size, sql: `SELECT count(*) AS n FROM ${ident(t.full)}`, table: t.full, fmt: (n, by) => `${fmt(n)} rows` + (by === undefined ? "" : ` · ${bytes(by)}`) };
+    sizeEls[b.key] = { el: size, table: t.full, fmt: (t) => `${fmt(t.rows)} rows · ${bytes(t.bytes)}` };
   }
   for (const op of opsOf(b)) {
     const o = el("div", "op");
@@ -657,17 +657,14 @@ async function draw() {
   loadSizes();
 }
 
-// Rows and bytes on disk of the tables and columns drawn, as committed now. Bytes are null
-// on a cluster; blob bytes are in blobs.lance, not in a table.
+// Rows and bytes on disk of the tables and columns drawn, from Lance metadata (no scan);
+// null on a cluster. Blob bytes are in the popup only: they take a sample.
 async function loadSizes() {
   const tables = [...new Set(Object.values(sizeEls).map((s) => s.table))];
   let disk = null;
-  try { disk = await api("/sizes?tables=" + tables.map(encodeURIComponent).join(",")); } catch { /* sizes unknown */ }
-  await Promise.all(Object.values(sizeEls).map(async (s) => {
-    const t = disk && disk[s.table];
-    const by = !t ? undefined : s.column === undefined ? t.bytes : t.columns[s.column];
-    try { const [r] = await sql(s.sql); s.el.textContent = s.fmt(r.n, by); } catch { /* not readable yet */ }
-  }));
+  try { disk = (await api("/sizes?tables=" + tables.map(encodeURIComponent).join(",")))?.tables; } catch { /* sizes unknown */ }
+  if (!disk) return;
+  for (const s of Object.values(sizeEls)) if (disk[s.table]) s.el.textContent = s.fmt(disk[s.table]);
 }
 
 function bytes(n) {
@@ -999,47 +996,58 @@ async function fillPanel(b, body, seq) {
   for (const d of body.querySelectorAll("details")) if (open.has(d.dataset.k)) d.open = true;
 }
 
-// Rows and bytes on disk of what a box is (a table or view) or writes (a column), and each
-// column's share of its table.
+// Rows and bytes of what a box is (a table or view) or writes (a column): in the table's
+// files, and in blobs.lance for the blobs it references (≈ when estimated from a sample).
 async function storage(p, b) {
   const t = target(b);
   if (!t) return;
-  let disk;
-  try { disk = (await api("/sizes?tables=" + encodeURIComponent(t.table)))?.[t.table]; } catch { return; }
+  let v;
+  try { v = await api("/sizes?blobs=1&tables=" + encodeURIComponent(t.table)); } catch { return; }
+  const disk = v?.tables?.[t.table];
   if (!disk) return;
-  const count = t.column ? `count(${ident(t.column)})` : "count(*)";
-  let rows = null;
-  try { rows = (await sql(`SELECT ${count} AS n, count(*) AS total FROM ${ident(t.table)}`))[0]; } catch { /* not readable */ }
+  const bl = disk.blobs;
+  const blobOf = (c) => (bl && bl.columns[c]) || 0;
+  const approx = bl && bl.sampled < bl.rows ? "≈ " : "";
+  const blobsAll = bl ? Object.values(bl.columns).reduce((a, x) => a + x, 0) : 0;
+  const total = disk.bytes + blobsAll;
   const s = section(p, "Storage", t.column ? `${t.table}.${t.column}` : t.table);
-  const mine = t.column === undefined ? null : disk.columns[t.column];
-  tiles(s, [
-    ...(rows ? [[t.column ? "rows with a value" : "rows", fmt(rows.n)]] : []),
-    ...(mine !== null && mine !== undefined ? [["column on disk", bytes(mine)], ["share of table", disk.bytes ? Math.round(100 * mine / disk.bytes) + "%" : "–"]] : []),
-    ["table on disk", bytes(disk.bytes)],
-    ...(rows && rows.total ? [["per row", bytes(Math.round((mine ?? disk.bytes) / rows.total))]] : []),
-  ]);
-  const cols = Object.entries(disk.columns).sort((a, x) => x[1] - a[1]);
+  const items = [["rows", fmt(disk.rows)]];
+  if (t.column !== undefined && disk.columns[t.column] !== undefined) {
+    const mine = disk.columns[t.column] + blobOf(t.column);
+    items.push(["column", bytes(disk.columns[t.column])]);
+    if (blobOf(t.column)) items.push(["its blobs", approx + bytes(blobOf(t.column))]);
+    items.push(["share of table", total ? Math.round(100 * mine / total) + "%" : "–"]);
+    if (disk.rows) items.push(["per row", approx + bytes(Math.round(mine / disk.rows))]);
+  }
+  items.push(["table files", bytes(disk.bytes)]);
+  if (blobsAll) items.push(["table blobs", approx + bytes(blobsAll)]);
+  if (t.column === undefined && disk.rows) items.push(["per row", approx + bytes(Math.round(total / disk.rows))]);
+  if (v.blobs !== null && v.blobs !== undefined) items.push(["blobs.lance, all tables", bytes(v.blobs)]);
+  tiles(s, items);
+  const cols = Object.entries(disk.columns).map(([c, n]) => [c, n, blobOf(c)]).sort((a, x) => (x[1] + x[2]) - (a[1] + a[2]));
   const tbl = el("table", "fields sizes");
   const head = el("tr");
-  for (const h of ["column", "on disk", "share"]) head.append(el("th", "", h));
+  for (const h of ["column", "in table", "blobs", "share"]) head.append(el("th", "", h));
   tbl.append(head);
-  for (const [c, n] of cols) {
+  for (const [c, n, nb] of cols) {
     const tr = el("tr", c === t.column ? "mine" : "");
-    const share = disk.bytes ? 100 * n / disk.bytes : 0;
+    const share = total ? 100 * (n + nb) / total : 0;
     const bar = el("td", "num share");
     const fill = el("i");
     fill.style.width = share.toFixed(1) + "%";
-    bar.append(fill, el("span", "", share < 1 && n ? "<1%" : Math.round(share) + "%"));
-    tr.append(el("td", "k", c), el("td", "num", bytes(n)), bar);
+    bar.append(fill, el("span", "", share < 1 && n + nb ? "<1%" : Math.round(share) + "%"));
+    tr.append(el("td", "k", c), el("td", "num", bytes(n)), el("td", "num", nb ? approx + bytes(nb) : "–"), bar);
     tbl.append(tr);
   }
   const d = el("details");
   d.dataset.k = "sizes";
   d.append(el("summary", "", `Bytes per column · ${cols.length}`), tbl);
   s.append(d);
-  const note = el("div", "hint", "excludes blobs (blobs.lance)");
-  note.style.marginTop = "8px";
-  s.append(note);
+  if (approx) {
+    const note = el("div", "hint", `blobs ≈ from ${fmt(bl.sampled)} of ${fmt(bl.rows)} rows`);
+    note.style.marginTop = "8px";
+    s.append(note);
+  }
 }
 
 async function opStats(p, op) {
