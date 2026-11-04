@@ -18,16 +18,14 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 ## What the page shows
 
 - **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
-  dependency, every long one included. The page lays them out itself, left to right,
-  connected parts one below the other:
-  - a card goes one layer right of its furthest input; a card with no inputs sits just
-    before its nearest output;
-  - an edge spanning several layers runs in a lane between the cards of each layer it
-    crosses;
-  - median sweeps order each layer, keeping the order with the fewest crossings;
-  - each card and lane takes the height nearest the centers of its neighbours that the
-    order allows;
-  - a card's edges leave and enter it spread out, in the order of where they go.
+  dependency, every long one included. ELK's layered algorithm (elkjs 0.9.3, vendored in
+  `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
+  right:
+  - Coffman–Graham layering keeps ops that read the same input in one column;
+  - Brandes–Köpf placement centres each card among its neighbours;
+  - edges route orthogonally and merge where they share an end;
+  - machines, and workers when a machine has several, are compound nodes around their
+    cards.
 
   The graph fits the window when it loads; `fit` or `f` fits it again.
 - **A card** shows its kind, its name without the hash suffix, and what the op writes
@@ -51,8 +49,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   - A worker's label: its name, status (and `reason`), live processes, CPU, GPU, memory,
     transport and environment from `fg.workers`. A machine with one worker has one
     outline with both labels.
-  - The cards of one machine, and within it of one worker, sit next to each other in each
-    column, so outlines do not overlap; they refresh every 5 s.
+  - Labels refresh every 5 s; a change of placement lays the graph out again.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
 - **Clicking a card** opens a panel, refreshed every 3 s while the job runs:

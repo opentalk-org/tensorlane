@@ -159,4 +159,7 @@ def test_ui_answers_only_requests_with_its_token_and_host(p, ui):
     assert u.request("GET", "/", token=False)[0] == 403
     status, page = u.request("GET", "/?t=" + u.token, token=False)
     assert status == 200 and b"<title>Fieldgraph</title>" in page
+    status, script = u.request("GET", "/elk.js", token=False)
+    assert status == 200 and b"ELK" in script
+    assert u.request("GET", "/elk.js", token=False, host="evil.example:80")[0] == 403
     assert u.request("GET", "/nothing")[0] == 404

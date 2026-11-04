@@ -36,8 +36,8 @@ main.drag { cursor: grabbing; }
 #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 #edges path { fill: none; stroke: var(--line); stroke-width: 1.5; }
 #edges text { fill: var(--muted); font-size: 11px; }
-#edges path.machine { fill: color-mix(in srgb, var(--muted) 4%, transparent); stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 8 5; }
-#edges path.worker { fill: none; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.2; stroke-dasharray: 4 4; }
+#edges rect.machine { fill: color-mix(in srgb, var(--muted) 4%, transparent); stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 8 5; }
+#edges rect.worker { fill: none; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.2; stroke-dasharray: 4 4; }
 #edges text.machine-label { fill: var(--ink); font-size: 12px; }
 #edges text.worker-label { fill: var(--accent); font-size: 11px; }
 .box { position: absolute; width: 220px; background: var(--box); border: 1px solid var(--box-line);
@@ -125,6 +125,7 @@ summary.err { color: var(--failed); font-size: 12px; }
 <div id="stage"><main id="main"><div id="world"><svg id="edges"></svg></div></main></div>
 <aside id="panel"></aside>
 </div>
+<script src="elk.js"></script>
 <script>
 "use strict";
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
@@ -133,9 +134,7 @@ const JOBS_MS = 5000;
 const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
 const MAX_DOTS_S = 12;      // above this many rows/s on an edge, one dot stands for several rows
-const BOX_W = 220, GAP_X = 110, GAP_Y = 22, PART_GAP = 50;
-// Room around the dashed outlines of machines and workers: padding, label line, gaps between them.
-const WORKER_PAD = 12, MACHINE_PAD = 26, LABEL_H = 16, WORKER_GAP = 2 * WORKER_PAD + LABEL_H + 8, MACHINE_GAP = 2 * MACHINE_PAD + 2 * LABEL_H + WORKER_PAD + 8, MARGIN = MACHINE_PAD + 2 * LABEL_H + WORKER_PAD + 8;
+const BOX_W = 220;
 const NS = "http://www.w3.org/2000/svg";
 
 const $ = (id) => document.getElementById(id);
@@ -180,7 +179,6 @@ let unit = 1;              // rows per dot
 let moved = {};            // op → when its counters last changed (ms)
 let placement = {};        // op box key → {host, worker}: where its calls ran, else its worker's host
 let fleet = { workers: [], nodes: [] };
-let boxPos = {};           // box key → {x, y, h}, as drawn
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
@@ -430,158 +428,74 @@ function boxElement(b) {
 }
 
 // ── layout ──────────────────────────────────────────────────────────────────
-// A layered layout, left to right, per connected part:
-// 1. Cycles are broken by reversing the edges a depth-first search finds closing them.
-// 2. A box goes one layer right of its furthest input; a box with no inputs moves right
-//    to just before its nearest output.
-// 3. An edge spanning several layers gets a waypoint in each layer between, so it runs in
-//    a lane between the boxes instead of across them.
-// 4. Median sweeps order each layer to cut crossings; the order with fewest is kept.
-// 5. Each box and waypoint takes the y nearest the centers of its neighbours that the
-//    order allows (isotonic regression), sweeping right, left and both.
-function layoutPart(keys, links, size, group) {
-  const idx = new Map(keys.map((k, i) => [k, i]));
-  const out = keys.map(() => []);
-  for (const [a, b] of links) if (a !== b) out[idx.get(a)].push(idx.get(b));
-  // 1. back edges
-  const state = keys.map(() => 0), back = new Set();
-  const dfs = (v) => {
-    state[v] = 1;
-    for (const w of out[v]) {
-      if (state[w] === 1) back.add(v + ">" + w);
-      else if (state[w] === 0) dfs(w);
-    }
-    state[v] = 2;
-  };
-  keys.forEach((_, v) => { if (!state[v]) dfs(v); });
-  const dag = [];
-  for (const [a, b] of links) {
-    const u = idx.get(a), v = idx.get(b);
-    if (u === v) continue;
-    dag.push(back.has(u + ">" + v) ? { u: v, v: u, rev: true, key: a + "\u0000" + b } : { u, v, rev: false, key: a + "\u0000" + b });
+// ELK's layered algorithm (vendor/elkjs) places the cards left to right: Coffman–Graham
+// layers keep sibling ops in one column, Brandes–Köpf places each card balanced among its
+// neighbours, and edges route orthogonally, merged where they share an end. Machines, and
+// workers when a machine has several, are compound nodes around their cards.
+const ELK_OPTIONS = {
+  "elk.algorithm": "layered",
+  "elk.direction": "RIGHT",
+  "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+  "elk.edgeRouting": "ORTHOGONAL",
+  "elk.layered.layering.strategy": "COFFMAN_GRAHAM",
+  "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
+  "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
+  "elk.layered.mergeEdges": "true",
+  "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
+  "elk.layered.spacing.nodeNodeBetweenLayers": "56",
+  "elk.spacing.nodeNode": "18",
+  "elk.spacing.componentComponent": "50",
+};
+const LABEL_H = 16;
+const elk = new ELK();
+let groupBoxes = [];       // [{kind, host, worker, x, y, w, h}] as drawn
+let drawSeq = 0;
+
+function elkGraph() {
+  const card = (b) => ({ id: b.key, width: BOX_W, height: boxEls[b.key].offsetHeight });
+  const pad = (lines) => ({ "elk.padding": `[top=${14 + lines * LABEL_H},left=16,bottom=16,right=16]`, ...ELK_OPTIONS });
+  const roots = [], machines = new Map();
+  for (const b of graph.boxes) {
+    const p = placement[b.key];
+    if (!p) { roots.push(card(b)); continue; }
+    if (!machines.has(p.host)) machines.set(p.host, { cards: [], workers: new Map() });
+    const m = machines.get(p.host);
+    if (!p.worker) { m.cards.push(card(b)); continue; }
+    if (!m.workers.has(p.worker)) m.workers.set(p.worker, []);
+    m.workers.get(p.worker).push(card(b));
   }
-  // 2. layers
-  const preds = keys.map(() => []), succs = keys.map(() => []);
-  for (const e of dag) { preds[e.v].push(e.u); succs[e.u].push(e.v); }
-  const layer = keys.map(() => -1);
-  const lay = (v) => layer[v] >= 0 ? layer[v] : (layer[v] = preds[v].length ? 1 + Math.max(...preds[v].map(lay)) : 0);
-  keys.forEach((_, v) => lay(v));
-  keys.forEach((_, v) => { if (!preds[v].length && succs[v].length) layer[v] = Math.min(...succs[v].map((w) => layer[w])) - 1; });
-  // 3. waypoints: node ids ≥ keys.length are waypoints
-  const nodes = keys.map((k, v) => ({ key: k, layer: layer[v], h: size(k), dummy: false }));
-  const adjUp = keys.map(() => []), adjDown = keys.map(() => []);
-  const chains = [];
-  for (const e of dag) {
-    const chain = [e.u];
-    for (let l = layer[e.u] + 1; l < layer[e.v]; l++) {
-      nodes.push({ layer: l, h: 2, dummy: true }); adjUp.push([]); adjDown.push([]);
-      chain.push(nodes.length - 1);
+  for (const [host, m] of machines) {
+    const one = m.workers.size === 1;
+    const children = [...m.cards];
+    for (const [worker, cards] of m.workers) {
+      if (one) children.push(...cards);
+      else children.push({ id: `w\u0000${host}\u0000${worker}`, layoutOptions: pad(1), children: cards });
     }
-    chain.push(e.v);
-    for (let i = 0; i + 1 < chain.length; i++) { adjDown[chain[i]].push(chain[i + 1]); adjUp[chain[i + 1]].push(chain[i]); }
-    chains.push({ ...e, chain });
+    roots.push({ id: `m\u0000${host}`, layoutOptions: pad(one ? 2 : 1), children });
   }
-  const depth = Math.max(...nodes.map((n) => n.layer)) + 1;
-  let order = Array.from({ length: depth }, () => []);
-  // Initial order: depth-first from the boxes in definition order, so related boxes start together.
-  const seen = new Set();
-  const visit = (v) => { if (seen.has(v)) return; seen.add(v); order[nodes[v].layer].push(v); for (const w of adjDown[v]) visit(w); };
-  keys.forEach((_, v) => { if (!adjUp[v].length) visit(v); });
-  nodes.forEach((_, v) => visit(v));
-  // 4. crossings
-  const crossings = (ord) => {
-    let c = 0;
-    for (let l = 0; l + 1 < ord.length; l++) {
-      const at = new Map(ord[l + 1].map((v, i) => [v, i]));
-      const segs = [];
-      ord[l].forEach((v, i) => { for (const w of adjDown[v]) segs.push([i, at.get(w)]); });
-      for (let i = 0; i < segs.length; i++) for (let j = i + 1; j < segs.length; j++)
-        if ((segs[i][0] - segs[j][0]) * (segs[i][1] - segs[j][1]) < 0) c++;
-    }
-    return c;
-  };
-  const median = (xs) => { xs.sort((a, b) => a - b); const m = xs.length >> 1; return xs.length % 2 ? xs[m] : (xs[m - 1] + xs[m]) / 2; };
-  let best = order.map((l) => l.slice()), bestC = crossings(order);
-  for (let it = 0; it < 24 && bestC > 0; it++) {
-    const down = it % 2 === 0;
-    const ls = down ? [...Array(depth).keys()].slice(1) : [...Array(depth).keys()].reverse().slice(1);
-    for (const l of ls) {
-      const ref = order[down ? l - 1 : l + 1];
-      const at = new Map(ref.map((v, i) => [v, i]));
-      const val = new Map(order[l].map((v, i) => {
-        const ns = (down ? adjUp[v] : adjDown[v]).map((w) => at.get(w)).filter((x) => x !== undefined);
-        return [v, ns.length ? median(ns) : i];
-      }));
-      order[l] = order[l].slice().sort((a, b) => val.get(a) - val.get(b));
-    }
-    const c = crossings(order);
-    if (c < bestC) { bestC = c; best = order.map((l) => l.slice()); }
-  }
-  order = best;
-  // 4b. Boxes of one machine, and within it of one worker, sit next to each other in every
-  // layer, machines and workers in the order of their boxes' mean place.
-  const g = (v) => (nodes[v].dummy ? null : group(nodes[v].key));
-  const meanOf = (f) => {
-    const sum = {}, n = {};
-    order.forEach((l) => l.forEach((v, i) => { const k = g(v) && f(g(v)); if (k) { sum[k] = (sum[k] || 0) + i / l.length; n[k] = (n[k] || 0) + 1; } }));
-    return (k) => sum[k] / n[k];
-  };
-  const hostAt = meanOf((x) => x.host), workerAt = meanOf((x) => x.host + "\u0000" + x.worker);
-  order = order.map((l) => {
-    const slots = [], members = [];
-    l.forEach((v, i) => { if (g(v)) { slots.push(i); members.push([v, i]); } });
-    members.sort(([a, i], [b, j]) => hostAt(g(a).host) - hostAt(g(b).host) || g(a).host.localeCompare(g(b).host)
-      || workerAt(g(a).host + "\u0000" + g(a).worker) - workerAt(g(b).host + "\u0000" + g(b).worker) || i - j);
-    const out = l.slice();
-    slots.forEach((s, k) => { out[s] = members[k][0]; });
-    return out;
-  });
-  // 5. y
-  const apart = (a, b) => {
-    if (nodes[a].dummy || nodes[b].dummy) return 0;
-    const x = g(a), z = g(b);
-    if (!x && !z) return 0;
-    if (!x || !z || x.host !== z.host) return MACHINE_GAP;
-    return x.worker !== z.worker ? WORKER_GAP : 0;
-  };
-  const gap = (a, b) => apart(a, b) + (nodes[a].dummy && nodes[b].dummy ? 10 : nodes[a].dummy || nodes[b].dummy ? 16 : GAP_Y);
-  const y = new Array(nodes.length).fill(0);
-  for (const l of order) { let t = 0; for (let i = 0; i < l.length; i++) { if (i) t += gap(l[i - 1], l[i]); y[l[i]] = t; t += nodes[l[i]].h; } }
-  const mid = (v) => y[v] + nodes[v].h / 2;
-  const place = (l, want) => {
-    // minimise Σ(center − want)² keeping order and gaps: pool adjacent violators on offsets
-    const off = []; let t = 0;
-    l.forEach((v, i) => { if (i) t += gap(l[i - 1], v); off.push(t + nodes[v].h / 2); t += nodes[v].h; });
-    const blocks = [];
-    l.forEach((v, i) => {
-      blocks.push({ s: want[i] - off[i], n: 1, from: i });
-      while (blocks.length > 1 && blocks[blocks.length - 2].s / blocks[blocks.length - 2].n > blocks[blocks.length - 1].s / blocks[blocks.length - 1].n) {
-        const b = blocks.pop(); blocks[blocks.length - 1].s += b.s; blocks[blocks.length - 1].n += b.n;
-      }
-    });
-    for (const b of blocks) for (let i = b.from; i < b.from + b.n; i++) y[l[i]] = b.s / b.n + off[i] - nodes[l[i]].h / 2;
-  };
-  const sweep = (ls, nbrs) => {
-    for (const l of ls) {
-      const want = order[l].map((v) => { const ns = nbrs(v); return ns.length ? ns.reduce((s, w) => s + mid(w), 0) / ns.length : mid(v); });
-      place(order[l], want);
-    }
-  };
-  const right = [...Array(depth).keys()], left = right.slice().reverse();
-  for (let it = 0; it < 8; it++) {
-    sweep(right, (v) => adjUp[v]);
-    sweep(left, (v) => adjDown[v]);
-  }
-  sweep(right, (v) => [...adjUp[v], ...adjDown[v]]);
-  const top = Math.min(...y);
   return {
-    pos: Object.fromEntries(keys.map((k, v) => [k, { layer: layer[v], y: y[v] - top, h: nodes[v].h }])),
-    chains: chains.map((c) => ({ key: c.key, rev: c.rev, ys: c.chain.slice(1, -1).map((v) => ({ layer: nodes[v].layer, y: y[v] - top + 1 })) })),
-    height: Math.max(...nodes.map((n, v) => y[v] - top + n.h)),
+    id: "root",
+    layoutOptions: ELK_OPTIONS,
+    children: roots,
+    edges: graph.edges.filter((f) => boxEls[f.from] && boxEls[f.to]).map((f, i) => ({ id: "e" + i, sources: [f.from], targets: [f.to], f })),
   };
 }
 
-function draw() {
+// An orthogonal polyline with rounded corners.
+function rounded(pts) {
+  let d = `M${pts[0].x},${pts[0].y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a = pts[i - 1], b = pts[i], c = pts[i + 1];
+    const r = Math.min(8, Math.hypot(b.x - a.x, b.y - a.y) / 2, Math.hypot(c.x - b.x, c.y - b.y) / 2);
+    const ux = Math.sign(b.x - a.x), uy = Math.sign(b.y - a.y), vx = Math.sign(c.x - b.x), vy = Math.sign(c.y - b.y);
+    d += ` L${b.x - ux * r},${b.y - uy * r} Q${b.x},${b.y} ${b.x + vx * r},${b.y + vy * r}`;
+  }
+  const z = pts[pts.length - 1];
+  return d + ` L${z.x},${z.y}`;
+}
+
+async function draw() {
+  const seq = ++drawSeq;
   const world = $("world");
   for (const b of Object.values(boxEls)) b.remove();
   boxEls = {}; opEls = {}; edges = [];
@@ -592,63 +506,33 @@ function draw() {
     world.append(d);
     boxEls[b.key] = d;
   }
-  const pos = {}, routes = {};
-  let top = MARGIN, width = 0;
-  // Connected parts, one below the other, in the order of their first box.
-  const root = Object.fromEntries(graph.boxes.map((b) => [b.key, b.key]));
-  const find = (k) => (root[k] === k ? k : (root[k] = find(root[k])));
-  for (const f of graph.edges) if (root[f.from] && root[f.to]) root[find(f.from)] = find(f.to);
-  const parts = new Map();
-  for (const b of graph.boxes) { const r = find(b.key); if (!parts.has(r)) parts.set(r, []); parts.get(r).push(b.key); }
-  for (const keys of parts.values()) {
-    const inPart = new Set(keys);
-    const links = graph.edges.filter((f) => inPart.has(f.from) && inPart.has(f.to)).map((f) => [f.from, f.to]);
-    const r = layoutPart(keys, links, (k) => boxEls[k].offsetHeight, (k) => placement[k] || null);
-    const xOf = (l) => MARGIN + l * (BOX_W + GAP_X);
-    for (const [k, p] of Object.entries(r.pos)) {
-      pos[k] = { x: xOf(p.layer), y: top + p.y, h: p.h };
-      Object.assign(boxEls[k].style, { left: pos[k].x + "px", top: pos[k].y + "px" });
-      width = Math.max(width, pos[k].x + BOX_W);
+  const g = elkGraph();
+  let r;
+  try { r = await elk.layout(g); } catch (e) { showError(e); return; }
+  if (seq !== drawSeq) return;
+  const abs = { root: { x: 0, y: 0 } };
+  groupBoxes = [];
+  const walk = (n, ox, oy) => {
+    const x = ox + n.x, y = oy + n.y;
+    abs[n.id] = { x, y };
+    if (n.children) {
+      const [kind, host, worker] = n.id.split("\u0000");
+      groupBoxes.push({ kind, host, worker, x, y, w: n.width, h: n.height });
+      for (const c of n.children) walk(c, x, y);
+      return;
     }
-    for (const c of r.chains) routes[c.key] = { rev: c.rev, via: c.ys.map((w) => ({ x: xOf(w.layer), y: top + w.y })) };
-    top += r.height + PART_GAP;
-  }
-  svg.setAttribute("width", width + MARGIN);
-  svg.setAttribute("height", Math.max(0, top - PART_GAP + MARGIN));
-  boxPos = pos;
-  // Ports: a box's edges leave its right side and enter its left side spread out, in the
-  // order of where they go, so they do not cross at the box.
-  const firstY = (f) => { const r = routes[f.from + "\u0000" + f.to]; const v = r && (r.rev ? r.via.slice().reverse() : r.via); return v && v.length ? v[0].y : pos[f.to].y + pos[f.to].h / 2; };
-  const lastY = (f) => { const r = routes[f.from + "\u0000" + f.to]; const v = r && (r.rev ? r.via.slice().reverse() : r.via); return v && v.length ? v[v.length - 1].y : pos[f.from].y + pos[f.from].h / 2; };
-  const ports = {};
-  const spread = (key, list, side) => {
-    const p = pos[key];
-    list.forEach((f, i) => { ports[side + f.from + "\u0000" + f.to] = p.y + p.h * (0.5 + (i - (list.length - 1) / 2) * Math.min(0.12, 0.7 / Math.max(1, list.length))); });
+    Object.assign(boxEls[n.id].style, { left: x + "px", top: y + "px" });
   };
-  const valid = graph.edges.filter((f) => pos[f.from] && pos[f.to]);
-  for (const b of graph.boxes) {
-    if (!pos[b.key]) continue;
-    spread(b.key, valid.filter((f) => f.from === b.key).sort((a, c) => firstY(a) - firstY(c)), "o");
-    spread(b.key, valid.filter((f) => f.to === b.key).sort((a, c) => lastY(a) - lastY(c)), "i");
-  }
-  const curve = (x1, y1, x2, y2) => { const mx = (x1 + x2) / 2; return ` C${mx},${y1} ${mx},${y2} ${x2},${y2}`; };
+  for (const c of r.children) walk(c, 0, 0);
+  svg.setAttribute("width", r.width);
+  svg.setAttribute("height", r.height);
   const counters = Object.fromEntries(graph.boxes.map((b) => [b.key, b.counters]));
-  for (const f of valid) {
-    const a = pos[f.from], b = pos[f.to];
-    const r = routes[f.from + "\u0000" + f.to] || { rev: false, via: [] };
-    const y1 = ports["o" + f.from + "\u0000" + f.to], y2 = ports["i" + f.from + "\u0000" + f.to];
-    let d;
-    if (!r.rev) {
-      // Through each waypoint's lane: straight across the layer, curved between layers.
-      d = `M${a.x + BOX_W},${y1}`;
-      let x = a.x + BOX_W, yy = y1;
-      for (const w of r.via) { d += curve(x, yy, w.x, w.y) + ` L${w.x + BOX_W},${w.y}`; x = w.x + BOX_W; yy = w.y; }
-      d += curve(x, yy, b.x, y2);
-    } else {
-      // A loop: out of the right side, back along its lane, into the left side.
-      const low = Math.max(a.y + a.h, b.y + b.h) + 30;
-      d = `M${a.x + BOX_W},${y1} C${a.x + BOX_W + 60},${y1} ${a.x + BOX_W + 60},${low} ${a.x + BOX_W},${low} L${b.x},${low} C${b.x - 60},${low} ${b.x - 60},${y2} ${b.x},${y2}`;
-    }
+  const byId = Object.fromEntries(g.edges.map((e) => [e.id, e.f]));
+  for (const e of r.edges) {
+    const f = byId[e.id];
+    const o = abs[e.container || "root"] || abs.root;
+    const d = (e.sections || []).map((s) => rounded([s.startPoint, ...(s.bendPoints || []), s.endPoint].map((p) => ({ x: p.x + o.x, y: p.y + o.y })))).join(" ");
+    if (!d) continue;
     const path = document.createElementNS(NS, "path");
     path.setAttribute("d", d);
     path.setAttribute("marker-end", "url(#arrow)");
@@ -657,19 +541,18 @@ function draw() {
     if (label) {
       const t = document.createElementNS(NS, "text");
       const m = path.getPointAtLength(path.getTotalLength() / 2);
-      t.setAttribute("x", m.x); t.setAttribute("y", m.y - 6);
-      t.setAttribute("text-anchor", "middle");
+      t.setAttribute("x", m.x + 4); t.setAttribute("y", m.y - 6);
       t.textContent = label.length > 48 ? label.slice(0, 47) + "…" : label;
       const title = document.createElementNS(NS, "title");
       title.textContent = label;
       t.append(title);
       svg.append(t);
     }
-    const g = document.createElementNS(NS, "g");
-    svg.append(g);
+    const gr = document.createElementNS(NS, "g");
+    svg.append(gr);
     // Rows into an op or view move at its rate; rows out of an op, at the op's.
     const op = counters[f.to] || counters[f.from];
-    edges.push({ path, g, op, len: path.getTotalLength(), spawn: 0, carry: 0, queue: [], left: [0, 0, 0], dots: [] });
+    edges.push({ path, g: gr, op, len: path.getTotalLength(), spawn: 0, carry: 0, queue: [], left: [0, 0, 0], dots: [] });
   }
   const defs = document.createElementNS(NS, "defs");
   defs.innerHTML = '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker>';
@@ -680,40 +563,6 @@ function draw() {
 }
 
 // ── machines and workers ────────────────────────────────────────────────────
-// A dashed outline that follows a set of boxes column by column: in each column it spans
-// from their top to their bottom, and steps between columns halfway across the gap.
-function outline(rects, pad, labelH) {
-  const cols = new Map();
-  for (const r of rects) {
-    const c = cols.get(r.x) || { x: r.x, top: Infinity, bot: -Infinity };
-    c.top = Math.min(c.top, r.y); c.bot = Math.max(c.bot, r.y + r.h);
-    cols.set(r.x, c);
-  }
-  const xs = [...cols.values()].sort((a, b) => a.x - b.x);
-  // A column between two of the set's columns with none of its boxes is bridged at the
-  // height both neighbours span, so the outline stays one piece.
-  const run = [];
-  for (const c of xs) {
-    const prev = run[run.length - 1];
-    for (let x = prev ? prev.x + BOX_W + GAP_X : c.x; x < c.x - 1; x += BOX_W + GAP_X) {
-      run.push({ x, top: Math.min(prev.top, c.top), bot: Math.max(prev.bot, c.bot) });
-    }
-    run.push(c);
-  }
-  return [run].map((run) => {
-    const t = run.map((c) => c.top - pad - labelH), b = run.map((c) => c.bot + pad);
-    const L = run.map((c) => c.x - pad), R = run.map((c) => c.x + BOX_W + pad);
-    let d = `M${L[0]},${t[0]}`;
-    for (let i = 0; i + 1 < run.length; i++) { const m = (R[i] + L[i + 1]) / 2; d += ` L${m},${t[i]} L${m},${t[i + 1]}`; }
-    const n = run.length - 1;
-    d += ` L${R[n]},${t[n]} L${R[n]},${b[n]}`;
-    for (let i = n; i > 0; i--) { const m = (R[i - 1] + L[i]) / 2; d += ` L${m},${b[i]} L${m},${b[i - 1]}`; }
-    d += ` L${L[0]},${b[0]} Z`;
-    const hi = t.indexOf(Math.min(...t));
-    return { d, x: L[hi], y: t[hi] };
-  });
-}
-
 const gb = (m) => (m === null || m === undefined || m === "" ? null : /[a-z]/i.test(String(m)) ? String(m) : fmt(Number(m) / 2 ** 30) + " GB");
 
 function machineLabel(host) {
@@ -735,49 +584,35 @@ function workerLabel(host, name) {
   return [`worker ${name}`, `● ${status} · ${specs.join(" · ")}${reason}`, color];
 }
 
+// The dashed outlines and their labels; redrawn when fg.workers and fg.nodes refresh.
 function drawGroups() {
   const svg = $("edges");
   svg.querySelectorAll(".group").forEach((e) => e.remove());
-  const byHost = {}, byWorker = {};
-  for (const [k, p] of Object.entries(placement)) {
-    const r = boxPos[k];
-    if (!r) continue;
-    (byHost[p.host] = byHost[p.host] || []).push(r);
-    if (!p.worker) continue;
-    const w = p.host + "\u0000" + p.worker;
-    (byWorker[w] = byWorker[w] || { host: p.host, name: p.worker, rects: [] }).rects.push(r);
-  }
   const layer = document.createElementNS(NS, "g");
   layer.setAttribute("class", "group");
-  const add = (segs, cls, labels) => {
-    segs.forEach((s, i) => {
-      const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", s.d);
-      path.setAttribute("class", cls);
-      layer.append(path);
-      if (i) return;
-      labels.forEach(([kind, title, detail, color], j) => {
-        const t = document.createElementNS(NS, "text");
-        t.setAttribute("x", s.x + 10); t.setAttribute("y", s.y + 13 + j * LABEL_H);
-        t.setAttribute("class", kind + "-label");
-        const a = document.createElementNS(NS, "tspan");
-        a.setAttribute("font-weight", "600");
-        a.textContent = title;
-        const b = document.createElementNS(NS, "tspan");
-        b.textContent = "  " + detail;
-        if (color) b.style.fill = `var(${color})`;
-        t.append(a, b);
-        layer.append(t);
-      });
+  for (const gbx of groupBoxes) {
+    const rect = document.createElementNS(NS, "rect");
+    for (const [k, v] of Object.entries({ x: gbx.x, y: gbx.y, width: gbx.w, height: gbx.h, rx: 10 })) rect.setAttribute(k, v);
+    rect.setAttribute("class", gbx.kind === "m" ? "machine" : "worker");
+    layer.append(rect);
+    const labels = gbx.kind === "m" ? [["machine", ...machineLabel(gbx.host)]] : [["worker", ...workerLabel(gbx.host, gbx.worker)]];
+    if (gbx.kind === "m") {
+      const ws = [...new Set(Object.values(placement).filter((p) => p.host === gbx.host && p.worker).map((p) => p.worker))];
+      if (ws.length === 1) labels.push(["worker", ...workerLabel(gbx.host, ws[0])]);
+    }
+    labels.forEach(([kind, title, detail, color], j) => {
+      const t = document.createElementNS(NS, "text");
+      t.setAttribute("x", gbx.x + 12); t.setAttribute("y", gbx.y + 16 + j * LABEL_H);
+      t.setAttribute("class", kind + "-label");
+      const a = document.createElementNS(NS, "tspan");
+      a.setAttribute("font-weight", "600");
+      a.textContent = title;
+      const b = document.createElementNS(NS, "tspan");
+      b.textContent = "  " + detail;
+      if (color) b.style.fill = `var(${color})`;
+      t.append(a, b);
+      layer.append(t);
     });
-  };
-  // A machine with one worker gets one outline carrying both labels.
-  for (const [host, rects] of Object.entries(byHost)) {
-    const ws = Object.values(byWorker).filter((w) => w.host === host);
-    const labels = [["machine", ...machineLabel(host)]];
-    if (ws.length === 1) labels.push(["worker", ...workerLabel(host, ws[0].name)]);
-    add(outline(rects, MACHINE_PAD, LABEL_H + WORKER_PAD + LABEL_H), "machine", labels);
-    if (ws.length > 1) for (const w of ws) add(outline(w.rects, WORKER_PAD, LABEL_H), "worker", [["worker", ...workerLabel(host, w.name)]]);
   }
   svg.prepend(layer);
 }

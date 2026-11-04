@@ -16,6 +16,8 @@ use tokio::sync::Semaphore;
 use crate::Backend;
 
 const PAGE: &str = include_str!("page.html");
+/// elkjs 0.9.3 (EPL-2.0, `vendor/elkjs/LICENSE.md`), the layout the page runs.
+const ELK: &str = include_str!("../vendor/elkjs/elk.bundled.js");
 const MAX_HEAD: usize = 16 << 10;
 const MAX_BODY: usize = 64 << 10;
 /// Rows a `/sql` answer carries at most; the page's queries ask for fewer.
@@ -103,7 +105,7 @@ async fn connection(
     let head = format!(
         "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; \
-         script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'\r\n\
+         script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'\r\n\
          Connection: close\r\n\r\n",
         r.status,
         r.kind,
@@ -220,6 +222,13 @@ fn decode(s: &str) -> String {
 async fn respond(req: &Request, backend: &dyn Backend, token: &str, hosts: &[String]) -> Response {
     if !req.host.as_ref().is_some_and(|h| hosts.contains(h)) {
         return Response::error("403 Forbidden", "unknown Host");
+    }
+    if req.method == "GET" && req.path == "/elk.js" {
+        return Response {
+            status: "200 OK",
+            kind: "text/javascript; charset=utf-8",
+            body: ELK.as_bytes().to_vec(),
+        };
     }
     let page = req.method == "GET" && req.path == "/";
     let given = match page {
