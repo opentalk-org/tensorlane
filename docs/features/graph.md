@@ -97,6 +97,9 @@ square corners (`┌┐└┘`) for tables, round ones (`╭╮╰╯`) for ops.
     column). An input table none of whose computed columns the SQL names has its arrow
     from the table box.
   - An edge closing a feedback loop (§3.10) points up and is labelled `loop`.
+  - An edge spanning more than 2 layers is written, not drawn: its source box gets a line
+    `→ also read by `b``, its target `← also reads t.c` (the column an op writes, else the
+    box's name). `fg.edges` and `fg ui` keep it as an edge.
 - **Edge labels.** Only these edges carry labels: `t.of(T)` (`.of(T)`), a Value argument
   (`value in (param=)`), an `init=` Value (`value in (init param=)`), and a loop. A label
   is never cut: it wraps after a space, `(`, `,`, `.` or `=` to the room left of the
@@ -126,7 +129,7 @@ square corners (`┌┐└┘`) for tables, round ones (`╭╮╰╯`) for ops.
 └──────────────────────┘     └──────────────────────┘
 ```
 
-- **Width.** A box is as wide as its longest line, from 16 to 55 columns. Box text that
+- **Width.** A box is as wide as its longest line, from 16 to 34 columns. Box text that
   is longer wraps like a label. Only table cells are cut with `…`. A row holds the boxes
   of a layer that fit in 120 columns with gutters of 9, so no line passes 120 columns.
 - **Parts.** The boxes and edges of each weakly connected part are drawn on their own.

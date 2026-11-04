@@ -312,34 +312,6 @@ pub fn render(d: &Diagram) -> String {
         .join("\n")
 }
 
-/// Where a box sits in the layout `render` draws: its connected `part`, its `layer` (the
-/// longest path to it) and its `order` within that layer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Placed {
-    pub key: String,
-    pub part: usize,
-    pub layer: usize,
-    pub order: usize,
-}
-
-/// Every box's place, for drawings other than the text one (`fg ui`).
-pub fn place(d: &Diagram) -> Vec<Placed> {
-    let mut out = vec![];
-    for (part, c) in components(d).iter().enumerate() {
-        for (layer, boxes) in rank(c).by_layer.iter().enumerate() {
-            for (order, &v) in boxes.iter().enumerate() {
-                out.push(Placed {
-                    key: c.boxes[v].key.clone(),
-                    part,
-                    layer,
-                    order,
-                });
-            }
-        }
-    }
-    out
-}
-
 /// The weakly connected parts of a diagram, each with its boxes in definition order.
 fn components(d: &Diagram) -> Vec<Diagram> {
     let index: BTreeMap<&str, usize> = d
@@ -435,7 +407,10 @@ fn written_far(d: &Diagram) -> Diagram {
     for &i in &far {
         let (a, b, _) = r.resolved[i];
         reads.entry(b).or_default().push(written_by(&d.boxes[a]));
-        read_by.entry(a).or_default().push(format!("`{}`", name_of(&d.boxes[b])));
+        read_by
+            .entry(a)
+            .or_default()
+            .push(format!("`{}`", name_of(&d.boxes[b])));
     }
     let gone: BTreeSet<(&str, &str)> = far
         .iter()
@@ -448,10 +423,14 @@ fn written_far(d: &Diagram) -> Diagram {
     out.edges
         .retain(|e| !gone.contains(&(e.from.as_str(), e.to.as_str())));
     for (v, names) in read_by {
-        out.boxes[v].notes.push(format!("→ also read by {}", names.join(", ")));
+        out.boxes[v]
+            .notes
+            .push(format!("→ also read by {}", names.join(", ")));
     }
     for (v, names) in reads {
-        out.boxes[v].notes.push(format!("← also reads {}", names.join(", ")));
+        out.boxes[v]
+            .notes
+            .push(format!("← also reads {}", names.join(", ")));
     }
     out
 }
@@ -1491,29 +1470,11 @@ mod tests {
     fn columns_that_do_not_fit_become_a_count() {
         let cols: Vec<String> = (0..30).map(|i| format!("column_{i}")).collect();
         let lines = table_lines(&cols, &[], MAX_BOX - 4);
-        assert!(
-            len(&lines[0]) <= MAX_BOX - 4 && lines[0].ends_with("+25"),
-            "{lines:?}"
-        );
+        assert!(len(&lines[0]) <= MAX_BOX - 4, "{lines:?}");
         let headers: Vec<&str> = lines[0].split(" │ ").collect();
         let (count, shown) = headers.split_last().unwrap();
-        assert_eq!(*count, "+25");
+        assert!(shown.len() >= 2, "{lines:?}");
+        assert_eq!(*count, format!("+{}", cols.len() - shown.len()));
         assert!(shown.iter().all(|h| len(h) >= MIN_COLUMN), "{lines:?}");
-    }
-
-    #[test]
-    fn place_gives_each_box_its_part_layer_and_order() {
-        let d = Diagram {
-            boxes: vec![docs(), b("a", &[]), b("b", &[]), b("lone", &[])],
-            edges: vec![e("docs", "a", &["SQL"]), e("docs", "b", &["SQL"])],
-        };
-        let at = |k: &str| {
-            let p = place(&d).into_iter().find(|p| p.key == k).unwrap();
-            (p.part, p.layer, p.order)
-        };
-        assert_eq!(at("docs"), (0, 0, 0));
-        assert_eq!(at("a"), (0, 1, 0));
-        assert_eq!(at("b"), (0, 1, 1));
-        assert_eq!(at("lone"), (1, 0, 0));
     }
 }
