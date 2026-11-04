@@ -55,20 +55,41 @@ main.drag { cursor: grabbing; }
 .bar { height: 5px; background: var(--track); border-radius: 3px; overflow: hidden; display: flex; margin: 4px 0 2px; }
 #fit { font: inherit; background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 4px; padding: 1px 8px; cursor: pointer; }
 .bar i { display: block; height: 100%; }
-table.sample { margin-top: 6px; border-collapse: collapse; width: 100%; table-layout: fixed;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-table.sample td, table.sample th { border-top: 1px solid var(--track); padding: 1px 4px 1px 0;
-  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
-table.sample th { color: var(--muted); font-weight: 500; }
-aside { position: absolute; right: 0; top: 0; bottom: 0; width: min(440px, 100%); background: var(--panel);
-  border-left: 1px solid var(--line); padding: 12px 16px; overflow: auto; z-index: 3; display: none; }
+aside { position: absolute; right: 0; top: 0; bottom: 0; width: min(520px, 100%); background: var(--panel);
+  border-left: 1px solid var(--line); padding: 12px 16px 24px; overflow: auto; z-index: 3; display: none;
+  box-shadow: -4px 0 16px rgba(0,0,0,.08); }
 aside.open { display: block; }
-aside h2 { font-size: 14px; margin: 0 0 8px; overflow-wrap: anywhere; }
-aside h3 { font-size: 12px; margin: 14px 0 4px; color: var(--muted); font-weight: 600; }
-aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; margin: 0;
-  background: var(--bg); padding: 6px; border-radius: 4px; }
-aside button { float: right; font: inherit; background: none; border: 1px solid var(--line);
-  color: var(--ink); border-radius: 4px; cursor: pointer; }
+aside h2 { font-size: 15px; margin: 2px 0 6px; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+aside h3 { font-size: 11px; margin: 18px 0 6px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
+aside .hint { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; margin: 4px 0;
+  background: var(--bg); padding: 6px 8px; border-radius: 4px; max-height: 360px; overflow: auto; }
+aside pre.logs { max-height: 240px; }
+.phead { display: flex; justify-content: space-between; align-items: center; }
+.phead button { font-size: 18px; line-height: 1; background: none; border: none; color: var(--muted); cursor: pointer; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 6px; }
+.chip { font: inherit; font-size: 12px; background: var(--bg); border: 1px solid var(--line); color: var(--ink);
+  border-radius: 10px; padding: 0 8px; cursor: pointer; }
+.chip:hover { border-color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
+.tile { background: var(--bg); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; }
+.tile b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.tile span { color: var(--muted); font-size: 11px; }
+.row { border-top: 1px solid var(--track); padding: 4px 0; }
+.kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px; font-size: 12px; align-items: baseline; }
+.kv .k { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+.scroll { overflow-x: auto; }
+table.fields { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 12px; font-variant-numeric: tabular-nums; }
+table.fields th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 2px 6px 2px 0; }
+table.fields td { border-top: 1px solid var(--track); padding: 2px 6px 2px 0; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+table.fields td.num { text-align: right; }
+table.fields th:nth-child(1) { width: 32%; } table.fields th:nth-child(2) { width: 20%; }
+table.fields th:nth-child(n+3) { width: 12%; text-align: right; }
+table.fields td { max-width: none; }
+table.fields td.k { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+summary.err { color: var(--failed); font-size: 12px; }
 #error { color: var(--failed); }
 #wrap { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
 #stage { position: absolute; left: 0; right: 0; bottom: 0; top: 0; }
@@ -231,6 +252,7 @@ async function poll() {
   }
   progress = p;
   queueDots(fresh);
+  if (panelBox && running && Date.now() - panelFilled > 3000) { panelFilled = Date.now(); fillPanel(panelBox, $("panel").lastChild, panelSeq); }
   running = p.status === "running" || p.status === "queued";
   if (!running) for (const r of Object.values(rates)) { r.rDone = r.rCached = r.rFailed = 0; }
   update();
@@ -313,19 +335,6 @@ function subtitle(b) {
   const out = b.notes.find((n) => n.startsWith("→ "));
   if (out) return out.replace(/_[0-9a-f]{8,}/g, "");
   return b.columns.length ? b.columns.join(", ") : (b.notes[0] || "");
-}
-
-function sampleTable(b) {
-  const t = el("table", "sample");
-  const head = el("tr");
-  for (const c of b.columns) head.append(el("th", "", c));
-  t.append(head);
-  for (const row of b.rows) {
-    const tr = el("tr");
-    for (const c of row) { const td = el("td", "", c); td.title = c; tr.append(td); }
-    t.append(tr);
-  }
-  return t;
 }
 
 function boxElement(b) {
@@ -481,8 +490,9 @@ function applyView() {
   $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`;
 }
 const main = $("main");
-main.style.top = document.querySelector("header").offsetHeight + "px";
-window.addEventListener("resize", () => { main.style.top = document.querySelector("header").offsetHeight + "px"; });
+const placeBelowHeader = () => { const h = document.querySelector("header").offsetHeight + "px"; main.style.top = h; $("panel").style.top = h; };
+placeBelowHeader();
+window.addEventListener("resize", placeBelowHeader);
 main.addEventListener("wheel", (e) => {
   e.preventDefault();
   const k = Math.min(2.5, Math.max(0.2, view.k * Math.exp(-e.deltaY * 0.0015)));
@@ -508,39 +518,262 @@ window.addEventListener("pointerup", () => { dragging = null; main.classList.rem
 main.addEventListener("click", () => closePanel());
 
 // ── detail panel ────────────────────────────────────────────────────────────
+let panelBox = null;       // the box whose panel is open
+let panelSeq = 0;
+let panelFilled = 0;      // when the open panel last refreshed          // drops a panel fill that a newer one replaced
+
 function closePanel() {
+  panelBox = null;
   $("panel").classList.remove("open");
   for (const b of Object.values(boxEls)) b.classList.remove("sel");
 }
 
-async function openPanel(b) {
-  closePanel();
-  boxEls[b.key].classList.add("sel");
-  const p = $("panel");
-  p.textContent = "";
-  const close = el("button", "", "close");
-  close.addEventListener("click", closePanel);
-  p.append(close, el("h2", "", b.title));
-  for (const n of b.notes) p.append(el("div", "note", n));
-  if (b.columns.length) { p.append(el("h3", "", "first rows")); p.append(sampleTable(b)); }
-  p.classList.add("open");
-  const ops = opsOf(b);
-  if (!ops.length) { p.append(el("h3", "", "No op or view writes this box")); return; }
-  const list = ops.map(quote).join(", ");
-  try {
-    const rows = await sql(`SELECT name, op_key, code_hash, packages, reaches, doc FROM fg.ops WHERE name IN (${list})`);
-    for (const r of rows) {
-      p.append(el("h3", "", `fg.ops: ${r.name}`));
-      p.append(el("pre", "", JSON.stringify(r, null, 2)));
-    }
-    if (!rows.length) p.append(el("h3", "", "No fg.ops row yet: a job has not run it"));
-    if (job) {
-      const errs = await sql(`SELECT op, _id, attempt, error_type, message, time FROM fg.errors WHERE job = ${quote(job)} AND op IN (${list}) ORDER BY time DESC LIMIT 20`);
-      p.append(el("h3", "", errs.length ? `fg.errors (newest ${errs.length})` : "fg.errors: none for this job"));
-      for (const e of errs) p.append(el("pre", "", `${e.time} ${e.op} ${e._id ?? ""} #${e.attempt}\n${e.error_type}: ${e.message}`));
-    }
-  } catch (e) { p.append(el("pre", "", String(e.message || e))); }
+const ident = (s) => '"' + String(s).replace(/"/g, '""') + '"';
+const ms = (a, b) => Date.parse(b) - Date.parse(a);
+const secs = (m) => !isFinite(m) ? "–" : m < 1000 ? `${Math.round(m)} ms` : m < 120000 ? `${(m / 1000).toFixed(1)} s` : `${(m / 60000).toFixed(1)} min`;
+const ago = (t) => secs(Date.now() - Date.parse(t)) + " ago";
+const pct = (xs, p) => xs.length ? xs[Math.min(xs.length - 1, Math.floor(p * xs.length))] : NaN;
+
+// Where an op box writes (`→ t.c`): {table, column}; a table or view box: {table}.
+function target(b) {
+  const out = b.notes.find((n) => n.startsWith("→ "));
+  if (b.kind === "op") {
+    const m = out && /^→ ([^.\s]+)(?:\.(\S+))?$/.exec(out);
+    return m ? { table: m[1], column: m[2] } : null;
+  }
+  return { table: titleParts(b).full };
 }
+
+// A cell as text; JSON strings and structs fold open to their pretty form.
+function cell(v) {
+  let obj = v;
+  if (typeof v === "string" && /^[[{]/.test(v)) { try { obj = JSON.parse(v); } catch { obj = v; } }
+  if (obj === null || typeof obj !== "object") return el("span", "val", String(v));
+  const d = el("details");
+  const flat = JSON.stringify(obj);
+  d.append(el("summary", "val", flat.length > 90 ? flat.slice(0, 89) + "…" : flat), el("pre", "", JSON.stringify(obj, null, 2)));
+  return d;
+}
+
+function section(p, title, extra) {
+  const h = el("h3", "", title);
+  if (extra) h.append(el("span", "hint", " " + extra));
+  p.append(h);
+}
+
+function tiles(p, items) {
+  const g = el("div", "tiles");
+  for (const [k, v, color] of items) {
+    const t = el("div", "tile");
+    const n = el("b", "", v);
+    if (color) n.style.color = `var(${color})`;
+    t.append(n, el("span", "", k));
+    g.append(t);
+  }
+  p.append(g);
+}
+
+function chips(p, label, keys) {
+  if (!keys.length) return;
+  const row = el("div", "chips");
+  row.append(el("span", "hint", label));
+  for (const k of keys) {
+    const b = graph.boxes.find((x) => x.key === k);
+    if (!b) continue;
+    const c = el("button", "chip", titleParts(b).name);
+    c.title = b.title;
+    c.addEventListener("click", () => openPanel(b));
+    row.append(c);
+  }
+  p.append(row);
+}
+
+async function openPanel(b) {
+  const seq = ++panelSeq;
+  closePanel();
+  panelBox = b;
+  boxEls[b.key].classList.add("sel");
+  const t = titleParts(b);
+  const p = $("panel");
+  const head = el("div", "phead");
+  const close = el("button", "", "×");
+  close.title = "close (Esc)";
+  close.addEventListener("click", closePanel);
+  head.append(el("div", "kind", t.kind), close);
+  const h2 = el("h2", "", t.full);
+  const body = el("div");
+  p.textContent = "";
+  p.append(head, h2);
+  for (const n of b.notes) p.append(el("div", "note", n));
+  chips(p, "reads", graph.edges.filter((e) => e.to === b.key).map((e) => e.from));
+  chips(p, "feeds", graph.edges.filter((e) => e.from === b.key).map((e) => e.to));
+  p.append(body);
+  p.classList.add("open");
+  await fillPanel(b, body, seq);
+}
+
+// The live part of the panel; called again at each poll while the job runs.
+async function fillPanel(b, body, seq) {
+  const op = b.counters;
+  const out = el("div");
+  try {
+    if (op && job) await opStats(out, op);
+    await latest(out, b);
+    if (op && job) await errors(out, op);
+    if (op && job) await logs(out, op);
+    if (op) await code(out, op);
+  } catch (e) { out.append(el("pre", "", String(e.message || e))); }
+  if (seq !== panelSeq) return;
+  const open = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.k));
+  body.replaceChildren(...out.childNodes);
+  for (const d of body.querySelectorAll("details")) if (open.has(d.dataset.k)) d.open = true;
+}
+
+async function opStats(p, op) {
+  const c = (progress.ops || {})[op] || { done: 0, cached: 0, failed: 0, rows_in: 0 };
+  const r = rates[op];
+  const finished = c.done + c.cached + c.failed;
+  section(p, "This job");
+  tiles(p, [
+    ["computed", fmt(c.done), "--computed"],
+    ["cached", fmt(c.cached), "--cached"],
+    ["failed", fmt(c.failed), c.failed ? "--failed" : null],
+    ["waiting", fmt(Math.max(0, c.rows_in - finished))],
+    ["rows/s", running && r ? fmt(r.rDone + r.rCached + r.rFailed) : "–"],
+    ["hit rate", finished ? Math.round(100 * c.cached / finished) + "%" : "–"],
+  ]);
+  const calls = await sql(`SELECT worker, attempt, status, started, finished, rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY started DESC LIMIT 500`);
+  if (!calls.length) { p.append(el("div", "note", "No calls yet.")); return; }
+  const took = calls.filter((x) => x.finished).map((x) => ms(x.started, x.finished) / Math.max(1, x.rows_in || 1)).sort((a, b) => a - b);
+  const retries = calls.filter((x) => x.attempt > 1).length;
+  const workers = {};
+  for (const x of calls) workers[x.worker] = (workers[x.worker] || 0) + 1;
+  section(p, "Time per row", `last ${calls.length} calls`);
+  tiles(p, [["p50", secs(pct(took, 0.5))], ["p95", secs(pct(took, 0.95))], ["max", secs(took[took.length - 1])], ["retries", fmt(retries), retries ? "--failed" : null]]);
+  const busy = calls.filter((x) => !x.finished);
+  const last = calls.find((x) => x.finished);
+  p.append(el("div", "note", `${busy.length} running now${last ? ` · last finished ${ago(last.finished)}` : ""}`));
+  for (const [w, n] of Object.entries(workers)) p.append(el("div", "note", `${w} · ${n} calls`));
+}
+
+// A value's scalar leaves by dotted path; JSON strings are parsed first.
+function leaves(v, path = "", out = {}, depth = 0) {
+  if (typeof v === "string" && /^[[{]/.test(v)) { try { v = JSON.parse(v); } catch { /* text */ } }
+  if (v !== null && typeof v === "object" && !Array.isArray(v) && depth < 4) {
+    for (const [k, x] of Object.entries(v)) leaves(x, path ? `${path}.${k}` : k, out, depth + 1);
+  } else out[path || "value"] = v;
+  return out;
+}
+
+const short = (v) => {
+  if (v === null || v === undefined) return "";
+  if (typeof v === "number") return Number.isInteger(v) ? String(v) : Math.abs(v) >= 100 ? v.toFixed(1) : v.toPrecision(3);
+  if (Array.isArray(v)) return `[${v.length} items]`;
+  const t = typeof v === "object" ? JSON.stringify(v) : String(v);
+  return t.length > 40 ? t.slice(0, 39) + "…" : t;
+};
+
+async function latest(p, b) {
+  const t = target(b);
+  if (!t) return;
+  const cols = t.column ? `_id, ${ident(t.column)}` : "*";
+  const where = t.column ? ` WHERE ${ident(t.column)} IS NOT NULL` : "";
+  const from = ident(t.table);
+  let rows, n;
+  try {
+    [rows, [n]] = await Promise.all([
+      sql(`SELECT ${cols} FROM ${from}${where} ORDER BY _pos DESC LIMIT 200`),
+      sql(`SELECT count(*) AS n FROM ${from}${where}`),
+    ]);
+  } catch { return; }
+  if (!rows.length) return;
+  const flat = rows.map((r) => {
+    const o = {};
+    for (const [k, v] of Object.entries(r)) {
+      if (k === "_pos" || k === "_id") continue;
+      for (const [path, x] of Object.entries(leaves(v))) o[t.column ? path : path === "value" ? k : `${k}.${path}`] = x;
+    }
+    return o;
+  });
+  const paths = [...new Set(flat.flatMap(Object.keys))].filter((k) => flat.some((o) => o[k] !== null && o[k] !== undefined));
+  const what = t.column ? `Outputs · ${t.column}` : "Rows";
+  section(p, what, `${fmt(n.n)} rows · fields of the newest ${rows.length}`);
+  const tbl = el("table", "fields");
+  const hr = el("tr");
+  for (const h of ["field", "newest", "mean", "min", "max", "set"]) hr.append(el("th", "", h));
+  tbl.append(hr);
+  for (const k of paths) {
+    const vs = flat.map((o) => o[k]).filter((x) => x !== null && x !== undefined);
+    const nums = vs.filter((x) => typeof x === "number" && isFinite(x));
+    const tr = el("tr");
+    const name = el("td", "k", k); name.title = k;
+    const newest = el("td", "val", short(flat[0][k])); newest.title = String(flat[0][k] ?? "");
+    tr.append(name, newest);
+    if (nums.length === vs.length && nums.length) {
+      const mean = nums.reduce((a, x) => a + x, 0) / nums.length;
+      for (const x of [mean, Math.min(...nums), Math.max(...nums)]) tr.append(el("td", "num", short(x)));
+    } else {
+      const counts = {};
+      for (const x of vs) counts[short(x)] = (counts[short(x)] || 0) + 1;
+      const top = Object.entries(counts).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([v, c]) => `${v} ×${c}`).join(", ");
+      const td = el("td", "val", Object.keys(counts).length === vs.length && vs.length > 3 ? `${vs.length} distinct` : top);
+      td.colSpan = 3; td.title = td.textContent; tr.append(td);
+    }
+    tr.append(el("td", "num", `${vs.length}/${rows.length}`));
+    tbl.append(tr);
+  }
+  const wrap = el("div", "scroll");
+  wrap.append(tbl);
+  p.append(wrap);
+  const raw = el("details");
+  raw.dataset.k = "raw";
+  raw.append(el("summary", "hint", `newest row in full · ${String(rows[0]._id ?? "").slice(0, 16)}`));
+  for (const [k, v] of Object.entries(rows[0])) {
+    if (k === "_pos") continue;
+    const line = el("div", "kv");
+    line.append(el("span", "k", k), cell(v));
+    raw.append(line);
+  }
+  p.append(raw);
+}
+
+async function errors(p, op) {
+  const errs = await sql(`SELECT error_type, message, traceback, _id, attempt, time FROM fg.errors WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY time DESC LIMIT 200`);
+  section(p, "Errors", errs.length ? `${errs.length} in this job` : "none");
+  const groups = {};
+  for (const e of errs) (groups[`${e.error_type}: ${e.message}`] = groups[`${e.error_type}: ${e.message}`] || []).push(e);
+  for (const [msg, es] of Object.entries(groups)) {
+    const d = el("details");
+    d.dataset.k = "err" + msg;
+    d.append(el("summary", "err", `${es.length}× ${msg}`), el("pre", "", `newest ${ago(es[0].time)} · row ${String(es[0]._id ?? "").slice(0, 16)} · attempt ${es[0].attempt}\n\n${es[0].traceback || ""}`));
+    p.append(d);
+  }
+}
+
+async function logs(p, op) {
+  const lines = await sql(`SELECT time, stream, line FROM fg.logs WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY time DESC LIMIT 40`);
+  if (!lines.length) return;
+  section(p, "Logs", `newest ${lines.length}`);
+  p.append(el("pre", "logs", lines.reverse().map((l) => `${l.stream === "stderr" ? "!" : " "} ${l.line}`).join("\n")));
+}
+
+async function code(p, op) {
+  const [o] = await sql(`SELECT op_key, code_hash, packages, reaches, init, args, doc FROM fg.ops WHERE name = ${quote(op)} ORDER BY defined_in_job DESC LIMIT 1`);
+  if (!o) return;
+  if (o.doc) p.append(el("div", "note", o.doc));
+  const d = el("details");
+  d.dataset.k = "code";
+  d.append(el("summary", "", `Code version · ${String(o.op_key).slice(0, 12)}`));
+  for (const k of ["code_hash", "packages", "reaches", "args", "init"]) {
+    if (o[k] === null || o[k] === undefined || o[k] === "" || o[k] === "[]") continue;
+    const line = el("div", "kv");
+    line.append(el("span", "k", k), cell(o[k]));
+    d.append(line);
+  }
+  p.append(d);
+}
+
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") closePanel(); });
 
 // ── loops ───────────────────────────────────────────────────────────────────
 loadJobs();
