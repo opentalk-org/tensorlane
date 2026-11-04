@@ -62,8 +62,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
     links;
   - this job: computed, cached, failed and waiting rows, rows/s and hit rate, or that the
     op did not run in it;
-  - storage: the bytes of the table, view or written column, the blobs it references
-    included, and per column when opened;
+  - storage of the table, view or written column, the blobs it references included: its
+    total bytes, the table's rows and the bytes per row, and per column when opened;
   - calls: time per row (p50, p95, max), running calls, last finish, retries, and the
     calls per worker process (`cache` for calls every row of which was a hit), from
     `fg.calls`;

@@ -989,7 +989,8 @@ async function storage(p, b) {
   const approx = bl && bl.sampled < bl.rows ? "≈ " : "";
   const blobs = (c) => (bl && (c === undefined ? Object.values(bl.columns).reduce((a, x) => a + x, 0) : bl.columns[c])) || 0;
   const size = t.column === undefined ? disk.bytes + blobs() : (disk.columns[t.column] ?? 0) + blobs(t.column);
-  const s = section(p, "Storage", approx + bytes(size));
+  const s = section(p, "Storage");
+  tiles(s, [["total", approx + bytes(size)], ["rows", fmt(disk.rows)], ["per row", disk.rows ? approx + bytes(Math.round(size / disk.rows)) : "–"]]);
   const total = disk.bytes + blobs();
   const cols = Object.keys(disk.columns).map((c) => [c, disk.columns[c] + blobs(c)]).sort((a, x) => x[1] - a[1]);
   const tbl = el("table", "fields sizes");
