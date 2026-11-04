@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const WIDTH: usize = 120;
 /// Widths of a box, borders included: two of the widest fit in a row.
 const MIN_BOX: usize = 16;
-const MAX_BOX: usize = 55;
+const MAX_BOX: usize = 34;
 /// Gutter between two boxes of a row: room for lanes.
 const GUTTER: usize = 9;
 /// Narrowest column of a box's table; columns that do not fit become a `+k` cell.
@@ -295,7 +295,7 @@ pub fn render(d: &Diagram) -> String {
     components(d)
         .iter()
         .map(|c| {
-            let drawing = draw_component(c);
+            let drawing = draw_component(&written_far(c));
             debug_assert_eq!(drawing.crossed, 0, "an edge crosses a box");
             let mut out = format!("From {}:\n\n```text\n{}", drawing.roots, drawing.text);
             if !drawing.legend.is_empty() {
@@ -406,6 +406,65 @@ pub(crate) fn draw_component(d: &Diagram) -> Drawing {
     }
 }
 
+/// Layers an edge may span and still be drawn; a longer one becomes a line in each box.
+const MAX_SPAN: usize = 2;
+
+/// `d` with each edge that spans more than `MAX_SPAN` layers written instead of drawn: the
+/// source box gets `→ also read by <targets>`, the target box `← also reads <sources>`. A
+/// source op is named by the column it writes, since one op may write several tables.
+fn written_far(d: &Diagram) -> Diagram {
+    let r = rank(d);
+    let mut layer = vec![0; d.boxes.len()];
+    for (l, boxes) in r.by_layer.iter().enumerate() {
+        for &v in boxes {
+            layer[v] = l;
+        }
+    }
+    let far: BTreeSet<usize> = r
+        .resolved
+        .iter()
+        .enumerate()
+        .filter(|(i, (a, b, _))| !r.back.contains(i) && layer[*b] > layer[*a] + MAX_SPAN)
+        .map(|(i, _)| i)
+        .collect();
+    if far.is_empty() {
+        return d.clone();
+    }
+    let mut reads: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut read_by: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for &i in &far {
+        let (a, b, _) = r.resolved[i];
+        reads.entry(b).or_default().push(written_by(&d.boxes[a]));
+        read_by.entry(a).or_default().push(format!("`{}`", name_of(&d.boxes[b])));
+    }
+    let gone: BTreeSet<(&str, &str)> = far
+        .iter()
+        .map(|&i| {
+            let (a, b, _) = r.resolved[i];
+            (d.boxes[a].key.as_str(), d.boxes[b].key.as_str())
+        })
+        .collect();
+    let mut out = d.clone();
+    out.edges
+        .retain(|e| !gone.contains(&(e.from.as_str(), e.to.as_str())));
+    for (v, names) in read_by {
+        out.boxes[v].notes.push(format!("→ also read by {}", names.join(", ")));
+    }
+    for (v, names) in reads {
+        out.boxes[v].notes.push(format!("← also reads {}", names.join(", ")));
+    }
+    out
+}
+
+/// What an edge from `b` carries: an op's written column (its `→ table.column` line), else
+/// the box's name.
+fn written_by(b: &NodeBox) -> String {
+    match b.notes.iter().find_map(|n| n.strip_prefix("→ ")) {
+        Some(column) if b.kind == BoxKind::Op => column.to_string(),
+        _ => format!("`{}`", name_of(b)),
+    }
+}
+
 /// The name inside a box title's backticks.
 fn name_of(b: &NodeBox) -> &str {
     b.title.split('`').nth(1).unwrap_or(&b.title)
@@ -426,7 +485,7 @@ fn wrap(text: &str, w: usize) -> Option<Vec<String>> {
     let mut out = vec![];
     let mut line = String::new();
     for p in pieces {
-        if len(line.trim_end()) + len(p.trim_end()) > w && !line.trim().is_empty() {
+        if len(&line) + len(p.trim_end()) > w && !line.trim().is_empty() {
             out.push(line.trim_end().to_string());
             line.clear();
         }

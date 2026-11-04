@@ -17,17 +17,29 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 
 ## What the page shows
 
-- **Boxes and edges** are `fg diagram`'s: a square box per table and view, a round one per
-  op, and an edge per dependency. Boxes sit in the layers and order of the text
-  layout (`fg_graph::place`), layers left to right, connected parts one below the other.
-- **In each op and view box:** rows computed, cached, failed and queued, a bar of the three, and
-  while the job runs, the estimated rows/s and the time to finish the queued rows.
-- **Dots** run along each edge into an op or view, and out of an op, while it finishes rows, coloured by what it finishes: computed, cached (a hit) or failed. Their rate grows with the logarithm of
-  rows/s, so 10 and 10 000 rows/s both stay visible.
+- **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
+  dependency. Cards sit in the layers and order of the text layout (`fg_graph::place`),
+  layers left to right and centred, connected parts one below the other. The graph fits the
+  window when it loads; `fit` or `f` fits it again.
+- **A card** shows its kind, its name without the hash suffix, and what the op writes
+  (`→ table.column`) or the table's columns. With a job, an op or view card adds the rows it
+  finished, a bar of computed, cached and failed, the rows waiting, and while the job runs
+  its rows/s; a card finishing rows has a blue outline.
+- **Dots** are rows. Each row an op or view finished since the last poll (1 s) is a dot on
+  its edges, coloured computed, cached (a hit) or failed, sent out over the next second.
+  Above 12 rows/s on the busiest op, one dot stands for several rows; the status line
+  says how many.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
-- **Clicking a box** shows the `fg.ops` rows of its ops (`op_key`, `code_hash`, `packages`,
-  `reaches`) and the job's newest `fg.errors` for them.
+- **Clicking a card** opens a panel, refreshed every 3 s while the job runs:
+  - the call, shape, worker and output, and the cards it reads and feeds, as links;
+  - the job's counters and hit rate;
+  - time per row (p50, p95, max), retries, running calls and workers, from `fg.calls`;
+  - the fields of the newest 200 values it wrote, JSON strings and structs unfolded, with
+    the newest value, mean, min and max of numbers, the most common other values, and how
+    many rows have each field;
+  - the job's `fg.errors` for it, grouped by message, with the newest traceback;
+  - its newest `fg.logs` lines and its code version from `fg.ops`.
 
 ## Where the numbers come from
 
