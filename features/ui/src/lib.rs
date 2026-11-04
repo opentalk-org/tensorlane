@@ -5,7 +5,7 @@
 
 mod http;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -32,31 +32,10 @@ pub trait Backend: Send + Sync {
     fn progress(&self, job: String) -> BoxFuture<'_, Result<Value>>;
     /// A read-only query, as `fg sql` runs it.
     fn sql(&self, query: String, params: Value) -> BoxFuture<'_, Result<Vec<RecordBatch>>>;
-    /// `{"tables": {table: {"version", "rows", "bytes", "columns": {column: bytes},
-    /// "blobs"}}}` for each of `tables` that has been written, `"blobs"` being
-    /// `fg_tables::BlobBytes` (`{"rows", "sampled", "columns"}`) or null; null where this
-    /// backend cannot read them.
+    /// `Tables::sizes` of `tables`.
     fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>>;
-    /// Everything the project's store holds: `{"tables": {name: sizes + "on_disk"}}` for
-    /// every table and op cache (`cache:<op>`) with a dataset, as `sizes` answers them with
-    /// `"on_disk"` the bytes of all their versions, and `"blobs"` and `"system"`, the bytes
-    /// of `blobs.lance` and the system tables; null where this backend cannot read them.
+    /// `Tables::storage`: everything the project's store holds.
     fn storage(&self) -> BoxFuture<'_, Result<Value>>;
-}
-
-fn cached(
-    cache: &std::sync::Mutex<HashMap<String, (u64, Value)>>,
-    t: &str,
-    version: u64,
-) -> Option<Value> {
-    match cache.lock().unwrap().get(t) {
-        Some((v, value)) if *v == version => Some(value.clone()),
-        _ => None,
-    }
-}
-
-fn by_name(columns: Vec<(String, u64)>) -> Value {
-    Value::Object(columns.into_iter().map(|(c, b)| (c, json!(b))).collect())
 }
 
 fn progress_json(status: &str, error: Option<&str>, ops: &BTreeMap<String, Progress>) -> Value {
@@ -69,8 +48,6 @@ pub struct Local {
     catalog: Catalog,
     tables: Arc<Tables>,
     sql: Arc<SqlEngine>,
-    /// The sizes of each table and of its blobs, kept while its version stays the same.
-    sizes: std::sync::Mutex<HashMap<String, (u64, Value)>>,
 }
 
 impl Local {
@@ -79,7 +56,6 @@ impl Local {
             catalog,
             tables,
             sql,
-            sizes: Default::default(),
         }
     }
 }
@@ -118,55 +94,11 @@ impl Backend for Local {
     }
 
     fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move {
-            let mut out = serde_json::Map::new();
-            for t in tables {
-                let Some(version) = self.tables.latest_version(&t).await? else {
-                    continue;
-                };
-                let v = match cached(&self.sizes, &t, version) {
-                    Some(v) => v,
-                    None => {
-                        let Some(d) = self.tables.disk_bytes(&t).await? else {
-                            continue;
-                        };
-                        let blobs = self.tables.blob_bytes(&t).await?.map(|b| {
-                            json!({"rows": b.rows, "sampled": b.sampled,
-                                "columns": by_name(b.columns)})
-                        });
-                        let v = json!({"version": d.version, "rows": d.rows, "bytes": d.bytes,
-                            "columns": by_name(d.columns), "blobs": blobs});
-                        self.sizes
-                            .lock()
-                            .unwrap()
-                            .insert(t.clone(), (d.version, v.clone()));
-                        v
-                    }
-                };
-                out.insert(t, v);
-            }
-            Ok(json!({"tables": out}))
-        })
+        Box::pin(async move { self.tables.sizes(&tables).await })
     }
 
     fn storage(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async move {
-            let names = self.tables.datasets().await?;
-            let mut v = self.sizes(names.clone()).await?;
-            let on_disk = futures::future::try_join_all(
-                names.iter().map(|n| self.tables.bytes_of_all_versions(n)),
-            )
-            .await?;
-            for (n, bytes) in names.iter().zip(on_disk) {
-                if let Some(t) = v["tables"].get_mut(n) {
-                    t["on_disk"] = json!(bytes);
-                }
-            }
-            let store = self.tables.store();
-            v["blobs"] = json!(store.bytes_under("blobs.lance").await?);
-            v["system"] = json!(store.bytes_under("system").await?);
-            Ok(v)
-        })
+        Box::pin(async move { self.tables.storage().await })
     }
 }
 
@@ -248,11 +180,14 @@ impl Backend for Cluster {
         })
     }
 
-    fn sizes(&self, _tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async { Ok(Value::Null) })
+    fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let peer = self.data().await?;
+            peer.call("sizes", json!({"tables": tables})).await
+        })
     }
 
     fn storage(&self) -> BoxFuture<'_, Result<Value>> {
-        Box::pin(async { Ok(Value::Null) })
+        Box::pin(async move { self.data().await?.call("storage", json!({})).await })
     }
 }

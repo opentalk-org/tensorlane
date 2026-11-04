@@ -137,9 +137,6 @@ def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     assert p.run(t.y, t.blob).wait().status == "succeeded"
     u = ui()
     sizes = u.get("/sizes?tables=t,never_written")
-    if p._cluster:
-        assert sizes is None, "no node runtime call serves sizes"
-        return
     [d] = sizes["tables"].values()
     assert set(sizes["tables"]) == {"t"} and d["rows"] == 300
     assert {"id", "x", "y", "blob"} <= set(d["columns"])
@@ -157,9 +154,6 @@ def test_ui_serves_every_table_and_op_cache_the_store_holds(p, ui):
     assert p.run(t.y).wait().status == "succeeded"
     u = ui()
     st = u.get("/storage")
-    if p._cluster:
-        assert st is None, "no node runtime call serves sizes"
-        return
     datasets = st["tables"]
     assert "t" in datasets and "cache:double" in datasets, list(datasets)
     table = datasets["t"]

@@ -110,6 +110,8 @@ pub struct Tables {
     pub(crate) index_columns: Mutex<HashMap<String, Vec<String>>>,
     /// Per table: commits of rows since its last compaction, and whether one runs.
     compactions: Mutex<HashMap<String, (u32, bool)>>,
+    /// `sizes` of each dataset, kept while its version stays the same.
+    pub(crate) sizes: Mutex<HashMap<String, (u64, serde_json::Value)>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -127,6 +129,7 @@ impl Tables {
             opened: Mutex::default(),
             index_columns: Mutex::default(),
             compactions: Mutex::default(),
+            sizes: Mutex::default(),
         }
     }
 

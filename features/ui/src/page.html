@@ -1226,7 +1226,6 @@ async function loadStorage() {
       api("/graph"),
     ]);
   } catch (e) { page.replaceChildren(el("div", "card sec", String(e.message || e))); return; }
-  if (!st) { page.replaceChildren(el("div", "card sec", "Sizes are not available on a cluster.")); return; }
   // An op key names a function, which several ops may share: the current definitions say
   // which op writes each column; an older recipe names its op key's op.
   const opOf = {};

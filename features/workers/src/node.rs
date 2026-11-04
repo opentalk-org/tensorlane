@@ -2648,6 +2648,13 @@ async fn client_request(
         Message::Request { seq, method, args } => {
             let seq = *seq;
             let v = match method.as_str() {
+                // `fg ui`: sizes from metadata, read here as the store is.
+                "sizes" => {
+                    let names: Vec<String> =
+                        serde_json::from_value(args["tables"].clone()).map_err(Error::protocol)?;
+                    pn.tables.sizes(&names).await?
+                }
+                "storage" => pn.tables.storage().await?,
                 "has_blob" => json!(
                     blobs
                         .exists(args["hash"].as_str().unwrap_or_default())

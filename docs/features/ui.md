@@ -95,9 +95,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 │ browser      │  GET /graph?job  │ fg ui (features/ui)      │   the tables, read in this
 │ boxes, SVG,  │  GET /progress   │ 127.0.0.1:<port>         │   process
 │ estimates    │  GET /sizes      │ token + Host check       │   --cluster: the coordinator's
-│              │  POST /sql       │                          │   graph, status and progress
-└──────────────┘  <── JSON        └──────────────────────────┘   calls; queries on the node
-                                                                  runtime it names
+│              │  GET /storage    │                          │   graph, status and progress
+│              │  POST /sql       │                          │   calls; queries and sizes on
+└──────────────┘  <── JSON        └──────────────────────────┘   the node runtime it names
 ```
 
 - `/graph` is `fg_jobs::graph`: the boxes, edges and sample rows `fg diagram` draws, with
@@ -122,8 +122,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
     evenly spaced over the table, scaled to all rows (exact up to 256 rows). The sizes come
     from the blobs' descriptions in `blobs.lance`; no blob bytes are read. A blob
     referenced twice counts twice.
-- On a cluster `/sizes` is null: the coordinator holds no table data, and no node runtime
-  call serves it.
+- On a cluster the node runtime the coordinator names answers `/sizes` and `/storage`
+  (its `sizes` and `storage` calls, `Tables::sizes` and `Tables::storage`), reading the
+  shared store as any node does; the coordinator holds no table data.
 - `/storage` is `/sizes` of every table and op cache (`cache:<op>`) the project's store
   holds, each with `on_disk`, the bytes of all its versions (one listing of its
   directory), and `blobs` and `system`, the bytes of `blobs.lance` and the system tables.

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use fg_core::{Error, Result};
 use lance::dataset::ProjectionRequest;
 use lance::dataset::statistics::DatasetStatisticsExt;
+use serde_json::{Value, json};
 
 use crate::Tables;
 use crate::columns::is_internal;
@@ -32,6 +33,61 @@ pub struct BlobBytes {
 }
 
 impl Tables {
+    /// `{"tables": {name: {"version", "rows", "bytes", "columns", "blobs"}}}` for each of
+    /// `names` (tables or `cache:<op>`) that has been written: `DiskBytes`, and `BlobBytes`
+    /// as `{"rows", "sampled", "columns"}` or null. Kept until a dataset's version changes.
+    pub async fn sizes(&self, names: &[String]) -> Result<Value> {
+        let mut out = serde_json::Map::new();
+        for t in names {
+            let Some(version) = self.latest_version(t).await? else {
+                continue;
+            };
+            let known = match self.sizes.lock().unwrap().get(t) {
+                Some((v, value)) if *v == version => Some(value.clone()),
+                _ => None,
+            };
+            let v = match known {
+                Some(v) => v,
+                None => {
+                    let Some(d) = self.disk_bytes(t).await? else {
+                        continue;
+                    };
+                    let blobs = self.blob_bytes(t).await?.map(|b| {
+                        json!({"rows": b.rows, "sampled": b.sampled, "columns": by_name(b.columns)})
+                    });
+                    let v = json!({"version": d.version, "rows": d.rows, "bytes": d.bytes,
+                        "columns": by_name(d.columns), "blobs": blobs});
+                    self.sizes
+                        .lock()
+                        .unwrap()
+                        .insert(t.clone(), (d.version, v.clone()));
+                    v
+                }
+            };
+            out.insert(t.clone(), v);
+        }
+        Ok(json!({"tables": out}))
+    }
+
+    /// Everything the project's store holds: `sizes` of every dataset, each with
+    /// `"on_disk"`, the bytes of all its versions, and `"blobs"` and `"system"`, the bytes of
+    /// `blobs.lance` and the system tables. One listing per dataset.
+    pub async fn storage(&self) -> Result<Value> {
+        let names = self.datasets().await?;
+        let mut v = self.sizes(&names).await?;
+        let on_disk =
+            futures::future::try_join_all(names.iter().map(|n| self.bytes_of_all_versions(n)))
+                .await?;
+        for (n, bytes) in names.iter().zip(on_disk) {
+            if let Some(t) = v["tables"].get_mut(n) {
+                t["on_disk"] = json!(bytes);
+            }
+        }
+        v["blobs"] = json!(self.store().bytes_under("blobs.lance").await?);
+        v["system"] = json!(self.store().bytes_under("system").await?);
+        Ok(v)
+    }
+
     /// The project's tables and op caches (`cache:<op>`) that have a dataset: those in its
     /// store, one listing per directory, and those kept in other store roots.
     pub async fn datasets(&self) -> Result<Vec<String>> {
@@ -151,4 +207,8 @@ impl Tables {
             columns,
         }))
     }
+}
+
+fn by_name(columns: Vec<(String, u64)>) -> Value {
+    Value::Object(columns.into_iter().map(|(c, b)| (c, json!(b))).collect())
 }
