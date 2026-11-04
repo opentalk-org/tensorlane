@@ -48,6 +48,8 @@ main.drag { cursor: grabbing; }
 .op .nums { color: var(--muted); font-variant-numeric: tabular-nums; }
 .bar { height: 4px; background: var(--track); border-radius: 2px; overflow: hidden; display: flex; margin-top: 3px; }
 .bar i { display: block; height: 100%; }
+.lane { display: block; margin-top: 3px; overflow: visible; }
+.lane path { stroke: var(--track); stroke-width: 2; }
 table.sample { margin-top: 6px; border-collapse: collapse; width: 100%; table-layout: fixed;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 table.sample td, table.sample th { border-top: 1px solid var(--track); padding: 1px 4px 1px 0;
@@ -90,9 +92,9 @@ aside button { float: right; font: inherit; background: none; border: 1px solid 
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
 const POLL_MS = 1000;
 const JOBS_MS = 5000;
-const TAU_S = 5;            // smoothing of the rate estimates
+const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
-const BOX_W = 300, GAP_X = 140, GAP_Y = 28, PART_GAP = 60;
+const BOX_W = 300, GAP_X = 140, GAP_Y = 28, PART_GAP = 60, LANE_W = 278;
 const NS = "http://www.w3.org/2000/svg";
 
 const $ = (id) => document.getElementById(id);
@@ -137,7 +139,8 @@ const dur = (s) => {
 let job = null;            // selected job id, null for the definitions
 let jobs = [];
 let graph = null;
-let rates = {};            // op → {t, done, cached, failed, rDone, rCached, rFailed}
+let rates = {};            // op → {rDone, rCached, rFailed}, rows/s
+let history = {};          // op → [{t, done, cached, failed}], the last WINDOW_S seconds
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
@@ -148,7 +151,7 @@ let running = false;
 // ── jobs ────────────────────────────────────────────────────────────────────
 async function loadJobs() {
   try {
-    jobs = await sql("SELECT id, name, status, submitted FROM fg.jobs ORDER BY submitted DESC LIMIT 50");
+    jobs = await sql("SELECT id, name, status, submitted, started FROM fg.jobs ORDER BY submitted DESC LIMIT 50");
   } catch (e) { showError(e); return; }
   const sel = $("job");
   const keep = job;
@@ -167,6 +170,7 @@ async function select(id) {
   job = id || null;
   $("job").value = job || "";
   rates = {};
+  history = {};
   progress = { status: "", ops: {} };
   closePanel();
   try {
@@ -183,6 +187,14 @@ $("job").addEventListener("change", (e) => {
   select(e.target.value);
 });
 
+function started(id) {
+  const j = jobs.find((j) => j.id === id);
+  if (!j || !j.started) return null;
+  const s = String(j.started);
+  const t = Date.parse(/Z|[+-]\d\d:?\d\d$/.test(s) ? s : s + "Z");
+  return isFinite(t) ? t / 1000 : null;
+}
+
 function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
 
 // ── progress and estimates ──────────────────────────────────────────────────
@@ -193,20 +205,24 @@ async function poll() {
   try { p = await api("/progress?job=" + encodeURIComponent(job)); }
   catch (e) { showError(e); return; }
   if (asked !== job) return;
-  const now = performance.now() / 1000;
+  // Counters move at commits, often in jumps of a batch, so a rate is the change over the
+  // last WINDOW_S seconds; while fewer have passed, over the time since the job started.
+  const now = Date.now() / 1000;
+  const startedAt = started(asked);
   for (const [op, c] of Object.entries(p.ops || {})) {
-    const r = rates[op];
-    if (!r) {
-      rates[op] = { t: now, done: c.done, cached: c.cached, failed: c.failed, rDone: 0, rCached: 0, rFailed: 0 };
-      continue;
+    const h = (history[op] = history[op] || []);
+    h.push({ t: now, done: c.done, cached: c.cached, failed: c.failed });
+    while (h.length > 2 && h[1].t <= now - WINDOW_S) h.shift();
+    let base = h[0];
+    if (now - base.t < WINDOW_S && startedAt && startedAt < base.t) {
+      base = { t: startedAt, done: 0, cached: 0, failed: 0 };
     }
-    const dt = now - r.t;
-    if (dt <= 0) continue;
-    const a = 1 - Math.exp(-dt / TAU_S);
-    r.rDone += a * ((c.done - r.done) / dt - r.rDone);
-    r.rCached += a * ((c.cached - r.cached) / dt - r.rCached);
-    r.rFailed += a * ((c.failed - r.failed) / dt - r.rFailed);
-    Object.assign(r, { t: now, done: c.done, cached: c.cached, failed: c.failed });
+    const dt = now - base.t;
+    rates[op] = dt < 1 ? { rDone: 0, rCached: 0, rFailed: 0 } : {
+      rDone: (c.done - base.done) / dt,
+      rCached: (c.cached - base.cached) / dt,
+      rFailed: (c.failed - base.failed) / dt,
+    };
   }
   progress = p;
   running = p.status === "running" || p.status === "queued";
@@ -231,7 +247,7 @@ function update() {
       const queued = Math.max(0, c.rows_in - finished);
       const rate = r ? r.rDone + r.rCached + r.rFailed : 0;
       e.rate.textContent = running ? `~${fmt(rate)} rows/s` : "";
-      const eta = running && rate > 0 && queued > 0 ? ` · queued ~${dur(queued / rate)}` : "";
+      const eta = running && rate > 0 && queued > 0 ? ` (~${dur(queued / rate)})` : "";
       e.nums.textContent =
         `${fmt(c.done)} computed · ${fmt(c.cached)} cached · ${fmt(c.failed)} failed · ${fmt(queued)} queued${eta}`;
       const n = Math.max(1, finished + queued);
@@ -271,7 +287,19 @@ function boxElement(b) {
     for (const v of ["--computed", "--cached", "--failed"]) {
       const i = el("i"); i.style.background = `var(${v})`; bar.append(i);
     }
-    if (job) o.append(nums, bar);
+    if (job) {
+      // A lane where the op's dots run: its rows, whatever table it reads them from.
+      const lane = document.createElementNS(NS, "svg");
+      lane.setAttribute("class", "lane");
+      lane.setAttribute("width", LANE_W);
+      lane.setAttribute("height", 10);
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", `M0,5 L${LANE_W},5`);
+      const g = document.createElementNS(NS, "g");
+      lane.append(path, g);
+      o.append(nums, bar, lane);
+      edges.push({ path, g, op, len: LANE_W, lane: true, spawn: 0, carry: 0, mix: [1, 0], dots: [] });
+    }
     d.append(o);
     (opEls[op] = opEls[op] || []).push({ rate, nums, bar });
   }
@@ -393,7 +421,7 @@ function frame(now) {
     e.dots = e.dots.filter((d) => {
       d.s += dt / TRAVEL_S;
       if (d.s >= 1) { d.c.remove(); return false; }
-      const p = e.path.getPointAtLength(d.s * e.len);
+      const p = e.lane ? { x: d.s * e.len, y: 5 } : e.path.getPointAtLength(d.s * e.len);
       d.c.setAttribute("cx", p.x); d.c.setAttribute("cy", p.y);
       return true;
     });

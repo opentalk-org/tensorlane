@@ -113,7 +113,12 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     rerun = p.run(t.y).wait()
     again = u.get("/progress?job=" + rerun.id)
     assert {k: again["ops"]["double"][k] for k in ("done", "cached")} == {"done": 0, "cached": 5}
-    assert [j["id"] for j in u.sql("SELECT id FROM fg.jobs ORDER BY submitted")] == [first.id, rerun.id]
+    t.update("0", x=100)
+    edited = p.run(t.y).wait()
+    after = u.get("/progress?job=" + edited.id)
+    assert {k: after["ops"]["double"][k] for k in ("done", "cached")} == {"done": 1, "cached": 4}
+    jobs = [j["id"] for j in u.sql("SELECT id FROM fg.jobs ORDER BY submitted")]
+    assert jobs == [first.id, rerun.id, edited.id]
     assert u.get("/graph")["boxes"], "the definitions without a job"
 
 

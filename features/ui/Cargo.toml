@@ -19,10 +19,5 @@ futures.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
-[dev-dependencies]
-fg-tables.workspace = true
-fg-store.workspace = true
-tempfile.workspace = true
-
 [lints]
 workspace = true

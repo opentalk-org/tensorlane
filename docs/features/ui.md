@@ -22,8 +22,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   layout (`fg_graph::place`), layers left to right, connected parts one below the other.
 - **Per op in a box:** rows computed, cached, failed and queued, a bar of the three, and
   while the job runs, the estimated rows/s and the time to finish the queued rows.
-- **Dots** run along each input edge of an op while it finishes rows, coloured by what it
-  finishes: computed, cached (a hit) or failed. Their rate grows with the logarithm of
+- **Dots** run along each input edge of an op, and along a lane under the op in its box,
+  while it finishes rows, coloured by what it finishes: computed, cached (a hit) or failed. Their rate grows with the logarithm of
   rows/s, so 10 and 10 000 rows/s both stay visible.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
@@ -49,13 +49,14 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   runs.
   - On a cluster they are the coordinator's, live.
   - On a local store they are the catalog's. The process running the job writes them at
-    each commit when they changed (every 200 ms in test mode), and the final ones when the
-    job ends.
+    each commit when they changed (test mode commits every 200 ms), and the final ones
+    when the job ends.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
   uses it for the job list and the box details.
-- **Estimates.** The page computes rows/s from the change in each op's counters between
-  polls, smoothed with a 5 s time constant. They are estimates: counters move at commits,
-  so a slow op's rate jumps.
+- **Estimates.** The page computes rows/s from each op's counters over the last 60 s,
+  or since the job started while it is younger. Counters move at commits, often a batch
+  at a time, so a shorter window would read 0 between batches. The time shown after the
+  queued rows is their count over that rate; rows the op has not read yet are not in it.
 - **Counters are per op, not per edge.** An op with two inputs animates both edges at its
   own rate. An edge without an op (a `t.of(T)` selection) has no dots.
 

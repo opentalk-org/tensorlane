@@ -2925,12 +2925,9 @@ dependencies = [
  "fg-jobs",
  "fg-protocol",
  "fg-sql",
- "fg-store",
- "fg-tables",
  "fg-transport",
  "futures",
  "serde_json",
- "tempfile",
  "tokio",
 ]
 

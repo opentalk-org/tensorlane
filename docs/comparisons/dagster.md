@@ -28,7 +28,7 @@ downloads and DDP have not run). The tables mark this:
 | Data access | Your storage and query engines; the catalog holds metadata | SQL over every table and retained version |
 | Triggering | Schedules, sensors, Declarative Automation, backfills, UI | `p.run`; continuous jobs whose never-ending sources act as schedules and sensors |
 | ML training | An asset or op; checkpoints and metrics through metadata, MLflow/W&B, Pipes or Ray | A generator: yields become tables, `resume=` restarts from the last checkpoint, DDP via `count` |
-| UI | Lineage, catalog, runs, logs, health, Insights | None; system tables through SQL |
+| UI | Lineage, catalog, runs, logs, health, Insights | `fg ui`: the pipeline graph with live per-op counters, estimated rows/s and cache hits; the rest through SQL over system tables |
 | Integrations | Hundreds (dbt, Snowflake, Spark, Databricks, Airbyte, Fivetran, Sling, dlt, Ray (community), …) plus Pipes | Python ops; DataFusion SQL; external Iceberg/Delta/Parquet snapshots. No connectors: other engines need hand-written ops |
 | Maturity | Production, large community, Dagster+ cloud | Design; CPU-tested library code, no runtime |
 
@@ -169,7 +169,7 @@ committed. Dagster is ahead on everything operational, and it exists.
 | Declarative automation | ✅ `AutomationCondition` (`eager`, `on_cron`, `on_missing`, `code_version_changed`, …) | ◇ continuous jobs consume new rows (eager-like) |
 | Freshness | ✅ freshness checks; ◐ new `FreshnessPolicy` *(preview)* | ◇ a `store=False` view over `fg.jobs` plus an alerting op |
 | Data-quality checks | ✅ asset checks, blocking checks stop downstream, data-contract guide; partitioned checks *(preview)* | ◇ row checks are columns filtered in views; a gate is an N→1 op the trainer waits on; no check reporting |
-| UI | ✅ lineage graph, run timeline, logs, launchpad | ❌ (buildable over system tables) |
+| UI | ✅ lineage graph, run timeline, logs, launchpad | ◐ `fg ui`: graph, live counters, throughput estimates, ops and errors per box; no run timeline, logs view or launchpad |
 | Catalog, alerts, health, Insights | ✅ (Dagster+) | ◇ alerts and cost reports as SQL; no catalog UI |
 | Logs | ✅ structured event log, compute logs | ◆ `fg.logs`, `job.logs(follow=True)` |
 | Per-row errors | ◐ in your asset code, reported by checks | ◆ `fg.errors`: failing rows recorded and skipped, others commit |
@@ -247,7 +247,8 @@ committed. Dagster is ahead on everything operational, and it exists.
    schedules: Dagster-triggered runs are batch, Fieldgraph continuous jobs keep their own
    durability.
 3. **A read-only UI over the system tables** covers runs, lineage, errors and metrics
-   without new API.
+   without new API. `fg ui` draws the graph with live counters; runs, logs and metrics
+   views are not built.
 4. **Make automatic versions explainable.** `fg.ops.reaches` lists what each op's key
    followed; a UI that diffs two versions answers "why did this recompute", and the
    definition-time warning catches code reached only dynamically.
