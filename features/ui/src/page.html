@@ -76,15 +76,21 @@ aside .hint { color: var(--muted); font-weight: 400; text-transform: none; lette
 aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; margin: 4px 0;
   background: var(--bg); padding: 6px 8px; border-radius: 4px; max-height: 360px; overflow: auto; }
 aside pre.logs { max-height: 240px; }
+.hash { color: var(--muted); font-weight: 400; font-size: 12px; }
+dl.facts { display: grid; grid-template-columns: 56px 1fr; gap: 6px 10px; margin: 10px 0 0; font-size: 12px; align-items: baseline; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; }
+dl.facts code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.arg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--bg); border-radius: 4px; padding: 1px 6px; }
 .phead { display: flex; justify-content: space-between; align-items: center; }
 .phead button { font-size: 18px; line-height: 1; background: none; border: none; color: var(--muted); cursor: pointer; }
-.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-top: 6px; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .chip { font: inherit; font-size: 12px; background: var(--bg); border: 1px solid var(--line); color: var(--ink);
   border-radius: 10px; padding: 0 8px; cursor: pointer; }
 .chip:hover { border-color: var(--accent); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
 .tile { background: var(--bg); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; }
-.tile b { font-size: 16px; font-variant-numeric: tabular-nums; }
+.tile b { white-space: nowrap; font-size: 15px; font-variant-numeric: tabular-nums; }
 .tile span { color: var(--muted); font-size: 11px; }
 .row { border-top: 1px solid var(--track); padding: 4px 0; }
 .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px; font-size: 12px; align-items: baseline; }
@@ -748,10 +754,47 @@ function tiles(p, items) {
   p.append(g);
 }
 
-function chips(p, label, keys) {
-  if (!keys.length) return;
+// Labelled rows; `row(label, value)` skips an empty value. Values are nodes or text.
+function factList() {
+  const dl = el("dl", "facts");
+  dl.row = (label, value) => {
+    if (value === null || value === undefined || value === "" || (value.nodeType === 1 && !value.childNodes.length)) return;
+    dl.append(el("dt", "", label));
+    const dd = el("dd");
+    dd.append(value);
+    dl.append(dd);
+  };
+  return dl;
+}
+
+// The box's notes as labelled rows: the call's arguments, shape, worker, output, markers,
+// and the boxes it reads and feeds.
+function facts(b) {
+  const dl = factList();
+  const row = dl.row;
+  const list = (items, cls) => {
+    const d = el("div", "chips");
+    for (const x of items) d.append(el("span", cls, x));
+    return d;
+  };
+  const rest = [];
+  for (const n of b.notes) {
+    const call = /^[\w.]+\((.*)\)$/.exec(n);
+    const shape = /^(.*?) · on (\S+)$/.exec(n);
+    if (call) row("args", list(call[1] ? call[1].split(/,\s*/) : ["none"], "arg"));
+    else if (shape) { row("shape", shape[1]); row("worker", shape[2]); }
+    else if (n.startsWith("→ ")) row("writes", el("code", "", n.slice(2)));
+    else rest.push(n);
+  }
+  if (rest.length) row(b.kind === "op" ? "marks" : "about", list(rest, "arg"));
+  if (b.columns.length && b.kind !== "op") row("columns", list(b.columns, "arg"));
+  row("reads", chips(graph.edges.filter((e) => e.to === b.key).map((e) => e.from)));
+  row("feeds", chips(graph.edges.filter((e) => e.from === b.key).map((e) => e.to)));
+  return dl;
+}
+
+function chips(keys) {
   const row = el("div", "chips");
-  row.append(el("span", "hint", label));
   for (const k of keys) {
     const b = graph.boxes.find((x) => x.key === k);
     if (!b) continue;
@@ -760,7 +803,7 @@ function chips(p, label, keys) {
     c.addEventListener("click", () => openPanel(b));
     row.append(c);
   }
-  p.append(row);
+  return row;
 }
 
 async function openPanel(b) {
@@ -775,13 +818,11 @@ async function openPanel(b) {
   close.title = "close (Esc)";
   close.addEventListener("click", closePanel);
   head.append(el("div", "kind", t.kind), close);
-  const h2 = el("h2", "", t.full);
+  const h2 = el("h2", "", t.name);
+  if (t.full !== t.name) h2.append(el("span", "hash", t.full.slice(t.name.length)));
   const body = el("div");
   p.textContent = "";
-  p.append(head, h2);
-  for (const n of b.notes) p.append(el("div", "note", n));
-  chips(p, "reads", graph.edges.filter((e) => e.to === b.key).map((e) => e.from));
-  chips(p, "feeds", graph.edges.filter((e) => e.from === b.key).map((e) => e.to));
+  p.append(head, h2, facts(b));
   p.append(body);
   p.classList.add("open");
   await fillPanel(b, body, seq);
@@ -822,13 +863,23 @@ async function opStats(p, op) {
   const took = calls.filter((x) => x.finished).map((x) => ms(x.started, x.finished) / Math.max(1, x.rows_in || 1)).sort((a, b) => a - b);
   const retries = calls.filter((x) => x.attempt > 1).length;
   const workers = {};
-  for (const x of calls) workers[x.worker] = (workers[x.worker] || 0) + 1;
-  section(p, "Time per row", `last ${calls.length} calls`);
-  tiles(p, [["p50", secs(pct(took, 0.5))], ["p95", secs(pct(took, 0.95))], ["max", secs(took[took.length - 1])], ["retries", fmt(retries), retries ? "--failed" : null]]);
+  for (const x of calls) workers[x.worker || "cache"] = (workers[x.worker || "cache"] || 0) + 1;
+  section(p, "Calls", `newest ${calls.length}`);
+  tiles(p, [["p50 / row", secs(pct(took, 0.5))], ["p95 / row", secs(pct(took, 0.95))], ["max / row", secs(took[took.length - 1])]]);
   const busy = calls.filter((x) => !x.finished);
   const last = calls.find((x) => x.finished);
-  p.append(el("div", "note", `${busy.length} running now${last ? ` · last finished ${ago(last.finished)}` : ""}`));
-  for (const [w, n] of Object.entries(workers)) p.append(el("div", "note", `${w} · ${n} calls`));
+  const dl = factList();
+  dl.row("running", String(busy.length));
+  dl.row("finished", last ? ago(last.finished) : "");
+  dl.row("retries", String(retries));
+  const ws = el("div");
+  for (const [w, n] of Object.entries(workers)) {
+    const line = el("div", "wline");
+    line.append(el("code", "", w), el("span", "hint", ` ${n}`));
+    ws.append(line);
+  }
+  dl.row("workers", ws);
+  p.append(dl);
 }
 
 // A value's scalar leaves by dotted path; JSON strings are parsed first.
