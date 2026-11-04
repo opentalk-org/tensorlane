@@ -784,29 +784,6 @@ impl BlobStore {
             .collect())
     }
 
-    /// The latest version of `blobs.lance` and the bytes of every file under its `data/`:
-    /// the pack files and the sidecar files Lance writes large blobs to, which the manifest
-    /// holds no sizes for. One listing, so files not yet removed by `fg gc` count too; none
-    /// while the version is that of `known`, an earlier answer, which is returned again.
-    pub async fn bytes_on_disk(&self, known: Option<(u64, u64)>) -> Result<Option<(u64, u64)>> {
-        let Some(ds) = self.open(true).await? else {
-            return Ok(None);
-        };
-        if let Some((v, _)) = known
-            && v == ds.version().version
-        {
-            return Ok(known);
-        }
-        let store = ds.object_store(None).await.map_err(Error::storage)?;
-        let bytes = store
-            .inner
-            .list(Some(&ds.data_dir()))
-            .try_fold(0, |n, meta| async move { Ok(n + meta.size) })
-            .await
-            .map_err(Error::storage)?;
-        Ok(Some((ds.version().version, bytes)))
-    }
-
     pub async fn read(&self, hash: &str) -> Result<Vec<u8>> {
         Ok(tokio::fs::read(self.path(hash).await?).await?)
     }

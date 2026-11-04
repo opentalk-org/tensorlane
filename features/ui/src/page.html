@@ -48,8 +48,6 @@ main.drag { cursor: grabbing; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
 .box.column .ctable { color: var(--muted); }
-.box.column .csize { color: var(--muted); display: inline-block; min-width: 5ch; }
-.box .size { margin-top: 4px; font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
 .box.busy .kind::after { content: " ● running"; color: var(--computed); font-weight: 600; }
@@ -144,12 +142,12 @@ table.fields th:nth-child(1) { width: 34%; } table.fields th:nth-child(2) { widt
 table.fields th:nth-child(n+3) { width: 12%; text-align: right; }
 table.fields td.k { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
 table.fields td.val { font-size: 11.5px; }
-table.sizes th:nth-child(1) { width: 40%; } table.sizes th:nth-child(2), table.sizes th:nth-child(3) { width: 18%; text-align: right; } table.sizes th:nth-child(4) { width: 24%; }
+table.fields + details, .scroll + details { margin-top: 10px; }
+table.sizes th:nth-child(1) { width: 50%; } table.sizes th:nth-child(2) { width: 20%; text-align: right; } table.sizes th:nth-child(3) { width: 30%; }
 table.sizes tr.mine td { font-weight: 650; }
 table.sizes td.share { position: relative; }
 table.sizes td.share i { position: absolute; left: 8px; top: 9px; bottom: 9px; max-width: calc(100% - 52px); background: var(--computed); opacity: .25; border-radius: 2px; }
 table.sizes td.share span { position: relative; }
-table.fields + details, .scroll + details { margin-top: 10px; }
 .errcard { border-left: 3px solid var(--failed); background: color-mix(in srgb, var(--failed) 6%, transparent);
   border-radius: 0 6px 6px 0; padding: 8px 12px; margin-top: 8px; }
 .errcard summary { color: var(--failed); font-size: 12px; padding: 0; }
@@ -237,7 +235,6 @@ let fleet = { workers: [], nodes: [] };
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
-let sizeEls = {};          // box key → {el, table, fmt}: rows and bytes on disk a table or column card shows
 let opEls = {};            // op → [{rate, nums, bar}]
 let view = { x: 24, y: 24, k: 1 };
 let running = false;
@@ -327,7 +324,7 @@ async function loadJobs() {
   else {
     sel.value = keep || "";
     if (graph && (await loadPlacement())) draw();
-    else if (graph) { drawGroups(); loadSizes(); }
+    else if (graph) drawGroups();
   }
 }
 
@@ -488,8 +485,7 @@ function boxElement(b) {
   if (b.kind === "column") {
     const d = el("div", "box column");
     d.title = `${b.table}.${b.column}`;
-    d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column), el("span", "csize", ""));
-    sizeEls[b.key] = { el: d.lastChild, table: b.table, fmt: (t) => t.columns[b.column] === undefined ? "" : ` · ${bytes(t.columns[b.column])}` };
+    d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column));
     d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
     return d;
   }
@@ -497,11 +493,6 @@ function boxElement(b) {
   const t = titleParts(b);
   d.title = b.title;
   d.append(el("div", "kind", t.kind), el("div", "title", t.name), el("div", "sub", subtitle(b)));
-  if (b.kind === "table" && !b.counters && !b.title.startsWith("value")) {
-    const size = el("div", "size", "\u00a0");
-    d.append(size);
-    sizeEls[b.key] = { el: size, table: t.full, fmt: (t) => `${fmt(t.rows)} rows · ${bytes(t.bytes)}` };
-  }
   for (const op of opsOf(b)) {
     const o = el("div", "op");
     const rate = el("span", "rate");
@@ -592,7 +583,7 @@ async function draw() {
   const seq = ++drawSeq;
   const world = $("world");
   for (const b of Object.values(boxEls)) b.remove();
-  boxEls = {}; opEls = {}; edges = []; sizeEls = {};
+  boxEls = {}; opEls = {}; edges = [];
   const svg = $("edges");
   svg.textContent = "";
   for (const b of graph.boxes) {
@@ -654,17 +645,6 @@ async function draw() {
   drawGroups();
   update();
   fit();
-  loadSizes();
-}
-
-// Rows and bytes on disk of the tables and columns drawn, from Lance metadata (no scan);
-// null on a cluster. Blob bytes are in the popup only: they take a sample.
-async function loadSizes() {
-  const tables = [...new Set(Object.values(sizeEls).map((s) => s.table))];
-  let disk = null;
-  try { disk = (await api("/sizes?tables=" + tables.map(encodeURIComponent).join(",")))?.tables; } catch { /* sizes unknown */ }
-  if (!disk) return;
-  for (const s of Object.values(sizeEls)) if (disk[s.table]) s.el.textContent = s.fmt(disk[s.table]);
 }
 
 function bytes(n) {
@@ -996,65 +976,47 @@ async function fillPanel(b, body, seq) {
   for (const d of body.querySelectorAll("details")) if (open.has(d.dataset.k)) d.open = true;
 }
 
-// Rows and bytes of what a box is (a table or view) or writes (a column): in the table's
-// files, and in blobs.lance for the blobs it references (≈ when estimated from a sample).
+// Bytes of what a box is (a table or view) or writes (a column), and of each column of its
+// table, the blobs they reference included (≈ when estimated from a sample).
 async function storage(p, b) {
   const t = target(b);
   if (!t) return;
   let v;
-  try { v = await api("/sizes?blobs=1&tables=" + encodeURIComponent(t.table)); } catch { return; }
+  try { v = await api("/sizes?tables=" + encodeURIComponent(t.table)); } catch { return; }
   const disk = v?.tables?.[t.table];
   if (!disk) return;
   const bl = disk.blobs;
-  const blobOf = (c) => (bl && bl.columns[c]) || 0;
   const approx = bl && bl.sampled < bl.rows ? "≈ " : "";
-  const blobsAll = bl ? Object.values(bl.columns).reduce((a, x) => a + x, 0) : 0;
-  const total = disk.bytes + blobsAll;
-  const s = section(p, "Storage", t.column ? `${t.table}.${t.column}` : t.table);
-  const items = [["rows", fmt(disk.rows)]];
-  if (t.column !== undefined && disk.columns[t.column] !== undefined) {
-    const mine = disk.columns[t.column] + blobOf(t.column);
-    items.push(["column", bytes(disk.columns[t.column])]);
-    if (blobOf(t.column)) items.push(["its blobs", approx + bytes(blobOf(t.column))]);
-    items.push(["share of table", total ? Math.round(100 * mine / total) + "%" : "–"]);
-    if (disk.rows) items.push(["per row", approx + bytes(Math.round(mine / disk.rows))]);
-  }
-  items.push(["table files", bytes(disk.bytes)]);
-  if (blobsAll) items.push(["table blobs", approx + bytes(blobsAll)]);
-  if (t.column === undefined && disk.rows) items.push(["per row", approx + bytes(Math.round(total / disk.rows))]);
-  if (v.blobs !== null && v.blobs !== undefined) items.push(["blobs.lance, all tables", bytes(v.blobs)]);
-  tiles(s, items);
-  const cols = Object.entries(disk.columns).map(([c, n]) => [c, n, blobOf(c)]).sort((a, x) => (x[1] + x[2]) - (a[1] + a[2]));
+  const blobs = (c) => (bl && (c === undefined ? Object.values(bl.columns).reduce((a, x) => a + x, 0) : bl.columns[c])) || 0;
+  const size = t.column === undefined ? disk.bytes + blobs() : (disk.columns[t.column] ?? 0) + blobs(t.column);
+  const s = section(p, "Storage", approx + bytes(size));
+  const total = disk.bytes + blobs();
+  const cols = Object.keys(disk.columns).map((c) => [c, disk.columns[c] + blobs(c)]).sort((a, x) => x[1] - a[1]);
   const tbl = el("table", "fields sizes");
   const head = el("tr");
-  for (const h of ["column", "in table", "blobs", "share"]) head.append(el("th", "", h));
+  for (const h of ["column", "size", "share"]) head.append(el("th", "", h));
   tbl.append(head);
-  for (const [c, n, nb] of cols) {
-    const tr = el("tr", c === t.column ? "mine" : "");
-    const share = total ? 100 * (n + nb) / total : 0;
+  for (const [c, n] of cols) {
+    const share = total ? 100 * n / total : 0;
     const bar = el("td", "num share");
     const fill = el("i");
     fill.style.width = share.toFixed(1) + "%";
-    bar.append(fill, el("span", "", share < 1 && n + nb ? "<1%" : Math.round(share) + "%"));
-    tr.append(el("td", "k", c), el("td", "num", bytes(n)), el("td", "num", nb ? approx + bytes(nb) : "–"), bar);
+    bar.append(fill, el("span", "", share < 1 && n ? "<1%" : Math.round(share) + "%"));
+    const tr = el("tr", c === t.column ? "mine" : "");
+    tr.append(el("td", "k", c), el("td", "num", (blobs(c) ? approx : "") + bytes(n)), bar);
     tbl.append(tr);
   }
   const d = el("details");
   d.dataset.k = "sizes";
-  d.append(el("summary", "", `Bytes per column · ${cols.length}`), tbl);
+  d.append(el("summary", "", "Per column"), tbl);
   s.append(d);
-  if (approx) {
-    const note = el("div", "hint", `blobs ≈ from ${fmt(bl.sampled)} of ${fmt(bl.rows)} rows`);
-    note.style.marginTop = "8px";
-    s.append(note);
-  }
 }
 
 async function opStats(p, op) {
   const c = (progress.ops || {})[op] || { done: 0, cached: 0, failed: 0, rows_in: 0 };
   const r = rates[op];
   const finished = c.done + c.cached + c.failed;
-  const s = section(p, "This job", finished ? `${fmt(finished)} rows` : "");
+  const s = section(p, "This job");
   if (!finished && !c.rows_in) { s.append(el("div", "empty", "Not run in this job: its rows come from earlier jobs.")); return; }
   const waiting = Math.max(0, c.rows_in - finished);
   tiles(s, [
@@ -1112,13 +1074,8 @@ async function latest(p, b) {
   const cols = t.column ? `_id, ${ident(t.column)}` : "*";
   const where = t.column ? ` WHERE ${ident(t.column)} IS NOT NULL` : "";
   const from = ident(t.table);
-  let rows, n;
-  try {
-    [rows, [n]] = await Promise.all([
-      sql(`SELECT ${cols} FROM ${from}${where} ORDER BY _pos DESC LIMIT 200`),
-      sql(`SELECT count(*) AS n FROM ${from}${where}`),
-    ]);
-  } catch { return; }
+  let rows;
+  try { rows = await sql(`SELECT ${cols} FROM ${from}${where} ORDER BY _pos DESC LIMIT 200`); } catch { return; }
   if (!rows.length) return;
   const flat = rows.map((r) => {
     const o = {};
@@ -1130,10 +1087,10 @@ async function latest(p, b) {
   });
   const paths = [...new Set(flat.flatMap(Object.keys))].filter((k) => flat.some((o) => o[k] !== null && o[k] !== undefined));
   const what = t.column ? `Outputs · ${t.column}` : "Rows";
-  const s = section(p, what, `${fmt(n.n)} rows · stats of newest ${rows.length}`);
+  const s = section(p, what, `newest ${rows.length}`);
   const tbl = el("table", "fields");
   const hr = el("tr");
-  for (const h of ["field", "newest", "mean", "min", "max", "rows"]) hr.append(el("th", "", h));
+  for (const h of ["field", "newest", "mean", "min", "max", "missing"]) hr.append(el("th", "", h));
   tbl.append(hr);
   for (const k of paths) {
     const vs = flat.map((o) => o[k]).filter((x) => x !== null && x !== undefined);
@@ -1152,7 +1109,7 @@ async function latest(p, b) {
       const td = el("td", "val", Object.keys(counts).length === vs.length && vs.length > 3 ? `${vs.length} distinct` : top);
       td.colSpan = 3; td.title = td.textContent; tr.append(td);
     }
-    tr.append(el("td", "num", `${vs.length}/${rows.length}`));
+    tr.append(el("td", "num", vs.length < rows.length ? fmt(rows.length - vs.length) : ""));
     tbl.append(tr);
   }
   const wrap = el("div", "scroll");

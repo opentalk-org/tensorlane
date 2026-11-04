@@ -21,8 +21,6 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   dependency, every long one included. Each column an op writes is a small square card of
   its own (`samples.generated`) between the op and the ops and views that read it, so the
   drawing shows rows going into a table and out of it.
-- **Sizes.** A table card shows its rows and bytes on disk, a column card its bytes, as
-  committed now (every 5 s). Both come from metadata (below), never from a scan.
 - **Layout.** ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
@@ -64,15 +62,14 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
     links;
   - this job: computed, cached, failed and waiting rows, rows/s and hit rate, or that the
     op did not run in it;
-  - storage of the table, view or written column: rows, bytes in the table's files and in
-    the blobs it references, share of the table, bytes per row, every column with its
-    bytes, blob bytes and share, and the bytes of the store's whole `blobs.lance`;
+  - storage: the bytes of the table, view or written column, the blobs it references
+    included, and per column when opened;
   - calls: time per row (p50, p95, max), running calls, last finish, retries, and the
     calls per worker process (`cache` for calls every row of which was a hit), from
     `fg.calls`;
   - outputs: the fields of the newest 200 values, structs and JSON strings unfolded, with
     the newest value, mean, min and max of numbers, the most common other values and how
-    many rows have each field; the newest row opens as a tree;
+    many values lack each field; the newest row opens as a tree;
   - errors from `fg.errors`, grouped by message, with the newest traceback;
   - the newest `fg.logs` lines;
   - code: the docstring, and the op key, hashes, packages and init from `fg.ops`.
@@ -98,21 +95,19 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   - On a local store they are the catalog's. The process running the job writes them at
     each commit when they changed (test mode commits every 200 ms), and the final ones
     when the job ends.
-- `/sizes?tables=a,b` is `{tables: {table: {version, rows, bytes, columns}}, blobs}` for
-  each table that has been written. Its cost follows the number of data files, never rows
-  or bytes, and each answer is kept until the table's version changes:
+- `/sizes?tables=a,b` is `{tables: {table: {version, rows, bytes, columns, blobs}}}` for
+  each table that has been written, for the popup's storage section. Its cost follows the
+  number of data files and a fixed sample, never rows or bytes, and each answer is kept
+  until the table's version changes:
   - `rows` is Lance's row count from the manifest;
   - `bytes` and `columns` are Lance's per-field statistics of the latest version: the
     compressed bytes of its data files, struct children summed into their column,
-    internal columns in `bytes` only.
-- `/sizes?blobs=1&…` is for the popup and adds:
-  - per table, `blobs: {rows, sampled, columns}`: the bytes of the blobs each column
-    references, from the sizes of the blobs of 256 rows evenly spaced over the table, scaled
-    to all rows (exact up to 256 rows). The sizes come from the blobs' descriptions in
-    `blobs.lance`; no blob bytes are read. A blob referenced twice counts twice;
-  - `blobs`: every file under `blobs.lance/data` of the project's store, one listing, so
-    the sidecar files Lance writes large blobs to count, and so do files `fg gc` has not
-    removed yet.
+    internal columns in `bytes` only;
+  - `blobs` (`{rows, sampled, columns}`, or null for a table without blob columns) is the
+    bytes of the blobs each column references, from the sizes of the blobs of 256 rows
+    evenly spaced over the table, scaled to all rows (exact up to 256 rows). The sizes come
+    from the blobs' descriptions in `blobs.lance`; no blob bytes are read. A blob
+    referenced twice counts twice.
 - On a cluster `/sizes` is null: the coordinator holds no table data, and no node runtime
   call serves it.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page

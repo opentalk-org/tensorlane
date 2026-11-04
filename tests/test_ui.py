@@ -136,7 +136,7 @@ def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     t["blob"] = fg.op(kilobyte)(t.x)
     assert p.run(t.y, t.blob).wait().status == "succeeded"
     u = ui()
-    sizes = u.get("/sizes?blobs=1&tables=t,never_written")
+    sizes = u.get("/sizes?tables=t,never_written")
     if p._cluster:
         assert sizes is None, "no node runtime call serves sizes"
         return
@@ -147,8 +147,6 @@ def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     assert d["columns"]["x"] > 0 and d["columns"]["y"] > 0
     assert d["bytes"] >= sum(d["columns"].values())
     assert d["blobs"] == {"rows": 300, "sampled": 256, "columns": {"blob": 300 * 1000}}
-    assert sizes["blobs"] >= 300 * 1000
-    assert "blobs" not in u.get("/sizes?tables=t")["tables"]["t"], "cards read no blobs"
 
 
 def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):
