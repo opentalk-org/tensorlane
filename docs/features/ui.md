@@ -20,7 +20,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 - **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
   dependency, every long one included. Each column an op writes is a small square card of
   its own (`samples.generated`) between the op and the ops and views that read it, so the
-  drawing shows rows going into a table and out of it. ELK's layered algorithm (elkjs 0.9.3, vendored in
+  drawing shows rows going into a table and out of it.
+- **Sizes.** A table card shows its rows and a column card the rows that have a value, as
+  committed now (`count` over SQL, every 5 s). ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
