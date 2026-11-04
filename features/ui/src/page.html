@@ -44,6 +44,11 @@ main.drag { cursor: grabbing; }
   border-radius: 6px; padding: 8px 10px; cursor: pointer; transition: border-color .3s, box-shadow .3s; }
 .box:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
 .box.op { border-radius: 12px; }
+.box.column { width: auto; max-width: 220px; padding: 3px 8px; border-radius: 3px; border-style: solid;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
+.box.column .ctable { color: var(--muted); }
+#world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
 .box.busy .kind::after { content: " ● running"; color: var(--computed); font-weight: 600; }
 @keyframes pulse {
@@ -66,47 +71,80 @@ main.drag { cursor: grabbing; }
 .bar { height: 5px; background: var(--track); border-radius: 3px; overflow: hidden; display: flex; margin: 4px 0 2px; }
 #fit { font: inherit; background: none; border: 1px solid var(--line); color: var(--ink); border-radius: 4px; padding: 1px 8px; cursor: pointer; }
 .bar i { display: block; height: 100%; }
-aside { position: absolute; right: 0; top: 0; bottom: 0; width: min(520px, 100%); background: var(--panel);
-  border-left: 1px solid var(--line); padding: 12px 16px 24px; overflow: auto; z-index: 3; display: none;
-  box-shadow: -4px 0 16px rgba(0,0,0,.08); }
+aside { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 64px); background: var(--panel);
+  border: 1px solid var(--line); border-radius: 12px; overflow: auto; z-index: 11; display: none;
+  box-shadow: 0 24px 64px rgba(0,0,0,.25); font-size: 13px; }
 aside.open { display: block; }
-aside h2 { font-size: 15px; margin: 2px 0 6px; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-aside h3 { font-size: 11px; margin: 18px 0 6px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .05em; }
-aside .hint { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
-aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; margin: 4px 0;
-  background: var(--bg); padding: 6px 8px; border-radius: 4px; max-height: 360px; overflow: auto; }
-aside pre.logs { max-height: 240px; }
-.hash { color: var(--muted); font-weight: 400; font-size: 12px; }
-dl.facts { display: grid; grid-template-columns: 56px 1fr; gap: 6px 10px; margin: 10px 0 0; font-size: 12px; align-items: baseline; }
-dl.facts dt { color: var(--muted); }
-dl.facts dd { margin: 0; }
-dl.facts code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
-.arg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; background: var(--bg); border-radius: 4px; padding: 1px 6px; }
-.phead { display: flex; justify-content: space-between; align-items: center; }
-.phead button { font-size: 18px; line-height: 1; background: none; border: none; color: var(--muted); cursor: pointer; }
-.chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
-.chip { font: inherit; font-size: 12px; background: var(--bg); border: 1px solid var(--line); color: var(--ink);
-  border-radius: 10px; padding: 0 8px; cursor: pointer; }
-.chip:hover { border-color: var(--accent); }
-.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(72px, 1fr)); gap: 6px; }
-.tile { background: var(--bg); border-radius: 6px; padding: 6px 8px; display: flex; flex-direction: column; }
-.tile b { white-space: nowrap; font-size: 15px; font-variant-numeric: tabular-nums; }
+#backdrop { position: fixed; inset: 0; background: rgba(20,20,18,.35); z-index: 10; display: none; }
+#backdrop.open { display: block; }
+.phead { border-radius: 12px 12px 0 0; }
+.phead { position: sticky; top: 0; z-index: 1; background: var(--panel); padding: 16px 20px 14px;
+  border-bottom: 1px solid var(--track); }
+.prow { display: flex; align-items: center; gap: 6px; }
+.pill { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+  padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }
+.pill.running { background: color-mix(in srgb, var(--computed) 14%, transparent); color: var(--computed); }
+.pill.done { background: color-mix(in srgb, var(--cached) 14%, transparent); color: var(--cached); }
+.pill.failed { background: color-mix(in srgb, var(--failed) 14%, transparent); color: var(--failed); }
+.phead .x { margin-left: auto; width: 28px; height: 28px; border-radius: 6px; font-size: 18px; line-height: 1;
+  background: none; border: none; color: var(--muted); cursor: pointer; }
+.phead .x:hover { background: var(--bg); color: var(--ink); }
+aside h2 { font-size: 18px; font-weight: 650; margin: 10px 0 0; overflow-wrap: anywhere; }
+.hash { display: block; color: var(--muted); font-weight: 400; font-size: 11px; margin-top: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.sec { padding: 16px 20px; border-bottom: 1px solid var(--track); }
+.sec:last-child { border-bottom: none; }
+aside h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 12px;
+  font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+aside .hint { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 12px; }
+aside .empty { color: var(--muted); }
+aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; line-height: 1.5; margin: 8px 0 0;
+  background: var(--bg); padding: 10px 12px; border-radius: 6px; max-height: 360px; overflow: auto; }
+aside pre.logs { max-height: 240px; margin: 0; }
+aside code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+dl.facts { display: grid; grid-template-columns: 64px 1fr; gap: 10px 12px; margin: 0; align-items: baseline; }
+dl.facts dt { color: var(--muted); font-size: 12px; }
+dl.facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.arg { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; background: var(--bg);
+  border-radius: 4px; padding: 2px 7px; }
+.chip { font: inherit; font-size: 12px; background: var(--panel); border: 1px solid var(--line); color: var(--ink);
+  border-radius: 999px; padding: 2px 10px; cursor: pointer; }
+.chip:hover { border-color: var(--accent); color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+.tile { background: var(--bg); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.tile b { white-space: nowrap; font-size: 18px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .tile span { color: var(--muted); font-size: 11px; }
-.row { border-top: 1px solid var(--track); padding: 4px 0; }
-.kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px; font-size: 12px; align-items: baseline; }
-.kv .k { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
-summary { cursor: pointer; }
-.scroll { overflow-x: auto; }
+.tiles + dl.facts { margin-top: 14px; }
+.wline { display: flex; justify-content: space-between; gap: 12px; }
+.val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; }
+summary { cursor: pointer; color: var(--muted); font-size: 12px; padding: 4px 0; user-select: none; }
+summary:hover { color: var(--ink); }
+details[open] > summary { margin-bottom: 6px; }
+dl.tree { display: grid; grid-template-columns: minmax(90px, max-content) 1fr; gap: 4px 14px; margin: 0; font-size: 12px; }
+dl.tree dt { color: var(--muted); white-space: nowrap; }
+dl.tree dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+dl.tree dl.tree { padding-left: 12px; border-left: 2px solid var(--track); }
+.val.num { font-variant-numeric: tabular-nums; }
+.val.nil { color: var(--muted); }
+.scroll { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
 table.fields { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 12px; font-variant-numeric: tabular-nums; }
-table.fields th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 2px 6px 2px 0; }
-table.fields td { border-top: 1px solid var(--track); padding: 2px 6px 2px 0; white-space: nowrap; max-width: 130px; overflow: hidden; text-overflow: ellipsis; }
+table.fields th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 0 8px 6px 0;
+  border-bottom: 1px solid var(--line); }
+table.fields td { border-bottom: 1px solid var(--track); padding: 6px 8px 6px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+table.fields tr:last-child td { border-bottom: none; }
 table.fields td.num { text-align: right; }
-table.fields th:nth-child(1) { width: 32%; } table.fields th:nth-child(2) { width: 20%; }
+table.fields th:nth-child(1) { width: 34%; } table.fields th:nth-child(2) { width: 18%; }
 table.fields th:nth-child(n+3) { width: 12%; text-align: right; }
-table.fields td { max-width: none; }
-table.fields td.k { color: var(--ink); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
-summary.err { color: var(--failed); font-size: 12px; }
+table.fields td.k { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+table.fields td.val { font-size: 11.5px; }
+table.fields + details, .scroll + details { margin-top: 10px; }
+.errcard { border-left: 3px solid var(--failed); background: color-mix(in srgb, var(--failed) 6%, transparent);
+  border-radius: 0 6px 6px 0; padding: 8px 12px; margin-top: 8px; }
+.errcard summary { color: var(--failed); font-size: 12px; padding: 0; }
+.errcard .meta { color: var(--muted); font-size: 11px; margin-top: 6px; }
+.doc { margin: 0 0 10px; }
 #error { color: var(--failed); }
 #wrap { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
 #stage { position: absolute; left: 0; right: 0; bottom: 0; top: 0; }
@@ -129,7 +167,8 @@ summary.err { color: var(--failed); font-size: 12px; }
   </span>
 </header>
 <div id="stage"><main id="main"><div id="world"><svg id="edges"></svg></div></main></div>
-<aside id="panel"></aside>
+<div id="backdrop"></div>
+<aside id="panel" role="dialog" aria-modal="true"></aside>
 </div>
 <script src="elk.js"></script>
 <script>
@@ -193,6 +232,27 @@ let view = { x: 24, y: 24, k: 1 };
 let running = false;
 
 // ── jobs ────────────────────────────────────────────────────────────────────
+// Each column an op writes (`→ t.c`) as a box of its own between the op and its readers,
+// so the drawing shows the rows going into the table and out of it.
+function withColumns(g) {
+  const col = {};
+  for (const b of g.boxes) {
+    const m = b.kind === "op" && b.notes.map((n) => /^→ ([^.\s]+)\.(\S+)$/.exec(n)).find(Boolean);
+    if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key };
+  }
+  const edges = [], seen = new Set();
+  const add = (e) => { const k = e.from + "\u0000" + e.to; if (!seen.has(k)) { seen.add(k); edges.push(e); } };
+  for (const c of Object.values(col)) add({ from: c.writer, to: c.key, label: [] });
+  for (const e of g.edges) {
+    const c = col[e.from];
+    if (c) add({ from: c.key, to: e.to, label: e.label });
+    else add(e);
+  }
+  const boxes = [];
+  for (const b of g.boxes) { boxes.push(b); if (col[b.key]) boxes.push(col[b.key]); }
+  return { boxes, edges };
+}
+
 // Which machine and worker each op box runs on: the worker processes (`name@host:pid`) of
 // the job's calls, most calls first; without calls, its `on <worker>` line and the hosts
 // fg.workers lists for that worker.
@@ -226,6 +286,8 @@ async function loadPlacement() {
     const host = (live[0] || hosts[0] || {}).host;
     if (host) next[b.key] = { worker: on[1], host };
   }
+  // A column belongs to the machine of the op writing it.
+  for (const b of graph.boxes) if (b.kind === "column" && next[b.writer]) next[b.key] = { worker: null, host: next[b.writer].host };
   // Views run on the job's home node: the node holding its lease without partitions, else
   // the only machine its ops ran on.
   const home = fleet.nodes.find((n) => (n.leases || []).some((l) => l.job === job && l.lo === null));
@@ -267,7 +329,7 @@ async function select(id) {
   progress = { status: "", ops: {} };
   closePanel();
   try {
-    graph = await api("/graph" + (job ? "?job=" + encodeURIComponent(job) : ""));
+    graph = withColumns(await api("/graph" + (job ? "?job=" + encodeURIComponent(job) : "")));
     showError(null);
   } catch (e) { graph = { boxes: [], flows: [] }; showError(e); }
   await loadPlacement();
@@ -412,6 +474,13 @@ function subtitle(b) {
 }
 
 function boxElement(b) {
+  if (b.kind === "column") {
+    const d = el("div", "box column");
+    d.title = `${b.table}.${b.column}`;
+    d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column));
+    d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
+    return d;
+  }
   const d = el("div", b.kind === "op" ? "box op" : "box");
   const t = titleParts(b);
   d.title = b.title;
@@ -460,7 +529,7 @@ let groupBoxes = [];       // [{kind, host, worker, x, y, w, h}] as drawn
 let drawSeq = 0;
 
 function elkGraph() {
-  const card = (b) => ({ id: b.key, width: BOX_W, height: boxEls[b.key].offsetHeight });
+  const card = (b) => ({ id: b.key, width: boxEls[b.key].offsetWidth, height: boxEls[b.key].offsetHeight });
   const pad = (lines) => ({ "elk.padding": `[top=${14 + lines * LABEL_H},left=16,bottom=16,right=16]`, ...ELK_OPTIONS });
   const roots = [], machines = new Map();
   for (const b of graph.boxes) {
@@ -671,7 +740,7 @@ function applyView() {
   $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`;
 }
 const main = $("main");
-const placeBelowHeader = () => { const h = document.querySelector("header").offsetHeight + "px"; main.style.top = h; $("panel").style.top = h; };
+const placeBelowHeader = () => { main.style.top = document.querySelector("header").offsetHeight + "px"; };
 placeBelowHeader();
 window.addEventListener("resize", placeBelowHeader);
 main.addEventListener("wheel", (e) => {
@@ -706,6 +775,7 @@ let panelFilled = 0;      // when the open panel last refreshed          // drop
 function closePanel() {
   panelBox = null;
   $("panel").classList.remove("open");
+  $("backdrop").classList.remove("open");
   for (const b of Object.values(boxEls)) b.classList.remove("sel");
 }
 
@@ -717,6 +787,7 @@ const pct = (xs, p) => xs.length ? xs[Math.min(xs.length - 1, Math.floor(p * xs.
 
 // Where an op box writes (`→ t.c`): {table, column}; a table or view box: {table}.
 function target(b) {
+  if (b.kind === "column") return { table: b.table, column: b.column };
   const out = b.notes.find((n) => n.startsWith("→ "));
   if (b.kind === "op") {
     const m = out && /^→ ([^.\s]+)(?:\.(\S+))?$/.exec(out);
@@ -726,20 +797,47 @@ function target(b) {
 }
 
 // A cell as text; JSON strings and structs fold open to their pretty form.
-function cell(v) {
-  let obj = v;
-  if (typeof v === "string" && /^[[{]/.test(v)) { try { obj = JSON.parse(v); } catch { obj = v; } }
-  if (obj === null || typeof obj !== "object") return el("span", "val", String(v));
-  const d = el("details");
-  const flat = JSON.stringify(obj);
-  d.append(el("summary", "val", flat.length > 90 ? flat.slice(0, 89) + "…" : flat), el("pre", "", JSON.stringify(obj, null, 2)));
-  return d;
+// A value as a tree: objects as indented key/value rows, arrays as a count that opens to
+// their items, numbers to 4 significant digits with the exact value on hover.
+function tree(v, depth = 0) {
+  if (typeof v === "string" && /^[[{]/.test(v)) { try { v = JSON.parse(v); } catch { /* text */ } }
+  if (v === null || v === undefined) return el("span", "val nil", "null");
+  if (typeof v === "number") {
+    const t = el("span", "val num", Number.isInteger(v) ? String(v) : String(Number(v.toPrecision(4))));
+    t.title = String(v);
+    return t;
+  }
+  if (typeof v !== "object") return el("span", "val", String(v));
+  if (Array.isArray(v)) {
+    if (!v.length) return el("span", "val nil", "[]");
+    const scalar = v.every((x) => x === null || typeof x !== "object");
+    if (scalar && v.length <= 8) return el("span", "val", v.map((x) => (typeof x === "number" ? String(Number(x.toPrecision(4))) : String(x))).join(", "));
+    const d = el("details");
+    d.append(el("summary", "val nil", `${v.length} items`));
+    const dl = el("dl", "tree");
+    v.slice(0, 50).forEach((x, i) => { dl.append(el("dt", "", String(i))); const dd = el("dd"); dd.append(tree(x, depth + 1)); dl.append(dd); });
+    if (v.length > 50) dl.append(el("dt", "", "…"), el("dd", "val nil", `${v.length - 50} more`));
+    d.append(dl);
+    return d;
+  }
+  const dl = el("dl", "tree");
+  for (const [k, x] of Object.entries(v)) {
+    dl.append(el("dt", "", k));
+    const dd = el("dd");
+    dd.append(tree(x, depth + 1));
+    dl.append(dd);
+  }
+  return dl;
 }
 
+// A panel section: a heading with a note on the right; returns the box to fill.
 function section(p, title, extra) {
+  const s = el("div", "sec");
   const h = el("h3", "", title);
-  if (extra) h.append(el("span", "hint", " " + extra));
-  p.append(h);
+  if (extra) h.append(el("span", "hint", extra));
+  s.append(h);
+  p.append(s);
+  return s;
 }
 
 function tiles(p, items) {
@@ -752,6 +850,18 @@ function tiles(p, items) {
     g.append(t);
   }
   p.append(g);
+}
+
+// Where a box is in the job: running, done, failed rows, not in it, or nothing for tables.
+function statusPill(b) {
+  const c = b.counters && job && (progress.ops || {})[b.counters];
+  if (!c) return el("span");
+  const finished = c.done + c.cached + c.failed;
+  const busy = boxEls[b.key] && boxEls[b.key].classList.contains("busy");
+  if (busy) return el("span", "pill running", "running");
+  if (c.failed) return el("span", "pill failed", `${fmt(c.failed)} failed`);
+  if (!c.rows_in && !finished) return el("span", "pill", "not run in this job");
+  return el("span", "pill done", c.cached === finished ? "all cached" : "done");
 }
 
 // Labelled rows; `row(label, value)` skips an empty value. Values are nodes or text.
@@ -814,17 +924,22 @@ async function openPanel(b) {
   const t = titleParts(b);
   const p = $("panel");
   const head = el("div", "phead");
-  const close = el("button", "", "×");
+  const close = el("button", "x", "×");
   close.title = "close (Esc)";
   close.addEventListener("click", closePanel);
-  head.append(el("div", "kind", t.kind), close);
+  const top = el("div", "prow");
+  top.append(el("span", "pill", t.kind), statusPill(b), close);
   const h2 = el("h2", "", t.name);
-  if (t.full !== t.name) h2.append(el("span", "hash", t.full.slice(t.name.length)));
+  if (t.full !== t.name) h2.append(el("span", "hash", t.full));
+  head.append(top, h2);
+  const about = el("div", "sec");
+  about.append(facts(b));
   const body = el("div");
   p.textContent = "";
-  p.append(head, h2, facts(b));
-  p.append(body);
+  p.append(head, about, body);
   p.classList.add("open");
+  $("backdrop").classList.add("open");
+  p.scrollTop = 0;
   await fillPanel(b, body, seq);
 }
 
@@ -849,23 +964,25 @@ async function opStats(p, op) {
   const c = (progress.ops || {})[op] || { done: 0, cached: 0, failed: 0, rows_in: 0 };
   const r = rates[op];
   const finished = c.done + c.cached + c.failed;
-  section(p, "This job");
-  tiles(p, [
+  const s = section(p, "This job", finished ? `${fmt(finished)} rows` : "");
+  if (!finished && !c.rows_in) { s.append(el("div", "empty", "Not run in this job: its rows come from earlier jobs.")); return; }
+  const waiting = Math.max(0, c.rows_in - finished);
+  tiles(s, [
     ["computed", fmt(c.done), "--computed"],
     ["cached", fmt(c.cached), "--cached"],
     ["failed", fmt(c.failed), c.failed ? "--failed" : null],
-    ["waiting", fmt(Math.max(0, c.rows_in - finished))],
-    ["rows/s", running && r ? fmt(r.rDone + r.rCached + r.rFailed) : "–"],
+    ...(waiting ? [["waiting", fmt(waiting)]] : []),
+    ...(running && r ? [["rows/s", fmt(r.rDone + r.rCached + r.rFailed)]] : []),
     ["hit rate", finished ? Math.round(100 * c.cached / finished) + "%" : "–"],
   ]);
   const calls = await sql(`SELECT worker, attempt, status, started, finished, rows_in, rows_out, rows_cached FROM fg.calls WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY started DESC LIMIT 500`);
-  if (!calls.length) { p.append(el("div", "note", "No calls yet.")); return; }
+  if (!calls.length) return;
   const took = calls.filter((x) => x.finished).map((x) => ms(x.started, x.finished) / Math.max(1, x.rows_in || 1)).sort((a, b) => a - b);
   const retries = calls.filter((x) => x.attempt > 1).length;
   const workers = {};
   for (const x of calls) workers[x.worker || "cache"] = (workers[x.worker || "cache"] || 0) + 1;
-  section(p, "Calls", `newest ${calls.length}`);
-  tiles(p, [["p50 / row", secs(pct(took, 0.5))], ["p95 / row", secs(pct(took, 0.95))], ["max / row", secs(took[took.length - 1])]]);
+  const cs = section(p, "Calls", `newest ${calls.length}`);
+  tiles(cs, [["p50 / row", secs(pct(took, 0.5))], ["p95 / row", secs(pct(took, 0.95))], ["max / row", secs(took[took.length - 1])]]);
   const busy = calls.filter((x) => !x.finished);
   const last = calls.find((x) => x.finished);
   const dl = factList();
@@ -879,7 +996,7 @@ async function opStats(p, op) {
     ws.append(line);
   }
   dl.row("workers", ws);
-  p.append(dl);
+  cs.append(dl);
 }
 
 // A value's scalar leaves by dotted path; JSON strings are parsed first.
@@ -923,7 +1040,7 @@ async function latest(p, b) {
   });
   const paths = [...new Set(flat.flatMap(Object.keys))].filter((k) => flat.some((o) => o[k] !== null && o[k] !== undefined));
   const what = t.column ? `Outputs · ${t.column}` : "Rows";
-  section(p, what, `${fmt(n.n)} rows · newest ${rows.length}`);
+  const s = section(p, what, `${fmt(n.n)} rows · stats of newest ${rows.length}`);
   const tbl = el("table", "fields");
   const hr = el("tr");
   for (const h of ["field", "newest", "mean", "min", "max", "rows"]) hr.append(el("th", "", h));
@@ -950,56 +1067,61 @@ async function latest(p, b) {
   }
   const wrap = el("div", "scroll");
   wrap.append(tbl);
-  p.append(wrap);
+  s.append(wrap);
   const raw = el("details");
   raw.dataset.k = "raw";
-  raw.append(el("summary", "hint", `newest row in full · ${String(rows[0]._id ?? "").slice(0, 16)}`));
-  for (const [k, v] of Object.entries(rows[0])) {
-    if (k === "_pos") continue;
-    const line = el("div", "kv");
-    line.append(el("span", "k", k), cell(v));
-    raw.append(line);
-  }
-  p.append(raw);
+  raw.append(el("summary", "", "Show the newest row"));
+  const { _pos, ...newest } = rows[0];
+  raw.append(tree(newest));
+  s.append(raw);
 }
 
 async function errors(p, op) {
   const errs = await sql(`SELECT error_type, message, traceback, _id, attempt, time FROM fg.errors WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY time DESC LIMIT 200`);
-  section(p, "Errors", errs.length ? `${errs.length} in this job` : "none");
+  if (!errs.length) return;
+  const s = section(p, "Errors", `${errs.length} in this job`);
   const groups = {};
   for (const e of errs) (groups[`${e.error_type}: ${e.message}`] = groups[`${e.error_type}: ${e.message}`] || []).push(e);
   for (const [msg, es] of Object.entries(groups)) {
+    const card = el("div", "errcard");
     const d = el("details");
     d.dataset.k = "err" + msg;
-    d.append(el("summary", "err", `${es.length}× ${msg}`), el("pre", "", `newest ${ago(es[0].time)} · row ${String(es[0]._id ?? "").slice(0, 16)} · attempt ${es[0].attempt}\n\n${es[0].traceback || ""}`));
-    p.append(d);
+    d.append(el("summary", "", `${es.length}× ${msg}`));
+    d.append(el("div", "meta", `newest ${ago(es[0].time)} · row ${String(es[0]._id ?? "").slice(0, 16)} · attempt ${es[0].attempt}`));
+    if (es[0].traceback) d.append(el("pre", "", es[0].traceback));
+    card.append(d);
+    s.append(card);
   }
 }
 
 async function logs(p, op) {
   const lines = await sql(`SELECT time, stream, line FROM fg.logs WHERE job = ${quote(job)} AND op = ${quote(op)} ORDER BY time DESC LIMIT 40`);
   if (!lines.length) return;
-  section(p, "Logs", `newest ${lines.length}`);
-  p.append(el("pre", "logs", lines.reverse().map((l) => `${l.stream === "stderr" ? "!" : " "} ${l.line}`).join("\n")));
+  const s = section(p, "Logs", `newest ${lines.length}`);
+  s.append(el("pre", "logs", lines.reverse().map((l) => `${l.stream === "stderr" ? "!" : " "} ${l.line}`).join("\n")));
 }
 
 async function code(p, op) {
   const [o] = await sql(`SELECT op_key, code_hash, packages, reaches, init, args, doc FROM fg.ops WHERE name = ${quote(op)} ORDER BY defined_in_job DESC LIMIT 1`);
   if (!o) return;
-  if (o.doc) p.append(el("div", "note", o.doc));
+  const s = section(p, "Code", el("code", "", String(o.op_key).slice(0, 12)).textContent);
+  if (o.doc) s.append(el("div", "doc", o.doc));
   const d = el("details");
   d.dataset.k = "code";
-  d.append(el("summary", "", `Code version · ${String(o.op_key).slice(0, 12)}`));
+  d.append(el("summary", "", "Show hashes, packages and init"));
+  const dl = el("dl", "tree");
   for (const k of ["code_hash", "packages", "reaches", "args", "init"]) {
     if (o[k] === null || o[k] === undefined || o[k] === "" || o[k] === "[]") continue;
-    const line = el("div", "kv");
-    line.append(el("span", "k", k), cell(o[k]));
-    d.append(line);
+    const dd = el("dd");
+    dd.append(tree(o[k]));
+    dl.append(el("dt", "", k), dd);
   }
-  p.append(d);
+  d.append(dl);
+  s.append(d);
 }
 
 window.addEventListener("keydown", (e) => { if (e.key === "Escape") closePanel(); });
+$("backdrop").addEventListener("click", closePanel);
 
 // ── loops ───────────────────────────────────────────────────────────────────
 loadJobs();

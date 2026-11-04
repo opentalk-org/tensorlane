@@ -18,7 +18,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 ## What the page shows
 
 - **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
-  dependency, every long one included. ELK's layered algorithm (elkjs 0.9.3, vendored in
+  dependency, every long one included. Each column an op writes is a small square card of
+  its own (`samples.generated`) between the op and the ops and views that read it, so the
+  drawing shows rows going into a table and out of it. ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
@@ -52,15 +54,22 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   - Labels refresh every 5 s; a change of placement lays the graph out again.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
-- **Clicking a card** opens a panel, refreshed every 3 s while the job runs:
-  - the call, shape, worker and output, and the cards it reads and feeds, as links;
-  - the job's counters and hit rate;
-  - time per row (p50, p95, max), retries, running calls and workers, from `fg.calls`;
-  - the fields of the newest 200 values it wrote, JSON strings and structs unfolded, with
-    the newest value, mean, min and max of numbers, the most common other values, and how
-    many rows have each field;
-  - the job's `fg.errors` for it, grouped by message, with the newest traceback;
-  - its newest `fg.logs` lines and its code version from `fg.ops`.
+- **Clicking a card** opens a popup in the middle of the window (Esc or a click outside
+  closes it), refreshed every 3 s while the job runs. Its header shows the kind, the status
+  in this job (running, done, all cached, failed, not run) and the name. Its sections:
+  - the call's arguments, shape, worker and output, and the cards it reads and feeds, as
+    links;
+  - this job: computed, cached, failed and waiting rows, rows/s and hit rate, or that the
+    op did not run in it;
+  - calls: time per row (p50, p95, max), running calls, last finish, retries, and the
+    calls per worker process (`cache` for calls every row of which was a hit), from
+    `fg.calls`;
+  - outputs: the fields of the newest 200 values, structs and JSON strings unfolded, with
+    the newest value, mean, min and max of numbers, the most common other values and how
+    many rows have each field; the newest row opens as a tree;
+  - errors from `fg.errors`, grouped by message, with the newest traceback;
+  - the newest `fg.logs` lines;
+  - code: the docstring, and the op key, hashes, packages and init from `fg.ops`.
 
 ## Where the numbers come from
 
