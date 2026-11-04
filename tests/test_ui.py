@@ -162,6 +162,27 @@ def test_ui_serves_every_table_and_op_cache_the_store_holds(p, ui):
     assert st["blobs"] >= 0 and st["system"] > 0
 
 
+def test_ui_samples_rows_by_position_evenly_spaced_with_the_last_row_last(p, ui):
+    t = p.table("t", [{"id": f"r{i:04d}", "x": i} for i in range(1000)])
+    t["y"] = fg.op(double)(t.x)
+    big = p.table("big")
+    for lo in range(0, 20_000, 10_000):
+        big.append([{"id": f"b{i:05d}", "x": i} for i in range(lo, lo + 10_000)])
+    head = p.view("head", "SELECT _id, x FROM big WHERE x >= 5000 AND x < 15000")
+    assert p.run(t.y, head).wait().status == "succeeded"
+    u = ui()
+    got = u.get("/sample?table=t&columns=_id,y")
+    assert (got["rows"], got["spaced"], len(got["sample"])) == (1000, True, 200)
+    ids = [r["_id"] for r in got["sample"]]
+    assert ids[0] == "r0000" and ids[-1] == "r0999" and ids == sorted(set(ids))
+    assert all(r["y"] == 2 * int(r["_id"][1:]) for r in got["sample"])
+    assert set(got["sample"][0]) == {"_id", "y"}
+    view = u.get("/sample?table=head")
+    assert (view["rows"], view["spaced"]) == (None, False), "a view kept as references"
+    assert len(view["sample"]) == 200 and all(5000 <= r["x"] < 15000 for r in view["sample"])
+    assert u.get("/sample?table=never_written") is None
+
+
 def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):
     gate = tmp_path / "gate"
     gate.write_text("")

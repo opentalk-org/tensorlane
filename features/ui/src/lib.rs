@@ -36,6 +36,8 @@ pub trait Backend: Send + Sync {
     fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>>;
     /// `Tables::storage`: everything the project's store holds.
     fn storage(&self) -> BoxFuture<'_, Result<Value>>;
+    /// `Tables::sample` of `table`.
+    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>>;
 }
 
 fn progress_json(status: &str, error: Option<&str>, ops: &BTreeMap<String, Progress>) -> Value {
@@ -99,6 +101,10 @@ impl Backend for Local {
 
     fn storage(&self) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move { self.tables.storage().await })
+    }
+
+    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move { self.tables.sample(&table, columns).await })
     }
 }
 
@@ -189,5 +195,12 @@ impl Backend for Cluster {
 
     fn storage(&self) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move { self.data().await?.call("storage", json!({})).await })
+    }
+
+    fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let args = json!({"table": table, "columns": columns});
+            self.data().await?.call("sample", args).await
+        })
     }
 }

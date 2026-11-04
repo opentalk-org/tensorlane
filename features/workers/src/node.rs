@@ -2655,6 +2655,12 @@ async fn client_request(
                     pn.tables.sizes(&names).await?
                 }
                 "storage" => pn.tables.storage().await?,
+                "sample" => {
+                    let columns: Option<Vec<String>> =
+                        serde_json::from_value(args["columns"].clone()).map_err(Error::protocol)?;
+                    let table = args["table"].as_str().unwrap_or_default();
+                    pn.tables.sample(table, columns).await?
+                }
                 "has_blob" => json!(
                     blobs
                         .exists(args["hash"].as_str().unwrap_or_default())

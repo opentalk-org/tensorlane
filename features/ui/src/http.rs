@@ -287,6 +287,14 @@ async fn respond(
         },
         ("POST", "/sql") => sql(&req.body, backend).await,
         ("GET", "/storage") => backend.storage().await,
+        ("GET", "/sample") => {
+            let table = req.param("table").unwrap_or("").to_string();
+            let columns = req
+                .param("columns")
+                .filter(|c| !c.is_empty())
+                .map(|c| c.split(',').map(str::to_string).collect());
+            backend.sample(table, columns).await
+        }
         ("GET", "/sizes") => {
             let tables = req.param("tables").unwrap_or("");
             let tables = tables.split(',').filter(|t| !t.is_empty());

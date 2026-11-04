@@ -78,9 +78,10 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   - calls: time per row (p50, p95, max), running calls, last finish, retries, and the
     calls per worker process (`cache` for calls every row of which was a hit), from
     `fg.calls`;
-  - outputs: the fields of the newest 200 values, structs and JSON strings unfolded, with
-    the newest value, mean, min and max of numbers, the most common other values and how
-    many values lack each field; the newest row opens as a tree;
+  - outputs: the fields of 200 rows evenly spaced over the table (`/sample`), structs and
+    JSON strings unfolded, with the last row's value, mean, min and max of numbers, the
+    most common other values and how many rows lack each field; the last row opens as a
+    tree;
   - errors from `fg.errors`, grouped by message, with the newest traceback;
   - the newest `fg.logs` lines;
   - code: the docstring, and the op key, hashes, packages and init from `fg.ops`.
@@ -141,8 +142,14 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   directory), and `blobs` and `system`, the bytes of `blobs.lance` and the system tables.
   It costs one listing per dataset and the cached `/sizes`; the page asks for it when the
   storage view opens.
+- `/sample?table=t&columns=a,b` is `Tables::sample`: 200 rows of the latest version taken
+  by position, evenly spaced, the last row last, so its cost follows the 200 rows and not
+  the table. A view kept as position references gives its first 200 rows. Kept until the
+  table's version changes; on a cluster a node runtime answers it.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
-  uses it for the job list and the box details.
+  uses it for the job list and the box details. The calls, errors and logs of an op read
+  `fg.calls`, `fg.errors` and `fg.logs` filtered by job and op: system tables without an
+  index on `job`, so each such query scans those columns of the project's whole history.
 - **Estimates.** The page computes rows/s from each op's counters over the last 60 s,
   or since the job started while it is younger. Counters move at commits, often a batch
   at a time, so a shorter window would read 0 between batches. The time shown after the

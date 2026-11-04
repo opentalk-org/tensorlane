@@ -1,6 +1,7 @@
 //! What a table takes on disk, from metadata: Lance's per-file statistics, and the sizes
 //! of a sample of its blobs. Neither reads a column's values or a blob's bytes, so the cost
-//! follows the number of data files and `BLOB_SAMPLE`, not rows or bytes.
+//! follows the number of data files and `BLOB_SAMPLE`, not rows or bytes. And a sample of
+//! a table's rows, read by position: its cost follows the sample, not the table.
 
 use std::sync::Arc;
 
@@ -14,6 +15,9 @@ use crate::columns::is_internal;
 
 /// Rows whose blobs `blob_bytes` sizes, evenly spaced over the table.
 pub const BLOB_SAMPLE: usize = 256;
+
+/// Rows `sample` reads.
+pub const ROW_SAMPLE: usize = 200;
 
 /// The latest version of a table: its rows, and its data files' bytes (after compression)
 /// in all and per column. Internal columns count in `bytes` only.
@@ -206,6 +210,87 @@ impl Tables {
             sampled: n,
             columns,
         }))
+    }
+}
+
+impl Tables {
+    /// `{"version", "rows", "spaced", "sample": [row, ...]}`: `ROW_SAMPLE` rows of the
+    /// latest version of `table` (its `columns`, else every column but the internal ones),
+    /// evenly spaced over it and its last row last (`spaced`), or for a view kept as
+    /// references its first rows (`rows` null). Null if it has never been written. Kept
+    /// until its version changes.
+    pub async fn sample(&self, table: &str, columns: Option<Vec<String>>) -> Result<Value> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(Value::Null);
+        };
+        let version = ds.version().version;
+        let key = format!(
+            "{table}\0{}",
+            columns.as_deref().unwrap_or_default().join(",")
+        );
+        if let Some((v, value)) = self.samples.lock().unwrap().get(&key)
+            && *v == version
+        {
+            return Ok(value.clone());
+        }
+        let (rows, batches) = match crate::refs::RefTarget::of(&ds) {
+            Some(target) => {
+                use futures::TryStreamExt;
+                let input = self.at(&target.table, target.version).await?;
+                let (_, stream) = crate::refs::read_refs(ds, input, target, columns)?;
+                let mut stream = std::pin::pin!(stream);
+                let (mut out, mut n) = (Vec::new(), 0);
+                while n < ROW_SAMPLE
+                    && let Some(b) = stream.try_next().await?
+                {
+                    let b = b.slice(0, b.num_rows().min(ROW_SAMPLE - n));
+                    n += b.num_rows();
+                    out.push(b);
+                }
+                (None, out)
+            }
+            None => {
+                let rows = ds.count_rows(None).await.map_err(Error::storage)? as u64;
+                let n = rows.min(ROW_SAMPLE as u64);
+                let at: Vec<u64> = match n {
+                    0 => Vec::new(),
+                    1 => vec![rows - 1],
+                    _ => (0..n).map(|i| i * (rows - 1) / (n - 1)).collect(),
+                };
+                let names: Vec<String> = match columns {
+                    Some(c) => c,
+                    None => ds
+                        .schema()
+                        .fields
+                        .iter()
+                        .filter(|f| !is_internal(&f.name))
+                        .map(|f| f.name.clone())
+                        .collect(),
+                };
+                let batch = ds
+                    .take(&at, ProjectionRequest::from_columns(&names, ds.schema()))
+                    .await
+                    .map_err(Error::storage)?;
+                (Some(rows), vec![batch])
+            }
+        };
+        let mut w = arrow::json::ArrayWriter::new(Vec::new());
+        for b in &batches {
+            w.write(b).map_err(Error::storage)?;
+        }
+        w.finish().map_err(Error::storage)?;
+        let bytes = w.into_inner();
+        let sample: Value = match bytes.is_empty() {
+            true => json!([]),
+            false => serde_json::from_slice(&bytes).map_err(Error::protocol)?,
+        };
+        let v =
+            json!({"version": version, "rows": rows, "spaced": rows.is_some(), "sample": sample});
+        self.samples
+            .lock()
+            .unwrap()
+            .insert(key, (version, v.clone()));
+        Ok(v)
     }
 }
 

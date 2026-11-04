@@ -24,7 +24,7 @@ pub use indexes::{check_index_columns, is_scalar};
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 
 pub use schema::{cast_unified, unify};
-pub use sizes::{BLOB_SAMPLE, BlobBytes, DiskBytes};
+pub use sizes::{BLOB_SAMPLE, BlobBytes, DiskBytes, ROW_SAMPLE};
 pub use tables::{
     COMPACT_AFTER, CellWrite, Compaction, FRAGMENT_ROWS, Prepared, Tables, index_search,
     is_commit_conflict, is_stale,

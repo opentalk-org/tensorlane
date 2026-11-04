@@ -1115,12 +1115,11 @@ const short = (v) => {
 async function latest(p, b) {
   const t = target(b);
   if (!t) return;
-  const cols = t.column ? `_id, ${ident(t.column)}` : "*";
-  const where = t.column ? ` WHERE ${ident(t.column)} IS NOT NULL` : "";
-  const from = ident(t.table);
-  let rows;
-  try { rows = await sql(`SELECT ${cols} FROM ${from}${where} ORDER BY _pos DESC LIMIT 200`); } catch { return; }
-  if (!rows.length) return;
+  // A sample read by position (no scan, no sort), the table's last row last.
+  let got;
+  try { got = await api(`/sample?table=${encodeURIComponent(t.table)}` + (t.column ? `&columns=_id,${encodeURIComponent(t.column)}` : "")); } catch { return; }
+  if (!got || !got.sample.length) return;
+  const rows = got.sample.slice().reverse();
   const flat = rows.map((r) => {
     const o = {};
     for (const [k, v] of Object.entries(r)) {
@@ -1131,10 +1130,10 @@ async function latest(p, b) {
   });
   const paths = [...new Set(flat.flatMap(Object.keys))].filter((k) => flat.some((o) => o[k] !== null && o[k] !== undefined));
   const what = t.column ? `Outputs · ${t.column}` : "Rows";
-  const s = section(p, what, `newest ${rows.length}`);
+  const s = section(p, what, !got.spaced ? `first ${fmt(rows.length)} rows` : rows.length < got.rows ? `${fmt(rows.length)} of ${fmt(got.rows)} rows, evenly spaced` : "");
   const tbl = el("table", "fields");
   const hr = el("tr");
-  for (const h of ["field", "newest", "mean", "min", "max", "missing"]) hr.append(el("th", "", h));
+  for (const h of ["field", "last", "mean", "min", "max", "missing"]) hr.append(el("th", "", h));
   tbl.append(hr);
   for (const k of paths) {
     const vs = flat.map((o) => o[k]).filter((x) => x !== null && x !== undefined);
@@ -1161,7 +1160,7 @@ async function latest(p, b) {
   s.append(wrap);
   const raw = el("details");
   raw.dataset.k = "raw";
-  raw.append(el("summary", "", "Show the newest row"));
+  raw.append(el("summary", "", got.spaced ? "Show the last row" : "Show a row"));
   const { _pos, ...newest } = rows[0];
   raw.append(tree(newest));
   s.append(raw);

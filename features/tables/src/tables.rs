@@ -112,6 +112,8 @@ pub struct Tables {
     compactions: Mutex<HashMap<String, (u32, bool)>>,
     /// `sizes` of each dataset, kept while its version stays the same.
     pub(crate) sizes: Mutex<HashMap<String, (u64, serde_json::Value)>>,
+    /// `sample` of each table and columns asked, kept while its version stays the same.
+    pub(crate) samples: Mutex<HashMap<String, (u64, serde_json::Value)>>,
 }
 
 pub(crate) fn lerr(e: lance::Error) -> Error {
@@ -130,6 +132,7 @@ impl Tables {
             index_columns: Mutex::default(),
             compactions: Mutex::default(),
             sizes: Mutex::default(),
+            samples: Mutex::default(),
         }
     }
 
