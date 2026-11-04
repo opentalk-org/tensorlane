@@ -87,7 +87,7 @@ enum Command {
         cluster: Option<String>,
         #[arg(long)]
         project: Option<String>,
-        /// First rows of each stored table shown in its box.
+        /// First rows of each stored table and computed column shown in its box.
         #[arg(long, default_value_t = 2)]
         rows: usize,
     },

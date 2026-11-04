@@ -36,7 +36,8 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
 
 ## What is drawn
 
-One set of rules applies to every box and edge.
+One set of rules applies to every box and edge. Tables and ops are separate boxes:
+square corners (`┌┐└┘`) for tables, round ones (`╭╮╰╯`) for ops.
 
 **Box titles** are `<kind> `name``:
 
@@ -46,36 +47,62 @@ One set of rules applies to every box and edge.
 | `table` | a 1→N op's output, `t.of(T)`, a table the project did not define, a system table |
 | `streaming call` | an N→M or source call's yields |
 | `view` | a view; its markers say `row-local` (it streams) or `set-based` (it waits for complete inputs), and `store=False` when it is computed when read |
-| `value` | an N→1 or value call |
+| `op` | a call: a computed column, or the call writing a yields table (round corners) |
+| `value` | an N→1 or value call (round corners) |
 | `external parquet`, `external delta`, `external iceberg` | an external snapshot a view reads |
 
-- **Markers** are the second line, when there are any: `row-local` or `set-based`,
-  `store=False` (explicit, or the default of an unnamed op), `by=<key>`, `count=<n>` (the
-  worker's processes, or DDP ranks), `@graph <name>` (`@graph <outer> › <inner>` for nested graphs; a graph defined inside a
-  function shows its own name, not `f.<locals>.g`).
-- **Computed columns** and calls with no input edge are two lines in the box:
-  `words = word_count(text)`, then `  1→1 (return) · on <worker>`.
-- **Table.** The first two user columns, then the arrays, tensors and blobs among the
-  others, then the remaining user columns in definition order, then `_id`. `_pos`,
-  `_parent`, `_job`, `_call`, `_cursor` and the `type` column of a yields table are left
-  out. A box shows as many columns as fit at 6 characters each; a last `+k` cell counts
-  the others. Headers are never cut below 6 characters.
+- **Markers** are the second line, when there are any. A view's are `row-local` or
+  `set-based` and `store=False`. An op's are `store=False` (explicit, or the default of
+  an unnamed op), `by=<key>`, `count=<n>` (the worker's processes, or DDP ranks), and
+  `@graph <name>` (`@graph <outer> › <inner>` for nested graphs; a graph defined inside
+  a function shows its own name, not `f.<locals>.g`).
+- **Op boxes.** One box per call, even when two calls of the same op write different
+  tables. The lines under the markers are:
+  - the call with all its arguments, as in `score_asr(task, generated)`;
+  - the shape and the worker: `1→1 (return) · on <worker>`;
+  - where the output goes: `→ samples.asr` (a column), `→ parts` (a yields table) or
+    `→ value`;
+  - with `JOB_ID`, `done N · cached M`;
+  - with `--rows`, the first rows of the column it computes, when it has any.
+
+  Shapes use the API's terms: `1→1 (return)`, `1→N (yield)`, `N→M (yield)`,
+  `N→1 (return)`, `0→N (yield)` (a source) and `0→1 (return)` (a value call). `+ stream in`
+  marks a per-row op reading a stream, and `+ .result` a call whose return value is read.
+- **Table.** A table box shows its own columns. The columns its ops compute are in the
+  op boxes. The order is:
+  - the first two user columns;
+  - the arrays, tensors and blobs among the others;
+  - the remaining user columns, in definition order;
+  - `_id`.
+
+  `_pos`, `_parent`, `_job`, `_call`, `_cursor` and the `type` column of a yields table
+  are left out. A box shows as many columns as fit at 6 characters each, and a last `+k`
+  cell counts the others. Headers are never cut below 6 characters.
 - **Cells** are left-aligned and cut with `…` at the column width. Arrays and tensors
   show their dtype and shape (`f32[2×4]`), blobs `blob:<first 8 hex>`, structs as Arrow
   prints them (`{total: 12.0, items: 2}`).
-- **Edge labels** are three lines, each left out only when empty: the shape, the call
-  with all its arguments, the worker (`on <worker>`). A label is never cut: it wraps
-  after a space, `(`, `,`, `.` or `=` to the room left of the next line. One that does
-  not fit in 6 lines, or has a piece wider than the room, gets a number `[k]` on the
-  edge and its full text in the legend under the drawing:
-  `[k] from `a` to `b`: shape · call · worker`. Shapes use the API's terms:
-  `1→1 (return)`, `1→N (yield)`, `N→M (yield)`, `N→1 (return)`, `0→N (yield)` (a source),
-  `0→1 (return)` (a value call), with `+ stream in` for a per-row op reading a stream
-  and `+ .result` when something reads the call's return value. A view's inputs are
-  labelled `SQL`, `t.of(T)` `.of(T)`, a Value argument `value in (param=)`.
-- **Counts.** With `JOB_ID`, `done N · cached M` follows the worker line of each edge and
-  computed column, and the title block of each view.
-- An edge that closes a feedback loop (§3.10) points up and is labelled `loop`.
+- **Edges** are dependencies:
+  - A call reading a computed column has an arrow from the op box that computes it.
+  - A call reading only the table's own columns, or its rows or a stream of them, has an
+    arrow from the table. A call that reads a computed column of a table has no arrow
+    from that table: the row comes with the column.
+  - A call writing a yields table has an arrow into that table.
+  - A view has an arrow from each op box whose column its SQL names (`*` names every
+    column). An input table none of whose computed columns the SQL names has its arrow
+    from the table box.
+  - An edge closing a feedback loop (§3.10) points up and is labelled `loop`.
+- **Edge labels.** Only these edges carry labels: `t.of(T)` (`.of(T)`), a Value argument
+  (`value in (param=)`), an `init=` Value (`value in (init param=)`), and a loop. A label
+  is never cut: it wraps after a space, `(`, `,`, `.` or `=` to the room left of the
+  next line. A label that does not fit in 6 lines, or has a piece wider than the room,
+  gets a number `[k]` on the edge and its full text in the legend under the drawing:
+  `[k] from `a` to `b`: <label lines>`.
+- **Counts.** With `JOB_ID`, each op box and each view shows `done N · cached M`. Without
+  `JOB_ID`, no box has counters.
+- **`fg.edges`** has one row per input of each table and value box: the inputs as
+  `p.run` wires them, not the drawn arrows. A computed column's row has the table as
+  both `upstream` and `downstream`, and `label` holds the op box's shape, call and
+  worker.
 
 ## Layout
 
@@ -87,14 +114,15 @@ One set of rules applies to every box and edge.
 └──────────────────────┘     └──────────┬───────────┘
                                         v
 ┌──────────────────────┐     ┌──────────────────────┐
-│ route                │<────│ rows and slots       │
-│ trunks, lanes,       │     │ 3 boxes of 34 cols,  │
+│ route                │<────│ rows and places      │
+│ trunks, lanes,       │     │ boxes sized to text, │
 │ one row per turn     │     │ gutters of 9         │
 └──────────────────────┘     └──────────────────────┘
 ```
 
-- **Width.** Every box is 34 columns wide; a row holds 3 boxes with gutters of 9, so no
-  line passes 120 columns. Box text and cells are cut with `…` to fit; labels are not.
+- **Width.** A box is as wide as its longest line, from 16 to 55 columns. Box text that
+  is longer wraps like a label. Only table cells are cut with `…`. A row holds the boxes
+  of a layer that fit in 120 columns with gutters of 9, so no line passes 120 columns.
 - **Parts.** The boxes and edges of each weakly connected part are drawn on their own.
 - **Loops.** A depth-first search in box order finds the edges that close cycles; they
   are laid out reversed and drawn with the arrowhead at the top.
@@ -102,15 +130,16 @@ One set of rules applies to every box and edge.
   more boxes than a row holds continues on the next row.
 - **Order.** Barycenter sweeps, down then up, until the order no longer changes (at most
   64); the order with the fewest crossings between adjacent layers is kept.
-- **Slots.** Each row takes the slots nearest the centers of its boxes' predecessors, so
-  edges run straight down where they can; a row with no predecessors is centered.
+- **Places.** Each box sits with its center as near the centers of its predecessors as
+  the row allows, so edges run straight down where they can. Neighbors that would overlap
+  move as one block, centered on what they want. A row with no predecessors is centered.
 - **Trunks.** A box's edges to several boxes of the next row leave by one port and split
   (`┬`); edges from several boxes into one merge before its port. A box's edges to rows
   further down share one lane, which each leaves above its target.
 - **Lanes.** A lane is a column clear of the boxes of the rows it passes (with a blank
   column beside them when there is room) and of every other lane in those rows and
   channels. When no column is free, the layer the lane passes holds one box fewer per
-  row (2, then 1) and the part is drawn again; only with one box in every row and still
+  row and the part is drawn again, down to one box per row; only with one box in every row and still
   no free column would two lanes share one. No edge passes through a box.
 - **Routing.** Between two rows, labelled edges go first, rightmost first. Each takes
   one row to turn, and its label rows beside its line: before the turn beside the line

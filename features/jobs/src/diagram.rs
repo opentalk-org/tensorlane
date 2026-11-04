@@ -8,7 +8,7 @@ use datafusion::arrow::datatypes::{DataType, Field};
 use datafusion::arrow::util::display::{ArrayFormatter, FormatOptions};
 use fg_catalog::Catalog;
 use fg_core::{Error, Result};
-use fg_graph::{Counts, Described, Sample};
+use fg_graph::{BoxKind, Counts, Described, Sample};
 use fg_protocol::{GraphSpec, Progress};
 use fg_sql::{Params, Snapshot, SqlEngine};
 use futures::TryStreamExt;
@@ -54,10 +54,10 @@ pub async fn diagram(
     Ok(fg_graph::render(&d.diagram))
 }
 
-/// What `fg diagram` draws, as JSON for `fg ui`: `boxes` (key, title, notes, columns,
-/// rows, and the `part`, `layer` and `order` of the text layout) and `flows` (the rows of
-/// `fg.edges`: upstream, downstream, op, label). It carries no counters; `fg ui` polls
-/// them apart.
+/// What `fg diagram` draws, as JSON for `fg ui`: `boxes` (key, `kind` "table" or "op",
+/// title, notes, columns, rows, the op or view whose counters it shows, and the `part`,
+/// `layer` and `order` of the text layout) and `edges` (from, to, label). It carries no
+/// counters; `fg ui` polls them apart.
 pub async fn graph(
     catalog: &Catalog,
     sql: &SqlEngine,
@@ -77,29 +77,28 @@ pub async fn graph(
             let p = places.get(&b.key);
             serde_json::json!({
                 "key": b.key,
+                "kind": match b.kind {
+                    BoxKind::Table => "table",
+                    BoxKind::Op => "op",
+                },
                 "title": b.title,
                 "notes": b.notes,
                 "columns": b.columns,
                 "rows": b.rows,
+                "counters": d.counters.get(&b.key),
                 "part": p.map(|p| p.part),
                 "layer": p.map(|p| p.layer),
                 "order": p.map(|p| p.order),
             })
         })
         .collect();
-    let flows: Vec<serde_json::Value> = d
-        .flows
+    let edges: Vec<serde_json::Value> = d
+        .diagram
+        .edges
         .iter()
-        .map(|f| {
-            serde_json::json!({
-                "upstream": f.upstream,
-                "downstream": f.downstream,
-                "op": f.op,
-                "label": f.label,
-            })
-        })
+        .map(|e| serde_json::json!({"from": e.from, "to": e.to, "label": e.label}))
         .collect();
-    Ok(serde_json::json!({"boxes": boxes, "flows": flows}))
+    Ok(serde_json::json!({"boxes": boxes, "edges": edges}))
 }
 
 async fn described(
@@ -117,7 +116,13 @@ async fn described(
             let Some((_, graph, _)) = graphs.iter().find(|(j, _, _)| j == id) else {
                 return Err(Error::Definition(format!("no job {id} in this project")));
             };
-            fg_graph::describe(&parse(graph)?, &set_based, counts, None)?
+            fg_graph::describe(
+                &parse(graph)?,
+                &set_based,
+                &fg_sql::identifiers,
+                counts,
+                None,
+            )?
         }
         None => {
             if graphs.is_empty() {
@@ -138,6 +143,7 @@ async fn described(
                 all.push(fg_graph::describe(
                     &spec,
                     &set_based,
+                    &fg_sql::identifiers,
                     &Counts::new(),
                     Some(&current),
                 )?);
@@ -150,16 +156,31 @@ async fn described(
 }
 
 /// Fill each box with its table's columns and first `rows` rows by position, read as
-/// committed: user columns in definition order, then `_id`. A table nothing has committed
-/// yet keeps the columns its definition names.
+/// committed: user columns in definition order, then `_id`; an op's box with its column's
+/// first rows, when there are any. A table nothing has committed yet keeps the columns its
+/// definition names.
 async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
+    let none: &[String] = &[];
     for b in &mut d.diagram.boxes {
-        let (table, limit, yields) = match d.samples.get(&b.key) {
-            Some(Sample::Rows { table, yields }) => (table, rows, *yields),
-            Some(Sample::Columns { table }) => (table, 0, false),
+        let (table, limit, yields, computed, only) = match d.samples.get(&b.key) {
+            Some(Sample::Rows {
+                table,
+                yields,
+                computed,
+            }) => (table, rows, *yields, computed.as_slice(), None),
+            Some(Sample::Columns { table }) => (table, 0, false, none, None),
+            Some(Sample::Column { table, column }) if rows > 0 => {
+                (table, rows, false, none, Some(column))
+            }
             _ => continue,
         };
-        let query = format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}");
+        let query = match only {
+            Some(c) => format!(
+                "SELECT \"{}\", _id FROM \"{table}\" ORDER BY _pos LIMIT {limit}",
+                c.replace('"', "\"\"")
+            ),
+            None => format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}"),
+        };
         let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
             continue;
         };
@@ -167,11 +188,15 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
         let Ok(batches) = stream.try_collect::<Vec<_>>().await else {
             continue;
         };
+        if only.is_some() && batches.iter().all(|b| b.num_rows() == 0) {
+            continue;
+        }
         let shown = |i: &usize| {
             let name = schema.field(*i).name();
             !HIDDEN.contains(&name.as_str())
-                && !name.starts_with('~')
+                && (only.is_some() || !name.starts_with('~'))
                 && !(yields && name == "type")
+                && !computed.contains(name)
         };
         let id = schema.index_of("_id").ok();
         // The first two user columns, then arrays, tensors and blobs (which a box shows

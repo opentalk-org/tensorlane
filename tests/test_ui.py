@@ -102,11 +102,11 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     assert first.status == "succeeded", first._error
     u = ui()
     g = u.get("/graph?job=" + first.id)
-    [box] = [b for b in g["boxes"] if b["key"] == "t"]
-    assert box["layer"] == 0 and box["part"] == 0 and box["rows"]
-    assert {"upstream": "t", "downstream": "t", "op": "double"}.items() <= next(
-        f for f in g["flows"] if f["op"] == "double"
-    ).items()
+    [table] = [b for b in g["boxes"] if b["key"] == "t"]
+    [op] = [b for b in g["boxes"] if b["counters"] == "double"]
+    assert (table["kind"], table["layer"], op["kind"]) == ("table", 0, "op")
+    assert table["rows"] and op["layer"] > table["layer"]
+    assert {(e["from"], e["to"]) for e in g["edges"]} >= {("t", op["key"])}
     done = u.get("/progress?job=" + first.id)
     assert done["status"] == "succeeded"
     assert {k: done["ops"]["double"][k] for k in ("done", "cached")} == {"done": 5, "cached": 0}

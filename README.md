@@ -49,35 +49,40 @@ on one machine: `uv run --project python python examples/tour/tour.py test`.
 
 ## `fg diagram`
 
-`fg diagram` prints a project's pipeline as a box drawing: one box per table, view and
-Value with its columns and first rows, and one edge per input labelled with its shape,
-call and placement ([docs/features/graph.md](docs/features/graph.md)). The tour prints it after its first section,
-one fence per connected part; these are the first 25 rows of the first part:
+`fg diagram` prints a project's pipeline as a box drawing
+([docs/features/graph.md](docs/features/graph.md)):
+- one square box per table and view, with its columns and first rows;
+- one round box per call, with its op, its arguments, its shape and worker, and the
+  column or table it writes;
+- one arrow per dependency, from the box computing what a call or view reads.
+
+The tour prints it after its first section, one fence per connected part. These are the
+first 25 rows of the first part:
 
 ```text
-┌────────────────────────────────┐         ┌────────────────────────────────┐         ┌────────────────────────────────┐
-│ editable table `products`      │         │ editable table `reviews`       │         │ editable table `customers`     │
-│ band = price_band(price)       │         │ words = word_count(~clean)     │         │ id │ name       │ country │ +1 │
-│   1→1 (return) · on default    │         │   1→1 (return) · on default    │         │ c0 │ customer 0 │ PL      │    │
-│ id │ title  │ category │ +3    │         │ ~clean = clean(text)           │         └────────────────┬───────────────┘
-│ p1 │ item 1 │ games    │       │         │   1→1 (return) · on default    │                          │
-└────────────────┬───────────────┘         │ language = language(~clean, k… │                          │
-                 │                         │   1→1 (return) · on default    │                          │
-                 │                         │ id  │ product │ customer │ +5  │                          │
-                 │                         │ r00 │ p1      │ c0       │     │                          │
-                 │                         └────────────────┬───────────────┘                          │
-                 │                                          ├─────────────────┐                        │
-                 │                                          │ N→1 (return)    │                        │
-                 │                                          │ vocabulary(     │                        │
-                 │                                          │ reviews.text)   │                        │
-                 │                                          │ on default      │                        │
-                 │                                          │                 │  ┌─────────────────────┘
-                 └────────────────────┐                     │                 │  │
-                                      │                     v                 │  │
-                                      │    ┌────────────────────────────────┐ │  │
-                                      │    │ value `vocabulary`             │ │  │
-                                      │    └────────────────┬───────────────┘ │  │
-                                      │                     │    ┌────────────┤  │
-                                      │                     │    │ 1→N (      │  │
-                                      │                     │    │ yield)     │  │
+┌──────────────────────────────────────────────┐         ┌─────────────────────────────────────────────────────┐
+│ editable table `products`                    │         │ editable table `reviews`                            │
+│ id │ title  │ category │ price │ _id         │         │ id  │ product │ customer │ text       │ stars │ _id │
+│ p1 │ item 1 │ games    │ 7.5   │ p1          │         │ r00 │ p1      │ c0       │ Great boo… │ 5     │ r00 │
+└───────────────────────┬──────────────────────┘         └──────────────────────────┬──────────────────────────┘
+                        │                                                           │
+                        │              ┌────────────────────────────────────────┐   │
+                        │              │ editable table `customers`             │   │
+                        │              │ id │ name       │ country │ _id        │   │
+                        │              │ c0 │ customer 0 │ PL      │ c0         │   │
+                        │              └────────────────────┬───────────────────┘   │
+                        │                                   │    ┌──────────────────┴──────────────────┐
+        ┌───────────────┼───────────────────────────────────┘    │                                     │
+        │               v                                        v                                     v
+        │ ╭───────────────────────────╮            ╭───────────────────────────╮         ╭───────────────────────────╮
+        │ │ op `price_band`           │            │ value `vocabulary`        │         │ op `clean`                │
+        │ │ price_band(price)         │            │ store=False               │         │ store=False               │
+        │ │ 1→1 (return) · on default │            │ vocabulary(reviews.text)  │         │ clean(text)               │
+        │ │ → products.band           │            │ N→1 (return) · on default │         │ 1→1 (return) · on default │
+        │ │ band   │ _id              │            │ → value                   │         │ → reviews.~clean          │
+        │ │ budget │ p1               │            ╰─────────────┬─────────────╯         ╰─────────────┬─────────────╯
+        │ ╰─────────────┬─────────────╯                          │                                     │
+        │               │                         ┌──────────────┼─────┬─────────────────────────┬─────┘
+        │               │                         │              └─────┼┐                        │
+        │               └─────────┐               │                    ││                        │
 ```

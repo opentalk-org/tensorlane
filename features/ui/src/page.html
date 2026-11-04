@@ -39,6 +39,7 @@ main.drag { cursor: grabbing; }
 #edges text { fill: var(--muted); font-size: 11px; }
 .box { position: absolute; width: 300px; background: var(--box); border: 1px solid var(--box-line);
   border-radius: 6px; padding: 8px 10px; cursor: pointer; }
+.box.op { border-radius: 14px; border-color: var(--accent); }
 .box.sel { outline: 2px solid var(--accent); }
 .box .title { font-weight: 600; overflow-wrap: anywhere; }
 .box .note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
@@ -48,8 +49,6 @@ main.drag { cursor: grabbing; }
 .op .nums { color: var(--muted); font-variant-numeric: tabular-nums; }
 .bar { height: 4px; background: var(--track); border-radius: 2px; overflow: hidden; display: flex; margin-top: 3px; }
 .bar i { display: block; height: 100%; }
-.lane { display: block; margin-top: 3px; overflow: visible; }
-.lane path { stroke: var(--track); stroke-width: 2; }
 table.sample { margin-top: 6px; border-collapse: collapse; width: 100%; table-layout: fixed;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 table.sample td, table.sample th { border-top: 1px solid var(--track); padding: 1px 4px 1px 0;
@@ -94,7 +93,7 @@ const POLL_MS = 1000;
 const JOBS_MS = 5000;
 const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
-const BOX_W = 300, GAP_X = 140, GAP_Y = 28, PART_GAP = 60, LANE_W = 278;
+const BOX_W = 300, GAP_X = 140, GAP_Y = 28, PART_GAP = 60;
 const NS = "http://www.w3.org/2000/svg";
 
 const $ = (id) => document.getElementById(id);
@@ -268,17 +267,15 @@ function update() {
 }
 
 // ── drawing ─────────────────────────────────────────────────────────────────
-function opsOf(key) {
-  const seen = new Set();
-  for (const f of graph.flows) if (f.downstream === key && f.op) seen.add(f.op);
-  return [...seen];
+function opsOf(b) {
+  return b.counters ? [b.counters] : [];
 }
 
 function boxElement(b) {
-  const d = el("div", "box");
+  const d = el("div", b.kind === "op" ? "box op" : "box");
   d.append(el("div", "title", b.title));
   for (const n of b.notes) d.append(el("div", "note", n));
-  for (const op of opsOf(b.key)) {
+  for (const op of opsOf(b)) {
     const o = el("div", "op");
     const rate = el("span", "rate");
     o.append(rate, el("div", "name", op));
@@ -287,19 +284,7 @@ function boxElement(b) {
     for (const v of ["--computed", "--cached", "--failed"]) {
       const i = el("i"); i.style.background = `var(${v})`; bar.append(i);
     }
-    if (job) {
-      // A lane where the op's dots run: its rows, whatever table it reads them from.
-      const lane = document.createElementNS(NS, "svg");
-      lane.setAttribute("class", "lane");
-      lane.setAttribute("width", LANE_W);
-      lane.setAttribute("height", 10);
-      const path = document.createElementNS(NS, "path");
-      path.setAttribute("d", `M0,5 L${LANE_W},5`);
-      const g = document.createElementNS(NS, "g");
-      lane.append(path, g);
-      o.append(nums, bar, lane);
-      edges.push({ path, g, op, len: LANE_W, lane: true, spawn: 0, carry: 0, mix: [1, 0], dots: [] });
-    }
+    if (job) o.append(nums, bar);
     d.append(o);
     (opEls[op] = opEls[op] || []).push({ rate, nums, bar });
   }
@@ -358,9 +343,9 @@ function draw() {
   }
   svg.setAttribute("width", width + GAP_X);
   svg.setAttribute("height", top);
-  for (const f of graph.flows) {
-    if (!f.upstream || f.upstream === f.downstream) continue;
-    const a = pos[f.upstream], b = pos[f.downstream];
+  const counters = Object.fromEntries(graph.boxes.map((b) => [b.key, b.counters]));
+  for (const f of graph.edges) {
+    const a = pos[f.from], b = pos[f.to];
     if (!a || !b) continue;
     const x1 = a.x + BOX_W, y1 = a.y + Math.min(a.h / 2, 40);
     const x2 = b.x, y2 = b.y + Math.min(b.h / 2, 40);
@@ -391,7 +376,9 @@ function draw() {
     }
     const g = document.createElementNS(NS, "g");
     svg.append(g);
-    edges.push({ path, g, op: f.op, len: path.getTotalLength(), spawn: 0, carry: 0, mix: [1, 0], dots: [] });
+    // Rows into an op or view move at its rate; rows out of an op, at the op's.
+    const op = counters[f.to] || counters[f.from];
+    edges.push({ path, g, op, len: path.getTotalLength(), spawn: 0, carry: 0, mix: [1, 0], dots: [] });
   }
   const defs = document.createElementNS(NS, "defs");
   defs.innerHTML = '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker>';
@@ -421,7 +408,7 @@ function frame(now) {
     e.dots = e.dots.filter((d) => {
       d.s += dt / TRAVEL_S;
       if (d.s >= 1) { d.c.remove(); return false; }
-      const p = e.lane ? { x: d.s * e.len, y: 5 } : e.path.getPointAtLength(d.s * e.len);
+      const p = e.path.getPointAtLength(d.s * e.len);
       d.c.setAttribute("cx", p.x); d.c.setAttribute("cy", p.y);
       return true;
     });
@@ -477,7 +464,7 @@ async function openPanel(b) {
   p.append(close, el("h2", "", b.title));
   for (const n of b.notes) p.append(el("div", "note", n));
   p.classList.add("open");
-  const ops = opsOf(b.key);
+  const ops = opsOf(b);
   if (!ops.length) { p.append(el("h3", "", "No op or view writes this box")); return; }
   const list = ops.map(quote).join(", ");
   try {

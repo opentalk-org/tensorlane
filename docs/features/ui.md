@@ -17,13 +17,12 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 
 ## What the page shows
 
-- **Boxes and edges** are `fg diagram`'s: one box per table, view and value, one edge per
-  input of a node (the rows of `fg.edges`). Boxes sit in the layers and order of the text
+- **Boxes and edges** are `fg diagram`'s: a square box per table and view, a round one per
+  op, and an edge per dependency. Boxes sit in the layers and order of the text
   layout (`fg_graph::place`), layers left to right, connected parts one below the other.
-- **Per op in a box:** rows computed, cached, failed and queued, a bar of the three, and
+- **In each op and view box:** rows computed, cached, failed and queued, a bar of the three, and
   while the job runs, the estimated rows/s and the time to finish the queued rows.
-- **Dots** run along each input edge of an op, and along a lane under the op in its box,
-  while it finishes rows, coloured by what it finishes: computed, cached (a hit) or failed. Their rate grows with the logarithm of
+- **Dots** run along each edge into an op or view, and out of an op, while it finishes rows, coloured by what it finishes: computed, cached (a hit) or failed. Their rate grows with the logarithm of
   rows/s, so 10 and 10 000 rows/s both stay visible.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
@@ -42,7 +41,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
                                                                   runtime it names
 ```
 
-- `/graph` is `fg_jobs::graph`: the boxes, flows and sample rows `fg diagram` draws, with
+- `/graph` is `fg_jobs::graph`: the boxes, edges and sample rows `fg diagram` draws, with
   no counters. The page fetches it once per job it shows.
 - `/progress` is the job's status and per-op counters (`rows_in`, `done`, `cached`,
   `failed`), as `job.progress()` reads them. The page polls it every second while the job
@@ -58,7 +57,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   at a time, so a shorter window would read 0 between batches. The time shown after the
   queued rows is their count over that rate; rows the op has not read yet are not in it.
 - **Counters are per op, not per edge.** An op with two inputs animates both edges at its
-  own rate. An edge without an op (a `t.of(T)` selection) has no dots.
+  own rate.
 
 ## Access
 

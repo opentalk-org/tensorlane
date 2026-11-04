@@ -1,7 +1,8 @@
-//! What `fg diagram` draws from a `GraphSpec`: one box per table, view, value and external
-//! input, and one edge per input of a node, labelled with its shape, call and placement.
-//! Boxes are keyed by table and op names (node ids differ between client processes), so
-//! the same definitions give the same diagram.
+//! What `fg diagram` draws from a `GraphSpec`: one box per table, view and external input,
+//! one box per call (its op, call, shape, placement and output), and one edge per real
+//! dependency: from the op computing a column to each call and view reading it. Boxes are
+//! keyed by table names and by what each call writes (node ids differ between client
+//! processes), so the same definitions give the same diagram.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -9,7 +10,7 @@ use fg_core::Result;
 use fg_protocol::{ArgSpec, ArgValue, GraphSpec, NodeKind, NodeSpec, Shape, TableSource};
 
 use crate::index::GraphIndex;
-use crate::layout::{Diagram, Edge, NodeBox};
+use crate::layout::{BoxKind, Diagram, Edge, NodeBox};
 
 /// Rows done and cached per op (and per view), from a job's progress.
 pub type Counts = BTreeMap<String, (u64, u64)>;
@@ -17,11 +18,18 @@ pub type Counts = BTreeMap<String, (u64, u64)>;
 /// What the caller fills into a box from storage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sample {
-    /// Columns and the first rows of a stored table; `yields`: an op's yields table, whose
-    /// `type` column names the type of each yield.
+    /// Columns and the first rows of a stored table but its `computed` columns, which their
+    /// ops' boxes show; `yields`: an op's yields table, whose `type` column names the type of
+    /// each yield.
     Rows {
         table: String,
         yields: bool,
+        computed: Vec<String>,
+    },
+    /// The first rows of one computed column, in its op's box.
+    Column {
+        table: String,
+        column: String,
     },
     /// Columns only: a `store=False` view keeps no rows.
     Columns {
@@ -35,13 +43,15 @@ pub enum Sample {
 pub struct Described {
     pub diagram: Diagram,
     pub samples: BTreeMap<String, Sample>,
-    /// The rows of `fg.edges`: every edge of the diagram, then the ones it draws inside a box.
+    /// The rows of `fg.edges`: the inputs of each table and value box.
     pub flows: Vec<Flow>,
+    /// Box key → the op or view whose counters it shows (`fg ui`).
+    pub counters: BTreeMap<String, String>,
 }
 
-/// One input of a node (a row of `fg.edges`). Besides the diagram's edges, a column computed
-/// from its own table has `upstream` equal to `downstream`, and a box nothing flows into (an
-/// editable or external table, a source or value call) has one flow without `upstream`.
+/// One input of a table or value box (a row of `fg.edges`): a column computed from its own
+/// table has `upstream` equal to `downstream`, and a box nothing flows into (an editable or
+/// external table, a source or value call) has one flow without `upstream`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Flow {
     pub upstream: Option<String>,
@@ -90,6 +100,7 @@ struct Builder<'a> {
     counts: &'a Counts,
     current: Option<&'a BTreeSet<String>>,
     set_based: &'a SetBased,
+    view_reads: &'a ViewReads,
     /// Calls whose return value something reads (`.result`, `init=`).
     result_read: BTreeSet<String>,
     /// Box key → its markers (`store=False`, `by=`, `count=`, `@graph`), the box's second line.
@@ -105,16 +116,20 @@ struct Builder<'a> {
     table_box: BTreeMap<String, String>,
     /// Node id of an N→1 or value call → box key.
     value_box: BTreeMap<String, String>,
+    /// Node id of a call → its op's box key (a value call's is its value box).
+    op_box: BTreeMap<String, String>,
     /// Titles of anonymous boxes, to number repeats.
     seen: BTreeMap<String, usize>,
+    counters: BTreeMap<String, String>,
 }
 
 impl<'a> Builder<'a> {
-    fn add(&mut self, key: String, title: String, sample: Sample) -> String {
+    fn add(&mut self, key: String, kind: BoxKind, title: String, sample: Sample) -> String {
         if !self.by_key.contains_key(&key) {
             self.by_key.insert(key.clone(), self.boxes.len());
             self.boxes.push(NodeBox {
                 key: key.clone(),
+                kind,
                 title,
                 ..NodeBox::default()
             });
@@ -140,7 +155,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// The markers an op's options put on the box of its output.
+    /// The markers an op's options put on its box.
     fn mark_op(&mut self, key: &str, op: &str) {
         if let Ok(spec) = self.ix.op(op) {
             if !spec.options.store {
@@ -164,26 +179,29 @@ impl<'a> Builder<'a> {
             .find(|w| w.ops.iter().any(|o| o == op))
     }
 
-    fn edge(&mut self, from: Option<&str>, to: &str, op: Option<&str>, label: Vec<String>) {
+    /// A row of `fg.edges`.
+    fn flow(&mut self, from: Option<&str>, to: &str, op: Option<&str>, label: Vec<String>) {
         let flow = Flow {
             upstream: from.map(str::to_string),
             downstream: to.into(),
             op: op.map(str::to_string),
             label,
         };
-        if self.flows.contains(&flow) {
-            return;
+        if !self.flows.contains(&flow) {
+            self.flows.push(flow);
         }
-        if let Some(from) = from
-            && from != to
-        {
-            self.edges.push(Edge {
-                from: from.into(),
-                to: to.into(),
-                label: flow.label.clone(),
-            });
+    }
+
+    /// An arrow of the diagram.
+    fn link(&mut self, from: &str, to: &str, label: Vec<String>) {
+        let edge = Edge {
+            from: from.into(),
+            to: to.into(),
+            label,
+        };
+        if from != to && !self.edges.contains(&edge) {
+            self.edges.push(edge);
         }
-        self.flows.push(flow);
     }
 
     fn op_name(&self, node: &str) -> &'a str {
@@ -265,9 +283,11 @@ impl<'a> Builder<'a> {
     fn tables(&mut self) {
         for t in &self.spec.tables {
             let producer = self.ix.producer(&t.name).map(|n| &n.kind);
+            let computed: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
             let rows = Sample::Rows {
                 table: t.name.clone(),
                 yields: false,
+                computed: computed.clone(),
             };
             let mut marks: Vec<String> = vec![];
             let (title, sample) = match (&t.source, producer) {
@@ -315,6 +335,7 @@ impl<'a> Builder<'a> {
                         true => Sample::Rows {
                             table: t.name.clone(),
                             yields: true,
+                            computed,
                         },
                         false => Sample::None,
                     };
@@ -333,22 +354,11 @@ impl<'a> Builder<'a> {
                 true => t.name.clone(),
                 false => self.anonymous(title.clone()),
             };
-            let key = self.add(key, title, sample);
+            let key = self.add(key, BoxKind::Table, title, sample);
             for m in marks {
                 self.mark(&key, m);
             }
-            let columns: Vec<String> = t
-                .columns
-                .iter()
-                .filter(|c| c.stored)
-                .filter(|c| {
-                    self.current
-                        .is_none_or(|r| r.contains(&format!("{}.{}", t.name, c.name)))
-                })
-                .map(|c| c.name.clone())
-                .chain(["_id".to_string()])
-                .collect();
-            self.boxes[self.by_key[&key]].columns = columns;
+            self.boxes[self.by_key[&key]].columns = vec!["_id".into()];
             self.table_box.insert(t.name.clone(), key);
         }
         for n in &self.spec.nodes {
@@ -360,7 +370,8 @@ impl<'a> Builder<'a> {
             {
                 let title = format!("value `{op}`");
                 let key = self.anonymous(title.clone());
-                let key = self.add(key, title, Sample::None);
+                let key = self.add(key, BoxKind::Op, title, Sample::None);
+                self.counters.insert(key.clone(), op.clone());
                 self.value_box.insert(n.id.clone(), key);
             }
         }
@@ -371,9 +382,108 @@ impl<'a> Builder<'a> {
             return k.clone();
         }
         let title = external_title(table);
-        let key = self.add(table.to_string(), title, Sample::None);
+        let key = self.add(table.to_string(), BoxKind::Table, title, Sample::None);
         self.table_box.insert(table.to_string(), key.clone());
         key
+    }
+
+    /// What a call writes, `None` for a column whose recipe is not current.
+    fn output(&self, n: &NodeSpec, shape: Shape) -> Option<Output> {
+        match shape {
+            Shape::Row | Shape::RowStream => {
+                let (t, c) = self.ix.column_of(&n.id)?;
+                if !c.starts_with('~')
+                    && self
+                        .current
+                        .is_some_and(|r| !r.contains(&format!("{t}.{c}")))
+                {
+                    return None;
+                }
+                let column = self.column(c);
+                let sample = match self.ix.op_of(n).is_some_and(|o| o.options.store) {
+                    true => Sample::Column {
+                        table: t.into(),
+                        column: c.into(),
+                    },
+                    false => Sample::None,
+                };
+                let name = name_in(&self.table_box[t]);
+                Some(Output {
+                    written: format!("→ {name}.{column}"),
+                    key: format!("op:{}.{column}", self.table_box[t]),
+                    sample,
+                    yields: None,
+                })
+            }
+            Shape::Reduce | Shape::Value => Some(Output {
+                written: "→ value".into(),
+                key: self.value_box[&n.id].clone(),
+                sample: Sample::None,
+                yields: None,
+            }),
+            _ => {
+                let table = self.table_box.get(self.ix.table_of(&n.id)?)?.clone();
+                Some(Output {
+                    written: format!("→ {}", name_in(&table)),
+                    key: format!("op:{table}"),
+                    sample: Sample::None,
+                    yields: Some(table),
+                })
+            }
+        }
+    }
+
+    /// One box per call, before any edge: an edge may come from a call defined later.
+    fn op_boxes(&mut self) {
+        for n in &self.spec.nodes {
+            let NodeKind::Call { op, shape, .. } = &n.kind else {
+                continue;
+            };
+            let Some(Output {
+                written,
+                key,
+                sample,
+                ..
+            }) = self.output(n, *shape)
+            else {
+                continue;
+            };
+            let key = self.add(key, BoxKind::Op, format!("op `{op}`"), sample);
+            let shape_line = shape_label(*shape, self.result_read.contains(&n.id));
+            let lines = [
+                self.call_text(n),
+                format!("{shape_line} · {}", self.placement(op)),
+                written,
+            ];
+            for l in lines.into_iter().chain(self.counted(op)) {
+                self.note(&key, l);
+            }
+            self.mark_op(&key, op);
+            self.counters.insert(key.clone(), op.clone());
+            self.op_box.insert(n.id.clone(), key);
+        }
+    }
+
+    fn call_text(&self, n: &NodeSpec) -> String {
+        let NodeKind::Call { op, args, .. } = &n.kind else {
+            return String::new();
+        };
+        format!(
+            "{op}({})",
+            args.iter()
+                .map(|a| self.arg(a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    /// The op box computing a column, if it has one.
+    fn column_op(&self, table: &str, column: &str) -> Option<String> {
+        let node = match column.strip_prefix('~') {
+            Some(id) => Some(id.to_string()),
+            None => self.ix.column_node(table, column).map(|n| n.id.clone()),
+        };
+        node.and_then(|id| self.op_box.get(&id).cloned())
     }
 
     fn call(&mut self, n: &NodeSpec) {
@@ -387,114 +497,101 @@ impl<'a> Builder<'a> {
         else {
             return;
         };
-        let call = format!(
-            "{op}({})",
-            args.iter()
-                .map(|a| self.arg(a))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        let placement = self.placement(op);
-        let (target, column) = match shape {
-            Shape::Row | Shape::RowStream => {
-                let Some((t, c)) = self.ix.column_of(&n.id) else {
-                    return;
-                };
-                if !c.starts_with('~')
-                    && self
-                        .current
-                        .is_some_and(|r| !r.contains(&format!("{t}.{c}")))
-                {
-                    return;
-                }
-                (self.table_box[t].clone(), Some(self.column(c)))
-            }
-            Shape::Reduce | Shape::Value => (self.value_box[&n.id].clone(), None),
-            _ => match self.ix.table_of(&n.id) {
-                Some(t) => (self.table_box[t].clone(), None),
-                None => return,
-            },
+        let Some(Output {
+            key: me, yields, ..
+        }) = self.output(n, *shape)
+        else {
+            return;
         };
-        let counted = self.counted(op);
-        let shape_line = shape_label(*shape, self.result_read.contains(&n.id));
-        let mut label = vec![shape_line.clone(), call.clone(), placement.clone()];
-        label.extend(counted.clone());
-        if column.is_none() {
-            self.mark_op(&target, op);
-        }
+        let call = self.call_text(n);
+        let placement = self.placement(op);
+        let target = match shape {
+            Shape::Row | Shape::RowStream => {
+                let (t, _) = self.ix.column_of(&n.id).expect("an op box has a column");
+                self.table_box[t].clone()
+            }
+            Shape::Reduce | Shape::Value => me.clone(),
+            _ => yields.clone().expect("a yielding call has a table"),
+        };
+        let label = vec![
+            shape_label(*shape, self.result_read.contains(&n.id)),
+            call.clone(),
+            placement.clone(),
+        ];
         let mut sources: Vec<String> = vec![];
         if let Some(t) = row_table {
             sources.push(self.input_box(t));
         }
+        // Tables read, with the op boxes of the computed columns read from them: a table's
+        // arrow is drawn only when none of its computed columns is read, as for a view.
+        let mut reads: Vec<(String, Option<String>)> = vec![];
         for a in args {
-            match &a.value {
-                ArgValue::Stream { table, .. } | ArgValue::Rows { table } => {
-                    sources.push(self.input_box(table));
-                }
-                ArgValue::Column { table, .. } => sources.push(self.input_box(table)),
-                _ => {}
-            }
+            let (table, column) = match &a.value {
+                ArgValue::Stream { table, column, .. } => (table, column.as_deref()),
+                ArgValue::Rows { table } => (table, None),
+                ArgValue::Column { table, column, .. } => (table, Some(column.as_str())),
+                _ => continue,
+            };
+            let from = self.input_box(table);
+            sources.push(from.clone());
+            reads.push((from, column.and_then(|c| self.column_op(table, c))));
         }
-        let mut drawn = false;
         let mut uniq = BTreeSet::new();
         if sources.is_empty() {
-            self.edge(None, &target, Some(op), label.clone());
+            self.flow(None, &target, Some(op), label.clone());
         }
         for s in sources {
             if uniq.insert(s.clone()) {
-                self.edge(Some(&s), &target, Some(op), label.clone());
-                drawn |= s != target;
+                self.flow(Some(&s), &target, Some(op), label.clone());
             }
         }
-        // A column, or a call with no input drawn as an edge: two lines in its box.
-        let head = match &column {
-            Some(c) => Some(format!("{c} = {call}")),
-            None if !drawn => Some(call.clone()),
-            None => None,
-        };
-        if let Some(head) = head {
-            self.note(&target, head);
-            self.note(&target, format!("  {shape_line} · {placement}"));
-            if let Some(c) = counted {
-                self.note(&target, format!("  {c}"));
+        if reads.is_empty()
+            && let Some(t) = row_table
+        {
+            reads.push((self.input_box(t), None));
+        }
+        for (table, op) in &reads {
+            match op {
+                Some(op) => self.link(op, &me, vec![]),
+                None if !reads.iter().any(|(t, o)| t == table && o.is_some()) => {
+                    self.link(table, &me, vec![])
+                }
+                None => {}
             }
         }
-        for a in args {
-            if let ArgValue::Value { node } = &a.value
-                && let Some(from) = self.value_source(node)
-            {
-                self.edge(
+        if let Some(t) = &yields {
+            self.link(&me, t, vec![]);
+        }
+        let values = args
+            .iter()
+            .filter_map(|a| match &a.value {
+                ArgValue::Value { node } => Some((format!("{}=", a.param), node.clone())),
+                _ => None,
+            })
+            .chain(self.ix.op(op).into_iter().flat_map(|o| {
+                o.init_values
+                    .iter()
+                    .map(|iv| (format!("init {}=", iv.param), iv.node.clone()))
+            }))
+            .collect::<Vec<_>>();
+        for (param, node) in values {
+            let line = format!("value in ({param})");
+            if let Some(from) = self.value_source(&node) {
+                self.flow(
                     Some(&from),
                     &target,
                     Some(op),
-                    vec![
-                        format!("value in ({}=)", a.param),
-                        call.clone(),
-                        placement.clone(),
-                    ],
+                    vec![line.clone(), call.clone(), placement.clone()],
                 );
             }
-        }
-        if let Ok(o) = self.ix.op(op) {
-            for iv in &o.init_values {
-                if let Some(from) = self.value_source(&iv.node) {
-                    self.edge(
-                        Some(&from),
-                        &target,
-                        Some(op),
-                        vec![
-                            format!("value in (init {}=)", iv.param),
-                            call.clone(),
-                            placement.clone(),
-                        ],
-                    );
-                }
+            if let Some(from) = self.op_box.get(&node).cloned() {
+                self.link(&from, &me, vec![line]);
             }
         }
     }
 
     fn view(&mut self, n: &NodeSpec) {
-        let NodeKind::View { inputs, .. } = &n.kind else {
+        let NodeKind::View { inputs, sql, .. } = &n.kind else {
             return;
         };
         let Some(name) = self.ix.table_of(&n.id).map(str::to_string) else {
@@ -506,9 +603,28 @@ impl<'a> Builder<'a> {
         if let Some(c) = self.counted(&name) {
             self.note(&target, c);
         }
+        self.counters.insert(target.clone(), name.clone());
+        let words = (self.view_reads)(sql);
         for t in inputs {
             let from = self.input_box(t);
-            self.edge(Some(&from), &target, Some(&name), vec!["SQL".into()]);
+            self.flow(Some(&from), &target, Some(&name), vec!["SQL".into()]);
+            let computed: Vec<String> = self
+                .ix
+                .table(t)
+                .map(|spec| {
+                    spec.columns
+                        .iter()
+                        .filter(|c| words.contains("*") || words.contains(&c.name))
+                        .filter_map(|c| self.op_box.get(&c.node).cloned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if computed.is_empty() {
+                self.link(&from, &target, vec![]);
+            }
+            for op in computed {
+                self.link(&op, &target, vec![]);
+            }
         }
     }
 
@@ -527,12 +643,9 @@ impl<'a> Builder<'a> {
             return;
         };
         let from = self.input_box(table);
-        self.edge(
-            Some(&from),
-            &target,
-            None,
-            vec![format!(".of({})", short_type(type_name))],
-        );
+        let label = vec![format!(".of({})", short_type(type_name))];
+        self.flow(Some(&from), &target, None, label.clone());
+        self.link(&from, &target, label);
     }
 
     fn graph(&mut self, n: &NodeSpec) {
@@ -540,10 +653,9 @@ impl<'a> Builder<'a> {
             return;
         };
         for i in inner {
-            let target = self.value_box.get(i).cloned().or_else(|| {
+            let target = self.op_box.get(i).cloned().or_else(|| {
                 self.ix
                     .table_of(i)
-                    .or_else(|| self.ix.column_of(i).map(|(t, _)| t))
                     .and_then(|t| self.table_box.get(t).cloned())
             });
             if let Some(t) = target {
@@ -558,16 +670,36 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// What a call writes: its op box's `→` line, the box's key and sample, and the yields
+/// table's box of a call that yields rows.
+struct Output {
+    written: String,
+    key: String,
+    sample: Sample,
+    yields: Option<String>,
+}
+
+/// The name a box key stands for: a table's name, or `x` of an unnamed box `kind `x`#n`.
+fn name_in(key: &str) -> &str {
+    key.split('`').nth(1).unwrap_or(key)
+}
+
 /// Whether a view waits for complete inputs: `(sql, live inputs, upstream(a, b))`, as
 /// `fg_sql::classify` decides.
 pub type SetBased = dyn Fn(&str, &BTreeSet<String>, &dyn Fn(&str, &str) -> bool) -> bool;
 
+/// The identifiers a view's SQL names, `*` included: a view reads the computed columns it
+/// names, every one for `*`.
+pub type ViewReads = dyn Fn(&str) -> BTreeSet<String>;
+
 /// The diagram of one job's definitions. `set_based(sql, live inputs, upstream)` says whether a view
-/// waits for complete inputs; `counts` adds per-op progress; `current` (`table.column`),
-/// if given, keeps only the named columns whose recipes are current.
+/// waits for complete inputs; `view_reads` says which columns a view reads; `counts` adds
+/// per-op progress; `current` (`table.column`), if given, keeps only the named columns whose
+/// recipes are current.
 pub fn describe(
     spec: &GraphSpec,
     set_based: &SetBased,
+    view_reads: &ViewReads,
     counts: &Counts,
     current: Option<&BTreeSet<String>>,
 ) -> Result<Described> {
@@ -577,6 +709,7 @@ pub fn describe(
         counts,
         current,
         set_based,
+        view_reads,
         result_read: spec
             .nodes
             .iter()
@@ -605,9 +738,12 @@ pub fn describe(
         samples: BTreeMap::new(),
         table_box: BTreeMap::new(),
         value_box: BTreeMap::new(),
+        op_box: BTreeMap::new(),
+        counters: BTreeMap::new(),
         seen: BTreeMap::new(),
     };
     b.tables();
+    b.op_boxes();
     for n in &spec.nodes {
         match &n.kind {
             NodeKind::Call { .. } => b.call(n),
@@ -635,13 +771,14 @@ pub fn describe(
     let unfed: Vec<String> = b
         .boxes
         .iter()
+        .filter(|bx| bx.kind == BoxKind::Table || b.value_box.values().any(|k| *k == bx.key))
         .filter(|bx| !b.flows.iter().any(|f| f.downstream == bx.key))
         .map(|bx| bx.key.clone())
         .collect();
     for key in unfed {
-        b.edge(None, &key, None, vec![]);
+        b.flow(None, &key, None, vec![]);
     }
-    // The diagram's edges first, in its order.
+    // The inputs from other boxes first.
     b.flows
         .sort_by_key(|f| f.upstream.is_none() || f.upstream.as_ref() == Some(&f.downstream));
     Ok(Described {
@@ -651,6 +788,7 @@ pub fn describe(
         },
         samples: b.samples,
         flows: b.flows,
+        counters: b.counters,
     })
 }
 
@@ -675,6 +813,7 @@ pub fn merge(jobs: Vec<Described>) -> Described {
             }
         }
         out.samples.extend(d.samples);
+        out.counters.extend(d.counters);
     }
     out
 }
@@ -705,11 +844,12 @@ mod tests {
             },
             samples: BTreeMap::new(),
             flows: vec![],
+            counters: BTreeMap::new(),
         }
     }
 
     #[test]
-    fn flows_are_the_drawn_edges_then_columns_and_unfed_boxes() {
+    fn flows_are_inputs_of_tables_and_the_edges_go_through_op_boxes() {
         let op = |name: &str, generator: bool| {
             serde_json::json!({"name": name, "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
                 "is_class": false, "is_async": false, "is_generator": generator, "params": [{"name": "text", "stream": false}],
@@ -732,7 +872,12 @@ mod tests {
             ]
         }))
         .unwrap();
-        let d = describe(&spec, &|_, _, _| false, &Counts::new(), None).unwrap();
+        let words = |sql: &str| -> BTreeSet<String> {
+            sql.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(str::to_string)
+                .collect()
+        };
+        let d = describe(&spec, &|_, _, _| false, &words, &Counts::new(), None).unwrap();
         let flow = |up: Option<&str>, down: &str, op: Option<&str>, label: &[&str]| Flow {
             upstream: up.map(str::to_string),
             downstream: down.into(),
@@ -758,21 +903,263 @@ mod tests {
                 flow(None, "notes", None, &[]),
             ]
         );
-        let drawn: Vec<Edge> = d
-            .flows
+        let drawn: Vec<(&str, &str)> = d
+            .diagram
+            .edges
             .iter()
-            .filter_map(|f| {
-                let from = f.upstream.clone().filter(|u| *u != f.downstream)?;
-                Some(Edge {
-                    from,
-                    to: f.downstream.clone(),
-                    label: f.label.clone(),
-                })
-            })
+            .map(|e| (e.from.as_str(), e.to.as_str()))
             .collect();
         assert_eq!(
-            drawn, d.diagram.edges,
-            "the edges fg diagram draws, in its order"
+            drawn,
+            [
+                ("docs", "op:docs.words"),
+                ("docs", "op:parts"),
+                ("op:parts", "parts"),
+                ("parts", "long"),
+            ],
+            "each call is a box between what it reads and what it writes"
+        );
+        let words = &d
+            .diagram
+            .boxes
+            .iter()
+            .find(|b| b.key == "op:docs.words")
+            .unwrap();
+        assert_eq!(
+            (words.kind, words.title.as_str(), words.notes.as_slice()),
+            (
+                BoxKind::Op,
+                "op `words`",
+                &[
+                    "words(text)".to_string(),
+                    "1→1 (return) · on default".into(),
+                    "→ docs.words".into()
+                ][..]
+            )
+        );
+    }
+
+    /// The graph of `examples/speech/benchmark` (`_reference_graph` and `_sample_graph`):
+    /// the same five scorer ops run on `references` and on `samples`.
+    fn benchmark() -> GraphSpec {
+        use serde_json::{Value, json};
+        const SCORERS: [&str; 5] = ["acoustic", "asr", "voice", "utmos", "pesq"];
+        let mut ops: Vec<Value> = vec![];
+        let mut nodes: Vec<Value> = vec![];
+        let mut tables: Vec<Value> = vec![];
+        let mut op = |name: &str| {
+            if !ops.iter().any(|o| o["name"] == name) {
+                ops.push(json!({"name": name, "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
+                    "is_class": false, "is_async": false, "is_generator": false, "params": [],
+                    "options": {"batch": null, "by": null, "key": "id", "store": true, "concurrency": 1, "retries": 3, "timeout": null, "resume": null}}));
+            }
+        };
+        // `table.column = op(columns of table)`.
+        let mut columns: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let mut call = |nodes: &mut Vec<Value>,
+                        table: &str,
+                        column: &str,
+                        name: &str,
+                        args: &[&str]| {
+            op(name);
+            let id = format!("{table}.{column}");
+            nodes.push(json!({"id": id, "kind": "call", "op": name, "shape": "row", "key_base": "1".repeat(64), "row_table": table,
+                "args": args.iter().map(|a| json!({"param": a, "arg": "column", "table": table, "column": a, "fields": []})).collect::<Vec<_>>()}));
+            columns
+                .entry(table.into())
+                .or_default()
+                .push(json!({"name": column, "node": id, "stored": true}));
+        };
+        let view = |nodes: &mut Vec<Value>, name: &str, sql: &str, inputs: &[&str]| {
+            nodes.push(json!({"id": name, "kind": "view", "sql": sql, "params": {}, "store": true, "inputs": inputs}));
+        };
+        for (table, generate, args, features) in [
+            (
+                "references",
+                "reference_audio",
+                &["audio", "sha256"][..],
+                "reference_features",
+            ),
+            ("samples", "synthesize", &["task"][..], "generated_features"),
+        ] {
+            call(&mut nodes, table, "generated", generate, args);
+            for g in SCORERS {
+                call(
+                    &mut nodes,
+                    table,
+                    g,
+                    &format!("score_{g}_3f9a2c71d0"),
+                    &["task", "generated"],
+                );
+            }
+            call(
+                &mut nodes,
+                table,
+                "features",
+                features,
+                &["task", "generated", "acoustic", "asr"],
+            );
+        }
+        view(
+            &mut nodes,
+            "voice_calibration",
+            "SELECT speaker AS _id,speaker AS voice,array_agg(acoustic ORDER BY id) AS acoustic,array_agg(asr ORDER BY id) AS asr,array_agg(voice ORDER BY id) AS identity,array_agg(utmos ORDER BY id) AS utmos,array_agg(generated ORDER BY id) AS generated,array_agg(features ORDER BY id) AS features FROM references GROUP BY speaker",
+            &["references"],
+        );
+        call(
+            &mut nodes,
+            "voice_calibration",
+            "thresholds",
+            "calibrate_reference",
+            &[
+                "voice",
+                "acoustic",
+                "asr",
+                "identity",
+                "utmos",
+                "generated",
+                "features",
+            ],
+        );
+        view(
+            &mut nodes,
+            "repeats",
+            "SELECT concat(speaker, ':', case_id) AS _id, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings FROM samples GROUP BY speaker,case_id",
+            &["samples"],
+        );
+        call(
+            &mut nodes,
+            "repeats",
+            "similarity",
+            "repeat_identity",
+            &["embeddings"],
+        );
+        view(
+            &mut nodes,
+            "decisions",
+            "SELECT s._id,s.task,s.generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,c.thresholds AS calibration,r.similarity AS repeat_similarity FROM samples s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s.speaker=r.speaker AND s.case_id=r.case_id",
+            &["samples", "voice_calibration", "repeats"],
+        );
+        call(
+            &mut nodes,
+            "decisions",
+            "criteria",
+            "criteria",
+            &[
+                "task",
+                "generated",
+                "features",
+                "acoustic",
+                "asr",
+                "voice",
+                "utmos",
+                "calibration",
+                "repeat_similarity",
+            ],
+        );
+        view(
+            &mut nodes,
+            "voice_results",
+            "SELECT s.speaker AS _id,s.speaker AS speaker,array_agg(s.language ORDER BY s._id) AS languages,array_agg(d.criteria ORDER BY s._id) AS criteria,array_agg(s.asr.wer ORDER BY s._id) AS wer,array_agg(s.asr.cer ORDER BY s._id) AS cer,array_agg(s.utmos.utmosv2 ORDER BY s._id) AS utmos,array_agg(s.voice.voice_similarity ORDER BY s._id) AS similarity,array_agg(s.acoustic.phonemes_per_second ORDER BY s._id) AS rate FROM samples s JOIN decisions d ON s._id=d._id GROUP BY s.speaker",
+            &["samples", "decisions"],
+        );
+        call(
+            &mut nodes,
+            "voice_results",
+            "summary",
+            "aggregate_voice",
+            &[
+                "speaker",
+                "languages",
+                "criteria",
+                "wer",
+                "cer",
+                "utmos",
+                "similarity",
+                "rate",
+            ],
+        );
+        for t in ["references", "samples"] {
+            tables.push(
+                json!({"name": t, "source": "editable", "named": true, "columns": columns[t]}),
+            );
+        }
+        for t in ["voice_calibration", "repeats", "decisions", "voice_results"] {
+            tables.push(json!({"name": t, "source": "node", "node": t, "named": true, "columns": columns[t]}));
+        }
+        serde_json::from_value(json!({"ops": ops, "nodes": nodes, "tables": tables})).unwrap()
+    }
+
+    #[test]
+    fn the_benchmark_shows_each_op_and_its_real_inputs() {
+        let words = |sql: &str| -> BTreeSet<String> {
+            sql.split(|c: char| !c.is_alphanumeric() && c != '_')
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let d = describe(&benchmark(), &|_, _, _| true, &words, &Counts::new(), None).unwrap();
+        let into = |to: &str| -> BTreeSet<&str> {
+            d.diagram
+                .edges
+                .iter()
+                .filter(|e| e.to == to)
+                .map(|e| e.from.as_str())
+                .collect()
+        };
+        assert_eq!(
+            into("op:samples.features"),
+            [
+                "op:samples.generated",
+                "op:samples.acoustic",
+                "op:samples.asr"
+            ]
+            .into(),
+            "a computed column read comes from its op's box"
+        );
+        assert_eq!(
+            into("op:samples.generated"),
+            ["samples"].into(),
+            "a call reading only its table's own columns comes from the table"
+        );
+        assert_eq!(
+            into("repeats"),
+            ["op:samples.voice"].into(),
+            "a view reads the columns it names"
+        );
+        assert_eq!(
+            into("decisions"),
+            [
+                "op:samples.generated",
+                "op:samples.features",
+                "op:samples.acoustic",
+                "op:samples.asr",
+                "op:samples.voice",
+                "op:samples.utmos",
+                "op:voice_calibration.thresholds",
+                "op:repeats.similarity",
+            ]
+            .into()
+        );
+        assert_eq!(
+            into("op:references.asr"),
+            ["op:references.generated"].into(),
+            "one op called on two tables is two boxes"
+        );
+        let text = crate::render(&d.diagram);
+        assert!(
+            text.lines()
+                .all(|l| l.chars().count() <= crate::layout::WIDTH)
+        );
+        assert!(!text.contains('…'), "nothing is cut");
+        assert!(!text.contains("done "), "a definition has no counters");
+        let golden = concat!(env!("CARGO_MANIFEST_DIR"), "/src/diagram_golden.txt");
+        if std::env::var_os("FG_BLESS").is_some() {
+            std::fs::write(golden, &text).unwrap();
+        }
+        assert_eq!(
+            text,
+            std::fs::read_to_string(golden).unwrap_or_default(),
+            "FG_BLESS=1 rewrites src/diagram_golden.txt"
         );
     }
 

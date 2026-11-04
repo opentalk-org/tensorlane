@@ -14,4 +14,4 @@ pub use engine::{DELETED, POS_CARRY, Params, Snapshot, SqlEngine, bind};
 pub use external::{current_snapshot, parse_external};
 pub use refs::{RefShape, ref_shape};
 
-pub use rewrite::{VersionRef, referenced_tables, rewrite_versions};
+pub use rewrite::{VersionRef, identifiers, referenced_tables, rewrite_versions};
