@@ -23,7 +23,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
   - Brandes–Köpf placement centres each card among its neighbours;
-  - edges route orthogonally and merge where they share an end;
+  - edges route orthogonally, each entering and leaving a card at its own point;
   - machines, and workers when a machine has several, are compound nodes around their
     cards.
 

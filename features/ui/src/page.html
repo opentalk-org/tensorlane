@@ -430,7 +430,7 @@ function boxElement(b) {
 // ── layout ──────────────────────────────────────────────────────────────────
 // ELK's layered algorithm (vendor/elkjs) places the cards left to right: Coffman–Graham
 // layers keep sibling ops in one column, Brandes–Köpf places each card balanced among its
-// neighbours, and edges route orthogonally, merged where they share an end. Machines, and
+// neighbours, and edges route orthogonally, each into its own point on a card's side. Machines, and
 // workers when a machine has several, are compound nodes around their cards.
 const ELK_OPTIONS = {
   "elk.algorithm": "layered",
@@ -440,7 +440,9 @@ const ELK_OPTIONS = {
   "elk.layered.layering.strategy": "COFFMAN_GRAHAM",
   "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
   "elk.layered.nodePlacement.bk.fixedAlignment": "BALANCED",
-  "elk.layered.mergeEdges": "true",
+  "elk.layered.mergeEdges": "false",
+  "elk.spacing.edgeEdge": "8",
+  "elk.layered.spacing.edgeEdgeBetweenLayers": "8",
   "elk.layered.considerModelOrder.strategy": "NODES_AND_EDGES",
   "elk.layered.spacing.nodeNodeBetweenLayers": "56",
   "elk.spacing.nodeNode": "18",
