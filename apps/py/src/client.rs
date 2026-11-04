@@ -324,6 +324,10 @@ impl Client {
         Ok(())
     }
 
+    fn diagram(&self, py: Python<'_>, graph: String) -> PyResult<String> {
+        de(self.call(py, "draw", json!({"graph": graph, "rows": 2}))?)
+    }
+
     fn progress(&self, py: Python<'_>, job_id: String) -> PyResult<String> {
         de(self.call(py, "progress", json!({"job": job_id}))?)
     }

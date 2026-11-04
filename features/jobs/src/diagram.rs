@@ -101,6 +101,20 @@ pub async fn graph(
     Ok(serde_json::json!({"boxes": boxes, "edges": edges}))
 }
 
+/// `p.diagram`: the definitions in `graph`, drawn without a job: no counters, and the first
+/// `rows` rows of the tables already committed.
+pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<String> {
+    let mut d = fg_graph::describe(
+        graph,
+        &set_based,
+        &fg_sql::identifiers,
+        &Counts::new(),
+        None,
+    )?;
+    sample(&mut d, sql, rows).await;
+    Ok(fg_graph::render(&d.diagram))
+}
+
 async fn described(
     catalog: &Catalog,
     sql: &SqlEngine,

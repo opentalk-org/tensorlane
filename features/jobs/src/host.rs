@@ -1145,6 +1145,13 @@ impl ProjectHost {
         crate::diagram(&self.catalog, &self.sql, job, rows, live).await
     }
 
+    /// `p.diagram`: the definitions in `graph` (a `GraphSpec` as JSON), drawn without a job.
+    pub async fn draw(&self, graph: &str, rows: usize) -> Result<String> {
+        let spec: fg_protocol::GraphSpec =
+            serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
+        crate::draw(&self.sql, &spec, rows).await
+    }
+
     /// `fg ui`: the project's definitions, or what `job` ran, as JSON (`fg_jobs::graph`).
     pub async fn graph(&self, job: Option<&str>, rows: usize) -> Result<serde_json::Value> {
         crate::graph(&self.catalog, &self.sql, job, rows).await

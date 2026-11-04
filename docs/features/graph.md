@@ -1,6 +1,6 @@
 # Graph: `fg diagram`
 
-This page covers how `fg diagram` draws a project's pipeline: where the definitions come
+This page covers how `fg diagram` and `p.diagram` draw a project's pipeline: where the definitions come
 from, what each box and edge shows, and how the layout is computed. The definitions
 themselves are in [design.md](../design.md) §2, §3.1 and §3.6; the code is in
 `features/graph` (`diagram.rs`, `layout.rs`) and `features/jobs` (`diagram.rs`).
@@ -18,19 +18,25 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
   of a table replaces an earlier one, with the edges into it. A column whose recipe was
   removed (`del t["c"]`) is not drawn.
 - With `JOB_ID`: the definitions that job was submitted with, and the rows each op and
-  view computed (`done`) and took from the cache (`cached`). A running job shows its
-  counters only on a cluster; in test mode they are stored when the job ends.
+  view computed (`done`) and took from the cache (`cached`). A running job's counters are
+  live on a cluster; on a local store they are as of the job's last commit.
 - `--rows N` (default 2): the first N rows of each stored table, read as committed.
+- `p.diagram(*targets)` draws, without a job, the nodes `p.run(*targets)` would run: the
+  client builds the same `GraphSpec` and the node runtime of test mode, or the coordinator,
+  draws it with the same code, without counters. Nothing runs: no job, worker or model
+  load. It returns the markdown, ready to write to a `diagram.md`.
 - The output is one markdown ```` ```text ```` fence per connected part of the pipeline,
   in the order the parts' first boxes were defined, each under a line `From <roots>:`
   naming the boxes nothing feeds.
 
 ## Where the definitions come from
 
-- Defining nodes sends nothing (§3.9). `p.run` sends the `GraphSpec` of everything its
+- Defining nodes sends nothing (§3.9). `p.diagram` sends its `GraphSpec` to be drawn
+  and nothing records it. `p.run` sends the `GraphSpec` of everything its
   targets reach, and the coordinator stores it in the catalog table `job_graphs` next to
   the job. A node no job has reached is not in any diagram.
-- At the end of a job, the coordinator stores its per-op counters in the same row.
+- While a job runs, the coordinator stores its per-op counters in the same row at each
+  commit that changed them, and the final ones when the job ends.
 - Boxes are keyed by table and op names, never by node ids: node ids differ between
   client processes. The same definitions give the same bytes.
 

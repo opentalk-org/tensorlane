@@ -163,6 +163,12 @@ class Project:
         Planning errors: a node waiting for complete input downstream of a followed node; a
         listed node reading a listed table both directly and via an unlisted per-row node."""
 
+    def diagram(self, *targets: "Column | Table | Value") -> str:
+        """The nodes p.run(*targets) would run, as `fg diagram` draws them, without running
+        anything: no job, no worker, no model loads. Markdown, one fenced box drawing per
+        connected part (a table or view box per table, a round box per op); the tables
+        already committed show their first rows."""
+
     def job(self, id: str) -> "Job":
         """Attach to an existing job."""
 
@@ -307,7 +313,8 @@ class PermissionDenied(Exception):
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
 #              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the
-#              lines `fg diagram <job>` writes on the edge), rows_in (rows the op has read),
+#              shape, call and worker lines `fg diagram <job>` writes in the op's box;
+#              ["SQL"] for a view), rows_in (rows the op has read),
 #              queued (rows it has read and not finished); rows_in and queued are the op's,
 #              live while the job runs, NULL before it reads
 # fg.projects  name, store, created, opened (when a client last connected)

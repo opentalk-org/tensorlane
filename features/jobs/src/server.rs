@@ -2812,6 +2812,10 @@ impl Server {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
                 json!(host.diagram(job, rows).await?)
             }
+            "draw" => {
+                let rows = args["rows"].as_u64().unwrap_or(2) as usize;
+                json!(host.draw(arg_str(&args, "graph")?, rows).await?)
+            }
             "graph" => {
                 let job = args["job"].as_str();
                 if let Some(j) = job {

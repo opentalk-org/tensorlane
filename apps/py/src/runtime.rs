@@ -392,6 +392,12 @@ impl Runtime {
         block(py, &self.rt, async move { h.pin(&job_id).await })
     }
 
+    /// `p.diagram`: the definitions in `graph` (JSON) as `fg diagram` draws them.
+    fn diagram(&self, py: Python<'_>, graph: String) -> PyResult<String> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.draw(&graph, 2).await })
+    }
+
     /// Per-op counters as JSON.
     fn progress(&self, py: Python<'_>, job_id: String) -> PyResult<String> {
         let h = self.host.clone();

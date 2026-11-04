@@ -432,6 +432,16 @@ class Project:
         self._bundles.recorded()
         return job
 
+    def diagram(self, *targets: Column | Table | Value) -> str:
+        """The nodes that produce the targets as `fg diagram` draws them, without running
+        anything: markdown with one fenced box drawing per connected part."""
+        if not targets:
+            raise ValueError("p.diagram needs at least one target")
+        b = Builder(self)
+        for t in targets:
+            b.target(t)
+        return self._runtime.diagram(json.dumps(b.spec()))
+
     def _run_request(
         self,
         targets: Sequence[Column | Table | Value],

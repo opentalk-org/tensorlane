@@ -758,6 +758,36 @@ def diagram(p, *args):
 DIAGRAM = (pathlib.Path(__file__).parent / "diagram_golden.txt").read_text()
 
 
+class LoadsAModel:
+    """Fails if anything builds it: p.diagram loads no model."""
+
+    def __init__(self, path: str):
+        raise AssertionError("p.diagram loaded the model")
+
+    def __call__(self, text: str) -> str:
+        return text
+
+
+def test_p_diagram_draws_the_definitions_without_running_them(p):
+    samples = p.table("samples", None)
+    samples["heard"] = fg.op(LoadsAModel, init={"path": "asr.bin"})(samples.text)
+    samples["n"] = fg.op(words)(samples.heard)
+    out = p.diagram(samples.n)
+    assert out.startswith("From `samples`:\n\n```text\n")
+    assert "op `LoadsAModel`" in out and "op `words`" in out and "→ samples.n" in out
+    assert "done" not in out
+    assert rows(p, "SELECT id FROM fg.jobs") == []
+
+
+def test_p_diagram_draws_what_fg_diagram_draws_for_the_same_definitions(p):
+    docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
+    docs["words"] = fg.op(words)(docs.text)
+    parts = p.table("parts", fg.op(split, key=None)(docs.text))
+    j = p.run(docs.words, parts).wait()
+    assert j.status == "succeeded", j._error
+    assert p.diagram(docs.words, parts) == diagram(p)
+
+
 def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = fg.op(words)(docs.text)
