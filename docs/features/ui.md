@@ -41,6 +41,18 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   its edges, coloured computed, cached (a hit) or failed, sent out over the next second.
   Above 12 rows/s on the busiest op, one dot stands for several rows; the status line
   says how many.
+- **Machines and workers** are dashed outlines. An op belongs to the worker process its job's
+  calls ran on (`name@host:pid` in `fg.calls`, most calls first); without calls, to its
+  `on <worker>` line and that worker's host in `fg.workers`. Views belong to the job's home
+  node (its lease without partitions in `fg.nodes`), else to the only machine the ops ran
+  on. Tables stay outside: they live in the store.
+  - A machine's label: its host, up or down, CPU, GPU, memory, `--memory` budget and labels
+    from `fg.nodes`; in test mode `fg.nodes` is empty and the label says so.
+  - A worker's label: its name, status (and `reason`), live processes, CPU, GPU, memory,
+    transport and environment from `fg.workers`. A machine with one worker has one
+    outline with both labels.
+  - The cards of one machine, and within it of one worker, sit next to each other in each
+    column, so outlines do not overlap; they refresh every 5 s.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
 - **Clicking a card** opens a panel, refreshed every 3 s while the job runs:

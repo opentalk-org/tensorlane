@@ -36,6 +36,10 @@ main.drag { cursor: grabbing; }
 #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 #edges path { fill: none; stroke: var(--line); stroke-width: 1.5; }
 #edges text { fill: var(--muted); font-size: 11px; }
+#edges path.machine { fill: color-mix(in srgb, var(--muted) 4%, transparent); stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 8 5; }
+#edges path.worker { fill: none; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.2; stroke-dasharray: 4 4; }
+#edges text.machine-label { fill: var(--ink); font-size: 12px; }
+#edges text.worker-label { fill: var(--accent); font-size: 11px; }
 .box { position: absolute; width: 220px; background: var(--box); border: 1px solid var(--box-line);
   border-radius: 6px; padding: 8px 10px; cursor: pointer; transition: border-color .3s, box-shadow .3s; }
 .box:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
@@ -130,6 +134,8 @@ const WINDOW_S = 60;        // rates are averaged over this much history
 const TRAVEL_S = 1.6;       // a dot's time along one edge
 const MAX_DOTS_S = 12;      // above this many rows/s on an edge, one dot stands for several rows
 const BOX_W = 220, GAP_X = 110, GAP_Y = 22, PART_GAP = 50;
+// Room around the dashed outlines of machines and workers: padding, label line, gaps between them.
+const WORKER_PAD = 12, MACHINE_PAD = 26, LABEL_H = 16, WORKER_GAP = 2 * WORKER_PAD + LABEL_H + 8, MACHINE_GAP = 2 * MACHINE_PAD + 2 * LABEL_H + WORKER_PAD + 8, MARGIN = MACHINE_PAD + 2 * LABEL_H + WORKER_PAD + 8;
 const NS = "http://www.w3.org/2000/svg";
 
 const $ = (id) => document.getElementById(id);
@@ -172,6 +178,9 @@ let rates = {};            // op → {rDone, rCached, rFailed}, rows/s
 let history = {};          // op → [{t, done, cached, failed}], the last WINDOW_S seconds
 let unit = 1;              // rows per dot
 let moved = {};            // op → when its counters last changed (ms)
+let placement = {};        // op box key → {host, worker}: where its calls ran, else its worker's host
+let fleet = { workers: [], nodes: [] };
+let boxPos = {};           // box key → {x, y, h}, as drawn
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
@@ -180,6 +189,50 @@ let view = { x: 24, y: 24, k: 1 };
 let running = false;
 
 // ── jobs ────────────────────────────────────────────────────────────────────
+// Which machine and worker each op box runs on: the worker processes (`name@host:pid`) of
+// the job's calls, most calls first; without calls, its `on <worker>` line and the hosts
+// fg.workers lists for that worker.
+async function loadPlacement() {
+  const asked = job;
+  let calls = [];
+  try {
+    [fleet.workers, fleet.nodes, calls] = await Promise.all([
+      sql("SELECT name, process, host, env, cpu, gpu, memory, transport, status, reason, alive FROM fg.workers"),
+      sql("SELECT id, host, labels, cpu, gpu, memory, budget, alive, leases FROM fg.nodes"),
+      job ? sql(`SELECT op, worker, count(*) AS n FROM fg.calls WHERE job = ${quote(job)} AND worker <> '' GROUP BY op, worker`) : [],
+    ]);
+  } catch (e) { showError(e); return false; }
+  if (asked !== job || !graph) return false;
+  const ran = {};
+  for (const c of calls) {
+    const m = /^(.*)@([^:@]+)(?::.*)?$/.exec(c.worker);
+    if (!m) continue;
+    const best = ran[c.op];
+    if (!best || c.n > best.n) ran[c.op] = { worker: m[1], host: m[2], n: c.n };
+  }
+  const next = {};
+  for (const b of graph.boxes) {
+    if (b.kind !== "op" || !b.counters) continue;
+    const r = ran[b.counters];
+    if (r) { next[b.key] = { worker: r.worker, host: r.host }; continue; }
+    const on = b.notes.map((n) => / · on (\S+)/.exec(n)).find(Boolean);
+    if (!on) continue;
+    const hosts = fleet.workers.filter((w) => w.name === on[1]);
+    const live = hosts.filter((w) => w.alive);
+    const host = (live[0] || hosts[0] || {}).host;
+    if (host) next[b.key] = { worker: on[1], host };
+  }
+  // Views run on the job's home node: the node holding its lease without partitions, else
+  // the only machine its ops ran on.
+  const home = fleet.nodes.find((n) => (n.leases || []).some((l) => l.job === job && l.lo === null));
+  const hosts = new Set(Object.values(next).map((p) => p.host));
+  const viewHost = home ? home.host : hosts.size === 1 ? [...hosts][0] : null;
+  if (viewHost) for (const b of graph.boxes) if (b.counters && b.title.startsWith("view ")) next[b.key] = { worker: null, host: viewHost };
+  const changed = JSON.stringify(next) !== JSON.stringify(placement);
+  placement = next;
+  return changed;
+}
+
 async function loadJobs() {
   try {
     jobs = await sql("SELECT id, name, status, submitted, started FROM fg.jobs ORDER BY submitted DESC LIMIT 50");
@@ -194,7 +247,11 @@ async function loadJobs() {
   }
   const newest = jobs.length ? jobs[0].id : null;
   if (graph === null || ($("follow").checked && newest && newest !== keep)) select(newest);
-  else sel.value = keep || "";
+  else {
+    sel.value = keep || "";
+    if (graph && (await loadPlacement())) draw();
+    else if (graph) drawGroups();
+  }
 }
 
 async function select(id) {
@@ -209,6 +266,7 @@ async function select(id) {
     graph = await api("/graph" + (job ? "?job=" + encodeURIComponent(job) : ""));
     showError(null);
   } catch (e) { graph = { boxes: [], flows: [] }; showError(e); }
+  await loadPlacement();
   draw();
   if (job) await poll();
   else $("status").textContent = "definitions of every job; select a job for counters";
@@ -381,7 +439,7 @@ function boxElement(b) {
 // 4. Median sweeps order each layer to cut crossings; the order with fewest is kept.
 // 5. Each box and waypoint takes the y nearest the centers of its neighbours that the
 //    order allows (isotonic regression), sweeping right, left and both.
-function layoutPart(keys, links, size) {
+function layoutPart(keys, links, size, group) {
   const idx = new Map(keys.map((k, i) => [k, i]));
   const out = keys.map(() => []);
   for (const [a, b] of links) if (a !== b) out[idx.get(a)].push(idx.get(b));
@@ -460,8 +518,33 @@ function layoutPart(keys, links, size) {
     if (c < bestC) { bestC = c; best = order.map((l) => l.slice()); }
   }
   order = best;
+  // 4b. Boxes of one machine, and within it of one worker, sit next to each other in every
+  // layer, machines and workers in the order of their boxes' mean place.
+  const g = (v) => (nodes[v].dummy ? null : group(nodes[v].key));
+  const meanOf = (f) => {
+    const sum = {}, n = {};
+    order.forEach((l) => l.forEach((v, i) => { const k = g(v) && f(g(v)); if (k) { sum[k] = (sum[k] || 0) + i / l.length; n[k] = (n[k] || 0) + 1; } }));
+    return (k) => sum[k] / n[k];
+  };
+  const hostAt = meanOf((x) => x.host), workerAt = meanOf((x) => x.host + "\u0000" + x.worker);
+  order = order.map((l) => {
+    const slots = [], members = [];
+    l.forEach((v, i) => { if (g(v)) { slots.push(i); members.push([v, i]); } });
+    members.sort(([a, i], [b, j]) => hostAt(g(a).host) - hostAt(g(b).host) || g(a).host.localeCompare(g(b).host)
+      || workerAt(g(a).host + "\u0000" + g(a).worker) - workerAt(g(b).host + "\u0000" + g(b).worker) || i - j);
+    const out = l.slice();
+    slots.forEach((s, k) => { out[s] = members[k][0]; });
+    return out;
+  });
   // 5. y
-  const gap = (a, b) => (nodes[a].dummy && nodes[b].dummy ? 10 : nodes[a].dummy || nodes[b].dummy ? 16 : GAP_Y);
+  const apart = (a, b) => {
+    if (nodes[a].dummy || nodes[b].dummy) return 0;
+    const x = g(a), z = g(b);
+    if (!x && !z) return 0;
+    if (!x || !z || x.host !== z.host) return MACHINE_GAP;
+    return x.worker !== z.worker ? WORKER_GAP : 0;
+  };
+  const gap = (a, b) => apart(a, b) + (nodes[a].dummy && nodes[b].dummy ? 10 : nodes[a].dummy || nodes[b].dummy ? 16 : GAP_Y);
   const y = new Array(nodes.length).fill(0);
   for (const l of order) { let t = 0; for (let i = 0; i < l.length; i++) { if (i) t += gap(l[i - 1], l[i]); y[l[i]] = t; t += nodes[l[i]].h; } }
   const mid = (v) => y[v] + nodes[v].h / 2;
@@ -510,7 +593,7 @@ function draw() {
     boxEls[b.key] = d;
   }
   const pos = {}, routes = {};
-  let top = 0, width = 0;
+  let top = MARGIN, width = 0;
   // Connected parts, one below the other, in the order of their first box.
   const root = Object.fromEntries(graph.boxes.map((b) => [b.key, b.key]));
   const find = (k) => (root[k] === k ? k : (root[k] = find(root[k])));
@@ -520,8 +603,8 @@ function draw() {
   for (const keys of parts.values()) {
     const inPart = new Set(keys);
     const links = graph.edges.filter((f) => inPart.has(f.from) && inPart.has(f.to)).map((f) => [f.from, f.to]);
-    const r = layoutPart(keys, links, (k) => boxEls[k].offsetHeight);
-    const xOf = (l) => l * (BOX_W + GAP_X);
+    const r = layoutPart(keys, links, (k) => boxEls[k].offsetHeight, (k) => placement[k] || null);
+    const xOf = (l) => MARGIN + l * (BOX_W + GAP_X);
     for (const [k, p] of Object.entries(r.pos)) {
       pos[k] = { x: xOf(p.layer), y: top + p.y, h: p.h };
       Object.assign(boxEls[k].style, { left: pos[k].x + "px", top: pos[k].y + "px" });
@@ -530,8 +613,9 @@ function draw() {
     for (const c of r.chains) routes[c.key] = { rev: c.rev, via: c.ys.map((w) => ({ x: xOf(w.layer), y: top + w.y })) };
     top += r.height + PART_GAP;
   }
-  svg.setAttribute("width", width);
-  svg.setAttribute("height", Math.max(0, top - PART_GAP));
+  svg.setAttribute("width", width + MARGIN);
+  svg.setAttribute("height", Math.max(0, top - PART_GAP + MARGIN));
+  boxPos = pos;
   // Ports: a box's edges leave its right side and enter its left side spread out, in the
   // order of where they go, so they do not cross at the box.
   const firstY = (f) => { const r = routes[f.from + "\u0000" + f.to]; const v = r && (r.rev ? r.via.slice().reverse() : r.via); return v && v.length ? v[0].y : pos[f.to].y + pos[f.to].h / 2; };
@@ -590,8 +674,112 @@ function draw() {
   const defs = document.createElementNS(NS, "defs");
   defs.innerHTML = '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker>';
   svg.prepend(defs);
+  drawGroups();
   update();
   fit();
+}
+
+// ── machines and workers ────────────────────────────────────────────────────
+// A dashed outline that follows a set of boxes column by column: in each column it spans
+// from their top to their bottom, and steps between columns halfway across the gap.
+function outline(rects, pad, labelH) {
+  const cols = new Map();
+  for (const r of rects) {
+    const c = cols.get(r.x) || { x: r.x, top: Infinity, bot: -Infinity };
+    c.top = Math.min(c.top, r.y); c.bot = Math.max(c.bot, r.y + r.h);
+    cols.set(r.x, c);
+  }
+  const xs = [...cols.values()].sort((a, b) => a.x - b.x);
+  // A column between two of the set's columns with none of its boxes is bridged at the
+  // height both neighbours span, so the outline stays one piece.
+  const run = [];
+  for (const c of xs) {
+    const prev = run[run.length - 1];
+    for (let x = prev ? prev.x + BOX_W + GAP_X : c.x; x < c.x - 1; x += BOX_W + GAP_X) {
+      run.push({ x, top: Math.min(prev.top, c.top), bot: Math.max(prev.bot, c.bot) });
+    }
+    run.push(c);
+  }
+  return [run].map((run) => {
+    const t = run.map((c) => c.top - pad - labelH), b = run.map((c) => c.bot + pad);
+    const L = run.map((c) => c.x - pad), R = run.map((c) => c.x + BOX_W + pad);
+    let d = `M${L[0]},${t[0]}`;
+    for (let i = 0; i + 1 < run.length; i++) { const m = (R[i] + L[i + 1]) / 2; d += ` L${m},${t[i]} L${m},${t[i + 1]}`; }
+    const n = run.length - 1;
+    d += ` L${R[n]},${t[n]} L${R[n]},${b[n]}`;
+    for (let i = n; i > 0; i--) { const m = (R[i - 1] + L[i]) / 2; d += ` L${m},${b[i]} L${m},${b[i - 1]}`; }
+    d += ` L${L[0]},${b[0]} Z`;
+    const hi = t.indexOf(Math.min(...t));
+    return { d, x: L[hi], y: t[hi] };
+  });
+}
+
+const gb = (m) => (m === null || m === undefined || m === "" ? null : /[a-z]/i.test(String(m)) ? String(m) : fmt(Number(m) / 2 ** 30) + " GB");
+
+function machineLabel(host) {
+  const n = fleet.nodes.find((x) => x.host === host);
+  if (!n) return [`machine ${host}`, fleet.nodes.length ? "not in fg.nodes" : "test mode · one process runs every op", null];
+  const specs = [`${fmt(n.cpu)} CPU`, `${fmt(n.gpu)} GPU`, gb(n.memory), n.budget ? `budget ${gb(n.budget)}` : null, n.labels && Object.keys(n.labels).length ? JSON.stringify(n.labels) : null].filter(Boolean);
+  return [`machine ${host}`, `${n.alive ? "● up" : "○ down"} · ${specs.join(" · ")}`, n.alive ? "--cached" : "--failed"];
+}
+
+function workerLabel(host, name) {
+  const ps = fleet.workers.filter((w) => w.host === host && w.name === name);
+  if (!ps.length) return [`worker ${name}`, "no process", "--failed"];
+  const live = ps.filter((w) => w.alive);
+  const w = live[0] || ps[0];
+  const status = live.length ? w.status : "exited";
+  const specs = [`${live.length}/${ps.length} processes`, `${fmt(w.cpu)} CPU`, `${fmt(w.gpu)} GPU`, gb(w.memory), w.transport, w.env].filter(Boolean);
+  const reason = w.reason ? ` · ${w.reason}` : "";
+  const color = status === "running" ? "--cached" : status === "exited" ? "--failed" : "--muted";
+  return [`worker ${name}`, `● ${status} · ${specs.join(" · ")}${reason}`, color];
+}
+
+function drawGroups() {
+  const svg = $("edges");
+  svg.querySelectorAll(".group").forEach((e) => e.remove());
+  const byHost = {}, byWorker = {};
+  for (const [k, p] of Object.entries(placement)) {
+    const r = boxPos[k];
+    if (!r) continue;
+    (byHost[p.host] = byHost[p.host] || []).push(r);
+    if (!p.worker) continue;
+    const w = p.host + "\u0000" + p.worker;
+    (byWorker[w] = byWorker[w] || { host: p.host, name: p.worker, rects: [] }).rects.push(r);
+  }
+  const layer = document.createElementNS(NS, "g");
+  layer.setAttribute("class", "group");
+  const add = (segs, cls, labels) => {
+    segs.forEach((s, i) => {
+      const path = document.createElementNS(NS, "path");
+      path.setAttribute("d", s.d);
+      path.setAttribute("class", cls);
+      layer.append(path);
+      if (i) return;
+      labels.forEach(([kind, title, detail, color], j) => {
+        const t = document.createElementNS(NS, "text");
+        t.setAttribute("x", s.x + 10); t.setAttribute("y", s.y + 13 + j * LABEL_H);
+        t.setAttribute("class", kind + "-label");
+        const a = document.createElementNS(NS, "tspan");
+        a.setAttribute("font-weight", "600");
+        a.textContent = title;
+        const b = document.createElementNS(NS, "tspan");
+        b.textContent = "  " + detail;
+        if (color) b.style.fill = `var(${color})`;
+        t.append(a, b);
+        layer.append(t);
+      });
+    });
+  };
+  // A machine with one worker gets one outline carrying both labels.
+  for (const [host, rects] of Object.entries(byHost)) {
+    const ws = Object.values(byWorker).filter((w) => w.host === host);
+    const labels = [["machine", ...machineLabel(host)]];
+    if (ws.length === 1) labels.push(["worker", ...workerLabel(host, ws[0].name)]);
+    add(outline(rects, MACHINE_PAD, LABEL_H + WORKER_PAD + LABEL_H), "machine", labels);
+    if (ws.length > 1) for (const w of ws) add(outline(w.rects, WORKER_PAD, LABEL_H), "worker", [["worker", ...workerLabel(host, w.name)]]);
+  }
+  svg.prepend(layer);
 }
 
 function fit() {
