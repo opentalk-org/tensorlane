@@ -50,7 +50,13 @@ pub async fn diagram(
                 (_, Some(s)) => serde_json::from_str(s).unwrap_or_default(),
                 _ => BTreeMap::new(),
             };
-            fg_graph::describe(&parse(graph)?, &set_based, &counts(&progress), None)?
+            fg_graph::describe(
+                &parse(graph)?,
+                &set_based,
+                &fg_sql::identifiers,
+                &counts(&progress),
+                None,
+            )?
         }
         None => {
             if graphs.is_empty() {
@@ -71,6 +77,7 @@ pub async fn diagram(
                 all.push(fg_graph::describe(
                     &spec,
                     &set_based,
+                    &fg_sql::identifiers,
                     &Counts::new(),
                     Some(&current),
                 )?);
@@ -83,16 +90,31 @@ pub async fn diagram(
 }
 
 /// Fill each box with its table's columns and first `rows` rows by position, read as
-/// committed: user columns in definition order, then `_id`. A table nothing has committed
-/// yet keeps the columns its definition names.
+/// committed: user columns in definition order, then `_id`; an op's box with its column's
+/// first rows, when there are any. A table nothing has committed yet keeps the columns its
+/// definition names.
 async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
+    let none: &[String] = &[];
     for b in &mut d.diagram.boxes {
-        let (table, limit, yields) = match d.samples.get(&b.key) {
-            Some(Sample::Rows { table, yields }) => (table, rows, *yields),
-            Some(Sample::Columns { table }) => (table, 0, false),
+        let (table, limit, yields, computed, only) = match d.samples.get(&b.key) {
+            Some(Sample::Rows {
+                table,
+                yields,
+                computed,
+            }) => (table, rows, *yields, computed.as_slice(), None),
+            Some(Sample::Columns { table }) => (table, 0, false, none, None),
+            Some(Sample::Column { table, column }) if rows > 0 => {
+                (table, rows, false, none, Some(column))
+            }
             _ => continue,
         };
-        let query = format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}");
+        let query = match only {
+            Some(c) => format!(
+                "SELECT \"{}\", _id FROM \"{table}\" ORDER BY _pos LIMIT {limit}",
+                c.replace('"', "\"\"")
+            ),
+            None => format!("SELECT * FROM \"{table}\" ORDER BY _pos LIMIT {limit}"),
+        };
         let Ok(stream) = sql.query(&query, &Params::None, &Snapshot::default()).await else {
             continue;
         };
@@ -100,11 +122,15 @@ async fn sample(d: &mut Described, sql: &SqlEngine, rows: usize) {
         let Ok(batches) = stream.try_collect::<Vec<_>>().await else {
             continue;
         };
+        if only.is_some() && batches.iter().all(|b| b.num_rows() == 0) {
+            continue;
+        }
         let shown = |i: &usize| {
             let name = schema.field(*i).name();
             !HIDDEN.contains(&name.as_str())
-                && !name.starts_with('~')
+                && (only.is_some() || !name.starts_with('~'))
                 && !(yields && name == "type")
+                && !computed.contains(name)
         };
         let id = schema.index_of("_id").ok();
         // The first two user columns, then arrays, tensors and blobs (which a box shows

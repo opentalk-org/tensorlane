@@ -1,22 +1,22 @@
 //! The box drawing of `fg diagram`: a layered DAG (longest-path layers, barycenter
-//! ordering, back edges for loops) on a fixed grid. Every box is `BOX` columns wide and a
-//! row holds at most `PER_ROW` of them, so no line passes `WIDTH`; a layer with more boxes
-//! continues on the next row. Edges spanning rows run down lanes between and beside the
-//! boxes. A pure function of the `Diagram`: the same diagram gives the same bytes.
+//! ordering, back edges for loops). Each box is as wide as its text, from `MIN_BOX` to
+//! `MAX_BOX` columns, and a row holds the boxes of a layer that fit in `WIDTH`; a layer with
+//! more continues on the next row. Edges spanning rows run down lanes between and beside
+//! the boxes. A pure function of the `Diagram`: the same diagram gives the same bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Columns a diagram fits in.
 pub const WIDTH: usize = 120;
-/// Width of every box, borders included.
-pub const BOX: usize = 34;
-const INNER: usize = BOX - 4;
+/// Widths of a box, borders included: two of the widest fit in a row.
+const MIN_BOX: usize = 16;
+const MAX_BOX: usize = 55;
 /// Gutter between two boxes of a row: room for lanes.
 const GUTTER: usize = 9;
-const PER_ROW: usize = (WIDTH + GUTTER) / (BOX + GUTTER);
-const SLOT: usize = BOX + GUTTER;
 /// Narrowest column of a box's table; columns that do not fit become a `+k` cell.
 const MIN_COLUMN: usize = 6;
+/// Widest a column of a box's table grows for its cells.
+const MAX_COLUMN: usize = 20;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagram {
@@ -27,10 +27,19 @@ pub struct Diagram {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NodeBox {
     pub key: String,
+    pub kind: BoxKind,
     pub title: String,
     pub notes: Vec<String>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+}
+
+/// A table box (inputs, views, yields tables) has square corners, an op's box round ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BoxKind {
+    #[default]
+    Table,
+    Op,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,15 +140,54 @@ fn table_lines(columns: &[String], rows: &[Vec<String>], max: usize) -> Vec<Stri
     out
 }
 
-fn box_lines(b: &NodeBox) -> Vec<String> {
+/// Width of a box's table with every column as wide as its header and cells (cells up to
+/// `MAX_COLUMN`), and at least `MIN_COLUMN`.
+fn table_width(columns: &[String], rows: &[Vec<String>]) -> usize {
+    let widths = columns.iter().enumerate().map(|(i, c)| {
+        let cells = rows
+            .iter()
+            .map(|r| r.get(i).map_or(0, |v| len(v)).min(MAX_COLUMN))
+            .max()
+            .unwrap_or(0);
+        len(c).max(cells).max(MIN_COLUMN)
+    });
+    widths.sum::<usize>() + 3 * columns.len().saturating_sub(1)
+}
+
+/// Width of a box, borders included: its widest line, within `MIN_BOX..=MAX_BOX`.
+fn box_width(b: &NodeBox) -> usize {
+    let text = std::iter::once(&b.title)
+        .chain(&b.notes)
+        .map(|s| len(s))
+        .max()
+        .unwrap_or(0);
+    (text.max(table_width(&b.columns, &b.rows)) + 4).clamp(MIN_BOX, MAX_BOX)
+}
+
+/// `text` in lines of at most `w`: wrapped where `wrap` can, else cut into pieces of `w`.
+fn lines_of(text: &str, w: usize) -> Vec<String> {
+    let text = fit(text, usize::MAX);
+    wrap(&text, w).unwrap_or_else(|| {
+        let chars: Vec<char> = text.chars().collect();
+        chars.chunks(w).map(|c| c.iter().collect()).collect()
+    })
+}
+
+fn box_lines(b: &NodeBox, width: usize) -> Vec<String> {
+    let inner = width - 4;
     let mut content: Vec<String> = std::iter::once(&b.title)
         .chain(&b.notes)
-        .map(|s| fit(s, INNER))
+        .flat_map(|s| lines_of(s, inner))
         .collect();
-    content.extend(table_lines(&b.columns, &b.rows, INNER));
-    let mut out = vec![format!("┌{}┐", "─".repeat(INNER + 2))];
-    out.extend(content.iter().map(|c| format!("│ {} │", pad(c, INNER))));
-    out.push(format!("└{}┘", "─".repeat(INNER + 2)));
+    content.extend(table_lines(&b.columns, &b.rows, inner));
+    let [tl, tr, bl, br] = match b.kind {
+        BoxKind::Table => ['┌', '┐', '└', '┘'],
+        BoxKind::Op => ['╭', '╮', '╰', '╯'],
+    };
+    let rule = "─".repeat(inner + 2);
+    let mut out = vec![format!("{tl}{rule}{tr}")];
+    out.extend(content.iter().map(|c| format!("│ {} │", pad(c, inner))));
+    out.push(format!("{bl}{rule}{br}"));
     out
 }
 
@@ -321,14 +369,10 @@ pub(crate) fn draw_component(d: &Diagram) -> Drawing {
         match draw(d, &caps, false) {
             Ok(drawing) => return drawing,
             Err(full) => {
-                let Some(&l) = full
-                    .iter()
-                    .find(|l| caps.get(*l).copied().unwrap_or(PER_ROW) > 1)
-                else {
+                let Some(&(l, widest)) = full.iter().find(|(_, widest)| *widest > 1) else {
                     return draw(d, &caps, true).expect("lanes may be shared");
                 };
-                let cap = caps.entry(l).or_insert(PER_ROW);
-                *cap -= 1;
+                caps.insert(l, widest - 1);
             }
         }
     }
@@ -385,7 +429,12 @@ enum NetKind {
 
 const MAX_LABEL_LINES: usize = 6;
 
-fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawing, Vec<usize>> {
+/// `Err`: the layers a lane found no free column in, each with its most boxes in a row.
+fn draw(
+    d: &Diagram,
+    caps: &BTreeMap<usize, usize>,
+    share: bool,
+) -> Result<Drawing, Vec<(usize, usize)>> {
     let n = d.boxes.len();
     let index: BTreeMap<&str, usize> = d
         .boxes
@@ -470,16 +519,35 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
     }
     by_layer = best.1;
 
-    // Rows of at most `PER_ROW` boxes (fewer where `caps` says); each box takes the slots
-    // nearest its predecessors.
+    // Rows of the boxes of a layer that fit in `WIDTH` (at most as many as `caps` says);
+    // each row sits as near its boxes' predecessors as it can.
+    let w: Vec<usize> = d.boxes.iter().map(box_width).collect();
     let mut row_layer = vec![];
     let mut rows: Vec<Vec<usize>> = vec![];
     for (l, boxes) in by_layer.iter().enumerate() {
-        for chunk in boxes.chunks(caps.get(&l).copied().unwrap_or(PER_ROW)) {
-            rows.push(chunk.to_vec());
-            row_layer.push(l);
+        let cap = caps.get(&l).copied().unwrap_or(usize::MAX);
+        let mut row: Vec<usize> = vec![];
+        let mut end = 0;
+        for &v in boxes {
+            if !row.is_empty() && (end + GUTTER + w[v] > WIDTH || row.len() >= cap) {
+                rows.push(std::mem::take(&mut row));
+                row_layer.push(l);
+            }
+            end = if row.is_empty() { 0 } else { end + GUTTER } + w[v];
+            row.push(v);
         }
+        rows.push(row);
+        row_layer.push(l);
     }
+    let widest = |l: usize| {
+        rows.iter()
+            .zip(&row_layer)
+            .filter(|(_, rl)| **rl == l)
+            .map(|(r, _)| r.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let widest: BTreeMap<usize, usize> = (0..by_layer.len()).map(|l| (l, widest(l))).collect();
     let depth = rows.len();
     let mut layer = vec![0usize; n];
     for (r, row) in rows.iter().enumerate() {
@@ -487,41 +555,21 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
             layer[v] = r;
         }
     }
-    let center = |slot: usize| slot * SLOT + BOX / 2;
     let mut x = vec![0usize; n];
     for row in &rows {
-        let k = row.len();
         let want: Vec<Option<usize>> = row
             .iter()
             .map(|&v| {
                 let placed: Vec<usize> = preds[v]
                     .iter()
                     .filter(|&&u| layer[u] < layer[v])
-                    .map(|&u| x[u] + BOX / 2)
+                    .map(|&u| x[u] + w[u] / 2)
                     .collect();
                 (!placed.is_empty()).then(|| placed.iter().sum::<usize>() / placed.len())
             })
             .collect();
-        let mut best: Option<((usize, usize), Vec<usize>)> = None;
-        for mask in 0u32..(1 << PER_ROW) {
-            if mask.count_ones() as usize != k {
-                continue;
-            }
-            let slots: Vec<usize> = (0..PER_ROW).filter(|s| mask & (1 << s) != 0).collect();
-            let near: usize = slots
-                .iter()
-                .zip(&want)
-                .filter_map(|(&s, w)| w.map(|w| center(s).abs_diff(w)))
-                .sum();
-            let middle = (slots.iter().map(|&s| center(s)).sum::<usize>() / k).abs_diff(WIDTH / 2);
-            if best.as_ref().is_none_or(|(c, _)| (near, middle) < *c) {
-                best = Some(((near, middle), slots));
-            }
-        }
-        if let Some((_, slots)) = best {
-            for (&v, s) in row.iter().zip(slots) {
-                x[v] = s * SLOT;
-            }
+        for (v, at) in row.iter().zip(place_row(row, &want, &w)) {
+            x[*v] = at;
         }
     }
 
@@ -560,13 +608,13 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
                 rows[r]
                     .iter()
                     .filter(|&&v| matches!(nodes[v], Node::Box(_)))
-                    .all(|&v| c + margin < x[v] || c >= x[v] + BOX + margin)
+                    .all(|&v| c + margin < x[v] || c >= x[v] + w[v] + margin)
             }) && (shared || bands.clone().all(|band| !used.contains(&(band, c))))
         };
         let ends: Vec<usize> = std::iter::once(a)
             .chain(edges.iter().map(|&i| layout[i].1))
             .collect();
-        let target = ends.iter().map(|&v| x[v] + BOX / 2).sum::<usize>() / ends.len();
+        let target = ends.iter().map(|&v| x[v] + w[v] / 2).sum::<usize>() / ends.len();
         let tries: &[(usize, bool)] = if share {
             &[(1, false), (0, false), (0, true)]
         } else {
@@ -578,7 +626,9 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
                 .min_by_key(|&c| (c.abs_diff(target), c))
         });
         let Some(lane) = lane else {
-            return Err((ra + 1..rb).map(|r| row_layer[r]).collect());
+            return Err((ra + 1..rb)
+                .map(|r| (row_layer[r], widest[&row_layer[r]]))
+                .collect());
         };
         for band in bands {
             used.insert((band, lane));
@@ -656,9 +706,14 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
         }
         segs.push(seg(lane_at[&(key, rb - 1)], b, label, false, true));
     }
-    let drawn: Vec<Vec<String>> = d.boxes.iter().map(box_lines).collect();
+    let drawn: Vec<Vec<String>> = d
+        .boxes
+        .iter()
+        .zip(&w)
+        .map(|(b, &w)| box_lines(b, w))
+        .collect();
     let width = |v: usize| match nodes[v] {
-        Node::Box(_) => BOX,
+        Node::Box(i) => w[i],
         Node::Lane => 1,
     };
     let center = |x: &[usize], v: usize| x[v] + width(v) / 2;
@@ -735,7 +790,7 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
             let k = ordered.len();
             for (j, (_, key)) in ordered.into_iter().enumerate() {
                 let px = match nodes[v] {
-                    Node::Box(_) => x[v] + (j + 1) * BOX / (k + 1),
+                    Node::Box(i) => x[v] + (j + 1) * w[i] / (k + 1),
                     Node::Lane => x[v],
                 };
                 for &s in &users[&key] {
@@ -930,7 +985,7 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
     let mut crossed = 0;
     for (i, lines) in drawn.iter().enumerate() {
         for k in 1..lines.len() - 1 {
-            for c in x[i] + 1..x[i] + BOX - 1 {
+            for c in x[i] + 1..x[i] + w[i] - 1 {
                 crossed += usize::from(g.at(c, y[layer[i]] + k).1 != 0);
             }
         }
@@ -949,6 +1004,51 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
         legend,
         crossed,
     })
+}
+
+/// Left columns of a row's boxes in order, `GUTTER` apart within `WIDTH`, their centers
+/// as near the `want`ed ones as they can be: neighbors that would overlap move as a block
+/// centered on their wants. A row that wants nothing is centered.
+fn place_row(row: &[usize], want: &[Option<usize>], w: &[usize]) -> Vec<usize> {
+    let total = row.iter().map(|&v| w[v]).sum::<usize>() + GUTTER * (row.len() - 1);
+    // (first box, boxes, sum of wanted starts, width) of each block.
+    let mut blocks: Vec<(usize, i64, i64, usize)> = vec![];
+    for (i, &v) in row.iter().enumerate() {
+        let wanted = match want[i] {
+            Some(c) => c as i64 - (w[v] / 2) as i64,
+            None => (WIDTH.saturating_sub(total) / 2) as i64,
+        };
+        let mut b = (i, 1, wanted, w[v]);
+        while let Some(&p) = blocks.last() {
+            let start = |b: (usize, i64, i64, usize)| b.2.div_euclid(b.1);
+            if start(p) + (p.3 + GUTTER) as i64 <= start(b) {
+                break;
+            }
+            let shift = (p.3 + GUTTER) as i64;
+            b = (p.0, p.1 + b.1, p.2 + b.2 - shift * b.1, p.3 + GUTTER + b.3);
+            blocks.pop();
+        }
+        blocks.push(b);
+    }
+    let mut x = vec![0usize; row.len()];
+    for (first, count, sum, _) in blocks {
+        let mut at = sum.div_euclid(count).max(0) as usize;
+        for (i, &v) in row.iter().enumerate().skip(first).take(count as usize) {
+            x[i] = at;
+            at += w[v] + GUTTER;
+        }
+    }
+    let mut end = 0;
+    for (i, &v) in row.iter().enumerate() {
+        x[i] = x[i].max(if i == 0 { 0 } else { end + GUTTER });
+        end = x[i] + w[v];
+    }
+    let mut limit = WIDTH + GUTTER;
+    for (i, &v) in row.iter().enumerate().rev() {
+        x[i] = x[i].min(limit - GUTTER - w[v]);
+        limit = x[i];
+    }
+    x
 }
 
 const U: u8 = 1;
@@ -1044,6 +1144,7 @@ mod tests {
     fn b(key: &str, columns: &[&str]) -> NodeBox {
         NodeBox {
             key: key.into(),
+            kind: BoxKind::Table,
             title: format!("table `{key}`"),
             notes: vec![],
             columns: columns.iter().map(|c| c.to_string()).collect(),
@@ -1068,8 +1169,9 @@ mod tests {
         d
     }
 
-    fn call(from: &str, to: &str, shape: &str, call: &str) -> Edge {
-        e(from, to, &[shape, call, "on default"])
+    /// A call's edge: its lines are in its op's box, as `describe` draws it.
+    fn call(from: &str, to: &str) -> Edge {
+        e(from, to, &[])
     }
 
     fn shapes() -> BTreeMap<&'static str, Diagram> {
@@ -1079,11 +1181,22 @@ mod tests {
             Diagram {
                 boxes: vec![
                     docs(),
+                    NodeBox {
+                        key: "op:words".into(),
+                        kind: BoxKind::Op,
+                        title: "op `split`".into(),
+                        notes: ["split(text)", "1→N (yield) · on default", "→ words"]
+                            .map(String::from)
+                            .to_vec(),
+                        columns: vec![],
+                        rows: vec![],
+                    },
                     b("words", &["w", "_id"]),
                     b("counts", &["n", "_id"]),
                 ],
                 edges: vec![
-                    call("docs", "words", "1→N (yield)", "split(text)"),
+                    call("docs", "op:words"),
+                    call("op:words", "words"),
                     e("words", "counts", &["SQL"]),
                 ],
             },
@@ -1093,9 +1206,9 @@ mod tests {
             Diagram {
                 boxes: vec![docs(), b("a", &["_id"]), b("b", &["_id"]), b("c", &["_id"])],
                 edges: vec![
-                    call("docs", "a", "1→N (yield)", "sentences_of_a_review(text)"),
+                    call("docs", "a"),
                     e("docs", "b", &["SQL"]),
-                    call("docs", "c", "N→1 (return)", "vocabulary(reviews.text)"),
+                    call("docs", "c"),
                 ],
             },
         );
@@ -1141,18 +1254,8 @@ mod tests {
                     b("train", &["_id"]),
                 ],
                 edges: vec![
-                    call(
-                        "policies",
-                        "episodes",
-                        "1→N (yield) + stream in",
-                        "play(players, policies=policies)",
-                    ),
-                    call(
-                        "episodes",
-                        "train",
-                        "N→M (yield) + .result",
-                        "learn(episodes, steps=40)",
-                    ),
+                    call("policies", "episodes"),
+                    call("episodes", "train"),
                     e("train", "policies", &[".of(Policy)"]),
                 ],
             },
@@ -1166,10 +1269,7 @@ mod tests {
                     b("inbox", &["_id"]),
                     b("chars", &["_id"]),
                 ],
-                edges: vec![
-                    call("docs", "words", "1→N (yield)", "split(text)"),
-                    call("inbox", "chars", "1→N (yield)", "letters(text)"),
-                ],
+                edges: vec![call("docs", "words"), call("inbox", "chars")],
             },
         );
         out
@@ -1266,21 +1366,21 @@ mod tests {
             boxes: vec![docs],
             edges: vec![],
         });
-        assert!(out.lines().all(|l| len(l.trim()) <= BOX), "{out}");
+        assert!(out.lines().all(|l| len(l.trim()) <= MAX_BOX), "{out}");
         assert!(out.contains('…'), "{out}");
     }
 
     #[test]
     fn columns_that_do_not_fit_become_a_count() {
         let cols: Vec<String> = (0..30).map(|i| format!("column_{i}")).collect();
-        let lines = table_lines(&cols, &[], INNER);
+        let lines = table_lines(&cols, &[], MAX_BOX - 4);
         assert!(
-            len(&lines[0]) <= INNER && lines[0].ends_with("+27"),
+            len(&lines[0]) <= MAX_BOX - 4 && lines[0].ends_with("+25"),
             "{lines:?}"
         );
         let headers: Vec<&str> = lines[0].split(" │ ").collect();
         let (count, shown) = headers.split_last().unwrap();
-        assert_eq!(*count, "+27");
+        assert_eq!(*count, "+25");
         assert!(shown.iter().all(|h| len(h) >= MIN_COLUMN), "{lines:?}");
     }
 }

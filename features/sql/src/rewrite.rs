@@ -1,6 +1,8 @@
 //! Text-level rewrites done before DataFusion parses a query: binding parameters and
 //! turning `t FOR VERSION AS OF <ref>` into a relation name the engine registers.
 
+use std::collections::BTreeSet;
+
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
@@ -309,9 +311,53 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// The identifiers a query names (unquoted ones lowercased, as DataFusion reads them), and `*` for a `*` or `t.*`
+/// select item; empty for SQL that does not tokenize. `fg diagram` draws a view's edges
+/// from the computed columns it names.
+pub fn identifiers(sql: &str) -> BTreeSet<String> {
+    let toks: Vec<Token> = tokens(sql)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+    let mut out = BTreeSet::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t {
+            Token::Word(w) if w.quote_style.is_some() => {
+                out.insert(w.value.clone());
+            }
+            Token::Word(w) => {
+                out.insert(w.value.to_lowercase());
+            }
+            Token::Mul
+                if i == 0
+                    || matches!(&toks[i - 1], Token::Comma | Token::Period)
+                    || is_kw(toks.get(i - 1), Keyword::SELECT) =>
+            {
+                out.insert("*".into());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifiers_are_the_words_a_query_names() {
+        let words = identifiers(
+            "SELECT s._id, s.voice.embedding AS e, count(*) FROM samples s WHERE x = 'asr' GROUP BY 1",
+        );
+        for w in ["s", "_id", "voice", "embedding", "e", "samples", "x"] {
+            assert!(words.contains(w), "{w}: {words:?}");
+        }
+        assert!(!words.contains("asr"), "a string is not a name");
+        assert!(!words.contains("*"), "count(*) reads no column");
+        assert!(identifiers("SELECT t.* FROM t").contains("*"));
+    }
 
     #[test]
     fn binds_all_placeholder_styles() {

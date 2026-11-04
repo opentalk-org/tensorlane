@@ -773,7 +773,7 @@ def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     ran = diagram(p, j.id, "--rows", "0")
     assert "done 2 · cached 0" in ran and "one two" not in ran, ran
     del docs["words"]
-    assert "words =" not in diagram(p), "a removed recipe is no longer drawn"
+    assert "→ docs.words" not in diagram(p), "a removed recipe is no longer drawn"
 
 
 def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
@@ -814,11 +814,13 @@ def test_fg_edges_hold_the_graph_fg_diagram_draws(p):
             "queued": 0,
         },
     ]
-    # Every edge between two boxes is an arrow of `fg diagram <job>`, labelled with the same
-    # lines; an edge into its own table is the column the diagram writes inside the box.
+    # Each row's op is a box of `fg diagram <job>` with the row's call, and a view's row is
+    # the view's box; the arrows run through the op boxes.
     drawn = diagram(p, j.id, "--rows", "0")
     for e in edges:
-        if e["upstream"] != e["downstream"]:
-            assert all(f"│ {line}" in drawn for line in e["label"]), (e, drawn)
-    assert "words = words(text)" in drawn
-    assert sum(line.strip() == "v" for line in drawn.splitlines()) == 2, drawn
+        if e["label"] == ["SQL"]:
+            assert f"view `{e['op']}`" in drawn, (e, drawn)
+        else:
+            assert f"op `{e['op']}`" in drawn and f"│ {e['label'][1]}" in drawn, (e, drawn)
+    assert "→ docs.words" in drawn and "→ parts" in drawn
+    assert sum(line.split().count("v") for line in drawn.splitlines()) == 4, drawn

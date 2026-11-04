@@ -1,31 +1,36 @@
 From `docs`:
 
 ```text
-                                           ┌────────────────────────────────┐
-                                           │ editable table `docs`          │
-                                           │ words = words(text)            │
-                                           │   1→1 (return) · on default    │
-                                           │ id │ text         │ words │ +1 │
-                                           │ a  │ one two. th… │ 3     │    │
-                                           │ b  │ four         │ 1     │    │
-                                           └────────────────┬───────────────┘
-                                                            │ 1→N (yield)
-                                                            │ split(text)
-                                                            │ on default
-                                                            v
-                                           ┌────────────────────────────────┐
-                                           │ table `parts`                  │
-                                           │ id │ text    │ _id             │
-                                           │ 0  │ one two │ a:0             │
-                                           │ 1  │ three   │ a:1             │
-                                           └────────────────┬───────────────┘
-                                                            │ SQL
-                                                            v
-                                           ┌────────────────────────────────┐
-                                           │ view `long`                    │
-                                           │ row-local                      │
-                                           │ text    │ _id                  │
-                                           │ one two │ a:0                  │
-                                           │ three   │ a:1                  │
-                                           └────────────────────────────────┘
+                                          ┌──────────────────────────────────┐
+                                          │ editable table `docs`            │
+                                          │ id │ text           │ _id        │
+                                          │ a  │ one two. three │ a          │
+                                          │ b  │ four           │ b          │
+                                          └─────────────────┬────────────────┘
+                                         ┌──────────────────┴──────────────────┐
+                                         v                                     v
+                           ╭───────────────────────────╮         ╭──────────────────────────╮
+                           │ op `words`                │         │ op `split`               │
+                           │ words(text)               │         │ split(text)              │
+                           │ 1→1 (return) · on default │         │ 1→N (yield) · on default │
+                           │ → docs.words              │         │ → parts                  │
+                           │ words │ _id               │         ╰─────────────┬────────────╯
+                           │ 3     │ a                 │                       │
+                           │ 1     │ b                 │                       │
+                           ╰───────────────────────────╯                       │
+                                                                               v
+                                                                 ┌───────────────────────────┐
+                                                                 │ table `parts`             │
+                                                                 │ id │ text    │ _id        │
+                                                                 │ 0  │ one two │ a:0        │
+                                                                 │ 1  │ three   │ a:1        │
+                                                                 └─────────────┬─────────────┘
+                                                                               v
+                                                                     ┌──────────────────┐
+                                                                     │ view `long`      │
+                                                                     │ row-local        │
+                                                                     │ text    │ _id    │
+                                                                     │ one two │ a:0    │
+                                                                     │ three   │ a:1    │
+                                                                     └──────────────────┘
 ```

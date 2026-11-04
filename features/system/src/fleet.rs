@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow::array::{
@@ -130,8 +130,8 @@ pub async fn fleet_table(
     }
 }
 
-/// One row per input of each node of each job's graph, as `fg diagram <job>` draws it
-/// (`fg_graph::Flow`), with the counters of the node's op or view.
+/// One row per input of each table and value box of each job's graph (`fg_graph::Flow`),
+/// with the counters of the op or view writing it.
 async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
     let mut job = vec![];
     let mut upstream = vec![];
@@ -149,8 +149,15 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
         };
-        // Whether a view is set-based shows in its box, never on an edge.
-        let d = fg_graph::describe(&spec, &|_, _, _| false, &fg_graph::Counts::new(), None)?;
+        // Rows are the inputs of tables and values: neither a view's shape nor the columns
+        // its SQL reads changes them.
+        let d = fg_graph::describe(
+            &spec,
+            &|_, _, _| false,
+            &|_| BTreeSet::new(),
+            &fg_graph::Counts::new(),
+            None,
+        )?;
         for f in d.flows {
             let p = f.op.as_ref().and_then(|o| progress.get(o));
             job.push(Some(id.clone()));
