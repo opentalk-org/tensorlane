@@ -144,6 +144,11 @@ table.fields th:nth-child(1) { width: 34%; } table.fields th:nth-child(2) { widt
 table.fields th:nth-child(n+3) { width: 12%; text-align: right; }
 table.fields td.k { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
 table.fields td.val { font-size: 11.5px; }
+table.sizes th:nth-child(1) { width: 50%; } table.sizes th:nth-child(2) { width: 20%; text-align: right; } table.sizes th:nth-child(3) { width: 30%; }
+table.sizes tr.mine td { font-weight: 650; }
+table.sizes td.share { position: relative; }
+table.sizes td.share i { position: absolute; left: 8px; top: 9px; bottom: 9px; max-width: calc(100% - 52px); background: var(--computed); opacity: .25; border-radius: 2px; }
+table.sizes td.share span { position: relative; }
 table.fields + details, .scroll + details { margin-top: 10px; }
 .errcard { border-left: 3px solid var(--failed); background: color-mix(in srgb, var(--failed) 6%, transparent);
   border-radius: 0 6px 6px 0; padding: 8px 12px; margin-top: 8px; }
@@ -982,6 +987,7 @@ async function fillPanel(b, body, seq) {
   const out = el("div");
   try {
     if (op && job) await opStats(out, op);
+    await storage(out, b);
     await latest(out, b);
     if (op && job) await errors(out, op);
     if (op && job) await logs(out, op);
@@ -991,6 +997,49 @@ async function fillPanel(b, body, seq) {
   const open = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.k));
   body.replaceChildren(...out.childNodes);
   for (const d of body.querySelectorAll("details")) if (open.has(d.dataset.k)) d.open = true;
+}
+
+// Rows and bytes on disk of what a box is (a table or view) or writes (a column), and each
+// column's share of its table.
+async function storage(p, b) {
+  const t = target(b);
+  if (!t) return;
+  let disk;
+  try { disk = (await api("/sizes?tables=" + encodeURIComponent(t.table)))?.[t.table]; } catch { return; }
+  if (!disk) return;
+  const count = t.column ? `count(${ident(t.column)})` : "count(*)";
+  let rows = null;
+  try { rows = (await sql(`SELECT ${count} AS n, count(*) AS total FROM ${ident(t.table)}`))[0]; } catch { /* not readable */ }
+  const s = section(p, "Storage", t.column ? `${t.table}.${t.column}` : t.table);
+  const mine = t.column === undefined ? null : disk.columns[t.column];
+  tiles(s, [
+    ...(rows ? [[t.column ? "rows with a value" : "rows", fmt(rows.n)]] : []),
+    ...(mine !== null && mine !== undefined ? [["column on disk", bytes(mine)], ["share of table", disk.bytes ? Math.round(100 * mine / disk.bytes) + "%" : "–"]] : []),
+    ["table on disk", bytes(disk.bytes)],
+    ...(rows && rows.total ? [["per row", bytes(Math.round((mine ?? disk.bytes) / rows.total))]] : []),
+  ]);
+  const cols = Object.entries(disk.columns).sort((a, x) => x[1] - a[1]);
+  const tbl = el("table", "fields sizes");
+  const head = el("tr");
+  for (const h of ["column", "on disk", "share"]) head.append(el("th", "", h));
+  tbl.append(head);
+  for (const [c, n] of cols) {
+    const tr = el("tr", c === t.column ? "mine" : "");
+    const share = disk.bytes ? 100 * n / disk.bytes : 0;
+    const bar = el("td", "num share");
+    const fill = el("i");
+    fill.style.width = share.toFixed(1) + "%";
+    bar.append(fill, el("span", "", share < 1 && n ? "<1%" : Math.round(share) + "%"));
+    tr.append(el("td", "k", c), el("td", "num", bytes(n)), bar);
+    tbl.append(tr);
+  }
+  const d = el("details");
+  d.dataset.k = "sizes";
+  d.append(el("summary", "", `Bytes per column · ${cols.length}`), tbl);
+  s.append(d);
+  const note = el("div", "hint", "excludes blobs (blobs.lance)");
+  note.style.marginTop = "8px";
+  s.append(note);
 }
 
 async function opStats(p, op) {
