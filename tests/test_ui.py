@@ -149,6 +149,26 @@ def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     assert d["blobs"] == {"rows": 300, "sampled": 256, "columns": {"blob": 300 * 1000}}
 
 
+def test_ui_serves_every_table_and_op_cache_the_store_holds(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(20)])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    t.update("0", x=100)
+    assert p.run(t.y).wait().status == "succeeded"
+    u = ui()
+    st = u.get("/storage")
+    if p._cluster:
+        assert st is None, "no node runtime call serves sizes"
+        return
+    datasets = st["tables"]
+    assert "t" in datasets and "cache:double" in datasets, list(datasets)
+    table = datasets["t"]
+    assert table["rows"] == 20
+    assert table["on_disk"] > table["bytes"] > 0, "old versions are on disk too"
+    assert datasets["cache:double"]["rows"] >= 20
+    assert st["blobs"] >= 0 and st["system"] > 0
+
+
 def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):
     gate = tmp_path / "gate"
     gate.write_text("")

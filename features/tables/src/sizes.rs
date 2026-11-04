@@ -32,6 +32,37 @@ pub struct BlobBytes {
 }
 
 impl Tables {
+    /// The project's tables and op caches (`cache:<op>`) that have a dataset: those in its
+    /// store, one listing per directory, and those kept in other store roots.
+    pub async fn datasets(&self) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for (dir, prefix) in [("tables", ""), ("cache", "cache:")] {
+            for d in self.store().list_dirs(dir).await? {
+                let name = d.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+                if let Some(name) = name.strip_suffix(".lance") {
+                    out.push(format!("{prefix}{name}"));
+                }
+            }
+        }
+        out.extend(self.placed_names());
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// The bytes of every file of the dataset of `name` (a table or `cache:<op>`): all its
+    /// versions until retention or `fg gc` removes them, indexes and manifests. One listing.
+    pub async fn bytes_of_all_versions(&self, name: &str) -> Result<u64> {
+        let rel = match name.strip_prefix("cache:") {
+            Some(op) => format!("cache/{op}.lance"),
+            None => format!("tables/{name}.lance"),
+        };
+        match self.store_of(name)? {
+            Some(s) => s.bytes_under(&rel).await,
+            None => self.store().bytes_under(&rel).await,
+        }
+    }
+
     /// `DiskBytes` of `table`, or `None` if it has never been written.
     pub async fn disk_bytes(&self, table: &str) -> Result<Option<DiskBytes>> {
         let Some(ds) = self.latest(table).await? else {

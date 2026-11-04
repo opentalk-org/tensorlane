@@ -73,6 +73,20 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
   - errors from `fg.errors`, grouped by message, with the newest traceback;
   - the newest `fg.logs` lines;
   - code: the docstring, and the op key, hashes, packages and init from `fg.ops`.
+- **The storage view** ("storage" in the top bar) lists what the store holds, from every
+  job, loaded when it opens:
+  - totals: all bytes on disk, the tables' latest versions, their old versions (kept for
+    time travel until retention or `fg gc` removes them), op caches, `blobs.lance` and the
+    system tables;
+  - every table and view: rows, size with the blobs it references, bytes per row and old
+    versions; a click lists its columns with the op writing each (`input` for columns a
+    client wrote, `system` for `_id`, `_pos`, …) and their sizes;
+  - every op in `fg.ops` or with a cache: the columns it writes in the latest versions and
+    their size, its cache's rows and bytes, and the last job that defined it. An op whose
+    columns another op writes now is marked `replaced`.
+  - The current definitions name the op writing each column; an older recipe names the op
+    of its op key, which several ops running the same function share. A blob two tables
+    reference counts in both.
 
 ## Where the numbers come from
 
@@ -110,6 +124,11 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N]
     referenced twice counts twice.
 - On a cluster `/sizes` is null: the coordinator holds no table data, and no node runtime
   call serves it.
+- `/storage` is `/sizes` of every table and op cache (`cache:<op>`) the project's store
+  holds, each with `on_disk`, the bytes of all its versions (one listing of its
+  directory), and `blobs` and `system`, the bytes of `blobs.lance` and the system tables.
+  It costs one listing per dataset and the cached `/sizes`; the page asks for it when the
+  storage view opens.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
   uses it for the job list and the box details.
 - **Estimates.** The page computes rows/s from each op's counters over the last 60 s,

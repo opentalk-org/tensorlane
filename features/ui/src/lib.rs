@@ -37,6 +37,11 @@ pub trait Backend: Send + Sync {
     /// `fg_tables::BlobBytes` (`{"rows", "sampled", "columns"}`) or null; null where this
     /// backend cannot read them.
     fn sizes(&self, tables: Vec<String>) -> BoxFuture<'_, Result<Value>>;
+    /// Everything the project's store holds: `{"tables": {name: sizes + "on_disk"}}` for
+    /// every table and op cache (`cache:<op>`) with a dataset, as `sizes` answers them with
+    /// `"on_disk"` the bytes of all their versions, and `"blobs"` and `"system"`, the bytes
+    /// of `blobs.lance` and the system tables; null where this backend cannot read them.
+    fn storage(&self) -> BoxFuture<'_, Result<Value>>;
 }
 
 fn cached(
@@ -143,6 +148,26 @@ impl Backend for Local {
             Ok(json!({"tables": out}))
         })
     }
+
+    fn storage(&self) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async move {
+            let names = self.tables.datasets().await?;
+            let mut v = self.sizes(names.clone()).await?;
+            let on_disk = futures::future::try_join_all(
+                names.iter().map(|n| self.tables.bytes_of_all_versions(n)),
+            )
+            .await?;
+            for (n, bytes) in names.iter().zip(on_disk) {
+                if let Some(t) = v["tables"].get_mut(n) {
+                    t["on_disk"] = json!(bytes);
+                }
+            }
+            let store = self.tables.store();
+            v["blobs"] = json!(store.bytes_under("blobs.lance").await?);
+            v["system"] = json!(store.bytes_under("system").await?);
+            Ok(v)
+        })
+    }
 }
 
 /// A project on a cluster: the graph and counters from the coordinator (live while a job
@@ -224,6 +249,10 @@ impl Backend for Cluster {
     }
 
     fn sizes(&self, _tables: Vec<String>) -> BoxFuture<'_, Result<Value>> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+
+    fn storage(&self) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async { Ok(Value::Null) })
     }
 }

@@ -157,24 +157,54 @@ table.sizes td.share span { position: relative; }
 #wrap { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
 #stage { position: absolute; left: 0; right: 0; bottom: 0; top: 0; }
 @media (max-width: 640px) { .legend { margin-left: 0; } }
+.views { display: flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.views button { font: inherit; border: none; background: var(--bg); color: var(--muted); padding: 2px 10px; cursor: pointer; }
+.views button.on { background: var(--ink); color: var(--panel); }
+body.storage #stage, body.storage .graph-only { display: none; }
+#store { display: none; position: absolute; left: 0; right: 0; bottom: 0; overflow: auto; padding: 20px 16px 40px; }
+body.storage #store { display: block; }
+#store .page { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+#store .card { background: var(--panel); border: 1px solid var(--track); border-radius: 12px; }
+#store h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 0 12px;
+  font-size: 11px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .06em; }
+#store .hint { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; font-size: 12px; }
+table.store { border-collapse: collapse; width: 100%; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+table.store th { text-align: left; color: var(--muted); font-weight: 500; font-size: 11px; padding: 0 10px 6px;
+  border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.store td { padding: 7px 10px; border-bottom: 1px solid var(--track); vertical-align: top; }
+table.store th + th, table.store td + td { border-left: 1px solid var(--line); }
+table.store th:first-child, table.store td:first-child { padding-left: 0; }
+table.store .num { text-align: right; white-space: nowrap; }
+table.store th.num { text-align: right; }
+table.store tr.main { cursor: pointer; }
+table.store tr.main:hover td { background: color-mix(in srgb, var(--accent) 5%, transparent); }
+table.store tr.main td:first-child::before { content: "▸ "; color: var(--muted); }
+table.store tr.main.open td:first-child::before { content: "▾ "; }
+table.store tr.sub > td { background: var(--bg); padding: 8px 12px 12px 22px; }
+table.store tr.sub table.store td, table.store tr.sub table.store th { background: none; }
+table.store .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+table.store .muted { color: var(--muted); }
+.tag { font-size: 10.5px; color: var(--muted); border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; margin-left: 6px; }
 </style>
 </head>
 <body>
 <div id="wrap">
 <header>
   <h1>Fieldgraph</h1>
-  <select id="job" aria-label="job"></select>
-  <label><input type="checkbox" id="follow" checked> follow newest job</label>
-  <button id="fit" title="fit the graph to the window (f)">fit</button>
-  <span id="status"></span>
+  <span class="views"><button id="v-graph" class="on">graph</button><button id="v-storage">storage</button></span>
+  <select id="job" aria-label="job" class="graph-only"></select>
+  <label class="graph-only"><input type="checkbox" id="follow" checked> follow newest job</label>
+  <button id="fit" class="graph-only" title="fit the graph to the window (f)">fit</button>
+  <span id="status" class="graph-only"></span>
   <span id="error"></span>
-  <span class="legend">
+  <span class="legend graph-only">
     <span><span class="dot" style="background:var(--computed)"></span>computed</span>
     <span><span class="dot" style="background:var(--cached)"></span>cached</span>
     <span><span class="dot" style="background:var(--failed)"></span>failed</span>
   </span>
 </header>
 <div id="stage"><main id="main"><div id="world"><svg id="edges"></svg></div></main></div>
+<div id="store"><div class="page"></div></div>
 <div id="backdrop"></div>
 <aside id="panel" role="dialog" aria-modal="true"></aside>
 </div>
@@ -755,7 +785,7 @@ function applyView() {
   $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`;
 }
 const main = $("main");
-const placeBelowHeader = () => { main.style.top = document.querySelector("header").offsetHeight + "px"; };
+const placeBelowHeader = () => { main.style.top = $("store").style.top = document.querySelector("header").offsetHeight + "px"; };
 placeBelowHeader();
 window.addEventListener("resize", placeBelowHeader);
 main.addEventListener("wheel", (e) => {
@@ -1170,6 +1200,146 @@ async function code(p, op) {
 
 window.addEventListener("keydown", (e) => { if (e.key === "Escape") closePanel(); });
 $("backdrop").addEventListener("click", closePanel);
+
+// ── storage view ────────────────────────────────────────────────────────────
+// Every table and op cache in the store, and every op of every job with what it still has
+// on disk: sizes from /storage (metadata), which op wrote each column from fg.recipes and
+// fg.ops. Loaded when the view opens, never polled.
+function showView(name) {
+  document.body.classList.toggle("storage", name === "storage");
+  $("v-graph").classList.toggle("on", name === "graph");
+  $("v-storage").classList.toggle("on", name === "storage");
+  placeBelowHeader();
+  if (name === "storage") loadStorage();
+}
+$("v-graph").addEventListener("click", () => showView("graph"));
+$("v-storage").addEventListener("click", () => showView("storage"));
+
+async function loadStorage() {
+  const page = $("store").firstElementChild;
+  let st, recipes, ops, defs;
+  try {
+    [st, recipes, ops, defs] = await Promise.all([
+      api("/storage"),
+      sql("SELECT table_name, column, op_key, defined, job FROM fg.recipes"),
+      sql("SELECT name, op_key, defined_in_job FROM fg.ops"),
+      api("/graph"),
+    ]);
+  } catch (e) { page.replaceChildren(el("div", "card sec", String(e.message || e))); return; }
+  if (!st) { page.replaceChildren(el("div", "card sec", "Sizes are not available on a cluster.")); return; }
+  // An op key names a function, which several ops may share: the current definitions say
+  // which op writes each column; an older recipe names its op key's op.
+  const opOf = {};
+  for (const o of ops) opOf[o.op_key] = o.name;
+  const defined = {};
+  for (const b of defs.boxes) {
+    if (b.kind !== "op") continue;
+    for (const n of b.notes) { const m = /^→ (\S+\.\S+)$/.exec(n); if (m) defined[m[1]] = b.counters; }
+  }
+  const writerName = {}, everWrote = {}, newest = {};
+  for (const r of recipes) {
+    const k = `${r.table_name}.${r.column}`;
+    if (!newest[k] || r.defined > newest[k].defined) newest[k] = r;
+    const name = opOf[r.op_key];
+    if (name) (everWrote[name] = everWrote[name] || new Set()).add(k);
+  }
+  for (const [k, r] of Object.entries(newest)) writerName[k] = defined[k] || opOf[r.op_key] || String(r.op_key).slice(0, 12);
+  for (const [k, op] of Object.entries(defined)) (everWrote[op] = everWrote[op] || new Set()).add(k);
+  const all = st.tables;
+  const blobsOf = (d, c) => (d.blobs && (c === undefined ? Object.values(d.blobs.columns).reduce((a, x) => a + x, 0) : d.blobs.columns[c])) || 0;
+  const approx = (d) => (d.blobs && d.blobs.sampled < d.blobs.rows ? "≈ " : "");
+  const tables = Object.entries(all).filter(([n]) => !n.startsWith("cache:"));
+  const caches = Object.entries(all).filter(([n]) => n.startsWith("cache:"));
+  const sum = (xs, f) => xs.reduce((a, x) => a + f(x), 0);
+  const latest = sum(tables, ([, d]) => d.bytes);
+  const old = sum(tables, ([, d]) => Math.max(0, d.on_disk - d.bytes));
+  const cacheBytes = sum(caches, ([, d]) => d.on_disk);
+
+  const top = el("div", "card sec");
+  top.append(el("h3", "", "Store"));
+  tiles(top, [
+    ["on disk", bytes(sum(tables, ([, d]) => d.on_disk) + cacheBytes + st.blobs + st.system)],
+    ["tables, latest", bytes(latest)],
+    ["tables, old versions", bytes(old)],
+    ["op caches", bytes(cacheBytes)],
+    ["blobs", bytes(st.blobs)],
+    ["system tables", bytes(st.system)],
+  ]);
+
+  // Tables, largest first; a click lists their columns and the op writing each.
+  const tcard = el("div", "card sec");
+  const th = el("h3", "", "Tables");
+  th.append(el("span", "hint", `${tables.length}`));
+  tcard.append(th);
+  const tt = el("table", "store");
+  tt.append(headRow(["table", "rows#", "size#", "per row#", "old versions#"]));
+  const size = (d) => d.bytes + blobsOf(d);
+  for (const [name, d] of tables.sort((a, b) => size(b[1]) - size(a[1]))) {
+    const tr = el("tr", "main");
+    tr.append(el("td", "name", name), el("td", "num", fmt(d.rows)), el("td", "num", approx(d) + bytes(size(d))),
+      el("td", "num", d.rows ? approx(d) + bytes(Math.round(size(d) / d.rows)) : "–"), el("td", "num muted", bytes(Math.max(0, d.on_disk - d.bytes))));
+    const sub = el("tr", "sub");
+    sub.hidden = true;
+    const cell = el("td");
+    cell.colSpan = 5;
+    const ct = el("table", "store");
+    ct.append(headRow(["column", "written by", "size#"]));
+    for (const [c, n] of Object.entries(d.columns).map(([c, n]) => [c, n + blobsOf(d, c)]).sort((a, b) => b[1] - a[1])) {
+      const r = el("tr");
+      const w = writerName[`${name}.${c}`];
+      const by = el("td", w ? "name" : "muted", w || (c.startsWith("_") ? "system" : "input"));
+      r.append(el("td", "name", c), by, el("td", "num", (blobsOf(d, c) ? approx(d) : "") + bytes(n)));
+      ct.append(r);
+    }
+    cell.append(ct);
+    sub.append(cell);
+    tr.addEventListener("click", () => { sub.hidden = !sub.hidden; tr.classList.toggle("open", !sub.hidden); });
+    tt.append(tr, sub);
+  }
+  tcard.append(tt);
+
+  // Ops of every job: the columns they hold in the latest versions, and their caches.
+  const names = new Set([...ops.map((o) => o.name), ...caches.map(([n]) => n.slice(6))].filter((n) => !all[n]));
+  const lastJob = {};
+  for (const o of ops) if (!lastJob[o.name] || o.defined_in_job > lastJob[o.name]) lastJob[o.name] = o.defined_in_job;
+  const rows = [...names].map((op) => {
+    const cols = Object.keys(writerName).filter((k) => writerName[k] === op);
+    const out = sum(cols, (k) => {
+      const i = k.indexOf(".");
+      const d = all[k.slice(0, i)];
+      return d ? (d.columns[k.slice(i + 1)] || 0) + blobsOf(d, k.slice(i + 1)) : 0;
+    });
+    const cache = all["cache:" + op];
+    return { op, cols, out, cache, gone: !cols.length && (everWrote[op] || new Set()).size > 0 };
+  }).sort((a, b) => (b.out + (b.cache ? b.cache.on_disk : 0)) - (a.out + (a.cache ? a.cache.on_disk : 0)));
+  const ncard = el("div", "card sec");
+  const nh = el("h3", "", "Ops");
+  nh.append(el("span", "hint", `${rows.length}`));
+  ncard.append(nh);
+  const nt = el("table", "store");
+  nt.append(headRow(["op", "writes", "output#", "cache rows#", "cache#", "last job"]));
+  for (const r of rows) {
+    const tr = el("tr");
+    const name = el("td", "name", r.op);
+    if (r.gone) name.append(el("span", "tag", "replaced"));
+    const writes = el("td", "name");
+    writes.textContent = r.cols.join(", ") || (r.gone ? [...everWrote[r.op]].join(", ") : "–");
+    if (!r.cols.length) writes.classList.add("muted");
+    tr.append(name, writes, el("td", "num", r.cols.length ? bytes(r.out) : "–"),
+      el("td", "num", r.cache ? fmt(r.cache.rows) : "–"), el("td", "num", r.cache ? bytes(r.cache.on_disk) : "–"),
+      el("td", "name muted", lastJob[r.op] || "–"));
+    nt.append(tr);
+  }
+  ncard.append(nt);
+  page.replaceChildren(top, tcard, ncard);
+}
+
+// Header cells; a name ending in "#" is a right-aligned number column.
+function headRow(names) {
+  const tr = el("tr");
+  for (const h of names) tr.append(h.endsWith("#") ? el("th", "num", h.slice(0, -1)) : el("th", "", h));
+  return tr;
+}
 
 // ── loops ───────────────────────────────────────────────────────────────────
 loadJobs();

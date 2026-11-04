@@ -419,6 +419,11 @@ impl Tables {
         Ok(params)
     }
 
+    /// The tables and caches kept in another store root.
+    pub(crate) fn placed_names(&self) -> Vec<String> {
+        self.placed.read().unwrap().keys().cloned().collect()
+    }
+
     pub fn uri(&self, table: &str) -> String {
         if let Some(sys) = table.strip_prefix("fg.") {
             return self.store.system_uri(sys);

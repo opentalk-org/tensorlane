@@ -256,6 +256,7 @@ async fn respond(req: &Request, backend: &dyn Backend, token: &str, hosts: &[Str
             None => return Response::error("400 Bad Request", "progress needs ?job="),
         },
         ("POST", "/sql") => sql(&req.body, backend).await,
+        ("GET", "/storage") => backend.storage().await,
         ("GET", "/sizes") => {
             let tables = req.param("tables").unwrap_or("");
             let tables = tables.split(',').filter(|t| !t.is_empty());

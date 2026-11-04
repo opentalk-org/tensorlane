@@ -452,6 +452,17 @@ impl Store {
         Ok(())
     }
 
+    /// The bytes of every object under `rel`: one listing.
+    pub async fn bytes_under(&self, rel: &str) -> Result<u64> {
+        use futures::TryStreamExt;
+        let prefix = self.object_path(rel)?;
+        self.objects
+            .list(Some(&prefix))
+            .try_fold(0, |n, m| async move { Ok(n + m.size) })
+            .await
+            .map_err(Error::storage)
+    }
+
     /// The directories right under `rel`, as paths relative to the store root, sorted.
     pub async fn list_dirs(&self, rel: &str) -> Result<Vec<String>> {
         let prefix = self.object_path(rel)?;
