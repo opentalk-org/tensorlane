@@ -697,7 +697,14 @@ async function latest(p, b) {
   });
   const paths = [...new Set(flat.flatMap(Object.keys))].filter((k) => flat.some((o) => o[k] !== null && o[k] !== undefined));
   const what = t.column ? `Outputs · ${t.column}` : "Rows";
-  section(p, what, `${fmt(n.n)} rows · fields of the newest ${rows.length}`);
+  const packed = t.column && rows.some((r) => {
+    const v = r[t.column];
+    return (typeof v === "string" && /^[[{]/.test(v)) || (v !== null && typeof v === "object");
+  });
+  section(p, what, `${fmt(n.n)} rows`);
+  p.append(el("div", "note", packed
+    ? `One value per row, unpacked into its ${paths.length} fields. Numbers: the newest row's value, then mean, min and max over the newest ${rows.length} rows; "set" counts the rows that have the field.`
+    : `The newest row's value, then mean, min and max over the newest ${rows.length} rows; "set" counts the rows that have a value.`));
   const tbl = el("table", "fields");
   const hr = el("tr");
   for (const h of ["field", "newest", "mean", "min", "max", "set"]) hr.append(el("th", "", h));
