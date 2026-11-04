@@ -23,6 +23,7 @@ fg-jobs.workspace = true
 fg-transport.workspace = true
 fg-workers.workspace = true
 fg-auth.workspace = true
+fg-ui.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 mimalloc.workspace = true

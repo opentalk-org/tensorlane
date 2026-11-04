@@ -67,7 +67,7 @@ pub struct CallRecord {
 }
 
 /// Per-op counters reported while a job runs (`job.progress()`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub rows_in: u64,
     pub done: u64,

@@ -63,7 +63,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
-- `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `token`, `store`, `secret`. It composes features; it holds no feature logic
+- `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
+- `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)

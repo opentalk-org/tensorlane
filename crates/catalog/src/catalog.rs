@@ -728,7 +728,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// A finished job's per-op counters (JSON).
+    /// A job's per-op counters (JSON): while it runs, as of its last commit; the final ones
+    /// once it ended.
     pub async fn set_job_progress(&self, id: &str, progress: &str) -> Result<()> {
         sqlx::query("UPDATE job_graphs SET progress = $3 WHERE project = $1 AND job = $2")
             .bind(&self.project)
@@ -869,7 +870,7 @@ impl Catalog {
         row.as_ref().map(job_row).transpose()
     }
 
-    /// A finished job's per-op counters (JSON), as `set_job_progress` recorded them.
+    /// A job's per-op counters (JSON), as `set_job_progress` last recorded them.
     pub async fn job_progress(&self, job: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT progress FROM job_graphs WHERE project = $1 AND job = $2")
             .bind(&self.project)

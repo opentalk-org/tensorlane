@@ -1,0 +1,157 @@
+"""`fg ui`: the page's data endpoints, served by the `fg` binary for the project of `p`."""
+
+import fcntl
+import http.client
+import json
+import os
+import select
+import subprocess
+import time
+import urllib.parse
+
+import pytest
+
+import fieldgraph as fg
+from conftest import FG
+
+
+def double(x: int) -> int:
+    return 2 * x
+
+
+def gated(x: int, gate: str) -> int:
+    """Returns once the test releases its lock on `gate`."""
+    with open(gate) as f:
+        fcntl.flock(f, fcntl.LOCK_SH)
+    return x
+
+
+class Ui:
+    """A running `fg ui` for the project of `p`, on a free port."""
+
+    def __init__(self, p):
+        where = ["--cluster", p._cluster] if p._cluster else ["--store", p._runtime.store_uri]
+        self.proc = subprocess.Popen(
+            [str(FG), "ui", *where, "--project", p.name, "--port", "0"],
+            env=os.environ,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready, _, _ = select.select([self.proc.stdout], [], [], 60)
+        assert ready, "fg ui printed no URL within 60 s"
+        url = urllib.parse.urlsplit(self.proc.stdout.readline().strip())
+        assert url.hostname == "127.0.0.1", url
+        self.port = url.port
+        self.token = urllib.parse.parse_qs(url.query)["t"][0]
+
+    def request(self, method, path, body=None, token=True, host=None):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        headers = {"Host": host or f"127.0.0.1:{self.port}"}
+        if token:
+            headers["X-Fg-Token"] = self.token
+        c.request(method, path, body=json.dumps(body) if body else None, headers=headers)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data
+
+    def get(self, path):
+        status, data = self.request("GET", path)
+        assert status == 200, data
+        return json.loads(data)
+
+    def sql(self, query):
+        status, data = self.request("POST", "/sql", {"query": query, "params": None})
+        assert status == 200, data
+        return json.loads(data)["rows"]
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+
+
+@pytest.fixture
+def ui(p):
+    started = []
+
+    def start():
+        u = Ui(p)
+        started.append(u)
+        return u
+
+    yield start
+    for u in started:
+        u.close()
+
+
+def wait_for(check, what, seconds=60):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        v = check()
+        if v:
+            return v
+        time.sleep(0.05)
+    raise AssertionError(f"no {what} within {seconds} s")
+
+
+def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    t["y"] = fg.op(double)(t.x)
+    first = p.run(t.y).wait()
+    assert first.status == "succeeded", first._error
+    u = ui()
+    g = u.get("/graph?job=" + first.id)
+    [box] = [b for b in g["boxes"] if b["key"] == "t"]
+    assert box["layer"] == 0 and box["part"] == 0 and box["rows"]
+    assert {"upstream": "t", "downstream": "t", "op": "double"}.items() <= next(
+        f for f in g["flows"] if f["op"] == "double"
+    ).items()
+    done = u.get("/progress?job=" + first.id)
+    assert done["status"] == "succeeded"
+    assert {k: done["ops"]["double"][k] for k in ("done", "cached")} == {"done": 5, "cached": 0}
+    rerun = p.run(t.y).wait()
+    again = u.get("/progress?job=" + rerun.id)
+    assert {k: again["ops"]["double"][k] for k in ("done", "cached")} == {"done": 0, "cached": 5}
+    assert [j["id"] for j in u.sql("SELECT id FROM fg.jobs ORDER BY submitted")] == [first.id, rerun.id]
+    assert u.get("/graph")["boxes"], "the definitions without a job"
+
+
+def test_ui_counters_are_live_while_a_job_runs(p, ui, tmp_path):
+    gate = tmp_path / "gate"
+    gate.write_text("")
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    t["y"] = fg.op(double)(t.x)
+    # Another table's op holds the job open after `double` has committed its rows; a worker
+    # of its own leaves `double` the default one.
+    held = p.table("held", [{"id": "a", "x": 1}])
+    hold = fg.op(gated)
+    p.worker("held", ops=[hold])
+    held["y"] = hold(held.x, gate=str(gate))
+    u = ui()
+    with open(gate) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        j = p.run(t.y, held.y)
+
+        def live():
+            v = u.get("/progress?job=" + j.id)
+            return v if v["ops"].get("double", {}).get("done") == 5 else None
+
+        v = wait_for(live, "counters of the running job")
+        assert v["status"] == "running"
+        fcntl.flock(lock, fcntl.LOCK_UN)
+    assert j.wait(60).status == "succeeded", j._error
+    assert u.get("/progress?job=" + j.id)["ops"]["gated"]["done"] == 1
+
+
+def test_ui_answers_only_requests_with_its_token_and_host(p, ui):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    p.run(t.y).wait()
+    u = ui()
+    assert u.request("GET", "/graph", token=False)[0] == 403
+    assert u.request("GET", "/graph", host="evil.example:80")[0] == 403
+    assert u.request("GET", "/", token=False)[0] == 403
+    status, page = u.request("GET", "/?t=" + u.token, token=False)
+    assert status == 200 and b"<title>Fieldgraph</title>" in page
+    assert u.request("GET", "/nothing")[0] == 404

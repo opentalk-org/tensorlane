@@ -264,6 +264,34 @@ pub fn render(d: &Diagram) -> String {
         .join("\n")
 }
 
+/// Where a box sits in the layout `render` draws: its connected `part`, its `layer` (the
+/// longest path to it) and its `order` within that layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    pub key: String,
+    pub part: usize,
+    pub layer: usize,
+    pub order: usize,
+}
+
+/// Every box's place, for drawings other than the text one (`fg ui`).
+pub fn place(d: &Diagram) -> Vec<Placed> {
+    let mut out = vec![];
+    for (part, c) in components(d).iter().enumerate() {
+        for (layer, boxes) in rank(c).by_layer.iter().enumerate() {
+            for (order, &v) in boxes.iter().enumerate() {
+                out.push(Placed {
+                    key: c.boxes[v].key.clone(),
+                    part,
+                    layer,
+                    order,
+                });
+            }
+        }
+    }
+    out
+}
+
 /// The weakly connected parts of a diagram, each with its boxes in definition order.
 fn components(d: &Diagram) -> Vec<Diagram> {
     let index: BTreeMap<&str, usize> = d
@@ -385,7 +413,18 @@ enum NetKind {
 
 const MAX_LABEL_LINES: usize = 6;
 
-fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawing, Vec<usize>> {
+/// Layers and order within each layer: the boxes' longest-path layers over the edges with
+/// back edges reversed, ordered by barycenter sweeps to the fewest crossings.
+struct Ranked<'a> {
+    resolved: Vec<(usize, usize, &'a Edge)>,
+    back: BTreeSet<usize>,
+    layout: Vec<(usize, usize)>,
+    preds: Vec<Vec<usize>>,
+    roots: Vec<String>,
+    by_layer: Vec<Vec<usize>>,
+}
+
+fn rank(d: &Diagram) -> Ranked<'_> {
     let n = d.boxes.len();
     let index: BTreeMap<&str, usize> = d
         .boxes
@@ -468,7 +507,26 @@ fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawi
             break;
         }
     }
-    by_layer = best.1;
+    Ranked {
+        resolved,
+        back,
+        layout,
+        preds,
+        roots,
+        by_layer: best.1,
+    }
+}
+
+fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawing, Vec<usize>> {
+    let Ranked {
+        resolved,
+        back,
+        layout,
+        preds,
+        roots,
+        by_layer,
+    } = rank(d);
+    let n = d.boxes.len();
 
     // Rows of at most `PER_ROW` boxes (fewer where `caps` says); each box takes the slots
     // nearest its predecessors.
@@ -1282,5 +1340,21 @@ mod tests {
         let (count, shown) = headers.split_last().unwrap();
         assert_eq!(*count, "+27");
         assert!(shown.iter().all(|h| len(h) >= MIN_COLUMN), "{lines:?}");
+    }
+
+    #[test]
+    fn place_gives_each_box_its_part_layer_and_order() {
+        let d = Diagram {
+            boxes: vec![docs(), b("a", &[]), b("b", &[]), b("lone", &[])],
+            edges: vec![e("docs", "a", &["SQL"]), e("docs", "b", &["SQL"])],
+        };
+        let at = |k: &str| {
+            let p = place(&d).into_iter().find(|p| p.key == k).unwrap();
+            (p.part, p.layer, p.order)
+        };
+        assert_eq!(at("docs"), (0, 0, 0));
+        assert_eq!(at("a"), (0, 1, 0));
+        assert_eq!(at("b"), (0, 1, 1));
+        assert_eq!(at("lone"), (1, 0, 0));
     }
 }

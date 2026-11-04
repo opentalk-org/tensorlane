@@ -1,0 +1,476 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fieldgraph</title>
+<style>
+:root {
+  --bg: #f7f7f5; --panel: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #c9c9c2;
+  --box: #ffffff; --box-line: #b5b5ad; --computed: #2f6fdb; --cached: #1f9d55;
+  --failed: #d23b3b; --accent: #2f6fdb; --track: #e6e6e1;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #161615; --panel: #1f1f1d; --ink: #ecece8; --muted: #9a9a93; --line: #4a4a45;
+    --box: #232321; --box-line: #55554f; --computed: #6c9cf0; --cached: #4cc483;
+    --failed: #f06c6c; --accent: #6c9cf0; --track: #33332f;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--ink);
+  font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; padding: 8px 16px;
+  border-bottom: 1px solid var(--line); background: var(--panel); position: relative; z-index: 2; }
+header h1 { font-size: 14px; margin: 0; font-weight: 600; }
+header select { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
+  border-radius: 4px; padding: 2px 4px; max-width: 60vw; }
+header label { color: var(--muted); display: flex; gap: 4px; align-items: center; }
+#status { color: var(--muted); }
+#status b { color: var(--ink); font-weight: 600; }
+.legend { display: flex; gap: 12px; color: var(--muted); margin-left: auto; }
+.dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+main { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; cursor: grab; }
+main.drag { cursor: grabbing; }
+#world { position: absolute; transform-origin: 0 0; }
+#edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+#edges path { fill: none; stroke: var(--line); stroke-width: 1.5; }
+#edges path.live { stroke: var(--muted); }
+#edges text { fill: var(--muted); font-size: 11px; }
+.box { position: absolute; width: 300px; background: var(--box); border: 1px solid var(--box-line);
+  border-radius: 6px; padding: 8px 10px; cursor: pointer; }
+.box.sel { outline: 2px solid var(--accent); }
+.box .title { font-weight: 600; overflow-wrap: anywhere; }
+.box .note { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.op { margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line); font-size: 12px; }
+.op .name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+.op .rate { float: right; font-variant-numeric: tabular-nums; }
+.op .nums { color: var(--muted); font-variant-numeric: tabular-nums; }
+.bar { height: 4px; background: var(--track); border-radius: 2px; overflow: hidden; display: flex; margin-top: 3px; }
+.bar i { display: block; height: 100%; }
+table.sample { margin-top: 6px; border-collapse: collapse; width: 100%; table-layout: fixed;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+table.sample td, table.sample th { border-top: 1px solid var(--track); padding: 1px 4px 1px 0;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+table.sample th { color: var(--muted); font-weight: 500; }
+aside { position: absolute; right: 0; top: 0; bottom: 0; width: min(440px, 100%); background: var(--panel);
+  border-left: 1px solid var(--line); padding: 12px 16px; overflow: auto; z-index: 3; display: none; }
+aside.open { display: block; }
+aside h2 { font-size: 14px; margin: 0 0 8px; overflow-wrap: anywhere; }
+aside h3 { font-size: 12px; margin: 14px 0 4px; color: var(--muted); font-weight: 600; }
+aside pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; margin: 0;
+  background: var(--bg); padding: 6px; border-radius: 4px; }
+aside button { float: right; font: inherit; background: none; border: 1px solid var(--line);
+  color: var(--ink); border-radius: 4px; cursor: pointer; }
+#error { color: var(--failed); }
+#wrap { position: absolute; top: 0; left: 0; right: 0; bottom: 0; }
+#stage { position: absolute; left: 0; right: 0; bottom: 0; top: 0; }
+@media (max-width: 640px) { .legend { margin-left: 0; } }
+</style>
+</head>
+<body>
+<div id="wrap">
+<header>
+  <h1>Fieldgraph</h1>
+  <select id="job" aria-label="job"></select>
+  <label><input type="checkbox" id="follow" checked> follow newest job</label>
+  <span id="status"></span>
+  <span id="error"></span>
+  <span class="legend">
+    <span><span class="dot" style="background:var(--computed)"></span>computed</span>
+    <span><span class="dot" style="background:var(--cached)"></span>cached</span>
+    <span><span class="dot" style="background:var(--failed)"></span>failed</span>
+  </span>
+</header>
+<div id="stage"><main id="main"><div id="world"><svg id="edges"></svg></div></main></div>
+<aside id="panel"></aside>
+</div>
+<script>
+"use strict";
+const TOKEN = new URLSearchParams(location.search).get("t") || "";
+const POLL_MS = 1000;
+const JOBS_MS = 5000;
+const TAU_S = 5;            // smoothing of the rate estimates
+const TRAVEL_S = 1.6;       // a dot's time along one edge
+const BOX_W = 300, GAP_X = 140, GAP_Y = 28, PART_GAP = 60;
+const NS = "http://www.w3.org/2000/svg";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+
+async function api(path, body) {
+  const r = await fetch(path, {
+    method: body ? "POST" : "GET",
+    headers: { "X-Fg-Token": TOKEN, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const v = await r.json();
+  if (!r.ok) throw new Error(v.error || r.statusText);
+  return v;
+}
+const sql = (query) => api("/sql", { query, params: null }).then((v) => v.rows);
+const quote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+
+const fmt = (n) => {
+  if (n === null || n === undefined || !isFinite(n)) return "–";
+  const a = Math.abs(n);
+  if (a >= 1e9) return (n / 1e9).toFixed(1) + "G";
+  if (a >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (a >= 1e4) return (n / 1e3).toFixed(0) + "k";
+  if (a >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  if (a >= 10 || n === 0) return n.toFixed(0);
+  return n.toFixed(1);
+};
+const dur = (s) => {
+  if (!isFinite(s) || s <= 0) return "";
+  if (s < 90) return Math.ceil(s) + " s";
+  if (s < 5400) return Math.ceil(s / 60) + " min";
+  return (s / 3600).toFixed(1) + " h";
+};
+
+// ── state ───────────────────────────────────────────────────────────────────
+let job = null;            // selected job id, null for the definitions
+let jobs = [];
+let graph = null;
+let rates = {};            // op → {t, done, cached, failed, rDone, rCached, rFailed}
+let progress = { status: "", ops: {} };
+let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
+let boxEls = {};
+let opEls = {};            // op → [{rate, nums, bar}]
+let view = { x: 24, y: 24, k: 1 };
+let running = false;
+
+// ── jobs ────────────────────────────────────────────────────────────────────
+async function loadJobs() {
+  try {
+    jobs = await sql("SELECT id, name, status, submitted FROM fg.jobs ORDER BY submitted DESC LIMIT 50");
+  } catch (e) { showError(e); return; }
+  const sel = $("job");
+  const keep = job;
+  sel.textContent = "";
+  sel.append(new Option("Definitions (no job)", ""));
+  for (const j of jobs) {
+    const label = `${j.name ? j.name + " · " : ""}${j.id} · ${j.status}`;
+    sel.append(new Option(label, j.id));
+  }
+  const newest = jobs.length ? jobs[0].id : null;
+  if (graph === null || ($("follow").checked && newest && newest !== keep)) select(newest);
+  else sel.value = keep || "";
+}
+
+async function select(id) {
+  job = id || null;
+  $("job").value = job || "";
+  rates = {};
+  progress = { status: "", ops: {} };
+  closePanel();
+  try {
+    graph = await api("/graph" + (job ? "?job=" + encodeURIComponent(job) : ""));
+    showError(null);
+  } catch (e) { graph = { boxes: [], flows: [] }; showError(e); }
+  draw();
+  if (job) await poll();
+  else $("status").textContent = "definitions of every job; select a job for counters";
+}
+
+$("job").addEventListener("change", (e) => {
+  $("follow").checked = false;
+  select(e.target.value);
+});
+
+function showError(e) { $("error").textContent = e ? String(e.message || e) : ""; }
+
+// ── progress and estimates ──────────────────────────────────────────────────
+async function poll() {
+  if (!job) return;
+  const asked = job;
+  let p;
+  try { p = await api("/progress?job=" + encodeURIComponent(job)); }
+  catch (e) { showError(e); return; }
+  if (asked !== job) return;
+  const now = performance.now() / 1000;
+  for (const [op, c] of Object.entries(p.ops || {})) {
+    const r = rates[op];
+    if (!r) {
+      rates[op] = { t: now, done: c.done, cached: c.cached, failed: c.failed, rDone: 0, rCached: 0, rFailed: 0 };
+      continue;
+    }
+    const dt = now - r.t;
+    if (dt <= 0) continue;
+    const a = 1 - Math.exp(-dt / TAU_S);
+    r.rDone += a * ((c.done - r.done) / dt - r.rDone);
+    r.rCached += a * ((c.cached - r.cached) / dt - r.rCached);
+    r.rFailed += a * ((c.failed - r.failed) / dt - r.rFailed);
+    Object.assign(r, { t: now, done: c.done, cached: c.cached, failed: c.failed });
+  }
+  progress = p;
+  running = p.status === "running" || p.status === "queued";
+  if (!running) for (const r of Object.values(rates)) { r.rDone = r.rCached = r.rFailed = 0; }
+  update();
+}
+
+function update() {
+  const st = $("status");
+  st.textContent = "";
+  st.append("job ", el("b", "", progress.status || "?"));
+  let total = 0;
+  for (const r of Object.values(rates)) total += r.rDone + r.rCached + r.rFailed;
+  if (running) st.append(` · ~${fmt(total)} rows/s over all ops (estimate)`);
+  if (progress.error) st.append(" · " + progress.error);
+  for (const [op, els] of Object.entries(opEls)) {
+    const c = (progress.ops || {})[op];
+    const r = rates[op];
+    for (const e of els) {
+      if (!c) { e.nums.textContent = "not in this job"; e.rate.textContent = ""; continue; }
+      const finished = c.done + c.cached + c.failed;
+      const queued = Math.max(0, c.rows_in - finished);
+      const rate = r ? r.rDone + r.rCached + r.rFailed : 0;
+      e.rate.textContent = running ? `~${fmt(rate)} rows/s` : "";
+      const eta = running && rate > 0 && queued > 0 ? ` · queued ~${dur(queued / rate)}` : "";
+      e.nums.textContent =
+        `${fmt(c.done)} computed · ${fmt(c.cached)} cached · ${fmt(c.failed)} failed · ${fmt(queued)} queued${eta}`;
+      const n = Math.max(1, finished + queued);
+      e.bar.children[0].style.width = (100 * c.done / n) + "%";
+      e.bar.children[1].style.width = (100 * c.cached / n) + "%";
+      e.bar.children[2].style.width = (100 * c.failed / n) + "%";
+      e.bar.title = finished ? `hit rate ${(100 * c.cached / Math.max(1, c.done + c.cached)).toFixed(0)}%` : "";
+    }
+  }
+  for (const e of edges) {
+    const r = e.op && rates[e.op];
+    const rate = r ? r.rDone + r.rCached + r.rFailed : 0;
+    e.path.classList.toggle("live", running && rate > 0);
+    // Dots per second grow with the log of rows/s, so 10 and 10 000 rows/s both read.
+    e.spawn = running && rate > 0 ? Math.min(12, 0.5 + 2.5 * Math.log10(1 + rate)) : 0;
+    e.mix = r && rate > 0 ? [r.rDone / rate, r.rCached / rate] : [1, 0];
+  }
+}
+
+// ── drawing ─────────────────────────────────────────────────────────────────
+function opsOf(key) {
+  const seen = new Set();
+  for (const f of graph.flows) if (f.downstream === key && f.op) seen.add(f.op);
+  return [...seen];
+}
+
+function boxElement(b) {
+  const d = el("div", "box");
+  d.append(el("div", "title", b.title));
+  for (const n of b.notes) d.append(el("div", "note", n));
+  for (const op of opsOf(b.key)) {
+    const o = el("div", "op");
+    const rate = el("span", "rate");
+    o.append(rate, el("div", "name", op));
+    const nums = el("div", "nums");
+    const bar = el("div", "bar");
+    for (const v of ["--computed", "--cached", "--failed"]) {
+      const i = el("i"); i.style.background = `var(${v})`; bar.append(i);
+    }
+    if (job) o.append(nums, bar);
+    d.append(o);
+    (opEls[op] = opEls[op] || []).push({ rate, nums, bar });
+  }
+  if (b.columns.length) {
+    const t = el("table", "sample");
+    const head = el("tr");
+    for (const c of b.columns) head.append(el("th", "", c));
+    t.append(head);
+    for (const row of b.rows) {
+      const tr = el("tr");
+      for (const c of row) { const td = el("td", "", c); td.title = c; tr.append(td); }
+      t.append(tr);
+    }
+    d.append(t);
+  }
+  d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
+  return d;
+}
+
+function draw() {
+  const world = $("world");
+  for (const b of Object.values(boxEls)) b.remove();
+  boxEls = {}; opEls = {}; edges = [];
+  const svg = $("edges");
+  svg.textContent = "";
+  for (const b of graph.boxes) {
+    const d = boxElement(b);
+    world.append(d);
+    boxEls[b.key] = d;
+  }
+  // Layers left to right, each layer's boxes top to bottom in the order `fg diagram` uses;
+  // connected parts one below the other.
+  const pos = {};
+  let top = 0;
+  const parts = [...new Set(graph.boxes.map((b) => b.part ?? 0))].sort((a, b) => a - b);
+  let width = 0;
+  for (const part of parts) {
+    const inPart = graph.boxes.filter((b) => (b.part ?? 0) === part);
+    const layers = {};
+    for (const b of inPart) (layers[b.layer ?? 0] = layers[b.layer ?? 0] || []).push(b);
+    let bottom = top;
+    for (const [l, bs] of Object.entries(layers)) {
+      bs.sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+      let y = top;
+      for (const b of bs) {
+        const h = boxEls[b.key].offsetHeight;
+        const x = Number(l) * (BOX_W + GAP_X);
+        pos[b.key] = { x, y, h };
+        Object.assign(boxEls[b.key].style, { left: x + "px", top: y + "px" });
+        y += h + GAP_Y;
+        width = Math.max(width, x + BOX_W);
+      }
+      bottom = Math.max(bottom, y);
+    }
+    top = bottom + PART_GAP;
+  }
+  svg.setAttribute("width", width + GAP_X);
+  svg.setAttribute("height", top);
+  for (const f of graph.flows) {
+    if (!f.upstream || f.upstream === f.downstream) continue;
+    const a = pos[f.upstream], b = pos[f.downstream];
+    if (!a || !b) continue;
+    const x1 = a.x + BOX_W, y1 = a.y + Math.min(a.h / 2, 40);
+    const x2 = b.x, y2 = b.y + Math.min(b.h / 2, 40);
+    let d;
+    if (x2 > x1) {
+      const mx = (x1 + x2) / 2;
+      d = `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}`;
+    } else {
+      // A loop: out of the right side, under both boxes, into the left side.
+      const low = Math.max(a.y + a.h, b.y + b.h) + 30;
+      d = `M${x1},${y1} C${x1 + 80},${y1} ${x1 + 80},${low} ${(x1 + x2) / 2},${low} S${x2 - 80},${y2} ${x2},${y2}`;
+    }
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("marker-end", "url(#arrow)");
+    svg.append(path);
+    const label = (f.label || []).join(" · ");
+    if (label) {
+      const t = document.createElementNS(NS, "text");
+      const mid = path.getPointAtLength(path.getTotalLength() / 2);
+      t.setAttribute("x", mid.x); t.setAttribute("y", mid.y - 6);
+      t.setAttribute("text-anchor", "middle");
+      t.textContent = label.length > 48 ? label.slice(0, 47) + "…" : label;
+      const title = document.createElementNS(NS, "title");
+      title.textContent = label;
+      t.append(title);
+      svg.append(t);
+    }
+    const g = document.createElementNS(NS, "g");
+    svg.append(g);
+    edges.push({ path, g, op: f.op, len: path.getTotalLength(), spawn: 0, carry: 0, mix: [1, 0], dots: [] });
+  }
+  const defs = document.createElementNS(NS, "defs");
+  defs.innerHTML = '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker>';
+  svg.prepend(defs);
+  update();
+  applyView();
+}
+
+// ── dots ────────────────────────────────────────────────────────────────────
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  for (const e of edges) {
+    e.carry += e.spawn * dt;
+    while (e.carry >= 1 && e.dots.length < 40) {
+      e.carry -= 1;
+      const c = document.createElementNS(NS, "circle");
+      c.setAttribute("r", 3.5);
+      const pick = Math.random();
+      const color = pick < e.mix[0] ? "--computed" : pick < e.mix[0] + e.mix[1] ? "--cached" : "--failed";
+      c.style.fill = `var(${color})`;
+      e.g.append(c);
+      e.dots.push({ c, s: 0 });
+    }
+    if (e.carry >= 1) e.carry = 0;
+    e.dots = e.dots.filter((d) => {
+      d.s += dt / TRAVEL_S;
+      if (d.s >= 1) { d.c.remove(); return false; }
+      const p = e.path.getPointAtLength(d.s * e.len);
+      d.c.setAttribute("cx", p.x); d.c.setAttribute("cy", p.y);
+      return true;
+    });
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ── pan and zoom ────────────────────────────────────────────────────────────
+function applyView() {
+  $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.k})`;
+}
+const main = $("main");
+main.style.top = document.querySelector("header").offsetHeight + "px";
+window.addEventListener("resize", () => { main.style.top = document.querySelector("header").offsetHeight + "px"; });
+main.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  const k = Math.min(2.5, Math.max(0.2, view.k * Math.exp(-e.deltaY * 0.0015)));
+  const r = main.getBoundingClientRect();
+  const mx = e.clientX - r.left, my = e.clientY - r.top;
+  view.x = mx - (mx - view.x) * (k / view.k);
+  view.y = my - (my - view.y) * (k / view.k);
+  view.k = k;
+  applyView();
+}, { passive: false });
+let dragging = null;
+main.addEventListener("pointerdown", (e) => {
+  if (e.target.closest(".box")) return;
+  dragging = { x: e.clientX - view.x, y: e.clientY - view.y };
+  main.classList.add("drag");
+});
+window.addEventListener("pointermove", (e) => {
+  if (!dragging) return;
+  view.x = e.clientX - dragging.x; view.y = e.clientY - dragging.y;
+  applyView();
+});
+window.addEventListener("pointerup", () => { dragging = null; main.classList.remove("drag"); });
+main.addEventListener("click", () => closePanel());
+
+// ── detail panel ────────────────────────────────────────────────────────────
+function closePanel() {
+  $("panel").classList.remove("open");
+  for (const b of Object.values(boxEls)) b.classList.remove("sel");
+}
+
+async function openPanel(b) {
+  closePanel();
+  boxEls[b.key].classList.add("sel");
+  const p = $("panel");
+  p.textContent = "";
+  const close = el("button", "", "close");
+  close.addEventListener("click", closePanel);
+  p.append(close, el("h2", "", b.title));
+  for (const n of b.notes) p.append(el("div", "note", n));
+  p.classList.add("open");
+  const ops = opsOf(b.key);
+  if (!ops.length) { p.append(el("h3", "", "No op or view writes this box")); return; }
+  const list = ops.map(quote).join(", ");
+  try {
+    const rows = await sql(`SELECT name, op_key, code_hash, packages, reaches, doc FROM fg.ops WHERE name IN (${list})`);
+    for (const r of rows) {
+      p.append(el("h3", "", `fg.ops: ${r.name}`));
+      p.append(el("pre", "", JSON.stringify(r, null, 2)));
+    }
+    if (!rows.length) p.append(el("h3", "", "No fg.ops row yet: a job has not run it"));
+    if (job) {
+      const errs = await sql(`SELECT op, _id, attempt, error_type, message, time FROM fg.errors WHERE job = ${quote(job)} AND op IN (${list}) ORDER BY time DESC LIMIT 20`);
+      p.append(el("h3", "", errs.length ? `fg.errors (newest ${errs.length})` : "fg.errors: none for this job"));
+      for (const e of errs) p.append(el("pre", "", `${e.time} ${e.op} ${e._id ?? ""} #${e.attempt}\n${e.error_type}: ${e.message}`));
+    }
+  } catch (e) { p.append(el("pre", "", String(e.message || e))); }
+}
+
+// ── loops ───────────────────────────────────────────────────────────────────
+loadJobs();
+setInterval(loadJobs, JOBS_MS);
+setInterval(() => { if (job && (running || !progress.status)) poll(); }, POLL_MS);
+</script>
+</body>
+</html>

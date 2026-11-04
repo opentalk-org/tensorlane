@@ -2812,6 +2812,14 @@ impl Server {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
                 json!(host.diagram(job, rows).await?)
             }
+            "graph" => {
+                let job = args["job"].as_str();
+                if let Some(j) = job {
+                    host.own_job(j).await?;
+                }
+                let rows = args["rows"].as_u64().unwrap_or(2) as usize;
+                host.graph(job, rows).await?
+            }
             "data_node" => json!(self.data_node(project, access).await?),
             "call_blob" => json!(host.call_blob(arg_str(&args, "key_base")?).await?),
             "table_version" => json!(host.table_version(arg_str(&args, "table")?).await?),

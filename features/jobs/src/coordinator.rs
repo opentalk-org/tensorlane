@@ -26,6 +26,9 @@ struct Running {
     /// `table.column` → recipe version, pinned at submit.
     recipes: BTreeMap<String, String>,
     outputs: Mutex<BTreeSet<String>>,
+    /// The counters last written to the catalog; None once `record_outputs` wrote the final
+    /// ones, so no later save replaces them.
+    saved: tokio::sync::Mutex<Option<BTreeMap<String, Progress>>>,
 }
 
 /// The coordinator of one project: plans jobs and keeps their records. It holds no row
@@ -122,6 +125,7 @@ impl Coordinator {
                 progress: Mutex::default(),
                 recipes,
                 outputs: Mutex::new(outputs.into_iter().collect()),
+                saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
             }),
         );
         Ok(())
@@ -591,6 +595,7 @@ impl Coordinator {
                 progress: Mutex::new(progress),
                 recipes: recipes.clone(),
                 outputs: Mutex::default(),
+                saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
             }),
         );
         let mut new_tables = BTreeSet::new();
@@ -635,9 +640,28 @@ impl Coordinator {
             }
         }))
         .await?;
+        let mut saved = r.saved.lock().await;
+        *saved = None;
         let progress =
             serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
         self.catalog.set_job_progress(job_id, &progress).await
+    }
+
+    /// Write a running job's counters to the catalog when they changed since the last
+    /// write, so processes other than this one (`fg ui` on a local store) see them live.
+    async fn save_progress(&self, job_id: &str, r: &Running) -> Result<()> {
+        let mut saved = r.saved.lock().await;
+        let Some(last) = saved.as_mut() else {
+            return Ok(());
+        };
+        let now = r.progress.lock().unwrap().clone();
+        if *last == now {
+            return Ok(());
+        }
+        let json = serde_json::to_string(&now).map_err(Error::storage)?;
+        self.catalog.set_job_progress(job_id, &json).await?;
+        *last = now;
+        Ok(())
     }
 
     /// Tag the latest version of `table` with `job_id` (`FOR VERSION AS OF '<job>'`: the
@@ -697,7 +721,8 @@ impl Coordinator {
 impl ControlPlane for Coordinator {
     fn committed(&self, record: CommitRecord) -> BoxFuture<'_, Result<u64>> {
         Box::pin(async move {
-            if let Some(r) = self.running.lock().unwrap().get(&record.job_id) {
+            let running = self.running.lock().unwrap().get(&record.job_id).cloned();
+            if let Some(r) = &running {
                 r.outputs.lock().unwrap().insert(record.table.clone());
             }
             let seq = self
@@ -710,6 +735,9 @@ impl ControlPlane for Coordinator {
                     record.columns.as_deref(),
                 )
                 .await?;
+            if let Some(r) = running {
+                self.save_progress(&record.job_id, &r).await?;
+            }
             Ok(seq as u64)
         })
     }

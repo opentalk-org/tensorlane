@@ -334,6 +334,9 @@ class PermissionDenied(Exception):
 # fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
 #                                         the pipeline as a box diagram (markdown); with JOB,
 #                                         what that job ran, with done/cached counts per op
+# fg ui [--store DIR | --cluster URL] [--project P] [--port N]
+#                                         the same graph as a page on 127.0.0.1, with live
+#                                         counters, estimated rows/s and cache hits per op
 # fg token create (--project P | --node --hosts H [--policy F] | --owner)
 #                                         credentials (shared clusters); --owner: a client of
 #                                         every project that sees the whole cluster

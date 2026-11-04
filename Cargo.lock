@@ -2506,6 +2506,7 @@ dependencies = [
  "fg-store",
  "fg-tables",
  "fg-transport",
+ "fg-ui",
  "fg-workers",
  "futures",
  "mimalloc",
@@ -2912,6 +2913,25 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+]
+
+[[package]]
+name = "fg-ui"
+version = "0.1.0"
+dependencies = [
+ "arrow",
+ "fg-catalog",
+ "fg-core",
+ "fg-jobs",
+ "fg-protocol",
+ "fg-sql",
+ "fg-store",
+ "fg-tables",
+ "fg-transport",
+ "futures",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -1,5 +1,5 @@
-//! `fg diagram`: the definitions jobs were submitted with, drawn by `fg_graph::render`
-//! with each stored table's columns and first rows.
+//! `fg diagram` and `fg ui`: the definitions jobs were submitted with, drawn by
+//! `fg_graph::render` (or sent as JSON) with each stored table's columns and first rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,20 +37,87 @@ pub async fn diagram(
     rows: usize,
     live: Option<BTreeMap<String, Progress>>,
 ) -> Result<String> {
+    let counts = match job {
+        Some(id) => {
+            let progress = match live {
+                Some(l) if !l.is_empty() => l,
+                _ => match catalog.job_progress(id).await? {
+                    Some(s) => serde_json::from_str(&s).unwrap_or_default(),
+                    None => BTreeMap::new(),
+                },
+            };
+            counts(&progress)
+        }
+        None => Counts::new(),
+    };
+    let d = described(catalog, sql, job, rows, &counts).await?;
+    Ok(fg_graph::render(&d.diagram))
+}
+
+/// What `fg diagram` draws, as JSON for `fg ui`: `boxes` (key, title, notes, columns,
+/// rows, and the `part`, `layer` and `order` of the text layout) and `flows` (the rows of
+/// `fg.edges`: upstream, downstream, op, label). It carries no counters; `fg ui` polls
+/// them apart.
+pub async fn graph(
+    catalog: &Catalog,
+    sql: &SqlEngine,
+    job: Option<&str>,
+    rows: usize,
+) -> Result<serde_json::Value> {
+    let d = described(catalog, sql, job, rows, &Counts::new()).await?;
+    let places: BTreeMap<String, fg_graph::Placed> = fg_graph::place(&d.diagram)
+        .into_iter()
+        .map(|p| (p.key.clone(), p))
+        .collect();
+    let boxes: Vec<serde_json::Value> = d
+        .diagram
+        .boxes
+        .iter()
+        .map(|b| {
+            let p = places.get(&b.key);
+            serde_json::json!({
+                "key": b.key,
+                "title": b.title,
+                "notes": b.notes,
+                "columns": b.columns,
+                "rows": b.rows,
+                "part": p.map(|p| p.part),
+                "layer": p.map(|p| p.layer),
+                "order": p.map(|p| p.order),
+            })
+        })
+        .collect();
+    let flows: Vec<serde_json::Value> = d
+        .flows
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "upstream": f.upstream,
+                "downstream": f.downstream,
+                "op": f.op,
+                "label": f.label,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({"boxes": boxes, "flows": flows}))
+}
+
+async fn described(
+    catalog: &Catalog,
+    sql: &SqlEngine,
+    job: Option<&str>,
+    rows: usize,
+    counts: &Counts,
+) -> Result<Described> {
     let graphs = catalog.job_graphs().await?;
     let parse =
         |g: &str| serde_json::from_str::<GraphSpec>(g).map_err(|e| Error::Protocol(e.to_string()));
     let mut d = match job {
         Some(id) => {
-            let Some((_, graph, stored)) = graphs.iter().find(|(j, _, _)| j == id) else {
+            let Some((_, graph, _)) = graphs.iter().find(|(j, _, _)| j == id) else {
                 return Err(Error::Definition(format!("no job {id} in this project")));
             };
-            let progress: BTreeMap<String, Progress> = match (live, stored) {
-                (Some(l), _) if !l.is_empty() => l,
-                (_, Some(s)) => serde_json::from_str(s).unwrap_or_default(),
-                _ => BTreeMap::new(),
-            };
-            fg_graph::describe(&parse(graph)?, &set_based, &counts(&progress), None)?
+            fg_graph::describe(&parse(graph)?, &set_based, counts, None)?
         }
         None => {
             if graphs.is_empty() {
@@ -79,7 +146,7 @@ pub async fn diagram(
         }
     };
     sample(&mut d, sql, rows).await;
-    Ok(fg_graph::render(&d.diagram))
+    Ok(d)
 }
 
 /// Fill each box with its table's columns and first `rows` rows by position, read as

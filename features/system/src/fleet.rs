@@ -97,7 +97,7 @@ fn list_of(item: DataType) -> DataType {
 }
 
 /// One fleet table (`edges`, `nodes`, `projects`). Without a `fleet` (`fg sql` on a store),
-/// `fg.edges` has the counters jobs recorded when they ended, and the others are empty.
+/// `fg.edges` has the counters jobs recorded at their last commit, and the others are empty.
 pub async fn fleet_table(
     catalog: &Catalog,
     fleet: Option<&dyn Fleet>,

@@ -1145,6 +1145,11 @@ impl ProjectHost {
         crate::diagram(&self.catalog, &self.sql, job, rows, live).await
     }
 
+    /// `fg ui`: the project's definitions, or what `job` ran, as JSON (`fg_jobs::graph`).
+    pub async fn graph(&self, job: Option<&str>, rows: usize) -> Result<serde_json::Value> {
+        crate::graph(&self.catalog, &self.sql, job, rows).await
+    }
+
     /// A read-only query, streamed. `params`: JSON list, object or null.
     /// `recipes`: the client's, as `SqlEngine::client_snapshot` takes them.
     pub async fn sql(
