@@ -712,8 +712,9 @@ def test_takedown_erases_a_row_and_its_blob(p, tmp_path):
                 .to_pylist()
             )
             assert "gone" not in ids, f"{path.name} version {v['version']}"
-    bundles = {r["bundle"] for r in rows(p, "SELECT bundle FROM fg.jobs")}
-    assert len(stored_blobs(store) - bundles) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
+    jobs = rows(p, "SELECT id, bundle FROM fg.jobs")
+    code = {r["bundle"] for r in jobs} | {json.loads(p._runtime.job_code(r["id"]))["entry"] for r in jobs}
+    assert len(stored_blobs(store) - code) == 1 and rows(p, "SELECT n FROM files") == [{"n": 7}]
     left = [f for f in store.rglob("*") if f.is_file() and gone in f.read_bytes()]
     assert left == [], "the deleted blob's bytes are erased, not only hidden by a deletion vector"
     left = [f for f in (store / "tables").rglob("*") if f.is_file() and b"SECRETNOTE" in f.read_bytes()]

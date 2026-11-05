@@ -246,7 +246,12 @@ impl Runtime {
 
     /// Declare an editable table (`p.table(name)`), kept in the store root at `location`.
     #[pyo3(signature = (table, location=None))]
-    fn declare(&self, py: Python<'_>, table: String, location: Option<String>) -> PyResult<()> {
+    fn declare(
+        &self,
+        py: Python<'_>,
+        table: String,
+        location: Option<String>,
+    ) -> PyResult<Option<String>> {
         let h = self.host.clone();
         block(py, &self.rt, async move {
             h.declare(&table, location.as_deref()).await

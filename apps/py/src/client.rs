@@ -214,9 +214,13 @@ impl Client {
     }
 
     #[pyo3(signature = (table, location=None))]
-    fn declare(&self, py: Python<'_>, table: String, location: Option<String>) -> PyResult<()> {
-        self.call(py, "declare", json!({"table": table, "location": location}))?;
-        Ok(())
+    fn declare(
+        &self,
+        py: Python<'_>,
+        table: String,
+        location: Option<String>,
+    ) -> PyResult<Option<String>> {
+        de(self.call(py, "declare", json!({"table": table, "location": location}))?)
     }
 
     fn set_index(&self, py: Python<'_>, table: String, columns: Vec<String>) -> PyResult<()> {

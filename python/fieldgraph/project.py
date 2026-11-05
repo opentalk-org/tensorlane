@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import socket
+import sys
 import time
 import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -171,8 +172,8 @@ class Project:
         self._tables: dict[str, Table] = {}
         self._anonymous: list[Table] = []
         self._declared: set[str] = set()
-        # Call sites of each job, unpickled from its code (`job_code`), by entry hash.
-        self._entries: dict[str, dict[str, Any]] = {}
+        # Call sites of each job, unpickled from its code (`job_code`); a job's code never changes.
+        self._job_sites: dict[str, dict[str, Any]] = {}
         self._workers: dict[str, dict[str, Any]] = {}
         self._bundles = _bundle.Bundles()
         # Store roots named by `store=`, as the runtime keeps them (None: the project's own).
@@ -240,8 +241,12 @@ class Project:
         if source is None:
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
-            self._runtime.declare(name, location)
-            t = Table(self, name=name, editable=True)
+            if self._runtime.declare(name, location) is not None:
+                # An op's output or a view the project has: read as committed, its definition
+                # kept; a later p.table(name, source) in this script fills it (a loop).
+                t = Table(self, name=name, existing=True)
+            else:
+                t = Table(self, name=name, editable=True)
             self._tables[name] = t
             self._declared.add(name)
             return t
@@ -533,7 +538,17 @@ class Project:
         [spec] = [t for t in graph["tables"] if t["name"] == table.name]
         [node_id] = [c["node"] for c in spec["columns"] if c["name"] == column]
         [node] = [n for n in graph["nodes"] if n["id"] == node_id]
-        site = self._sites(job)[node_id]
+        try:
+            site = self._sites(job)[node_id]
+        except (ValueError, ImportError, AttributeError) as e:
+            raise ValueError(
+                f"{table.name}.{column}: cannot load its op from job {job} ({e}); declare the column in the script"
+            ) from None
+        if site.op._init_values:
+            raise ValueError(
+                f"{table.name}.{column}: its op takes init Values, which a stored recipe does not rebuild; "
+                f"declare the column in the script (its code: job {job})"
+            )
         now = reached(site.op._fn, site.op.name)
         if (now.code_hash, now.packages) != (site.op._code_hash, site.op._packages):
             raise ValueError(
@@ -573,15 +588,20 @@ class Project:
         )
 
     def _sites(self, job: str) -> dict[str, Any]:
-        """The call sites of `job`, from the code its run request stored, as a worker loads them."""
+        """The call sites of `job`, from the code its run request stored, loaded as a worker
+        on the client's host loads them: the job's import paths first, then the pickle."""
+        sites = self._job_sites.get(job)
+        if sites is not None:
+            return sites
         code = self._runtime.job_code(job)
         if code is None:
-            raise KeyError(f"job {job} has no code")
-        entry = json.loads(code)["entry"]
-        sites = self._entries.get(entry)
-        if sites is None:
-            with open(self._runtime.blob_path(entry), "rb") as f:
-                sites = self._entries[entry] = cloudpickle.load(f)
+            raise ValueError(f"job {job} stored no code (it ran before jobs stored their call sites)")
+        ref = json.loads(code)
+        for path in reversed(ref["paths"]):
+            if path not in sys.path and pathlib.Path(path).is_dir():
+                sys.path.insert(0, path)
+        with open(self._runtime.blob_path(ref["entry"]), "rb") as f:
+            sites = self._job_sites[job] = cloudpickle.load(f)
         return sites
 
     def drop(self, name: str) -> None:

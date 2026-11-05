@@ -55,8 +55,7 @@ class Builder:
             return name
         if t._existing:
             self.tables[name] = {"name": name, "source": "existing", "columns": [], "named": True}
-            return name
-        if t._node is None:
+        elif t._node is None:
             self.tables[name] = {
                 "name": name,
                 "source": "editable",

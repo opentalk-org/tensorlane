@@ -747,11 +747,18 @@ impl ProjectHost {
 
     /// Declare an editable table (`p.table(name)`), kept in the store root at `location`
     /// (`None`: the project's store).
-    pub async fn declare(&self, table: &str, location: Option<&str>) -> Result<()> {
-        if self.catalog.table(table).await?.is_none() {
-            self.catalog.ensure_table(table, "editable").await?;
-        }
-        self.place(table, location).await
+    /// `p.table(name)`: an editable table unless the project has `table` as another kind
+    /// (an op's output, a view), which it returns.
+    pub async fn declare(&self, table: &str, location: Option<&str>) -> Result<Option<String>> {
+        let kind = match self.catalog.table(table).await? {
+            Some(t) => (t.kind != "editable").then_some(t.kind),
+            None => {
+                self.catalog.ensure_table(table, "editable").await?;
+                None
+            }
+        };
+        self.place(table, location).await?;
+        Ok(kind)
     }
 
     /// The store root a definition names (`store=` a URI), created if this is the first
@@ -1325,6 +1332,7 @@ impl ProjectHost {
             self.catalog.record_commit(name, v, None, 0, None).await?;
             self.tables.appended(name);
         }
+        self.catalog.ensure_table(name, "editable").await?;
         self.catalog.drop_table(name).await
     }
 

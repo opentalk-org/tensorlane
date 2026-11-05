@@ -136,7 +136,19 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
         for t in graph.tables.iter().filter(|t| t.named) {
             let (kind, op) = match &t.source {
-                TableSource::Existing => continue,
+                TableSource::Existing => {
+                    // Reopened by name: its columns join the definition it has.
+                    if let Some(d) = tables.get_mut(&t.name) {
+                        for c in &t.columns {
+                            if let Some(o) = op_of(&graph, &c.node) {
+                                writers.insert(o.name.clone());
+                                d.reads.extend(reads_of(&graph, &c.node));
+                                d.columns.insert(c.name.clone(), o);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 TableSource::Editable => ("editable", None),
                 TableSource::Node { node } => match graph.node(node).map(|n| &n.kind) {
                     Some(NodeKind::View { .. }) => {

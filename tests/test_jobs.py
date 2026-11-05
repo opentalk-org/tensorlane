@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import pathlib
 import shutil
 import signal
 import subprocess
@@ -557,22 +558,19 @@ def test_recipe_conflict_between_running_jobs(p, module, tmp_path):
     assert j.wait(60).status == "succeeded"
 
 
-@pytest.mark.in_process("blocks the op on a threading.Event of this process")
-def test_cancel(p):
-    import threading
+def opened(x: int, gate: str) -> int:
+    """Returns once the file `gate` exists, as a worker in any process sees it."""
+    wait_for(lambda: pathlib.Path(gate).exists(), 60, "the gate file")
+    return x
 
-    gate = threading.Event()
 
-    def blocked(x: int) -> int:
-        gate.wait(10)
-        return x
-
+def test_cancel(p, tmp_path):
+    gate = tmp_path / "gate"
     src = p.table("src", fg.op(numbers, name="nums")(n=3000))
-    with pytest.warns(UserWarning, match="cannot be hashed by value"):
-        src["y"] = fg.op(blocked)(src.v)
+    src["y"] = fg.op(opened)(src.v, gate=str(gate))
     j = p.run(src, src.y)
     j.cancel()
-    gate.set()
+    gate.touch()
     assert j.wait(30).status == "cancelled"
 
 
@@ -594,25 +592,16 @@ def test_a_job_whose_code_cannot_be_stored_is_not_left_running(tmp_path):
 
 @pytest.mark.in_process("blocks the op on a threading.Event of this process")
 def test_a_job_whose_end_cannot_be_recorded_fails_and_wait_says_so(tmp_path):
-    import threading
-
-    store = tmp_path / "store"
+    store, gate = tmp_path / "store", tmp_path / "gate"
     p = fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(store))
-    gate = threading.Event()
-
-    def blocked(x: int) -> int:
-        gate.wait(30)
-        return x
-
     t = p.table("t", [{"id": "a", "x": 1}])
-    with pytest.warns(UserWarning, match="cannot be hashed by value"):
-        t["y"] = fg.op(blocked)(t.x)
+    t["y"] = fg.op(opened)(t.x, gate=str(gate))
     j = p.run(t.y)
     # A directory where the job's end tags its output `t` makes that tag fail.
     tag = store / "tables" / "t.lance" / "_refs" / "tags" / f"{j.id}.json"
     tag.unlink(missing_ok=True)
     (tag / "in-the-way").mkdir(parents=True)
-    gate.set()
+    gate.touch()
     assert j.wait(60).status == "failed"
     [err] = rows(p, "SELECT message FROM fg.errors WHERE job = ?", [j.id])
     assert "recording the job's outputs" in err["message"]
@@ -940,3 +929,61 @@ def test_a_new_script_runs_a_stored_column_without_declaring_it(p, module):
         fresh(p).run(fresh(p).table("t").loud)
     with pytest.raises(ValueError, match="not a computed column"):
         fresh(p).run(fresh(p).table("t").text)
+
+
+def test_a_script_in_another_process_and_directory_runs_a_stored_column(tmp_path):
+    proj, other, store = tmp_path / "proj", tmp_path / "other", tmp_path / "store"
+    proj.mkdir()
+    other.mkdir()
+    (proj / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
+    (proj / "lib.py").write_text(SHOUT.format(bang="!"))
+    (proj / "a.py").write_text(
+        "import sys\nimport fieldgraph as fg\nfrom lib import shout\n"
+        "p = fg.project('demo', store=sys.argv[1])\n"
+        "t = p.table('t', [{'id': 'a', 'text': 'hi'}])\n"
+        "t['loud'] = fg.op(shout)(t.text)\n"
+        "assert p.run(t.loud).wait().status == 'succeeded'\n"
+    )
+    (other / "b.py").write_text(
+        "import sys\nimport fieldgraph as fg\n"
+        "p = fg.project('demo', store=sys.argv[1])\n"
+        "t = p.table('t')\n"
+        "t.append([{'id': 'b', 'text': 'yo'}])\n"
+        "j = p.run(t.loud).wait()\n"
+        "assert j.status == 'succeeded', j._error\n"
+        "print(p.sql('SELECT loud FROM t ORDER BY _pos').to_pylist())\n"
+    )
+    run = lambda d, script: subprocess.run(  # noqa: E731
+        [sys.executable, script, str(store)], cwd=d, capture_output=True, text=True, timeout=120
+    )
+    a = run(proj, "a.py")
+    assert a.returncode == 0, a.stderr
+    b = run(other, "b.py")
+    assert b.returncode == 0, b.stderr
+    assert b.stdout.strip() == "[{'loud': 'HI!'}, {'loud': 'YO!'}]"
+
+
+def split(text: str) -> Iterator[dict]:
+    for w in text.split():
+        yield {"w": w}
+
+
+def double_len(text: str) -> int:
+    return 2 * len(text)
+
+
+def test_reopening_an_op_output_and_a_view_by_name_keeps_their_definitions(p):
+    t = p.table("t", [{"id": "a", "text": "x y"}])
+    words = p.table("words", fg.op(split, key=None)(t.text))
+    v = p.view("big", "SELECT _id, text FROM t", doc="All texts.")
+    assert p.run(words, v).wait().status == "succeeded"
+    before = rows(p, "SELECT name, kind, op FROM fg.tables ORDER BY name")
+
+    q = fresh(p)
+    w, b = q.table("words"), q.table("big")
+    w["n"] = fg.op(double_len)(w.w)
+    b["m"] = fg.op(double_len)(b.text)
+    j = q.run(w.n, b.m).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(q, "SELECT name, kind, op FROM fg.tables ORDER BY name") == before
+    assert {r["name"]: r["current"] for r in rows(q, "SELECT name, current FROM fg.ops")}["split"]
