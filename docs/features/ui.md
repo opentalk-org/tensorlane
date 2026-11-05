@@ -100,8 +100,10 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
     tree;
   - errors from `fg.errors`, grouped by message, with the newest traceback;
   - the newest `fg.logs` lines;
-  - source: the op's function or class as the job that defined it ran it, from that job's
-    code bundle (`/source`);
+  - source: the op's function or class as the job that defined it ran it, uncommitted edits
+    included, then each function and class of the project it reaches (`fg.ops.reaches`),
+    from that job's code bundle (`/source`), with the job's git commit, whether it had
+    uncommitted edits and the host it came from (`fg.jobs`);
   - code: the docstring, and the op key, hashes, packages and init from `fg.ops`.
 - **The storage view** ("storage" in the top bar) lists what the store holds, from every
   job, loaded when it opens:
@@ -168,11 +170,11 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   by position, evenly spaced, the last row last, so its cost follows the 200 rows and not
   the table. A view kept as position references gives its first 200 rows. Kept until the
   table's version changes; on a cluster a node runtime answers it.
-- `/source?job=j&name=module.qualname` is the file of job `j`'s code bundle
-  (`fg.jobs.bundle`) defining `name`, the first entry of the op's `fg.ops.reaches`: the
-  longest module prefix of `name` that is a file in the bundle, or a file whose path ends
-  with it. It reads the whole bundle blob; on a cluster a node runtime serves it. The page
-  cuts the definition out of the file.
+- `/source?job=j&names=a,b` is, for each `module.qualname` of `names` (the op's
+  `fg.ops.reaches`), the file of job `j`'s code bundle (`fg.jobs.bundle`) defining it: the
+  longest module prefix that is a file in the bundle, or a file whose path ends with it.
+  Packages and code outside the bundle are left out. It reads the whole bundle blob once;
+  on a cluster a node runtime serves it. The page cuts each definition out of its file.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
   uses it for the job list and the box details. The calls, errors and logs of an op read
   `fg.calls`, `fg.errors` and `fg.logs` filtered by job and op, through their BTREE on

@@ -57,6 +57,7 @@ main.drag { cursor: grabbing; }
 .box.stacked, .box.stacked:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line); }
 .box.stacked.more, .box.stacked.more:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line), 8px 8px 0 -1px var(--box), 8px 8px 0 0 var(--box-line); }
 .box .older { font-size: 11px; color: var(--muted); margin-top: 3px; }
+details.use { margin: 4px 0 4px 12px; }
 pre.src { max-height: 420px; overflow: auto; font-size: 12px; line-height: 1.45; background: var(--bg); border: 1px solid var(--box-line); border-radius: 6px; padding: 8px 10px; white-space: pre; }
 .box.column.unstored { color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
@@ -1307,18 +1308,41 @@ function definition(text, qualname) {
   return lines.slice(at, hi).map((l) => l.slice(n)).join("\n");
 }
 
-// The op's function or class as the job that defined it ran it: the file its first `reaches`
-// entry names, from that job's code bundle.
+// The op's function or class as the job that defined it ran it, then each function and class
+// of the project it reaches (`fg.ops.reaches`), from that job's code bundle.
 async function source(p, o) {
   const reaches = Array.isArray(o.reaches) ? o.reaches : String(o.reaches || "").replace(/^\[|\]$/g, "").split(", ");
-  const name = (reaches[0] || "").split("=")[0];
-  if (!name || !o.defined_in_job) return;
-  let v;
-  try { v = await api(`/source?job=${encodeURIComponent(o.defined_in_job)}&name=${encodeURIComponent(name)}`); } catch { return; }
-  if (!v) return;
-  const text = (v.qualname && definition(v.text, v.qualname)) || v.text;
-  const s = section(p, "Source", `${v.file} · ${o.defined_in_job}`);
-  s.append(el("pre", "src", text));
+  const names = reaches.map((r) => r.split("=")[0]).filter(Boolean);
+  if (!names.length || !o.defined_in_job) return;
+  let v, j;
+  try {
+    [v, [j]] = await Promise.all([
+      api(`/source?job=${encodeURIComponent(o.defined_in_job)}&names=${encodeURIComponent(names.join(","))}`),
+      sql(`SELECT git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = ${quote(o.defined_in_job)}`),
+    ]);
+  } catch { return; }
+  if (!v || !v.defs.length) return;
+  const text = (d) => (d.qualname && definition(v.files[d.file], d.qualname)) || v.files[d.file];
+  const [own, ...used] = v.defs;
+  const s = section(p, "Source", `${own.file} · ${o.defined_in_job}`);
+  if (j) {
+    const git = j.git_commit ? `git ${String(j.git_commit).slice(0, 10)}${j.git_dirty_hash ? " + uncommitted edits" : ""}` : "not in a git repository";
+    s.append(el("div", "hint", `${git} · from ${j.client_host || "?"} · this is the source the job ran, edits included`));
+  }
+  s.append(el("pre", "src", text(own)));
+  if (!used.length) return;
+  const d = el("details");
+  d.dataset.k = "uses";
+  d.append(el("summary", "", `Uses ${used.length} more from the project`));
+  for (const u of used) {
+    const x = el("details", "use");
+    x.dataset.k = "use:" + u.name;
+    x.append(el("summary", "", ""));
+    x.firstChild.append(el("code", "", u.qualname || u.name), el("span", "hint", ` ${u.file}`));
+    x.append(el("pre", "src", text(u)));
+    d.append(x);
+  }
+  s.append(d);
 }
 
 async function code(p, op) {

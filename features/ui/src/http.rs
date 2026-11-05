@@ -302,7 +302,7 @@ async fn respond(
             backend.sizes(tables.map(str::to_string).collect()).await
         }
         ("GET", "/source") => match job {
-            Some(j) => source(backend, &j, req.param("name").unwrap_or("")).await,
+            Some(j) => source(backend, &j, req.param("names").unwrap_or("")).await,
             None => return Response::error("400 Bad Request", "source needs ?job="),
         },
         _ => return Response::error("404 Not Found", "no such path"),
@@ -313,9 +313,11 @@ async fn respond(
     }
 }
 
-/// `{"file", "qualname", "text"}`: the file of `job`'s code bundle (`fg.jobs.bundle`) that
-/// defines `name` (`module.qualname`, as `fg.ops.reaches` names it), or null.
-async fn source(backend: &dyn Backend, job: &str, name: &str) -> Result<Value> {
+/// `{"defs": [{"name", "file", "qualname"}], "files": {path: text}}`: for each of `names`
+/// (`module.qualname`, as `fg.ops.reaches` names them) found in `job`'s code bundle
+/// (`fg.jobs.bundle`), the file defining it; null without a bundle. Names of packages and
+/// of code outside the bundle are left out.
+async fn source(backend: &dyn Backend, job: &str, names: &str) -> Result<Value> {
     let batches = backend
         .sql(
             format!(
@@ -331,27 +333,39 @@ async fn source(backend: &dyn Backend, job: &str, name: &str) -> Result<Value> {
     };
     let tar = backend.blob(bundle.to_string()).await?;
     let files = tar_files(&tar);
+    let (mut defs, mut texts) = (vec![], serde_json::Map::new());
+    for name in names.split(',').filter(|n| !n.is_empty()) {
+        if let Some((file, qualname)) = defining(&files, name) {
+            texts.insert(file.clone(), json!(String::from_utf8_lossy(files[&file])));
+            defs.push(json!({"name": name, "file": file, "qualname": qualname}));
+        }
+    }
+    Ok(json!({"defs": defs, "files": texts}))
+}
+
+/// The file of `files` defining `name` and the qualname in it: the longest module prefix of
+/// `name` that is a file, at the root or under a directory of it (a module imported from
+/// `tests/` has a shorter name).
+fn defining(files: &BTreeMap<String, &[u8]>, name: &str) -> Option<(String, String)> {
     let parts: Vec<&str> = name.split('.').collect();
     for i in (1..=parts.len()).rev() {
         let module = parts[..i].join("/");
         for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
-            // A module imported from a directory under the root (`tests/`) has a shorter name.
-            let found = files.get_key_value(file.as_str()).or_else(|| {
-                files.iter().find(|(p, _)| {
-                    p.strip_suffix(file.as_str())
-                        .is_some_and(|d| d.ends_with('/'))
-                })
+            let found = files.contains_key(&file).then(|| file.clone()).or_else(|| {
+                files
+                    .keys()
+                    .find(|p| {
+                        p.strip_suffix(file.as_str())
+                            .is_some_and(|d| d.ends_with('/'))
+                    })
+                    .cloned()
             });
-            if let Some((file, text)) = found {
-                return Ok(json!({
-                    "file": file,
-                    "qualname": parts[i..].join("."),
-                    "text": String::from_utf8_lossy(text),
-                }));
+            if let Some(path) = found {
+                return Some((path, parts[i..].join(".")));
             }
         }
     }
-    Ok(Value::Null)
+    None
 }
 
 /// The regular files of a ustar archive (what `fieldgraph.workers.bundle` writes), by path.

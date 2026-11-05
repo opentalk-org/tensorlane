@@ -164,18 +164,23 @@ def test_ui_graph_without_a_job_keeps_every_job_and_marks_replaced_ops(p, ui):
     assert "replaced" not in boxes["triple"]["notes"]
 
 
-def test_ui_serves_the_source_of_an_op_from_its_jobs_code_bundle(p, ui):
+def plus_one(x: int) -> int:
+    return double(x) + 1
+
+
+def test_ui_serves_the_source_of_an_op_and_what_it_reaches_from_its_jobs_code_bundle(p, ui):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
-    t["y"] = fg.op(double)(t.x)
+    t["y"] = fg.op(plus_one)(t.x)
     job = p.run(t.y).wait()
     assert job.status == "succeeded", job._error
     u = ui()
-    [o] = u.sql("SELECT reaches, defined_in_job FROM fg.ops WHERE name = 'double'")
-    name = o["reaches"][0].split("=")[0]
-    v = u.get(f"/source?job={o['defined_in_job']}&name={urllib.parse.quote(name)}")
-    assert v["file"].endswith("test_ui.py")
-    assert v["qualname"] == "double"
-    assert "def double(x: int) -> int:" in v["text"]
+    [o] = u.sql("SELECT reaches, defined_in_job FROM fg.ops WHERE name = 'plus_one'")
+    names = ",".join(r.split("=")[0] for r in o["reaches"]) + ",numpy"
+    v = u.get(f"/source?job={o['defined_in_job']}&names={urllib.parse.quote(names)}")
+    assert [d["qualname"] for d in v["defs"]] == ["plus_one", "double"]
+    [file] = v["files"]
+    assert file.endswith("test_ui.py")
+    assert "def plus_one(x: int) -> int:" in v["files"][file]
 
 
 def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
