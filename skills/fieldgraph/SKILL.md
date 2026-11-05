@@ -1,6 +1,6 @@
 ---
 name: fieldgraph
-description: Find and use what a Fieldgraph project holds - its tables, ops, views, jobs and the code behind them - then process new data with ordinary `fieldgraph` Python. Use when asked to run, inspect, debug or extend a Fieldgraph pipeline, or to process a file with one (e.g. "transcribe main.mp3").
+description: Use whenever code imports `fieldgraph`, calls `fg.project(`, or the user mentions Fieldgraph, `fg sql`, `fg ui` or an `fg` store. Answers "what tables/ops/jobs exist", "why did this job fail", "run X on this new file", and editing an op without creating `_v2` copies. Gives the SQL that lists only current definitions (`fg.tables`, `fg.ops WHERE current`) and the 5-line script that runs a stored column on new rows without its code.
 ---
 
 # Fieldgraph
