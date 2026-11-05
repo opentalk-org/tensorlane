@@ -1050,22 +1050,32 @@ def describe_text(path: pathlib.Path) -> str:
 
 def test_the_agent_skill_discovers_a_project_and_processes_a_new_file(p, tmp_path):
     (tmp_path / "a.txt").write_text("hello")
-    clips = p.table("clips", [{"id": "a", "audio": tmp_path / "a.txt"}])
+    clips = p.table("clips", [{"id": "a", "audio": tmp_path / "a.txt"}], doc="Audio clips.")
     clips["text"] = fg.op(describe_text)(clips.audio)
     j = p.run(clips.text).wait()
     assert j.status == "succeeded", j._error
     skill = (pathlib.Path(__file__).parents[1] / "skills/fieldgraph/SKILL.md").read_text()
     queries = re.findall(r"```sql\n(.*?)\n```", skill, re.S)
-    assert len(queries) == 6
+    assert len(queries) == 7
     fill = {"<table>": "clips", "<job>": j.id, "<op>": "describe_text"}
     out = [p.sql(re.sub("<table>|<job>|<op>", lambda m: fill[m[0]], q)).to_pylist() for q in queries]
-    [op] = out[0]
+    assert out[0] == [
+        {
+            "name": "clips",
+            "kind": "editable",
+            "doc": "Audio clips.",
+            "op": None,
+            "rows": 1,
+            "bytes": out[0][0]["bytes"],
+        }
+    ]
+    assert [c["name"] for c in out[1]] == ["id", "audio", "text"] and out[1][2]["op"] == "describe_text"
+    [op] = out[2]
     assert op["doc"] == "The length of a file's text." and op["defined_by"].split("=")[0].endswith(
         "describe_text"
     )
-    assert out[1] == [{"column": "text", "op": "describe_text", "doc": op["doc"]}]
-    assert out[2][0]["text"] == "5 chars"
-    assert out[3][0]["id"] == j.id and out[5][0]["line"].startswith("reading ")
+    assert out[3] == [{"name": "describe_text", "versions": 1, "current": True}]
+    assert out[4][0]["id"] == j.id and out[6][0]["line"].startswith("reading ")
     [bundle] = p.sql("SELECT bundle FROM fg.jobs WHERE id = ?", [j.id]).to_pylist()
     assert tarfile.is_tarfile(p.get(bundle["bundle"]))
 

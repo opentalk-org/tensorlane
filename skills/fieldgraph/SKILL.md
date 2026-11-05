@@ -19,39 +19,37 @@ needs the project's authors.
   `~/.fieldgraph/<name>`.
 - Every command below is read-only; run them freely.
 
-## 2. See the whole pipeline
+## 2. List what exists
 
-```sh
-fg diagram --rows 1          # boxes: tables, views, ops, with one sample row
-fg diagram --json --rows 0   # the same as JSON: boxes (kind, title, columns, notes) and edges
-```
-
-- An op box's notes give its call (`transcribe(audio)`), its shape (`1→1`, `1→N`, …)
-  and its worker.
-- A table's columns list the inputs a client wrote and the columns ops compute.
-
-## 3. Ask SQL
+Only the current definitions are listed by default. Every job's earlier versions stay in
+the catalog, and listing them floods the context, so ask for history as counts.
 
 `FG_SQL_FORMAT=json fg sql "..."` prints one JSON object per row. In Python,
 `p.sql(query, params).to_pylist()` does the same. SQL is read-only, and system tables are
 `fg.<name>`.
 
-What each op does, its arguments and the code that defines it:
+The tables and views, with their docs, sizes and the ops writing them:
 
 ```sql
-SELECT name, doc, args, reaches[1] AS defined_by, defined_in_job FROM fg.ops
+SELECT name, kind, doc, op, rows, bytes FROM fg.tables ORDER BY name
 ```
 
-The op writing each column of a table:
+One table's columns, with their types, ops and the ops' docstrings:
 
 ```sql
-SELECT "column", o.name AS op, o.doc FROM fg.recipes r JOIN fg.ops o USING (op_key) WHERE table_name = '<table>'
+SELECT c.name AS name, c.type AS type, c.op AS op, c.doc AS doc FROM (SELECT unnest(columns) AS c FROM fg.tables WHERE name = '<table>')
 ```
 
-The column types of a table (`LIMIT 1` reads one row):
+The current ops: what each does, its arguments and the code that defines it:
 
 ```sql
-SELECT * FROM <table> LIMIT 1
+SELECT name, doc, args, reaches[1] AS defined_by, defined_in_job FROM fg.ops WHERE current ORDER BY name
+```
+
+How many versions each op name has had (history as counts, not rows):
+
+```sql
+SELECT name, count(*) AS versions, bool_or(current) AS current FROM fg.ops GROUP BY name ORDER BY versions DESC LIMIT 20
 ```
 
 Recent jobs and their outcome:
@@ -76,7 +74,22 @@ SELECT time, line FROM fg.logs WHERE job = '<job>' AND op = '<op>' ORDER BY time
   `reaches` is every project function it uses.
 - `fg.jobs.bundle` is the hash of the exact source a job ran, uncommitted edits included:
   `p.get(bundle)` returns the tar archive's path.
-- Old data stays readable: `SELECT * FROM t FOR VERSION AS OF '<job>'`.
+- `fg diagram` draws the current tables, views and ops as boxes; `--json` gives the same
+  as JSON.
+
+## 3. One name per thing
+
+- Change a function or table in place. Never copy it to `transcribe_v2`, `samples_new`
+  or a name with a hash.
+  - Editing a function gives it a new op key. The old results stay in the cache, so
+    reverting the edit is a cache hit.
+  - Compare with an earlier result through history:
+    `SELECT * FROM t FOR VERSION AS OF '<job>'`.
+- Give each table and view a `doc=`, and each op a docstring. They are what `fg.tables`
+  and `fg.ops` show the next agent.
+- Remove what is abandoned: `del t["column"]` for a column, `p.drop("name")` for a table
+  or view. Old versions stay readable until retention.
+- Edit only what `WHERE current` lists. A row with `current = false` is history.
 
 ## 4. Process new data
 
@@ -85,7 +98,7 @@ An op runs where its code is declared. To run one on new data:
 1. Open the table it reads by name. `p.table("<table>")` reopens a table the project has.
 2. Add rows. `t.append([{"id": "main", "audio": Path("main.mp3")}])` adds a row to an
    editable table; a `pathlib.Path` uploads the file as a blob. The columns must match the
-   ones `SELECT * FROM <table> LIMIT 1` shows.
+   ones `fg.tables` lists.
 3. Declare the op again from its code: import the function named by `reaches[1]` and write
    the same line the pipeline writes, e.g. `t["text"] = fg.op(transcribe)(t.audio)`.
    - Unchanged code gets the same op key, so rows computed before are cache hits.
@@ -100,5 +113,6 @@ the job succeeded, 1 when it failed or was cancelled, and 2 when it still runs.
 
 - Never list a job's targets you were not asked to compute: a run computes only what it
   lists.
+- Put `LIMIT` on every query that can return many rows.
 - To fix a failure, read `fg.errors` and `fg.logs` before changing code.
 - `p.get` brings data to the client. Prefer SQL for anything large.
