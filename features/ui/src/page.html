@@ -30,6 +30,8 @@ header label { color: var(--muted); display: flex; gap: 4px; align-items: center
 #status b { color: var(--ink); font-weight: 600; }
 .legend { display: flex; gap: 12px; color: var(--muted); margin-left: auto; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }
+.line { display: inline-block; width: 14px; height: 0; border-top: 1.5px solid var(--muted); margin-right: 4px; vertical-align: middle; }
+.line.unstored { border-top-style: dashed; }
 main { position: absolute; top: 0; left: 0; right: 0; bottom: 0; overflow: hidden; cursor: grab; }
 main.drag { cursor: grabbing; }
 #world { position: absolute; transform-origin: 0 0; }
@@ -49,7 +51,8 @@ main.drag { cursor: grabbing; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
 .box.column .ctable { color: var(--muted); }
-.box.column.unstored { border-style: dashed; color: var(--muted); }
+.box.unstored { border-style: dashed; }
+.box.column.unstored { color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
 .box.busy .kind::after { content: " ● running"; color: var(--computed); font-weight: 600; }
@@ -203,6 +206,8 @@ table.store .muted { color: var(--muted); }
     <span><span class="dot" style="background:var(--computed)"></span>computed</span>
     <span><span class="dot" style="background:var(--cached)"></span>cached</span>
     <span><span class="dot" style="background:var(--failed)"></span>failed</span>
+    <span><span class="line"></span>stored</span>
+    <span><span class="line unstored"></span>not stored</span>
   </span>
 </header>
 <div id="stage"><main id="main"><div id="world"><svg id="edges"></svg></div></main></div>
@@ -280,7 +285,7 @@ function withColumns(g) {
   const col = {};
   for (const b of g.boxes) {
     const m = b.kind === "op" && b.notes.map((n) => /^→ ([^.\s]+)\.(\S+)$/.exec(n)).find(Boolean);
-    if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key, stored: !b.notes.includes("store=False") };
+    if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key, stored: !unstored(b) };
   }
   const edges = [], seen = new Set();
   const add = (e) => { const k = e.from + "\u0000" + e.to; if (!seen.has(k)) { seen.add(k); edges.push(e); } };
@@ -528,6 +533,12 @@ function subtitle(b) {
   return b.columns.length ? b.columns.join(", ") : (b.notes[0] || "");
 }
 
+// An op or view with store=False keeps no rows and no cache. A 1→N op keeps both whatever its
+// store= (`fg_execution`'s ExpandStage commits and caches its rows), and the page draws the disk.
+function unstored(b) {
+  return b.notes.includes("store=False") && !b.notes.some((n) => n.includes("1→N"));
+}
+
 function boxElement(b) {
   if (b.kind === "column") {
     const d = el("div", b.stored ? "box column" : "box column unstored");
@@ -537,8 +548,9 @@ function boxElement(b) {
     return d;
   }
   const d = el("div", b.kind === "op" ? "box op" : "box");
+  if (unstored(b)) d.classList.add("unstored");
   const t = titleParts(b);
-  d.title = b.title;
+  d.title = b.title + (unstored(b) ? " · not stored" : "");
   d.append(el("div", "kind", t.kind), el("div", "title", t.name), el("div", "sub", subtitle(b)));
   const sp = spread[b.key];
   if (sp) d.append(el("div", "spread", `${sp.atLeast ? "≥ " : ""}${sp.machines} machines · ${sp.processes} processes`));
