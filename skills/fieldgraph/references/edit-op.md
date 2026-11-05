@@ -1,0 +1,43 @@
+# Change what an op computes
+
+A transcript column counts characters and should count words. The agent edits the
+function under the same name and defines the column again. Fieldgraph gives the op a new
+key, recomputes that column and everything downstream of it, and keeps the old results:
+reverting the edit later is a cache hit.
+
+1. Find the op's code: `SELECT name, reaches[1] AS defined_by FROM fg.ops WHERE current`.
+   `defined_by` is `module.qualname=hash`. Edit that function in its file.
+2. Define the column with the edited function and run it:
+
+```python
+from pathlib import Path
+
+import fieldgraph as fg
+
+
+def describe_text(path: Path) -> str:
+    """The number of words in a file."""
+    return f"{len(path.read_text().split())} words"
+
+
+p = fg.project("<name>", store="<store>")
+clips = p.table("clips")
+clips["text"] = fg.op(describe_text)(clips.audio)  # the same op name: its next version
+job = p.run(clips.text).wait()
+print(job.status)
+```
+
+3. Compare with the result before the edit, read at the job that wrote it (`fg.jobs`):
+
+```sql
+SELECT cur._id, cur.text, old.text AS before FROM clips cur JOIN (SELECT _id, text FROM clips FOR VERSION AS OF '<earlier_job>') old ON cur._id = old._id LIMIT 20
+```
+
+- `p.sql` reads each column under the recipe its own script defines. A session that still
+  holds the old definition reads NULL for the edited column; open the project again.
+- Keep the op's name. A new name makes a second op, and both look current to the next
+  agent.
+- Changes that cannot change results keep the cache: batch size, workers, placement,
+  unrelated code and packages.
+- Remove what is abandoned: `del clips["text"]` removes a column's recipe and
+  `p.drop("name")` a table or view. Old versions stay readable until retention.

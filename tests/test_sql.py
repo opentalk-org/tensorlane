@@ -4,7 +4,9 @@ import dataclasses
 import json
 import pathlib
 import re
+import runpy
 import tarfile
+import textwrap
 import time
 from collections.abc import Iterable, Iterator
 
@@ -1045,50 +1047,94 @@ def describe_text(path: pathlib.Path) -> str:
     return f"{len(path.read_text())} chars"
 
 
-def test_the_agent_skill_discovers_a_project_and_processes_a_new_file(p, tmp_path):
+SKILL = pathlib.Path(__file__).parents[1] / "skills/fieldgraph"
+SKILL_FILES = [
+    "SKILL.md",
+    "references/sql.md",
+    "references/new-data.md",
+    "references/edit-op.md",
+    "references/pipeline.md",
+    "references/review.md",
+    "references/training.md",
+    "references/debug.md",
+]
+
+
+def test_the_agent_skill_runs_as_written(p, tmp_path):
+    """Every SQL and Python block of the skill, in reading order, on one project. Each block
+    runs with a new `Project`, as an agent's next script or `fg sql` would; a script block
+    runs as its own `__main__`."""
+
+    def opened():
+        return (
+            fg.project(p.name, cluster=p._cluster)
+            if p._cluster
+            else fg.project(p.name, store=p._runtime.store_uri)
+        )
+
+    assert sorted(str(f.relative_to(SKILL)) for f in SKILL.rglob("*.md")) == sorted(SKILL_FILES)
     (tmp_path / "a.txt").write_text("hello")
+    (tmp_path / "main.mp3").write_text("new file!")
     clips = p.table("clips", [{"id": "a", "audio": tmp_path / "a.txt"}], doc="Audio clips.")
     clips["text"] = fg.op(describe_text)(clips.audio)
     j = p.run(clips.text).wait()
     assert j.status == "succeeded", j._error
-    skill = (pathlib.Path(__file__).parents[1] / "skills/fieldgraph/SKILL.md").read_text()
-    queries = re.findall(r"```sql\n(.*?)\n```", skill, re.S)
-    assert len(queries) == 7
-    fill = {"<table>": "clips", "<job>": j.id, "<op>": "describe_text"}
-    out = [p.sql(re.sub("<table>|<job>|<op>", lambda m: fill[m[0]], q)).to_pylist() for q in queries]
-    assert out[0] == [
-        {
-            "name": "clips",
-            "kind": "editable",
-            "doc": "Audio clips.",
-            "op": None,
-            "rows": 1,
-            "bytes": out[0][0]["bytes"],
-        }
-    ]
-    assert [c["name"] for c in out[1]] == ["id", "audio", "text"] and out[1][2]["op"] == "describe_text"
-    [op] = out[2]
-    assert op["doc"] == "The length of a file's text." and op["defined_by"].split("=")[0].endswith(
-        "describe_text"
-    )
-    assert out[3] == [{"name": "describe_text", "versions": 1, "current": True}]
-    assert out[4][0]["id"] == j.id and out[6][0]["line"].startswith("reading ")
-    [bundle] = p.sql("SELECT bundle FROM fg.jobs WHERE id = ?", [j.id]).to_pylist()
-    assert tarfile.is_tarfile(p.get(bundle["bundle"]))
+    fill = {
+        "<table>": "clips",
+        "<job>": j.id,
+        "<earlier_job>": j.id,
+        "<op>": "describe_text",
+        "<file>": str(tmp_path / "main.mp3"),
+    }
+    out: dict[str, list] = {}
+    for name in SKILL_FILES:
+        fill["<job>"] = j.id
+        found = re.findall(r"```(sql|python)\n(.*?)\n *```", (SKILL / name).read_text(), re.S)
+        assert found, name
+        for n, (lang, code) in enumerate(found):
+            code = re.sub("|".join(fill), lambda m: fill[m[0]], textwrap.dedent(code))
+            code = code.replace('fg.project("<name>", store="<store>")', "PROJECT")
+            assert not re.search(r"<[a-z_]+>", code), f"{name} block {n}: {code}"
+            if lang == "sql":
+                out.setdefault(name, []).append(opened().sql(code).to_pylist())
+                continue
+            script = tmp_path / f"{name.replace('/', '_')}_{n}.py"
+            script.write_text(code)
+            ran = runpy.run_path(str(script), init_globals={"PROJECT": opened()}, run_name="__main__")
+            if "job" in ran:
+                assert ran["job"].status == "succeeded", (name, n, ran["job"]._error)
+                out.setdefault(name, []).append(ran["job"])
+                if name != "SKILL.md":
+                    fill["<job>"] = ran["job"].id  # a later `<job>` of the file names this one
 
-    (tmp_path / "main.mp3").write_text("new file!")
-    q = (
-        fg.project(p.name, cluster=p._cluster)
-        if p._cluster
-        else fg.project(p.name, store=p._runtime.store_uri)
-    )
-    again = q.table("clips")
-    again.append([{"id": "main", "audio": tmp_path / "main.mp3"}])
-    j = q.run(again.text).wait()
-    assert j.status == "succeeded", j._error
-    assert rows(p, "SELECT _id, text FROM clips ORDER BY _pos") == [
-        {"_id": "a", "text": "5 chars"},
-        {"_id": "main", "text": "9 chars"},
+    q = opened()
+    [tables] = out["SKILL.md"]
+    assert [(t["name"], t["kind"], t["doc"], t["rows"]) for t in tables] == [
+        ("clips", "editable", "Audio clips.", 1)
     ]
-    ran = progress(j)["describe_text"]
+    assert [(c["name"], c["op"]) for c in tables[0]["columns"]] == [
+        ("id", None),
+        ("audio", None),
+        ("text", "describe_text"),
+    ]
+    ops, versions, columns, jobs, source = out["references/sql.md"]
+    assert [(o["name"], o["doc"]) for o in ops] == [("describe_text", "The length of a file's text.")]
+    assert versions == [{"name": "describe_text", "versions": 1, "current": True}]
+    assert [c["name"] for c in columns] == ["id", "audio", "text"] and jobs[0]["id"] == j.id
+    assert tarfile.is_tarfile(q.get(source[0]["bundle"]))
+    [new_data] = out["references/new-data.md"]
+    ran = progress(new_data)["describe_text"]
     assert (ran["done"], ran["cached"]) == (1, 1), "rows computed before are cache hits"
+    _, compared = out["references/edit-op.md"]
+    assert {r["_id"]: (r["text"], r["before"]) for r in compared} == {"a": ("1 words", "5 chars")}
+    assert rows(q, "SELECT _id, text FROM clips ORDER BY _pos") == [
+        {"_id": "a", "text": "1 words"},
+        {"_id": "main", "text": "2 words"},
+    ]
+    names = {t["name"] for t in rows(q, "SELECT name FROM fg.tables")}
+    assert {"docs", "words", "fixes", "final_text", "metrics", "checkpoints"} <= names
+    assert "long_words" not in names, "pipeline.md drops it"
+    assert rows(q, "SELECT text FROM final_text WHERE _id = 'main'") == [{"text": "two words"}]
+    assert rows(q, "SELECT count(*) AS n FROM metrics") == [{"n": 30}]
+    errors, logs, calls, _ = out["references/debug.md"][:4]
+    assert errors == [] and logs[0]["line"].startswith("reading ") and calls[0]["op"] == "describe_text"

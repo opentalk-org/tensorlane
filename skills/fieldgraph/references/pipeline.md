@@ -1,0 +1,61 @@
+# Build a pipeline
+
+A team wants every document split into words, each word in capitals, and the long ones
+listed. The agent writes ordinary functions; their signatures decide their shapes. Named
+tables, columns and views are stored and cached, and the whole chain streams: a word is
+shouted while later documents are still being split.
+
+```python
+import dataclasses
+from collections.abc import Iterator
+
+import fieldgraph as fg
+
+
+@dataclasses.dataclass
+class Word:
+    word: str
+
+
+def words(text: str) -> Iterator[Word]:
+    """One row per word of a document."""
+    for w in text.split():
+        yield Word(w)
+
+
+def shout(word: str) -> str:
+    """The word in capitals."""
+    return word.upper()
+
+
+p = fg.project("<name>", store="<store>")
+docs = p.table("docs", [{"id": "d1", "text": "hello big world"}], doc="Documents to split.")
+ws = p.table("words", fg.op(words, key=None)(docs.text), doc="Each document's words.")
+ws["loud"] = fg.op(shout)(ws.word)
+long = p.view("long_words", "SELECT _id, loud FROM words WHERE length(loud) > 3", doc="Words over 3 letters.")
+job = p.run(ws, ws.loud, long).wait()  # every node to compute: the table, its column, the view
+print(job.status)
+```
+
+- Shapes come from signatures: `x -> y` is 1→1 (a column), `x -> Iterator[y]` is 1→N (a
+  table whose rows get `_parent`), `Iterable[x] -> Iterator[y]` is N→M and
+  `Iterable[x] -> y` is N→1 (a `Value`).
+- `p.run` computes only what it lists. An unlisted table is read as last committed, so
+  `p.run(ws.loud)` alone reads no words if `words` never ran.
+- A yielded `id` field becomes the row's `_id`. With `key=None`, `_id` is the parent's
+  `_id` plus an index.
+- Give every table and view `doc=` and every op a docstring. `fg.tables` and `fg.ops` show
+  them to the next agent.
+- Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates.
+- GPUs and environments are placement: `p.worker("gpu", ops=[transcribe], gpu=1,
+  env="envs/asr")`. They never change a result or a cache key.
+- `fg.op(f, batch=fg.Batch(max_items=32))` gives a 1→1 op lists of inputs.
+
+A table nothing reads any more is dropped by name:
+
+```python
+import fieldgraph as fg
+
+p = fg.project("<name>", store="<store>")
+p.drop("long_words")
+```
