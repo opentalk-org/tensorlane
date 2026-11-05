@@ -1,6 +1,7 @@
 The acceptance project: a speech pipeline written against the Fieldgraph API, and the
-framework-free library it calls. The pipeline does not run until Fieldgraph exists; the
-library runs today.
+framework-free library it calls. `tests/test_speech.py` runs the pipeline in test mode with
+CPU stand-ins for the models; real runs need the datasets, models and worker
+environments.
 
 | File | What |
 | --- | --- |

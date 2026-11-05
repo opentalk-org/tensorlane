@@ -1,7 +1,7 @@
 Two different things live here:
 
-- pipeline.py: the pipeline against the proposed API in docs/design.md. It does not run;
-  fieldgraph does not exist yet.
+- pipeline.py: the pipeline against the API in docs/api/fieldgraph.pyi. tests/test_speech.py
+  runs it with CPU stand-ins for the models.
 - library/*.py: ordinary callable implementations, no fieldgraph imports (docs/design.md 11).
 
 Install into each node environment:
