@@ -108,7 +108,8 @@ class Project:
               store: bool | str | None = None,
               index: Sequence[str] = (), doc: str | None = None) -> "Table":
         """Name a table. source = literal rows (an editable table; _id from their `id`),
-        an op's output Table, or None (an empty editable table filled by append). A table
+        an op's output Table, or None (an empty editable table filled by append; a table
+        or view the project already has under that name, as it is defined). A table
         declared with None can later be given a source under the same name; nodes that read
         it before then form a feedback loop (docs/design.md 3.10).
         store: a URI keeps the table, its blobs, and the outputs and cache of the op it names
