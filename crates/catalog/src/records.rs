@@ -17,6 +17,16 @@ pub struct RecipeRow {
     pub defined: i64,
 }
 
+/// Recipe version of a column whose recipe was removed (`del t["c"]`).
+pub const DELETED: &str = "deleted-";
+
+impl RecipeRow {
+    /// Whether this recipe removes the column (`del t["c"]`).
+    pub fn removed(&self) -> bool {
+        self.version.starts_with(DELETED)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpRow {
     pub name: String,

@@ -168,6 +168,7 @@ class Table:
         object.__setattr__(self, "_hidden", {})
         object.__setattr__(self, "_filled_by", None)
         object.__setattr__(self, "_index", [])
+        object.__setattr__(self, "_doc", None)
         # `store=` of the p.table / p.view naming it: where it is kept (a URI) or whether.
         object.__setattr__(self, "_store", None)
 

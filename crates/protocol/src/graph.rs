@@ -263,6 +263,9 @@ pub struct TableSpec {
     /// only: in no key.
     #[serde(default)]
     pub location: Option<String>,
+    /// `doc=`: what the table holds, for `fg.tables`. In no key.
+    #[serde(default)]
+    pub doc: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

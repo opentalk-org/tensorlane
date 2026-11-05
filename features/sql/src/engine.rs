@@ -18,6 +18,7 @@ use datafusion::sql::sqlparser::ast::{
     ExcludeSelectItem, Ident, ObjectNamePart, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
+use fg_catalog::DELETED;
 use fg_catalog::Catalog;
 use fg_core::{Budget, Error, Result, SYSTEM_COLUMNS};
 use fg_system::{
@@ -463,7 +464,7 @@ impl SqlEngine {
         let full = format!("fg.{name}");
         let raw = format!("__fg_raw_{name}");
         if CATALOG_TABLES.contains(&name) {
-            let batch = catalog_table(&self.catalog, name).await?;
+            let batch = catalog_table(&self.catalog, &self.tables, name).await?;
             let mem = MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
             ctx.register_table(raw.as_str(), Arc::new(mem))
                 .map_err(derr)?;
@@ -700,7 +701,7 @@ async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &st
                 "jobs" | "nodes" => "id",
                 "ops" => "name || ':' || op_key",
                 "workers" => "name || ':' || process",
-                "projects" => "name",
+                "projects" | "tables" => "name",
                 "edges" => "CAST(row_number() OVER () AS VARCHAR)",
                 "recipes" => {
                     "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
@@ -776,9 +777,6 @@ fn register_memory(
     ctx.register_table(name, view).map_err(derr)?;
     Ok(())
 }
-
-/// Recipe version of a column whose recipe was removed (`del t["c"]`).
-pub const DELETED: &str = "deleted-";
 
 /// Register a table hiding internal `__fg_*` columns; with `recipes`, cells computed under a
 /// recipe other than the current one read as NULL (design §3.3).

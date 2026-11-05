@@ -63,6 +63,7 @@ class Builder:
                 "columns": [],
                 "named": True,
                 "index": t._index,
+                "doc": t._doc,
             }
         else:
             self.tables[name] = {
@@ -72,6 +73,7 @@ class Builder:
                 "columns": [],
                 "named": not name.startswith("_"),
                 "index": t._index,
+                "doc": t._doc,
             }
         self.table_objs[name] = t
         if t._node is not None:

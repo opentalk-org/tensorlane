@@ -210,6 +210,7 @@ class Project:
         *,
         store: bool | str | None = None,
         index: Sequence[str] = (),
+        doc: str | None = None,
     ) -> Table:
         """Name a table: literal rows (editable), an op's output Table, or None (empty editable)."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
@@ -222,9 +223,11 @@ class Project:
         if not (store is None or store is True or (isinstance(store, str) and store)):
             raise TypeError(f"p.table({name!r}): store= is True, None or a store URI")
         columns = _index_columns(name, index)
+        _check_doc(name, doc)
         t = self._named_table(name, source, store)
         object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_index", columns)
+        object.__setattr__(t, "_doc", doc)
         self._runtime.set_index(name, columns)
         return t
 
@@ -310,8 +313,10 @@ class Project:
         params: Mapping[str, Any] | None = None,
         store: bool | str = True,
         index: Sequence[str] = (),
+        doc: str | None = None,
     ) -> Table:
         """A SQL node over other tables."""
+        _check_doc(name, doc)
         if not (isinstance(store, bool) or (isinstance(store, str) and store)):
             raise TypeError(f"p.view({name!r}): store= is True, False or a store URI")
         if isinstance(store, str):
@@ -333,6 +338,7 @@ class Project:
         t = Table(self, name=name, node=ViewNode(sql, params or {}, store is not False, inputs))
         object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_index", columns)
+        object.__setattr__(t, "_doc", doc)
         self._runtime.set_index(name, columns)
         self._tables[name] = t
         return t
@@ -604,6 +610,11 @@ def _graph_ops() -> dict[str, set[str]]:
         for g in gs:
             out.setdefault(g.name, set()).update(n.op.name for n in g.inner if isinstance(n, CallNode))
     return out
+
+
+def _check_doc(name: str, doc: str | None) -> None:
+    if not (doc is None or (isinstance(doc, str) and doc.strip())):
+        raise TypeError(f"{name!r}: doc= is a non-empty str")
 
 
 def _index_columns(table: str, index: Sequence[str]) -> list[str]:

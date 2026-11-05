@@ -7,9 +7,10 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Fields, Schema, TimeUnit};
 use fg_catalog::Catalog;
 use fg_core::{Error, Result};
+use fg_tables::Tables;
 
 /// System tables served from the catalog.
-pub const CATALOG_TABLES: [&str; 4] = ["jobs", "ops", "recipes", "workers"];
+pub const CATALOG_TABLES: [&str; 5] = ["jobs", "ops", "recipes", "tables", "workers"];
 
 pub(crate) fn ts() -> DataType {
     DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
@@ -56,9 +57,11 @@ fn input_fields() -> Fields {
     ])
 }
 
-/// Build one catalog-backed system table (`jobs`, `ops`, `recipes`, `workers`).
-pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch> {
+/// Build one catalog-backed system table (`jobs`, `ops`, `recipes`, `tables`, `workers`);
+/// `fg.tables` adds each table's size from `tables`.
+pub async fn catalog_table(catalog: &Catalog, tables: &Tables, name: &str) -> Result<RecordBatch> {
     match name {
+        "tables" => crate::definitions::tables_table(catalog, tables).await,
         "jobs" => {
             let jobs = catalog.jobs().await?;
             let mut inputs =
@@ -132,6 +135,7 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
         }
         "ops" => {
             let ops = catalog.ops().await?;
+            let current = crate::definitions(catalog).await?.ops_current(&ops);
             let schema = Schema::new(vec![
                 Field::new("name", DataType::Utf8, false),
                 Field::new("op_key", DataType::Utf8, false),
@@ -146,6 +150,7 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                 Field::new("args", DataType::Utf8, true),
                 Field::new("defined_in_job", DataType::Utf8, true),
                 Field::new("doc", DataType::Utf8, true),
+                Field::new("current", DataType::Boolean, false),
             ]);
             RecordBatch::try_new(
                 Arc::new(schema),
@@ -159,18 +164,21 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     strings(ops.iter().map(|o| Some(o.args.clone())).collect()),
                     strings(ops.iter().map(|o| o.defined_in_job.clone()).collect()),
                     strings(ops.iter().map(|o| o.doc.clone()).collect()),
+                    Arc::new(BooleanArray::from(current)),
                 ],
             )
             .map_err(Error::storage)
         }
         "recipes" => {
             let rs = catalog.all_recipes().await?;
+            let current = crate::definitions::recipes_current(&rs);
             let schema = Schema::new(vec![
                 Field::new("table_name", DataType::Utf8, false),
                 Field::new("column", DataType::Utf8, false),
                 Field::new("op_key", DataType::Utf8, true),
                 Field::new("job", DataType::Utf8, true),
                 Field::new("defined", ts(), true),
+                Field::new("current", DataType::Boolean, false),
             ]);
             RecordBatch::try_new(
                 Arc::new(schema),
@@ -184,6 +192,7 @@ pub async fn catalog_table(catalog: &Catalog, name: &str) -> Result<RecordBatch>
                     ),
                     strings(rs.iter().map(|r| r.job.clone()).collect()),
                     times(rs.iter().map(|r| Some(r.defined)).collect()),
+                    Arc::new(BooleanArray::from(current)),
                 ],
             )
             .map_err(Error::storage)

@@ -143,7 +143,7 @@ async fn described(
                 .current_recipes()
                 .await?
                 .into_iter()
-                .filter(|r| !r.version.starts_with(fg_sql::DELETED))
+                .filter(|r| !r.removed())
                 .map(|r| format!("{}.{}", r.table_name, r.column))
                 .collect();
             let mut all = vec![];

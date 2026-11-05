@@ -101,7 +101,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows and bytes), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
 | CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
@@ -165,9 +165,18 @@ Two different ops with the same `name` are rejected when a job is planned (secti
 computed name, `importlib.import_module`, `eval`), which its key cannot follow (section 4).
 
 **Descriptions.** An op's docstring, its dataclass field docs and SQL comments are its
-description in the catalog (`fg.ops.doc`, `fg.recipes`); there is no separate parameter.
+description in the catalog (`fg.ops.doc`, `fg.recipes`); ops take no separate parameter.
 A view has a row in `fg.ops` under its name once a job runs it; its leading `--` comment
-lines are its `doc`.
+lines are its `doc`. A table or view takes `doc=`, since an editable table has no code to
+describe it; it is in no key, and `fg.tables.doc` shows it, else the docstring of the op
+whose yields are the table's rows.
+
+**Current definitions.** Every job's definitions stay in the catalog, so earlier versions
+remain readable. Each named table and view is current as the latest job defining it left
+it, without the columns `del` removed. A recipe is current when it is its column's latest
+and not a removal. An op is current when it is the latest recorded version of its name and
+that name still writes what it wrote. `fg.tables` lists the current tables; `fg.ops` and
+`fg.recipes` mark rows with `current`.
 
 ### 3.2 Arguments
 
@@ -1354,7 +1363,7 @@ Known limits (each explained where it is defined): timing-dependent order across
 retrain on new data, online trainers continue (3.5); a feedback loop is timing-dependent
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
 inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
-system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.workers`, `fg.edges`, `fg.projects`,
+system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.tables`, `fg.workers`, `fg.edges`, `fg.projects`,
 `fg.nodes`) are read once even in a
 continuous job, the computed columns of a `store=False` view are not stored, and set-based SQL waits for complete inputs and recomputes in full when one
 changes (seconds at millions of rows; early cutoff protects downstream ops) (3.7); views

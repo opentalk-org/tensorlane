@@ -106,7 +106,7 @@ class Project:
 
     def table(self, name: str, source: "Iterable[Mapping | Any] | Table | None" = None, *,
               store: bool | str | None = None,
-              index: Sequence[str] = ()) -> "Table":
+              index: Sequence[str] = (), doc: str | None = None) -> "Table":
         """Name a table. source = literal rows (an editable table; _id from their `id`),
         an op's output Table, or None (an empty editable table filled by append). A table
         declared with None can later be given a source under the same name; nodes that read
@@ -116,10 +116,13 @@ class Project:
         stored). Placement only: moving a table keeps its results and cache (docs/design.md 8).
         index: columns that get a BTREE for exact lookups (`WHERE col = x`); every other
         number, string, boolean or timestamp column has a zone map. Speed only: changing it
-        builds or drops indexes and never changes a key or a result (docs/design.md 8)."""
+        builds or drops indexes and never changes a key or a result (docs/design.md 8).
+        doc: what the table holds, shown in fg.tables (an op's output defaults to the op's
+        docstring). In no key; None keeps the doc given before."""
 
     def view(self, name: str, sql: str, *, params: Mapping[str, Any] | None = None,
-             store: bool | str = True, index: Sequence[str] = ()) -> "Table":
+             store: bool | str = True, index: Sequence[str] = (),
+             doc: str | None = None) -> "Table":
         """A SQL node: any SQL (DataFusion dialect) over other tables, including
         `t FOR VERSION AS OF '<job or call>'`. Must select a unique _id; `*` means _id plus
         user columns. Stored and versioned like any node. Filters, projections, UNION ALL,
@@ -129,7 +132,7 @@ class Project:
         System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
         Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.
         index: as for p.table; a view with index= stores its rows. store: as for p.table, or
-        False: computed for its readers, never kept."""
+        False: computed for its readers, never kept. doc: as for p.table."""
 
     def worker(self, name: str, *, ops: Sequence["Op | Callable | str"], env: str | None = None,
                cpu: float = 1, gpu: float = 0, memory: str = "4GB", count: int = 1,
@@ -303,13 +306,18 @@ class PermissionDenied(Exception):
 # fg.calls     id, job, op, op_key, call_key, partition, worker, attempt, started, finished,
 #              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
-#              followed), init, args, defined_in_job, doc (from the docstring)
+#              followed), init, args, defined_in_job, doc (from the docstring), current
+#              (the latest version of its name, and it still writes what it wrote)
 # fg.errors    job, op, call, _id, attempt, error_type, message, traceback, time
 # fg.logs      job, op, worker, process, time, stream ("stdout" | "stderr"), line
 # fg.workers   name, process, host, env, cpu, gpu, memory, ops, transport, started, alive,
 #              status ("starting" | "running" | "waiting" | "exited"),
 #              reason (why it waits or exited, e.g. "memory: needs 24 GB, 10 GB free on gpu-1")
-# fg.recipes   table_name, column, op_key, job, defined
+# fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
+#              not removed by del)
+# fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
+#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job, defined:
+#              each named table and view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
 #              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the

@@ -142,11 +142,12 @@ SYSTEM_COLUMNS = {
     "jobs": "id name status submitted started finished git_commit git_dirty_hash bundle client_host targets pinned inputs",
     "calls": "id job op op_key call_key partition worker attempt started finished status rows_in rows_out "
     "rows_cached cursor gpu_seconds",
-    "ops": "name op_key code_hash packages reaches init args defined_in_job doc",
+    "ops": "name op_key code_hash packages reaches init args defined_in_job doc current",
     "errors": "job op call _id attempt error_type message traceback time",
     "logs": "job op worker process time stream line",
     "workers": "name process host env cpu gpu memory ops transport started alive status reason",
-    "recipes": "table_name column op_key job defined",
+    "recipes": "table_name column op_key job defined current",
+    "tables": "name kind doc op columns rows bytes defined_in_job defined",
 }
 
 
@@ -160,6 +161,75 @@ def test_system_tables_have_the_frozen_columns_plus_id_and_pos(p):
         assert p.sql(f"SELECT _id, _pos FROM fg.{name}").to_arrow().num_rows >= 0
     jobs = rows(p, "SELECT _id, id, _pos FROM fg.jobs")
     assert jobs[0]["_id"] == jobs[0]["id"] and jobs[0]["_pos"] == [0]
+
+
+def triple(x: int) -> int:
+    """Three times x."""
+    return 3 * x
+
+
+def quadruple(x: int) -> int:
+    return 4 * x
+
+
+def word_rows(text: str) -> Iterator[dict]:
+    """One row per word."""
+    for w in text.split():
+        yield {"word": w}
+
+
+def test_fg_tables_lists_the_current_tables_with_their_docs_columns_and_ops(p):
+    t = p.table("t", [{"id": "a", "x": 1, "text": "a b"}], doc="Inputs, one per id.")
+    t["y"] = fg.op(double)(t.x)
+    t["z"] = fg.op(triple)(t.x)
+    words = p.table("words", fg.op(word_rows)(t.text))
+    v = p.view("big", "SELECT _id, y FROM t WHERE y > 0", doc="Rows with a positive y.")
+    assert p.run(t.y, t.z, words, v).wait().status == "succeeded"
+    got = {r["name"]: r for r in rows(p, "SELECT name, kind, doc, op, columns, rows FROM fg.tables")}
+    assert {n: (r["kind"], r["doc"], r["op"], r["rows"]) for n, r in got.items()} == {
+        "t": ("editable", "Inputs, one per id.", None, 1),
+        "words": ("op", "One row per word.", "word_rows", 2),
+        "big": ("view", "Rows with a positive y.", None, 1),
+    }
+    cols = {c["name"]: c for c in got["t"]["columns"]}
+    assert cols["x"]["type"] == "Int64" and cols["x"]["op"] is None
+    assert (cols["z"]["op"], cols["z"]["doc"]) == ("triple", "Three times x.")
+
+    del t["z"]
+    t["y"] = fg.op(quadruple)(t.x)
+    p.table("t")
+    assert p.run(t.y).wait().status == "succeeded"
+    [r] = rows(p, "SELECT doc, columns FROM fg.tables WHERE name = 't'")
+    assert r["doc"] == "Inputs, one per id.", "reopening without doc= keeps the doc"
+    assert "z" not in {c["name"] for c in r["columns"] if c["op"]}, "a removed recipe is not current"
+    assert rows(p, "SELECT \"column\", current FROM fg.recipes WHERE table_name = 't' ORDER BY defined") == [
+        {"column": "y", "current": False},
+        {"column": "z", "current": False},
+        {"column": "z", "current": False},
+        {"column": "y", "current": True},
+    ]
+    ops = rows(p, "SELECT name, current FROM fg.ops ORDER BY name")
+    assert {o["name"]: o["current"] for o in ops} == {
+        "double": False,
+        "word_rows": True,
+        "quadruple": True,
+        "big": True,
+        "triple": False,
+    }
+
+
+def test_doc_enters_no_key(p):
+    t = p.table("t", [{"id": "a", "x": 1}], doc="first")
+    t["y"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, y FROM t", doc="first")
+    p.run(t.y, v).wait()
+    t = p.table("t", doc="second")
+    t["y"] = fg.op(double)(t.x)
+    v = p.view("v", "SELECT _id, y FROM t", doc="second")
+    j = p.run(t.y, v).wait()
+    assert progress(j)["double"]["cached"] == 1
+    with pytest.raises(TypeError, match="doc="):
+        p.table("u", doc="")
 
 
 def test_result_streams_batches(p):

@@ -617,7 +617,7 @@ impl Catalog {
     // ── ops ────────────────────────────────────────────────────────────────────
 
     pub async fn record_op(&self, op: &OpRow) -> Result<()> {
-        sqlx::query("INSERT INTO ops (project, name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc, defined) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (project, name, op_key) DO NOTHING")
+        sqlx::query("INSERT INTO ops (project, name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc, defined) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) ON CONFLICT (project, name, op_key) DO UPDATE SET defined = excluded.defined")
             .bind(&self.project)
             .bind(&op.name)
             .bind(&op.op_key)

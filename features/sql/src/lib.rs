@@ -10,7 +10,8 @@ mod refs;
 mod rewrite;
 
 pub use classify::{Arm, ViewShape, classify, reads_unversioned, selects_id};
-pub use engine::{DELETED, POS_CARRY, Params, Snapshot, SqlEngine, bind};
+pub use engine::{POS_CARRY, Params, Snapshot, SqlEngine, bind};
+pub use fg_catalog::DELETED;
 pub use external::{current_snapshot, parse_external};
 pub use refs::{RefShape, ref_shape};
 
