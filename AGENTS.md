@@ -78,6 +78,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
 - `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
+- `skills/fieldgraph/` - The agent skill: how an agent discovers a project (`fg diagram --json`, system tables) and processes new data with the Python API; a test runs its queries
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 
 ## Requirements

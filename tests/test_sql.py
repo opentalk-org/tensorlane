@@ -3,13 +3,15 @@
 import dataclasses
 import json
 import pathlib
+import re
+import tarfile
 import time
 from collections.abc import Iterable, Iterator
 
 import pytest
 
 import fieldgraph as fg
-from conftest import fg_cli, rows, wait_for
+from conftest import fg_cli, progress, rows, wait_for
 
 
 def double(x: int) -> int:
@@ -940,3 +942,44 @@ def test_star_over_a_view_computed_when_read(p):
     p.table("t", [{"id": "a", "x": 1}])
     p.view("live", "SELECT _id, x + 1 AS y FROM t", store=False)
     assert rows(p, "SELECT * FROM live") == [{"_id": "a", "y": 2}]
+
+
+def describe_text(path: pathlib.Path) -> str:
+    """The length of a file's text."""
+    print("reading", path.name)
+    return f"{len(path.read_text())} chars"
+
+
+def test_the_agent_skill_discovers_a_project_and_processes_a_new_file(p, tmp_path):
+    (tmp_path / "a.txt").write_text("hello")
+    clips = p.table("clips", [{"id": "a", "audio": tmp_path / "a.txt"}])
+    clips["text"] = fg.op(describe_text)(clips.audio)
+    j = p.run(clips.text).wait()
+    assert j.status == "succeeded", j._error
+    skill = (pathlib.Path(__file__).parents[1] / "skills/fieldgraph/SKILL.md").read_text()
+    queries = re.findall(r"```sql\n(.*?)\n```", skill, re.S)
+    assert len(queries) == 6
+    fill = {"<table>": "clips", "<job>": j.id, "<op>": "describe_text"}
+    out = [p.sql(re.sub("<table>|<job>|<op>", lambda m: fill[m[0]], q)).to_pylist() for q in queries]
+    [op] = out[0]
+    assert op["doc"] == "The length of a file's text." and op["defined_by"].split("=")[0].endswith(
+        "describe_text"
+    )
+    assert out[1] == [{"column": "text", "op": "describe_text", "doc": op["doc"]}]
+    assert out[2][0]["text"] == "5 chars"
+    assert out[3][0]["id"] == j.id and out[5][0]["line"].startswith("reading ")
+    [bundle] = p.sql("SELECT bundle FROM fg.jobs WHERE id = ?", [j.id]).to_pylist()
+    assert tarfile.is_tarfile(p.get(bundle["bundle"]))
+
+    (tmp_path / "main.mp3").write_text("new file!")
+    again = p.table("clips")
+    again.append([{"id": "main", "audio": tmp_path / "main.mp3"}])
+    again["text"] = fg.op(describe_text)(again.audio)
+    j = p.run(again.text).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, text FROM clips ORDER BY _pos") == [
+        {"_id": "a", "text": "5 chars"},
+        {"_id": "main", "text": "9 chars"},
+    ]
+    ran = progress(j)["describe_text"]
+    assert (ran["done"], ran["cached"]) == (1, 1), "rows computed before are cache hits"

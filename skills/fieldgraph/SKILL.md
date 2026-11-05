@@ -1,0 +1,104 @@
+---
+name: fieldgraph
+description: Find and use what a Fieldgraph project holds - its tables, ops, views, jobs and the code behind them - then process new data with ordinary `fieldgraph` Python. Use when asked to run, inspect, debug or extend a Fieldgraph pipeline, or to process a file with one (e.g. "transcribe main.mp3").
+---
+
+# Fieldgraph
+
+This skill covers how an agent discovers a Fieldgraph project and then works on it with
+the `fieldgraph` Python API. The API is `fieldgraph/__init__.pyi` in the installed
+package; read it before writing code. Discovery uses two commands and SQL; it never
+needs the project's authors.
+
+## 1. Find the project
+
+- A project is a name plus a store. Scripts open it with
+  `fg.project("<name>", store=...)` or `cluster=...`: grep the code for `fg.project(`.
+- The CLI takes them from `FG_PROJECT` and `FG_STORE` (a local store) or `FG_CLUSTER`
+  (`fg://host:port`, with `FG_TOKEN`). A store without `store=` is
+  `~/.fieldgraph/<name>`.
+- Every command below is read-only; run them freely.
+
+## 2. See the whole pipeline
+
+```sh
+fg diagram --rows 1          # boxes: tables, views, ops, with one sample row
+fg diagram --json --rows 0   # the same as JSON: boxes (kind, title, columns, notes) and edges
+```
+
+- An op box's notes give its call (`transcribe(audio)`), its shape (`1→1`, `1→N`, …)
+  and its worker.
+- A table's columns list the inputs a client wrote and the columns ops compute.
+
+## 3. Ask SQL
+
+`FG_SQL_FORMAT=json fg sql "..."` prints one JSON object per row. In Python,
+`p.sql(query, params).to_pylist()` does the same. SQL is read-only, and system tables are
+`fg.<name>`.
+
+What each op does, its arguments and the code that defines it:
+
+```sql
+SELECT name, doc, args, reaches[1] AS defined_by, defined_in_job FROM fg.ops
+```
+
+The op writing each column of a table:
+
+```sql
+SELECT "column", o.name AS op, o.doc FROM fg.recipes r JOIN fg.ops o USING (op_key) WHERE table_name = '<table>'
+```
+
+The column types of a table (`LIMIT 1` reads one row):
+
+```sql
+SELECT * FROM <table> LIMIT 1
+```
+
+Recent jobs and their outcome:
+
+```sql
+SELECT id, status, submitted, git_commit FROM fg.jobs ORDER BY submitted DESC LIMIT 10
+```
+
+Why a job failed:
+
+```sql
+SELECT op, error_type, message, traceback FROM fg.errors WHERE job = '<job>' LIMIT 20
+```
+
+What an op printed:
+
+```sql
+SELECT time, line FROM fg.logs WHERE job = '<job>' AND op = '<op>' ORDER BY time DESC LIMIT 50
+```
+
+- `reaches[1]` is `module.qualname=hash` of the op's function or class. The rest of
+  `reaches` is every project function it uses.
+- `fg.jobs.bundle` is the hash of the exact source a job ran, uncommitted edits included:
+  `p.get(bundle)` returns the tar archive's path.
+- Old data stays readable: `SELECT * FROM t FOR VERSION AS OF '<job>'`.
+
+## 4. Process new data
+
+An op runs where its code is declared. To run one on new data:
+
+1. Open the table it reads by name. `p.table("<table>")` reopens a table the project has.
+2. Add rows. `t.append([{"id": "main", "audio": Path("main.mp3")}])` adds a row to an
+   editable table; a `pathlib.Path` uploads the file as a blob. The columns must match the
+   ones `SELECT * FROM <table> LIMIT 1` shows.
+3. Declare the op again from its code: import the function named by `reaches[1]` and write
+   the same line the pipeline writes, e.g. `t["text"] = fg.op(transcribe)(t.audio)`.
+   - Unchanged code gets the same op key, so rows computed before are cache hits.
+   - Only the new rows compute.
+4. Run it and wait: `job = p.run(t.text).wait()`. Check `job.status`.
+5. Read the result: `p.sql("SELECT text FROM clips WHERE _id = 'main'")`.
+
+Another script can follow the same job with `fg wait <job> --timeout 600`. It exits 0 when
+the job succeeded, 1 when it failed or was cancelled, and 2 when it still runs.
+
+## Rules
+
+- Never list a job's targets you were not asked to compute: a run computes only what it
+  lists.
+- To fix a failure, read `fg.errors` and `fg.logs` before changing code.
+- `p.get` brings data to the client. Prefer SQL for anything large.
