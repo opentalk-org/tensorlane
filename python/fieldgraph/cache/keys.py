@@ -2,8 +2,9 @@
 
 Starting from the function (or the whole class), every global name it uses is followed:
 project functions and classes recursively, module-level constants by value, installed
-packages by version (from `uv.lock`, else the installed version) plus the qualified name of
-each package function or class reached directly. Each piece of
+packages by version (from `uv.lock`, else the installed version; a package from git by
+version and commit) plus the qualified name of each package function or class reached
+directly. Each piece of
 code is hashed as normalized syntax, so comments, docstrings and formatting never change a key.
 """
 
@@ -16,6 +17,7 @@ import dataclasses
 import functools
 import importlib.metadata
 import inspect
+import json
 import os
 import pathlib
 import random
@@ -92,7 +94,30 @@ def _lock_versions(lock: str | None) -> dict[str, str]:
         data = tomllib.loads(pathlib.Path(lock).read_text())
     except (OSError, tomllib.TOMLDecodeError):
         return {}
-    return {p["name"].lower().replace("_", "-"): p.get("version", "") for p in data.get("package", [])}
+    return {
+        p["name"].lower().replace("_", "-"): _with_commit(p.get("version", ""), _locked_commit(p))
+        for p in data.get("package", [])
+    }
+
+
+def _locked_commit(package: dict[str, Any]) -> str | None:
+    """The commit of a package `uv.lock` takes from git (`source = { git = "…#<sha>" }`)."""
+    _, sep, commit = package.get("source", {}).get("git", "").rpartition("#")
+    return commit if sep else None
+
+
+def _installed_commit(name: str) -> str | None:
+    """The commit of a package installed from git (PEP 610 `direct_url.json`)."""
+    try:
+        text = importlib.metadata.distribution(name).read_text("direct_url.json")
+        return json.loads(text or "{}").get("vcs_info", {}).get("commit_id")
+    except (importlib.metadata.PackageNotFoundError, ValueError, AttributeError):
+        return None
+
+
+def _with_commit(version: str, commit: str | None) -> str:
+    """A git package keeps its version across commits, so its key names the commit too."""
+    return f"{version}+git.{commit}" if commit else version
 
 
 def find_lock() -> str | None:
@@ -114,7 +139,7 @@ def package_version(top_module: str, lock: str | None) -> tuple[str, str]:
     if locked:
         return norm, locked
     try:
-        return norm, importlib.metadata.version(name)
+        return norm, _with_commit(importlib.metadata.version(name), _installed_commit(name))
     except importlib.metadata.PackageNotFoundError:
         return norm, "unknown"
 

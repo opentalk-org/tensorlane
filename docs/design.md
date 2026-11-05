@@ -666,7 +666,8 @@ Limits are in section 10.
     results at run time are arguments.
   - **Packages.** Names from installed packages (`torch`, `nemo`, `transformers`) record
     the package; its version comes from the env's `uv.lock` and stands for the package's
-    code. A package function or class the op reaches directly (an op over
+    code. A package from git keeps its version across commits, so its commit (the
+    lockfile's `source`, else the installed `direct_url.json`) is part of it. A package function or class the op reaches directly (an op over
     `mylib.score`) also records its qualified name, so two functions of one package never
     share a key. Unrelated packages, system
     libraries, drivers and CUDA are not in the key; their effect on numerics is treated like
