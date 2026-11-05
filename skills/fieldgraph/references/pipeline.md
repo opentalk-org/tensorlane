@@ -47,6 +47,9 @@ print(job.status)
 - Give every table and view `doc=` and every op a docstring. `fg.tables` and `fg.ops` show
   them to the next agent.
 - Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates.
+- An op that calls a service (a model server, an API) lets connection errors raise:
+  Fieldgraph retries them (`retries=`, `timeout=`) and keeps them out of the cache.
+  Return a value only for an input the op has really judged.
 - GPUs and environments are placement: `p.worker("gpu", ops=[transcribe], gpu=1,
   env="envs/asr")`. They never change a result or a cache key.
 - `fg.op(f, batch=fg.Batch(max_items=32))` gives a 1→1 op lists of inputs.

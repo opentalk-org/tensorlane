@@ -398,6 +398,7 @@ mod tests {
                 seq: 1,
                 errors: vec![err()],
                 worker: "w".into(),
+                seconds: Some(0.25),
             },
             Message::Read {
                 seq: 2,

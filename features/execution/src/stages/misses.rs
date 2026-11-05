@@ -71,6 +71,7 @@ pub(crate) async fn call(
         .map(|(a, r)| (&a.resp, r.as_slice()))
         .collect();
     let compute = attempts.iter().map(|a| a.resp.compute).sum();
+    let in_worker = attempts.iter().map(|a| a.resp.in_worker).sum();
     let (values, worker) = merge(ctx, n, &parts).await?;
     Ok(RowsResponse {
         values,
@@ -78,6 +79,7 @@ pub(crate) async fn call(
         logs: Vec::new(),
         worker,
         compute,
+        in_worker,
     })
 }
 
@@ -131,6 +133,10 @@ async fn attempt(
         .map(|(r, _)| r.compute)
         .max()
         .unwrap_or_default();
+    let in_worker = parts
+        .iter()
+        .map(|(r, _)| r.in_worker)
+        .try_fold(Duration::ZERO, |m, w| Some(m.max(w?)));
     let (values, worker) = merge(ctx, n, &parts).await?;
     Ok(RowsResponse {
         values,
@@ -138,6 +144,7 @@ async fn attempt(
         logs: Vec::new(),
         worker,
         compute,
+        in_worker,
     })
 }
 

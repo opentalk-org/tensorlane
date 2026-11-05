@@ -1439,6 +1439,7 @@ mod tests {
             rows_cached: 0,
             cursor: None,
             gpu_seconds: 0.0,
+            times: None,
         });
         system.flush().await.unwrap();
         let query = "SELECT op FROM fg.calls WHERE job = 'j'";

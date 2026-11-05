@@ -140,7 +140,7 @@ def test_now_needs_store_false(p):
 SYSTEM_COLUMNS = {
     "jobs": "id name status submitted started finished git_commit git_dirty_hash bundle client_host targets pinned inputs",
     "calls": "id job op op_key call_key partition worker attempt started finished status rows_in rows_out "
-    "rows_cached cursor gpu_seconds",
+    "rows_cached cursor gpu_seconds wait_s blob_s worker_s transfer_s bytes_in bytes_out",
     "ops": "name op_key code_hash packages reaches init args defined_in_job doc current",
     "errors": "job op call _id attempt error_type message traceback time",
     "logs": "job op worker process time stream line",
@@ -1057,6 +1057,7 @@ SKILL_FILES = [
     "references/review.md",
     "references/training.md",
     "references/debug.md",
+    "references/slow.md",
 ]
 
 
@@ -1136,5 +1137,8 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     assert "long_words" not in names, "pipeline.md drops it"
     assert rows(q, "SELECT text FROM final_text WHERE _id = 'main'") == [{"text": "two words"}]
     assert rows(q, "SELECT count(*) AS n FROM metrics") == [{"n": 30}]
+    limits, split = out["references/slow.md"]
+    assert [r["op"] for r in limits] == ["describe_text"] and limits[0]["saturated_s"] >= 0
+    assert [(r["op"], r["rows"]) for r in split] == [("describe_text", 1)] and split[0]["worker"] > 0
     errors, logs, calls, _ = out["references/debug.md"][:4]
     assert errors == [] and logs[0]["line"].startswith("reading ") and calls[0]["op"] == "describe_text"

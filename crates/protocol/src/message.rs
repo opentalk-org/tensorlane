@@ -132,6 +132,10 @@ pub enum Message {
         seq: u64,
         errors: Vec<WireError>,
         worker: String,
+        /// Seconds the worker spent on the batch: reading it, calling the op, writing the
+        /// reply. `None` from a worker that does not measure it.
+        #[serde(default)]
+        seconds: Option<f64>,
     },
     /// node → worker: the next yields of a running call (`max_rows` = 0 closes it). For
     /// stream parameters: the worker asks for the next rows from a position.

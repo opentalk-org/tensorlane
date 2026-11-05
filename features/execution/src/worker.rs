@@ -50,6 +50,9 @@ pub struct RowsResponse {
     /// How long the worker took, from sending the batch to its reply: not the wait for a
     /// free process.
     pub compute: std::time::Duration,
+    /// Of `compute`, the time the worker reported spending on the batch; the rest is
+    /// transfer. `None` when a worker does not report it.
+    pub in_worker: Option<std::time::Duration>,
 }
 
 /// Yielded records. Columns: `__fg_row` (UInt32: input row index; 0 for sources),

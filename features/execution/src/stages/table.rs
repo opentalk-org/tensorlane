@@ -14,7 +14,9 @@ use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
-use fg_system::CallEvent;
+use fg_system::{CallEvent, CallTimes};
+
+use super::Waited;
 use fg_tables::{
     ROWADDR_COLUMN, internal_key_column, internal_recipe_column, is_internal, key_array, key_at,
 };
@@ -181,6 +183,10 @@ pub struct TableStage {
 }
 
 impl TableStage {
+    fn waited(&self, ctx: &Ctx, w: Waited) {
+        w.report(ctx, self.columns.iter().map(|c| &c.op.name));
+    }
+
     pub fn new(
         _ctx: &Arc<Ctx>,
         index: &GraphIndex<'_>,
@@ -603,10 +609,15 @@ impl TableStage {
             loop {
                 let msg = match rest.take() {
                     Some(m) => m,
-                    None => match msgs.next().await.transpose()? {
-                        Some(m) => m,
-                        None => break,
-                    },
+                    None => {
+                        let waiting = Instant::now();
+                        let next = msgs.next().await.transpose()?;
+                        self.waited(ctx, Waited::Starved(waiting.elapsed()));
+                        match next {
+                            Some(m) => m,
+                            None => break,
+                        }
+                    }
                 };
                 ctx.check_cancelled()?;
                 let n = chunk.rows();
@@ -620,8 +631,10 @@ impl TableStage {
                 if msg.kind.is_deleted() {
                     slots.all().await?.finish(seq, Ok(Some(msg))).await;
                 } else {
+                    let waiting = Instant::now();
                     let slot = slots.rows(msg.batch.num_rows()).await?;
                     let lane = chunk.lane().await?;
+                    self.waited(ctx, Waited::Saturated(waiting.elapsed()));
                     let (this, ctx) = (self.clone(), ctx.clone());
                     let chunk = chunk.clone();
                     tokio::spawn(async move {
@@ -645,6 +658,7 @@ impl TableStage {
             let mut reorder = ReorderBuffer::new(&ctx.memory);
             while let Some((seq, r, permit)) = done.recv().await {
                 let m = r?;
+                let sending = Instant::now();
                 if let Some(m) = &m {
                     send(&unordered, m).await?;
                 }
@@ -654,6 +668,7 @@ impl TableStage {
                         send(&ordered, &m).await?;
                     }
                 }
+                self.waited(ctx, Waited::Blocked(sending.elapsed()));
                 drop(permit);
             }
             if reorder.waiting() > 0 {
@@ -1075,6 +1090,7 @@ impl TableStage {
                 done: 0,
                 cached: own_hits + cache_hits,
                 failed: failed.iter().filter(|f| **f).count() as u64,
+                ..Default::default()
             },
         );
         if !misses.is_empty() {
@@ -1088,6 +1104,7 @@ impl TableStage {
             }
             let started = Instant::now();
             let call_id = new_call_id();
+            let mut times = None;
             let resp = match &in_loop {
                 Some(logs) => {
                     let node = ctx
@@ -1105,6 +1122,7 @@ impl TableStage {
                 None => {
                     let mut blobs = Vec::new();
                     fg_store::batch_blobs(&req_input, &mut blobs);
+                    let fetching = Instant::now();
                     if !blobs.is_empty() {
                         let hashes: Vec<String> = blobs.iter().map(|k| k.to_hex()).collect();
                         let store = ctx.tables.store().blobs();
@@ -1113,6 +1131,7 @@ impl TableStage {
                         }
                     }
                     let calling = Instant::now();
+                    let blob = calling.duration_since(fetching);
                     let resp = super::misses::call(
                         ctx,
                         c,
@@ -1129,7 +1148,18 @@ impl TableStage {
                             .map(|s| s.0.clone() as Arc<dyn crate::worker::StreamFeed>),
                     )
                     .await?;
-                    worked.queued += calling.elapsed().saturating_sub(resp.compute);
+                    let wait = calling.elapsed().saturating_sub(resp.compute);
+                    worked.queued += wait;
+                    times = Some(CallTimes {
+                        wait: wait.as_secs_f64(),
+                        blob: blob.as_secs_f64(),
+                        worker: resp.in_worker.map(|w| w.as_secs_f64()),
+                        transfer: resp
+                            .in_worker
+                            .map(|w| resp.compute.saturating_sub(w).as_secs_f64()),
+                        bytes_in: req_input.get_array_memory_size() as u64,
+                        bytes_out: resp.values.get_array_memory_size() as u64,
+                    });
                     resp
                 }
             };
@@ -1179,6 +1209,7 @@ impl TableStage {
                 rows_cached: own_hits + cache_hits,
                 cursor: None,
                 gpu_seconds: 0.0,
+                times,
             });
             // Cache entries for the cells just computed.
             let ok: Vec<u32> = (0..misses.len() as u32)
@@ -1355,6 +1386,7 @@ impl TableStage {
                 done: computed_ok,
                 cached: 0,
                 failed: errors_n,
+                ..Default::default()
             },
         );
         // Cells a reader has not seen: written now. A store=False column's values follow

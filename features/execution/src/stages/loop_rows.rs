@@ -183,6 +183,7 @@ pub(crate) async fn loop_cells(
         logs,
         worker: "default".into(),
         compute: started.elapsed(),
+        in_worker: None,
     })
 }
 
@@ -386,6 +387,7 @@ impl LoopRowsStage {
             rows_cached: 0,
             cursor: None,
             gpu_seconds: 0.0,
+            times: None,
         });
         ctx.control.record_call(record(status)).await
     }

@@ -17,6 +17,9 @@ signature.
 3. Put `LIMIT` on every query that can return many rows.
 4. List in `p.run` only what you were asked to compute. A run computes only what it lists.
 5. Read data with SQL. `p.get` copies it to the client; use it only for one small value.
+6. Let failures raise. Never catch an exception in an op to return it as a value (an
+   error row, a score of -1, `None`): a returned value is a result and is cached. A
+   raised error is retried, kept out of the cache and computed again by the next run.
 
 ## Loop
 
@@ -41,12 +44,14 @@ Orient with one query, act with one script, verify, stop.
    | Build a new pipeline: ops, tables, views, workers | [pipeline.md](references/pipeline.md) |
    | Train a model: metrics, checkpoints, resume | [training.md](references/training.md) |
    | Let people correct outputs (human in the loop) | [review.md](references/review.md) |
-   | A job failed, hangs or is slow | [debug.md](references/debug.md) |
+   | A job failed or hangs | [debug.md](references/debug.md) |
+| A job is slow: find the op that limits it and why | [slow.md](references/slow.md) |
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
 
-3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"`. On
-   anything else, read `fg.errors` for the job ([debug.md](references/debug.md)) before
-   changing code. From another process: `fg wait <job> --timeout 600` exits 0 on
+3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"` and that
+   no row failed: `job.status` is `succeeded` even when some rows failed, so also check
+   `failed` in `job.progress()`, or `fg.errors` for the job
+   ([debug.md](references/debug.md)), before changing code. From another process: `fg wait <job> --timeout 600` exits 0 on
    success, 1 on failure or cancel, 2 while it runs.
 
 ## Errors

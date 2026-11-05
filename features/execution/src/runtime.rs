@@ -912,6 +912,7 @@ impl NodeRuntime {
                 rows_cached: u64::from(hit),
                 cursor: None,
                 gpu_seconds: 0.0,
+                times: None,
             });
         }
         drop(stop_flushing);

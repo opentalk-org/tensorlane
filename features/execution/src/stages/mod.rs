@@ -203,6 +203,41 @@ pub(crate) fn report_logs(ctx: &Ctx, op: &str, worker: &str, logs: &[LogLine]) {
     }
 }
 
+/// Time a stage waited: for input, for a free lane (every chunk it may run at once is
+/// running), or for its readers to take its output.
+pub(crate) enum Waited {
+    Starved(std::time::Duration),
+    Saturated(std::time::Duration),
+    Blocked(std::time::Duration),
+}
+
+impl Waited {
+    /// As counters of each op the stage computes (`fg.edges`).
+    pub(crate) fn report(self, ctx: &Ctx, ops: impl IntoIterator<Item = impl AsRef<str>>) {
+        let us = |d: std::time::Duration| d.as_micros() as u64;
+        let p = match self {
+            Waited::Starved(d) => fg_protocol::Progress {
+                starved_us: us(d),
+                ..Default::default()
+            },
+            Waited::Saturated(d) => fg_protocol::Progress {
+                saturated_us: us(d),
+                ..Default::default()
+            },
+            Waited::Blocked(d) => fg_protocol::Progress {
+                blocked_us: us(d),
+                ..Default::default()
+            },
+        };
+        if p == fg_protocol::Progress::default() {
+            return;
+        }
+        for op in ops {
+            ctx.control.progress(&ctx.job_id, op.as_ref(), p.clone());
+        }
+    }
+}
+
 pub(crate) fn fg_catalog_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -280,6 +315,7 @@ impl Hits {
             rows_cached: s.rows_cached,
             cursor: None,
             gpu_seconds: 0.0,
+            times: None,
         });
     }
 }

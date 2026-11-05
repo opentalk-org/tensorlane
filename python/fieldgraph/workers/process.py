@@ -309,12 +309,15 @@ def main() -> None:
     calls = _Calls(link, code, logs_out)
     batches: queue.Queue = queue.Queue()
 
-    def result(seq: int, errors: list, body: Any = None) -> None:
-        link.send(
-            json.dumps({"type": "Result", "seq": seq, "errors": _errors(errors), "worker": worker.name}),
-            body,
-            tensors.take_shared(),
-        )
+    def result(seq: int, errors: list, body: Any = None, seconds: float | None = None) -> None:
+        msg = {
+            "type": "Result",
+            "seq": seq,
+            "errors": _errors(errors),
+            "worker": worker.name,
+            "seconds": seconds,
+        }
+        link.send(json.dumps(msg), body, tensors.take_shared())
 
     def run_batches() -> None:
         """Per-row batches, one at a time (the node sends the next after this Result)."""
@@ -326,9 +329,9 @@ def main() -> None:
                 link.running(job)
                 feed = _LinkFeed(link, seq) if m.get("feed") else None
                 if mode == "rows":
-                    values, errors, logs, _, _ = worker.call_rows(job, node, op, body, feed)
+                    values, errors, logs, _, seconds = worker.call_rows(job, node, op, body, feed)
                     logs_out(job, op, logs)
-                    result(seq, errors, values)
+                    result(seq, errors, values, seconds)
                 elif mode == "expand":
                     rows, errors, logs = worker.call_expand(job, node, op, body, feed)
                     logs_out(job, op, logs)

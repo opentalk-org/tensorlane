@@ -19,6 +19,9 @@ use fg_tables::{KEY_COLUMN, key_array, key_at};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 
+use std::time::Instant;
+
+use super::Waited;
 use super::yields::{INDEX, Owner, ROW, rows_from_entries};
 use super::{
     ResolvedValue, call_args, fg_catalog_now, report_errors, report_logs, resolve_value_args,
@@ -125,7 +128,12 @@ impl ExpandStage {
             true => InPlace::open(&ctx, &self.table, out.is_some()).await?,
             false => None,
         };
-        while let Some(msg) = input.recv().await? {
+        loop {
+            let waiting = Instant::now();
+            let Some(msg) = input.recv().await? else {
+                break;
+            };
+            Waited::Starved(waiting.elapsed()).report(&ctx, [&self.op.name]);
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
                 let gone = self.delete_children(&ctx, &msg.batch).await?;
@@ -139,7 +147,9 @@ impl ExpandStage {
             if let Some(children) = self.process(&ctx, msg, in_place.as_mut()).await?
                 && let Some(o) = &out
             {
+                let sending = Instant::now();
                 o.send(children).await?;
+                Waited::Blocked(sending.elapsed()).report(&ctx, [&self.op.name]);
             }
         }
         drop(out);
@@ -419,6 +429,7 @@ impl ExpandStage {
                 rows_cached: 0,
                 cursor: None,
                 gpu_seconds: 0.0,
+                times: None,
             });
         }
         let mut order = Vec::new();
@@ -579,6 +590,7 @@ impl ExpandStage {
                 done: fresh_parents.len() as u64,
                 cached: (n - fresh_parents.len() - failed.iter().filter(|f| **f).count()) as u64,
                 failed: failed.iter().filter(|f| **f).count() as u64,
+                ..Default::default()
             },
         );
         Ok(children

@@ -820,10 +820,7 @@ impl ControlPlane for Coordinator {
         if let Some(r) = self.running.lock().unwrap().get(job_id) {
             let mut p = r.progress.lock().unwrap();
             let e = p.entry(op.to_string()).or_default();
-            e.rows_in += d.rows_in;
-            e.done += d.done;
-            e.cached += d.cached;
-            e.failed += d.failed;
+            *e += d;
         }
     }
 

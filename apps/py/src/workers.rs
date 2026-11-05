@@ -131,6 +131,7 @@ impl WorkerPool for PyWorkerPool {
                     logs,
                     worker,
                     compute: std::time::Duration::from_secs_f64(seconds.max(0.0)),
+                    in_worker: Some(std::time::Duration::from_secs_f64(seconds.max(0.0))),
                 })
             })
             .await

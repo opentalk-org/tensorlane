@@ -1,6 +1,6 @@
-# A job failed, hangs or is slow
+# A job failed or hangs
 
-A job ended `failed`, or runs long. The agent reads what the system recorded before it
+A job ended `failed`, or stopped moving. The agent reads what the system recorded before it
 changes any code: the errors with tracebacks, what the op printed, where each op is, and
 whether a worker is waiting for resources.
 
@@ -38,6 +38,11 @@ print(p.job("<job>").progress().to_pylist())
 ```
 
 - A failed row is retried `retries=` times (default 3), then recorded in `fg.errors`. Its
-  output cells are NULL and the other rows still commit.
+  output cells are NULL, it has no cache entry, and the other rows still commit. The job
+  still ends `succeeded`; the next run computes only the failed rows.
+- Results that are wrong but were returned (an op caught an error and returned it) are
+  cached. Make the op raise, then rerun with `p.run(target, refresh=[op])` to compute
+  that op's cells again; `refresh=` ignores the cache for the ops it lists.
 - `timeout=` on `fg.op` bounds each attempt, in seconds.
 - `fg diagram <job>` draws what the job ran, with done and cached counts per op.
+- A job that runs but runs slowly: [slow.md](slow.md).

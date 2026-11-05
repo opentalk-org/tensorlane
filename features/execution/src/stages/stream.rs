@@ -33,6 +33,9 @@ use futures::TryStreamExt;
 use tokio::task::JoinSet;
 
 use super::feed::{CallFeed, Kept, Param, Pushed, Select, Source, bucket_of, digests, prefix};
+use std::time::Instant;
+
+use super::Waited;
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
@@ -672,6 +675,7 @@ impl StreamStage {
                     done: 0,
                     cached: prev.rows_out,
                     failed: 0,
+                    ..Default::default()
                 },
             );
             return Ok(());
@@ -710,6 +714,7 @@ impl StreamStage {
                             done: 0,
                             cached: prev.rows_out,
                             failed: 0,
+                            ..Default::default()
                         },
                     );
                     return Ok(());
@@ -1274,6 +1279,7 @@ impl StreamStage {
                         rows_cached: 0,
                         cursor: Some(cursor_json),
                         gpu_seconds: 0.0,
+                        times: None,
                     });
                     ctx.control.progress(
                         &ctx.job_id,
@@ -1283,6 +1289,7 @@ impl StreamStage {
                             done: yields,
                             cached: 0,
                             failed: 0,
+                            ..Default::default()
                         },
                     );
                     return Ok(());
@@ -1334,6 +1341,7 @@ impl StreamStage {
                         rows_cached: 0,
                         cursor: None,
                         gpu_seconds: 0.0,
+                        times: None,
                     });
                     if error.out_of_memory && row.is_none() {
                         if oom_at.as_ref() == Some(&positions) {
@@ -1705,7 +1713,9 @@ impl StreamStage {
                 ctx.sink(t).write(Write::Upsert(batch.clone())).await?;
             }
             if let Some(o) = out {
+                let sending = Instant::now();
                 o.send(Msg::rows(batch, true)).await?;
+                Waited::Blocked(sending.elapsed()).report(ctx, [&self.op.name]);
             }
         };
         if feeds.len() > 1 && matches!(outcome, Attempt::Failed { .. } | Attempt::Rewound { .. }) {

@@ -615,6 +615,7 @@ impl Session<'_> {
             rows_cached: 0,
             cursor: Some(cursor),
             gpu_seconds: 0.0,
+            times: None,
         });
     }
 

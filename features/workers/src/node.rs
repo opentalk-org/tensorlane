@@ -2974,10 +2974,7 @@ impl ProgressReports {
     fn add(&self, op: &str, d: Progress) {
         let mut pending = self.pending.lock().unwrap();
         let e = pending.entry(op.to_string()).or_default();
-        e.rows_in += d.rows_in;
-        e.done += d.done;
-        e.cached += d.cached;
-        e.failed += d.failed;
+        *e += d;
         drop(pending);
         self.wake.notify_one();
     }

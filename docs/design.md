@@ -101,7 +101,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows and bytes), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows and bytes), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
 | CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
@@ -244,7 +244,8 @@ depends on timing, batching or placement:
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is recorded in `fg.errors`. Its output cells are NULL,
   and so are the cells computed from them, which `job.progress()` counts as failed for
-  their ops; the row stays in its table and in views over it. A failed 1→N parent has no
+  their ops; the row stays in its table and in views over it. A failed cell has no cache
+  entry, so the next run computes it again; the job still ends `succeeded`. A failed 1→N parent has no
   children.
 - A failed row is sent again after a backoff (100 ms, doubling, and at least half as long
   as the failed attempt took) that holds no worker process, so the other rows pass the
@@ -339,6 +340,21 @@ when its client's process exits).
 - a feedback loop, as one row with `op` `loop` and the loop's key as `call_key` (section
   3.10): `rows_out` 1 when it ran, `rows_cached` 1 when it was a hit.
 - `gpu_seconds` is 0: GPU time is not measured.
+- A per-row batch that computes says where its time went, in seconds: `wait_s` waiting
+  for a free worker process (or the op's `batch=` queue), `blob_s` fetching its input
+  blobs onto the worker's machine, `worker_s` in the worker (reading the batch, the
+  function, writing the reply) and `transfer_s` the rest of the round trip (framing,
+  copies, network; 0 in test mode, which calls the worker directly). `bytes_in` and
+  `bytes_out` are the Arrow bytes of its input and its values. Other calls leave them
+  NULL, and so does a worker that does not report `worker_s` (and so `transfer_s`). The
+  waits of chunks in flight at once add up: their sum can pass the job's wall time.
+
+**Where a stage waits.** `fg.edges` has, per op, the seconds its stage waited while the
+job ran: `starved_s` for input, `saturated_s` for a free lane (every chunk it may run at
+once is running), `blocked_s` for its readers to take its output. Ops computing columns
+of one table share one stage, so they show the same numbers. The op that limits a job has
+the highest `saturated_s` and a low `starved_s`; `fg.calls` then says whether its time is
+in the worker, waiting for one, blobs or transfer.
 - Rows of `fg.calls`, `fg.errors` and `fg.logs` commit with the outputs they describe, and
   every commit interval (section 7) while none commit, so a running job's calls, errors
   and logs show about two intervals after they happen on a cluster (the run's flush, then

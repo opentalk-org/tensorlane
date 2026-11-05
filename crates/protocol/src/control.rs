@@ -66,13 +66,33 @@ pub struct CallRecord {
     pub base: Option<Key>,
 }
 
-/// Per-op counters reported while a job runs (`job.progress()`).
+/// Per-op counters reported while a job runs (`job.progress()`), and the microseconds the
+/// stage computing the op waited (`fg.edges`): for input, for its own capacity (every
+/// lane busy), and for room downstream.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Progress {
     pub rows_in: u64,
     pub done: u64,
     pub cached: u64,
     pub failed: u64,
+    #[serde(default)]
+    pub starved_us: u64,
+    #[serde(default)]
+    pub saturated_us: u64,
+    #[serde(default)]
+    pub blocked_us: u64,
+}
+
+impl std::ops::AddAssign for Progress {
+    fn add_assign(&mut self, d: Progress) {
+        self.rows_in += d.rows_in;
+        self.done += d.done;
+        self.cached += d.cached;
+        self.failed += d.failed;
+        self.starved_us += d.starved_us;
+        self.saturated_us += d.saturated_us;
+        self.blocked_us += d.blocked_us;
+    }
 }
 
 /// The node runtime's view of the coordinator. In test mode it is a direct call; on a

@@ -1253,10 +1253,20 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
     let mut logs = Vec::new();
     let mut worker = String::new();
     let mut compute = Duration::ZERO;
+    let mut in_worker = Some(Duration::ZERO);
     for (idx, r) in &parts {
         match r {
             Ok((f, l, _, took)) => {
                 compute = compute.max(*took);
+                in_worker = match (in_worker, &f.message) {
+                    (
+                        Some(w),
+                        Message::Result {
+                            seconds: Some(s), ..
+                        },
+                    ) => Some(w.max(Duration::from_secs_f64(s.max(0.0)))),
+                    _ => None,
+                };
                 let (errs, w) = reply_errors(f)?;
                 let body = f
                     .body
@@ -1327,6 +1337,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
             logs,
             worker,
             compute,
+            in_worker,
         });
     }
     let values =
@@ -1342,6 +1353,7 @@ fn merge_rows(n: usize, parts: Vec<Part>, attempts: u32) -> Result<RowsResponse>
         logs,
         worker,
         compute,
+        in_worker,
     })
 }
 

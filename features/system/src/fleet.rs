@@ -140,6 +140,7 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
     let mut label = vec![];
     let mut rows_in = vec![];
     let mut queued = vec![];
+    let (mut starved, mut saturated, mut blocked) = (vec![], vec![], vec![]);
     for (id, graph, stored) in catalog.job_graphs().await? {
         let spec: GraphSpec =
             serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -165,6 +166,10 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
             downstream.push(Some(f.downstream));
             rows_in.push(p.map(|p| p.rows_in));
             queued.push(p.map(|p| p.rows_in.saturating_sub(p.done + p.cached + p.failed)));
+            let s = |us: u64| us as f64 / 1e6;
+            starved.push(p.map(|p| s(p.starved_us)));
+            saturated.push(p.map(|p| s(p.saturated_us)));
+            blocked.push(p.map(|p| s(p.blocked_us)));
             op.push(f.op);
             label.push(f.label);
         }
@@ -177,6 +182,9 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
         Field::new("label", list_of(DataType::Utf8), true),
         Field::new("rows_in", DataType::UInt64, true),
         Field::new("queued", DataType::UInt64, true),
+        Field::new("starved_s", DataType::Float64, true),
+        Field::new("saturated_s", DataType::Float64, true),
+        Field::new("blocked_s", DataType::Float64, true),
     ]);
     RecordBatch::try_new(
         Arc::new(schema),
@@ -188,6 +196,9 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
             string_list(label),
             u64s(rows_in),
             u64s(queued),
+            Arc::new(Float64Array::from(starved)),
+            Arc::new(Float64Array::from(saturated)),
+            Arc::new(Float64Array::from(blocked)),
         ],
     )
     .map_err(Error::storage)

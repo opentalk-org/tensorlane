@@ -16,6 +16,6 @@ pub use fleet::{
     FLEET_TABLES, Fleet, LeaseRow, NodeRow, ProjectRow, Running, Scope, fleet_table, gigabytes,
 };
 pub use writer::{
-    APPENDED_TABLES, CallEvent, ErrorEvent, LogEvent, SystemSink, SystemWriter, empty_system_table,
-    index_by_job,
+    APPENDED_TABLES, CallEvent, CallTimes, ErrorEvent, LogEvent, SystemSink, SystemWriter,
+    empty_system_table, index_by_job,
 };

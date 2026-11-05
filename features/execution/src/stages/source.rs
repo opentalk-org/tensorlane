@@ -12,6 +12,9 @@ use fg_protocol::{CallRecord, CallStatus, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_system::CallEvent;
 use futures::StreamExt;
 
+use std::time::Instant;
+
+use super::Waited;
 use super::yields::{INDEX, Owner, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
@@ -123,6 +126,7 @@ impl SourceStage {
                 done: 0,
                 cached: n,
                 failed: 0,
+                ..Default::default()
             },
         );
         Ok(())
@@ -223,13 +227,16 @@ impl SourceStage {
                         done: n,
                         cached: 0,
                         failed: 0,
+                        ..Default::default()
                     },
                 );
                 ctx.sink(&self.table)
                     .write(Write::Upsert(batch.clone()))
                     .await?;
                 if let Some(o) = out {
+                    let sending = Instant::now();
                     o.send(Msg::rows(batch, true)).await?;
+                    Waited::Blocked(sending.elapsed()).report(ctx, [&self.op.name]);
                 }
             }
             if stopped_early || limit.is_some_and(|l| produced >= l) {
@@ -280,6 +287,7 @@ impl SourceStage {
             rows_cached: 0,
             cursor: None,
             gpu_seconds: 0.0,
+            times: None,
         });
         ctx.control
             .record_call(record(status, produced, result_blob))

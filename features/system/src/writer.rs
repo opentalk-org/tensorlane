@@ -39,6 +39,24 @@ pub struct CallEvent {
     pub rows_cached: u64,
     pub cursor: Option<String>,
     pub gpu_seconds: f64,
+    /// Where a per-row call's time went; `None` for other calls.
+    pub times: Option<CallTimes>,
+}
+
+/// Where the time of one per-row call went, in seconds, and the Arrow bytes it moved.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CallTimes {
+    /// Waiting for a free worker process (or the op's `batch=` queue).
+    pub wait: f64,
+    /// Fetching its input blobs onto the worker's machine.
+    pub blob: f64,
+    /// In the worker: reading the batch, the function, writing the reply. `None` (and so
+    /// `transfer`) when the worker does not report it.
+    pub worker: Option<f64>,
+    /// Sending the batch and its reply: framing, copies, network.
+    pub transfer: Option<f64>,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -242,7 +260,27 @@ fn calls_batch(c: &[CallEvent]) -> Result<RecordBatch> {
         Field::new("rows_cached", DataType::UInt64, true),
         Field::new("cursor", DataType::Utf8, true),
         Field::new("gpu_seconds", DataType::Float64, true),
+        Field::new("wait_s", DataType::Float64, true),
+        Field::new("blob_s", DataType::Float64, true),
+        Field::new("worker_s", DataType::Float64, true),
+        Field::new("transfer_s", DataType::Float64, true),
+        Field::new("bytes_in", DataType::UInt64, true),
+        Field::new("bytes_out", DataType::UInt64, true),
     ]);
+    let f = |g: fn(&CallTimes) -> Option<f64>| -> ArrayRef {
+        Arc::new(Float64Array::from(
+            c.iter()
+                .map(|e| e.times.as_ref().and_then(g))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let b = |g: fn(&CallTimes) -> u64| -> ArrayRef {
+        Arc::new(UInt64Array::from(
+            c.iter()
+                .map(|e| e.times.as_ref().map(g))
+                .collect::<Vec<_>>(),
+        ))
+    };
     RecordBatch::try_new(
         Arc::new(schema),
         vec![
@@ -274,6 +312,12 @@ fn calls_batch(c: &[CallEvent]) -> Result<RecordBatch> {
             Arc::new(Float64Array::from(
                 c.iter().map(|e| e.gpu_seconds).collect::<Vec<_>>(),
             )),
+            f(|t| Some(t.wait)),
+            f(|t| Some(t.blob)),
+            f(|t| t.worker),
+            f(|t| t.transfer),
+            b(|t| t.bytes_in),
+            b(|t| t.bytes_out),
         ],
     )
     .map_err(Error::storage)

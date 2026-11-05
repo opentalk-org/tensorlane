@@ -313,7 +313,10 @@ class PermissionDenied(Exception):
 #              client_host, targets, pinned,
 #              inputs (list of {node, table/value, version} read from unlisted nodes)
 # fg.calls     id, job, op, op_key, call_key, partition, worker, attempt, started, finished,
-#              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds
+#              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds,
+#              wait_s, blob_s, worker_s, transfer_s, bytes_in, bytes_out (a per-row batch:
+#              seconds waiting for a worker, fetching blobs, in the worker, in transfer;
+#              Arrow bytes in and out; NULL for other calls)
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
 #              followed), init, args, defined_in_job, doc (from the docstring), current
 #              (the latest version of its name, and it still writes what it wrote)
@@ -333,7 +336,9 @@ class PermissionDenied(Exception):
 #              shape, call and worker lines `fg diagram <job>` writes in the op's box;
 #              ["SQL"] for a view), rows_in (rows the op has read),
 #              queued (rows it has read and not finished); rows_in and queued are the op's,
-#              live while the job runs, NULL before it reads
+#              live while the job runs, NULL before it reads; starved_s, saturated_s,
+#              blocked_s (seconds the op's stage waited for input, for a free lane, for
+#              its readers)
 # fg.projects  name, store, created, opened (when a client last connected)
 # fg.nodes     id, host (as in fg.workers.host), labels, cpu, gpu, memory (the machine's),
 #              budget (fg node --memory), started, alive,

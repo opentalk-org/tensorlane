@@ -460,6 +460,7 @@ impl ViewStage {
                 done,
                 cached,
                 failed: 0,
+                ..Default::default()
             },
         );
     }

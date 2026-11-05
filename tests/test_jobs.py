@@ -988,3 +988,36 @@ def test_reopening_an_op_output_and_a_view_by_name_keeps_their_definitions(p):
     assert j.status == "succeeded", j._error
     assert rows(q, "SELECT name, kind, op FROM fg.tables ORDER BY name") == before
     assert {r["name"]: r["current"] for r in rows(q, "SELECT name, current FROM fg.ops")}["split"]
+
+
+def slow_len(w: str) -> int:
+    time.sleep(0.01)
+    return len(w)
+
+
+def test_calls_and_edges_say_where_a_job_spent_its_time(p):
+    docs = p.table("docs", [{"id": str(i), "text": "a bb ccc dddd eeeee"} for i in range(20)])
+    ws = p.table("words", fg.op(split, key=None)(docs.text))
+    ws["n"] = fg.op(slow_len)(ws.w)
+    j = p.run(ws, ws.n).wait()
+    assert j.status == "succeeded", j._error
+    query = (
+        "SELECT sum(worker_s) AS worker, sum(wait_s) AS wait, sum(transfer_s) AS transfer, "
+        "sum(blob_s) AS blob, min(bytes_in) AS bytes_in, min(bytes_out) AS bytes_out "
+        "FROM fg.calls WHERE job = ? AND op = 'slow_len'"
+    )
+    [c] = rows(p, query, [j.id])
+    assert c["worker"] >= 100 * 0.01, "the worker's seconds hold the function's"
+    assert c["wait"] > 0, "chunks queue for the op's one worker process"
+    assert c["blob"] >= 0 and c["bytes_in"] > 0 and c["bytes_out"] > 0
+    assert c["transfer"] > 0 if p._cluster else c["transfer"] == 0, "test mode calls the worker directly"
+    [split_calls] = rows(
+        p, "SELECT count(worker_s) AS timed FROM fg.calls WHERE job = ? AND op = 'split'", [j.id]
+    )
+    assert split_calls == {"timed": 0}, "only per-row calls are split"
+    waited = {
+        r["op"]: r
+        for r in rows(p, "SELECT op, starved_s, saturated_s, blocked_s FROM fg.edges WHERE job = ?", [j.id])
+    }
+    assert waited["slow_len"]["saturated_s"] > waited["slow_len"]["starved_s"], "its own worker limits it"
+    assert waited["split"]["blocked_s"] >= 0 and waited["split"]["saturated_s"] == 0
