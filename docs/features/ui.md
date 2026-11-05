@@ -23,7 +23,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - **Boxes and edges** are `fg diagram`'s: a card per table, view and op, and an edge per
   dependency, every long one included. Each column an op writes is a small square card of
   its own (`samples.generated`) between the op and the ops and views that read it, so the
-  drawing shows rows going into a table and out of it.
+  drawing shows rows going into a table and out of it. A column of a `store=False` op (an
+  unnamed output) has a dashed border: its readers compute it in each job, and nothing
+  stores it.
 - **Layout.** ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
@@ -52,7 +54,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   saying on how many machines and processes. The page reads at most 20000 of a job's calls
   for this, so the count reads `≥` past them. Views belong to the job's home
   node (its lease without partitions in `fg.nodes`), else to the only machine the ops ran
-  on. Tables stay outside: they live in the store.
+  on. A column, and a table one op writes (a 1→N output), belongs to that op's machine;
+  other tables stay outside.
   - A machine's label: its host, up or down, CPU, GPU, memory, `--memory` budget and labels
     from `fg.nodes`; in test mode `fg.nodes` is empty and the label says so.
   - A worker's label: its name, status (and `reason`), live processes, CPU, GPU, memory,

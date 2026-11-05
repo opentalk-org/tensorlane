@@ -27,6 +27,11 @@ def gated(x: int, gate: str) -> int:
     return x
 
 
+def halves(x: int):
+    yield {"id": f"{x}a", "v": x}
+    yield {"id": f"{x}b", "v": x}
+
+
 def kilobyte(x: int) -> pathlib.Path:
     """A blob of 1000 bytes of its own."""
     p = pathlib.Path(os.environ.get("TMPDIR", "/tmp")) / f"fg-ui-{os.getpid()}-{x}.bin"
@@ -127,6 +132,21 @@ def test_ui_serves_the_graph_a_job_ran_and_its_counters(p, ui):
     jobs = [j["id"] for j in u.sql("SELECT id FROM fg.jobs ORDER BY submitted")]
     assert jobs == [first.id, rerun.id, edited.id]
     assert u.get("/graph")["boxes"], "the definitions without a job"
+
+
+def test_ui_graph_shows_the_op_writing_a_table_and_unstored_outputs(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    parts = fg.op(halves)(t.x)
+    parts["y"] = fg.op(double)(parts.v)
+    job = p.run(parts, parts.y).wait()
+    assert job.status == "succeeded", job._error
+    g = ui().get("/graph?job=" + job.id)
+    kind = {b["key"]: b["kind"] for b in g["boxes"]}
+    [split] = [b for b in g["boxes"] if b["counters"] == "halves"]
+    [out] = [e["to"] for e in g["edges"] if e["from"] == split["key"]]
+    assert kind[out] == "table"
+    [y] = [b for b in g["boxes"] if b["counters"] == "double"]
+    assert "store=False" in y["notes"]
 
 
 def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):

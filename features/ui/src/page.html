@@ -49,6 +49,7 @@ main.drag { cursor: grabbing; }
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
 .box.column .ctable { color: var(--muted); }
+.box.column.unstored { border-style: dashed; color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
 .box.busy .kind::after { content: " ● running"; color: var(--computed); font-weight: 600; }
@@ -279,7 +280,7 @@ function withColumns(g) {
   const col = {};
   for (const b of g.boxes) {
     const m = b.kind === "op" && b.notes.map((n) => /^→ ([^.\s]+)\.(\S+)$/.exec(n)).find(Boolean);
-    if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key };
+    if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key, stored: !b.notes.includes("store=False") };
   }
   const edges = [], seen = new Set();
   const add = (e) => { const k = e.from + "\u0000" + e.to; if (!seen.has(k)) { seen.add(k); edges.push(e); } };
@@ -335,8 +336,12 @@ async function loadPlacement() {
     const host = (live[0] || hosts[0] || {}).host;
     if (host) next[b.key] = { worker: on[1], host };
   }
-  // A column belongs to the machine of the op writing it.
+  // A column, or a table one op writes (a 1→N output), belongs to the machine of that op.
   for (const b of graph.boxes) if (b.kind === "column" && next[b.writer]) next[b.key] = { worker: null, host: next[b.writer].host };
+  const writers = {};
+  const kinds = Object.fromEntries(graph.boxes.map((b) => [b.key, b.kind]));
+  for (const e of graph.edges) if (kinds[e.to] === "table" && kinds[e.from] === "op") (writers[e.to] = writers[e.to] || []).push(e.from);
+  for (const [t, w] of Object.entries(writers)) if (w.length === 1 && next[w[0]]) next[t] = { worker: null, host: next[w[0]].host };
   // Views run on the job's home node: the node holding its lease without partitions, else
   // the only machine its ops ran on.
   const home = fleet.nodes.find((n) => (n.leases || []).some((l) => l.job === job && l.lo === null));
@@ -525,8 +530,8 @@ function subtitle(b) {
 
 function boxElement(b) {
   if (b.kind === "column") {
-    const d = el("div", "box column");
-    d.title = `${b.table}.${b.column}`;
+    const d = el("div", b.stored ? "box column" : "box column unstored");
+    d.title = b.stored ? `${b.table}.${b.column}` : `${b.table}.${b.column} · not stored: computed for its readers in each job`;
     d.append(el("span", "ctable", b.table + "."), el("span", "ccol", b.column));
     d.addEventListener("click", (ev) => { ev.stopPropagation(); openPanel(b); });
     return d;
