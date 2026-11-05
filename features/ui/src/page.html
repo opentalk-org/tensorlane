@@ -38,15 +38,13 @@ main.drag { cursor: grabbing; }
 #edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 #edges path { fill: none; stroke: var(--line); stroke-width: 1.5; }
 #edges text { fill: var(--muted); font-size: 11px; }
-#edges rect.machine { fill: color-mix(in srgb, var(--muted) 4%, transparent); stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 8 5; }
-#edges rect.worker { fill: none; stroke: var(--accent); stroke-opacity: .6; stroke-width: 1.2; stroke-dasharray: 4 4; }
-#edges text.machine-label { fill: var(--ink); font-size: 12px; }
-#edges text.worker-label { fill: var(--accent); font-size: 11px; }
 .box { position: absolute; width: 220px; background: var(--box); border: 1px solid var(--box-line);
   border-radius: 6px; padding: 8px 10px; cursor: pointer; transition: border-color .3s, box-shadow .3s; }
 .box:hover { box-shadow: 0 2px 10px rgba(0,0,0,.12); }
 .box.op { border-radius: 12px; }
-.box .spread { margin-top: 4px; font-size: 11px; color: var(--accent); border-top: 1px dashed var(--accent); padding-top: 3px; }
+.box .head { display: flex; gap: 6px; align-items: baseline; }
+.box .where { margin-left: auto; font-size: 10px; color: var(--accent); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 120px; }
+.box .where.down { color: var(--failed); }
 .box.column { width: auto; max-width: 220px; padding: 3px 8px; border-radius: 3px; border-style: solid;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
@@ -269,12 +267,13 @@ let history = {};          // op → [{t, done, cached, failed}], the last WINDO
 let unit = 1;              // rows per dot
 let moved = {};            // op → when its counters last changed (ms)
 let placement = {};        // op box key → {host, worker}: the one machine its calls ran on, else its worker's host
-let spread = {};           // op box key → {machines, processes}: an op whose calls ran on several machines
+let spread = {};           // op box key → {machines, processes, atLeast}: an op whose calls ran on several machines
 let fleet = { workers: [], nodes: [] };
 let progress = { status: "", ops: {} };
 let edges = [];            // drawn edges: {path, op, len, spawn, dots:[]}
 let boxEls = {};
 let opEls = {};            // op → [{rate, nums, bar}]
+let whereEls = {};         // op box key → its card's tag of where it runs
 let view = { x: 24, y: 24, k: 1 };
 let running = false;
 
@@ -313,9 +312,9 @@ async function loadPlacement() {
       // At most CALLS_SEEN calls, whatever the job's size: enough to tell where an op runs.
       job ? sql(`SELECT op, worker, count(*) AS n FROM (SELECT op, worker FROM fg.calls WHERE job = ${quote(job)} AND worker <> '' LIMIT ${CALLS_SEEN}) GROUP BY op, worker`) : [],
     ]);
-  } catch (e) { showError(e); return false; }
+  } catch (e) { showError(e); return; }
   drawMachines();
-  if (asked !== job || !graph) return false;
+  if (asked !== job || !graph) return;
   const ran = {};
   const seen = calls.reduce((a, c) => a + c.n, 0);
   for (const c of calls) {
@@ -330,8 +329,7 @@ async function loadPlacement() {
   for (const b of graph.boxes) {
     if (b.kind !== "op" || !b.counters) continue;
     const r = ran[b.counters];
-    // An op on several machines (partition leases, by= buckets, DDP ranks) is drawn outside
-    // them, with their count.
+    // An op on several machines (partition leases, by= buckets, DDP ranks) is tagged with their count.
     if (r && r.hosts.size > 1) { nextSpread[b.key] = { machines: r.hosts.size, processes: r.processes.size, atLeast: seen >= CALLS_SEEN }; continue; }
     if (r) { next[b.key] = { worker: r.best.worker, host: r.best.host }; continue; }
     const on = b.notes.map((n) => / · on (\S+)/.exec(n)).find(Boolean);
@@ -341,22 +339,9 @@ async function loadPlacement() {
     const host = (live[0] || hosts[0] || {}).host;
     if (host) next[b.key] = { worker: on[1], host };
   }
-  // A column, or a table one op writes (a 1→N output), belongs to the machine of that op.
-  for (const b of graph.boxes) if (b.kind === "column" && next[b.writer]) next[b.key] = { worker: null, host: next[b.writer].host };
-  const writers = {};
-  const kinds = Object.fromEntries(graph.boxes.map((b) => [b.key, b.kind]));
-  for (const e of graph.edges) if (kinds[e.to] === "table" && kinds[e.from] === "op") (writers[e.to] = writers[e.to] || []).push(e.from);
-  for (const [t, w] of Object.entries(writers)) if (w.length === 1 && next[w[0]]) next[t] = { worker: null, host: next[w[0]].host };
-  // Views run on the job's home node: the node holding its lease without partitions, else
-  // the only machine its ops ran on.
-  const home = fleet.nodes.find((n) => (n.leases || []).some((l) => l.job === job && l.lo === null));
-  const hosts = new Set(Object.values(next).map((p) => p.host));
-  const viewHost = home ? home.host : hosts.size === 1 ? [...hosts][0] : null;
-  if (viewHost) for (const b of graph.boxes) if (b.counters && b.title.startsWith("view ")) next[b.key] = { worker: null, host: viewHost };
-  const changed = JSON.stringify([next, nextSpread]) !== JSON.stringify([placement, spread]);
   placement = next;
   spread = nextSpread;
-  return changed;
+  drawWhere();
 }
 
 async function loadJobs() {
@@ -375,8 +360,7 @@ async function loadJobs() {
   if (graph === null || ($("follow").checked && newest && newest !== keep)) select(newest);
   else {
     sel.value = keep || "";
-    if (graph && (await loadPlacement())) draw();
-    else if (graph) drawGroups();
+    if (graph) await loadPlacement();
   }
 }
 
@@ -551,9 +535,10 @@ function boxElement(b) {
   if (unstored(b)) d.classList.add("unstored");
   const t = titleParts(b);
   d.title = b.title + (unstored(b) ? " · not stored" : "");
-  d.append(el("div", "kind", t.kind), el("div", "title", t.name), el("div", "sub", subtitle(b)));
-  const sp = spread[b.key];
-  if (sp) d.append(el("div", "spread", `${sp.atLeast ? "≥ " : ""}${sp.machines} machines · ${sp.processes} processes`));
+  const head = el("div", "head");
+  head.append(el("div", "kind", t.kind));
+  if (b.kind === "op") { const w = el("span", "where"); whereEls[b.key] = w; head.append(w); }
+  d.append(head, el("div", "title", t.name), el("div", "sub", subtitle(b)));
   for (const op of opsOf(b)) {
     const o = el("div", "op");
     const rate = el("span", "rate");
@@ -574,12 +559,11 @@ function boxElement(b) {
 // ── layout ──────────────────────────────────────────────────────────────────
 // ELK's layered algorithm (vendor/elkjs) places the cards left to right: Coffman–Graham
 // layers keep sibling ops in one column, Brandes–Köpf places each card balanced among its
-// neighbours, and edges route orthogonally, each into its own point on a card's side. Machines, and
-// workers when a machine has several, are compound nodes around their cards.
+// neighbours, and edges route orthogonally, each into its own point on a card's side. Where an op
+// runs is a tag on its card, not a group around it: groups would pull cards out of their layers.
 const ELK_OPTIONS = {
   "elk.algorithm": "layered",
   "elk.direction": "RIGHT",
-  "elk.hierarchyHandling": "INCLUDE_CHILDREN",
   "elk.edgeRouting": "ORTHOGONAL",
   "elk.layered.layering.strategy": "COFFMAN_GRAHAM",
   "elk.layered.nodePlacement.strategy": "BRANDES_KOEPF",
@@ -591,37 +575,14 @@ const ELK_OPTIONS = {
   "elk.spacing.nodeNode": "18",
   "elk.spacing.componentComponent": "50",
 };
-const LABEL_H = 16;
 const elk = new ELK();
-let groupBoxes = [];       // [{kind, host, worker, x, y, w, h}] as drawn
 let drawSeq = 0;
 
 function elkGraph() {
-  const card = (b) => ({ id: b.key, width: boxEls[b.key].offsetWidth, height: boxEls[b.key].offsetHeight });
-  const pad = (lines) => ({ "elk.padding": `[top=${14 + lines * LABEL_H},left=16,bottom=16,right=16]`, ...ELK_OPTIONS });
-  const roots = [], machines = new Map();
-  for (const b of graph.boxes) {
-    const p = placement[b.key];
-    if (!p) { roots.push(card(b)); continue; }
-    if (!machines.has(p.host)) machines.set(p.host, { cards: [], workers: new Map() });
-    const m = machines.get(p.host);
-    if (!p.worker) { m.cards.push(card(b)); continue; }
-    if (!m.workers.has(p.worker)) m.workers.set(p.worker, []);
-    m.workers.get(p.worker).push(card(b));
-  }
-  for (const [host, m] of machines) {
-    const one = m.workers.size === 1;
-    const children = [...m.cards];
-    for (const [worker, cards] of m.workers) {
-      if (one) children.push(...cards);
-      else children.push({ id: `w\u0000${host}\u0000${worker}`, layoutOptions: pad(1), children: cards });
-    }
-    roots.push({ id: `m\u0000${host}`, layoutOptions: pad(one ? 2 : 1), children });
-  }
   return {
     id: "root",
     layoutOptions: ELK_OPTIONS,
-    children: roots,
+    children: graph.boxes.map((b) => ({ id: b.key, width: boxEls[b.key].offsetWidth, height: boxEls[b.key].offsetHeight })),
     edges: graph.edges.filter((f) => boxEls[f.from] && boxEls[f.to]).map((f, i) => ({ id: "e" + i, sources: [f.from], targets: [f.to], f })),
   };
 }
@@ -643,7 +604,7 @@ async function draw() {
   const seq = ++drawSeq;
   const world = $("world");
   for (const b of Object.values(boxEls)) b.remove();
-  boxEls = {}; opEls = {}; edges = [];
+  boxEls = {}; opEls = {}; whereEls = {}; edges = [];
   const svg = $("edges");
   svg.textContent = "";
   for (const b of graph.boxes) {
@@ -655,28 +616,14 @@ async function draw() {
   let r;
   try { r = await elk.layout(g); } catch (e) { showError(e); return; }
   if (seq !== drawSeq) return;
-  const abs = { root: { x: 0, y: 0 } };
-  groupBoxes = [];
-  const walk = (n, ox, oy) => {
-    const x = ox + n.x, y = oy + n.y;
-    abs[n.id] = { x, y };
-    if (n.children) {
-      const [kind, host, worker] = n.id.split("\u0000");
-      groupBoxes.push({ kind, host, worker, x, y, w: n.width, h: n.height });
-      for (const c of n.children) walk(c, x, y);
-      return;
-    }
-    Object.assign(boxEls[n.id].style, { left: x + "px", top: y + "px" });
-  };
-  for (const c of r.children) walk(c, 0, 0);
+  for (const n of r.children) Object.assign(boxEls[n.id].style, { left: n.x + "px", top: n.y + "px" });
   svg.setAttribute("width", r.width);
   svg.setAttribute("height", r.height);
   const counters = Object.fromEntries(graph.boxes.map((b) => [b.key, b.counters]));
   const byId = Object.fromEntries(g.edges.map((e) => [e.id, e.f]));
   for (const e of r.edges) {
     const f = byId[e.id];
-    const o = abs[e.container || "root"] || abs.root;
-    const d = (e.sections || []).map((s) => rounded([s.startPoint, ...(s.bendPoints || []), s.endPoint].map((p) => ({ x: p.x + o.x, y: p.y + o.y })))).join(" ");
+    const d = (e.sections || []).map((s) => rounded([s.startPoint, ...(s.bendPoints || []), s.endPoint])).join(" ");
     if (!d) continue;
     const path = document.createElementNS(NS, "path");
     path.setAttribute("d", d);
@@ -702,7 +649,7 @@ async function draw() {
   const defs = document.createElementNS(NS, "defs");
   defs.innerHTML = '<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor" style="color:var(--muted)"/></marker>';
   svg.prepend(defs);
-  drawGroups();
+  drawWhere();
   update();
   fit();
 }
@@ -719,54 +666,39 @@ const gb = (m) => (m === null || m === undefined || m === "" ? null : /[a-z]/i.t
 
 function machineLabel(host) {
   const n = fleet.nodes.find((x) => x.host === host);
-  if (!n) return [`machine ${host}`, fleet.nodes.length ? "not in fg.nodes" : "test mode · one process runs every op", null];
+  if (!n) return `machine ${host}: ${fleet.nodes.length ? "not in fg.nodes" : "test mode, one process runs every op"}`;
   const specs = [`${fmt(n.cpu)} CPU`, `${fmt(n.gpu)} GPU`, gb(n.memory), n.budget ? `budget ${gb(n.budget)}` : null, n.labels && Object.keys(n.labels).length ? JSON.stringify(n.labels) : null].filter(Boolean);
-  return [`machine ${host}`, `${n.alive ? "● up" : "○ down"} · ${specs.join(" · ")}`, n.alive ? "--cached" : "--failed"];
+  return `machine ${host}: ${n.alive ? "up" : "down"} · ${specs.join(" · ")}`;
 }
 
+// [text, down] of worker `name` on `host`: its status, processes and resources.
 function workerLabel(host, name) {
   const ps = fleet.workers.filter((w) => w.host === host && w.name === name);
-  if (!ps.length) return [`worker ${name}`, "no process", "--failed"];
+  if (!ps.length) return [`worker ${name}: no process`, true];
   const live = ps.filter((w) => w.alive);
   const w = live[0] || ps[0];
   const status = live.length ? w.status : "exited";
   const specs = [`${live.length}/${ps.length} processes`, `${fmt(w.cpu)} CPU`, `${fmt(w.gpu)} GPU`, gb(w.memory), w.transport, w.env].filter(Boolean);
-  const reason = w.reason ? ` · ${w.reason}` : "";
-  const color = status === "running" ? "--cached" : status === "exited" ? "--failed" : "--muted";
-  return [`worker ${name}`, `● ${status} · ${specs.join(" · ")}${reason}`, color];
+  return [`worker ${name}: ${status} · ${specs.join(" · ")}${w.reason ? ` · ${w.reason}` : ""}`, status === "exited"];
 }
 
-// The dashed outlines and their labels; redrawn when fg.workers and fg.nodes refresh.
-function drawGroups() {
-  const svg = $("edges");
-  svg.querySelectorAll(".group").forEach((e) => e.remove());
-  const layer = document.createElementNS(NS, "g");
-  layer.setAttribute("class", "group");
-  for (const gbx of groupBoxes) {
-    const rect = document.createElementNS(NS, "rect");
-    for (const [k, v] of Object.entries({ x: gbx.x, y: gbx.y, width: gbx.w, height: gbx.h, rx: 10 })) rect.setAttribute(k, v);
-    rect.setAttribute("class", gbx.kind === "m" ? "machine" : "worker");
-    layer.append(rect);
-    const labels = gbx.kind === "m" ? [["machine", ...machineLabel(gbx.host)]] : [["worker", ...workerLabel(gbx.host, gbx.worker)]];
-    if (gbx.kind === "m") {
-      const ws = [...new Set(Object.values(placement).filter((p) => p.host === gbx.host && p.worker).map((p) => p.worker))];
-      if (ws.length === 1) labels.push(["worker", ...workerLabel(gbx.host, ws[0])]);
-    }
-    labels.forEach(([kind, title, detail, color], j) => {
-      const t = document.createElementNS(NS, "text");
-      t.setAttribute("x", gbx.x + 12); t.setAttribute("y", gbx.y + 16 + j * LABEL_H);
-      t.setAttribute("class", kind + "-label");
-      const a = document.createElementNS(NS, "tspan");
-      a.setAttribute("font-weight", "600");
-      a.textContent = title;
-      const b = document.createElementNS(NS, "tspan");
-      b.textContent = "  " + detail;
-      if (color) b.style.fill = `var(${color})`;
-      t.append(a, b);
-      layer.append(t);
-    });
+// Each op card's tag: its worker, with the host when the job's ops ran on several machines,
+// or the machines an op spread over; refreshed with fg.workers and fg.nodes.
+function drawWhere() {
+  const hosts = new Set(Object.values(placement).map((p) => p.host));
+  for (const [key, w] of Object.entries(whereEls)) {
+    const p = placement[key], sp = spread[key];
+    w.classList.remove("down");
+    if (sp) {
+      w.textContent = `${sp.atLeast ? "≥ " : ""}${sp.machines} machines`;
+      w.title = `${sp.atLeast ? "≥ " : ""}${sp.machines} machines · ${sp.processes} processes`;
+    } else if (p) {
+      const [text, down] = workerLabel(p.host, p.worker);
+      w.textContent = hosts.size > 1 ? `${p.worker} @ ${p.host}` : p.worker;
+      w.title = `${text}\n${machineLabel(p.host)}`;
+      w.classList.toggle("down", down);
+    } else { w.textContent = ""; w.title = ""; }
   }
-  svg.prepend(layer);
 }
 
 function fit() {

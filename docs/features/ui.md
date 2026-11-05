@@ -33,9 +33,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
   - Brandes–Köpf placement centres each card among its neighbours;
-  - edges route orthogonally, each entering and leaving a card at its own point;
-  - machines, and workers when a machine has several, are compound nodes around their
-    cards.
+  - edges route orthogonally, each entering and leaving a card at its own point.
 
   The graph fits the window when it loads; `fit` or `f` fits it again.
 - **A card** shows its kind, its name without the hash suffix, and what the op writes
@@ -49,26 +47,24 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   its edges, coloured computed, cached (a hit) or failed, sent out over the next second.
   Above 12 rows/s on the busiest op, one dot stands for several rows; the status line
   says how many.
-- **Machines and workers** are dashed outlines. An op belongs to the worker process its job's
-  calls ran on (`name@host:pid` in `fg.calls`, most calls first); without calls, to its
-  `on <worker>` line and that worker's host in `fg.workers`. An op whose calls ran on
-  several machines (partition leases, `by=` buckets, DDP ranks) stays outside them, its card
-  saying on how many machines and processes. The page reads at most 20000 of a job's calls
-  for this, so the count reads `≥` past them. Views belong to the job's home
-  node (its lease without partitions in `fg.nodes`), else to the only machine the ops ran
-  on. A column, and a table one op writes (a 1→N output), belongs to that op's machine;
-  other tables stay outside.
-  - A machine's label: its host, up or down, CPU, GPU, memory, `--memory` budget and labels
-    from `fg.nodes`; in test mode `fg.nodes` is empty and the label says so.
-  - A worker's label: its name, status (and `reason`), live processes, CPU, GPU, memory,
-    transport and environment from `fg.workers`. A machine with one worker has one
-    outline with both labels.
-  - Labels refresh every 5 s; a change of placement lays the graph out again.
+- **Where an op runs** is a tag on its card: its worker, and `@ host` when the job's ops ran
+  on several machines. A tag is not a group around the cards, so each card keeps its place in
+  the flow.
+  - An op belongs to the worker process its job's calls ran on (`name@host:pid` in
+    `fg.calls`, most calls first); without calls, to its `on <worker>` line and that worker's
+    host in `fg.workers`. The page reads at most 20000 of a job's calls for this.
+  - An op whose calls ran on several machines (partition leases, `by=` buckets, DDP ranks) is
+    tagged with how many machines; its tooltip adds the processes. The count reads `≥` past
+    the 20000 calls.
+  - The tag's tooltip has the worker's status (and `reason`), live processes, CPU, GPU,
+    memory, transport and environment from `fg.workers`, and the machine's from `fg.nodes`;
+    in test mode `fg.nodes` is empty and the tooltip says so. A worker without a live process
+    is tagged in red.
+  - Tags refresh every 5 s.
 - **The machines view** ("machines" in the top bar) lists every machine in `fg.nodes`: up or
   down, CPU, GPU, memory, live and total processes, workers and the leases it holds of the
   job shown; a click lists its processes from `fg.workers` with their status and reason. It
-  refreshes with the outlines, every 5 s. A list keeps 100 machines readable, where outlines
-  hold only the ops that run on one machine.
+  refreshes with the tags, every 5 s.
 - **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
   definitions without counters. "Follow newest job" switches to each new job.
 - **Clicking a card** opens a popup in the middle of the window (Esc or a click outside
