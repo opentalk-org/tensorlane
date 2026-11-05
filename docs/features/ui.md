@@ -73,8 +73,10 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   job.
 - **"All data"** in the picker draws every job's definitions at once, without counters, and
   only what holds data:
-  - one box per output and op: jobs that ran the same op share its box, and an output's
-    earlier ops keep theirs, faded and marked `replaced`, under their full name;
+  - one box per output and op: jobs that ran the same op share its box. An output's
+    earlier ops stack behind its current op's box (`+ 2 older versions`); its popup lists
+    them with their caches' rows. An earlier op whose output's current op holds no data
+    keeps a box of its own, faded and marked `replaced`, under its full name;
   - a table or stored view is drawn when it has rows; an op, when its column or table in
     the latest version, or its cache, has rows;
   - an edge through a hidden box joins the boxes on either side.

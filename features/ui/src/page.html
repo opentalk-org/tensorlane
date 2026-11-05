@@ -54,6 +54,9 @@ main.drag { cursor: grabbing; }
 .box.unstored { border-style: dashed; }
 .box.replaced { opacity: .55; }
 .box.replaced .kind::after { content: " · replaced"; }
+.box.stacked, .box.stacked:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line); }
+.box.stacked.more, .box.stacked.more:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line), 8px 8px 0 -1px var(--box), 8px 8px 0 0 var(--box-line); }
+.box .older { font-size: 11px; color: var(--muted); margin-top: 3px; }
 .box.column.unstored { color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
@@ -310,8 +313,8 @@ const ALL_DATA = "every job's ops, tables and views that hold data; select a job
 const replaced = (b) => b.notes.includes("replaced");
 
 // The boxes of `g` that hold data in `tables` (`/storage`): tables and stored views with rows,
-// ops whose column, table or cache has rows. An edge through hidden boxes joins the boxes
-// on either side.
+// ops whose column, table or cache has rows. A replaced op goes behind the current op of its
+// output (`older`). An edge through hidden boxes joins the boxes on either side.
 function withData(g, tables) {
   const rows = (t) => (tables[t] ? tables[t].rows : 0);
   const has = (b) => {
@@ -323,6 +326,15 @@ function withData(g, tables) {
     return !!out && out[1] !== "value" && rows(out[1]) > 0 && (!out[2] || out[2] in tables[out[1]].columns);
   };
   const keep = new Set(g.boxes.filter(has).map((b) => b.key));
+  const output = (b) => b.key.split("@")[0];
+  const current = {};
+  for (const b of g.boxes) if (b.kind === "op" && !replaced(b) && keep.has(b.key)) current[output(b)] = b;
+  for (const b of g.boxes) {
+    const c = replaced(b) && keep.has(b.key) && current[output(b)];
+    if (!c) continue;
+    (c.older = c.older || []).push({ name: titleParts(b).full, rows: rows("cache:" + b.counters) });
+    keep.delete(b.key);
+  }
   const next = {};
   for (const e of g.edges) (next[e.from] = next[e.from] || []).push(e);
   const edges = [], seen = new Set();
@@ -600,6 +612,13 @@ function boxElement(b) {
   head.append(el("div", "kind", t.kind));
   if (b.kind === "op") { const w = el("span", "where"); whereEls[b.key] = w; head.append(w); }
   d.append(head, el("div", "title", t.name), el("div", "sub", subtitle(b)));
+  if (b.older) {
+    d.classList.add("stacked");
+    d.classList.toggle("more", b.older.length > 1);
+    const o = el("div", "older", `+ ${b.older.length} older version${b.older.length > 1 ? "s" : ""}`);
+    o.title = b.older.map((v) => `${v.name}: ${fmt(v.rows)} cached rows`).join("\n");
+    d.append(o);
+  }
   for (const op of opsOf(b)) {
     const o = el("div", "op");
     const rate = el("span", "rate");
@@ -1070,12 +1089,26 @@ async function fillPanel(b, body, seq) {
     await latest(out, b);
     if (op && job) await errors(out, op);
     if (op && job) await logs(out, op);
+    if (b.older) olderVersions(out, b);
     if (op) await code(out, op);
   } catch (e) { out.append(el("pre", "", String(e.message || e))); }
   if (seq !== panelSeq) return;
   const open = new Set([...body.querySelectorAll("details[open]")].map((d) => d.dataset.k));
   body.replaceChildren(...out.childNodes);
   for (const d of body.querySelectorAll("details")) if (open.has(d.dataset.k)) d.open = true;
+}
+
+// The ops a later job replaced as the writer of this op's output, with their caches' rows.
+function olderVersions(p, b) {
+  const s = section(p, "Older versions", `${b.older.length}`);
+  const t = el("table", "store");
+  t.append(headRow(["op", "cached rows#"]));
+  for (const v of b.older) {
+    const r = el("tr");
+    r.append(el("td", "name", v.name), el("td", "num", fmt(v.rows)));
+    t.append(r);
+  }
+  s.append(t);
 }
 
 // Bytes of what a box is (a table or view) or writes (a column), and of each column of its
