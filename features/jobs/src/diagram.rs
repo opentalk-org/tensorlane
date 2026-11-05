@@ -157,11 +157,38 @@ async fn described(
                     Some(&current),
                 )?);
             }
-            fg_graph::merge(all)
+            let mut d = fg_graph::merge(all);
+            without_dropped(&mut d, catalog).await?;
+            d
         }
     };
     sample(&mut d, sql, rows).await;
     Ok(d)
+}
+
+/// Leave out the tables and views `p.drop` removed, the ops writing them and their edges.
+async fn without_dropped(d: &mut Described, catalog: &Catalog) -> Result<()> {
+    let current = fg_system::definitions(catalog).await?.tables;
+    let dropped: BTreeSet<String> = catalog
+        .drops()
+        .await?
+        .into_keys()
+        .filter(|n| !current.contains_key(n))
+        .collect();
+    if dropped.is_empty() {
+        return Ok(());
+    }
+    let gone = |key: &str| {
+        let output = key.strip_prefix("op:").unwrap_or(key);
+        let output = output.split('@').next().unwrap_or(output);
+        dropped.contains(output.split('.').next().unwrap_or(output))
+    };
+    d.diagram.boxes.retain(|b| !gone(&b.key));
+    d.diagram.edges.retain(|e| !gone(&e.from) && !gone(&e.to));
+    d.samples.retain(|k, _| !gone(k));
+    d.counters.retain(|k, _| !gone(k));
+    d.flows.retain(|f| !gone(&f.downstream));
+    Ok(())
 }
 
 /// Every job's definitions in one graph: an op box per output and op, so ops with the same
@@ -231,6 +258,7 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
         all.push(d);
     }
     let mut d = fg_graph::merge(all);
+    without_dropped(&mut d, catalog).await?;
     for b in &mut d.diagram.boxes {
         let Some((output, op)) = b.key.rsplit_once('@') else {
             continue;

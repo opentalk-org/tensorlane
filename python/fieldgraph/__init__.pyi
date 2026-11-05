@@ -175,6 +175,12 @@ class Project:
     def job(self, id: str) -> "Job":
         """Attach to an existing job."""
 
+    def drop(self, name: str) -> None:
+        """Remove a table or view from the definitions: it leaves fg.tables, its recipes and
+        the ops writing it stop being current, and an empty version becomes its latest, so the
+        name starts clean. Earlier versions stay readable (FOR VERSION AS OF) until retention
+        and `fg gc`. Fails while a current table or view, or a running job, reads it."""
+
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
         Never starts computation; missing values are NULL; blobs come back as hashes."""

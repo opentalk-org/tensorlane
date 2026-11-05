@@ -93,7 +93,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | Object | Names |
 | --- | --- |
 | `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
-| `Project` | `table`, `view`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
+| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
 | `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
 | `Column` / `Value` | field access `.field` |
 | `Op` | call, `name` |
@@ -176,7 +176,9 @@ remain readable. Each named table and view is current as the latest job defining
 it, without the columns `del` removed. A recipe is current when it is its column's latest
 and not a removal. An op is current when it is the latest recorded version of its name and
 that name still writes what it wrote. `fg.tables` lists the current tables; `fg.ops` and
-`fg.recipes` mark rows with `current`.
+`fg.recipes` mark rows with `current`. `p.drop(name)` removes a table or view from them: an empty version
+becomes its latest, so the name starts clean, and its earlier versions stay readable until
+retention. It fails while a current definition or a running job reads the table.
 
 ### 3.2 Arguments
 

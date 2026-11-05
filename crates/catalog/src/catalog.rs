@@ -590,6 +590,30 @@ impl Catalog {
         rows.iter().map(recipe_row).collect()
     }
 
+    /// Record that `p.drop` removed the table or view `name` from the definitions now.
+    pub async fn drop_table(&self, name: &str) -> Result<()> {
+        sqlx::query("INSERT INTO drops (project, name, dropped) VALUES ($1, $2, $3) ON CONFLICT (project, name) DO UPDATE SET dropped = excluded.dropped")
+            .bind(&self.project)
+            .bind(name)
+            .bind(now_micros())
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// When each dropped table or view was last dropped (µs).
+    pub async fn drops(&self) -> Result<std::collections::BTreeMap<String, i64>> {
+        let rows = sqlx::query("SELECT name, dropped FROM drops WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .collect()
+    }
+
     /// Make `version` the column's current recipe; defining an earlier version again (a
     /// switch back) makes it current again.
     pub async fn define_recipe(

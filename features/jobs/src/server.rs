@@ -2838,6 +2838,10 @@ impl Server {
                     .await?;
                 Value::Null
             }
+            "drop_table" => {
+                host.drop_table(arg_str(&args, "name")?).await?;
+                Value::Null
+            }
             "delete_recipe" => {
                 host.delete_recipe(arg_str(&args, "table")?, arg_str(&args, "column")?)
                     .await?;

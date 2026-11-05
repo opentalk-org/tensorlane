@@ -520,6 +520,12 @@ class Project:
         self._runtime.status(id)
         return Job(self, id)
 
+    def drop(self, name: str) -> None:
+        """Remove a table or view from the definitions; see the API stub."""
+        self._runtime.drop_table(name)
+        self._tables.pop(name, None)
+        self._declared.discard(name)
+
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> Result:
         """Read-only query over committed data, streamed back."""
         if params is not None and not isinstance(params, Sequence | Mapping) or isinstance(params, str):

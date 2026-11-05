@@ -171,7 +171,7 @@ pub async fn catalog_table(catalog: &Catalog, tables: &Tables, name: &str) -> Re
         }
         "recipes" => {
             let rs = catalog.all_recipes().await?;
-            let current = crate::definitions::recipes_current(&rs);
+            let current = crate::definitions::recipes_current(&rs, &catalog.drops().await?);
             let schema = Schema::new(vec![
                 Field::new("table_name", DataType::Utf8, false),
                 Field::new("column", DataType::Utf8, false),

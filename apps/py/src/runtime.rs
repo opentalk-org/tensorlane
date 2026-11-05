@@ -535,6 +535,12 @@ impl Runtime {
         )
     }
 
+    /// `p.drop(name)`.
+    fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.drop_table(&name).await })
+    }
+
     /// Remove a column's recipe (`del t["c"]`): its cells read as NULL from now on.
     fn delete_recipe(&self, py: Python<'_>, table: String, column: String) -> PyResult<()> {
         let h = self.host.clone();

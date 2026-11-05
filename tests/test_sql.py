@@ -218,6 +218,34 @@ def test_fg_tables_lists_the_current_tables_with_their_docs_columns_and_ops(p):
     }
 
 
+def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    old = p.table("old", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    old["y"] = fg.op(double)(old.x)
+    v = p.view("v", "SELECT _id, y FROM old")
+    j = p.run(t, old.y, v).wait()
+    assert j.status == "succeeded", j._error
+    with pytest.raises(ValueError, match="v read it"):
+        p.drop("old")
+    p.drop("v")
+    p.drop("old")
+    with pytest.raises(KeyError, match="no table or view"):
+        p.drop("old")
+    assert [r["name"] for r in rows(p, "SELECT name FROM fg.tables")] == ["t"]
+    drawn = json.loads(fg_cli(p, "diagram", "--json").stdout)
+    assert [b["key"] for b in drawn["boxes"]] == ["t"], "dropped tables leave fg diagram"
+    assert rows(p, "SELECT current FROM fg.recipes WHERE table_name = 'old'") == [{"current": False}]
+    assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": False}]
+    assert rows(p, "SELECT count(*) AS n FROM old") == [{"n": 0}]
+    assert rows(p, f"SELECT count(*) AS n FROM old FOR VERSION AS OF '{j.id}'") == [{"n": 2}]
+    again = p.table("old", [{"id": "c", "x": 3}])
+    again["y"] = fg.op(double)(again.x)
+    assert p.run(again.y).wait().status == "succeeded"
+    assert rows(p, "SELECT _id, y FROM old") == [{"_id": "c", "y": 6}]
+    assert sorted(r["name"] for r in rows(p, "SELECT name FROM fg.tables")) == ["old", "t"]
+    assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
+
+
 def test_doc_enters_no_key(p):
     t = p.table("t", [{"id": "a", "x": 1}], doc="first")
     t["y"] = fg.op(double)(t.x)

@@ -461,6 +461,11 @@ impl Client {
         Ok(())
     }
 
+    fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
+        self.call(py, "drop_table", json!({"name": name}))?;
+        Ok(())
+    }
+
     fn delete_recipe(&self, py: Python<'_>, table: String, column: String) -> PyResult<()> {
         self.call(
             py,

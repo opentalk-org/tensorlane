@@ -29,6 +29,8 @@ pub struct Defined {
     pub op: Option<OpRef>,
     /// Computed columns and the ops writing them.
     pub columns: BTreeMap<String, OpRef>,
+    /// The tables and views its rows and columns are computed from.
+    pub reads: BTreeSet<String>,
     /// The latest job defining it.
     pub job: String,
     pub defined: i64,
@@ -51,6 +53,23 @@ impl Definitions {
         ops.iter()
             .map(|o| !self.replaced.contains(&o.name) && latest[o.name.as_str()] == o.op_key)
             .collect()
+    }
+}
+
+/// The tables a node reads.
+fn reads_of(graph: &GraphSpec, node: &str) -> Vec<String> {
+    match graph.node(node).map(|n| &n.kind) {
+        Some(NodeKind::Call {
+            args, row_table, ..
+        }) => args
+            .iter()
+            .filter_map(|a| a.value.table())
+            .chain(row_table.as_deref())
+            .map(str::to_string)
+            .collect(),
+        Some(NodeKind::View { inputs, .. }) => inputs.clone(),
+        Some(NodeKind::Of { table, .. }) => vec![table.clone()],
+        _ => vec![],
     }
 }
 
@@ -80,13 +99,15 @@ fn current_recipes(recipes: &[RecipeRow]) -> BTreeMap<(&str, &str), &RecipeRow> 
     latest
 }
 
-/// Whether each of `recipes` is its column's current recipe.
-pub fn recipes_current(recipes: &[RecipeRow]) -> Vec<bool> {
+/// Whether each of `recipes` is its column's current recipe: not removed, and its table not
+/// dropped since (`drops`: `Catalog::drops`).
+pub fn recipes_current(recipes: &[RecipeRow], drops: &BTreeMap<String, i64>) -> Vec<bool> {
     let current = current_recipes(recipes);
     recipes
         .iter()
         .map(|r| {
             !r.removed()
+                && drops.get(&r.table_name).is_none_or(|d| *d < r.defined)
                 && current
                     .get(&(r.table_name.as_str(), r.column.as_str()))
                     .is_some_and(|c| std::ptr::eq(*c, r))
@@ -101,6 +122,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         .filter(|(_, r)| r.removed())
         .map(|(k, _)| k)
         .collect();
+    let drops = catalog.drops().await?;
     let submitted: BTreeMap<String, i64> = catalog
         .jobs()
         .await?
@@ -130,6 +152,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                 doc: None,
                 op: None,
                 columns: BTreeMap::new(),
+                reads: BTreeSet::new(),
                 job: String::new(),
                 defined: 0,
             });
@@ -139,7 +162,11 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             }
             d.job.clone_from(&job);
             d.defined = submitted.get(&job).copied().unwrap_or_default();
+            if let TableSource::Node { node } = &t.source {
+                d.reads.extend(reads_of(&graph, node));
+            }
             for c in &t.columns {
+                d.reads.extend(reads_of(&graph, &c.node));
                 if let Some(o) = op_of(&graph, &c.node) {
                     writers.insert(o.name.clone());
                     d.columns.insert(c.name.clone(), o);
@@ -147,9 +174,11 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             }
         }
     }
+    tables.retain(|name, d| drops.get(name).is_none_or(|t| *t < d.defined));
     for (name, d) in &mut tables {
         d.columns
             .retain(|c, _| !removed.contains(&(name.as_str(), c.as_str())));
+        d.reads.remove(name);
     }
     let writing: BTreeSet<&String> = tables
         .iter()
@@ -292,6 +321,11 @@ mod tests {
             recipe("b", "v1", 1),
             recipe("b", "deleted-3", 3),
         ];
-        assert_eq!(recipes_current(&rs), [false, true, false, false]);
+        assert_eq!(
+            recipes_current(&rs, &BTreeMap::new()),
+            [false, true, false, false]
+        );
+        let dropped = BTreeMap::from([("t".to_string(), 2)]);
+        assert_eq!(recipes_current(&rs, &dropped), [false, false, false, false]);
     }
 }

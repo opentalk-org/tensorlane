@@ -3,7 +3,7 @@
 //! and `fg server` both serve clients through this type, so the two modes share every
 //! code path except how the plan reaches a node runtime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -12,7 +12,7 @@ use std::time::Duration;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, PartitionRange, Result};
-use fg_protocol::{ControlPlane, JobPlan, RunRequest};
+use fg_protocol::{ControlPlane, GraphSpec, JobPlan, RunRequest};
 use fg_sql::{Params, SqlEngine};
 use fg_store::{Credentials, Store};
 use fg_system::{ErrorEvent, SystemWriter};
@@ -1262,6 +1262,53 @@ impl ProjectHost {
                 None,
             )
             .await
+    }
+
+    /// `p.drop(name)`: the table or view leaves the current definitions and an empty version
+    /// becomes its latest, so its name starts clean and its earlier versions stay readable
+    /// until retention. Refused while a current definition or a running job reads it.
+    pub async fn drop_table(&self, name: &str) -> Result<()> {
+        let defs = fg_system::definitions(&self.catalog).await?;
+        if !defs.tables.contains_key(name) {
+            return Err(Error::NotFound(format!(
+                "p.drop({name:?}): no table or view of that name in the current definitions (fg.tables)"
+            )));
+        }
+        let readers: Vec<&str> = defs
+            .tables
+            .iter()
+            .filter(|(_, d)| d.reads.contains(name))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        if !readers.is_empty() {
+            return Err(Error::Definition(format!(
+                "p.drop({name:?}): {} read it; drop them or define them without it first",
+                readers.join(", ")
+            )));
+        }
+        let running: BTreeSet<String> = self
+            .catalog
+            .jobs()
+            .await?
+            .into_iter()
+            .filter(|j| matches!(j.status.as_str(), "queued" | "running"))
+            .map(|j| j.id)
+            .collect();
+        for (job, graph, _) in self.catalog.job_graphs().await? {
+            let uses = running.contains(&job)
+                && serde_json::from_str::<GraphSpec>(&graph)
+                    .is_ok_and(|g| g.tables.iter().any(|t| t.name == name));
+            if uses {
+                return Err(Error::Definition(format!(
+                    "p.drop({name:?}): job {job} uses it; cancel it or wait for it first"
+                )));
+            }
+        }
+        if let Some(v) = self.tables.delete(name, "true").await? {
+            self.catalog.record_commit(name, v, None, 0, None).await?;
+            self.tables.appended(name);
+        }
+        self.catalog.drop_table(name).await
     }
 
     pub fn table_uri(&self, table: &str) -> String {
