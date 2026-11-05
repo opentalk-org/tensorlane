@@ -38,6 +38,8 @@ pub trait Backend: Send + Sync {
     fn storage(&self) -> BoxFuture<'_, Result<Value>>;
     /// `Tables::sample` of `table`.
     fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>>;
+    /// The bytes of the blob `hash`.
+    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>>;
 }
 
 fn progress_json(status: &str, error: Option<&str>, ops: &BTreeMap<String, Progress>) -> Value {
@@ -105,6 +107,10 @@ impl Backend for Local {
 
     fn sample(&self, table: String, columns: Option<Vec<String>>) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move { self.tables.sample(&table, columns).await })
+    }
+
+    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        Box::pin(async move { self.tables.store().blobs().read(&hash).await })
     }
 }
 
@@ -201,6 +207,20 @@ impl Backend for Cluster {
         Box::pin(async move {
             let args = json!({"table": table, "columns": columns});
             self.data().await?.call("sample", args).await
+        })
+    }
+
+    fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
+        Box::pin(async move {
+            let peer = self.data().await?;
+            let msg = Message::Fetch {
+                seq: peer.seq(),
+                hash,
+                offset: 0,
+                len: None,
+            };
+            let frame = peer.request(Frame::new(msg)).await?;
+            fg_jobs::batch_bytes(frame.body.as_ref())
         })
     }
 }

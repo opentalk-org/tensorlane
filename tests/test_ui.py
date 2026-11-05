@@ -164,6 +164,20 @@ def test_ui_graph_without_a_job_keeps_every_job_and_marks_replaced_ops(p, ui):
     assert "replaced" not in boxes["triple"]["notes"]
 
 
+def test_ui_serves_the_source_of_an_op_from_its_jobs_code_bundle(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(double)(t.x)
+    job = p.run(t.y).wait()
+    assert job.status == "succeeded", job._error
+    u = ui()
+    [o] = u.sql("SELECT reaches, defined_in_job FROM fg.ops WHERE name = 'double'")
+    name = o["reaches"][0].split("=")[0]
+    v = u.get(f"/source?job={o['defined_in_job']}&name={urllib.parse.quote(name)}")
+    assert v["file"].endswith("test_ui.py")
+    assert v["qualname"] == "double"
+    assert "def double(x: int) -> int:" in v["text"]
+
+
 def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
     t["y"] = fg.op(double)(t.x)
@@ -195,6 +209,15 @@ def test_ui_serves_every_table_and_op_cache_the_store_holds(p, ui):
     assert table["on_disk"] > table["bytes"] > 0, "old versions are on disk too"
     assert datasets["cache:double"]["rows"] >= 20
     assert st["blobs"] >= 0 and st["system"] > 0
+
+
+def test_ui_storage_lists_each_system_table_with_its_versions(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    calls = ui().get("/storage")["system_tables"]["fg.calls"]
+    assert calls["rows"] >= 1
+    assert calls["on_disk"] >= calls["bytes"] > 0
 
 
 def test_ui_samples_rows_by_position_evenly_spaced_with_the_last_row_last(p, ui):

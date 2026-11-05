@@ -57,6 +57,7 @@ main.drag { cursor: grabbing; }
 .box.stacked, .box.stacked:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line); }
 .box.stacked.more, .box.stacked.more:hover { box-shadow: 4px 4px 0 -1px var(--box), 4px 4px 0 0 var(--box-line), 8px 8px 0 -1px var(--box), 8px 8px 0 0 var(--box-line); }
 .box .older { font-size: 11px; color: var(--muted); margin-top: 3px; }
+pre.src { max-height: 420px; overflow: auto; font-size: 12px; line-height: 1.45; background: var(--bg); border: 1px solid var(--box-line); border-radius: 6px; padding: 8px 10px; white-space: pre; }
 .box.column.unstored { color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
@@ -1283,9 +1284,47 @@ async function logs(p, op) {
   s.append(el("pre", "logs", lines.reverse().map((l) => `${l.stream === "stderr" ? "!" : " "} ${l.line}`).join("\n")));
 }
 
+// The lines of `text` that define `qualname` (`f`, `make.<locals>.F`), decorators included,
+// dedented; null if it is not there.
+function definition(text, qualname) {
+  const lines = text.split("\n");
+  const indent = (l) => l.length - l.trimStart().length;
+  let lo = 0, hi = lines.length, at = -1;
+  for (const part of qualname.split(".").filter((x) => x && x !== "<locals>")) {
+    const re = new RegExp(`^\\s*(async\\s+def|def|class)\\s+${part.replace(/[^\w]/g, "")}\\b`);
+    at = lines.slice(lo, hi).findIndex((l) => re.test(l));
+    if (at < 0) return null;
+    at += lo;
+    const n = indent(lines[at]);
+    lo = at + 1;
+    hi = lo;
+    while (hi < lines.length && (!lines[hi].trim() || indent(lines[hi]) > n)) hi++;
+  }
+  if (at < 0) return null;
+  const n = indent(lines[at]);
+  while (at > 0 && lines[at - 1].trim().startsWith("@") && indent(lines[at - 1]) === n) at--;
+  while (hi > at && !lines[hi - 1].trim()) hi--;
+  return lines.slice(at, hi).map((l) => l.slice(n)).join("\n");
+}
+
+// The op's function or class as the job that defined it ran it: the file its first `reaches`
+// entry names, from that job's code bundle.
+async function source(p, o) {
+  const reaches = Array.isArray(o.reaches) ? o.reaches : String(o.reaches || "").replace(/^\[|\]$/g, "").split(", ");
+  const name = (reaches[0] || "").split("=")[0];
+  if (!name || !o.defined_in_job) return;
+  let v;
+  try { v = await api(`/source?job=${encodeURIComponent(o.defined_in_job)}&name=${encodeURIComponent(name)}`); } catch { return; }
+  if (!v) return;
+  const text = (v.qualname && definition(v.text, v.qualname)) || v.text;
+  const s = section(p, "Source", `${v.file} · ${o.defined_in_job}`);
+  s.append(el("pre", "src", text));
+}
+
 async function code(p, op) {
-  const [o] = await sql(`SELECT op_key, code_hash, packages, reaches, init, args, doc FROM fg.ops WHERE name = ${quote(op)} ORDER BY defined_in_job DESC LIMIT 1`);
+  const [o] = await sql(`SELECT op_key, code_hash, packages, reaches, init, args, doc, defined_in_job FROM fg.ops WHERE name = ${quote(op)} ORDER BY defined_in_job DESC LIMIT 1`);
   if (!o) return;
+  await source(p, o);
   const s = section(p, "Code", el("code", "", String(o.op_key).slice(0, 12)).textContent);
   if (o.doc) s.append(el("div", "doc", o.doc));
   const d = el("details");
@@ -1498,7 +1537,24 @@ async function loadStorage() {
     nt.append(tr);
   }
   ncard.append(nt);
-  page.replaceChildren(top, tcard, ncard);
+  // System tables: rows, the latest version with the blobs it references, all versions.
+  const scard = el("div", "card sec");
+  const sys = Object.entries(st.system_tables || {});
+  const sh = el("h3", "", "System tables");
+  sh.append(el("span", "hint", `${sys.length}`));
+  scard.append(sh);
+  const stt = el("table", "store");
+  stt.append(headRow(["table", "rows#", "size#", "blobs#", "on disk#", "old versions#"]));
+  for (const [name, d] of sys.sort((a, b) => b[1].on_disk - a[1].on_disk)) {
+    const tr = el("tr");
+    // fg.errors keeps each distinct traceback once, in a dataset of its own.
+    tr.append(el("td", "name", name === "fg.tracebacks" ? "fg.errors · tracebacks" : name), el("td", "num", fmt(d.rows)), el("td", "num", approx(d) + bytes(size(d))),
+      el("td", "num muted", blobsOf(d) ? approx(d) + bytes(blobsOf(d)) : "–"), el("td", "num", bytes(d.on_disk)),
+      el("td", "num muted", bytes(Math.max(0, d.on_disk - d.bytes))));
+    stt.append(tr);
+  }
+  scard.append(stt);
+  page.replaceChildren(top, tcard, ncard, scard);
 }
 
 // Header cells; a name ending in "#" is a right-aligned number column.

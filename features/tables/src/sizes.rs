@@ -74,8 +74,9 @@ impl Tables {
     }
 
     /// Everything the project's store holds: `sizes` of every dataset, each with
-    /// `"on_disk"`, the bytes of all its versions, and `"blobs"` and `"system"`, the bytes of
-    /// `blobs.lance` and the system tables. One listing per dataset.
+    /// `"on_disk"`, the bytes of all its versions; `"system_tables"`, the same of each system
+    /// table (`fg.calls`, …); and `"blobs"` and `"system"`, the bytes of `blobs.lance` and of
+    /// the system tables. One listing per dataset.
     pub async fn storage(&self) -> Result<Value> {
         let names = self.datasets().await?;
         let mut v = self.sizes(&names).await?;
@@ -87,6 +88,27 @@ impl Tables {
                 t["on_disk"] = json!(bytes);
             }
         }
+        let system: Vec<String> = self
+            .store()
+            .list_dirs("system")
+            .await?
+            .iter()
+            .filter_map(|d| {
+                d.trim_end_matches('/')
+                    .rsplit('/')
+                    .next()?
+                    .strip_suffix(".lance")
+            })
+            .map(|n| format!("fg.{n}"))
+            .collect();
+        let mut tables = self.sizes(&system).await?["tables"].take();
+        for n in &system {
+            let rel = format!("system/{}.lance", &n[3..]);
+            if let Some(t) = tables.get_mut(n) {
+                t["on_disk"] = json!(self.store().bytes_under(&rel).await?);
+            }
+        }
+        v["system_tables"] = tables;
         v["blobs"] = json!(self.store().bytes_under("blobs.lance").await?);
         v["system"] = json!(self.store().bytes_under("system").await?);
         Ok(v)

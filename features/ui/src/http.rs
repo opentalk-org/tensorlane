@@ -3,6 +3,7 @@
 //! rebinding) and carry the token printed at start: `?t=` for the page, `X-Fg-Token` for
 //! its data requests.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -300,12 +301,83 @@ async fn respond(
             let tables = tables.split(',').filter(|t| !t.is_empty());
             backend.sizes(tables.map(str::to_string).collect()).await
         }
+        ("GET", "/source") => match job {
+            Some(j) => source(backend, &j, req.param("name").unwrap_or("")).await,
+            None => return Response::error("400 Bad Request", "source needs ?job="),
+        },
         _ => return Response::error("404 Not Found", "no such path"),
     };
     match answer {
         Ok(v) => Response::json("200 OK", &v),
         Err(e) => Response::error("500 Internal Server Error", &e.to_string()),
     }
+}
+
+/// `{"file", "qualname", "text"}`: the file of `job`'s code bundle (`fg.jobs.bundle`) that
+/// defines `name` (`module.qualname`, as `fg.ops.reaches` names it), or null.
+async fn source(backend: &dyn Backend, job: &str, name: &str) -> Result<Value> {
+    let batches = backend
+        .sql(
+            format!(
+                "SELECT bundle FROM fg.jobs WHERE id = '{}'",
+                job.replace('\'', "''")
+            ),
+            Value::Null,
+        )
+        .await?;
+    let (rows, _) = to_json(&batches)?;
+    let Some(bundle) = rows[0]["bundle"].as_str().filter(|b| !b.is_empty()) else {
+        return Ok(Value::Null);
+    };
+    let tar = backend.blob(bundle.to_string()).await?;
+    let files = tar_files(&tar);
+    let parts: Vec<&str> = name.split('.').collect();
+    for i in (1..=parts.len()).rev() {
+        let module = parts[..i].join("/");
+        for file in [format!("{module}.py"), format!("{module}/__init__.py")] {
+            // A module imported from a directory under the root (`tests/`) has a shorter name.
+            let found = files.get_key_value(file.as_str()).or_else(|| {
+                files.iter().find(|(p, _)| {
+                    p.strip_suffix(file.as_str())
+                        .is_some_and(|d| d.ends_with('/'))
+                })
+            });
+            if let Some((file, text)) = found {
+                return Ok(json!({
+                    "file": file,
+                    "qualname": parts[i..].join("."),
+                    "text": String::from_utf8_lossy(text),
+                }));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// The regular files of a ustar archive (what `fieldgraph.workers.bundle` writes), by path.
+fn tar_files(tar: &[u8]) -> BTreeMap<String, &[u8]> {
+    let mut out = BTreeMap::new();
+    let mut at = 0;
+    while at + 512 <= tar.len() && tar[at] != 0 {
+        let h = &tar[at..at + 512];
+        let text = |r: std::ops::Range<usize>| {
+            String::from_utf8_lossy(&h[r])
+                .trim_end_matches('\0')
+                .to_string()
+        };
+        let size = usize::from_str_radix(text(124..136).trim(), 8).unwrap_or(0);
+        let (prefix, name) = (text(345..500), text(0..100));
+        let path = match prefix.is_empty() {
+            true => name,
+            false => format!("{prefix}/{name}"),
+        };
+        let body = at + 512;
+        if matches!(h[156], b'0' | 0) && body + size <= tar.len() {
+            out.insert(path, &tar[body..body + size]);
+        }
+        at = body + size.div_ceil(512) * 512;
+    }
+    out
 }
 
 /// `{"query", "params"}` → `{"rows": [...], "truncated"}`, rows as JSON objects.
