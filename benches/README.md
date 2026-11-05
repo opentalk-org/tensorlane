@@ -28,6 +28,7 @@ cargo bench -p fg-benches --bench gc        # FG_BENCH_ROWS=1000000,10000000
 cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
 cargo bench -p fg-benches --bench blobs     # FG_BENCH_PHASES=durable,small,big,read,packs
+cargo bench -p fg-benches --bench system    # FG_BENCH_ROWS=1000000,10000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -1064,6 +1065,51 @@ the last column `index=["key"]` too. Medians of 5 runs of `p.sql(...).to_arrow()
   physical plan holds a `ScalarIndexQuery` on `__fg_zone_x` and `__fg_id_idx`. Comparisons on
   a computed column (`=`, ranges, `BETWEEN`, `IN`) read its index too
   (`filters_on_computed_columns_read_their_indexes_under_the_current_recipe`).
+
+## System tables by job
+
+`benches/benches/system.rs` (debug `dev` build, local store dir): `fg.calls` of 100 jobs
+written through `SystemWriter` in flushes of 100 000 calls. In "jobs in turn" each job's
+calls follow each other; in "interleaved" a continuous job also owns every 10th call from
+the first to the last. Each query reads the middle job, the way `fg ui` reads a box's calls.
+Job ids are 12 hex digits scrambled from the job's number, the same in every run. Medians
+of 5 runs, three builds:
+- before: zone maps only; `_pos` (and `_id` of `fg.logs`) a `row_number()` window over the
+  whole table;
+- offset: `_pos` from Lance's `_rowoffset`, so the job filter reaches the scan;
+- offset + BTREE: also a BTREE on `job` (`fg_system::index_by_job`).
+
+| Query, ms | 1M in turn: before | offset | + BTREE | 1M interleaved: before | offset | + BTREE |
+| --- | --- | --- | --- | --- | --- | --- |
+| `GROUP BY op, worker` (`count(*)`) | 26.8 | 26.5 | 11.3 | 40.5 | 39.6 | 11.2 |
+| 500 newest of an op (`ORDER BY started DESC LIMIT 500`) | 36.9 | 36.2 | 13.5 | 54.8 | 52.8 | 14.0 |
+| `max(_pos)` | 56.0 | 17.0 | 11.7 | 60.8 | 23.5 | 10.8 |
+| `SELECT * … LIMIT 10` | 98.0 | 40.2 | 4.7 | 100.8 | 52.7 | 4.4 |
+| `WHERE op = 'op0'` (half the calls, no index) | 32.0 | 31.0 | 28.8 | 30.7 | 30.2 | 29.1 |
+
+| Query, ms | 10M in turn: before | offset | + BTREE | 10M interleaved: before | offset | + BTREE |
+| --- | --- | --- | --- | --- | --- | --- |
+| `GROUP BY op, worker` (`count(*)`) | 12.5 | 13.1 | 36.5 | 246.3 | 245.9 | 37.3 |
+| 500 newest of an op | 18.3 | 18.9 | 46.6 | 319.5 | 318.8 | 49.4 |
+| `max(_pos)` | 527.5 | 56.9 | 71.4 | 595.8 | 150.1 | 67.7 |
+| `SELECT * … LIMIT 10` | 907.4 | 6.0 | 15.9 | 920.7 | 263.9 | 17.4 |
+| `WHERE op = 'op0'` | 292.1 | 293.6 | 289.7 | 288.0 | 296.5 | 290.1 |
+
+| Flush of 100 000 calls, ms | 1M in turn | 1M interleaved | 10M in turn | 10M interleaved |
+| --- | --- | --- | --- | --- |
+| zone maps: median / p99 | 98.2 / 310.0 | 106.7 / 301.7 | 117.8 / 2133.8 | 117.4 / 2143.2 |
+| + BTREE: median / p99 | 120.7 / 371.1 | 132.4 / 388.2 | 119.5 / 2671.9 | 118.5 / 2675.7 |
+
+- Zone maps prune a job whose calls follow each other. In "interleaved" every zone holds
+  the continuous job's id, so its range covers the middle job's id in about half the zones.
+- With the BTREE the job queries take 4–14 ms at 1M and 16–71 ms at 10M in both histories;
+  with zone maps only, 6–319 ms. At 10M, jobs in turn, the BTREE is 1.3–2.8× slower than
+  the zone maps.
+- The p99 of a flush is the fold of new rows into the indexes; the BTREE adds about 25 %
+  to it.
+- With random job ids (`fg_core::new_job_id`) two runs of the "before" build gave 6.9 and
+  16.8 ms for `GROUP BY op, worker` at 1M in turn: how much a zone map prunes follows the
+  ids' order.
 
 ## Object-store round trips
 

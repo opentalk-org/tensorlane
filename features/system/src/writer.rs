@@ -12,6 +12,15 @@ use fg_tables::Tables;
 /// System tables that only grow: in a continuous job they stream like any live table.
 pub const APPENDED_TABLES: [&str; 3] = ["fg.calls", "fg.errors", "fg.logs"];
 
+/// A BTREE on `job` for each of [`APPENDED_TABLES`]: `fg ui` reads them by job, and a
+/// continuous job's rows fall in every zone of a zone map.
+pub async fn index_by_job(tables: &Tables) -> Result<()> {
+    for table in APPENDED_TABLES {
+        tables.set_index(table, &["job".to_string()], None).await?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct CallEvent {
     pub id: String,

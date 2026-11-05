@@ -148,8 +148,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   table's version changes; on a cluster a node runtime answers it.
 - `/sql` runs a read-only query as `fg sql` does and answers at most 1000 rows. The page
   uses it for the job list and the box details. The calls, errors and logs of an op read
-  `fg.calls`, `fg.errors` and `fg.logs` filtered by job and op: system tables without an
-  index on `job`, so each such query scans those columns of the project's whole history.
+  `fg.calls`, `fg.errors` and `fg.logs` filtered by job and op, through their BTREE on
+  `job` (`docs/design.md` §8, "Indexes").
 - **Estimates.** The page computes rows/s from each op's counters over the last 60 s,
   or since the job started while it is younger. Counters move at commits, often a batch
   at a time, so a shorter window would read 0 between batches. The time shown after the

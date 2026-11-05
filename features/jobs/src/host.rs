@@ -229,6 +229,7 @@ impl ProjectHost {
         let catalog_url = url;
         let tables = Arc::new(Tables::new(store.clone()));
         tables.load_placement(&catalog).await?;
+        fg_system::index_by_job(&tables).await?;
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone(), memory));
         let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
         let host = ProjectHost {
@@ -1333,6 +1334,52 @@ mod tests {
             .downcast_ref::<Int64Array>()
             .unwrap()
             .value(0)
+    }
+
+    #[tokio::test]
+    async fn system_tables_get_a_btree_on_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = ProjectHost::open(
+            "p",
+            dir.path().join("store").to_str().unwrap(),
+            &dir.path().join("cache"),
+            None,
+            None,
+            budget(),
+        )
+        .await
+        .unwrap();
+        let system = SystemWriter::new(host.tables.clone(), None);
+        system.call(fg_system::CallEvent {
+            id: "c".into(),
+            job: "j".into(),
+            op: "o".into(),
+            op_key: "k".into(),
+            call_key: None,
+            partition: 0,
+            worker: "w".into(),
+            attempt: 0,
+            started: 0,
+            finished: None,
+            status: "running".into(),
+            rows_in: 0,
+            rows_out: 0,
+            rows_cached: 0,
+            cursor: None,
+            gpu_seconds: 0.0,
+        });
+        system.flush().await.unwrap();
+        let query = "SELECT op FROM fg.calls WHERE job = 'j'";
+        let df = host
+            .sql
+            .dataframe(query, &Params::None, &fg_sql::Snapshot::default())
+            .await
+            .unwrap();
+        let plan = df.create_physical_plan().await.unwrap();
+        let plan = datafusion::physical_plan::displayable(plan.as_ref())
+            .indent(true)
+            .to_string();
+        assert!(plan.contains("__fg_btree_job"), "{plan}");
     }
 
     /// Retention with no window, over and over, while a job appends (compacting the table

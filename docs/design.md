@@ -1112,6 +1112,8 @@ root, blobs are never duplicated.
   included; lists, structs, binary and file columns get none;
 - a BTREE on `_id`, and one on each column `index=` names (`p.table`, `p.view`), in place
   of its zone map;
+- a BTREE on `job` in `fg.calls`, `fg.errors` and `fg.logs`, which `fg ui` reads by job: a
+  continuous job's rows fall in every zone of a zone map;
 - maintained after commits, over the fragments added since, never rebuilt per commit;
   `fg gc` removes replaced index files with the versions that used them.
 
@@ -1122,7 +1124,7 @@ key). Both are speed options: `index=` enters no key, and changing it builds or 
 BTREE and changes no result. A view with `index=` stores its rows rather than references.
 A comparison of a computed column with literals reads its index too, with the check of the
 cell's current recipe (section 3.3) beside it. Numbers are in `benches/README.md`
-("Zone maps and `index=`").
+("Zone maps and `index=`", "System tables by job").
 
 **Reading contract.** Stored results are readable without Fieldgraph, and the layout is
 frozen and versioned like the API:

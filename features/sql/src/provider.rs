@@ -7,10 +7,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::Session;
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::DataFusionError;
 use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties};
 use lance::Dataset;
 use lance::dataset::scanner::MaterializationStyle;
 
@@ -18,8 +19,25 @@ use lance::dataset::scanner::MaterializationStyle;
 pub(crate) struct LanceProvider {
     dataset: Arc<Dataset>,
     schema: arrow::datatypes::SchemaRef,
-    /// The last column is `_rowaddr`, each row's address in this version.
-    addressed: bool,
+    /// A column Lance computes, last in `schema`.
+    extra: Option<Extra>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Extra {
+    /// `_rowaddr`, each row's address in this version.
+    RowAddr,
+    /// `_rowoffset`, each row's index in this version.
+    RowOffset,
+}
+
+impl Extra {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Extra::RowAddr => "_rowaddr",
+            Extra::RowOffset => "_rowoffset",
+        }
+    }
 }
 
 pub(crate) fn lance_provider(ds: Dataset) -> Arc<LanceProvider> {
@@ -27,31 +45,28 @@ pub(crate) fn lance_provider(ds: Dataset) -> Arc<LanceProvider> {
     Arc::new(LanceProvider {
         dataset: Arc::new(ds),
         schema,
-        addressed: false,
+        extra: None,
     })
 }
 
-/// [`lance_provider`] with the row address as a last column, `_rowaddr`.
-pub(crate) fn addressed_provider(ds: Dataset) -> Arc<LanceProvider> {
+/// [`lance_provider`] with `extra` as a last column.
+pub(crate) fn extra_provider(ds: Dataset, extra: Extra) -> Arc<LanceProvider> {
     let mut fields: Vec<arrow::datatypes::FieldRef> = arrow::datatypes::Schema::from(ds.schema())
         .fields()
         .iter()
         .cloned()
         .collect();
     fields.push(Arc::new(arrow::datatypes::Field::new(
-        ROWADDR,
+        extra.name(),
         arrow::datatypes::DataType::UInt64,
         true,
     )));
     Arc::new(LanceProvider {
         dataset: Arc::new(ds),
         schema: Arc::new(arrow::datatypes::Schema::new(fields)),
-        addressed: true,
+        extra: Some(extra),
     })
 }
-
-/// The row address column of [`addressed_provider`].
-pub(crate) const ROWADDR: &str = "_rowaddr";
 
 #[async_trait]
 impl TableProvider for LanceProvider {
@@ -71,21 +86,21 @@ impl TableProvider for LanceProvider {
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
         let mut scan = self.dataset.scan();
-        let addr = self.schema.fields().len() - 1;
-        if self.addressed && projection.is_none_or(|p| p.contains(&addr)) {
-            scan.with_row_address();
-        }
-        let projection = match (projection, self.addressed) {
+        let last = self.schema.fields().len() - 1;
+        let projection = match (projection, self.extra) {
             (Some(p), _) => Some(p.clone()),
-            (None, true) => Some((0..addr).collect()),
-            (None, false) => None,
+            (None, Some(_)) => Some((0..=last).collect()),
+            (None, None) => None,
         };
         if let Some(projection) = projection {
             let columns: Vec<&str> = projection
                 .iter()
-                .filter(|i| !self.addressed || **i != addr)
+                .filter(|i| !matches!(self.extra, Some(Extra::RowAddr)) || **i != last)
                 .map(|i| self.schema.field(*i).name().as_str())
                 .collect();
+            if matches!(self.extra, Some(Extra::RowAddr)) && projection.contains(&last) {
+                scan.with_row_address();
+            }
             scan.project(&columns)?;
         }
         if let Some(filter) = filters
@@ -99,7 +114,18 @@ impl TableProvider for LanceProvider {
         }
         scan.limit(limit.map(|l| l as i64), None)?;
         scan.scan_in_order(false);
-        scan.create_plan().await.map_err(DataFusionError::from)
+        let plan = scan.create_plan().await.map_err(DataFusionError::from)?;
+        match self.extra {
+            Some(Extra::RowOffset) => Ok(plan
+                .transform_up(|node| {
+                    Ok(match node.name() == "AddRowOffsetExec" {
+                        true => Transformed::yes(Arc::new(UnknownStatistics::new(node)) as _),
+                        false => Transformed::no(node),
+                    })
+                })?
+                .data),
+            _ => Ok(plan),
+        }
     }
 
     fn supports_filters_pushdown(
@@ -107,6 +133,54 @@ impl TableProvider for LanceProvider {
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
         Ok(vec![TableProviderFilterPushDown::Exact; filters.len()])
+    }
+}
+
+/// Its input without statistics. Lance 13's `AddRowOffsetExec` reports its input's column
+/// statistics, one column short, and DataFusion's planner indexes past them.
+#[derive(Debug)]
+struct UnknownStatistics {
+    input: Arc<dyn ExecutionPlan>,
+}
+
+impl UnknownStatistics {
+    fn new(input: Arc<dyn ExecutionPlan>) -> UnknownStatistics {
+        UnknownStatistics { input }
+    }
+}
+
+impl DisplayAs for UnknownStatistics {
+    fn fmt_as(&self, _: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "UnknownStatistics")
+    }
+}
+
+impl ExecutionPlan for UnknownStatistics {
+    fn name(&self) -> &str {
+        "UnknownStatistics"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(UnknownStatistics::new(children.remove(0))))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> datafusion::common::Result<datafusion::execution::SendableRecordBatchStream> {
+        self.input.execute(partition, context)
     }
 }
 

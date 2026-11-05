@@ -53,7 +53,8 @@ for a job in test mode.
 indexes right after the commit: on a cluster, the coordinator for what commit logs carry,
 and the node runtime that wrote an edit for the edit.
 - `__fg_id_idx` is a BTREE on `_id`, built at 50 000 rows or 8 fragments. `__fg_btree_<c>`
-  is a BTREE on an `index=` column, built at the table's first rows.
+  is a BTREE on a column `Tables::set_index` names (`index=`, and `job` of the system tables
+  in `docs/design.md` §8), built at the table's first rows.
 - Every 8 fragments a BTREE does not cover get a delta segment of their own, so a commit's
   `_id` probe scans a bounded number of files however many commits came before. All
   segments are merged into one once the rows outside the largest reach 50 000 and a

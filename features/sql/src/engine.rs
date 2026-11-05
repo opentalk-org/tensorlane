@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
-use arrow::datatypes::{DataType, Field, Schema};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use datafusion::catalog::MemorySchemaProvider;
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, TableReference};
@@ -30,6 +30,7 @@ use futures::TryStreamExt;
 use futures::future::BoxFuture;
 
 use crate::external::{self, parse_external};
+use crate::provider::Extra;
 use crate::rewrite::{VersionRef, bind_params, rewrite_versions, split_versioned};
 
 #[derive(Clone, Debug, Default)]
@@ -230,7 +231,7 @@ impl SqlEngine {
                             MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
                         ctx.register_table(raw.as_str(), Arc::new(mem))
                             .map_err(derr)?;
-                        with_row_columns(&ctx, sys, &raw, name, 0).await?;
+                        with_row_columns(&ctx, sys, &raw, name).await?;
                         continue;
                     }
                     self.register_system(&ctx, sys, 0).await?;
@@ -287,7 +288,7 @@ impl SqlEngine {
                         &ctx,
                         name,
                         match snapshot.addressed.as_deref() == Some(name.as_str()) {
-                            true => crate::provider::addressed_provider(ds),
+                            true => crate::provider::extra_provider(ds, Extra::RowAddr),
                             false => self.stored(ds).await?,
                         },
                         Some((name, &recipes)),
@@ -385,7 +386,7 @@ impl SqlEngine {
         let filter = filter.map(|f| format!(" WHERE {f}")).unwrap_or_default();
         let sql = format!(
             "SELECT {ROWADDR} FROM {quoted}{filter} ORDER BY {ROWADDR}",
-            ROWADDR = crate::provider::ROWADDR
+            ROWADDR = Extra::RowAddr.name()
         );
         let snapshot = Snapshot {
             versions: HashMap::from([(table.to_string(), version)]),
@@ -424,21 +425,33 @@ impl SqlEngine {
             .map_err(derr)
     }
 
-    /// The rows of a Lance-backed system table from row `from` on.
+    /// The rows of a Lance-backed system table from row `from` on, each with its row number
+    /// in `_rowoffset`.
     async fn system_rows(&self, ds: Dataset, from: u64) -> Result<Arc<dyn TableProvider>> {
         if from == 0 {
-            return Ok(crate::provider::lance_provider(ds));
+            return Ok(crate::provider::extra_provider(ds, Extra::RowOffset));
         }
         let mut sc = ds.scan();
         sc.limit(None, Some(from as i64)).map_err(Error::storage)?;
+        let schema = with_offset(Schema::from(ds.schema()).fields().to_vec());
+        let mut next = from;
         let batches: Vec<RecordBatch> = sc
             .try_into_stream()
             .await
             .map_err(Error::storage)?
+            .map_err(Error::storage)
+            .and_then(|b| {
+                let offsets =
+                    arrow::array::UInt64Array::from_iter_values(next..next + b.num_rows() as u64);
+                next += b.num_rows() as u64;
+                let mut columns = b.columns().to_vec();
+                columns.push(Arc::new(offsets));
+                futures::future::ready(
+                    RecordBatch::try_new(schema.clone(), columns).map_err(Error::storage),
+                )
+            })
             .try_collect()
-            .await
-            .map_err(Error::storage)?;
-        let schema = Arc::new(Schema::from(ds.schema()));
+            .await?;
         Ok(Arc::new(
             MemTable::try_new(schema, vec![batches]).map_err(derr)?,
         ))
@@ -454,7 +467,7 @@ impl SqlEngine {
             let mem = MemTable::try_new(batch.schema(), vec![vec![batch]]).map_err(derr)?;
             ctx.register_table(raw.as_str(), Arc::new(mem))
                 .map_err(derr)?;
-            return with_row_columns(ctx, name, &raw, &full, 0).await;
+            return with_row_columns(ctx, name, &raw, &full).await;
         }
         match name {
             "calls" | "logs" => match self.tables.latest(&full).await? {
@@ -464,7 +477,8 @@ impl SqlEngine {
                 }
                 None => {
                     let empty = empty_system_table(name)?;
-                    let mem = MemTable::try_new(empty.schema(), vec![vec![]]).map_err(derr)?;
+                    let schema = with_offset(empty.schema().fields().to_vec());
+                    let mem = MemTable::try_new(schema, vec![vec![]]).map_err(derr)?;
                     ctx.register_table(raw.as_str(), Arc::new(mem))
                         .map_err(derr)?;
                 }
@@ -506,6 +520,7 @@ impl SqlEngine {
                                 "message",
                                 "traceback",
                                 "time",
+                                Extra::RowOffset.name(),
                             ]
                             .map(|c| col(format!("\"{c}\"")))
                             .to_vec(),
@@ -515,23 +530,22 @@ impl SqlEngine {
                         .map_err(derr)?;
                 }
                 _ => {
-                    let mut fields: Vec<Field> = empty_system_table("errors")?
+                    let mut fields: Vec<FieldRef> = empty_system_table("errors")?
                         .schema()
                         .fields()
                         .iter()
                         .filter(|f| f.name() != "traceback_hash")
-                        .map(|f| f.as_ref().clone())
+                        .cloned()
                         .collect();
-                    fields.insert(7, Field::new("traceback", DataType::Utf8, true));
-                    let mem = MemTable::try_new(Arc::new(Schema::new(fields)), vec![vec![]])
-                        .map_err(derr)?;
+                    fields.insert(7, Arc::new(Field::new("traceback", DataType::Utf8, true)));
+                    let mem = MemTable::try_new(with_offset(fields), vec![vec![]]).map_err(derr)?;
                     ctx.register_table(raw.as_str(), Arc::new(mem))
                         .map_err(derr)?;
                 }
             },
             other => return Err(Error::NotFound(format!("system table fg.{other}"))),
         }
-        with_row_columns(ctx, name, &raw, &full, from).await
+        with_row_columns(ctx, name, &raw, &full).await
     }
 
     /// `FOR VERSION AS OF '<job or call>'`: the dataset, and for a call the number of rows
@@ -655,39 +669,51 @@ pub fn cursor_position(cursor: &str, table: &str) -> Option<ReadPosition> {
     Some(ReadPosition { version, rows })
 }
 
-/// System tables get `_id` and `_pos` like every table (design §1 rule 1).
-/// `_id` and `_pos` of a system table's rows; the first row is row `from`.
-async fn with_row_columns(
-    ctx: &SessionContext,
-    name: &str,
-    raw: &str,
-    full: &str,
-    from: u64,
-) -> Result<()> {
-    let id = match name {
-        "jobs" | "calls" => "id".to_string(),
-        "ops" => "name || ':' || op_key".to_string(),
-        "workers" => "name || ':' || process".to_string(),
-        "projects" => "name".to_string(),
-        "nodes" => "id".to_string(),
-        "recipes" => {
-            "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
-                .to_string()
+/// `fields` and `_rowoffset`, as [`Extra::RowOffset`] adds it.
+fn with_offset(mut fields: Vec<FieldRef>) -> SchemaRef {
+    fields.push(Arc::new(Field::new(
+        Extra::RowOffset.name(),
+        DataType::UInt64,
+        true,
+    )));
+    Arc::new(Schema::new(fields))
+}
+
+/// System tables get `_id` and `_pos` like every table (design §1 rule 1). The Lance-backed
+/// ones (`calls`, `errors`, `logs`) take them from `_rowoffset`, a plain projection that
+/// filters pass on to the scan; a window over the rows would read the whole table.
+async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &str) -> Result<()> {
+    let sql = match name {
+        "calls" | "errors" | "logs" => {
+            let id = match name {
+                "calls" => ", id AS _id",
+                "logs" => ", CAST(_rowoffset + 1 AS VARCHAR) AS _id",
+                _ => "",
+            };
+            format!(
+                "SELECT * EXCLUDE (_rowoffset){id}, \
+                 make_array(arrow_cast(_rowoffset, 'Int64')) AS _pos FROM \"{raw}\""
+            )
         }
-        "errors" => "_id".to_string(),
-        _ => format!("CAST(row_number() OVER () + {from} AS VARCHAR)"),
+        _ => {
+            let id = match name {
+                "jobs" | "nodes" => "id",
+                "ops" => "name || ':' || op_key",
+                "workers" => "name || ':' || process",
+                "projects" => "name",
+                "edges" => "CAST(row_number() OVER () AS VARCHAR)",
+                "recipes" => {
+                    "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
+                }
+                other => return Err(Error::NotFound(format!("system table fg.{other}"))),
+            };
+            format!(
+                "SELECT *, {id} AS _id, \
+                 make_array(arrow_cast(row_number() OVER () - 1, 'Int64')) AS _pos FROM \"{raw}\""
+            )
+        }
     };
-    let id = if name == "errors" {
-        String::new()
-    } else {
-        format!(", {id} AS _id")
-    };
-    let df = ctx
-        .sql(&format!(
-            "SELECT *{id}, make_array(arrow_cast(row_number() OVER () - 1 + {from}, 'Int64')) AS _pos FROM \"{raw}\""
-        ))
-        .await
-        .map_err(derr)?;
+    let df = ctx.sql(&sql).await.map_err(derr)?;
     ctx.register_table(full, df.into_view()).map_err(derr)?;
     Ok(())
 }
@@ -1184,6 +1210,70 @@ mod tests {
             "a later pass read the whole version"
         );
         assert_eq!(cursor_position(c, "other"), None);
+    }
+
+    #[tokio::test]
+    async fn system_positions_keep_filters_on_the_scan() {
+        use arrow::util::display::array_value_to_string;
+        let (_tmp, sql, tables) = setup().await;
+        let n = fg_tables::FRAGMENT_ROWS as i64 + 10;
+        fg_system::index_by_job(&tables).await.unwrap();
+        let writer = fg_system::SystemWriter::new(tables, None);
+        for i in 0..n {
+            writer.log(fg_system::LogEvent {
+                job: if i < n - 5 { "a" } else { "b" }.into(),
+                op: "o".into(),
+                worker: "w".into(),
+                process: "p".into(),
+                time: i,
+                stream: "stdout".into(),
+                line: i.to_string(),
+            });
+        }
+        writer.flush().await.unwrap();
+        let query = "SELECT _id, _pos, line FROM fg.logs WHERE job = 'b'";
+        let p = plan(&sql, query).await;
+        assert!(
+            p.contains("ScalarIndexQuery") && p.contains("__fg_btree_job"),
+            "{p}"
+        );
+        let check = |batches: Vec<RecordBatch>| {
+            let mut seen = 0;
+            for b in batches {
+                let pos = b["_pos"].as_list::<i32>();
+                for r in 0..b.num_rows() {
+                    let text = |c: &str| array_value_to_string(&b[c], r).unwrap();
+                    let line: i64 = text("line").parse().unwrap();
+                    let at = pos.value(r);
+                    assert_eq!(
+                        at.as_primitive::<arrow::datatypes::Int64Type>().values(),
+                        &[line]
+                    );
+                    assert_eq!(text("_id"), (line + 1).to_string());
+                    seen += 1;
+                }
+            }
+            seen
+        };
+        let stream = sql
+            .query(query, &Params::None, &Snapshot::default())
+            .await
+            .unwrap();
+        assert_eq!(check(stream.try_collect().await.unwrap()), 5);
+        assert_eq!(
+            check(sql.system_since("logs", n as u64 - 3).await.unwrap()),
+            3
+        );
+        let stream = sql
+            .query(
+                "SELECT * FROM fg.logs LIMIT 1",
+                &Params::None,
+                &Snapshot::default(),
+            )
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        assert!(batches[0].schema().column_with_name("_rowoffset").is_none());
     }
 
     #[tokio::test]

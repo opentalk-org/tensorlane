@@ -15,4 +15,5 @@ pub use fleet::{
 };
 pub use writer::{
     APPENDED_TABLES, CallEvent, ErrorEvent, LogEvent, SystemSink, SystemWriter, empty_system_table,
+    index_by_job,
 };
