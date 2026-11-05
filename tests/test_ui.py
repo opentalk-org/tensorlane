@@ -149,6 +149,21 @@ def test_ui_graph_shows_the_op_writing_a_table_and_unstored_outputs(p, ui):
     assert "store=False" in y["notes"]
 
 
+def triple(x: int) -> int:
+    return 3 * x
+
+
+def test_ui_graph_without_a_job_keeps_every_job_and_marks_replaced_ops(p, ui):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(double)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    t["y"] = fg.op(triple)(t.x)
+    assert p.run(t.y).wait().status == "succeeded"
+    boxes = {b["counters"]: b for b in ui().get("/graph")["boxes"] if b["kind"] == "op"}
+    assert "replaced" in boxes["double"]["notes"]
+    assert "replaced" not in boxes["triple"]["notes"]
+
+
 def test_ui_serves_the_bytes_on_disk_of_each_table_column_and_blob(p, ui):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
     t["y"] = fg.op(double)(t.x)

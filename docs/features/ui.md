@@ -69,8 +69,17 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   down, CPU, GPU, memory, live and total processes, workers and the leases it holds of the
   job shown; a click lists its processes from `fg.workers` with their status and reason. It
   refreshes with the tags, every 5 s.
-- **A job picker** lists `fg.jobs`, newest first. "Definitions" draws every job's
-  definitions without counters. "Follow newest job" switches to each new job.
+- **A job picker** lists `fg.jobs`, newest first. "Follow newest job" switches to each new
+  job.
+- **"All data"** in the picker draws every job's definitions at once, without counters, and
+  only what holds data:
+  - one box per output and op: jobs that ran the same op share its box, and an output's
+    earlier ops keep theirs, faded and marked `replaced`, under their full name;
+  - a table or stored view is drawn when it has rows; an op, when its column or table in
+    the latest version, or its cache, has rows;
+  - an edge through a hidden box joins the boxes on either side.
+
+  The page reads `/storage` for this, once each time the view opens.
 - **Clicking a card** opens a popup in the middle of the window (Esc or a click outside
   closes it), refreshed every 3 s while the job runs. Its header shows the kind, the status
   in this job (running, done, all cached, failed, not run) and the name. Its sections:
@@ -118,7 +127,8 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 ```
 
 - `/graph` is `fg_jobs::graph`: the boxes, edges and sample rows `fg diagram` draws, with
-  no counters. The page fetches it once per job it shows.
+  no counters; without a job, every job's definitions with an op box per output and op.
+  The page fetches it once per job it shows.
 - `/progress` is the job's status and per-op counters (`rows_in`, `done`, `cached`,
   `failed`), as `job.progress()` reads them. The page polls it every second while the job
   runs.

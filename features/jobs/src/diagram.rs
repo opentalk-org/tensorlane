@@ -54,17 +54,20 @@ pub async fn diagram(
     Ok(fg_graph::render(&d.diagram))
 }
 
-/// What `fg diagram` draws, as JSON for `fg ui`: `boxes` (key, `kind` "table" or "op",
-/// title, notes, columns, rows, the op or view whose counters it shows, and the `part`,
-/// `layer` and `order` of the text layout) and `edges` (from, to, label). It carries no
-/// counters; `fg ui` polls them apart.
+/// What `job` ran, as JSON for `fg ui`: `boxes` (key, `kind` "table" or "op", title, notes,
+/// columns, rows, the op or view whose counters it shows) and `edges` (from, to, label).
+/// Without a job, every job's definitions (`history`). It carries no counters; `fg ui` polls
+/// them apart.
 pub async fn graph(
     catalog: &Catalog,
     sql: &SqlEngine,
     job: Option<&str>,
     rows: usize,
 ) -> Result<serde_json::Value> {
-    let d = described(catalog, sql, job, rows, &Counts::new()).await?;
+    let d = match job {
+        Some(_) => described(catalog, sql, job, rows, &Counts::new()).await?,
+        None => history(catalog, sql, rows).await?,
+    };
     let boxes: Vec<serde_json::Value> = d
         .diagram
         .boxes
@@ -157,6 +160,86 @@ async fn described(
             fg_graph::merge(all)
         }
     };
+    sample(&mut d, sql, rows).await;
+    Ok(d)
+}
+
+/// Every job's definitions in one graph: an op box per output and op, so ops with the same
+/// code share a box and an output's earlier ops keep theirs, noted `replaced` (their caches
+/// may still hold rows). Tables and views take their latest job's definition.
+async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Described> {
+    let graphs = catalog.job_graphs().await?;
+    if graphs.is_empty() {
+        return Err(Error::Definition(
+            "no definitions yet: they reach the catalog when p.run submits them".into(),
+        ));
+    }
+    let mut all = vec![];
+    // Output box key → the op of the latest job writing it.
+    let mut writer: BTreeMap<String, String> = BTreeMap::new();
+    for (_, graph, _) in &graphs {
+        let spec =
+            serde_json::from_str::<GraphSpec>(graph).map_err(|e| Error::Protocol(e.to_string()))?;
+        let mut d = fg_graph::describe(
+            &spec,
+            &set_based,
+            &fg_sql::identifiers,
+            &Counts::new(),
+            None,
+        )?;
+        let renamed: BTreeMap<String, String> = d
+            .diagram
+            .boxes
+            .iter()
+            .filter(|b| b.kind == BoxKind::Op)
+            .filter_map(|b| {
+                let op = d.counters.get(&b.key)?;
+                writer.insert(b.key.clone(), op.clone());
+                Some((b.key.clone(), format!("{}@{op}", b.key)))
+            })
+            .collect();
+        let key = |k: &mut String| {
+            if let Some(n) = renamed.get(k.as_str()) {
+                *k = n.clone();
+            }
+        };
+        for b in &mut d.diagram.boxes {
+            key(&mut b.key);
+        }
+        for e in &mut d.diagram.edges {
+            key(&mut e.from);
+            key(&mut e.to);
+        }
+        for f in &mut d.flows {
+            f.upstream.as_mut().map(key);
+            key(&mut f.downstream);
+        }
+        d.samples = std::mem::take(&mut d.samples)
+            .into_iter()
+            .map(|(mut k, v)| {
+                key(&mut k);
+                (k, v)
+            })
+            .collect();
+        d.counters = std::mem::take(&mut d.counters)
+            .into_iter()
+            .map(|(mut k, v)| {
+                key(&mut k);
+                (k, v)
+            })
+            .collect();
+        all.push(d);
+    }
+    let mut d = fg_graph::merge(all);
+    for b in &mut d.diagram.boxes {
+        let Some((output, op)) = b.key.rsplit_once('@') else {
+            continue;
+        };
+        if b.kind == BoxKind::Op && writer.get(output).is_some_and(|w| w != op) {
+            b.notes.push("replaced".into());
+            d.samples.remove(&b.key);
+        }
+    }
     sample(&mut d, sql, rows).await;
     Ok(d)
 }

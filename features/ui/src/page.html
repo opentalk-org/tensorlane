@@ -52,6 +52,8 @@ main.drag { cursor: grabbing; }
   overflow: hidden; text-overflow: ellipsis; background: var(--bg); }
 .box.column .ctable { color: var(--muted); }
 .box.unstored { border-style: dashed; }
+.box.replaced { opacity: .55; }
+.box.replaced .kind::after { content: " · replaced"; }
 .box.column.unstored { color: var(--muted); }
 #world.live .box.column:not(.sel):not(:hover) { opacity: 1; }
 .box.busy { border-color: var(--computed); border-width: 2px; padding: 7px 9px; animation: pulse 1.6s ease-in-out infinite; }
@@ -286,7 +288,7 @@ let running = false;
 function withColumns(g) {
   const col = {};
   for (const b of g.boxes) {
-    const m = b.kind === "op" && b.notes.map((n) => /^→ ([^.\s]+)\.(\S+)$/.exec(n)).find(Boolean);
+    const m = b.kind === "op" && !replaced(b) && b.notes.map((n) => /^→ ([^.\s]+)\.(\S+)$/.exec(n)).find(Boolean);
     if (m) col[b.key] = { key: `col:${m[1]}.${m[2]}`, kind: "column", title: `table column \`${m[1]}.${m[2]}\``, notes: [], columns: [], rows: [], table: m[1], column: m[2], writer: b.key, stored: !unstored(b) };
   }
   const edges = [], seen = new Set();
@@ -300,6 +302,41 @@ function withColumns(g) {
   const boxes = [];
   for (const b of g.boxes) { boxes.push(b); if (col[b.key]) boxes.push(col[b.key]); }
   return { boxes, edges };
+}
+
+const ALL_DATA = "every job's ops, tables and views that hold data; select a job for counters";
+
+// An op whose output a later job's op writes; its cache may still hold rows.
+const replaced = (b) => b.notes.includes("replaced");
+
+// The boxes of `g` that hold data in `tables` (`/storage`): tables and stored views with rows,
+// ops whose column, table or cache has rows. An edge through hidden boxes joins the boxes
+// on either side.
+function withData(g, tables) {
+  const rows = (t) => (tables[t] ? tables[t].rows : 0);
+  const has = (b) => {
+    if (b.kind === "table") return rows(b.key) > 0;
+    if (b.kind === "column") return rows(b.table) > 0 && b.column in tables[b.table].columns;
+    if (rows("cache:" + b.counters) > 0) return true;
+    if (replaced(b)) return false;
+    const out = b.notes.map((n) => /^→ ([^.\s]+)(?:\.(\S+))?$/.exec(n)).find(Boolean);
+    return !!out && out[1] !== "value" && rows(out[1]) > 0 && (!out[2] || out[2] in tables[out[1]].columns);
+  };
+  const keep = new Set(g.boxes.filter(has).map((b) => b.key));
+  const next = {};
+  for (const e of g.edges) (next[e.from] = next[e.from] || []).push(e);
+  const edges = [], seen = new Set();
+  for (const from of keep) {
+    const stack = [...(next[from] || [])], walked = new Set();
+    while (stack.length) {
+      const e = stack.pop();
+      if (keep.has(e.to)) {
+        const k = from + "\u0000" + e.to;
+        if (!seen.has(k)) { seen.add(k); edges.push({ ...e, from, label: e.from === from ? e.label : [] }); }
+      } else if (!walked.has(e.to)) { walked.add(e.to); stack.push(...(next[e.to] || [])); }
+    }
+  }
+  return { boxes: g.boxes.filter((b) => keep.has(b.key)), edges };
 }
 
 // Which machine and worker each op box runs on: the worker processes (`name@host:pid`) of
@@ -370,7 +407,7 @@ async function loadJobs() {
   const sel = $("job");
   const keep = job;
   sel.textContent = "";
-  sel.append(new Option("Definitions (no job)", ""));
+  sel.append(new Option("All data (every job)", ""));
   for (const j of jobs) {
     const label = `${j.name ? j.name + " · " : ""}${j.id} · ${j.status}`;
     sel.append(new Option(label, j.id));
@@ -393,13 +430,16 @@ async function select(id) {
   progress = { status: "", ops: {} };
   closePanel();
   try {
-    graph = withColumns(await api("/graph" + (job ? "?job=" + encodeURIComponent(job) : "")));
+    if (job) graph = withColumns(await api("/graph?job=" + encodeURIComponent(job)));
+    else {
+      const [g, st] = await Promise.all([api("/graph"), api("/storage")]);
+      graph = withData(withColumns(g), st.tables);
+    }
     showError(null);
   } catch (e) { graph = { boxes: [], flows: [] }; showError(e); }
   await loadPlacement();
   draw();
   if (job) await poll();
-  else $("status").textContent = "definitions of every job; select a job for counters";
 }
 
 $("job").addEventListener("change", (e) => {
@@ -458,8 +498,8 @@ async function poll() {
 
 function update() {
   const st = $("status");
-  st.textContent = "";
-  st.append("job ", el("b", "", progress.status || "?"));
+  st.textContent = job ? "" : ALL_DATA;
+  if (job) st.append("job ", el("b", "", progress.status || "?"));
   let total = 0;
   for (const r of Object.values(rates)) total += r.rDone + r.rCached + r.rFailed;
   if (running) st.append(` · ~${fmt(total)} rows/s over all ops (estimate) · 1 dot = ${fmt(unit)} row${unit > 1 ? "s" : ""}`);
@@ -527,7 +567,7 @@ function titleParts(b) {
   const m = /^(.*?)\s*`([^`]*)`/.exec(b.title);
   const kind = m ? m[1] : b.kind;
   const full = m ? m[2] : b.title;
-  return { kind, full, name: full.replace(/_[0-9a-f]{8,}$/, "") };
+  return { kind, full, name: replaced(b) ? full : full.replace(/_[0-9a-f]{8,}$/, "") };
 }
 
 // What an op box writes (`→ t.c`), else a table's columns.
@@ -553,6 +593,7 @@ function boxElement(b) {
   }
   const d = el("div", b.kind === "op" ? "box op" : "box");
   if (unstored(b)) d.classList.add("unstored");
+  if (replaced(b)) d.classList.add("replaced");
   const t = titleParts(b);
   d.title = b.title + (unstored(b) ? " · not stored" : "");
   const head = el("div", "head");
@@ -1326,7 +1367,7 @@ async function loadStorage() {
   for (const o of ops) opOf[o.op_key] = o.name;
   const defined = {};
   for (const b of defs.boxes) {
-    if (b.kind !== "op") continue;
+    if (b.kind !== "op" || replaced(b)) continue;
     for (const n of b.notes) { const m = /^→ (\S+\.\S+)$/.exec(n); if (m) defined[m[1]] = b.counters; }
   }
   const writerName = {}, everWrote = {}, newest = {};
