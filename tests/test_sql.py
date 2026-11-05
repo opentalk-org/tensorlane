@@ -745,7 +745,6 @@ def test_rows_added_after_a_date(p):
     assert rows(p, "SELECT _id FROM recent") == [{"_id": "new:0"}]
 
 
-@pytest.mark.in_process("collects posted alerts in this process")
 def post_alert(op: str, n: int) -> str:
     return f"{op}: {n} errors"
 

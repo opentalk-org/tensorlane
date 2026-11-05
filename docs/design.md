@@ -171,22 +171,29 @@ lines are its `doc`. A table or view takes `doc=`, since an editable table has n
 describe it; it is in no key, and `fg.tables.doc` shows it, else the docstring of the op
 whose yields are the table's rows.
 
-**Current definitions.** Every job's definitions stay in the catalog, so earlier versions
-remain readable. Each named table and view is current as the latest job defining it left
-it, without the columns `del` removed. A recipe is current when it is its column's latest
-and not a removal. An op is current when it is the latest recorded version of its name and
-that name still writes what it wrote. `fg.tables` lists the current tables; `fg.ops` and
-`fg.recipes` mark rows with `current`. `p.drop(name)` removes a table or view from them: an empty version
-becomes its latest, so the name starts clean, and its earlier versions stay readable until
-retention. It fails while a current definition or a running job reads the table.
+**Current definitions.** The catalog keeps every job's definitions, so earlier versions
+stay readable. The current ones are what the next script builds on:
+- A named table or view is current as the latest job defining it left it, without the
+  columns `del` removed.
+- A recipe is current when it is its column's latest and not a removal.
+- An op is current when it is the latest recorded version of its name, and that name
+  still writes what it wrote.
+- `fg.tables` lists the current tables and views. `fg.ops` and `fg.recipes` mark rows
+  with `current`.
+- `p.table(name)` reopens a table or view the project has as it is defined; columns
+  defined on it join that definition.
+- `p.drop(name)` removes a table or view from the current definitions. An empty version
+  becomes its latest, so the name starts clean; earlier versions stay readable until
+  retention. It fails while a current definition or a running job reads the table.
 
-**Running a stored recipe.** A script lists `p.table("clips").text` without defining
-`text`: the client rebuilds the column's current recipe from the job that defined it, its
-op unpickled from that job's call sites (section 6) and called on the same arguments. The
-op key is the stored one, so rows computed before are cache hits and only new rows run. If
-the op's code or packages changed since, the run fails at definition time and names the
-job; the script then defines the column as it wants it. Recipes reading a `Value` are
-not rebuilt this way.
+**Running a stored recipe.** A script that lists a column it does not define, such as
+`p.run(p.table("clips").text)`, runs the column's current recipe:
+- The client loads the op from the call sites of the job that defined the column
+  (section 6) and calls it on the same arguments.
+- The op key is the stored one, so rows computed before are cache hits; only new rows run.
+- The run fails at definition time, naming the job, when the op's code or packages
+  changed since, when the op takes `init` Values or reads a `Value`, or when the job
+  stored no call sites. The script then defines the column itself.
 
 ### 3.2 Arguments
 
@@ -859,18 +866,19 @@ Messages and semantics are identical on all of them. v1 has three:
 | Same machine | Shared-memory arena of Arrow buffers; queues pass handles. Fallback: Unix socket |
 | Different machines | TCP with TLS and Arrow IPC framing (QUIC and GPU-to-GPU are not implemented) |
 
-**Code moves as a blob.** At every `p.run`, the client packs the project's Python source,
-`pyproject.toml` and `uv.lock` files, uncommitted edits included, into a tar archive with
-fixed metadata: a content-addressed bundle. `fg.jobs.bundle` holds its hash, in test mode
-too, so an unchanged tree adds nothing to the store, and `fg gc` never erases a bundle a
-job names. Workers on other machines fetch it by hash like any blob, so the same code runs
-in every deployment mode. In test mode and on the client's own machine, workers import
-from the working directory. A job's code comes back with
-`tarfile.open(p.get(<fg.jobs.bundle>))`. With the bundle, every `p.run` stores the job's
-call sites (its ops, options and constant arguments) pickled as a blob, and the catalog
-keeps its hash with the job. Workers call the ops they unpickle from it, in test mode too,
-so code that cannot travel to a worker fails in test mode as it would on a cluster. `fg gc`
-never erases it either.
+**Code moves as a blob.** At every `p.run`, the client stores two blobs:
+- The bundle: the project's Python source, `pyproject.toml` and `uv.lock` files,
+  uncommitted edits included, in a tar archive with fixed metadata. `fg.jobs.bundle` holds
+  its hash, so an unchanged tree adds nothing to the store.
+  `tarfile.open(p.get(<fg.jobs.bundle>))` returns a job's code.
+- The call sites: the job's ops, options and constant arguments, pickled. The catalog
+  keeps the hash with the job.
+
+Workers on other machines fetch both by hash like any blob. In test mode and on the
+client's own machine, workers import from the working directory. Every worker, test
+mode's included, calls the ops it unpickles from the call sites, so code that cannot
+travel to a worker fails in test mode as it would on a cluster. `fg gc` never erases a
+blob a job names.
 
 **Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
 its local disk cache, then the peer that announced it, then the object store. A worker on

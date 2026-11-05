@@ -394,7 +394,7 @@ Rust serving the per-row op `double`.
 `tests/` runs every test that takes the `p` fixture twice: in test mode and on a local
 cluster (one `fg server` and one `fg node` for the session; `FG_TEST_MODES=tm` or `lc`
 picks one). Tests marked `in_process` observe the client process itself (counters in its
-memory, its environment, a `threading.Event` the op blocks on); they run in test mode only,
+memory, its environment, its store's files); they run in test mode only,
 and `tests/test_workers.py` checks the same behaviors on a cluster through files the
 workers write.
 

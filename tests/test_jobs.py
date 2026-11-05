@@ -591,7 +591,7 @@ def test_a_job_whose_code_cannot_be_stored_is_not_left_running(tmp_path):
     assert "storing the job's code" in err["message"]
 
 
-@pytest.mark.in_process("blocks the op on a threading.Event of this process")
+@pytest.mark.in_process("breaks the store of a test-mode project")
 def test_a_job_whose_end_cannot_be_recorded_fails_and_wait_says_so(tmp_path):
     store, gate = tmp_path / "store", tmp_path / "gate"
     p = fg.project(f"t{uuid.uuid4().hex[:8]}", store=str(store))
