@@ -63,6 +63,12 @@ listed producer or a listed editable table):
     the rows the op read that wait for or run in a worker. Rows waiting upstream of the
     op's reader are not counted. An op with several input edges shows its counters on each.
     A streaming call reports its counters when it ends.
+  - `starved_s`, `saturated_s` and `blocked_s` are progress counters too (`Progress`, in
+    microseconds), timed around a stage's awaits (`stages::Waited`): a table stage's
+    feeder waiting for its next input message (starved) and for an in-flight slot and a
+    lane (saturated), its drain sending to readers (blocked); a 1→N stage's input and
+    output; a source's and a streaming call's sends. A table stage reports them for each
+    op computing one of its columns.
 - **Positions.** A row-local view inherits the `_pos` of the row it came from (`__fg_pos` is
   carried through the plan). `UNION ALL` and unordered set-based views number rows in
   commit order from the table's position counter. `ORDER BY` numbers rows in order.
