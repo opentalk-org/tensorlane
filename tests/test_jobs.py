@@ -570,6 +570,7 @@ def test_cancel(p, tmp_path):
     src["y"] = fg.op(opened)(src.v, gate=str(gate))
     j = p.run(src, src.y)
     j.cancel()
+    wait_for(lambda: j.status != "running", 30, "the job to end")
     gate.touch()
     assert j.wait(30).status == "cancelled"
 
