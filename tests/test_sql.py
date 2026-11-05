@@ -31,24 +31,21 @@ def test_for_version_as_of_a_job(p):
     assert rows(p, "SELECT _id FROM t FOR VERSION AS OF :j", {"j": j1.id}) == [{"_id": "a"}]
 
 
-@pytest.mark.in_process("blocks the op on a threading.Event of this process")
-def test_version_of_a_running_job_is_an_error(p):
-    import threading
+def held(x: int, gate: str) -> int:
+    """Returns once the file `gate` exists, as a worker in any process sees it."""
+    wait_for(lambda: pathlib.Path(gate).exists(), 60, "the gate file")
+    return x
 
-    gate = threading.Event()
 
-    def held(x: int) -> int:
-        gate.wait(10)
-        return x
-
+def test_version_of_a_running_job_is_an_error(p, tmp_path):
+    gate = tmp_path / "gate"
     t = p.table("t", [{"id": "a", "x": 1}])
-    with pytest.warns(UserWarning, match="cannot be hashed by value"):
-        t["y"] = fg.op(held)(t.x)
+    t["y"] = fg.op(held)(t.x, gate=str(gate))
     j = p.run(t.y)
     with pytest.raises(Exception, match="still running"):
         rows(p, f"SELECT * FROM t FOR VERSION AS OF '{j.id}'")
-    gate.set()
-    j.wait()
+    gate.touch()
+    assert j.wait(60).status == "succeeded", j._error
 
 
 def test_duckdb_reads_a_table_at_a_job_tag(p):
@@ -749,6 +746,10 @@ def test_rows_added_after_a_date(p):
 
 
 @pytest.mark.in_process("collects posted alerts in this process")
+def post_alert(op: str, n: int) -> str:
+    return f"{op}: {n} errors"
+
+
 def test_cost_report_and_alert_views(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
     t["y"] = fg.op(double)(t.x)
@@ -762,17 +763,14 @@ def test_cost_report_and_alert_views(p):
     alerts = p.view(
         "alerts", "SELECT op || ':' || job AS _id, op, count(*) AS n FROM fg.errors GROUP BY op, job"
     )
-    posted: list[str] = []
-    alerts["sent"] = fg.op(lambda op, n: posted.append(f"{op}: {n} errors") or True, name="post_alert")(
-        alerts.op, alerts.n
-    )
+    alerts["sent"] = fg.op(post_alert)(alerts.op, alerts.n)
     k = p.run(cost, alerts, alerts.sent).wait()
     assert k.status == "succeeded", k._error
     assert {r["op"] for r in rows(p, "SELECT op FROM cost WHERE job = ?", [j.id])} >= {
         "double",
         "fail_always",
     }
-    assert posted == ["fail_always: 4 errors"]
+    assert [r["sent"] for r in rows(p, "SELECT sent FROM alerts")] == ["fail_always: 4 errors"]
 
 
 def alert(message: str) -> str:
@@ -1080,10 +1078,14 @@ def test_the_agent_skill_discovers_a_project_and_processes_a_new_file(p, tmp_pat
     assert tarfile.is_tarfile(p.get(bundle["bundle"]))
 
     (tmp_path / "main.mp3").write_text("new file!")
-    again = p.table("clips")
+    q = (
+        fg.project(p.name, cluster=p._cluster)
+        if p._cluster
+        else fg.project(p.name, store=p._runtime.store_uri)
+    )
+    again = q.table("clips")
     again.append([{"id": "main", "audio": tmp_path / "main.mp3"}])
-    again["text"] = fg.op(describe_text)(again.audio)
-    j = p.run(again.text).wait()
+    j = q.run(again.text).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT _id, text FROM clips ORDER BY _pos") == [
         {"_id": "a", "text": "5 chars"},

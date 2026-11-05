@@ -461,6 +461,14 @@ impl Client {
         Ok(())
     }
 
+    fn job_graph(&self, py: Python<'_>, job: String) -> PyResult<String> {
+        de(self.call(py, "job_graph", json!({"job": job}))?)
+    }
+
+    fn job_code(&self, py: Python<'_>, job: String) -> PyResult<Option<String>> {
+        de(self.call(py, "job_code", json!({"job": job}))?)
+    }
+
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         self.call(py, "drop_table", json!({"name": name}))?;
         Ok(())

@@ -535,6 +535,19 @@ impl Runtime {
         )
     }
 
+    /// The definitions job `job` was submitted with (JSON `GraphSpec`).
+    fn job_graph(&self, py: Python<'_>, job: String) -> PyResult<String> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.job_graph(&job).await })
+    }
+
+    /// The code job `job` runs (JSON `CodeRef`): test mode loads its call sites from it, as
+    /// workers do.
+    fn job_code(&self, py: Python<'_>, job: String) -> PyResult<Option<String>> {
+        let h = self.host.clone();
+        block(py, &self.rt, async move { h.job_code(&job).await })
+    }
+
     /// `p.drop(name)`.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let h = self.host.clone();

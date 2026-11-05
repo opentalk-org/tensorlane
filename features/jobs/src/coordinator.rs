@@ -247,6 +247,12 @@ impl Coordinator {
                 &serde_json::to_string(&req.graph).unwrap_or_default(),
             )
             .await?;
+        self.catalog
+            .set_job_code(
+                &job_id,
+                &serde_json::to_string(&req.code).unwrap_or_default(),
+            )
+            .await?;
 
         let current: HashMap<String, String> = self
             .catalog
@@ -618,7 +624,7 @@ impl Coordinator {
             calls: streaming.calls,
             loops: streaming.loops,
             bundle: req.bundle,
-            code: req.code,
+            code: Some(req.code),
             partition: None,
             split: None,
             idle_ms: req.idle_ms,

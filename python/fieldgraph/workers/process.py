@@ -38,6 +38,10 @@ class _NodeServices:
         """Call sites of the job this thread works for."""
         return getattr(self._current, "nodes", {})
 
+    def _sites(self, job: str) -> dict[str, Any]:
+        """Call sites of `job`: this thread's, as `_Code.use(job)` set them."""
+        return self._nodes
+
     def secret(self, name: str) -> str | None:
         return json.loads(self.link.request("secret", json.dumps({"name": name})))
 

@@ -2838,6 +2838,12 @@ impl Server {
                     .await?;
                 Value::Null
             }
+            "job_graph" => json!(host.job_graph(arg_str(&args, "job")?).await?),
+            "job_code" => {
+                let job = arg_str(&args, "job")?;
+                host.own_job(job).await?;
+                json!(host.job_code(job).await?)
+            }
             "drop_table" => {
                 host.drop_table(arg_str(&args, "name")?).await?;
                 Value::Null
@@ -2964,11 +2970,6 @@ impl Server {
         host: &Arc<ProjectHost>,
         req: RunRequest,
     ) -> Result<String> {
-        if req.code.is_none() {
-            return Err(Error::Definition(
-                "a cluster run needs the job's call sites and import paths (`code`)".into(),
-            ));
-        }
         // Workers must fit the cluster before anything is recorded.
         let probe = JobPlan {
             job_id: String::new(),

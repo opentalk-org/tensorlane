@@ -13,12 +13,13 @@ import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
+import cloudpickle
 import pandas
 import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph import streaming as _actors
-from fieldgraph.cache.keys import blake3_hex, git_state
+from fieldgraph.cache.keys import blake3_hex, git_state, reached
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
@@ -170,7 +171,8 @@ class Project:
         self._tables: dict[str, Table] = {}
         self._anonymous: list[Table] = []
         self._declared: set[str] = set()
-        self._nodes: dict[str, CallNode] = {}
+        # Call sites of each job, unpickled from its code (`job_code`), by entry hash.
+        self._entries: dict[str, dict[str, Any]] = {}
         self._workers: dict[str, dict[str, Any]] = {}
         self._bundles = _bundle.Bundles()
         # Store roots named by `store=`, as the runtime keeps them (None: the project's own).
@@ -462,9 +464,6 @@ class Project:
         b = Builder(self)
         target_specs = [b.target(t) for t in targets]
         spec = b.spec()
-        for nid, node in b.node_objs.items():
-            if isinstance(node, CallNode):
-                self._nodes[nid] = node
         for t in b.table_objs.values():
             if t.name and t.name.startswith("_") and t not in self._anonymous:
                 self._anonymous.append(t)
@@ -502,8 +501,7 @@ class Project:
             "client_host": socket.gethostname(),
             "idle_ms": idle_ms,
         }
-        if self._cluster is not None:
-            request["code"] = _bundle.code_ref(self._runtime, b.node_objs, root)
+        request["code"] = _bundle.code_ref(self._runtime, b.node_objs, root)
         return json.dumps(request)
 
     def actor(self, name: str, op: Op, *, idle: str | None = "10m") -> Actor:
@@ -519,6 +517,72 @@ class Project:
         """Attach to an existing job."""
         self._runtime.status(id)
         return Job(self, id)
+
+    def _stored_column(self, table: Table, column: str) -> Column | None:
+        """`table[column]` as its current recipe defines it, rebuilt from the job that defined
+        it: the op unpickled from that job's code, called on the same arguments. None when
+        the column has no current recipe."""
+        found = self.sql(
+            'SELECT job FROM fg.recipes WHERE table_name = ? AND "column" = ? AND current',
+            [table.name, column],
+        ).to_pylist()
+        if not found or found[0]["job"] is None:
+            return None
+        job = found[0]["job"]
+        graph = json.loads(self._runtime.job_graph(job))
+        [spec] = [t for t in graph["tables"] if t["name"] == table.name]
+        [node_id] = [c["node"] for c in spec["columns"] if c["name"] == column]
+        [node] = [n for n in graph["nodes"] if n["id"] == node_id]
+        site = self._sites(job)[node_id]
+        now = reached(site.op._fn, site.op.name)
+        if (now.code_hash, now.packages) != (site.op._code_hash, site.op._packages):
+            raise ValueError(
+                f"{table.name}.{column}: the code of op {site.op.name!r} changed since job {job} "
+                "defined it; declare the column in the script to run the code as it is now"
+            )
+        kwargs = dict(site.consts)
+        for a in node["args"]:
+            if a["arg"] != "const":
+                kwargs[a["param"]] = self._stored_arg(table, a, job)
+        table[column] = site.op(**kwargs)
+        return table[column]
+
+    def _stored_arg(self, table: Table, arg: dict[str, Any], job: str) -> Any:
+        """An argument of a stored call: the committed tables and columns it read."""
+        kind = arg["arg"]
+        if kind in ("column", "rows", "stream"):
+            name = arg["table"]
+            t = (
+                table
+                if name == table.name
+                else self._tables.get(name) or Table(self, name=name, existing=True)
+            )
+            column = arg.get("column")
+            if column is None:
+                return t
+            ref = t[column]
+            for f in arg.get("fields", []):
+                ref = getattr(ref, f)
+            return ref
+        if kind == "secret":
+            return _ops.secret(arg["name"])
+
+        raise ValueError(
+            f"{table.name}: a stored recipe reading a {kind} is not rebuilt; "
+            f"declare it in the script (its code: job {job})"
+        )
+
+    def _sites(self, job: str) -> dict[str, Any]:
+        """The call sites of `job`, from the code its run request stored, as a worker loads them."""
+        code = self._runtime.job_code(job)
+        if code is None:
+            raise KeyError(f"job {job} has no code")
+        entry = json.loads(code)["entry"]
+        sites = self._entries.get(entry)
+        if sites is None:
+            with open(self._runtime.blob_path(entry), "rb") as f:
+                sites = self._entries[entry] = cloudpickle.load(f)
+        return sites
 
     def drop(self, name: str) -> None:
         """Remove a table or view from the definitions; see the API stub."""
@@ -551,7 +615,7 @@ class Project:
             return pathlib.Path(self._runtime.kept_blob_path(ref))
         if isinstance(ref, Value):
             node = ref._node
-            if not isinstance(node, CallNode):
+            if not isinstance(node, CallNode | _bundle._ValueNode):
                 raise TypeError("p.get(Value) takes a call result")
             data = self._runtime.call_result(node.key_base)
             if data is None:

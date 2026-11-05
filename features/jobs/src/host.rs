@@ -1264,6 +1264,23 @@ impl ProjectHost {
             .await
     }
 
+    /// The definitions job `job_id` was submitted with (JSON `GraphSpec`).
+    pub async fn job_graph(&self, job_id: &str) -> Result<String> {
+        self.own_job(job_id).await?;
+        self.catalog
+            .job_graphs()
+            .await?
+            .into_iter()
+            .find(|(j, _, _)| j == job_id)
+            .map(|(_, g, _)| g)
+            .ok_or_else(|| self.not_ours(&format!("job {job_id}")))
+    }
+
+    /// The code job `job_id` runs (JSON `CodeRef`), as its run request carried it.
+    pub async fn job_code(&self, job_id: &str) -> Result<Option<String>> {
+        self.catalog.job_code(job_id).await
+    }
+
     /// `p.drop(name)`: the table or view leaves the current definitions and an empty version
     /// becomes its latest, so its name starts clean and its earlier versions stay readable
     /// until retention. Refused while a current definition or a running job reads it.

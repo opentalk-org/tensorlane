@@ -357,10 +357,11 @@ class InProcessWorker:
 
     # ── helpers ─────────────────────────────────────────────────────────────
 
-    def _node(self, node_id: str) -> CallNode:
-        node = self.project._nodes.get(node_id)
+    def _node(self, job: str, node_id: str) -> CallNode:
+        """The call site `node_id` as job `job`'s pickled code holds it (`fg.jobs` code)."""
+        node = self.project._sites(job).get(node_id)
         if node is None:
-            raise KeyError(f"unknown node {node_id}: was it defined in this process?")
+            raise KeyError(f"unknown node {node_id} in the code of job {job}")
         return node
 
     def _callable(self, node: CallNode) -> Callable[..., Any]:
@@ -448,20 +449,20 @@ class InProcessWorker:
             return self._timed_rows(job, node_id, reader, feed)
         with self.lock:
             slots = self.slots.setdefault(op, _Slots(self.processes(op)))
-        with slots, self._drawing(node_id):
+        with slots, self._drawing(job, node_id):
             return self._timed_rows(job, node_id, reader, feed)
 
     def _timed_rows(self, job: str, node_id: str, reader: pa.RecordBatchReader, feed: Any):
         started = time.perf_counter()
         return (*self._call_rows(job, node_id, reader, feed), time.perf_counter() - started)
 
-    def _drawing(self, node_id: str) -> contextlib.AbstractContextManager[Any]:
-        if self.processes is not None and self._node(node_id).op._draws:
+    def _drawing(self, job: str, node_id: str) -> contextlib.AbstractContextManager[Any]:
+        if self.processes is not None and self._node(job, node_id).op._draws:
             return _DRAWS
         return contextlib.nullcontext()
 
     def _call_rows(self, job: str, node_id: str, reader: pa.RecordBatchReader, feed: Any):
-        node = self._node(node_id)
+        node = self._node(job, node_id)
         batch = reader.read_all().combine_chunks().to_batches()
         rows = batch[0] if batch else None
         n = rows.num_rows if rows is not None else 0
@@ -519,7 +520,7 @@ class InProcessWorker:
 
     def call_costs(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader) -> list[float]:
         """`Batch(cost=fn)`: fn(**row) for every row of the request."""
-        node = self._node(node_id)
+        node = self._node(job, node_id)
         batches = reader.read_all().combine_chunks().to_batches()
         if not batches:
             return []
@@ -611,11 +612,11 @@ class InProcessWorker:
         return codec.encode_records(records, self._put_blob, first, hints)
 
     def call_expand(self, job: str, node_id: str, op: str, reader: pa.RecordBatchReader, feed: Any = None):
-        with self._drawing(node_id):
-            return self._call_expand(node_id, reader, feed)
+        with self._drawing(job, node_id):
+            return self._call_expand(job, node_id, reader, feed)
 
-    def _call_expand(self, node_id: str, reader: pa.RecordBatchReader, feed: Any):
-        node = self._node(node_id)
+    def _call_expand(self, job: str, node_id: str, reader: pa.RecordBatchReader, feed: Any):
+        node = self._node(job, node_id)
         batches = reader.read_all().combine_chunks().to_batches()
         rows = batches[0] if batches else None
         n = rows.num_rows if rows is not None else 0
@@ -646,7 +647,7 @@ class InProcessWorker:
     # ── sources ─────────────────────────────────────────────────────────────
 
     def start_source(self, job: str, node_id: str, op: str, seed_value: int) -> _SourceRun:
-        node = self._node(node_id)
+        node = self._node(job, node_id)
         return _SourceRun(self, node, seed_value)
 
     # ── streaming calls ─────────────────────────────────────────────────────
@@ -668,7 +669,7 @@ class InProcessWorker:
         *,
         seed_value: int,
     ) -> _StreamRun:
-        node = self._node(node_id)
+        node = self._node(job, node_id)
         env = _rank_env(rank, ranks, call_id, group) if ranks > 1 else None
         if node.shape == "actor":
             state = None

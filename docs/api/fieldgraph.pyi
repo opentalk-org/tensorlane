@@ -157,6 +157,8 @@ class Project:
         nodes run inside whoever reads them. Within each node, only rows/calls whose cache
         key is missing compute; streaming calls continue, rewind or start new (docs/design.md 3.5).
         A listed editable table is read live (rows written during the job flow in).
+        A listed column this script did not define runs its current recipe as the job that
+        defined it stored it (its op and arguments); it fails if that op's code changed since.
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these

@@ -93,18 +93,19 @@ SELECT time, line FROM fg.logs WHERE job = '<job>' AND op = '<op>' ORDER BY time
 
 ## 4. Process new data
 
-An op runs where its code is declared. To run one on new data:
+A stored column runs from any script: the client takes its op from the job that defined
+it. To run one on new data:
 
 1. Open the table it reads by name. `p.table("<table>")` reopens a table the project has.
 2. Add rows. `t.append([{"id": "main", "audio": Path("main.mp3")}])` adds a row to an
    editable table; a `pathlib.Path` uploads the file as a blob. The columns must match the
    ones `fg.tables` lists.
-3. Declare the op again from its code: import the function named by `reaches[1]` and write
-   the same line the pipeline writes, e.g. `t["text"] = fg.op(transcribe)(t.audio)`.
-   - Unchanged code gets the same op key, so rows computed before are cache hits.
-   - Only the new rows compute.
-4. Run it and wait: `job = p.run(t.text).wait()`. Check `job.status`.
-5. Read the result: `p.sql("SELECT text FROM clips WHERE _id = 'main'")`.
+3. Run the column and wait: `job = p.run(t.text).wait()`. Check `job.status`.
+   - Rows computed before are cache hits; only the new rows compute.
+   - If the op's code changed since its job, `p.run` says so. Then declare the column as
+     the pipeline does, e.g. `t["text"] = fg.op(transcribe)(t.audio)`, importing the
+     function named by `fg.ops.reaches[1]`.
+4. Read the result: `p.sql("SELECT text FROM clips WHERE _id = 'main'")`.
 
 Another script can follow the same job with `fg wait <job> --timeout 600`. It exits 0 when
 the job succeeded, 1 when it failed or was cancelled, and 2 when it still runs.

@@ -180,6 +180,14 @@ that name still writes what it wrote. `fg.tables` lists the current tables; `fg.
 becomes its latest, so the name starts clean, and its earlier versions stay readable until
 retention. It fails while a current definition or a running job reads the table.
 
+**Running a stored recipe.** A script lists `p.table("clips").text` without defining
+`text`: the client rebuilds the column's current recipe from the job that defined it, its
+op unpickled from that job's call sites (section 6) and called on the same arguments. The
+op key is the stored one, so rows computed before are cache hits and only new rows run. If
+the op's code or packages changed since, the run fails at definition time and names the
+job; the script then defines the column as it wants it. Recipes reading a `Value` are
+not rebuilt this way.
+
 ### 3.2 Arguments
 
 | Argument | Meaning |
@@ -858,7 +866,11 @@ too, so an unchanged tree adds nothing to the store, and `fg gc` never erases a 
 job names. Workers on other machines fetch it by hash like any blob, so the same code runs
 in every deployment mode. In test mode and on the client's own machine, workers import
 from the working directory. A job's code comes back with
-`tarfile.open(p.get(<fg.jobs.bundle>))`.
+`tarfile.open(p.get(<fg.jobs.bundle>))`. With the bundle, every `p.run` stores the job's
+call sites (its ops, options and constant arguments) pickled as a blob, and the catalog
+keeps its hash with the job. Workers call the ops they unpickle from it, in test mode too,
+so code that cannot travel to a worker fails in test mode as it would on a cluster. `fg gc`
+never erases it either.
 
 **Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
 its local disk cache, then the peer that announced it, then the object store. A worker on

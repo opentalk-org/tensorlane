@@ -210,8 +210,10 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
   files into a tar archive with fixed metadata, so the same source gives the same hash
   (design §6; `fg.jobs.bundle`). A `Project` packs and uploads it again only when a
   file's path, size or mtime changes, or when no job names its last upload (a refused
-  `p.run`, an actor; `fg gc` may have erased it). On a cluster the client also pickles the job's call
-  sites (ops and constant arguments). Both are blobs.
+  `p.run`, an actor; `fg gc` may have erased it). The client also pickles the job's call
+  sites (ops and constant arguments). Both are blobs, and the catalog keeps the call
+  sites' hash with the job (`job_code`). Test mode's in-process worker loads its call
+  sites from that blob as a worker process does.
 - `Assign` names both hashes. A worker on the client's host imports from the client's
   directories; elsewhere it unpacks the bundle and imports from it.
 

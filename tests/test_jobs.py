@@ -903,3 +903,40 @@ def test_a_job_commits_its_rows_with_their_cache_entries_and_tags_them_once(monk
     asks = sum(proxy.count(m, tag, since) for m in ("HEAD", "GET"))
     assert asks <= 4, f"{asks} reads of the job's tag"
     proxy.close()
+
+
+SHOUT = """
+def shout(text: str) -> str:
+    return text.upper() + "{bang}"
+"""
+
+
+def fresh(p):
+    """Another `Project` of the same project, as a new script opens it."""
+    if p._cluster is not None:
+        return fg.project(p.name, cluster=p._cluster)
+    return fg.project(p.name, store=p._runtime.store_uri)
+
+
+def test_a_new_script_runs_a_stored_column_without_declaring_it(p, module):
+    m = module(SHOUT.format(bang="!"))
+    t = p.table("t", [{"id": "a", "text": "hi"}])
+    t["loud"] = fg.op(m.shout)(t.text)
+    assert p.run(t.loud).wait().status == "succeeded"
+
+    q = fresh(p)
+    clips = q.table("t")
+    clips.append([{"id": "b", "text": "yo"}])
+    j = q.run(clips.loud).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(q, "SELECT _id, loud FROM t ORDER BY _pos") == [
+        {"_id": "a", "loud": "HI!"},
+        {"_id": "b", "loud": "YO!"},
+    ]
+    assert (progress(j)["shout"]["done"], progress(j)["shout"]["cached"]) == (1, 1)
+
+    module(SHOUT.format(bang="?"))
+    with pytest.raises(ValueError, match="the code of op 'shout' changed since job"):
+        fresh(p).run(fresh(p).table("t").loud)
+    with pytest.raises(ValueError, match="not a computed column"):
+        fresh(p).run(fresh(p).table("t").text)

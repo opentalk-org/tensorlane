@@ -226,6 +226,9 @@ class Builder:
             name = self.add_table(ref)
             return {"target": "table", "table": name}
         if isinstance(ref, Column):
+            if ref._node is None and ref._table.name is not None and not ref._fields:
+                stored = self.project._stored_column(ref._table, ref._name)
+                ref = ref if stored is None else stored
             if ref._node is None:
                 raise ValueError(f"{ref!r} is not a computed column; list its table instead")
             name = self.add_table(ref._table)

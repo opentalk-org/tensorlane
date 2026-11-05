@@ -6,7 +6,8 @@
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
 //! cache entries and blobs nothing kept refers to, in every store root, and the copies a
 //! move to another root left behind. Job, call, error and log records, and the code
-//! bundles of jobs, are never removed; reading a removed version is `VersionGone`.
+//! bundles and pickled call sites of jobs, are never removed; reading a removed version is
+//! `VersionGone`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -518,7 +519,8 @@ async fn version_blobs(latest: &Dataset, refs: &mut KeySet) -> Result<()> {
 }
 
 /// Erase blobs of `store` older than `cutoff` that no version in it refers to (`referenced`),
-/// nor, in the project's store (`catalog`), a call result or a job's code bundle.
+/// nor, in the project's store (`catalog`), a call result, a job's code bundle or its
+/// pickled call sites.
 /// Both the referenced hashes and the erasable ones are external sorted sets (`KeySet`),
 /// so memory stays bounded however many blobs there are; one merge finds the difference.
 async fn prune_blobs(
@@ -546,6 +548,12 @@ async fn prune_blobs(
         }
         for job in catalog.jobs().await? {
             if let Some(k) = job.bundle.as_deref().and_then(Key::from_hex) {
+                referenced.push(k)?;
+            }
+        }
+        for code in catalog.job_codes().await? {
+            let code: serde_json::Value = serde_json::from_str(&code).map_err(Error::protocol)?;
+            if let Some(k) = code["entry"].as_str().and_then(Key::from_hex) {
                 referenced.push(k)?;
             }
         }

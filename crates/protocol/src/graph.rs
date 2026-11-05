@@ -326,9 +326,8 @@ pub struct RunRequest {
     /// The hash of the job's code bundle (`fg.jobs.bundle`): the packed project source.
     pub bundle: String,
     pub client_host: String,
-    /// The code process workers run (cluster mode; test mode runs the client's objects).
-    #[serde(default)]
-    pub code: Option<CodeRef>,
+    /// The code workers run: test mode loads its call sites from it too.
+    pub code: CodeRef,
     /// An actor's job (`p.actor`): it stops after this many ms without a call; `None`
     /// never stops on idle. Placement only.
     #[serde(default)]

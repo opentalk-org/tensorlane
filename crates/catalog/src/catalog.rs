@@ -740,6 +740,38 @@ impl Catalog {
         Ok(())
     }
 
+    /// The code a job's workers run (JSON `CodeRef`): its pickled call sites and import paths.
+    pub async fn set_job_code(&self, id: &str, code: &str) -> Result<()> {
+        sqlx::query("INSERT INTO job_code (project, job, code) VALUES ($1, $2, $3) ON CONFLICT (project, job) DO UPDATE SET code = excluded.code")
+            .bind(&self.project)
+            .bind(id)
+            .bind(code)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Every job's code (JSON `CodeRef`).
+    pub async fn job_codes(&self) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT code FROM job_code WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(|r| r.try_get(0).map_err(err)).collect()
+    }
+
+    pub async fn job_code(&self, id: &str) -> Result<Option<String>> {
+        let row = sqlx::query("SELECT code FROM job_code WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?;
+        row.map(|r| r.try_get(0).map_err(err)).transpose()
+    }
+
     /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg diagram`.
     pub async fn set_job_graph(&self, id: &str, graph: &str) -> Result<()> {
         sqlx::query("INSERT INTO job_graphs (project, job, graph) VALUES ($1, $2, $3) ON CONFLICT (project, job) DO UPDATE SET graph = excluded.graph")
