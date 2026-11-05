@@ -102,7 +102,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in` and `queued`), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**

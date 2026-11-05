@@ -1,6 +1,7 @@
 """Op shapes, classes, batching, async, secrets and @fg.graph (design 3.1, 3.2, 3.6)."""
 
 import asyncio
+import json
 import os
 import pathlib
 import secrets
@@ -802,6 +803,9 @@ def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     assert diagram(p) == out, "the same project gives the same bytes"
     ran = diagram(p, j.id, "--rows", "0")
     assert "done 2 · cached 0" in ran and "one two" not in ran, ran
+    g = json.loads(diagram(p, j.id, "--json"))
+    assert g["status"] == "succeeded" and g["ops"]["words"]["done"] == 2, g
+    assert any(b["counters"] == "words" for b in g["boxes"]), g["boxes"]
     del docs["words"]
     assert "→ docs.words" not in diagram(p), "a removed recipe is no longer drawn"
 

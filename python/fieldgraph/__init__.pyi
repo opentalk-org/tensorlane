@@ -341,6 +341,10 @@ class PermissionDenied(Exception):
 # fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
 #                                         the pipeline as a box diagram (markdown); with JOB,
 #                                         what that job ran, with done/cached counts per op
+# fg diagram ... --json                  the same graph as JSON; with JOB its status, error
+#                                         and per-op counters
+# fg wait JOB [--timeout S]               wait until JOB ends; print its status as JSON;
+#                                         exit 0 succeeded, 1 failed or cancelled, 2 running
 # fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 #                                         the same graph as a page on 127.0.0.1, with live
 #                                         counters, estimated rows/s and cache hits per op

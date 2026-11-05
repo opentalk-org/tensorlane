@@ -90,6 +90,24 @@ enum Command {
         /// First rows of each stored table and computed column shown in its box.
         #[arg(long, default_value_t = 2)]
         rows: usize,
+        /// Print the boxes, edges and sample rows as JSON; with JOB also its `status`,
+        /// `error` and per-op counters (`ops`: rows_in, done, cached, failed).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait until JOB ends, then print `{"job", "status", "error"}` as JSON. Exits 0 when it
+    /// succeeded, 1 when it failed or was cancelled, 2 when it still runs after `--timeout`
+    /// seconds. The store, cluster and project default as for `fg diagram`.
+    Wait {
+        job: String,
+        #[arg(long, conflicts_with = "cluster")]
+        store: Option<String>,
+        #[arg(long)]
+        cluster: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        timeout: Option<f64>,
     },
     /// Serve the graph `fg diagram` draws as a page, with live counters, estimated rows/s
     /// and cache hits per op, and what the store holds. It prints the page's URL with a
@@ -274,34 +292,104 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
     }
 }
 
-/// `fg diagram`: drawn from the local store, or by the cluster's coordinator.
+/// `--cluster`, else `FG_CLUSTER` unless `--store` names a local store.
+fn cluster_of(store: &Option<String>, cluster: Option<String>) -> Option<String> {
+    match store {
+        Some(_) => None,
+        None => cluster.or_else(|| std::env::var("FG_CLUSTER").ok()),
+    }
+}
+
+/// `fg diagram`: drawn from the local store, or by the cluster's coordinator; with `json`,
+/// the graph it draws.
 async fn diagram(
     job: Option<String>,
     store: Option<String>,
     cluster: Option<String>,
     project: Option<String>,
     rows: usize,
+    json: bool,
 ) -> Result<String> {
-    let cluster = match store {
-        Some(_) => None,
-        None => cluster.or_else(|| std::env::var("FG_CLUSTER").ok()),
-    };
-    let Some(address) = cluster else {
+    let Some(address) = cluster_of(&store, cluster) else {
         let (tables, catalog) = local_project(project, store).await?;
         let engine = SqlEngine::new(
             Arc::new(tables),
             catalog.clone(),
             fg_core::Budget::of_machine(),
         );
+        if json {
+            let mut g = fg_jobs::graph(&catalog, &engine, job.as_deref(), rows).await?;
+            if let Some(j) = &job {
+                let row = catalog
+                    .job(j)
+                    .await?
+                    .with_context(|| format!("no job {j} in this project"))?;
+                let ops = catalog
+                    .job_progress(j)
+                    .await?
+                    .unwrap_or_else(|| "{}".into());
+                g["status"] = row.status.into();
+                g["error"] = row.error.into();
+                g["ops"] = serde_json::from_str(&ops)?;
+            }
+            return Ok(serde_json::to_string_pretty(&g)? + "\n");
+        }
         return Ok(fg_jobs::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
     };
-    let v = cluster_client(&address, project)
-        .await?
-        .call("diagram", serde_json::json!({"job": job, "rows": rows}))
-        .await?;
+    let coord = cluster_client(&address, project).await?;
+    let args = serde_json::json!({"job": job, "rows": rows});
+    if json {
+        let mut g = coord.call("graph", args).await?;
+        if let Some(j) = &job {
+            let s = coord.call("status", serde_json::json!({"job": j})).await?;
+            let ops = coord
+                .call("progress", serde_json::json!({"job": j}))
+                .await?;
+            g["status"] = s[0].clone();
+            g["error"] = s[1].clone();
+            g["ops"] = serde_json::from_str(ops.as_str().unwrap_or("{}"))?;
+        }
+        return Ok(serde_json::to_string_pretty(&g)? + "\n");
+    }
+    let v = coord.call("diagram", args).await?;
     v.as_str()
         .map(str::to_string)
         .context("the coordinator sent no diagram")
+}
+
+/// `fg wait`: the job's status and error once it ends or `timeout` passes.
+async fn wait(
+    job: &str,
+    store: Option<String>,
+    cluster: Option<String>,
+    project: Option<String>,
+    timeout: Option<f64>,
+) -> Result<serde_json::Value> {
+    if let Some(address) = cluster_of(&store, cluster) {
+        let coord = cluster_client(&address, project).await?;
+        coord
+            .call("wait", serde_json::json!({"job": job, "timeout": timeout}))
+            .await?;
+        let s = coord
+            .call("status", serde_json::json!({"job": job}))
+            .await?;
+        return Ok(serde_json::json!({"job": job, "status": s[0], "error": s[1]}));
+    }
+    let (_, catalog) = local_project(project, store).await?;
+    let deadline =
+        timeout.map(|t| tokio::time::Instant::now() + std::time::Duration::from_secs_f64(t));
+    loop {
+        let j = catalog
+            .job(job)
+            .await?
+            .with_context(|| format!("no job {job} in this project"))?;
+        if !matches!(j.status.as_str(), "queued" | "running")
+            || deadline.is_some_and(|d| tokio::time::Instant::now() >= d)
+        {
+            return Ok(serde_json::json!({"job": job, "status": j.status, "error": j.error}));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// `fg ui`: the page for a local store, or for the cluster's coordinator.
@@ -312,11 +400,7 @@ async fn ui(
     port: u16,
     listen: std::net::IpAddr,
 ) -> Result<()> {
-    let cluster = match store {
-        Some(_) => None,
-        None => cluster.or_else(|| std::env::var("FG_CLUSTER").ok()),
-    };
-    let backend: Arc<dyn fg_ui::Backend> = match cluster {
+    let backend: Arc<dyn fg_ui::Backend> = match cluster_of(&store, cluster) {
         None => {
             let (tables, catalog) = local_project(project, store).await?;
             let tables = Arc::new(tables);
@@ -578,7 +662,26 @@ async fn run() -> Result<()> {
             cluster,
             project,
             rows,
-        } => print!("{}", diagram(job, store, cluster, project, rows).await?),
+            json,
+        } => print!(
+            "{}",
+            diagram(job, store, cluster, project, rows, json).await?
+        ),
+        Command::Wait {
+            job,
+            store,
+            cluster,
+            project,
+            timeout,
+        } => {
+            let v = wait(&job, store, cluster, project, timeout).await?;
+            println!("{v}");
+            match v["status"].as_str() {
+                Some("succeeded") => {}
+                Some("queued" | "running") => std::process::exit(2),
+                _ => std::process::exit(1),
+            }
+        }
         Command::Gc => {
             let retention = std::env::var("FG_RETENTION").ok();
             let r = match std::env::var("FG_CLUSTER") {

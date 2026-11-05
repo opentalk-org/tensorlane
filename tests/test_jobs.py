@@ -16,7 +16,7 @@ from collections.abc import Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import StoreProxy, progress, rows, wait_for
+from conftest import FG, StoreProxy, progress, rows, wait_for
 
 
 def double(x: int) -> int:
@@ -659,6 +659,28 @@ def test_progress_of_a_running_source(p):
     assert j.wait(0.5).status == "running" and time.monotonic() - start < 1.5
     j.cancel()
     assert j.wait(30).status == "cancelled"
+
+
+def fg_wait(p, job, *args):
+    """`fg wait` for a job of `p`, in its mode: its exit code and JSON line."""
+    where = ["--cluster", p._cluster] if p._cluster else ["--store", p._runtime.store_uri]
+    cmd = [str(FG), "wait", job, *where, "--project", p.name, *args]
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    return out.returncode, json.loads(out.stdout)
+
+
+def test_fg_wait_waits_for_a_job_to_end_and_exits_with_its_outcome(p):
+    j = p.run(p.table("src", fg.op(endless)()), follow=True)
+    code, v = fg_wait(p, j.id, "--timeout", "0.3")
+    assert (code, v["status"]) == (2, "running"), v
+    j.cancel()
+    code, v = fg_wait(p, j.id, "--timeout", "30")
+    assert (code, v["job"], v["status"]) == (1, j.id, "cancelled"), v
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    ok = p.run(t.d)
+    assert fg_wait(p, ok.id)[0] == 0
+    assert ok.wait().status == "succeeded"
 
 
 def slow(x: int) -> int:
