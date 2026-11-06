@@ -51,8 +51,10 @@ class Ui:
             stderr=subprocess.PIPE,
             text=True,
         )
-        ready, _, _ = select.select([self.proc.stdout], [], [], 60)
-        assert ready, "fg ui printed no URL within 60 s"
+        # poll, not select: this process may hold more than 1024 descriptors.
+        poll = select.poll()
+        poll.register(self.proc.stdout, select.POLLIN)
+        assert poll.poll(60_000), "fg ui printed no URL within 60 s"
         self.url = urllib.parse.urlsplit(self.proc.stdout.readline().strip())
         self.port = self.url.port
         self.token = urllib.parse.parse_qs(self.url.query)["t"][0]
