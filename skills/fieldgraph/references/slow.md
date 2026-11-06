@@ -61,8 +61,11 @@ Each rule below cost a benchmark run when it was missed:
 - **On an R2 or S3 store, name the table holding the files with `disk_cache=True`**
   (`p.table("clips", disk_cache=True)`, for appended rows and op outputs alike). Its files
   and blobs stay on the machines that read them: a second pass read 0 bytes from R2,
-  against a full download every pass without it. The setting is kept with the table.
-  Measure network bytes before calling a run warm.
+  against a full download every pass without it. The setting is kept with the table. A
+  view over the table does not inherit it: set it on the view the job reads too.
+- **Count fetches before calling a run warm.** With `FG_LOG=fg_workers=info`, a node logs
+  `blob from the object store` for each blob it fetches. Host network counters include
+  every other process on the machine (105 MB/s on a shared host with no run going).
 - **Compare numbers from the same job.** Time the function inside the op with `print`;
   the lines land in `fg.logs.line`. Then compare them with that job's `fg.calls.worker_s`.
   On a shared host, run the two cases in alternating rounds rather than one after the
