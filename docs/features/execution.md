@@ -99,12 +99,12 @@ machine's memory less headroom.
   - a stored edge writes each new batch (read last) to a temporary Arrow IPC file and never
     blocks its sender; its reader reads spilled batches back in order, the next one ahead
     of time;
-  - a `store=False` edge blocks its sender until the reader frees room;
+  - an unstored edge blocks its sender until the reader frees room;
   - a reorder buffer spills the batches that wait for an earlier one;
   - a live log spills its oldest batches.
 - **No deadlock.** Every edge can always take its floor, so a reader that runs always gets a
-  batch, and only `store=False` edges ever wait. Feedback loops close through live logs
-  and stored tables, never through `store=False` edges only, so no cycle waits on itself.
+  batch, and only unstored edges ever wait. Feedback loops close through live logs
+  and stored tables, never through unstored edges only, so no cycle waits on itself.
 - Commit sinks flush every `commit_interval` (10 s; 0.2 s in test mode), at the end of the
   job, and after the write that takes their buffer to `commit_bytes` (64 MB). A write is
   one batch, so a commit can exceed 64 MB by one batch (design section 7).

@@ -52,14 +52,14 @@ square corners (`┌┐└┘`) for tables, round ones (`╭╮╰╯`) for ops.
 | `editable table` | `p.table` with rows or `None` |
 | `table` | a 1→N op's output, `t.of(T)`, a table the project did not define, a system table |
 | `streaming call` | an N→M or source call's yields |
-| `view` | a view; its markers say `row-local` (it streams) or `set-based` (it waits for complete inputs), and `store=False` when it is computed when read |
+| `view` | a view; its markers say `row-local` (it streams) or `set-based` (it waits for complete inputs), and `not stored` when it is computed when read (`store=False`) |
 | `op` | a call: a computed column, or the call writing a yields table (round corners) |
 | `value` | an N→1 or value call (round corners) |
 | `external parquet`, `external delta`, `external iceberg` | an external snapshot a view reads |
 
 - **Markers** are the second line, when there are any. A view's are `row-local` or
-  `set-based` and `store=False`. An op's are `store=False` (explicit, or the default of
-  an unnamed op), `by=<key>`, `count=<n>` (the worker's processes, or DDP ranks), and
+  `set-based` and `not stored`. An op's are `not stored` (no output of it is named),
+  `by=<key>`, `count=<n>` (the worker's processes, or DDP ranks), and
   `@graph <name>` (`@graph <outer> › <inner>` for nested graphs; a graph defined inside
   a function shows its own name, not `f.<locals>.g`).
 - **Op boxes.** One box per call, even when two calls of the same op write different

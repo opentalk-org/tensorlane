@@ -182,7 +182,6 @@ def plain(x):
         (lambda: fg.op(AsyncCallable, batch=fg.Batch(), name="ab"), "batch="),
         (lambda: fg.op(Callable_, by="k", name="cb"), "by="),
         (lambda: fg.op(Callable_, stream=["rows"], name="cs"), "stream="),
-        (lambda: fg.op(AsyncCallable, store=False, name="as"), "store=False"),
         (lambda: fg.op(AsyncCallable, concurrency=2, name="ac"), "concurrency"),
         (lambda: fg.op(Gen), "walk is a generator"),
         (lambda: fg.op(WithStop), "defines stop"),

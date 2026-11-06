@@ -18,7 +18,7 @@ and writes a table or a column of one. The shape of a Python node comes from its
        │ 1→1 (return): a column                           │ N→M (Iterable in, yield)
        │ docs["words"] = count(docs.text)                 v
        │                                     ┌──────────────────────────┐
-       │                                     │ batches (store=False)    │
+       │                                     │ batches (unstored)       │
        │                                     └────────────┬─────────────┘
        │                                                  │ stream in
        v                                                  v
@@ -188,13 +188,13 @@ stored (named)      producer ──commit──> [ table on disk ] ──read at
                     64 MB per edge, the rest spills to local disk
 
 unnamed or          producer ──[ bounded queue: rows / bytes ]──> reader
-store=False         queue full → producer blocks → the stall moves upstream
+unstored edge       queue full → producer blocks → the stall moves upstream
                     until it reaches a stored step
 ```
 
 | Resource | What bounds it |
 | --- | --- |
-| RAM in the node runtime | Every edge draws on one node budget: a stored edge spills to local disk past it, a `store=False` edge blocks its sender |
+| RAM in the node runtime | Every edge draws on one node budget: a stored edge spills to local disk past it, an unstored edge blocks its sender |
 | RAM in a worker | The next `Batch` comes only after a `Result`, at most `concurrency` in flight |
 | Local disk (blobs waiting to upload) | Bounded upload queue; a slow object store blocks the producer |
 | Disk cache | Committed blobs are evicted (LRU) and can always be fetched again |
@@ -215,7 +215,7 @@ A table declared empty and filled later closes a loop. The whole loop runs as on
                         v
 ┌──────────────────────────────┐   ┌──────────────┐   ┌──────────────┐   ┌──────────────┐
 │ players ×64 (1→N, yield      ├──>│ fetch        ├──>│ advantage    ├──>│ batcher (N→M)│
-│ Episode forever)             │   │ store=False  │   │ gpu, batched │   │ store=False  │
+│ Episode forever)             │   │ unstored     │   │ gpu, batched │   │ unstored     │
 └──────────────────────────────┘   └──────────────┘   └──────────────┘   └──────┬───────┘
         ^                                                                       v
         │                                                               ┌──────────────┐
@@ -362,7 +362,7 @@ from library.types import Checkpoint, Model
 
 p = fg.project("asr")                                                            # [1]
 hf = fg.op(sources.hf_rows)                                                      # [2]
-to_16k = fg.op(audio.normalize, store=False)        # cheap: recomputed, not stored  [3]
+to_16k = fg.op(audio.normalize)                     # unnamed: recomputed, not stored  [3]
 feats = fg.op(asr.features, batch=fg.Batch(max_items=64))                        # [4]
 split = fg.op(training.assign_split)                                             # [5]
 train_asr = fg.op(training.asr, stream=["examples", "validation"],

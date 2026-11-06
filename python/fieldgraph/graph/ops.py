@@ -109,8 +109,6 @@ class Op:
         by: str | None,
         key: str | None,
         stream: Sequence[str],
-        store: bool | str | None,
-        disk_cache: bool,
         concurrency: int,
         retries: int,
         timeout: float | None,
@@ -181,10 +179,6 @@ class Op:
             )
         if concurrency > 1 and not self._is_async:
             raise ValueError(f"op {self.name!r}: concurrency= is for async def functions")
-        if not (store is None or isinstance(store, bool) or (isinstance(store, str) and store)):
-            raise TypeError(f"op {self.name!r}: store= is True, False, None or a store URI")
-        if disk_cache and store is False:
-            raise ValueError(f"op {self.name!r}: disk_cache= keeps stored outputs; store=False stores none")
         self._init = dict(init or {})
         self._init_values = {k: v for k, v in self._init.items() if isinstance(v, Value)}
         for k, v in self._init_values.items():
@@ -194,8 +188,6 @@ class Op:
         self._by = by
         self._key = key
         self._stream = list(stream)
-        self._store = store
-        self._disk_cache = disk_cache
         self._concurrency = concurrency
         self._retries = retries
         self._timeout = timeout
@@ -249,11 +241,9 @@ class Op:
         return args[0] if args else hint
 
     def _stores(self, default: bool) -> bool:
-        """Whether its outputs are stored: `store=` if given, else whether any output is
-        named (an actor's log is), it is a DDP group, it resumes or keeps a disk cache."""
-        if self._store is not None:
-            return self._store is not False
-        return default or self._resume is not None or self._disk_cache
+        """Whether its outputs are stored: when one is named (an actor's log is), it is a DDP
+        group, or it resumes (resuming reads its stored yields)."""
+        return default or self._resume is not None
 
     def _spec(self, store: bool) -> dict[str, Any]:
         return {
@@ -283,7 +273,6 @@ class Op:
                 "by": self._by,
                 "key": self._key,
                 "store": store,
-                "disk_cache": self._disk_cache,
                 "concurrency": self._concurrency,
                 "retries": self._retries,
                 "timeout": self._timeout,
@@ -381,9 +370,6 @@ class Op:
             ).encode()
         )
         node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
-        if isinstance(self._store, str):
-            # The store root must exist (or be creatable) and be writable before any run.
-            (row_table._project if row_table is not None else _project_of(arg_specs))._location(self._store)
         if shape in ("row", "row_stream"):
             col = Column(row_table, f"~{node.id}", node)
             row_table._hidden[node.id] = node
@@ -495,8 +481,6 @@ def op(
     by: str | None = None,
     key: str | None = "id",
     stream: Sequence[str] = (),
-    store: bool | str | None = None,
-    disk_cache: bool = False,
     concurrency: int = 1,
     retries: int = 3,
     timeout: float | None = None,
@@ -511,8 +495,6 @@ def op(
         by=by,
         key=key,
         stream=stream,
-        store=store,
-        disk_cache=disk_cache,
         concurrency=concurrency,
         retries=retries,
         timeout=timeout,

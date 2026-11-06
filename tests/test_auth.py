@@ -429,7 +429,7 @@ def test_host_policies_decide_where_steps_run(cluster, monkeypatch, tmp_path):
     start_policy_nodes(cluster, tmp_path, policy)
     p = client(cluster, monkeypatch, "pp", None)
     train, decode = fg.op(lib.train, name="train"), fg.op(lib.decode)
-    fetch = fg.op(lib.fetch, store=False)
+    fetch = fg.op(lib.fetch)
     t = p.table("rows", [{"id": str(i), "x": i} for i in range(100)])
 
     # The policy host rejects decode: placing it there fails at plan time.
@@ -512,7 +512,7 @@ def test_a_policy_host_rejects_other_versions_of_an_accepted_op(cluster, monkeyp
         p.run(t.tr)
 
     # A store=False step that only the policy host could run, and it rejects: plan error.
-    fetch = fg.op(lib.fetch, store=False)
+    fetch = fg.op(lib.fetch)
     t["f"] = fg.op(lib.decode)(fetch(t.x))
     p.worker("fetchers", ops=[fetch], hosts="trainer")
     with pytest.raises(Exception, match="no host accepts"):

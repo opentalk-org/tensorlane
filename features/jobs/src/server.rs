@@ -2726,8 +2726,12 @@ impl Server {
         let host = self.project(project).await?;
         let v: Value = match method {
             "declare" => json!(
-                host.declare(arg_str(&args, "table")?, args["location"].as_str())
-                    .await?
+                host.declare(
+                    arg_str(&args, "table")?,
+                    args["location"].as_str(),
+                    args["disk_cache"].as_bool()
+                )
+                .await?
             ),
             "set_index" => {
                 let columns: Vec<String> = serde_json::from_value(args["columns"].clone())

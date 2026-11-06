@@ -33,10 +33,10 @@ hf_rows = fg.op(sources.hf_rows)                       # raw HF rows: every colu
 hf_common = fg.op(sources.hf_recording)                # raw row → Recording + extra source data
 hf_emotions = fg.op(sources.hf_emotions, key=None)     # raw row → 0 or 1 labeled example
 wikipedia = fg.op(sources.wikipedia)
-normalize = fg.op(audio.normalize, store=False)        # cheap; runs inside its readers, once per job
-parakeet = fg.op(asr.Transcriber, name="parakeet", batch=by_seconds, store=True,  # unnamed, but slow
+normalize = fg.op(audio.normalize)
+parakeet = fg.op(asr.Transcriber, name="parakeet", batch=by_seconds,
                  init=dict(model=M["parakeet"], language=lang))
-diarize = fg.op(audio.Diarizer, init=dict(model=M["diarizer"]), batch=by_seconds, store=True)
+diarize = fg.op(audio.Diarizer, init=dict(model=M["diarizer"]), batch=by_seconds)
 cut = fg.op(audio.cut)
 asr_1 = fg.op(asr.Transcriber, name="asr_1", init=dict(model=M["asr_a"], language=lang), batch=by_seconds)
 asr_2 = fg.op(asr.Transcriber, name="asr_2", init=dict(model=M["asr_b"], language=lang), batch=by_seconds)
@@ -63,7 +63,7 @@ train_tts = fg.op(training.tts, stream=["examples", "validation"], resume="initi
 train_asr = fg.op(training.asr, stream=["examples", "validation"], resume="initial_checkpoint")
 evaluate_tts = fg.op(training.evaluate_tts, stream=["examples"])
 evaluate_asr = fg.op(training.evaluate_asr, stream=["examples"])
-export_asr = fg.op(training.export_asr, store=True)    # an unnamed column of best_asr_checkpoint
+export_asr = fg.op(training.export_asr)
 
 
 # ── workers: which processes exist, what they serve, environment and resources ──
@@ -166,10 +166,10 @@ def train_classifiers(hf_raw):
 # ── stage 3: process recordings → parts with transcripts, quality, prompts ─────
 @fg.graph
 def process(rec, classifiers):
-    # Unnamed columns of rec, cached by store=True; rec itself is not modified.
-    rough = parakeet(rec.audio)                                                # [box] Transcribe with Parakeet
-    turns = diarize(rec.audio)                                                 # [box] Diarize
-    cut_parts = p.table("cut_parts", cut(rec._id, rec.audio, rough.words, turns,
+    # A table of its own over rec's rows (_id, audio, value); rec itself is not modified.
+    rough = p.table("rough", parakeet(rec.audio))                             # [box] Transcribe with Parakeet
+    rough["turns"] = diarize(rough.audio)                                      # [box] Diarize
+    cut_parts = p.table("cut_parts", cut(rough._id, rough.audio, rough.value.words, rough.turns,
                         min_seconds=C["min_part_seconds"],
                         max_seconds=C["max_part_seconds"]))                    # [box] Cut into parts
     cut_parts["asr_1"] = asr_1(cut_parts.audio)                                # [box] Transcribe with ASR 1
@@ -296,7 +296,7 @@ asr_ckpts["eval"] = evaluate_asr(asr_ckpts, examples=asr_sets["test"])       # [
 # graph's ASR evaluation → export edge requires.
 best_asr = p.view("best_asr_checkpoint", """
     SELECT * FROM asr_checkpoints ORDER BY eval.metrics[1].value ASC LIMIT 1""")   # metrics[1] is WER
-asr_export = export_asr(best_asr, format="ctranslate2")                      # [box] Export ASR model
+best_asr["export"] = export_asr(best_asr, format="ctranslate2")              # [box] Export ASR model
 
 
 # ── not in the graph: finetune on rows the current TTS model never read ─────────
@@ -328,7 +328,7 @@ def base_call():
 RUNS = {
     "all":        lambda: [recordings, classifiers["voice"], parts, g2p_model, tts["train"],
                            tts_model, tts_ckpts.eval, asr_model, asr_ckpts.eval, best_asr,
-                           asr_export],
+                           best_asr.export],
     "classifiers": lambda: [classifiers["voice"]],     # stage 2 only (one graph: both trainers)
     # a) process only the new audio, then retrain on all of tts_train
     "new-audio":  lambda: [recordings, parts, tts["train"], tts_model],

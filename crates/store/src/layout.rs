@@ -34,7 +34,7 @@ pub struct Store {
     blobs: BlobStore,
     lance: Arc<LanceSession>,
     disk: Arc<DiskCache>,
-    /// Lance files of `disk_cache=True` outputs in the disk cache (stores in a bucket only:
+    /// Lance files of `disk_cache=True` tables in the disk cache (stores in a bucket only:
     /// Lance reads a local directory directly).
     blocks: Option<Arc<BlockCache>>,
     /// The wrapper Lance builds this store's object store with: one allocation, since
@@ -329,7 +329,7 @@ impl Store {
         }
     }
 
-    /// Drop what the disk cache holds of outputs that are not `disk_cache=True` (once
+    /// Drop what the disk cache holds of tables that are not `disk_cache=True` (once
     /// uploaded), and forget which are: a node calls it when no job of the project runs.
     pub fn release_disk_cache(&self) -> Result<()> {
         self.blobs.clear_keep();

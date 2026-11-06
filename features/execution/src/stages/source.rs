@@ -251,7 +251,7 @@ impl SourceStage {
             src.result().await?
         };
         let result_blob = match result {
-            Some(b) => Some(ctx.put_result(&self.op, &b).await?),
+            Some(b) => Some(ctx.put_result(&b).await?),
             None => None,
         };
         let sink = ctx.sink(&self.table);

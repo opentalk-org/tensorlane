@@ -59,7 +59,7 @@ split = fg.op(sentences, key=None)                         # _id = parent id + i
 count = fg.op(word_count)
 sentiment = fg.op(Sentiment, init=dict(model="distilbert-base-uncased-finetuned-sst-2-english"),
                   batch=fg.Batch(max_items=64))
-to_batches = fg.op(collate, store=False)                   # not stored: runs inside the trainer's read
+to_batches = fg.op(collate)                               # unnamed, so not stored: runs inside the trainer's read
 trainer = fg.op(train)
 
 
@@ -89,5 +89,5 @@ print(p.get(run.result))                                   # explicit: bring the
 # p.run(batches, run) again: all hits, nothing runs (keys are known before the run).
 # Change the sentiment model, then p.run(batches, run): only `score` recomputes, and the
 #   trainer retrains because its input changed.
-# p.run(run) alone: trains on the committed `sentences` table; collate (store=False) runs
+# p.run(run) alone: trains on the committed `sentences` table; collate (unnamed, not stored) runs
 #   inside the trainer's read, the other steps of prepare do not run.

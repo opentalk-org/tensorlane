@@ -476,7 +476,7 @@ def norm(x: int) -> int:
 def test_store_false_runs_inside_its_readers(p):
     NORMS.clear()
     t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
-    norm_op = fg.op(norm, store=False)
+    norm_op = fg.op(norm)
     n = norm_op(t.x)
     t["a"] = fg.op(lambda v: v + 1, name="plus_one")(n)
     t["b"] = fg.op(lambda v: v + 2, name="plus_two")(n)
@@ -702,7 +702,7 @@ def test_fusing_a_stage_into_a_ddp_worker_keeps_the_results(tmp_path):
 
         @fg.graph
         def stage(rows):
-            return fg.op(batches_of, store=False)(rows, size=8)
+            return fg.op(batches_of)(rows, size=8)
 
         trainer = fg.op(count_batches)
         p.worker("ddp", ops=[trainer, stage] if fused else [trainer], count=2)

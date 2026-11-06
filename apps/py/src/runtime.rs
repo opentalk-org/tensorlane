@@ -244,17 +244,19 @@ impl Runtime {
         self.host.store.uri().to_string()
     }
 
-    /// Declare an editable table (`p.table(name)`), kept in the store root at `location`.
-    #[pyo3(signature = (table, location=None))]
+    /// Declare a table (`p.table(name)`), kept in the store root at `location`: its kind
+    /// unless editable, and whether machines keep it in their disk cache.
+    #[pyo3(signature = (table, location=None, disk_cache=None))]
     fn declare(
         &self,
         py: Python<'_>,
         table: String,
         location: Option<String>,
-    ) -> PyResult<Option<String>> {
+        disk_cache: Option<bool>,
+    ) -> PyResult<(Option<String>, bool)> {
         let h = self.host.clone();
         block(py, &self.rt, async move {
-            h.declare(&table, location.as_deref()).await
+            h.declare(&table, location.as_deref(), disk_cache).await
         })
     }
 

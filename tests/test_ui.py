@@ -146,7 +146,7 @@ def test_ui_graph_shows_the_op_writing_a_table_and_unstored_outputs(p, ui):
     [out] = [e["to"] for e in g["edges"] if e["from"] == split["key"]]
     assert kind[out] == "table"
     [y] = [b for b in g["boxes"] if b["counters"] == "double"]
-    assert "store=False" in y["notes"]
+    assert "not stored" in y["notes"]
 
 
 def triple(x: int) -> int:

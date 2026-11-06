@@ -749,7 +749,15 @@ impl ProjectHost {
     /// (`None`: the project's store).
     /// `p.table(name)`: an editable table unless the project has `table` as another kind
     /// (an op's output, a view), which it returns.
-    pub async fn declare(&self, table: &str, location: Option<&str>) -> Result<Option<String>> {
+    /// Declare `table` (editable unless the project has it as an op's output or a view):
+    /// its kind when it is not editable, and whether machines keep it in their disk cache:
+    /// `disk_cache` when given, else as set before.
+    pub async fn declare(
+        &self,
+        table: &str,
+        location: Option<&str>,
+        disk_cache: Option<bool>,
+    ) -> Result<(Option<String>, bool)> {
         let kind = match self.catalog.table(table).await? {
             Some(t) => (t.kind != "editable").then_some(t.kind),
             None => {
@@ -758,7 +766,10 @@ impl ProjectHost {
             }
         };
         self.place(table, location).await?;
-        Ok(kind)
+        if let Some(kept) = disk_cache {
+            self.catalog.set_disk_cached(table, kept).await?;
+        }
+        Ok((kind, self.catalog.disk_cached().await?.contains(table)))
     }
 
     /// The store root a definition names (`store=` a URI), created if this is the first
@@ -858,9 +869,13 @@ impl ProjectHost {
     /// Record where every dataset a job's graph writes lives, moving those whose `store=`
     /// changed (design §8).
     async fn place_graph(&self, graph: &fg_protocol::GraphSpec) -> Result<()> {
+        let kept = self.catalog.disk_cached().await?;
         for t in &graph.tables {
             if !matches!(t.source, fg_protocol::TableSource::Existing) {
                 self.place(&t.name, t.location.as_deref()).await?;
+                if t.named && t.disk_cache != kept.contains(&t.name) {
+                    self.catalog.set_disk_cached(&t.name, t.disk_cache).await?;
+                }
             }
         }
         for o in graph.ops.iter().filter(|o| o.options.store) {
@@ -1470,7 +1485,7 @@ mod tests {
         )
         .await
         .unwrap();
-        host.declare("t", None).await.unwrap();
+        host.declare("t", None, None).await.unwrap();
         let commits = fg_tables::COMPACT_AFTER as i64 * 3;
         let done = std::sync::atomic::AtomicBool::new(false);
         let writer = async {
@@ -1552,7 +1567,7 @@ mod tests {
         )
         .await
         .unwrap();
-        host.declare("t", None).await.unwrap();
+        host.declare("t", None, None).await.unwrap();
         let v = host
             .tables
             .append_rows("t", vec![numbered(0, 10)])
@@ -1593,7 +1608,7 @@ mod tests {
         )
         .await
         .unwrap();
-        host.declare("t", None).await.unwrap();
+        host.declare("t", None, None).await.unwrap();
         let blob = host
             .store
             .blobs()
@@ -1654,7 +1669,7 @@ mod tests {
         )
         .await
         .unwrap();
-        host.declare("t", None).await.unwrap();
+        host.declare("t", None, None).await.unwrap();
         host.tables
             .append_rows("t", vec![numbered(0, 10)])
             .await
@@ -1700,7 +1715,7 @@ mod tests {
             .await
             .unwrap(),
         );
-        host.declare("t", None).await.unwrap();
+        host.declare("t", None, None).await.unwrap();
         for i in 0..3 {
             host.tables
                 .append_rows("t", vec![numbered(i * 10, 10)])

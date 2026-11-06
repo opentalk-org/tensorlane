@@ -46,50 +46,24 @@ fn whole_rows(node: &NodeSpec) -> Vec<&str> {
         .collect()
 }
 
-/// The stored outputs of `disk_cache=True` ops (design §7): the tables they yield (and the
-/// `of` tables over them), the columns they compute, and their op caches (`cache:<op>`).
+/// The tables named with `disk_cache=True` (design §7), and the op caches (`cache:<op>`)
+/// of the ops that compute their rows and columns.
 #[derive(Clone, Debug, Default)]
 pub struct DiskCached {
     tables: BTreeSet<String>,
-    columns: BTreeSet<(String, String)>,
-}
-
-/// Which columns of a table a node keeps in its disk cache.
-pub enum Kept<'a> {
-    All,
-    Columns(Vec<&'a str>),
-    None,
 }
 
 impl DiskCached {
     pub fn is_empty(&self) -> bool {
-        self.tables.is_empty() && self.columns.is_empty()
+        self.tables.is_empty()
     }
 
-    /// Every table holding outputs of `disk_cache=True` ops.
-    pub fn tables(&self) -> BTreeSet<&str> {
-        self.tables
-            .iter()
-            .map(String::as_str)
-            .chain(self.columns.iter().map(|(t, _)| t.as_str()))
-            .collect()
+    pub fn tables(&self) -> impl Iterator<Item = &str> {
+        self.tables.iter().map(String::as_str)
     }
 
-    pub fn of(&self, table: &str) -> Kept<'_> {
-        if self.tables.contains(table) {
-            return Kept::All;
-        }
-        let cols: Vec<&str> = self
-            .columns
-            .iter()
-            .filter(|(t, _)| t == table)
-            .map(|(_, c)| c.as_str())
-            .collect();
-        if cols.is_empty() {
-            Kept::None
-        } else {
-            Kept::Columns(cols)
-        }
+    pub fn contains(&self, table: &str) -> bool {
+        self.tables.contains(table)
     }
 }
 
@@ -248,27 +222,25 @@ impl<'a> GraphIndex<'a> {
         self.column_of.get(node).copied()
     }
 
-    /// The stored outputs of this graph's `disk_cache=True` ops.
+    /// The tables of this graph named with `disk_cache=True`, with their ops' caches.
     pub fn disk_cached(&self) -> DiskCached {
         let mut out = DiskCached::default();
-        for n in &self.spec.nodes {
-            let Some(op) = self.op_of(n).filter(|o| o.options.disk_cache) else {
-                continue;
-            };
-            out.tables.insert(format!("cache:{}", op.name));
-            if let Some((t, c)) = self.column_of(&n.id) {
-                out.columns.insert((t.to_string(), c.to_string()));
+        for t in self.spec.tables.iter().filter(|t| t.disk_cache) {
+            out.tables.insert(t.name.clone());
+            let mut producer = self.producer(&t.name);
+            while let Some(NodeKind::Of { table, .. }) = producer.map(|n| &n.kind) {
+                producer = self.producer(table);
             }
-            if let Some(t) = self.table_of(&n.id) {
-                out.tables.insert(t.to_string());
-            }
-        }
-        for n in &self.spec.nodes {
-            if let NodeKind::Of { table, .. } = &n.kind
-                && out.tables.contains(table)
-                && let Some(t) = self.table_of(&n.id)
-            {
-                out.tables.insert(t.to_string());
+            let ops = producer
+                .into_iter()
+                .chain(
+                    t.columns
+                        .iter()
+                        .filter_map(|c| self.nodes.get(c.node.as_str()).copied()),
+                )
+                .filter_map(|n| self.op_of(n));
+            for op in ops {
+                out.tables.insert(format!("cache:{}", op.name));
             }
         }
         out

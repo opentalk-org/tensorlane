@@ -228,6 +228,31 @@ impl Catalog {
             .collect()
     }
 
+    /// The tables whose files and blobs machines keep in their disk cache (`disk_cache=`).
+    pub async fn disk_cached(&self) -> Result<std::collections::BTreeSet<String>> {
+        let rows = sqlx::query("SELECT name FROM disk_cached WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(|r| r.try_get(0).map_err(err)).collect()
+    }
+
+    pub async fn set_disk_cached(&self, name: &str, kept: bool) -> Result<()> {
+        match kept {
+            true => sqlx::query("INSERT INTO disk_cached (project, name) VALUES ($1, $2) ON CONFLICT (project, name) DO NOTHING")
+                .bind(&self.project)
+                .bind(name),
+            false => sqlx::query("DELETE FROM disk_cached WHERE project = $1 AND name = $2")
+                .bind(&self.project)
+                .bind(name),
+        }
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
+    }
+
     /// Keep `name` in the store root at `uri`; `None`: in the project's store.
     pub async fn set_location(&self, name: &str, uri: Option<&str>) -> Result<()> {
         match uri {

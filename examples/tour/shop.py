@@ -26,7 +26,7 @@ NEGATIVE = {"bad", "slow", "broken", "late", "poor", "awful"}
 # ── plain functions: no fieldgraph imports needed in library code ──────────────────────
 
 
-def clean(text: str) -> str:  # 1→1, store=False: inlined into its readers
+def clean(text: str) -> str:  # 1→1, unnamed: inlined into its readers
     return " ".join(text.lower().replace("!", ".").split())
 
 
@@ -175,7 +175,7 @@ REVIEWS = [
 
 @fg.graph  # graphs nest: an inner stage is fused with the stage that calls it
 def batches(reviews, size):
-    return fg.op(collate, store=False)(reviews, size=size)
+    return fg.op(collate)(reviews, size=size)
 
 
 @fg.graph  # a stage: several ops as one node
@@ -194,7 +194,7 @@ def build(p: fg.Project) -> SimpleNamespace:
     ORD["discount"] = fg.op(coupon, retries=2)(ORD.code)
     streak = p.table("streaks", fg.op(streaks, by="customer")(ORD))
 
-    cleaned = fg.op(clean, store=False)(R.text)
+    cleaned = fg.op(clean)(R.text)
     R["words"] = fg.op(word_count)(cleaned)
     lang = fg.op(language, concurrency=8, timeout=10)
     R["language"] = lang(cleaned, key=fg.secret("SHOP_API_KEY"))
@@ -291,7 +291,7 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     again = done(j2)
     stored = {
         op: n for op, n in again.items() if op not in ("clean", "collate")
-    }  # store=False keeps no cache
+    }  # unnamed ops keep no cache
     check("rerun: every stored cell is a hit", all(d == 0 for d, _ in stored.values()), again)
 
     g.R.update("r01", text="Fast delivery. Box was perfect.")  # one review edited, one added

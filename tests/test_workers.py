@@ -1358,9 +1358,8 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
         node = c.node("a", ["a"], AWS_ENDPOINT_URL=proxy.url, FG_LOG="fg_workers=info")
         m = module(DISK_CACHE_OPS)
         p = c.project(monkeypatch)
-        t = p.table("clips", [{"id": str(i), "x": i} for i in range(40)])
-        encode = fg.op(m.encode, disk_cache=True)
-        train = fg.op(m.train, disk_cache=True)
+        t = p.table("clips", [{"id": str(i), "x": i} for i in range(40)], disk_cache=True)
+        encode, train = fg.op(m.encode), fg.op(m.train)
         t["latents"] = encode(t.x)
         weights = train(t.latents)
         p.worker("w", ops=[encode, train, fg.op(m.finetune)])
@@ -1599,14 +1598,14 @@ def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monke
         )
         p = c.project(monkeypatch)
         t = p.table("clips", [{"id": str(i), "x": i} for i in range(10)])
-        once, kept = fg.op(m.dump, name="once"), fg.op(m.dump, name="kept", disk_cache=True)
-        t["a"], t["b"] = once(t.x, tag=1), kept(t.x, tag=2)
+        once, kept = fg.op(m.dump, name="once"), fg.op(m.dump, name="kept")
+        t["a"] = once(t.x, tag=1)
+        k = p.table("kept", kept(t.x, tag=2), disk_cache=True)
         p.worker("w", ops=[once, kept])
-        job = p.run(t.a, t.b).wait(120)
+        job = p.run(t.a, k).wait(120)
         assert job.status == "succeeded", job._error
-        stored = rows(p, "SELECT a, b FROM clips")
-        a = {r["a"] for r in stored}
-        b = {r["b"] for r in stored}
+        a = {r["a"] for r in rows(p, "SELECT a FROM clips")}
+        b = {r["value"] for r in rows(p, "SELECT value FROM kept")}
         assert len(a) == len(b) == 10
 
         def cached():
@@ -1618,8 +1617,8 @@ def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monke
         # A node with a 300 KB disk cache keeps the most recent kept blobs within it.
         c.nodes["a"].kill()
         c.node("a2", ["a"], FG_DISK_CACHE="300KB")
-        t["c"] = kept(t.x, tag=3)
-        job = p.run(t.c).wait(120)
+        k3 = p.table("kept3", kept(t.x, tag=3), disk_cache=True)
+        job = p.run(k3).wait(120)
         assert job.status == "succeeded", job._error
         held = [f for f in tmp_path.glob("node-a2-*/**/blobs/*") if f.is_file()]
         assert held and sum(f.stat().st_size for f in held) <= 300 << 10, held

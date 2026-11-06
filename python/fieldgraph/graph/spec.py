@@ -54,7 +54,13 @@ class Builder:
         if name in self.tables:
             return name
         if t._existing:
-            self.tables[name] = {"name": name, "source": "existing", "columns": [], "named": True}
+            self.tables[name] = {
+                "name": name,
+                "source": "existing",
+                "columns": [],
+                "named": True,
+                "disk_cache": t._disk_cache,
+            }
         elif t._node is None:
             self.tables[name] = {
                 "name": name,
@@ -63,6 +69,7 @@ class Builder:
                 "named": True,
                 "index": t._index,
                 "doc": t._doc,
+                "disk_cache": t._disk_cache,
             }
         else:
             self.tables[name] = {
@@ -73,6 +80,7 @@ class Builder:
                 "named": not name.startswith("_"),
                 "index": t._index,
                 "doc": t._doc,
+                "disk_cache": t._disk_cache,
             }
         self.table_objs[name] = t
         if t._node is not None:
@@ -261,19 +269,17 @@ class Builder:
 
     def location(self, t: Table) -> str | None:
         """The store root holding `t` (`None`: the project's store): its `store=` URI, else
-        its op's, else that of the table whose yields it selects."""
+        that of the table whose yields it selects."""
         if isinstance(t._store, str):
             return self.project._location(t._store)
         node = t._node
-        if isinstance(node, CallNode) and isinstance(node.op._store, str):
-            return self.project._location(node.op._store)
         if isinstance(node, OfNode):
             return self.location(node.base)
         return None
 
     def op_locations(self) -> dict[str, str | None]:
         """Where each op's cache entries go: the one store root of its stored outputs (its
-        table, its `t.of(T)` tables, its named columns) and of its own `store=` URI."""
+        table, its `t.of(T)` tables, its named columns)."""
         found: dict[str, set[str | None]] = {}
         for name, entry in self.tables.items():
             t = self.table_objs.get(name)
@@ -292,8 +298,6 @@ class Builder:
         out: dict[str, str | None] = {}
         for o in self.ops.values():
             locs = found.get(o.name, set())
-            if isinstance(o._store, str):
-                locs = locs | {self.project._location(o._store)}
             if len(locs) > 1:
                 where = ", ".join(sorted(loc or "the project's store" for loc in locs))
                 raise ValueError(
@@ -305,8 +309,10 @@ class Builder:
 
     def spec(self) -> dict[str, Any]:
         workers = self.project._worker_specs(set(self.ops))
-        count = {o: w["count"] for w in workers for o in w["ops"]}
-        # A DDP group runs on its own ranks, never inside its reader.
+        listed = {o for w in self.project._workers.values() for o in w["ops"]}
+        count = {o: w["count"] for w in workers for o in w["ops"] if o in listed}
+        # A DDP group runs on its own ranks, never inside its reader. An op listed only
+        # through a fused graph runs inside that graph's processes.
         stored = self.named_ops() | {
             n.op.name
             for n in self.node_objs.values()

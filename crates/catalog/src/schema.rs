@@ -22,4 +22,5 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS job_graphs (project TEXT NOT NULL, job TEXT NOT NULL, graph TEXT NOT NULL, progress TEXT, PRIMARY KEY (project, job))",
     "CREATE TABLE IF NOT EXISTS job_code (project TEXT NOT NULL, job TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (project, job))",
     "CREATE TABLE IF NOT EXISTS drops (project TEXT NOT NULL, name TEXT NOT NULL, dropped BIGINT NOT NULL, PRIMARY KEY (project, name))",
+    "CREATE TABLE IF NOT EXISTS disk_cached (project TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (project, name))",
 ];

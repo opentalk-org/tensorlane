@@ -91,7 +91,7 @@ def make_train(log):
 def rl(p, log, learning_rate=0.1, steps=10, by_name=False):
     player = fg.op(play)
     adv = fg.op(advantage)
-    batcher = fg.op(batches, store=False)
+    batcher = fg.op(batches)
     trainer = fg.op(make_train(log), name="train", resume="initial")
     ckpts = p.table("policy_ckpts")
     players = p.table("players", [{"id": i} for i in range(2)])

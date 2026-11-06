@@ -78,9 +78,6 @@ pub struct OpOptions {
     pub by: Option<String>,
     pub key: Option<String>,
     pub store: bool,
-    /// Machines keep the op's stored outputs (data files and blobs) in their disk cache.
-    #[serde(default)]
-    pub disk_cache: bool,
     pub concurrency: u32,
     pub retries: u32,
     pub timeout: Option<f64>,
@@ -266,6 +263,10 @@ pub struct TableSpec {
     /// `doc=`: what the table holds, for `fg.tables`. In no key.
     #[serde(default)]
     pub doc: Option<String>,
+    /// `disk_cache=`: machines keep its data files and the blobs it names in their disk
+    /// cache (design §7). Placement only: in no key.
+    #[serde(default)]
+    pub disk_cache: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

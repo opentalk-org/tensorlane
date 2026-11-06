@@ -114,9 +114,9 @@ def test_speech_pipeline_runs_entries_and_recomputes_only_what_section_9_says(sp
     assert speech.sql("SELECT count(*) AS n FROM tts_checkpoints WHERE eval IS NOT NULL")[0]["n"] > 0
     assert speech.sql("SELECT count(*) AS n FROM asr_checkpoints")[0]["n"] > 0
 
-    # rerun unchanged: every key is a hit; only store=False ops (normalize) may run inside readers
+    # rerun unchanged: every key is a hit
     _, ran = speech.run("all")
-    assert set(ran) <= {"normalize"}, ran
+    assert not ran, ran
 
     # stage 2 alone reads the ingest tables unlisted: still what "all" trained on, so it hits
     _, ran = speech.run("classifiers")

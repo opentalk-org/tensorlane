@@ -1118,7 +1118,7 @@ impl NodeHost {
     }
 
     /// Stop a project's worker processes once it has had no job here for `after`. With
-    /// no job of the project running, its blobs that no `disk_cache=True` op named go now.
+    /// no job of the project running, its blobs that no `disk_cache=True` table or call value named go now.
     fn reap_later(self: Arc<Self>, project: String, after: Duration) {
         tokio::spawn(async move {
             let idle = |node: &Self| {

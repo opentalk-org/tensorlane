@@ -105,11 +105,17 @@ def test_renaming_a_local_keeps_the_key_and_renaming_a_parameter_does_not(module
     assert c._op_key != a._op_key
 
 
-def test_disk_cache_stays_out_of_the_key_and_needs_store(module):
+def test_disk_cache_stays_out_of_the_keys_and_needs_stored_rows(p, module):
     m = module(CODE.format(scale=1))
-    assert fg.op(m.score, disk_cache=True)._op_key == fg.op(m.score)._op_key
+    docs = p.table("docs", [{"id": str(i), "text": "x" * i} for i in range(3)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    assert p.run(docs.score).wait().status == "succeeded"
+    kept = p.table("kept", fg.op(m.score)(docs.text), disk_cache=True)
+    assert progress(p.run(kept).wait())["score"]["cached"] == 3, "disk_cache= is in no key"
     with pytest.raises(ValueError, match="store=False"):
-        fg.op(m.score, store=False, disk_cache=True)
+        p.view("v", "SELECT * FROM docs", store=False, disk_cache=True)
+    with pytest.raises(TypeError, match="disk_cache"):
+        p.table("t", [{"id": "a"}], disk_cache="yes")
 
 
 def test_unreached_code_keeps_the_key(module):
@@ -544,8 +550,10 @@ def test_gc_beside_a_job_keeps_the_blobs_of_cache_entries_it_hits(p, tmp_path):
     src = tmp_path / "a.txt"
     src.write_text("hello")
     files = p.table("files", [{"id": "a", "path": str(src)}])
-    # Unnamed: its value lives only in the op cache's entry.
-    shouted = fg.op(shout, name="shout", store=True)(files.path)
+    # Named elsewhere, so stored; this call site is unnamed, its value only in the op cache.
+    shout_op = fg.op(shout, name="shout")
+    p.table("shouted", shout_op(files.path))
+    shouted = shout_op(files.path)
     files["n"] = fg.op(first_size)(shouted)
     assert p.run(files.n).wait().status == "succeeded"
     before = stored_blobs(p._runtime.store_uri)
@@ -814,7 +822,7 @@ def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
             yield {"w": w}
 
     docs = p.table("docs", [{"id": str(i), "text": f"A b {i}", "x": i} for i in range(5)])
-    cleaned = fg.op(lambda text: text.lower(), name="lower", store=False)(docs.text)
+    cleaned = fg.op(lambda text: text.lower(), name="lower")(docs.text)
     parts = p.table("parts", fg.op(words, key=None)(cleaned))
     joined = p.view("joined", "SELECT c._id, c.w, d.x FROM parts c JOIN docs d ON c._parent = d._id")
     assert p.run(parts, joined).wait().status == "succeeded"
@@ -824,15 +832,17 @@ def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
     assert progress(j)["joined"]["cached"] == 15
 
 
-def test_store_defaults_to_whether_an_output_is_named(p, module):
+def test_an_op_output_is_stored_when_named(p, module):
     m = module(CODE.format(scale=1))
     docs = p.table("docs", [{"id": str(i), "text": "x" * i} for i in range(5)])
     unnamed = fg.op(m.score)(docs.text)
-    kept = fg.op(m.other, store=True)(docs.text)
+    kept = p.table("kept", fg.op(m.other)(docs.text), doc="other of each doc")
     for done in (5, 5):
         assert progress(p.run(unnamed).wait())["score"]["done"] == done
     assert [progress(p.run(kept).wait())["other"]["done"] for _ in range(2)] == [5, 0]
-    assert "score" not in rows(p, "SELECT * FROM docs")[0]
+    assert set(rows(p, "SELECT * FROM docs")[0]) == {"_id", "id", "text"}, "docs gets no column"
+    assert set(rows(p, "SELECT * FROM kept")[0]) == {"_id", "text", "value"}
+    assert len(rows(p, "SELECT value FROM kept WHERE value IS NOT NULL")) == 5
 
     # Named anywhere in the project: the unnamed call site is stored too.
     docs["score"] = fg.op(m.score)(docs.text)
@@ -852,21 +862,17 @@ def test_a_named_op_output_table_is_stored_by_default(p):
     assert len(rows(p, "SELECT _id FROM parts")) == 12
 
 
-def test_store_false_on_a_named_op_output_is_an_error(p):
+def test_ops_take_no_storage_options(p):
     def words(text: str) -> Iterator[dict]:
         yield {"w": text}
 
+    for option in ({"store": False}, {"store": "s3://b/x"}, {"disk_cache": True}):
+        with pytest.raises(TypeError, match="unexpected keyword"):
+            fg.op(words, **option)
     docs = p.table("docs", [{"id": "a", "text": "x"}])
-    out = fg.op(words, store=False)(docs.text)
-    with pytest.raises(ValueError, match="read the op's output directly, unnamed"):
-        p.table("parts", out)
-    p.table("loop")
-    with pytest.raises(ValueError, match="store=False"):
-        p.table("loop", out)
-    # A store=False column of a named table stays unstored.
-    docs["upper"] = fg.op(lambda text: text.upper(), name="upper", store=False)(docs.text)
-    assert p.run(docs.upper).wait().status == "succeeded"
-    assert rows(p, "SELECT upper FROM docs") == [{"upper": None}]
+    docs["n"] = fg.op(lambda text: len(text), name="n")(docs.text)
+    with pytest.raises(TypeError, match="already"):
+        p.table("n", docs.n)
 
 
 def test_resume_and_named_yields_store_a_call_by_default(p, tmp_path):

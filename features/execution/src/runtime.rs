@@ -36,7 +36,7 @@ pub struct Ctx {
     pub memory: fg_core::Budget,
     /// The commit log on a cluster; `None` commits straight into Lance (test mode).
     pub log: Option<Arc<dyn CommitLog>>,
-    /// Outputs of `disk_cache=True` ops: their blobs stay in this machine's disk cache.
+    /// Tables named with `disk_cache=True`: their files and blobs stay in this machine's disk cache.
     pub disk_cached: fg_graph::DiskCached,
     /// The project's running actors on this node, where their calls arrive.
     pub actors: Arc<Actors>,
@@ -59,13 +59,9 @@ pub struct Ctx {
 pub(crate) type LiveLogs = HashMap<String, (Arc<fg_streaming::LiveLog>, Kept)>;
 
 impl Ctx {
-    /// Store a call's return value as a blob; a `disk_cache=True` op's stays cached here,
-    /// with the blobs it names.
-    pub(crate) async fn put_result(
-        &self,
-        op: &fg_protocol::OpSpec,
-        value: &arrow::array::RecordBatch,
-    ) -> Result<String> {
+    /// Store a call's return value as a blob. It stays in this machine's disk cache with the
+    /// blobs it names: one per call, and a later job reading it (a checkpoint) runs here.
+    pub(crate) async fn put_result(&self, value: &arrow::array::RecordBatch) -> Result<String> {
         let blobs = self.tables.store().blobs();
         let hash = blobs
             .put_bytes_later(crate::stages::source::ipc_bytes(value)?)
@@ -79,13 +75,11 @@ impl Ctx {
             .collect();
         // A value is kept with its call record, in the project's store, with the files it names.
         blobs.settle_these(&named).await?;
-        if op.options.disk_cache {
-            blobs.keep(named);
-        }
+        blobs.keep(named);
         Ok(hash)
     }
 
-    /// Tell the disk cache which Lance files hold `disk_cache=True` outputs: the files of
+    /// Tell the disk cache which Lance files hold `disk_cache=True` tables: the files of
     /// those datasets this machine writes are cached, and their files as committed are kept.
     pub(crate) async fn keep_data_files(&self) -> Result<()> {
         let store = self.tables.store();
@@ -95,16 +89,12 @@ impl Ctx {
             let Some(ds) = self.tables.latest(table).await? else {
                 continue;
             };
-            let files = match self.disk_cached.of(table) {
-                fg_graph::Kept::Columns(cs) => self.tables.data_files(table, &ds, Some(&cs)),
-                _ => self.tables.data_files(table, &ds, None),
-            };
-            store.keep_data_files(files);
+            store.keep_data_files(self.tables.data_files(table, &ds, None));
         }
         Ok(())
     }
 
-    /// Keep the blobs that writes of `disk_cache=True` outputs name in this machine's disk
+    /// Keep the blobs that writes to `disk_cache=True` tables name in this machine's disk
     /// cache. Nothing to do (the common case) costs one lookup.
     pub(crate) fn keep_blobs(&self, table: &str, writes: &[crate::commit::Write]) {
         use crate::commit::Write;
@@ -117,8 +107,8 @@ impl Ctx {
         );
     }
 
-    /// Keep the blobs that rows of `table` read here name in its `disk_cache=True` columns:
-    /// a blob fetched from a peer or the store for them stays.
+    /// Keep the blobs that rows of a `disk_cache=True` table read here name: a blob fetched
+    /// from a peer or the store for them stays.
     pub(crate) fn keep_read_blobs(&self, table: &str, batch: &arrow::array::RecordBatch) {
         self.keep_named(table, [batch]);
     }
@@ -128,19 +118,13 @@ impl Ctx {
         table: &str,
         batches: impl IntoIterator<Item = &'a arrow::array::RecordBatch>,
     ) {
-        let kept = self.disk_cached.of(table);
-        if matches!(kept, fg_graph::Kept::None) {
+        if !self.disk_cached.contains(table) {
             return;
         }
         let mut named = Vec::new();
         for b in batches {
             for (i, f) in b.schema().fields().iter().enumerate() {
-                if match &kept {
-                    fg_graph::Kept::Columns(cs) => cs.contains(&f.name().as_str()),
-                    _ => true,
-                } {
-                    fg_store::blob_hashes(b.column(i), f, &mut named);
-                }
+                fg_store::blob_hashes(b.column(i), f, &mut named);
             }
         }
         self.tables
@@ -288,20 +272,12 @@ impl Ctx {
         let blob = call
             .result_blob
             .ok_or_else(|| Error::Planning(format!("the call of op {op:?} returned no value")))?;
-        if self
-            .plan
-            .graph
-            .ops
-            .iter()
-            .any(|o| &o.name == op && o.options.disk_cache)
-        {
-            let blobs = self.tables.store().blobs();
-            blobs.keep([blob.clone()]);
-            let value = crate::stages::stream::decode_value(&blobs.read(&blob).await?)?;
-            let mut named = Vec::new();
-            fg_store::batch_blobs(&value, &mut named);
-            blobs.keep(named.iter().map(|k| k.to_hex()));
-        }
+        let blobs = self.tables.store().blobs();
+        blobs.keep([blob.clone()]);
+        let value = crate::stages::stream::decode_value(&blobs.read(&blob).await?)?;
+        let mut named = Vec::new();
+        fg_store::batch_blobs(&value, &mut named);
+        blobs.keep(named.iter().map(|k| k.to_hex()));
         Ok(blob)
     }
 

@@ -91,7 +91,7 @@ def test_each_iter_is_a_new_pass_in_table_order(p):
 @pytest.mark.parametrize("fn,kw", [(train, {}), (train_untyped, {"stream": ["batches"]})])
 def test_trainer_yields_metrics_and_returns(p, fn, kw):
     t = numbered(p, "t", 300)
-    batches = fg.op(collate, store=False)(t, size=3)
+    batches = fg.op(collate)(t, size=3)
     run = fg.op(fn, **kw)(batches, steps=100)
     metrics = p.table("metrics", run.of(Metric))
     job = p.run(run, metrics).wait()
@@ -101,10 +101,10 @@ def test_trainer_yields_metrics_and_returns(p, fn, kw):
     assert p.get(run.result) == {"steps": 100}
 
 
-def test_a_store_false_stream_does_not_run_when_its_reader_hits(p):
+def test_an_unnamed_stream_does_not_run_when_its_reader_hits(p):
     t = numbered(p, "t", 30)
-    batches = fg.op(collate, store=False)(t, size=3)
-    run = fg.op(train, store=True)(batches, steps=5)
+    batches = fg.op(collate)(t, size=3)
+    run = p.table("run", fg.op(train)(batches, steps=5))
     first = p.run(batches, run).wait()
     assert first.status == "succeeded", first._error
     again = progress(p.run(batches, run).wait())
@@ -116,7 +116,7 @@ def count_steps(ms: Iterable[dict]) -> int:
     return sum(1 for _ in ms)
 
 
-def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, tmp_path):
+def test_a_restarted_trainer_keeps_only_its_last_attempts_yields(p, tmp_path):
     fails = tmp_path / "fails"
 
     def flaky(rows: Iterable[dict]) -> Generator[Metric, None, int]:
@@ -129,17 +129,17 @@ def test_a_restarted_store_false_trainer_keeps_only_its_last_attempts_yields(p, 
         return 200
 
     t = numbered(p, "t", 10)
-    trainer = fg.op(flaky, store=False, retries=2)
+    trainer = fg.op(flaky, retries=2)
     run = trainer(t)
     metrics = p.table("metrics", run.of(Metric))
     total_steps = fg.op(count_steps)(metrics)
 
-    # A reader of the yields alone runs the trainer.
-    job = p.run(total_steps).wait()
+    # Naming its yields stores the call: a rerun hits.
+    job = p.run(metrics, total_steps).wait()
     assert job.status == "succeeded", job._error
     assert p.get(total_steps) == 200
-    again = progress(p.run(total_steps).wait())
-    assert again.get("flaky", {"done": 0})["done"] == 0, "it runs only inside a reader that computes"
+    again = progress(p.run(metrics, total_steps).wait())
+    assert again.get("flaky", {"done": 0})["done"] == 0
 
     # A failed attempt restarts from step 0 within the job.
     fails.write_text("1")
@@ -169,7 +169,7 @@ def test_a_store_false_trainer_hits_through_its_stored_yields(p, tmp_path):
             yield Metric(step, loss=1 / (1 + r["x"]))
 
     t = numbered(p, "t", 5)
-    run = fg.op(fit, store=False)(t)
+    run = fg.op(fit)(t)
     metrics = p.table("metrics", run.of(Metric))
     assert p.run(metrics).wait().status == "succeeded"
     before = rows(p, "SELECT _id, step, _job FROM metrics ORDER BY _pos")
@@ -245,9 +245,10 @@ def count_rows(xs: Iterable[dict]) -> int:
 
 def test_calling_an_op_again_on_the_same_unnamed_input_hits(p):
     t = numbered(p, "t", 6)
-    batches = fg.op(collate, store=True)(t, size=2)
-    trainer = fg.op(train, store=True)
-    assert p.run(batches, trainer(batches, steps=2)).wait().status == "succeeded"
+    batches = p.table("batches", fg.op(collate)(t, size=2))
+    trainer = fg.op(train)
+    named = p.table("run", trainer(batches, steps=2))
+    assert p.run(batches, named).wait().status == "succeeded"
     again = progress(p.run(trainer(batches, steps=2)).wait())
     assert (again["train"]["done"], again["train"]["cached"]) == (0, 2)
     metrics = trainer(batches, steps=2).of(Metric)
@@ -1462,7 +1463,7 @@ def test_a_stream_of_a_store_false_column_carries_its_values(p):
         return first
 
     t = p.table("t", [{"id": f"r{i}", "text": f"W{i}"} for i in range(3)])
-    lower = fg.op(lambda text: text.lower(), name="lower", store=False)(t.text)
+    lower = fg.op(lambda text: text.lower(), name="lower")(t.text)
     v = fg.op(joined)(lower)
     j = p.run(v).wait()
     assert j.status == "succeeded", j._error
@@ -1490,9 +1491,11 @@ def group_batches(rows: Iterable[dict]) -> Iterator[dict]:
 def test_a_batch_plan_streams_into_training_stored_or_recomputed(p, plan_store, decode_store):
     p.table("samples", [{"id": f"s{i}", "path": f"p{i}", "b": (5 - i) // 2} for i in range(6)])
     plan = p.view("plan", "SELECT _id, path, b AS batch_idx FROM samples ORDER BY b, _id", store=plan_store)
-    plan["dec"] = fg.op(decode, store=decode_store)(plan.path)
-    batches = p.table("batches", fg.op(group_batches)(plan))
-    stored = [plan, plan.dec] if plan_store else []
+    # Unstored, the decoded column is a column of a store=False view over the plan.
+    decoded = plan if decode_store else p.view("decoded", "SELECT * FROM plan", store=False)
+    decoded["dec"] = fg.op(decode)(decoded.path)
+    batches = p.table("batches", fg.op(group_batches)(decoded))
+    stored = [plan, plan.dec] if plan_store and decode_store else [plan] if plan_store else []
     job = p.run(batches, *stored).wait()
     assert job.status == "succeeded", job._error
     assert rows(p, "SELECT items FROM batches ORDER BY _pos") == [

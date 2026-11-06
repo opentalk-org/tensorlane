@@ -25,9 +25,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   its own (`samples.generated`) between the op and the ops and views that read it, so the
   drawing shows rows going into a table and out of it.
 - **Borders** say what is on disk: solid for what the store keeps (tables, and ops and views
-  with their rows and cache), dashed for what it does not (`store=False` or unnamed ops and
-  views, and their columns: their readers compute them in each job). A 1→N op is solid
-  whatever its `store=`: the node runtime commits and caches its rows either way.
+  with their rows and cache), dashed for what it does not (unnamed ops, `store=False` views,
+  and their columns: their readers compute them in each job). A 1→N op is solid
+  whether or not it is named: the node runtime commits and caches its rows either way.
 - **Layout.** ELK's layered algorithm (elkjs 0.9.3, vendored in
   `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:

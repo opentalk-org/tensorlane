@@ -70,7 +70,7 @@ with them, not with new features.
 | Training emits any outputs, no training features | generator + `resume=` | Trainer = generator |
 | Training streams its data | stream params (`Iterable`), `stream=` | Rows in table order; each `iter()` is a new pass |
 | 10–100 machines, 50M–1B rows | none (implementation) | No per-row central state (section 7) |
-| Stream-first, full pipeline | list the stages in one `p.run` | Listed nodes stream into each other; stored outputs buffer on disk, `store=False` ones block when full |
+| Stream-first, full pipeline | list the stages in one `p.run` | Listed nodes stream into each other; stored outputs buffer on disk, unstored ones block when full |
 | Generalization, no predefined fields | none | One table kind, one node kind; no training/metric/audio types |
 | 1→1, 1→N, N→M, N→1 | function signature | Section 3.1 |
 | Group nodes as one input → output | `@fg.graph` | One node; fused when one worker serves it |
@@ -303,8 +303,8 @@ has `type` and the yields' fields as columns.
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
-- A node that is not stored (an unnamed op output, or `store=False`; section 4) has no
-  committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. A `store=False` streaming call read
+- A node that is not stored (an unnamed op output, or a `store=False` view; section 4) has no
+  committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. An unstored streaming call read
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
   with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
@@ -387,7 +387,7 @@ One rule decides what a listed streaming call does:
 
 | Situation | Result |
 | --- | --- |
-| Same call key, finished before | Hit: nothing runs (for a `store=False` call, only through its `t.of(T)` tables, section 3.4) |
+| Same call key, finished before | Hit: nothing runs (for an unstored call, only through its `t.of(T)` tables, section 3.4) |
 | Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
 | Anything else | A new call |
@@ -716,10 +716,10 @@ Limits are in section 10.
     other non-determinism (below). A tool whose version changes results is an argument
     (validity rule 1).
   - **Options.** `key=`, `stream=` and the function's shape change results and are in the
-    key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `store`,
-    `disk_cache`, `retries`, `timeout`, workers, fusion) are not in the op's key (rule 5);
-    `store=False` does change the keys of same-table cells computed from it (below). Where
-    a table is kept (`store=` a URI) enters no key at all.
+    key. Placement options (`batch`, `concurrency`, `by`, `count` with `by`, `retries`,
+    `timeout`, workers, fusion, a table's `disk_cache=`) are not in the op's key (rule 5);
+    whether an op is stored does change the keys of same-table cells computed from it
+    (below). Where a table is kept (`store=` a URI) enters no key at all.
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
   - `fg.ops` records `code_hash`, `packages` and `reaches`. Each entry of `reaches` is a
     qualified name followed and the hash of what it adds to the key, as `name=hash`: a
@@ -733,8 +733,8 @@ Limits are in section 10.
   - Every key in an `__fg_*` column of a table or an op cache is stored as the first 16
     bytes of its BLAKE3 hash. Among n cells of one op, two share a stored key with
     probability below n²/2^129: 1.5·10^-21 for 10^9 cells.
-  - A `store=False` column of the same table enters by its cell key, not its value, so
-    making an op `store=False` changes the keys of the cells computed from it. Such a
+  - An unstored column of the same table enters by its cell key, not its value, so
+    whether an op is stored changes the keys of the cells computed from it. Such a
     column computes only for the rows where a reader misses, so an unchanged rerun does
     not run it; when a SQL node or another node reads it too, it computes for every row.
     With the op in `refresh=`, the cells computed from it recompute too (no early cutoff).
@@ -756,8 +756,8 @@ Limits are in section 10.
    `default.tts2_pool_v1`, scrape snapshot dates, the version of a system tool whose output
    matters (e.g. `espeak-ng`), and data files code reads (passed as `Path`s, hashed by
    content). Fieldgraph cannot see changes behind
-   a name. Unversioned external inputs must use `refresh=` or a `store=False` SQL node. A
-   `store=False` op is keyed by its inputs, so the per-row cells computed from it still hit;
+   a name. Unversioned external inputs must use `refresh=` or a `store=False` SQL node. An
+   unstored op is keyed by its inputs, so the per-row cells computed from it still hit;
    `refresh=[op]` recomputes them.
 2. **Package versions are part of the op key; system libraries are not** (see packages
    above).
@@ -788,40 +788,38 @@ so their draws can depend on each other.
 
 | You want | Control |
 | --- | --- |
-| Keep an op's outputs | Name one with `p.table`, or pass `store=True` (below) |
-| Don't keep an op's or view's outputs | Leave them unnamed, or pass `store=False`: no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
-| Keep a table, its blobs and its op's cache in another store root | `store="<uri>"` on `p.table`, `p.view` or `fg.op`: stored there; placement only (section 8, "Other store roots") |
-| Keep an op's stored outputs on the machines that use them | `disk_cache=True`: its data files and blobs stay in the node disk cache (section 7); placement only, never in a key |
+| Keep an op's outputs | Name one with `p.table`: its output table, a column of a stored table, a `t.of(T)` (below) |
+| Keep a per-row op's results without adding a column to the table it reads | `p.table(name, op(t.x))`: a stored view of `_id` and the columns the op reads, with the result as column `value` |
+| Don't keep an op's or view's outputs | Leave the op's outputs unnamed, or give the view `store=False` (its columns too): no cache entry, no version; runs inside whoever reads it (a streaming call's stored `t.of(T)` tables serve its hits, section 3.4) |
+| Keep a table, its blobs and its op's cache in another store root | `store="<uri>"` on `p.table` or `p.view`: stored there; placement only (section 8, "Other store roots") |
+| Keep a table on the machines that read it | `disk_cache=True` on `p.table` or `p.view`: its data files and the blobs it names stay in the node disk cache (section 7), for an editable table and an op's output alike; kept in the catalog, so a later `p.table(name)` keeps it; placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
 | Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
-**Which ops store.** `fg.op(store=None)`, the default, resolves once per op when a job is
-planned, never per row:
+**Which ops store.** Ops take no storage option. Whether an op's outputs are stored is
+resolved once per op when a job is planned, never per row:
 - Stored, when anything in the project names an output of the op with `p.table`: its
   output table, a column assigned on a named table (`t["d"] = op(t.x)`), or a `t.of(T)`
   table of its yields. Naming `run.of(T)` stores the call itself: a rerun that reads its
   `.result` or its other yield types hits too.
-- Stored, when the op has `resume=` (resuming reads its stored yields), `disk_cache=True`,
-  or serves `p.actor` (its call log is a named table), and when a streaming call without
-  `by=` runs on a worker with `count` > 1: a DDP group runs on its own ranks, never inside
-  its reader (section 3.5).
-- Otherwise not stored, like `store=False`. An op used both named and unnamed is stored.
-- `store=True`, `store=False` or a URI (which counts as `store=True`) wins over the rule.
-  `p.table(name, store=False)` is an error: a named table is stored. `p.table(name, op(...))` over an op
-  with `store=False` is an error: read the output unnamed to keep it unstored. A
-  `store=False` column of a named table and a `store=False` call with named `t.of(T)`
-  tables stay allowed.
+- Stored, when the op has `resume=` (resuming reads its stored yields), or serves
+  `p.actor` (its call log is a named table), and when a streaming call without `by=` runs
+  on a worker with `count` > 1: a DDP group runs on its own ranks, never inside its reader
+  (section 3.5).
+- Otherwise not stored. An op used both named and unnamed is stored.
+- A column of a `store=False` view is not stored: it is computed for the view's readers.
+- `p.table(name, store=False)` is an error: a named table is stored.
 - An N→1 Value is kept with its call record either way, so an unnamed one still hits. The
   `.result` of an unnamed generator call is not: listing it runs the call again.
 - The resolved value is what enters cell keys (per-row nodes, above), in test mode and on
   a cluster alike. Results never depend on it, only what is kept.
 - `p.view` stores by default: a view always has a name.
 
-A trainer with `store=False` keeps only the `t.of(T)` tables of its yields and cannot
-resume: a failed or changed call starts again from its first row. Name its `t.of(T)`
-tables and leave `store` unset to keep the call. Job records, errors, logs and read positions are always kept; they
+A trainer with no named output keeps nothing: listing its reader runs it inside that
+reader. Naming a `t.of(T)` of it keeps the call; without `resume=`, a failed or changed
+call starts again from its first row. Job records, errors, logs and read positions are always kept; they
 are per job and per call, not per row.
 
 ## 5 Resume (training without training features)
@@ -929,7 +927,7 @@ it.
   and worker processes; processes are never shared across projects.
 - **Host policies.** `fg node --policy <file>` lists the op names, op keys and envs a host
   accepts; on such hosts code comes from the node's own env, never from a client's bundle. Each step runs only on a host that
-  accepts it. A `store=False` step or fused graph whose reader's host rejects it runs on an
+  accepts it. An unstored step or fused graph whose reader's host rejects it runs on an
   accepting host and streams to the reader; if no host accepts it, planning fails.
 - **Store credentials.** A project's store is the operator's bucket or the client's own
   (`fg store set` registers a role); short-lived credentials come with each lease.
@@ -948,14 +946,14 @@ changes only how v1 is laid out across machines, never what a user sees.
   queues: read → probe cache → queue misses → `Batch` to a worker → `Result` → commit.
   - **Buffering between steps.** A stored output is its own buffer: the producer commits
     at full speed and each reader reads the committed table at its own pace, so a fast
-    download runs ahead of a slow trainer on disk, not in RAM. A `store=False` output
+    download runs ahead of a slow trainer on disk, not in RAM. An unstored output
     goes through an in-memory queue; when the node's memory budget has no room the sender
     blocks, and the stall travels upstream until it reaches a stored step.
   - **Memory.** One limit per node (`fg node --memory`, default its cgroup limit or RAM)
     covers its workers and its buffers; the kernel enforces each worker's `memory=` and
     the total. Every queue keeps its next 4 batches in memory and shares the rest of the
     limit, a stored queue up to 64 MB; past that, stored queues spill to local disk and
-    `store=False` queues block.
+    unstored queues block.
   - **Queries.** Every SQL query (`p.sql`, `fg sql`, views, the queries of stages) sorts
     and aggregates in at most the node's buffer budget (at least 256 MB; in test mode and
     `fg sql` on a local store, the machine's memory less min(10%, 4 GB)) and spills the
@@ -987,9 +985,11 @@ changes only how v1 is laid out across machines, never what a user sees.
     excess when it first appears and each time it doubles. It holds immutable stored objects only: blobs, and 4 MB blocks of the
     Lance data, index and deletion files of tables and op caches. Manifests always come
     from the store, so a read never sees a stale version.
-    - Outputs of ops with `disk_cache=True` stay: the files a node commits are written
-      through, and the files it reads from the store or a peer are read through. The data
-      files kept are those holding the op's columns or the rows' `_id`.
+    - Tables named with `disk_cache=True` stay, with the caches of the ops that compute
+      them: the files a node commits are written through, and the files it reads from the
+      store or a peer are read through, with the blobs their rows name.
+    - Call values (an N→1 result, a generator's `.result`) stay with the blobs they name:
+      one per call, such as a checkpoint a later job loads.
     - Blobs a client uploads through a node (its code bundles, files in its tables) stay
       too, so a later job on that node reads them without fetching them back.
     - A later job still asks the store whether a blob hash is stored: those lookups read
@@ -998,7 +998,7 @@ changes only how v1 is laid out across machines, never what a user sees.
       the pack's `.blob` file, so the job reads 0 bytes of table, cache and blob payloads.
     - Everything else passes through: a blob a node writes waits on local disk for its
       upload and goes once no job of the project runs there.
-    - `store=False` outputs are never committed, so never cached.
+    - Unstored outputs are never committed, so never cached.
     - Lance reads a local-directory store directly, so test mode caches blobs only.
     - A node asking for its next partition lease gets first a range it last ran, whose
       data its cache likely holds ([partitions.md](features/partitions.md)).
@@ -1010,7 +1010,7 @@ changes only how v1 is laid out across machines, never what a user sees.
     window of pending rows, sorts by `cost`, and packs up to `max_items` / `max_cost` /
     `max_wait_ms`. A batch that runs out of GPU memory is split in half and retried; a row
     too big on its own runs alone.
-  - **`store=False` values** read by several consumers are computed once per job per
+  - **Unstored values** read by several consumers are computed once per job per
     machine.
   - **Workers.** It starts the defined workers for its host, in the machine's deployment
     mode, and restarts crashed ones.
@@ -1185,8 +1185,8 @@ frozen and versioned like the API:
   the yield index for 1→N children, so `ORDER BY _pos` is table order), `_job`, `_parent`
   and `_call` `utf8`, `_cursor`
   `list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>`:
-  the call's read positions, each in its stream parameter's table. A position in a
-  `store=False` input (a batcher) is followed by the entries its producer's `_cursor` had
+  the call's read positions, each in its stream parameter's table. A position in an
+  unstored input (a batcher) is followed by the entries its producer's `_cursor` had
   at that row, so a yield points at the stored rows it was computed from.
   Internal columns (cache keys, `fixed_size_binary(16)`) are named `__fg_*` and are ignored
   by readers.

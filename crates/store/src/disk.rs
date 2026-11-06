@@ -4,7 +4,7 @@
 //! - `blocks/<hash of path>.<n>`: 4 MB blocks of Lance data, index and deletion files, with
 //!   `<hash of path>.meta` holding the object's size and tag (`BlockCache`).
 //!
-//! Objects of `disk_cache=True` outputs are kept; everything else cached here is transient:
+//! Objects of `disk_cache=True` tables are kept; everything else cached here is transient:
 //! `release` drops it once no job of the project runs. Past the limit the least recently
 //! used go (file times; a read touches its file), so a file just handed to a reader stays
 //! while older ones remain. Manifests are
@@ -229,7 +229,7 @@ pub(crate) struct BlockCache {
 
 #[derive(Default)]
 struct Sets {
-    /// Dataset directories (`tables/t.lance`) holding `disk_cache=True` outputs: the files
+    /// Dataset directories (`tables/t.lance`) holding `disk_cache=True` tables: the files
     /// this machine writes there are cached (transient until kept), and their index and
     /// deletion files are kept.
     datasets: HashSet<String>,

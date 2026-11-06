@@ -79,7 +79,7 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   environment except its `FG_*` variables.
 - Unknown fields are errors.
 - The coordinator places each worker only on hosts that accept all its ops and its env.
-  Unplaced ops (the `default` worker), `store=False` steps and fused graphs follow the same
+  Unplaced ops (the `default` worker), unstored steps and fused graphs follow the same
   rule, so a rejected step runs on an accepting host and streams to its reader. If no host
   accepts a worker, `p.run` fails with a planning error naming each host's reason.
 - On a policy host, workers run the node's own Python and `PYTHONPATH`; the client's code

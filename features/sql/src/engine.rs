@@ -18,8 +18,8 @@ use datafusion::sql::sqlparser::ast::{
     ExcludeSelectItem, Ident, ObjectNamePart, Query, Select, SelectItem,
     SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
 };
-use fg_catalog::DELETED;
 use fg_catalog::Catalog;
+use fg_catalog::DELETED;
 use fg_core::{Budget, Error, Result, SYSTEM_COLUMNS};
 use fg_system::{
     CATALOG_TABLES, FLEET_TABLES, Fleet, Scope, catalog_table, empty_system_table, fleet_table,

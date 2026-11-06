@@ -46,7 +46,6 @@ def check(project: Project, name: str, op: Any) -> None:
         ("batch=", op._batch is not None),
         ("by=", op._by is not None),
         ("stream=", bool(op._stream)),
-        ("store=False", op._store is False),
         ("concurrency > 1", op._concurrency > 1),
     ):
         if bad:

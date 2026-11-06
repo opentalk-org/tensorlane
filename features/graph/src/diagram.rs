@@ -103,7 +103,7 @@ struct Builder<'a> {
     view_reads: &'a ViewReads,
     /// Calls whose return value something reads (`.result`, `init=`).
     result_read: BTreeSet<String>,
-    /// Box key → its markers (`store=False`, `by=`, `count=`, `@graph`), the box's second line.
+    /// Box key → its markers (`not stored`, `by=`, `count=`, `@graph`), the box's second line.
     markers: BTreeMap<String, Vec<String>>,
     /// Box key → the graphs whose calls made it: (inner nodes, name).
     graphs: BTreeMap<String, Vec<(usize, String)>>,
@@ -159,7 +159,7 @@ impl<'a> Builder<'a> {
     fn mark_op(&mut self, key: &str, op: &str) {
         if let Ok(spec) = self.ix.op(op) {
             if !spec.options.store {
-                self.mark(key, "store=False".into());
+                self.mark(key, "not stored".into());
             }
             if let Some(by) = &spec.options.by {
                 self.mark(key, format!("by={by}"));
@@ -313,7 +313,7 @@ impl<'a> Builder<'a> {
                     let sample = match store {
                         true => rows,
                         false => {
-                            marks.push("store=False".into());
+                            marks.push("not stored".into());
                             Sample::Columns {
                                 table: t.name.clone(),
                             }

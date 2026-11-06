@@ -209,25 +209,31 @@ class Project:
     def table(
         self,
         name: str,
-        source: Iterable[Mapping | Any] | Table | None = None,
+        source: Iterable[Mapping | Any] | Table | Column | None = None,
         *,
         store: bool | str | None = None,
         index: Sequence[str] = (),
         doc: str | None = None,
+        disk_cache: bool | None = None,
     ) -> Table:
-        """Name a table: literal rows (editable), an op's output Table, or None (empty editable)."""
+        """Name a table: literal rows (editable), an op's output Table, a per-row op's Column
+        (its own table over the rows it reads), or None (empty editable)."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("table names are non-empty, contain no '.', and do not start with '_'")
         if store is False:
             raise ValueError(
                 f"p.table({name!r}, store=False): a named table is stored; "
-                "read an op's output unnamed to keep it unstored"
+                "leave an op's output unnamed to keep it unstored"
             )
         if not (store is None or store is True or (isinstance(store, str) and store)):
             raise TypeError(f"p.table({name!r}): store= is True, None or a store URI")
+        if disk_cache is not None and not isinstance(disk_cache, bool):
+            raise TypeError(f"p.table({name!r}): disk_cache= is True, False or None")
+        if isinstance(source, Column):
+            return self._column_table(name, source, store, index, doc, disk_cache)
         columns = _index_columns(name, index)
         _check_doc(name, doc)
-        t = self._named_table(name, source, store)
+        t = self._named_table(name, source, store, disk_cache)
         object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_index", columns)
         object.__setattr__(t, "_doc", doc)
@@ -235,18 +241,24 @@ class Project:
         return t
 
     def _named_table(
-        self, name: str, source: Iterable[Mapping | Any] | Table | None, store: bool | str | None
+        self,
+        name: str,
+        source: Iterable[Mapping | Any] | Table | None,
+        store: bool | str | None,
+        disk_cache: bool | None,
     ) -> Table:
         location = self._location(store) if isinstance(store, str) else None
         if source is None:
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
-            if self._runtime.declare(name, location) is not None:
+            kind, kept = self._runtime.declare(name, location, disk_cache)
+            if kind is not None:
                 # An op's output or a view the project has: read as committed, its definition
                 # kept; a later p.table(name, source) in this script fills it (a loop).
                 t = Table(self, name=name, existing=True)
             else:
                 t = Table(self, name=name, editable=True)
+            object.__setattr__(t, "_disk_cache", kept)
             self._tables[name] = t
             self._declared.add(name)
             return t
@@ -255,22 +267,6 @@ class Project:
                 raise ValueError(f"that table is already named {source.name!r}")
             if source._node is None:
                 raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
-            op = source._node.op if isinstance(source._node, CallNode) else None
-            if op is not None and op._store is False:
-                raise ValueError(
-                    f"op {op.name!r} has store=False, but p.table stores the table it names: "
-                    "read the op's output directly, unnamed, to keep it unstored"
-                )
-            if (
-                op is not None
-                and isinstance(op._store, str)
-                and isinstance(store, str)
-                and self._location(op._store) != location
-            ):
-                raise ValueError(
-                    f"p.table({name!r}, store={store!r}) over op {op.name!r} with store={op._store!r}: "
-                    "an op's outputs and its cache are in one store; name one store"
-                )
             if name in self._declared:
                 # Filling a declared table closes a feedback loop (design 3.10): readers of the
                 # declared table now read this node's output, and it is no longer editable.
@@ -278,20 +274,88 @@ class Project:
                 object.__setattr__(self._tables[name], "_filled_by", source)
                 self._declared.discard(name)
             object.__setattr__(source, "_name", name)
+            object.__setattr__(source, "_disk_cache", bool(disk_cache))
             self._tables[name] = source
             return source
-        if isinstance(source, Column | Value):
-            raise TypeError("p.table(name, source) takes rows or a Table; name a column with t['col'] = ...")
+        if isinstance(source, Value):
+            raise TypeError("p.table(name, source) takes rows, a Table or a per-row op's Column, not a Value")
         rows = [_row_dict(r) for r in source]
         batch = _encode_rows(rows, self._put_blob)
         sink = pa.BufferOutputStream()
         with pa.ipc.new_stream(sink, batch.schema) as w:
             w.write_batch(batch)
-        self._runtime.declare(name, location)
+        _, kept = self._runtime.declare(name, location, bool(disk_cache))
         self._runtime.sync_literal(name, batch, blake3_hex(sink.getvalue().to_pybytes()))
         t = Table(self, name=name, editable=True)
+        object.__setattr__(t, "_disk_cache", kept)
         self._tables[name] = t
         return t
+
+    def _column_table(
+        self,
+        name: str,
+        column: Column,
+        store: bool | str | None,
+        index: Sequence[str],
+        doc: str | None,
+        disk_cache: bool | None,
+    ) -> Table:
+        """`p.table(name, op(t.x))`: a stored view of the rows of `t` the op reads (`_id` and
+        those columns), with the op's result as its column `value`. `t` keeps no new column;
+        cell keys do not depend on the table, so cells computed elsewhere are hits."""
+        node = column._node
+        if (
+            not isinstance(node, CallNode)
+            or node.shape not in ("row", "row_stream")
+            or not column._name.startswith("~")
+        ):
+            raise TypeError(
+                f"p.table({name!r}, column) names the result of a per-row op; "
+                f"{column._table.name}.{column._name} is a column of a table already"
+            )
+        base = node.row_table
+        if base is None or base.name is None:
+            raise ValueError(
+                f"p.table({name!r}, column): the op reads rows of an unnamed table; name it first"
+            )
+        needed: list[str] = []
+
+        def inputs(n: CallNode) -> None:
+            for _, v in n.args:
+                if isinstance(v, Column) and v._table is base:
+                    if isinstance(v._node, CallNode) and v._name.startswith("~"):
+                        inputs(v._node)
+                    elif v._name not in needed:
+                        needed.append(v._name)
+
+        inputs(node)
+        cols = ", ".join(f'"{c}"' for c in ["_id", *needed])
+        view = self.view(
+            name,
+            f'SELECT {cols} FROM "{base.name}"',
+            store=True if store is None else store,
+            index=index,
+            doc=doc if doc is not None else node.op._doc,
+            disk_cache=bool(disk_cache),
+        )
+
+        def rebase(n: CallNode) -> Column:
+            args = []
+            for p, v in n.args:
+                if isinstance(v, Column) and v._table is base:
+                    v = (
+                        rebase(v._node)
+                        if isinstance(v._node, CallNode) and v._name.startswith("~")
+                        else view[v._name]
+                    )
+                args.append((p, v))
+            moved = CallNode(n.op, n.shape, args, n.consts, view, n.key_base)
+            view._hidden[moved.id] = moved
+            return Column(view, f"~{moved.id}", moved)
+
+        view["value"] = rebase(node)
+        object.__setattr__(view, "_value", view.value)
+        return view
 
     def _append(self, table: str, rows: Iterable[Mapping | Any]) -> None:
         recs = [_row_dict(r) for r in rows]
@@ -321,9 +385,14 @@ class Project:
         store: bool | str = True,
         index: Sequence[str] = (),
         doc: str | None = None,
+        disk_cache: bool = False,
     ) -> Table:
         """A SQL node over other tables."""
         _check_doc(name, doc)
+        if not isinstance(disk_cache, bool):
+            raise TypeError(f"p.view({name!r}): disk_cache= is True or False")
+        if disk_cache and store is False:
+            raise ValueError(f"view {name!r}: disk_cache= keeps stored rows; a store=False view keeps none")
         if not (isinstance(store, bool) or (isinstance(store, str) and store)):
             raise TypeError(f"p.view({name!r}): store= is True, False or a store URI")
         if isinstance(store, str):
@@ -344,6 +413,7 @@ class Project:
             self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))
         t = Table(self, name=name, node=ViewNode(sql, params or {}, store is not False, inputs))
         object.__setattr__(t, "_store", store)
+        object.__setattr__(t, "_disk_cache", disk_cache)
         object.__setattr__(t, "_index", columns)
         object.__setattr__(t, "_doc", doc)
         self._runtime.set_index(name, columns)
@@ -451,7 +521,7 @@ class Project:
         if not targets:
             raise ValueError("p.diagram needs at least one target")
         b = Builder(self)
-        for t in targets:
+        for t in _with_values(targets):
             b.target(t)
         return self._runtime.diagram(json.dumps(b.spec()))
 
@@ -466,6 +536,7 @@ class Project:
         idle_ms: int | None = None,
     ) -> str:
         """The JSON run request of a job over `targets`."""
+        targets = _with_values(targets)
         b = Builder(self)
         target_specs = [b.target(t) for t in targets]
         spec = b.spec()
@@ -685,6 +756,15 @@ def _credentials() -> tuple[str | None, str]:
     else:
         raise FileNotFoundError("no cluster CA: set FG_CA to the cluster's ca.pem (printed by `fg server`)")
     return token, ca
+
+
+def _with_values(targets: Sequence[Column | Table | Value]) -> list[Column | Table | Value]:
+    """The targets, with the `value` column of each table that names a per-row op's column."""
+    out = list(targets)
+    out += [
+        t._value for t in targets if isinstance(t, Table) and t._value is not None and t._value not in out
+    ]
+    return out
 
 
 def _graph_names() -> set[str]:

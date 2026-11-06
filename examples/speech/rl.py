@@ -90,9 +90,9 @@ def train(batches: Iterable[list[dict]], initial: Checkpoint, learning_rate: flo
 
 # ── ops ─────────────────────────────────────────────────────────────────────────
 player = fg.op(play)
-fetch = fg.op(load_frames, store=False)                # read from the file each time, not stored
+fetch = fg.op(load_frames)                             # unnamed: read from the file each time, not stored
 advantage = fg.op(Advantage, init=dict(value_model="critic-v1"), batch=fg.Batch(max_items=64))
-batcher = fg.op(batches, store=False)                  # batches go straight to the trainer
+batcher = fg.op(batches)                               # unnamed: batches go straight to the trainer
 trainer = fg.op(train, resume="initial")
 
 

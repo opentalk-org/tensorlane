@@ -169,6 +169,10 @@ class Table:
         object.__setattr__(self, "_filled_by", None)
         object.__setattr__(self, "_index", [])
         object.__setattr__(self, "_doc", None)
+        # `disk_cache=` of the p.table / p.view naming it: machines keep its files and blobs.
+        object.__setattr__(self, "_disk_cache", False)
+        # p.table(name, op(t.x)): its `value` column, run whenever the table is.
+        object.__setattr__(self, "_value", None)
         # `store=` of the p.table / p.view naming it: where it is kept (a URI) or whether.
         object.__setattr__(self, "_store", None)
 

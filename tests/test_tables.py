@@ -412,16 +412,30 @@ def test_gc_removes_what_a_move_left_in_the_old_store(p, tmp_path):
     assert p.get(r["made"]).read_text() == "HELLO"
 
 
+@pytest.mark.in_process("reopens the store as a second test-mode project")
+def test_a_table_keeps_its_disk_cache_setting_when_reopened(p, tmp_path):
+    store = p._runtime.store_uri.removeprefix("file://")
+    t = p.table("clips", [{"id": "a"}], disk_cache=True)
+    t.append([{"id": "b"}])
+    again = fg.project(p.name, store=store)
+    assert again.table("clips")._disk_cache is True, "set before, kept"
+    assert again.table("clips", disk_cache=False)._disk_cache is False
+    assert fg.project(p.name, store=store).table("clips")._disk_cache is False
+    # A definition sets it.
+    p.table("rows", [{"id": "a"}], disk_cache=True)
+    p.table("rows", [{"id": "a"}])
+    assert fg.project(p.name, store=store).table("rows")._disk_cache is False
+
+
 def test_a_store_that_cannot_hold_a_table_fails_at_definition(p, tmp_path):
     with pytest.raises(ValueError, match="store=False"):
         p.table("t", [{"id": "a"}], store=False)
-    a, b = tmp_path / "a", tmp_path / "b"
+    a = tmp_path / "a"
     docs = p.table("docs", [{"id": "a", "path": "x"}])
-    with pytest.raises(ValueError, match="in one store"):
-        p.table("words", fg.op(lines, store=str(a))(docs.path), store=str(b))
-    docs["made"] = fg.op(make_file, store=str(a))(docs.path)
+    docs["made"] = fg.op(make_file)(docs.path)
+    made = p.table("made", fg.op(make_file)(docs.path), store=str(a))
     with pytest.raises(ValueError, match="several stores"):
-        p.run(docs.made)
+        p.run(docs.made, made)
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0o500)
@@ -432,12 +446,12 @@ def test_a_store_that_cannot_hold_a_table_fails_at_definition(p, tmp_path):
     locked.chmod(0o700)
 
 
-def test_a_view_and_an_op_keep_their_rows_in_the_store_they_name(p, tmp_path):
+def test_a_view_and_an_op_output_keep_their_rows_in_the_store_their_names_give(p, tmp_path):
     views, ops = tmp_path / "views", tmp_path / "ops"
     src = tmp_path / "a.txt"
     src.write_text("one\ntwo")
     docs = p.table("docs", [{"id": "a", "path": str(src)}])
-    words = p.table("words", fg.op(lines, store=str(ops))(docs.path))
+    words = p.table("words", fg.op(lines)(docs.path), store=str(ops))
     big = p.view("big", "SELECT _id, line FROM words WHERE line <> 'one'", store=str(views))
     j = p.run(words, big).wait()
     assert j.status == "succeeded", j._error

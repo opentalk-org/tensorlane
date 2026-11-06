@@ -200,7 +200,7 @@ def make_train(log: str):
 
 def prepare_project(p, log, revision, seed, learning_rate, evaluate_version=1):
     hf = fg.op(hf_rows, name="hf_rows")
-    to16 = fg.op(to_16k, store=False)
+    to16 = fg.op(to_16k)
     feats = fg.op(make_features(log), name="features", batch=fg.Batch(max_items=64))
     split = fg.op(make_split(log), name="assign_split")
     train_asr = fg.op(

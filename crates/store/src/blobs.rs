@@ -81,7 +81,7 @@ pub struct BlobStore {
     dataset: Arc<tokio::sync::Mutex<Option<Arc<Dataset>>>>,
     disk: Arc<DiskCache>,
     lance: Arc<LanceSession>,
-    /// Blobs named by outputs of `disk_cache=True` ops: kept when cached (until `release`).
+    /// Blobs named by `disk_cache=True` tables and call values: kept when cached (until `release`).
     keep: Arc<std::sync::Mutex<HashSet<String>>>,
     /// KB of the ranged reads of `fetch_many` in flight (`READ_BYTES`).
     reads: Arc<tokio::sync::Semaphore>,
@@ -631,7 +631,7 @@ impl BlobStore {
         self.disk.added(&self.cache.join(hash), len, !kept);
     }
 
-    /// Keep these blobs in the disk cache (they are outputs of a `disk_cache=True` op): the
+    /// Keep these blobs in the disk cache (named by a `disk_cache=True` table or a call value): the
     /// cached ones stay, and the others stay once cached.
     pub fn keep<I: IntoIterator<Item = String>>(&self, hashes: I) {
         let mut keep = self.keep.lock().unwrap();

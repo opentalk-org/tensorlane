@@ -9,5 +9,5 @@ mod layout;
 mod loops;
 
 pub use diagram::{Counts, Described, Flow, Sample, describe, merge};
-pub use index::{DiskCached, GraphIndex, Input, InputKind, Kept};
+pub use index::{DiskCached, GraphIndex, Input, InputKind};
 pub use layout::{BoxKind, Diagram, Edge, NodeBox, render};

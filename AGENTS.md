@@ -10,7 +10,7 @@ set-based ones wait; stored views are kept up to date from version diffs), exter
 Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, zone maps and
 `index=` BTREEs, system tables, dynamic batching in the node runtime, async ops, classes
 with `init` Values, `@fg.graph`
-(fusion is recorded; in test mode every step already runs in one process), `store=False`
+(fusion is recorded; in test mode every step already runs in one process), unstored
 per-row ops, tables kept in other store roots (`store=` a URI), sealed secrets, `fg sql`, retention applied every hour and by `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui`, `fg.tables` with `doc=`, `current` on `fg.ops` and `fg.recipes`, `p.drop`, where a per-row call's time goes (`fg.calls`) and where each stage waits (`fg.edges`), stored columns run by a script that does not define them, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
 (ranks are threads in test mode; ops load from the job's pickled call sites, as workers do), live editable tables, `follow=True` within one process,
@@ -189,7 +189,7 @@ Processes, each speaking FGP (Fieldgraph Protocol):
   contract.
 
 A row's path: source op → commit → read by the next node → cache probe → misses batched to
-a worker → `Result` → commit. Stored outputs buffer on disk; `store=False` edges are bounded
+a worker → `Result` → commit. Stored outputs buffer on disk; unstored edges are bounded
 in-memory queues. Details and diagrams: `docs/architecture.md`.
 
 ## Code structure: features

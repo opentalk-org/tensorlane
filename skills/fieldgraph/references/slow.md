@@ -24,7 +24,7 @@ SELECT op, count(*) AS batches, sum(rows_in) AS rows, sum(worker_s) AS worker, s
 |---|---|---|
 | `worker` | the function itself | more processes: `p.worker(..., count=4)`; `batch=fg.Batch(...)` for vectorized code; a GPU worker |
 | `wait` | rows queue for busy processes | more processes (`count=`), or `concurrency=` for `async def` ops |
-| `blob` | input files move to the worker | `disk_cache=True` on the op producing them, or a worker on the machine holding them (`hosts=`) |
+| `blob` | input files move to the worker | `disk_cache=True` on the `p.table` or `p.view` holding them, or a worker on the machine holding them (`hosts=`) |
 | `transfer` | batches cross the network or get copied | a worker on the node holding the data (`hosts=`); smaller outputs |
 | `blocked_s` (step 1) | readers downstream are slower | look at the op reading this one |
 | `starved_s` everywhere | the source is slow | look at the source op or the input table |
@@ -58,10 +58,11 @@ Each rule below cost a benchmark run when it was missed:
 - **Time a small sample of every phase first**, about 100 files and one pass, before
   moving a whole dataset. Through a cluster on an R2 store, `append` with files costs about
   200 ms per new file (one store lookup each), against 2 ms on a local store.
-- **On an R2 or S3 store, load files with an op that has `disk_cache=True`.** Its blobs
-  stay on the machines that read them: a second pass read 0 bytes from R2, against a full
-  download every pass without it. Files added with `p.table(...)` and `append` are not
-  kept in test mode. Measure network bytes before calling a run warm.
+- **On an R2 or S3 store, name the table holding the files with `disk_cache=True`**
+  (`p.table("clips", disk_cache=True)`, for appended rows and op outputs alike). Its files
+  and blobs stay on the machines that read them: a second pass read 0 bytes from R2,
+  against a full download every pass without it. The setting is kept with the table.
+  Measure network bytes before calling a run warm.
 - **Compare numbers from the same job.** Time the function inside the op with `print`;
   the lines land in `fg.logs.line`. Then compare them with that job's `fg.calls.worker_s`.
   On a shared host, run the two cases in alternating rounds rather than one after the
