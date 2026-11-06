@@ -58,9 +58,10 @@ Each rule below cost a benchmark run when it was missed:
 - **Time a small sample of every phase first**, about 100 files and one pass, before
   moving a whole dataset. Through a cluster on an R2 store, `append` with files costs about
   200 ms per new file (one store lookup each), against 2 ms on a local store.
-- **Remote blobs are fetched again on every pass.** Neither test mode nor a node keeps a
-  local copy of blobs it reads from an R2 or S3 store. A "warm" run downloads the data
-  again, so measure network bytes before calling a run warm.
+- **On an R2 or S3 store, load files with an op that has `disk_cache=True`.** Its blobs
+  stay on the machines that read them: a second pass read 0 bytes from R2, against a full
+  download every pass without it. Files added with `p.table(...)` and `append` are not
+  kept in test mode. Measure network bytes before calling a run warm.
 - **Compare numbers from the same job.** Time the function inside the op with `print`;
   the lines land in `fg.logs.line`. Then compare them with that job's `fg.calls.worker_s`.
   On a shared host, run the two cases in alternating rounds rather than one after the
