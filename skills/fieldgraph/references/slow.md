@@ -37,3 +37,33 @@ SELECT op, count(*) AS batches, sum(rows_in) AS rows, sum(worker_s) AS worker, s
   few seconds.
 - Rerun after one change and compare `job.progress()` throughput. Changing two options at
   once hides which one helped.
+
+## Measuring throughput
+
+Each rule below cost a benchmark run when it was missed:
+
+- **Measure CPU work on a local cluster** (`fg server` + `fg node`), never in test mode.
+  Test mode runs ops as threads in one process, so Python ops share the GIL: 5 workers
+  decoded audio at a third of a plain process pool's rate.
+- **A cluster has its own catalog** (`FG_STATE_DIR`). It cannot serve tables written in
+  test mode: load the data through the cluster.
+- **Use release builds** of `fg` and of the Python extension. Check free memory before
+  building: one `rustc` process needs about 3 GB, so build with `CARGO_BUILD_JOBS=2` on a
+  small host.
+- **One BLAS thread per worker process.** Set `OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1`
+  in the environment of `fg node` (its workers inherit it). Otherwise every NumPy process
+  starts a thread per core.
+- **Leave cores for the runtime.** The node and the process consuming the stream use CPU
+  too: on 6 cores, 5 decode workers ran slower than 4.
+- **Time a small sample of every phase first**, about 100 files and one pass, before
+  moving a whole dataset. Through a cluster on an R2 store, `append` with files costs about
+  200 ms per new file (one store lookup each), against 2 ms on a local store.
+- **Remote blobs are fetched again on every pass.** Neither test mode nor a node keeps a
+  local copy of blobs it reads from an R2 or S3 store. A "warm" run downloads the data
+  again, so measure network bytes before calling a run warm.
+- **Compare numbers from the same job.** Time the function inside the op with `print`;
+  the lines land in `fg.logs.line`. Then compare them with that job's `fg.calls.worker_s`.
+  On a shared host, run the two cases in alternating rounds rather than one after the
+  other.
+- **Report wall time next to rates.** A rate measured from the first example to the last
+  excludes setup, which was 10–17 s per run on R2.

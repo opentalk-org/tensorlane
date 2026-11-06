@@ -45,7 +45,7 @@ Orient with one query, act with one script, verify, stop.
    | Train a model: metrics, checkpoints, resume | [training.md](references/training.md) |
    | Let people correct outputs (human in the loop) | [review.md](references/review.md) |
    | A job failed or hangs | [debug.md](references/debug.md) |
-| A job is slow: find the op that limits it and why | [slow.md](references/slow.md) |
+| A job is slow, or measuring throughput: the op that limits it and why | [slow.md](references/slow.md) |
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
 
 3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"` and that
@@ -66,3 +66,4 @@ Orient with one query, act with one script, verify, stop.
 | `cannot pickle` | The op holds a lock, socket or open file. Create it inside the function, or in a class op's `__init__`. |
 | `only editable tables` | `append`, `update` and `delete` work on tables made by `p.table` from rows or `None`, not on op outputs. |
 | `p.drop(…): … read it` | Drop or redefine the tables named first. |
+| `need … GB, more than the … GB its memory limit leaves for workers` | Each process reserves `memory=` (default 4GB): give `p.worker(..., memory=...)` its real peak. |
