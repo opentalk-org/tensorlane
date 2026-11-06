@@ -60,8 +60,8 @@ Each rule below cost a benchmark run when it was missed:
   200 ms per new file (one store lookup each), against 2 ms on a local store.
 - **On an R2 or S3 store, name the table holding the files with `disk_cache=True`**
   (`p.table("clips", disk_cache=True)`, for appended rows and op outputs alike). Its files
-  and blobs stay on the machines that read them: a second pass read 0 bytes from R2,
-  against a full download every pass without it. The setting is kept with the table. A
+  and blobs stay on the machines that read them: a second pass fetched 0 of 2,956 files
+  from R2, against all 2,956 again without it. The setting is kept with the table. A
   view over the table does not inherit it: set it on the view the job reads too.
 - **Count fetches before calling a run warm.** With `FG_LOG=fg_workers=info`, a node logs
   `blob from the object store` for each blob it fetches. Host network counters include
@@ -71,4 +71,7 @@ Each rule below cost a benchmark run when it was missed:
   On a shared host, run the two cases in alternating rounds rather than one after the
   other.
 - **Report wall time next to rates.** A rate measured from the first example to the last
-  excludes setup, which was 10–17 s per run on R2.
+  excludes setup, which was 10–19 s per run on R2. A node fetches files during setup, so
+  that rate overstates a cold read: 992 MB/s for a pass that lasted 0.9 s after 13.4 s of
+  setup. When every row is queued before the reader starts, the span collapses (88,748
+  rows/s): drop such runs.

@@ -46,6 +46,11 @@ print(job.status)
   `_id` plus an index.
 - Give every table and view `doc=` and every op a docstring. `fg.tables` and `fg.ops` show
   them to the next agent.
+- What is named is stored and cached; an unnamed op output is computed inside whoever
+  reads it, in every job. Ops take no storage option. To keep a slow per-row result
+  without adding a column to a table you must not change, name it as its own table:
+  `asr = p.table("asr", fg.op(transcribe)(rec.audio))` holds `_id`, the columns the op
+  reads and the result as `value`; `p.run(asr)` computes it.
 - Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates.
 - An op that calls a service (a model server, an API) lets connection errors raise:
   Fieldgraph retries them (`retries=`, `timeout=`) and keeps them out of the cache.
