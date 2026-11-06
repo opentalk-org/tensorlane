@@ -77,7 +77,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
-- `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
+- `deploy/docker/` - The worker base image (`BASE_IMAGE`): Python 3.13, the CUDA 12 runtime and the fieldgraph wheel
+- `.github/workflows/release.yml` - Builds the wheel and the worker image; a `v*` tag publishes them to PyPI and ghcr.io
 - `skills/fieldgraph/` - The agent skill: `SKILL.md` (rules, one orient query, a task table, errors and what to do) loads when it triggers; `references/` holds one use case per file (new data, editing an op, pipelines, training, human review, debugging, a slow job, SQL), each a short story and code. `tests/test_sql.py` runs every block of every file
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 
