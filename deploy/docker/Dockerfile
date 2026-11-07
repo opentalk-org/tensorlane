@@ -1,4 +1,4 @@
-# Fieldgraph in a container: the CUDA 12 runtime, Python 3.13 with the fieldgraph wheel (its
+# Fieldgraph in a container: the CUDA 12 runtime, Python 3.12 with the fieldgraph wheel (its
 # `fg` script and the workers' Python) and uv for worker envs. A node joins a coordinator:
 #   docker run --gpus all --network host -e FG_TOKEN=... -v /path/ca.pem:/ca.pem -e FG_CA=/ca.pem \
 #     ghcr.io/indoxer/fieldgraph fg node --connect fg://coordinator:7333
@@ -11,7 +11,8 @@ LABEL org.opencontainers.image.source="https://github.com/Indoxer/fieldgraph"
 COPY --from=ghcr.io/astral-sh/uv:0.13.0 /uv /usr/local/bin/uv
 ENV UV_PYTHON_INSTALL_DIR=/opt/python UV_LINK_MODE=copy
 COPY dist/*.whl /tmp/wheels/
-RUN uv venv /opt/fieldgraph --python 3.13 \
+# Python 3.13 workers segfault in the interpreter (on 3.12 the same wheel passes).
+RUN uv venv /opt/fieldgraph --python 3.12 \
     && VIRTUAL_ENV=/opt/fieldgraph uv pip install --no-cache /tmp/wheels/*.whl \
     && rm -rf /tmp/wheels
 ENV PATH=/opt/fieldgraph/bin:$PATH FG_PYTHON=/opt/fieldgraph/bin/python FG_NO_CGROUP=1

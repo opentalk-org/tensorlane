@@ -95,11 +95,11 @@ debug = false
 [profile.release]
 debug = "line-tables-only"
 
-# The wheel on PyPI (`maturin build --profile dist`): one codegen unit and fat LTO drop the
-# generic instances `_native` never calls; PyPI takes files up to 100 MB.
+# The wheel on PyPI (`maturin build --profile dist`), which takes files up to 100 MB: size
+# over speed makes it 70 MB, where `release` is 109 MB. LTO saves 3 MB more and needs more
+# memory than a 7 GB CI runner has.
 [profile.dist]
 inherits = "release"
 debug = false
 strip = true
-lto = "fat"
-codegen-units = 1
+opt-level = "s"
