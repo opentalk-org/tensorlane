@@ -193,21 +193,21 @@ def test_placement_errors_fail_at_run(cluster, monkeypatch, module, counter):
         p.run(t.d)
 
 
-def test_a_worker_on_another_python_refuses_the_job_code(cluster, monkeypatch, module, counter):
-    # Bytecode pickled by another Python version crashes the worker that runs it.
+def test_workers_run_the_client_python_version(cluster, monkeypatch):
+    # A node whose Python is not the client's builds that version's env for the workers.
     from fieldgraph.workers import bundle
 
+    other = "3.13" if sys.version_info[:2] != (3, 13) else "3.12"
+    monkeypatch.setattr(bundle, "PYTHON", other)
     cluster.node("a")
-    m = counted_ops(module, counter.path)
     p = cluster.project(monkeypatch)
-    t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
-    double = fg.op(m.double)
-    t["d"] = double(t.x)
-    p.worker("w", ops=[double])
-    monkeypatch.setattr(bundle, "PYTHON", "3.0")
-    p.run(t.d).wait(120)
-    [err] = rows(p, "SELECT DISTINCT message FROM fg.errors WHERE op = 'double'")
-    assert "pickled by Python 3.0" in err["message"], err["message"]
+    t = p.table("one", [{"id": "a", "x": 1}])
+    op = fg.op(python_version)
+    t["v"] = op(t.x)
+    p.worker("w", ops=[op])
+    job = p.run(t.v).wait(300)
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT v FROM one")[0]["v"].startswith(f"{other}.")
 
 
 def other_disk_at(path: pathlib.Path, disk: pathlib.Path) -> tuple[str, ...]:

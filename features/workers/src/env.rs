@@ -26,6 +26,32 @@ pub struct Env {
     pub rootfs: Option<PathBuf>,
 }
 
+/// What a worker needs besides its op's packages, for a Python that is not the node's own.
+pub(crate) const WORKER_PACKAGES: [&str; 3] = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"];
+
+/// The Python an env is built for: the node's own, or the client's version when the node
+/// runs another: a uv-managed build, which the manylinux wheels of PyPI load on any distro
+/// (a system Python of NixOS does not).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Python {
+    Own(PathBuf),
+    Version(String),
+}
+
+impl Python {
+    /// What `uv --python` takes, and the version that is part of an env's identity.
+    fn request_and_version(&self) -> Result<(std::ffi::OsString, String)> {
+        Ok(match self {
+            Python::Own(p) => (p.clone().into(), python_version(p)?),
+            Python::Version(v) => (v.into(), v.clone()),
+        })
+    }
+
+    fn managed(&self) -> bool {
+        matches!(self, Python::Version(_))
+    }
+}
+
 /// Lockfiles with path, directory, editable or git sources hold private packages: they
 /// build in a cache of their own project, never in the machine-wide one.
 fn has_private_sources(lock: &str) -> bool {
@@ -67,7 +93,7 @@ pub fn env_paths(root: &Path, project: &str, lock: &str, py_version: &str) -> (P
 
 /// Build (or reuse) the uv env of `project_dir` (a directory with `pyproject.toml` and
 /// `uv.lock`) for `python`. Concurrent builds of the same env wait for the first.
-pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> Result<Env> {
+pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Python) -> Result<Env> {
     let lock_path = project_dir.join("uv.lock");
     let lock = std::fs::read_to_string(&lock_path).map_err(|e| {
         Error::Definition(format!(
@@ -81,7 +107,7 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
             project_dir.display()
         )));
     }
-    let version = python_version(python)?;
+    let (request, version) = python.request_and_version()?;
     let (dir, uv_cache) = env_paths(root, project, &lock, &version);
     std::fs::create_dir_all(dir.parent().unwrap())?;
     std::fs::create_dir_all(&uv_cache)?;
@@ -89,7 +115,11 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
     let _lock = FileLock::acquire(&dir.with_extension("lock"))?;
     if !ready.exists() {
         tracing::info!(env = %dir.display(), "building worker env");
-        let out = Command::new(crate::launch::which("uv").unwrap_or_else(|| "uv".into()))
+        let mut uv = Command::new(crate::launch::which("uv").unwrap_or_else(|| "uv".into()));
+        if python.managed() {
+            uv.arg("--managed-python");
+        }
+        let out = uv
             .args([
                 "sync",
                 "--frozen",
@@ -99,7 +129,7 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
             ])
             .arg(project_dir)
             .arg("--python")
-            .arg(python)
+            .arg(&request)
             .env("UV_PROJECT_ENVIRONMENT", &dir)
             .env("UV_CACHE_DIR", &uv_cache)
             .env("UV_LINK_MODE", "hardlink")
@@ -112,6 +142,61 @@ pub fn build(root: &Path, project: &str, project_dir: &Path, python: &Path) -> R
                 project_dir.display(),
                 String::from_utf8_lossy(&out.stderr)
             )));
+        }
+        std::fs::write(&ready, format!("{version}\n"))?;
+    }
+    Ok(Env {
+        python: dir.join("bin").join("python"),
+        dir: Some(dir),
+        rootfs: None,
+    })
+}
+
+/// The env of a job without a lockfile whose client runs Python `version` where the node
+/// runs another: that Python with the worker's packages, shared by every job on the machine.
+pub fn bare(root: &Path, version: &str) -> Result<Env> {
+    let dir = root.join("envs").join(format!("python-{version}"));
+    let uv_cache = root.join("uv");
+    std::fs::create_dir_all(dir.parent().unwrap())?;
+    std::fs::create_dir_all(&uv_cache)?;
+    let ready = dir.join(".fg-ready");
+    let _lock = FileLock::acquire(&root.join("envs").join(format!("python-{version}.lock")))?;
+    if !ready.exists() {
+        tracing::info!(env = %dir.display(), "building worker env");
+        let uv = crate::launch::which("uv").ok_or_else(|| {
+            Error::Worker(format!(
+                "the client runs Python {version}, which is not this node's: building it needs uv on PATH"
+            ))
+        })?;
+        let python = dir.join("bin").join("python");
+        let venv = vec![
+            "venv".into(),
+            "--managed-python".into(),
+            "--python".into(),
+            version.into(),
+            dir.clone().into_os_string(),
+        ];
+        let mut install: Vec<std::ffi::OsString> = vec![
+            "pip".into(),
+            "install".into(),
+            "--python".into(),
+            python.clone().into(),
+        ];
+        install.extend(WORKER_PACKAGES.iter().map(Into::into));
+        for args in [venv, install] {
+            let out = Command::new(&uv)
+                .args(&args)
+                .env("UV_CACHE_DIR", &uv_cache)
+                .env("UV_LINK_MODE", "hardlink")
+                .env_remove("VIRTUAL_ENV")
+                .output()
+                .map_err(|e| Error::Worker(format!("running uv: {e}")))?;
+            if !out.status.success() {
+                return Err(Error::Worker(format!(
+                    "building the Python {version} worker env: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
         }
         std::fs::write(&ready, format!("{version}\n"))?;
     }

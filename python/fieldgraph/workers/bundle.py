@@ -131,6 +131,7 @@ def code_ref(client: Any, nodes: dict[str, Any], root: pathlib.Path) -> dict[str
         "root": str(root),
         "paths": _import_paths(root),
         "host": os.environ.get("FG_HOST_ID") or socket.gethostname(),
+        "python": PYTHON,
     }
 
 

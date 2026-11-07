@@ -230,6 +230,8 @@ pub struct NodeHost {
     /// Woken when a worker process connects or becomes free.
     pub(crate) notify: Notify,
     overlay: Vec<PathBuf>,
+    /// The version of `opts.python` (`3.12`).
+    python: String,
     /// Calls relayed for peers: (peer, call) → the local process running it and its call.
     relayed: Mutex<HashMap<(String, u64), Relayed>>,
     /// Stream parameters of calls running on peers' processes, by (peer node, call): the
@@ -386,11 +388,11 @@ async fn join_coordinator(
     Ok((coord, incoming, joined))
 }
 
-fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
+fn overlay_paths(python: &Path) -> Result<(Vec<PathBuf>, String)> {
     let out = std::process::Command::new(python)
         .args([
             "-c",
-            "import os, fieldgraph, pyarrow\nprint(os.path.dirname(os.path.dirname(fieldgraph.__file__)))\nprint(os.path.dirname(os.path.dirname(pyarrow.__file__)))",
+            "import os, sys, fieldgraph, pyarrow\nprint('%d.%d' % sys.version_info[:2])\nprint(os.path.dirname(os.path.dirname(fieldgraph.__file__)))\nprint(os.path.dirname(os.path.dirname(pyarrow.__file__)))",
         ])
         .output()
         .map_err(|e| Error::Worker(format!("running {}: {e}", python.display())))?;
@@ -401,10 +403,10 @@ fn overlay_paths(python: &Path) -> Result<Vec<PathBuf>> {
             String::from_utf8_lossy(&out.stderr)
         )));
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(PathBuf::from)
-        .collect())
+    let out = String::from_utf8_lossy(&out.stdout);
+    let mut lines = out.lines();
+    let version = lines.next().unwrap_or_default().to_string();
+    Ok((lines.map(PathBuf::from).collect(), version))
 }
 
 /// The name peers dial this node's data port by, and its certificate is valid for: the
@@ -486,7 +488,7 @@ impl NodeHost {
     /// where workers and peers connect, once both listen.
     pub async fn run(opts: NodeOptions, ready: impl FnOnce(&str)) -> Result<()> {
         lower_oom_score();
-        let overlay = overlay_paths(&opts.python)?;
+        let (overlay, python) = overlay_paths(&opts.python)?;
         std::fs::create_dir_all(&opts.run_dir)?;
         let (coord, mut incoming, joined) = join_coordinator(&opts, None, vec![]).await?;
         let id = joined["node"].as_str().unwrap_or_default().to_string();
@@ -515,6 +517,7 @@ impl NodeHost {
             peers: Default::default(),
             notify: Notify::new(),
             overlay,
+            python,
             relayed: Mutex::default(),
             peer_feeds: PeerFeeds::default(),
             announcers: Mutex::default(),
@@ -1221,17 +1224,26 @@ impl NodeHost {
                 .await
                 .map_err(Error::worker)??;
         }
+        let python = if code.python == self.python {
+            env::Python::Own(self.opts.python.clone())
+        } else {
+            env::Python::Version(code.python.clone())
+        };
+        let root = self.opts.cache_root.clone();
         let project_dir = match &spec.env {
             Some(e) if docker_image(e)?.is_some() => return Ok(own),
             Some(e) => dir.join(e),
             None if dir.join("uv.lock").exists() => dir.clone(),
-            None => return Ok(own),
+            None => {
+                let env::Python::Version(v) = python else {
+                    return Ok(own);
+                };
+                return tokio::task::spawn_blocking(move || env::bare(&root, &v))
+                    .await
+                    .map_err(Error::worker)?;
+            }
         };
-        let (root, project, python) = (
-            self.opts.cache_root.clone(),
-            project.to_string(),
-            self.opts.python.clone(),
-        );
+        let project = project.to_string();
         tokio::task::spawn_blocking(move || env::build(&root, &project, &project_dir, &python))
             .await
             .map_err(Error::worker)?

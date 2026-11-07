@@ -83,7 +83,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_HOST_LABELS` | `fg node` | Comma-separated labels `hosts=` matches | none |
 | `FG_NODE_LISTEN` | `fg node` | Data port for peer nodes; peers dial its IP, or the machine's host name when it binds `0.0.0.0` | `0.0.0.0:0` |
 | `FG_NODE_DIR` | `fg node` | Socket, unpacked bundles, disk cache | `~/.cache/fieldgraph/node-<host>` |
-| `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed, of the client's version (major.minor): a worker refuses code pickled by another | `python3` |
+| `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed | `python3` |
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
 | `FG_DISK_CACHE` | `fg node`, test mode | Bytes each project's disk cache keeps (blobs, and blocks of Lance files of `disk_cache=True` tables; design §7); past it the least recently read go (fetched again from the store when read); a soft bound (design §7) | `64GB` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node`, test mode | Commit interval (design §7) | `10000` (test mode: `200`) |
@@ -174,6 +174,13 @@ The node limit (`--memory`) covers the node's buffers and every worker process i
 
 
 ## Environments
+
+Workers run the client's Python version (`3.12`; the job's code carries it), so functions
+pickled by value run as the client compiled them. A node whose `FG_PYTHON` is another
+version builds every env below on a uv-managed Python of the client's version, and a job
+without a lockfile gets `<root>/envs/python-<version>`: that Python with `pyarrow`,
+`pandas` and `cloudpickle`, shared by every job on the machine. A `docker://` env keeps
+the image's Python; a worker refuses code pickled by value by another version.
 
 - `env=None`: the uv env of the client project's `uv.lock` when the bundle has one, else
   the node's own `FG_PYTHON`.

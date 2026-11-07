@@ -11,8 +11,7 @@
 # Before applying:
 # - Secret `fg-node` with keys `ca.pem` (the coordinator's `tls/ca.pem`) and `token`
 #   (`fg token create --node --hosts "*"`).
-# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile): `latest` runs Python 3.12;
-#   workers run only the clients' Python version, so pick its `py<version>` tag.
+# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile), pushed by a `v*` tag.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

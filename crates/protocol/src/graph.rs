@@ -345,6 +345,9 @@ pub struct CodeRef {
     pub paths: Vec<String>,
     /// The client's host id: workers on that host import from `root` directly.
     pub host: String,
+    /// The client's Python version (`3.12`): workers run it, so code it pickled by value
+    /// runs as it was written.
+    pub python: String,
 }
 
 /// What a node runtime executes: the coordinator's resolution of a `RunRequest` under the

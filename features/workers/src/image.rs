@@ -389,15 +389,10 @@ pub fn worker_env(root: &Path, python: &str, uv: &Path, uv_cache: &Path) -> Resu
         Ok(())
     };
     install(&["venv", "--python", python, env])?;
-    install(&[
-        "pip",
-        "install",
-        "--python",
-        &format!("{env}/bin/python"),
-        "pyarrow>=15",
-        "pandas>=2",
-        "cloudpickle>=3",
-    ])?;
+    let python = format!("{env}/bin/python");
+    let mut args = vec!["pip", "install", "--python", &python];
+    args.extend(crate::env::WORKER_PACKAGES);
+    install(&args)?;
     std::fs::File::create(&marker)?;
     Ok(format!("{env}/bin/python"))
 }

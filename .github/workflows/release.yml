@@ -1,8 +1,8 @@
 # Builds the fieldgraph wheel (Linux x86_64, abi3 for Python >= 3.11, with the `fg` script)
 # and the image from it (deploy/docker/Dockerfile). A `v*` tag matching
 # python/pyproject.toml's version publishes both: the wheel to PyPI (trusted publishing,
-# environment `pypi`), the image to ghcr.io/indoxer/fieldgraph, one per Python (workers run
-# the client's Python version). A manual run on main pushes `py<python>` and `latest` only.
+# environment `pypi`), the image to ghcr.io/indoxer/fieldgraph as `<version>` and `latest`. A
+# manual run on main pushes `latest` only.
 name: release
 
 on:
@@ -97,16 +97,12 @@ jobs:
   image:
     needs: wheel
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
-    strategy:
-      matrix:
-        python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/indoxer/fieldgraph
-      TAG: ghcr.io/indoxer/fieldgraph:py${{ matrix.python }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -114,24 +110,20 @@ jobs:
           name: wheel
           path: dist
       - name: Build
-        run: docker build -f deploy/docker/Dockerfile --build-arg PYTHON=${{ matrix.python }} -t "$TAG" .
+        run: docker build -f deploy/docker/Dockerfile -t "$IMAGE:latest" .
       - name: The image runs fg and imports the worker
         run: |
-          docker run --rm "$TAG" fg --help
-          docker run --rm "$TAG" python -c "import fieldgraph.workers.process"
+          docker run --rm "$IMAGE:latest" fg --help
+          docker run --rm "$IMAGE:latest" python -c "import fieldgraph.workers.process"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      # `py<python>` and `<version>-py<python>`; Python 3.12 is also `latest` and `<version>`.
       - name: Push
         run: |
-          tags=("$TAG")
-          version=${GITHUB_REF_NAME#v}
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=("$IMAGE:$version-py${{ matrix.python }}"); fi
-          if [[ "${{ matrix.python }}" == 3.12 ]]; then
-            tags+=("$IMAGE:latest")
-            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=("$IMAGE:$version"); fi
+          docker push "$IMAGE:latest"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            docker tag "$IMAGE:latest" "$IMAGE:${GITHUB_REF_NAME#v}"
+            docker push "$IMAGE:${GITHUB_REF_NAME#v}"
           fi
-          for t in "${tags[@]}"; do docker tag "$TAG" "$t" && docker push "$t"; done
