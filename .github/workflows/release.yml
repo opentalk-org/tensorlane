@@ -107,6 +107,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       packages: write
     env:
       IMAGE: ghcr.io/indoxer/fieldgraph
