@@ -45,14 +45,15 @@ Orient with one query, act with one script, verify, stop.
    | Train a model: metrics, checkpoints, resume | [training.md](references/training.md) |
    | Let people correct outputs (human in the loop) | [review.md](references/review.md) |
    | A job failed or hangs | [debug.md](references/debug.md) |
-| A job is slow, or measuring throughput: the op that limits it and why | [slow.md](references/slow.md) |
+   | A job is slow, or measuring throughput: the op that limits it and why | [slow.md](references/slow.md) |
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
 
 3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"` and that
    no row failed: `job.status` is `succeeded` even when some rows failed, so also check
    `failed` in `job.progress()`, or `fg.errors` for the job
-   ([debug.md](references/debug.md)), before changing code. From another process: `fg wait <job> --timeout 600` exits 0 on
-   success, 1 on failure or cancel, 2 while it runs.
+   ([debug.md](references/debug.md)), before changing code. From another process:
+   `fg wait <job> --timeout 600` exits 0 on success, 1 on failure or cancel, 2 while it
+   runs.
 
 ## Errors
 
