@@ -20,7 +20,7 @@ jobs:
       # .cargo/config.toml links with mold, which the manylinux container lacks.
       RUSTFLAGS: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Tag matches the package version
@@ -29,7 +29,7 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' python/pyproject.toml)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package $version"; exit 1; }
       # The last build: without it the build takes 30 minutes.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: target
           key: dist-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{ github.sha }}
@@ -61,7 +61,7 @@ jobs:
           ls -l dist
           size=$(stat -c %s dist/*.whl)
           test "$size" -lt 100000000 || { echo "wheel is $size bytes"; exit 1; }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
       - name: The installed wheel runs a test-mode project
@@ -89,7 +89,7 @@ jobs:
           EOF
           venv/bin/python smoke.py
           venv/bin/fg --help
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel
           path: dist/*.whl
@@ -102,7 +102,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: wheel
           path: dist
@@ -118,8 +118,8 @@ jobs:
     env:
       IMAGE: ghcr.io/indoxer/fieldgraph
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: wheel
           path: dist
@@ -129,7 +129,7 @@ jobs:
         run: |
           docker run --rm "$IMAGE:latest" fg --help
           docker run --rm "$IMAGE:latest" python -c "import fieldgraph.workers.process"
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
