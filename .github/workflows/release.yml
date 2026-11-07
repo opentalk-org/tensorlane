@@ -21,17 +21,30 @@ jobs:
       RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Tag matches the package version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' python/pyproject.toml)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package $version"; exit 1; }
-      # The compiled dependencies: without them the build takes 30 minutes, with them 5.
+      # The last build: without it the build takes 30 minutes.
       - uses: actions/cache@v4
         with:
           path: target
-          key: dist-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}
-          restore-keys: dist-
+          key: dist-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{ github.sha }}
+          restore-keys: |
+            dist-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-
+            dist-
+      # Cargo rebuilds a workspace crate whose files are newer than its last build, and the
+      # checkout makes every file new: files the cached build already had get an old time.
+      - name: Sources unchanged since the cached build keep it
+        run: |
+          built=$(cat target/built-from 2>/dev/null || true)
+          if [ -n "$built" ] && git cat-file -e "$built^{commit}" 2>/dev/null; then
+            git ls-files -z | xargs -0 touch -d 2000-01-01
+            git diff --name-only --diff-filter=d -z "$built" HEAD | xargs -0 -r touch
+          fi
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: python
@@ -42,6 +55,7 @@ jobs:
             curl -sSfL -o /tmp/protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v34.1/protoc-34.1-linux-x86_64.zip
             python3 -c "import zipfile; zipfile.ZipFile('/tmp/protoc.zip').extractall('/usr/local')"
             chmod +x /usr/local/bin/protoc
+      - run: echo "$GITHUB_SHA" | sudo tee target/built-from
       - name: Wheel fits PyPI's 100 MB limit
         run: |
           ls -l dist
