@@ -193,6 +193,23 @@ def test_placement_errors_fail_at_run(cluster, monkeypatch, module, counter):
         p.run(t.d)
 
 
+def test_a_worker_on_another_python_refuses_the_job_code(cluster, monkeypatch, module, counter):
+    # Bytecode pickled by another Python version crashes the worker that runs it.
+    from fieldgraph.workers import bundle
+
+    cluster.node("a")
+    m = counted_ops(module, counter.path)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1, "text": "w"}])
+    double = fg.op(m.double)
+    t["d"] = double(t.x)
+    p.worker("w", ops=[double])
+    monkeypatch.setattr(bundle, "PYTHON", "3.0")
+    p.run(t.d).wait(120)
+    [err] = rows(p, "SELECT DISTINCT message FROM fg.errors WHERE op = 'double'")
+    assert "pickled by Python 3.0" in err["message"], err["message"]
+
+
 def other_disk_at(path: pathlib.Path, disk: pathlib.Path) -> tuple[str, ...]:
     """A node prefix: the node runs in a mount namespace where `path` is `disk`, as on a
     machine whose disk holds another store at the same path."""

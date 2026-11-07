@@ -8,12 +8,15 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import pickle
 import socket
 import sys
 import tarfile
+import types
 from typing import Any
 
 import cloudpickle
+from cloudpickle.cloudpickle import _should_pickle_by_reference as _by_reference
 
 import fieldgraph
 
@@ -33,6 +36,9 @@ SKIP_DIRS = {
 }
 KEEP_NAMES = {"pyproject.toml", "uv.lock"}
 KEEP_SUFFIXES = {".py", ".pyi"}
+# The Python that pickles a job's call sites; only the same major.minor runs the bytecode
+# of functions they carry by value.
+PYTHON = f"{sys.version_info.major}.{sys.version_info.minor}"
 
 
 def project_root() -> pathlib.Path:
@@ -150,7 +156,10 @@ class _ValueNode:
 
 class _Pickler(cloudpickle.Pickler):
     """Ships `Value` refs (in arguments and `init`) as their call's key base, so a worker
-    reads the committed value without the client's project."""
+    reads the committed value without the client's project. `by_value` says whether a
+    function went by value: its bytecode then runs only on this Python version."""
+
+    by_value = False
 
     def reducer_override(self, obj: Any) -> Any:
         from fieldgraph.graph.refs import Value
@@ -158,6 +167,8 @@ class _Pickler(cloudpickle.Pickler):
         if type(obj) is Value:
             node = obj._node
             return (Value, (_ValueNode(node.key_base, node.id), obj._fields))
+        if isinstance(obj, types.FunctionType) and not _by_reference(obj):
+            self.by_value = True
         return super().reducer_override(obj)
 
 
@@ -205,6 +216,18 @@ def _outside(module: Any, root: pathlib.Path) -> bool:
     return not (root in p.parents or any(s in p.parents for s in system))
 
 
+def load_sites(f: Any, unpickler: type[pickle.Unpickler] = pickle.Unpickler) -> Any:
+    """The call sites `_pickle_sites` wrote to `f`. Bytecode of another Python version
+    crashes the interpreter that runs it, so that version is refused here."""
+    made = f.readline().decode().removeprefix("python ").strip()
+    if made not in ("any", PYTHON):
+        raise RuntimeError(
+            f"the job carries functions by value, pickled by Python {made}, and this worker runs "
+            f"Python {PYTHON}: run its workers on the client's Python version"
+        )
+    return unpickler(f).load()
+
+
 def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
     """The call sites, pickled. Ops from modules outside the project and its packages travel
     by value, so workers on other machines can run them."""
@@ -217,8 +240,9 @@ def _pickle_sites(sites: dict[str, Any], root: pathlib.Path) -> bytes:
         cloudpickle.register_pickle_by_value(m)
     try:
         buf = io.BytesIO()
-        _Pickler(buf).dump({nid: _Site(n.op, n.shape, n.consts, n.args) for nid, n in sites.items()})
-        return buf.getvalue()
+        pickler = _Pickler(buf)
+        pickler.dump({nid: _Site(n.op, n.shape, n.consts, n.args) for nid, n in sites.items()})
+        return f"python {PYTHON if pickler.by_value else 'any'}\n".encode() + buf.getvalue()
     finally:
         for m in by_value:
             cloudpickle.unregister_pickle_by_value(m)

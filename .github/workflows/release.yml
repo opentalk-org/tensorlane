@@ -1,8 +1,8 @@
 # Builds the fieldgraph wheel (Linux x86_64, abi3 for Python >= 3.11, with the `fg` script)
 # and the image from it (deploy/docker/Dockerfile). A `v*` tag matching
 # python/pyproject.toml's version publishes both: the wheel to PyPI (trusted publishing,
-# environment `pypi`), the image to ghcr.io/indoxer/fieldgraph as `<version>` and `latest`. A
-# manual run on main pushes `latest` only.
+# environment `pypi`), the image to ghcr.io/indoxer/fieldgraph, one per Python (workers run
+# the client's Python version). A manual run on main pushes `py<python>` and `latest` only.
 name: release
 
 on:
@@ -21,16 +21,17 @@ jobs:
       RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@v4
-      - name: Disk and swap for the build (the runner has 7 GB of memory, 14 GB free disk)
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo swapoff -a && sudo rm -f /mnt/swapfile /swapfile
-          sudo fallocate -l 16G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - name: Tag matches the package version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' python/pyproject.toml)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package $version"; exit 1; }
+      # The compiled dependencies: without them the build takes 30 minutes, with them 5.
+      - uses: actions/cache@v4
+        with:
+          path: target
+          key: dist-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}
+          restore-keys: dist-
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: python
@@ -46,19 +47,6 @@ jobs:
           ls -l dist
           size=$(stat -c %s dist/*.whl)
           test "$size" -lt 100000000 || { echo "wheel is $size bytes"; exit 1; }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel
-          path: dist/*.whl
-
-  smoke:
-    needs: wheel
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: wheel
-          path: dist
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -87,9 +75,13 @@ jobs:
           EOF
           venv/bin/python smoke.py
           venv/bin/fg --help
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel
+          path: dist/*.whl
 
   pypi:
-    needs: smoke
+    needs: wheel
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: pypi
@@ -103,14 +95,18 @@ jobs:
       - uses: pypa/gh-action-pypi-publish@release/v1
 
   image:
-    needs: smoke
+    needs: wheel
     if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
       IMAGE: ghcr.io/indoxer/fieldgraph
+      TAG: ghcr.io/indoxer/fieldgraph:py${{ matrix.python }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -118,20 +114,24 @@ jobs:
           name: wheel
           path: dist
       - name: Build
-        run: docker build -f deploy/docker/Dockerfile -t "$IMAGE:latest" .
+        run: docker build -f deploy/docker/Dockerfile --build-arg PYTHON=${{ matrix.python }} -t "$TAG" .
       - name: The image runs fg and imports the worker
         run: |
-          docker run --rm "$IMAGE:latest" fg --help
-          docker run --rm "$IMAGE:latest" python -c "import fieldgraph.workers.process"
+          docker run --rm "$TAG" fg --help
+          docker run --rm "$TAG" python -c "import fieldgraph.workers.process"
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      # `py<python>` and `<version>-py<python>`; Python 3.12 is also `latest` and `<version>`.
       - name: Push
         run: |
-          docker push "$IMAGE:latest"
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            docker tag "$IMAGE:latest" "$IMAGE:${GITHUB_REF_NAME#v}"
-            docker push "$IMAGE:${GITHUB_REF_NAME#v}"
+          tags=("$TAG")
+          version=${GITHUB_REF_NAME#v}
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=("$IMAGE:$version-py${{ matrix.python }}"); fi
+          if [[ "${{ matrix.python }}" == 3.12 ]]; then
+            tags+=("$IMAGE:latest")
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then tags+=("$IMAGE:$version"); fi
           fi
+          for t in "${tags[@]}"; do docker tag "$TAG" "$t" && docker push "$t"; done

@@ -14,7 +14,6 @@ import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
-import cloudpickle
 import pandas
 import pyarrow as pa
 
@@ -672,7 +671,7 @@ class Project:
             if path not in sys.path and pathlib.Path(path).is_dir():
                 sys.path.insert(0, path)
         with open(self._runtime.blob_path(ref["entry"]), "rb") as f:
-            sites = self._job_sites[job] = cloudpickle.load(f)
+            sites = self._job_sites[job] = _bundle.load_sites(f)
         return sites
 
     def drop(self, name: str) -> None:

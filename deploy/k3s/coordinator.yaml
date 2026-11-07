@@ -5,7 +5,8 @@
 # Before applying:
 # - Secret `fg-catalog` with key `url`: the Postgres URL (`FG_CATALOG`).
 # - Secret `fg-store` with the object store's credentials, if the store needs them.
-# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile), pushed by a `v*` tag.
+# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile): `latest` runs Python 3.12;
+#   workers run only the clients' Python version, so pick its `py<version>` tag.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:

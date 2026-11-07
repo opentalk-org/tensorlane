@@ -16,11 +16,11 @@ import threading
 import traceback
 from typing import Any
 
-import cloudpickle
 import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph.tables import codec, tensors
+from fieldgraph.workers.bundle import load_sites
 from fieldgraph.workers.inprocess import InProcessWorker, _rank_env, capture_fds
 
 
@@ -176,10 +176,8 @@ class _Code:
         if entry and entry not in self.entries:
             with open(self.services.blob_path(entry), "rb") as f:
                 try:
-                    self.entries[entry] = (
-                        _NodeEnvUnpickler(f).load()
-                        if os.environ.get("FG_HOST_POLICY")
-                        else cloudpickle.load(f)
+                    self.entries[entry] = load_sites(
+                        f, _NodeEnvUnpickler if os.environ.get("FG_HOST_POLICY") else pickle.Unpickler
                     )
                 except Exception as e:  # every batch of the job reports it
                     self.refused[assign["job"]] = str(e)
