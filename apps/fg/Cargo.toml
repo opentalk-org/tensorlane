@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 build = "../../crates/deps-dylib/rpath.rs"
 
+[lib]
+path = "src/lib.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "fg"
 path = "src/main.rs"

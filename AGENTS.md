@@ -64,8 +64,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
-- `apps/fg/` - The single `fg` binary and its CLI dispatch: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`. It composes features; it holds no feature logic
-- `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package
+- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`. It composes features; it holds no feature logic
+- `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
   - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
@@ -77,8 +77,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `examples/tour/` - A tour that runs and checks every feature on one machine, in test mode or on a local cluster (`tour.py test|cluster`)
 - `examples/speech/` - The acceptance project: the full speech pipeline, async RL, the framework-free `library/` with its CPU tests, worker `envs/`
 - `deploy/k3s/` - Kubernetes manifests: the coordinator Deployment and the node runtime DaemonSet
-- `deploy/docker/` - The worker base image (`BASE_IMAGE`): Python 3.13, the CUDA 12 runtime and the fieldgraph wheel
-- `.github/workflows/release.yml` - Builds the wheel and the worker image; a `v*` tag publishes them to PyPI and ghcr.io
+- `deploy/docker/` - The image of `fg` (coordinator, node and its workers): the CUDA 12 runtime, Python 3.13 and the fieldgraph wheel
+- `.github/workflows/release.yml` - Builds the wheel and the image; a `v*` tag publishes them to PyPI and ghcr.io
 - `skills/fieldgraph/` - The agent skill: `SKILL.md` (rules, one orient query, a task table, errors and what to do) loads when it triggers; `references/` holds one use case per file (new data, editing an op, pipelines, training, human review, debugging, a slow job, SQL), each a short story and code. `tests/test_sql.py` runs every block of every file
 - `docs/` - Design, architecture, API stub, comparisons (see "Docs" below)
 

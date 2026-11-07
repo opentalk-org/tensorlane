@@ -5,7 +5,7 @@
 # Before applying:
 # - Secret `fg-catalog` with key `url`: the Postgres URL (`FG_CATALOG`).
 # - Secret `fg-store` with the object store's credentials, if the store needs them.
-# - Image `fieldgraph/fg` holding the `fg` binary: no such image is published; build one.
+# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile), pushed by a `v*` tag.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -39,7 +39,7 @@ spec:
     spec:
       containers:
         - name: coordinator
-          image: fieldgraph/fg:latest
+          image: ghcr.io/indoxer/fieldgraph:latest
           command: ["fg", "server", "--store", "s3://fieldgraph-store"]
           env:
             - name: FG_LISTEN

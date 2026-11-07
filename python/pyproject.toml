@@ -9,6 +9,9 @@ description = "Streaming dataflow and ML pipeline framework: ordered, versioned 
 requires-python = ">=3.11"
 dependencies = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"]
 
+[project.scripts]
+fg = "fieldgraph.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest>=8",

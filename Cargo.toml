@@ -30,6 +30,7 @@ fg-workers = { path = "features/workers" }
 fg-auth = { path = "features/auth" }
 fg-partitions = { path = "features/partitions" }
 fg-ui = { path = "features/ui" }
+fg = { path = "apps/fg" }
 
 lance = { version = "13", default-features = false, features = ["aws", "gcp"] }
 async-trait = "0.1"
@@ -93,3 +94,12 @@ debug = false
 
 [profile.release]
 debug = "line-tables-only"
+
+# The wheel on PyPI (`maturin build --profile dist`): one codegen unit and fat LTO drop the
+# generic instances `_native` never calls; PyPI takes files up to 100 MB.
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true
+lto = "fat"
+codegen-units = 1

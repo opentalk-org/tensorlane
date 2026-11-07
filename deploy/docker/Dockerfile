@@ -1,7 +1,10 @@
-# The image container and pod workers start from when their env is a uv lockfile
-# (`BASE_IMAGE` in features/workers/src/launch.rs): Python 3.13, the CUDA 12 runtime and the
-# fieldgraph wheel. Built by .github/workflows/release.yml from the wheel in `dist/`:
-#   docker build -f deploy/docker/Dockerfile .
+# Fieldgraph in a container: the CUDA 12 runtime, Python 3.13 with the fieldgraph wheel (its
+# `fg` script and the workers' Python) and uv for worker envs. A node joins a coordinator:
+#   docker run --gpus all --network host -e FG_TOKEN=... -v /path/ca.pem:/ca.pem -e FG_CA=/ca.pem \
+#     ghcr.io/indoxer/fieldgraph fg node --connect fg://coordinator:7333
+# Its workers are processes in the same container, without cgroups of their own: the
+# container's limits are the node's. Built by .github/workflows/release.yml from the wheel in
+# `dist/`: docker build -f deploy/docker/Dockerfile .
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/Indoxer/fieldgraph"
 
@@ -11,6 +14,4 @@ COPY dist/*.whl /tmp/wheels/
 RUN uv venv /opt/fieldgraph --python 3.13 \
     && VIRTUAL_ENV=/opt/fieldgraph uv pip install --no-cache /tmp/wheels/*.whl \
     && rm -rf /tmp/wheels
-ENV PATH=/opt/fieldgraph/bin:$PATH
-
-CMD ["python", "-m", "fieldgraph.workers"]
+ENV PATH=/opt/fieldgraph/bin:$PATH FG_PYTHON=/opt/fieldgraph/bin/python FG_NO_CGROUP=1

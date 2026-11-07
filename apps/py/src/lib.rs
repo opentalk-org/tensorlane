@@ -50,9 +50,23 @@ fn selects_id(sql: &str) -> Option<bool> {
     fg_sql::selects_id(sql)
 }
 
+/// The `fg` CLI, for the package's `fg` script (`fieldgraph.cli`): `argv` with the program
+/// name first. Returns the exit code.
+#[pyfunction]
+fn cli(py: Python<'_>, argv: Vec<std::ffi::OsString>) -> i32 {
+    match py.detach(|| fg::main(argv)) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     fg_core::init_logging();
+    m.add_function(wrap_pyfunction!(cli, m)?)?;
     m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
     m.add_function(wrap_pyfunction!(selects_id, m)?)?;

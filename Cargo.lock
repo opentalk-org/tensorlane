@@ -2762,6 +2762,7 @@ dependencies = [
  "arrow",
  "blake3",
  "datafusion",
+ "fg",
  "fg-catalog",
  "fg-core",
  "fg-execution",

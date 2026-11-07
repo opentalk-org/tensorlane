@@ -11,8 +11,7 @@
 # Before applying:
 # - Secret `fg-node` with keys `ca.pem` (the coordinator's `tls/ca.pem`) and `token`
 #   (`fg token create --node --hosts "*"`).
-# - Image `fieldgraph/fg` holding the `fg` binary and Python with `fieldgraph`: no such
-#   image is published; build one.
+# - Image `ghcr.io/indoxer/fieldgraph` (deploy/docker/Dockerfile), pushed by a `v*` tag.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -65,7 +64,7 @@ spec:
       dnsPolicy: ClusterFirstWithHostNet
       containers:
         - name: node
-          image: fieldgraph/fg:latest
+          image: ghcr.io/indoxer/fieldgraph:latest
           command:
             - fg
             - node

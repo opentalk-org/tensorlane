@@ -12,6 +12,7 @@ test = false
 doctest = false
 
 [dependencies]
+fg.workspace = true
 fg-core.workspace = true
 fg-protocol.workspace = true
 fg-catalog.workspace = true

@@ -65,7 +65,7 @@ pub struct Launch {
 
 /// The small image container and pod workers start from when their env is a uv lockfile:
 /// Python and the CUDA runtime; packages come from the mounted env.
-pub const BASE_IMAGE: &str = "ghcr.io/indoxer/fieldgraph-worker:py3.13-cuda12";
+pub const BASE_IMAGE: &str = "ghcr.io/fieldgraph/worker-base:py3.13-cuda12";
 
 /// `docker://<image>@sha256:<digest>` → `<image>@sha256:<digest>`. Images without a
 /// digest are rejected: the image is part of the worker's identity.
