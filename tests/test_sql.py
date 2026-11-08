@@ -328,6 +328,11 @@ def split_words(x: int) -> Iterator[dict]:
     yield {"word": str(x)}
 
 
+def split_even(x: int) -> Iterator[dict]:
+    if x % 2 == 0:
+        yield {"word": str(x)}
+
+
 @pytest.mark.in_process("records call order in this process")
 def test_parent_joins_between_live_inputs_stream(p):
     SEEN.clear()
@@ -574,6 +579,18 @@ def test_edits_to_a_listed_editable_table_reach_a_stored_view(p):
         {"_id": "a", "x": 10},
         {"_id": "c", "x": 3},
         {"_id": "d", "x": 4},
+    ]
+
+
+def test_a_left_join_on_parent_keeps_parents_without_children(p):
+    docs = p.table("docs", PRODUCE(n=3 * 256))
+    parts = p.table("parts", fg.op(split_even, key=None)(docs.x))
+    v = p.view("joined", "SELECT d._id, d.x, c.word FROM docs d LEFT JOIN parts c ON c._parent = d._id")
+    j = p.run(docs, parts, v).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT _id, x, word FROM joined ORDER BY x")
+    assert got == [
+        {"_id": f"r{i:04d}", "x": i, "word": str(i) if i % 2 == 0 else None} for i in range(3 * 256)
     ]
 
 

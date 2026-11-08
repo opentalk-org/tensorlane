@@ -299,9 +299,8 @@ fn arm_of(
             let by_alias = |x: &str| live_factors.iter().find(|f| f.1 == x).map(|f| f.0.clone());
             // The streamed side's rows are always committed after the rows of the side
             // read as committed: a `_parent` join's parents, or an upstream input of the
-            // same `_id`s (an inner join only: an outer join needs the upstream rows that
-            // never match).
-            let parent = ons.iter().find_map(|(e, _)| {
+            // same `_id`s (inner joins only: an outer join needs the rows that never match).
+            let parent = ons.iter().filter(|(_, outer)| !outer).find_map(|(e, _)| {
                 let (c, p) = parent_join(e)?;
                 Some((by_alias(&c)?, by_alias(&p)?))
             });
@@ -568,6 +567,10 @@ mod tests {
             ("SELECT _id, row_number() OVER () AS n FROM t", "window"),
             ("SELECT min(_id) AS _id FROM t", "min"),
             ("SELECT t._id FROM t JOIN u ON t._id = u._id", "two live"),
+            (
+                "SELECT r._id, c.y FROM u r LEFT JOIN t c ON c._parent = r._id",
+                "two live",
+            ),
             (
                 "SELECT _id FROM t WHERE _id IN (SELECT _id FROM u)",
                 "subquery",

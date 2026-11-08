@@ -42,8 +42,8 @@ listed producer or a listed editable table):
 
 | Kind | Constructs | Runs |
 | --- | --- | --- |
-| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, `<live>._parent = <live>._id`, an inner join `<live>._id = <live>._id` where one input is upstream of the other | per input batch, in memory |
-| Set-based | `GROUP BY`, `DISTINCT`, aggregates, windows, `ORDER BY`, `LIMIT`, joins of two live inputs on anything else, subqueries over live inputs | once, after every input is complete |
+| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, inner joins `<live>._parent = <live>._id`, and `<live>._id = <live>._id` where one input is upstream of the other | per input batch, in memory |
+| Set-based | `GROUP BY`, `DISTINCT`, aggregates, windows, `ORDER BY`, `LIMIT`, outer joins and joins on anything else of two live inputs, subqueries over live inputs | once, after every input is complete |
 
 - **Streaming.** Each `UNION ALL` arm reads at most one live input. A batch of that input
   runs through the arm with the batch as an in-memory table, fixed inputs at their job-start
