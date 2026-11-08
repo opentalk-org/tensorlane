@@ -391,6 +391,11 @@ def _flat(f, path=""):
     return out
 
 
+@dataclasses.dataclass
+class Either:
+    x: str | int
+
+
 def test_annotations_declare_the_schema_of_a_first_row():
     import pyarrow as pa
 
@@ -415,6 +420,9 @@ def test_annotations_declare_the_schema_of_a_first_row():
     assert declared.names == first.names
     for f in first:
         assert _flat(declared.field(f.name)) == _flat(f), f.name
+    name, fields = codec.as_record(Either("a"))
+    either = codec.encode_records([fields], lambda path: "h", None, codec.record_hints(name)).schema
+    assert either.field("x").type == pa.string(), "a union that only pickles leaves the type to the rows"
 
 
 def test_a_table_without_columns_says_why(p):

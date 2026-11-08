@@ -261,7 +261,8 @@ def _hint(tp: Any, depth: int = 0) -> _Kind:
             if k.tag == "null":
                 return _NULL
             merged = _merge(merged, k)
-        return merged
+        # Members that only pickle together leave the type to the rows.
+        return _NULL if merged.tag == "pickle" else merged
     if origin in (list, tuple, set, frozenset) and args:
         elem = _NULL
         for a in args:
