@@ -24,7 +24,16 @@ fg diagram [--store DIR | --cluster URL] [--project NAME] [JOB_ID] [--rows N]
 - `p.diagram(*targets)` draws, without a job, the nodes `p.run(*targets)` would run: the
   client builds the same `GraphSpec` and the node runtime of test mode, or the coordinator,
   draws it with the same code, without counters. Nothing runs: no job, worker or model
-  load. It returns the markdown, ready to write to a `diagram.md`.
+  load. It returns the markdown, ready to write to a `diagram.md`. With `json=True` it
+  returns, as a dict, the JSON `fg diagram --json` prints, without `status`, `error` and
+  `ops`; a page or tool draws the plan from it before anything runs.
+- `--json` and `p.diagram(json=True)` give the same boxes as JSON:
+  - `boxes`: `key`, `kind` (`table` or `op`), `title`, `notes`, `columns`, the sample
+    `rows`, and `counters`, the op or view whose counters the box shows;
+  - `edges`: `from`, `to`, `label`;
+  - `groups`: one per `@fg.graph` call: `id` (the call's node, so two calls of one graph
+    differ), its qualified `name`, the `parent` call's `id`, and the `members`' box keys.
+    Without `JOB_ID`, each `id` is prefixed with the job that defined it.
 - The output is one markdown ```` ```text ```` fence per connected part of the pipeline,
   in the order the parts' first boxes were defined, each under a line `From <roots>:`
   naming the boxes nothing feeds.

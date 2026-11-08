@@ -68,6 +68,39 @@ pub async fn graph(
         Some(_) => described(catalog, sql, job, rows, &Counts::new()).await?,
         None => history(catalog, sql, rows).await?,
     };
+    Ok(json_of(&d))
+}
+
+/// `p.diagram`: the definitions in `graph`, drawn without a job: no counters, and the first
+/// `rows` rows of the tables already committed.
+pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<String> {
+    Ok(fg_graph::render(&planned(sql, graph, rows).await?.diagram))
+}
+
+/// `p.diagram(json=True)`: what `draw` draws, as the JSON of `graph`.
+pub async fn draw_json(
+    sql: &SqlEngine,
+    graph: &GraphSpec,
+    rows: usize,
+) -> Result<serde_json::Value> {
+    Ok(json_of(&planned(sql, graph, rows).await?))
+}
+
+async fn planned(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<Described> {
+    let mut d = fg_graph::describe(
+        graph,
+        &set_based,
+        &fg_sql::identifiers,
+        &Counts::new(),
+        None,
+    )?;
+    sample(&mut d, sql, rows).await;
+    Ok(d)
+}
+
+/// Boxes (with their sample rows and the op whose counters each shows), edges and graph
+/// invocations.
+fn json_of(d: &Described) -> serde_json::Value {
     let boxes: Vec<serde_json::Value> = d
         .diagram
         .boxes
@@ -93,21 +126,14 @@ pub async fn graph(
         .iter()
         .map(|e| serde_json::json!({"from": e.from, "to": e.to, "label": e.label}))
         .collect();
-    Ok(serde_json::json!({"boxes": boxes, "edges": edges}))
-}
-
-/// `p.diagram`: the definitions in `graph`, drawn without a job: no counters, and the first
-/// `rows` rows of the tables already committed.
-pub async fn draw(sql: &SqlEngine, graph: &GraphSpec, rows: usize) -> Result<String> {
-    let mut d = fg_graph::describe(
-        graph,
-        &set_based,
-        &fg_sql::identifiers,
-        &Counts::new(),
-        None,
-    )?;
-    sample(&mut d, sql, rows).await;
-    Ok(fg_graph::render(&d.diagram))
+    let groups: Vec<serde_json::Value> = d
+        .groups
+        .iter()
+        .map(|g| {
+            serde_json::json!({"id": g.id, "name": g.name, "parent": g.parent, "members": g.members})
+        })
+        .collect();
+    serde_json::json!({"boxes": boxes, "edges": edges, "groups": groups})
 }
 
 async fn described(
@@ -204,7 +230,7 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
     let mut all = vec![];
     // Output box key → the op of the latest job writing it.
     let mut writer: BTreeMap<String, String> = BTreeMap::new();
-    for (_, graph, _) in &graphs {
+    for (job_id, graph, _) in &graphs {
         let spec =
             serde_json::from_str::<GraphSpec>(graph).map_err(|e| Error::Protocol(e.to_string()))?;
         let mut d = fg_graph::describe(
@@ -230,6 +256,13 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
                 *k = n.clone();
             }
         };
+        for group in &mut d.groups {
+            group.id = format!("{job_id}:{}", group.id);
+            group.parent = group.parent.take().map(|id| format!("{job_id}:{id}"));
+            for member in &mut group.members {
+                key(member);
+            }
+        }
         for b in &mut d.diagram.boxes {
             key(&mut b.key);
         }

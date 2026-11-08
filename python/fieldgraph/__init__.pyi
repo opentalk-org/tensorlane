@@ -177,11 +177,12 @@ class Project:
         Planning errors: a node waiting for complete input downstream of a followed node; a
         listed node reading a listed table both directly and via an unlisted per-row node."""
 
-    def diagram(self, *targets: "Column | Table | Value") -> str:
+    def diagram(self, *targets: "Column | Table | Value", json: bool = False) -> "str | dict":
         """The nodes p.run(*targets) would run, as `fg diagram` draws them, without running
         anything: no job, no worker, no model loads. Markdown, one fenced box drawing per
         connected part (a table or view box per table, a round box per op); the tables
-        already committed show their first rows."""
+        already committed show their first rows. With json=True, what `fg diagram --json`
+        prints, as a dict: `boxes`, `edges` and `groups` (one per @fg.graph call)."""
 
     def job(self, id: str) -> "Job":
         """Attach to an existing job."""

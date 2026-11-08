@@ -2955,7 +2955,11 @@ impl Server {
             }
             "draw" => {
                 let rows = args["rows"].as_u64().unwrap_or(2) as usize;
-                json!(host.draw(arg_str(&args, "graph")?, rows).await?)
+                let graph = arg_str(&args, "graph")?;
+                match args["json"].as_bool().unwrap_or(false) {
+                    true => host.draw_json(graph, rows).await?,
+                    false => json!(host.draw(graph, rows).await?),
+                }
             }
             "graph" => {
                 let job = args["job"].as_str();

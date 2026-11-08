@@ -93,7 +93,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | Object | Names |
 | --- | --- |
 | `fg` | `project`, `op`, `graph`, `Batch`, `secret` |
-| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram`, `job`, `sql`, `get`, `actor` |
+| `Project` | `table`, `view`, `drop`, `worker`, `run`, `diagram` (`json=`), `job`, `sql`, `get`, `actor` |
 | `Table` | `t.col` / `t["col"]`, `t["col"] = …`, `del t["col"]`, `of`, `result`; editable: `append`, `update`, `delete` |
 | `Column` / `Value` | field access `.field` |
 | `Op` | call, `name` |

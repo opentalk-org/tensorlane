@@ -47,6 +47,16 @@ pub struct Described {
     pub flows: Vec<Flow>,
     /// Box key → the op or view whose counters it shows (`fg ui`).
     pub counters: BTreeMap<String, String>,
+    pub groups: Vec<GraphGroup>,
+}
+
+/// A graph invocation, identified by its node rather than its display name.
+#[derive(Clone, Debug)]
+pub struct GraphGroup {
+    pub id: String,
+    pub name: String,
+    pub parent: Option<String>,
+    pub members: Vec<String>,
 }
 
 /// One input of a table or value box (a row of `fg.edges`): a column computed from its own
@@ -781,6 +791,43 @@ pub fn describe(
     // The inputs from other boxes first.
     b.flows
         .sort_by_key(|f| f.upstream.is_none() || f.upstream.as_ref() == Some(&f.downstream));
+    let groups = spec
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let NodeKind::Graph { name, inner, .. } = &n.kind else {
+                return None;
+            };
+            let parent = spec
+                .nodes
+                .iter()
+                .filter_map(|candidate| {
+                    let NodeKind::Graph { inner, .. } = &candidate.kind else {
+                        return None;
+                    };
+                    inner
+                        .contains(&n.id)
+                        .then_some((inner.len(), candidate.id.clone()))
+                })
+                .min()
+                .map(|(_, id)| id);
+            let members: BTreeSet<String> = inner
+                .iter()
+                .filter_map(|id| {
+                    b.op_box
+                        .get(id)
+                        .cloned()
+                        .or_else(|| b.ix.table_of(id).and_then(|t| b.table_box.get(t).cloned()))
+                })
+                .collect();
+            Some(GraphGroup {
+                id: n.id.clone(),
+                name: name.clone(),
+                parent,
+                members: members.into_iter().collect(),
+            })
+        })
+        .collect();
     Ok(Described {
         diagram: Diagram {
             boxes: b.boxes,
@@ -789,6 +836,7 @@ pub fn describe(
         samples: b.samples,
         flows: b.flows,
         counters: b.counters,
+        groups,
     })
 }
 
@@ -814,6 +862,12 @@ pub fn merge(jobs: Vec<Described>) -> Described {
         }
         out.samples.extend(d.samples);
         out.counters.extend(d.counters);
+        for mut group in d.groups {
+            group
+                .members
+                .retain(|key| out.diagram.boxes.iter().any(|b| &b.key == key));
+            out.groups.push(group);
+        }
     }
     out
 }
@@ -845,6 +899,7 @@ mod tests {
             samples: BTreeMap::new(),
             flows: vec![],
             counters: BTreeMap::new(),
+            groups: vec![],
         }
     }
 

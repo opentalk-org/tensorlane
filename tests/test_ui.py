@@ -301,3 +301,29 @@ def test_ui_listening_beyond_loopback_answers_any_host_with_the_token(p, ui):
     assert u.request("GET", "/graph", host=f"{u.url.hostname}:{u.port}")[0] == 200
     assert u.request("GET", "/graph", host="10.1.2.3:80")[0] == 200
     assert u.request("GET", "/graph", token=False, host="10.1.2.3:80")[0] == 403
+
+
+def test_graph_groups_preserve_invocation_ids_and_parentage(p, ui):
+    twice = fg.op(double)
+
+    @fg.graph
+    def stage(column):
+        return twice(column)
+
+    @fg.graph
+    def pipeline(table):
+        return stage(table.x), stage(table.y)
+
+    docs = p.table("group_inputs", [{"id": "a", "x": 2, "y": 3}])
+    docs["a"], docs["b"] = pipeline(docs)
+    job = p.run(docs.a, docs.b).wait()
+    assert job.status == "succeeded"
+    graph = ui().get(f"/graph?job={job.id}")
+    groups = graph["groups"]
+    outer = next(group for group in groups if group["name"].endswith("pipeline"))
+    stages = [group for group in groups if group["name"].endswith("stage")]
+    assert len(stages) == 2
+    assert stages[0]["id"] != stages[1]["id"]
+    assert all(group["parent"] == outer["id"] for group in stages)
+    assert set(stages[0]["members"]).isdisjoint(stages[1]["members"])
+    assert set(outer["members"]) == set(stages[0]["members"]) | set(stages[1]["members"])

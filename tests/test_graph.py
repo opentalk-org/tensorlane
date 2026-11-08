@@ -911,6 +911,31 @@ def test_p_diagram_draws_what_fg_diagram_draws_for_the_same_definitions(p):
     assert p.diagram(docs.words, parts) == diagram(p)
 
 
+def test_p_diagram_json_is_the_plan_as_fg_diagram_json_gives_it(p):
+    count = fg.op(words)
+
+    @fg.graph
+    def stage(column):
+        return count(column)
+
+    docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
+    docs["words"] = stage(docs.text)
+    parts = p.table("parts", fg.op(split, key=None)(docs.text))
+    planned = p.diagram(docs.words, parts, json=True)
+    assert rows(p, "SELECT id FROM fg.jobs") == [], "drawing the plan submits nothing"
+    [group] = planned["groups"]
+    assert group["name"].endswith("stage") and group["parent"] is None
+    assert {b["key"] for b in planned["boxes"]} >= set(group["members"]) and group["members"]
+    j = p.run(docs.words, parts).wait()
+    assert j.status == "succeeded", j._error
+    drawn = json.loads(diagram(p, j.id, "--json"))
+    again = p.diagram(docs.words, parts, json=True)
+    assert {k: again[k] for k in ("boxes", "edges", "groups")} == {
+        k: drawn[k] for k in ("boxes", "edges", "groups")
+    }
+    assert planned["edges"] == drawn["edges"] and planned["groups"] == drawn["groups"]
+
+
 def test_fg_diagram_draws_the_definitions_and_what_a_job_ran(p):
     docs = p.table("docs", [{"id": "a", "text": "one two. three"}, {"id": "b", "text": "four"}])
     docs["words"] = fg.op(words)(docs.text)

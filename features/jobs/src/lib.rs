@@ -13,7 +13,7 @@ mod streaming;
 pub mod update;
 
 pub use coordinator::{Coordinator, JobOutcome};
-pub use diagram::{diagram, draw, graph};
+pub use diagram::{diagram, draw, draw_json, graph};
 pub use host::ProjectHost;
 pub use server::{
     DEFAULT_WORKER, Server, ServerOptions, batch_bytes, byte_range, bytes_batch, data_peer,
