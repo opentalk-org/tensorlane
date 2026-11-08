@@ -95,7 +95,19 @@ pub fn cursor_type() -> DataType {
 /// The columns of the table of `op`, whose yielded type declares its fields (`hex`, an
 /// Arrow IPC schema from the client): the system columns, `type`, then those fields.
 pub fn declared_schema(op: &str, hex: &str) -> Result<Schema> {
-    let bad = |e: String| Error::Planning(format!("op {op}: bad yield schema: {e}"));
+    let mut fields = system_fields();
+    fields.push(Field::new("type", DataType::Utf8, true));
+    with_declared(fields, &format!("op {op}"), hex)
+}
+
+/// The columns of a `t.of(T)` table, `hex` being the fields `T` declares: the system
+/// columns, then those fields.
+pub fn of_schema(table: &str, hex: &str) -> Result<Schema> {
+    with_declared(system_fields(), &format!("table {table}"), hex)
+}
+
+fn with_declared(mut fields: Vec<Field>, what: &str, hex: &str) -> Result<Schema> {
+    let bad = |e: String| Error::Planning(format!("{what}: bad declared schema: {e}"));
     let bytes = (0..hex.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or(""), 16))
@@ -103,8 +115,6 @@ pub fn declared_schema(op: &str, hex: &str) -> Result<Schema> {
         .map_err(|e| bad(e.to_string()))?;
     let declared =
         arrow::ipc::convert::try_schema_from_ipc_buffer(&bytes).map_err(|e| bad(e.to_string()))?;
-    let mut fields = system_fields();
-    fields.push(Field::new("type", DataType::Utf8, true));
     let user: Vec<Field> = declared
         .fields()
         .iter()

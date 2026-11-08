@@ -262,6 +262,27 @@ def describe(v: Any) -> tuple[str, str] | None:
     return None
 
 
+def annotated_dtype(tp: Any) -> str | None:
+    """The element type an `npt.NDArray[X]` or `np.ndarray[S, np.dtype[X]]` annotation fixes,
+    if it is one a tensor column stores."""
+    import typing
+
+    import numpy.typing as npt
+
+    origin, args = typing.get_origin(tp), typing.get_args(tp)
+    if origin is npt.NDArray and len(args) == 1:
+        scalar = args[0]
+    elif origin is np.ndarray and len(args) == 2 and typing.get_args(args[1]):
+        scalar = typing.get_args(args[1])[0]
+    else:
+        return None
+    try:
+        name = np.dtype(scalar).name
+    except TypeError:
+        return None
+    return name if name in _NUMPY_ARROW else None
+
+
 _types: dict[str, pa.DataType] = {}
 
 

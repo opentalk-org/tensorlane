@@ -280,6 +280,11 @@ depends on timing, batching or placement:
 **Yield tables.** `t.of(T)` rows are the yields whose type is exactly `T` (not its
 subclasses), with `T`'s fields as columns (`dict` yields: their keys). The raw call table
 has `type` and the yields' fields as columns.
+A `t.of(T)` table with no rows, and the table of a generator annotated `Iterator[T]`,
+already has the columns `T`'s annotations fix, typed as rows of `T` would store them; a
+field annotated `Any`, a bare `np.ndarray` or a torch tensor gets its column with its first
+rows. Querying a column of a table whose op yielded no rows and whose row type is not
+declared (`dict`, no annotation) fails with an error saying so.
 `.result` exists only on a table produced by one call.
 
 **Recipes.**

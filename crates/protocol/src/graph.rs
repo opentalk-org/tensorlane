@@ -186,6 +186,9 @@ pub enum NodeKind {
         table: String,
         type_name: String,
         fields: Option<Vec<String>>,
+        /// Columns `T` declares (hex Arrow IPC schema): the table has them with no rows.
+        #[serde(default)]
+        schema: Option<String>,
     },
     /// An `@fg.graph` call: one node in lineage; listing any output lists every inner node.
     Graph {

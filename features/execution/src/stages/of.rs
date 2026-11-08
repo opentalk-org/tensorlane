@@ -21,6 +21,7 @@ pub struct OfStage {
     table: String,
     type_name: String,
     fields: Option<Vec<String>>,
+    schema: Option<String>,
     /// The yields come from a `by=` call: the first `_pos` element is the partition.
     by: bool,
 }
@@ -31,6 +32,7 @@ impl OfStage {
             table,
             type_name,
             fields,
+            schema,
         } = &node.kind
         else {
             return Err(Error::Planning(format!("{} is not an of()", node.id)));
@@ -47,6 +49,7 @@ impl OfStage {
             table: out.to_string(),
             type_name: type_name.clone(),
             fields: fields.clone(),
+            schema: schema.clone(),
             by,
         })
     }
@@ -104,6 +107,14 @@ impl OfStage {
             }
         }
         ctx.sink(&self.table).flush().await?;
+        if let Some(hex) = &self.schema
+            && ctx.tables.latest(&self.table).await?.is_none()
+        {
+            let schema = fg_tables::of_schema(&self.table, hex)?;
+            ctx.tables
+                .create_empty(&self.table, Arc::new(schema))
+                .await?;
+        }
         if ctx.tables.latest(&self.base).await?.is_none() && !last_call.is_empty() {
             self.drop_other_calls(&ctx, &last_call, out.as_ref())
                 .await?;

@@ -117,6 +117,48 @@ fn derr(e: datafusion::error::DataFusionError) -> Error {
     Error::sql(e)
 }
 
+/// A column a query names that a table without columns (no rows yet, and no declared row
+/// type) lacks: the error says why the table has none.
+async fn no_columns(
+    e: datafusion::error::DataFusionError,
+    columnless: &[(String, Catalog, String)],
+) -> Error {
+    let datafusion::error::DataFusionError::SchemaError(schema, _) = e.find_root() else {
+        return derr(e);
+    };
+    let datafusion::common::SchemaError::FieldNotFound {
+        field,
+        valid_fields,
+    } = schema.as_ref()
+    else {
+        return derr(e);
+    };
+    let found = match &field.relation {
+        None => columnless.first(),
+        Some(r) => columnless
+            .iter()
+            .find(|(t, ..)| r.resolved_eq(&reference(t)))
+            .or_else(|| {
+                // An alias: of one columnless table when that relation has only system columns.
+                let system = valid_fields
+                    .iter()
+                    .filter(|c| c.relation.as_ref() == Some(r))
+                    .all(|c| SYSTEM_COLUMNS.contains(&c.name.as_str()));
+                (system && columnless.len() == 1).then(|| &columnless[0])
+            }),
+    };
+    let Some((name, catalog, local)) = found else {
+        return derr(e);
+    };
+    let missing = format!("No field named {}", field.quoted_flat_name());
+    Error::Sql(match fg_system::yielding_op(catalog, local).await {
+        Ok(Some(op)) => format!(
+            "table {name} has no columns: op {op} yielded no rows and its row type is not declared ({missing})"
+        ),
+        _ => format!("table {name} has no columns: it has no rows yet ({missing})"),
+    })
+}
+
 impl Params {
     /// The parameters of a `p.sql` request: a JSON list, dict or null.
     pub fn from_json(params: Option<&str>) -> Result<Params> {
@@ -280,6 +322,8 @@ impl SqlEngine {
                 None => self.current_recipes().await?,
             };
             let mut fg_tables = HashSet::new();
+            // Tables with no rows and no columns yet (kept to explain a missing column).
+            let mut columnless = Vec::new();
             for name in &relations {
                 let Some((project, _)) = project_table(name) else {
                     continue;
@@ -408,6 +452,7 @@ impl SqlEngine {
                                 .map_err(derr)?;
                         ctx.register_table(reference(name), Arc::new(empty))
                             .map_err(derr)?;
+                        columnless.push((name.clone(), owner.catalog.clone(), local.to_string()));
                     }
                     None => continue,
                 }
@@ -429,7 +474,10 @@ impl SqlEngine {
             if let DfStatement::Statement(s) = &mut stmt {
                 hide_system_columns(s, &fg_columns);
             }
-            let mut plan = state.statement_to_plan(stmt).await.map_err(derr)?;
+            let mut plan = match state.statement_to_plan(stmt).await {
+                Ok(plan) => plan,
+                Err(e) => return Err(no_columns(e, &columnless).await),
+            };
             if snapshot.driving.is_some() {
                 plan = carry_positions(plan)?;
             }

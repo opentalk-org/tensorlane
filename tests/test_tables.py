@@ -8,6 +8,8 @@ import time
 import uuid
 from collections.abc import Iterable, Iterator
 
+import numpy as np
+import numpy.typing as npt
 import pytest
 
 import fieldgraph as fg
@@ -313,6 +315,79 @@ def test_an_op_output_without_rows_has_its_declared_columns(p):
     j = p.run(t).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT _id, label, score FROM none") == []
+
+
+@dataclasses.dataclass
+class Fetched:
+    audio: pathlib.Path | None
+    tries: int
+
+
+@dataclasses.dataclass
+class Download:
+    url: str
+    fetched: Fetched | None
+    sizes: list[int]
+    rate: int | float
+    spectrum: "npt.NDArray[np.float16] | None"
+
+
+def downloads(rows: Iterable[dict]) -> Iterator[Download]:
+    for r in rows:
+        yield Download(r["text"], None, [], 0, None)
+
+
+def nothing(text: str) -> Iterator[dict]:
+    yield from ()
+
+
+def test_an_of_table_without_rows_has_the_columns_its_type_declares(p):
+    docs = p.table("docs", [{"id": "a", "text": "x"}])
+    empty = p.table("empty", fg.op(nothing)(docs.text))
+    run = fg.op(downloads)(empty)
+    p.table("downloads", run.of(Download))
+    fetched = p.view("fetched", "SELECT _id, url FROM downloads d WHERE d.fetched.audio IS NOT NULL")
+    j = p.run(run, fetched).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT url, fetched, sizes, rate, spectrum FROM downloads") == []
+    assert rows(p, "SELECT url FROM fetched") == []
+
+
+def _flat(f, path=""):
+    """Every nested field of `f` with its type and metadata."""
+    import pyarrow as pa
+
+    out = [(path + f.name, str(f.type), dict(f.metadata or {}))]
+    t = f.type
+    if pa.types.is_struct(t):
+        for i in range(t.num_fields):
+            out += _flat(t.field(i), path + f.name + ".")
+    elif pa.types.is_list(t):
+        out += _flat(t.value_field, path + f.name + ".")
+    return out
+
+
+def test_annotations_declare_the_schema_of_a_first_row():
+    import pyarrow as pa
+
+    from fieldgraph.tables import codec
+
+    row = Download("u", Fetched(None, 1), [1], 1, np.zeros(3, np.float16))
+    name, fields = codec.as_record(row)
+    first = codec.encode_records([fields], lambda path: "h", None, codec.record_hints(name)).schema
+    declared = pa.ipc.read_schema(pa.py_buffer(bytes.fromhex(codec.declared_schema(Download))))
+    assert declared.names == first.names
+    for f in first:
+        assert _flat(declared.field(f.name)) == _flat(f), f.name
+
+
+def test_a_table_without_columns_says_why(p):
+    docs = p.table("docs", [{"id": "a", "text": "x"}])
+    empty = p.table("empty", fg.op(nothing)(docs.text))
+    assert p.run(empty).wait().status == "succeeded"
+    why = "table empty has no columns: op nothing yielded no rows and its row type is not declared"
+    with pytest.raises(Exception, match=why):
+        rows(p, "SELECT w FROM empty")
 
 
 def test_reading_contract(p):

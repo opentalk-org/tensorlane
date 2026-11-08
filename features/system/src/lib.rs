@@ -11,7 +11,7 @@ mod fleet;
 mod writer;
 
 pub use catalog_tables::{CATALOG_TABLES, catalog_table};
-pub use definitions::{Definitions, definitions};
+pub use definitions::{Definitions, definitions, yielding_op};
 pub use fleet::{
     FLEET_TABLES, Fleet, LeaseRow, NodeRow, ProjectRow, Running, Scope, fleet_table, gigabytes,
 };

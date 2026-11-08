@@ -87,6 +87,34 @@ fn op_of(graph: &GraphSpec, node: &str) -> Option<OpRef> {
     }
 }
 
+/// The op whose yields fill `table` in the latest job defining it (through `t.of(T)` too).
+pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String>> {
+    let mut found = None;
+    for (_, graph, _) in catalog.job_graphs().await? {
+        let graph: GraphSpec =
+            serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
+        if graph
+            .table(table)
+            .is_none_or(|t| matches!(t.source, TableSource::Existing))
+        {
+            continue;
+        }
+        found = None;
+        let mut name = table.to_string();
+        while let Some(TableSource::Node { node }) = graph.table(&name).map(|t| &t.source) {
+            match graph.node(node).map(|n| &n.kind) {
+                Some(NodeKind::Of { table, .. }) => name.clone_from(table),
+                Some(NodeKind::Call { op, .. }) => {
+                    found = Some(op.clone());
+                    break;
+                }
+                _ => break,
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Recipes of each column that are its current one: the latest, unless it removes it.
 fn current_recipes(recipes: &[RecipeRow]) -> BTreeMap<(&str, &str), &RecipeRow> {
     let mut latest: BTreeMap<(&str, &str), &RecipeRow> = BTreeMap::new();

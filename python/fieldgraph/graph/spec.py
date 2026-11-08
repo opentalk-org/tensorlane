@@ -234,6 +234,7 @@ class Builder:
                 "table": base,
                 "type_name": node.type_name,
                 "fields": node.fields,
+                "schema": node.schema,
             }
         elif isinstance(node, GraphNode):
             inner = []

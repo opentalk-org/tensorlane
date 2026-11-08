@@ -56,11 +56,13 @@ class ViewNode(Node):
 
 
 class OfNode(Node):
-    def __init__(self, base: Table, type_name: str, fields: list[str] | None):
+    def __init__(self, base: Table, type_name: str, fields: list[str] | None, schema: str | None):
         super().__init__("of")
         self.base = base
         self.type_name = type_name
         self.fields = fields
+        # The columns the type's annotations declare (`codec.declared_schema`).
+        self.schema = schema
 
 
 class GraphNode(Node):
@@ -231,7 +233,7 @@ class Table:
         """Yields of exactly this type (not its subclasses); its fields (dict: keys) become columns."""
         import dataclasses
 
-        from fieldgraph.tables.codec import class_name
+        from fieldgraph.tables.codec import class_name, declared_schema
 
         if not isinstance(type_, type):
             raise TypeError("of() takes a type")
@@ -240,7 +242,7 @@ class Table:
         else:
             name = class_name(type_)
             fields = [f.name for f in dataclasses.fields(type_)] if dataclasses.is_dataclass(type_) else None
-        return Table(self._project, node=OfNode(self, name, fields))
+        return Table(self._project, node=OfNode(self, name, fields, declared_schema(type_)))
 
     def _require_editable(self) -> str:
         if not self._editable or self.name is None:

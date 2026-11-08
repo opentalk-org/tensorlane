@@ -7,7 +7,9 @@ annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg
 become Arrow lists, NumPy arrays, torch tensors and pyarrow arrays are stored natively
 (`tensors.py`), datetimes become timestamps (aware ones in UTC) and dates dates,
 and anything else is pickled into a binary column (`fg.pickle`). Fields
-that are None in every row take their type from the dataclass annotations. Decoding rebuilds the
+take their type from the dataclass annotations when those fix one (`declared_schema`, also
+the columns of a table with no rows yet): a union is the merge of its members, as rows of
+mixed members are; `npt.NDArray[X]` is a tensor of X. Decoding rebuilds the
 values from that metadata, so a worker receives the objects its function returned upstream.
 """
 
@@ -179,10 +181,21 @@ def _hint(tp: Any, depth: int = 0) -> _Kind:
             {n: k for n, k in _class_hints(tp, depth + 1).items()},
             cls=class_name(tp),
         )
+    dtype = tensors.annotated_dtype(tp)
+    if dtype is not None:
+        return _Kind("tensor", cls=dtype)
     origin, args = typing.get_origin(tp), typing.get_args(tp)
     if origin in (typing.Union, types.UnionType):
-        rest = [a for a in args if a is not type(None)]
-        return _hint(rest[0], depth + 1) if len(rest) == 1 else _NULL
+        # Values of every member merge into one column, as rows of mixed members do.
+        merged = _NULL
+        for a in args:
+            if a is type(None):
+                continue
+            k = _hint(a, depth + 1)
+            if k.tag == "null":
+                return _NULL
+            merged = _merge(merged, k)
+        return merged
     if origin in (list, tuple) and args:
         return _Kind("list", elem=_hint(args[0], depth + 1))
     if origin is dict and args and args[0] is str:
