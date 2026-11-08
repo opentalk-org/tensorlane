@@ -507,9 +507,21 @@ class InProcessWorker:
                         errors.append(f.row(i))
         bad = {e[0] for e in errors}
         with tensors.exporting():
-            field, arr = codec.encode(
-                "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
-            )
+            try:
+                field, arr = codec.encode(
+                    "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
+                )
+            except ValueError:
+                # A value its column cannot hold fails its row, naming it.
+                unfit = codec.unfit([None if i in bad else v for i, v in enumerate(values)])
+                if not unfit:
+                    raise
+                for i, message in unfit.items():
+                    errors.append(_Failure("ValueError", f"op {node.op.name!r}: {message}", "", False).row(i))
+                    bad.add(i)
+                field, arr = codec.encode(
+                    "value", [None if i in bad else v for i, v in enumerate(values)], self._put_blob
+                )
             handles = tensors.take_handles()
         fields, arrays = [field], [arr]
         if handles is not None:

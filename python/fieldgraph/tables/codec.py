@@ -59,6 +59,39 @@ _NULL = _Kind("null")
 _PICKLE = _Kind("pickle")
 
 
+_EXACT_FLOAT = 2**53
+
+
+class _Unfit(ValueError):
+    """A value its column's Arrow type cannot hold exactly."""
+
+
+def unfit(values: list[Any]) -> dict[int, str]:
+    """The values (by index) one column cannot hold exactly: an int outside int64, or an int
+    beyond 2**53 next to floats."""
+    floats = any(type(v) is float for v in values)
+    out = {}
+    for i, v in enumerate(values):
+        if not isinstance(v, int) or isinstance(v, bool):
+            continue
+        if not _INT64[0] <= v <= _INT64[1]:
+            out[i] = _beyond_int64(v)
+        elif floats and not -_EXACT_FLOAT <= v <= _EXACT_FLOAT:
+            out[i] = _beyond_float(v)
+    return out
+
+
+def _beyond_int64(v: int) -> str:
+    return f"{v} does not fit an int64 column; store it as a str"
+
+
+def _beyond_float(v: int) -> str:
+    return (
+        f"{v} is an int beyond 2**53 in a column that also holds floats, so float64 would not "
+        "hold it exactly; give the column one type"
+    )
+
+
 def class_name(t: type) -> str:
     return f"{t.__module__}:{t.__qualname__}"
 
@@ -69,7 +102,9 @@ def _kind(v: Any) -> _Kind:
     if isinstance(v, bool):
         return _Kind("bool")
     if isinstance(v, int):
-        return _Kind("int") if _INT64[0] <= v <= _INT64[1] else _PICKLE
+        if not _INT64[0] <= v <= _INT64[1]:
+            raise _Unfit(_beyond_int64(v))
+        return _Kind("int")
     if isinstance(v, float):
         return _Kind("float")
     if isinstance(v, str):
@@ -275,6 +310,8 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
     if tag == "path":
         return _put_path(pathlib.Path(v), put_blob)
     if tag == "float":
+        if isinstance(v, int) and not -_EXACT_FLOAT <= v <= _EXACT_FLOAT:
+            raise _Unfit(_beyond_float(v))
         return float(v)
     if tag in ("bool", "int", "str"):
         item = getattr(v, "item", None)
@@ -298,8 +335,11 @@ def encode(
     name: str, values: list[Any], put_blob: Callable[[pathlib.Path], str], hint: _Kind = _NULL
 ) -> tuple[pa.Field, pa.Array]:
     """One column from Python values (`hint`: the kind annotations promise)."""
-    fast = _encode_uniform(name, values, hint)
-    return fast if fast is not None else _encode_general(name, values, put_blob, hint)
+    try:
+        fast = _encode_uniform(name, values, hint)
+        return fast if fast is not None else _encode_general(name, values, put_blob, hint)
+    except _Unfit as e:
+        raise ValueError(f"column {name!r}: {e}") from None
 
 
 def _encode_general(

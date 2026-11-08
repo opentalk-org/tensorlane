@@ -100,6 +100,9 @@ and the node runtime that wrote an edit for the edit.
 
 **Types across commits.** A column's type is the unification of every value it has stored:
 - NULL adopts any type; integers widen to Int64; an integer meets a float as Float64.
+- An integer outside Int64, or beyond 2**53 next to floats (Float64 would round it), is an
+  error naming the column: at `p.table` for literal rows, in `fg.errors` for the row of an
+  op's output, and a failed commit when the floats came in another commit.
 - Struct fields are the union of both sides, and a field one side lacks is NULL there; list
   elements unify the same way.
 - When a commit brings a wider type, the stored column is rewritten at it (in place, in its

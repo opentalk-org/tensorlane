@@ -507,6 +507,34 @@ def test_a_store_lost_while_a_job_runs_fails_the_job_with_the_reason(p, tmp_path
     assert not local.exists(), "nothing recreated the store in its place"
 
 
+def beyond_int64(x: int) -> int:
+    return 2**64 if x == 5000 else x
+
+
+def int_after_float(x: int) -> float:
+    return 0.5 if x == 0 else 2**53 + 1
+
+
+def test_ints_that_do_not_fit_their_column_are_clear_errors(p):
+    with pytest.raises(Exception, match="int64"):
+        p.table("big", [{"id": "a", "x": 2**64}])
+    with pytest.raises(Exception, match="2\\*\\*53"):
+        p.table("mixed", [{"id": "a", "x": 0.5}, {"id": "b", "x": 2**53 + 1}])
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(10_000)])
+    t["b"] = fg.op(beyond_int64)(t.x)
+    j = p.run(t.b).wait()
+    assert j.status == "succeeded", j._error
+    errors = rows(p, "SELECT _id, message FROM fg.errors WHERE op = 'beyond_int64' AND job = ?", [j.id])
+    assert errors and all(e["_id"] == "5000" and "op 'beyond_int64'" in e["message"] for e in errors), errors
+    assert "int64" in errors[0]["message"], errors
+    assert rows(p, "SELECT count(b) AS n FROM t") == [{"n": 9_999}]
+    t["m"] = fg.op(int_after_float)(t.x)
+    j = p.run(t.m).wait()
+    errors = [e["message"] for e in rows(p, "SELECT message FROM fg.errors WHERE job = ?", [j.id])]
+    assert any("2**53" in m for m in [j._error or "", *errors]), (j._error, errors)
+    assert rows(p, "SELECT count(*) AS n FROM t WHERE m = 9007199254740992") == [{"n": 0}], "never rounded"
+
+
 def test_value_types_unify_across_commits(p):
     t = p.table("nums", [{"id": "a", "n": 0}, {"id": "b", "n": 1}])
     t["d"] = fg.op(describe)(t.n)

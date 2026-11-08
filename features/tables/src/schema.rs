@@ -197,6 +197,17 @@ pub fn cast_unified(a: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
                     .map_err(Error::storage)?,
             ))
         }
+        (from, to) if from.is_integer() && to.is_floating() => {
+            let ints = arrow::compute::cast(a, &DataType::Int64).map_err(Error::storage)?;
+            let ints = ints.as_primitive::<arrow::datatypes::Int64Type>();
+            if let Some(v) = ints.iter().flatten().find(|v| v.unsigned_abs() > 1 << 53) {
+                return Err(Error::Storage(format!(
+                    "the integer {v} is beyond 2**53 in a column that also holds floats, so \
+                     Float64 would not hold it exactly; give the column one type"
+                )));
+            }
+            cast_with_options(a, to, &CastOptions::default()).map_err(Error::storage)
+        }
         _ => {
             let opts = CastOptions {
                 safe: false,
@@ -280,6 +291,14 @@ mod tests {
                 .map(|(n, t)| Field::new(*n, t.clone(), true))
                 .collect::<Vec<_>>(),
         ))
+    }
+
+    #[test]
+    fn integers_meet_floats_only_where_float64_holds_them() {
+        let ints = |v: Vec<i64>| Arc::new(Int64Array::from(v)) as ArrayRef;
+        assert!(cast_unified(&ints(vec![1, -(1 << 53)]), &DataType::Float64).is_ok());
+        let err = cast_unified(&ints(vec![1, (1 << 53) + 1]), &DataType::Float64).unwrap_err();
+        assert!(err.to_string().contains("2**53"), "{err}");
     }
 
     #[test]

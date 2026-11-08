@@ -26,7 +26,7 @@ use lance::index::DatasetIndexExt;
 use crate::columns::ROWADDR_COLUMN;
 use crate::columns::null_column;
 use crate::indexes::ID_INDEX;
-use crate::schema::{adopt, align_to_schema, unify, unify_schemas, widened};
+use crate::schema::{adopt, align_to_schema, cast_unified, unify, unify_schemas, widened};
 
 /// Versions `Tables::latest` steps through before it lists them instead.
 const STEPS: usize = 8;
@@ -2433,9 +2433,13 @@ async fn widen_column(ds: &mut Dataset, stored: &Field, to: DataType) -> Result<
         let (name, out, to) = (name.clone(), out.clone(), to.clone());
         move |b: &RecordBatch| -> lance::Result<RecordBatch> {
             let col = b.column_by_name(&name).expect("read column");
-            let cast = adopt(col, &to).ok_or_else(|| {
-                lance::Error::invalid_input(format!("{name} holds values of another type"))
-            })?;
+            let cast = match unify(col.data_type(), &to) {
+                Some(t) if t == to => cast_unified(col, &to)
+                    .map_err(|e| lance::Error::invalid_input(e.to_string()))?,
+                _ => adopt(col, &to).ok_or_else(|| {
+                    lance::Error::invalid_input(format!("{name} holds values of another type"))
+                })?,
+            };
             RecordBatch::try_new(out.clone(), vec![cast])
                 .map_err(|e| lance::Error::invalid_input(e.to_string()))
         }
