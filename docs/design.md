@@ -310,7 +310,9 @@ declared (`dict`, no annotation) fails with an error saying so.
   call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
-  reach its readers. Listing a `@fg.graph` call lists the editable tables created inside it.
+  reach its readers. Listing a `@fg.graph` call (any of its outputs) lists every node inside
+  it and the editable tables created inside it, through nested graphs too: listing an
+  outer graph's output runs the inner graphs' nodes and reads their editable tables live.
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
@@ -482,13 +484,16 @@ One rule decides what a listed streaming call does:
   - Test mode and `fg sql` on a store hold one project, so `project.table` fails there.
   - A fork of another organization's table is a view: `p.view("clips", "SELECT _id, x
     FROM acme.speech.clips")`.
-- **Streams:** filter, project, `UNION ALL`, joins on `_parent`, joins on `_id` with an
-  input upstream of the other (a view of `t` joined back to `t`), and joins whose
-  other side is read at a fixed version (an unlisted input, an unlisted editable table, an
-  external snapshot, or `FOR VERSION AS OF`), which are lookups.
-  `NOT IN (SELECT _id FROM t FOR VERSION AS OF …)` is such a lookup.
-- **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, window functions, `ORDER BY`, and
-  other joins of two live inputs. This is rule 5: correct either way, only the start time
+- **Streams:** filter, project, `UNION ALL`, and joins of one live input with inputs read
+  at a fixed version (an unlisted input, an unlisted editable table, an external snapshot,
+  or `FOR VERSION AS OF`), which are lookups, whatever the join type.
+  `NOT IN (SELECT _id FROM t FOR VERSION AS OF …)` is such a lookup. Of two live inputs,
+  only inner joins stream: on `_parent = _id`, or on `_id` with one input upstream of the
+  other (a view of `t` joined back to `t`).
+- **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, aggregates, window functions,
+  `ORDER BY`, `LIMIT`, subqueries over a live input, outer joins (`LEFT`, `RIGHT`, `FULL`,
+  anti) of two live inputs, other joins of two live inputs, and joins of more than two
+  ([sql.md](features/sql.md), "Views"). This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
   The node runtime writes a set-based result batch by batch to local disk, then commits it
@@ -767,6 +772,14 @@ Limits are in section 10.
     not run it; when a SQL node or another node reads it too, it computes for every row.
     With the op in `refresh=`, the cells computed from it recompute too (no early cutoff).
 - **Streaming and set-based nodes:** call key (section 3.5).
+- **Op caches are per op name.** An op's cells for rows of other tables live in
+  `cache:<op>` (`store/cache/<op>.lance`); a key holds no name. So:
+  - the same op on another table with the same rows hits;
+  - a renamed op keeps the cells of the column it computes (the table's own cell keys
+    match) but misses on other tables: its cache starts empty under the new name;
+  - a different function under a name used before shares that cache without false hits
+    (its op key differs), and `fg.ops` lists both versions, the latest `current`;
+  - two different ops under one name in one job are rejected (section 3.1).
 
 **How changes propagate:**
 
