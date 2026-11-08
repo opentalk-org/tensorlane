@@ -77,7 +77,7 @@ class Sentiment:  # loads once per worker process
         return out
 
 
-def streaks(orders: Iterable[dict]) -> Iterator[dict]:  # N→M with by=: one customer per call
+def streaks(orders: Iterable[dict]) -> Iterator[dict]:  # N→M with by=: state per customer
     last: dict[str, int] = {}
     run: dict[str, int] = {}
     for o in orders:

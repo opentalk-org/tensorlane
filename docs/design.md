@@ -151,8 +151,9 @@ process loads, and its version enters the op key.
 **Execution hints:**
 - **`batch=`**, for 1→1 ops only: the function gets lists of at most `max_items` (dynamic,
   sorted by `cost`) and returns a list of equal length; plain arguments stay single values.
-- **`by="k"`**, for streaming ops only: all rows with the same `k` go to the same process,
-  in table order. Per-key state is then a local variable (dedup, quotas, counters).
+- **`by="k"`**, for streaming ops only: all rows with the same `k` go to the same call, in
+  table order. One call reads every key of its bucket (section 7), interleaved, so per-key
+  state is keyed by `k`: a dict from `k` to its counter, quota or set of seen values.
 
 **Errors at definition time:**
 - `batch` combined with yield or stream parameters
