@@ -1908,8 +1908,18 @@ impl Server {
         host.coordinator.adopt(&plan).await?;
         self.ensure_seen(&project, &plan.stores).await;
         let nodes = self.working_nodes(&project);
-        if nodes.is_empty() && !self.ready_nodes(&project).is_empty() {
-            tracing::info!(job = %job_id, "waits for a node runtime on the cluster's version");
+        let ready = self.ready_nodes(&project);
+        if nodes.is_empty() && !ready.is_empty() {
+            let behind: Vec<String> = ready
+                .iter()
+                .map(|n| format!("{} on {}", n.id, n.version.as_deref().unwrap_or("?")))
+                .collect();
+            tracing::warn!(
+                job = %job_id,
+                "waits for a node runtime on fieldgraph {}: {} still update",
+                self.version.lock().unwrap().as_deref().unwrap_or("?"),
+                behind.join(", ")
+            );
             return self.save();
         }
         let roots = roots_of(&plan, None);

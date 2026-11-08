@@ -396,8 +396,15 @@ Rust serving the per-row op `double`.
   before it serves; so does a node runtime on another version when it joins. A recreated
   container starts on its image's version and updates again.
 - `fg.nodes.version` is the version each node runtime runs.
+- A job that finds only nodes on other versions waits, and the coordinator logs a warning
+  naming them and their versions.
 - Processes on two versions talk to each other during an update. Nothing checks that
   the two speak the same protocol.
+- A coordinator and a node run from one environment share its package: the coordinator's
+  install changes it under the node, whose workers started before the node updates load
+  the new version.
+- Only process workers are stopped before a node restarts; `--runtime docker` and `k3s`
+  updates are not tested.
 
 ## Blobs
 
