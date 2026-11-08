@@ -218,6 +218,26 @@ pub fn cast_unified(a: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
     }
 }
 
+/// Field metadata of a column that has been None in every row so far (stored as Utf8).
+pub const NO_VALUES: &str = "fg.none";
+
+/// What a column's Python values are, from its `fg.*` field metadata (a uuid, an enum, a
+/// tuple, a pickle, ...; `plain` without): two commits of a column must agree, or decoding
+/// would read one kind as the other.
+pub(crate) fn kind_of(f: &Field) -> String {
+    let mut marks: Vec<String> = f
+        .metadata()
+        .iter()
+        .filter(|(k, _)| k.starts_with("fg.") && k.as_str() != NO_VALUES)
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    marks.sort();
+    match marks.is_empty() {
+        true => "plain".into(),
+        false => marks.join(" "),
+    }
+}
+
 /// Reorder, null-fill and cast `batch` to `target`. Columns of `batch` missing from
 /// `target` are an error (add them to the dataset first). A type that does not unify with
 /// the stored one is an error naming the column.
@@ -242,6 +262,17 @@ pub fn align_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<Record
                 None => Ok(null_column(f.data_type(), n)),
                 Some(c) => {
                     let new = batch.schema().field_with_name(f.name()).unwrap().clone();
+                    if c.null_count() < c.len()
+                        && !f.metadata().contains_key(NO_VALUES)
+                        && kind_of(&new) != kind_of(f)
+                    {
+                        return Err(Error::Storage(format!(
+                            "column {} holds {} values but the table stores {} values",
+                            f.name(),
+                            kind_of(&new),
+                            kind_of(f)
+                        )));
+                    }
                     // Stored first: the stored type keeps its nested field metadata.
                     if unify(f.data_type(), c.data_type()).as_ref() == Some(f.data_type()) {
                         return cast_unified(c, f.data_type())

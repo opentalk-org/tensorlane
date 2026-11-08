@@ -26,7 +26,9 @@ use lance::index::DatasetIndexExt;
 use crate::columns::ROWADDR_COLUMN;
 use crate::columns::null_column;
 use crate::indexes::ID_INDEX;
-use crate::schema::{adopt, align_to_schema, cast_unified, unify, unify_schemas, widened};
+use crate::schema::{
+    NO_VALUES, adopt, align_to_schema, cast_unified, kind_of, unify, unify_schemas, widened,
+};
 
 /// Versions `Tables::latest` steps through before it lists them instead.
 const STEPS: usize = 8;
@@ -825,7 +827,7 @@ impl Tables {
             b.schema().fields().iter().all(|f| {
                 schema
                     .field_with_name(f.name())
-                    .is_ok_and(|s| s.data_type() == f.data_type())
+                    .is_ok_and(|s| s.data_type() == f.data_type() && kind_of(s) == kind_of(f))
             })
         });
         if !fits {
@@ -2249,9 +2251,6 @@ fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
     keep.sort_unstable();
     take_rows(b, &keep)
 }
-
-/// Field metadata of a column that has been None in every row so far (stored as Utf8).
-const NO_VALUES: &str = "fg.none";
 
 /// Lance cannot store the type Null. A column None in every row so far is stored as a
 /// NULL Utf8 column, so readers find it; struct fields of type Null are left out (a reader

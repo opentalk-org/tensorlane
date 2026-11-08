@@ -481,6 +481,22 @@ def test_common_types_are_stored_natively_and_come_back_as_they_were(p, kind):
     assert b"fg.pickle" not in (field.metadata or {}), field
 
 
+class Shade(enum.Enum):
+    RED = "red"
+
+
+@pytest.mark.parametrize(
+    "first, then",
+    [(uuid.UUID(int=1), "abc"), ("abc", uuid.UUID(int=1)), (Color.RED, Shade.RED), ((1, 2), [3])],
+    ids=["uuid-str", "str-uuid", "two-enums", "tuple-list"],
+)
+def test_values_of_another_kind_than_the_column_holds_fail_the_commit(p, first, then):
+    t = p.table("t", [{"id": "a", "v": first}])
+    with pytest.raises(Exception, match="column v holds .* values but the table stores .* values"):
+        t.append([{"id": "b", "v": then}])
+    assert p.get(t.v) == [first]
+
+
 def test_unknown_objects_and_mixed_columns_still_pickle():
     from fieldgraph.tables import codec
 
