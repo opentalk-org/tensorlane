@@ -274,12 +274,28 @@ impl Tables {
         if let Some(tag) = &edit.tag
             && let Some(v) = version.or(self.latest_version(table).await?)
         {
+            // Only the last literal rows written stay tagged: rows switched back to earlier
+            // literal rows are written again.
+            self.untag_literals(table, tag).await?;
             self.tag(table, tag, v).await?;
         }
         if let Some(v) = version {
             self.changes.record(table, v, edit.written, edit.deleted);
         }
         Ok(Committed::Version(version))
+    }
+
+    async fn untag_literals(&self, table: &str, keep: &str) -> Result<()> {
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        let tags = ds.tags().list().await.map_err(Error::storage)?;
+        for tag in tags.keys() {
+            if tag.starts_with("literal-") && tag != keep {
+                ds.tags().delete(tag).await.map_err(Error::storage)?;
+            }
+        }
+        Ok(())
     }
 }
 

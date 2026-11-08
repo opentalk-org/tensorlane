@@ -47,6 +47,13 @@ def test_redefining_unchanged_literal_rows_writes_nothing(p):
     assert p._runtime.table_version("t") > v
 
 
+def test_literal_rows_switched_back_are_the_table(p):
+    p.table("t", [{"id": "a", "x": 1}])
+    p.table("t", [{"id": "a", "x": 2}])
+    p.table("t", [{"id": "a", "x": 1}])
+    assert rows(p, "SELECT _id, x FROM t") == [{"_id": "a", "x": 1}]
+
+
 def same_twice(n: int) -> Iterator[dict]:
     yield {"id": "same", "v": 1}
     yield {"id": "same", "v": 2}
