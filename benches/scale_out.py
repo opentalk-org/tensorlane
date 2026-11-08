@@ -135,7 +135,10 @@ def main(n: int, nodes_n: int) -> None:
             for tbl in ("table_versions", "calls", "logs", "leases", "jobs")
         }
         logs = sorted((tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"))
-        per_node = {d.name: len(list(d.glob("*.fglog"))) for d in (tmp / "store" / "local" / p.name / "logs").iterdir()}
+        per_node = {
+            d.name: len(list(d.glob("*.fglog")))
+            for d in (tmp / "store" / "local" / p.name / "logs").iterdir()
+        }
         print(f"define + sync literal rows      {defined:8.1f} s")
         print(
             f"per-row job ({nodes_n} node(s))     {per_row:8.1f} s  {3 * n / per_row:12,.0f} cells/s (d, parts, p1)"
