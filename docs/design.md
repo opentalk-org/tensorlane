@@ -159,6 +159,11 @@ process loads, and its version enters the op key.
 - `batch` combined with yield or stream parameters
 - `by` without a stream parameter
 - `resume=` naming a parameter without a type annotation
+- `Batch(cost="x")` naming a parameter annotated `list[T]` whose `T` is not a number
+
+`Batch(cost="x")` naming a column of the table the op reads is checked when a job is
+planned, before any op runs: the column must exist and be numeric. When that table is
+live, written in the job or gains the column in it, the check comes at its first batch.
 
 Two different ops with the same `name` are rejected when a job is planned (section 3.4).
 

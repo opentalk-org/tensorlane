@@ -76,6 +76,32 @@ def test_batch_cost_packs_by_max_cost(p):
     assert sorted(BATCHES) == [[1, 2, 3], [5], [9]], "sorted by cost; a row too big alone runs alone"
 
 
+def labels(x: list[str]) -> list[str]:
+    return x
+
+
+def test_batch_cost_naming_a_parameter_of_other_values_fails_at_definition():
+    with pytest.raises(
+        TypeError, match=r"op 'labels': Batch\(cost='x'\) names a parameter whose values are str"
+    ):
+        fg.op(labels, batch=fg.Batch(max_items=4, cost="x"))
+
+
+@pytest.mark.parametrize("cost", ["nope", "label"])
+def test_batch_cost_naming_no_numeric_column_fails_before_any_op_runs(p, cost):
+    t = p.table("t", [{"id": str(i), "x": i, "label": "l"} for i in range(3)])
+    t["y"] = fg.op(lambda x: x + 1, name="inc")(t.x)
+    t["z"] = fg.op(costed, batch=fg.Batch(max_items=4, max_cost=6, cost=cost))(t.x)
+    j = p.run(t.y, t.z).wait()
+    assert j.status == "failed", j._error
+    want = {
+        "nope": 'op costed: Batch(cost="nope") names no argument or column of table "t" (arguments: x; columns: id, x, label',
+        "label": 'op costed: Batch(cost="label") names a column of type Utf8, not a number',
+    }[cost]
+    assert want in j._error, j._error
+    assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'inc'") == [{"n": 0}]
+
+
 def test_batch_options_do_not_change_keys():
     a = fg.op(batched, batch=fg.Batch(max_items=4), name="b1")
     b = fg.op(batched, batch=fg.Batch(max_items=64), name="b2")

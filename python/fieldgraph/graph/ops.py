@@ -7,6 +7,9 @@ import collections.abc
 import functools
 import inspect
 import json
+import numbers
+import sys
+import types
 import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
@@ -152,6 +155,14 @@ class Op:
         self._is_async = inspect.iscoroutinefunction(target) or inspect.isasyncgenfunction(target)
         if batch is not None and (self._is_generator or self._streams):
             raise ValueError(f"op {self.name!r}: batch= is for 1→1 ops only (no yield, no stream parameters)")
+        if batch is not None and isinstance(batch._cost, str) and batch._cost in names:
+            # A column of the table the op reads is checked when a job is planned.
+            item = _batched_item(hints.get(batch._cost))
+            if item is not None and not _is_number(item):
+                raise TypeError(
+                    f"op {self.name!r}: Batch(cost={batch._cost!r}) names a parameter whose values "
+                    f"are {getattr(item, '__name__', item)}, not numbers"
+                )
         if by is not None and not self._streams:
             raise ValueError(f"op {self.name!r}: by= needs a stream parameter")
         # An actor's state (design 3.11) is a parameter of its class's `__init__`.
@@ -532,6 +543,23 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
 
     call.__fg_graph__ = fn.__qualname__  # type: ignore[attr-defined]
     return call
+
+
+def _batched_item(tp: Any) -> Any:
+    """`T` of a batched parameter annotated `list[T]` (or `Sequence[T]`), without `None`."""
+    args = typing.get_args(tp)
+    if typing.get_origin(tp) not in (list, collections.abc.Sequence) or len(args) != 1:
+        return None
+    item = args[0]
+    if typing.get_origin(item) in (typing.Union, types.UnionType):
+        rest = [a for a in typing.get_args(item) if a is not type(None)]
+        item = rest[0] if len(rest) == 1 else None
+    return item if isinstance(item, type) else None
+
+
+def _is_number(t: type) -> bool:
+    np = sys.modules.get("numpy")
+    return (issubclass(t, numbers.Real) and t is not bool) or (np is not None and issubclass(t, np.number))
 
 
 def _yielded_type(ret: Any) -> Any:

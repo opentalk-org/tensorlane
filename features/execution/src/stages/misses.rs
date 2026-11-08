@@ -10,12 +10,13 @@ use arrow::compute::interleave;
 use arrow::datatypes::{DataType, Field, Schema};
 use fg_batching::{Batcher, Dispatch, Outcome, Policy};
 use fg_core::{Error, Result};
-use fg_protocol::{ArgValue, BatchSpec, Cost};
+use fg_graph::GraphIndex;
+use fg_protocol::{ArgSpec, ArgValue, BatchSpec, Cost, NodeKind, NodeSpec};
 
 use super::{report_logs, with_retries};
 use crate::runtime::Ctx;
 use crate::stages::table::ColumnPlan;
-use crate::util::{cast_to, common_type};
+use crate::util::{cast_to, common_type, is_user_column};
 use crate::worker::{RowError, RowsRequest, RowsResponse};
 
 impl Outcome for RowsResponse {
@@ -231,6 +232,81 @@ async fn merge(
     Ok((values, worker))
 }
 
+/// Check `Batch(cost="name")` of a listed per-row call against its table before any op
+/// runs: the name is an argument of the call, or a numeric column of the table. A table
+/// that is live, written in this job, not written yet or gaining that column in the job
+/// is checked at its first batch instead.
+pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<()> {
+    let NodeKind::Call {
+        op,
+        args,
+        row_table: Some(table),
+        ..
+    } = &node.kind
+    else {
+        return Ok(());
+    };
+    let Some(Cost::Column(name)) = index
+        .op(op)?
+        .options
+        .batch
+        .as_ref()
+        .and_then(|b| b.cost.as_ref())
+    else {
+        return Ok(());
+    };
+    let plan = &ctx.plan;
+    let computed = plan
+        .listed
+        .iter()
+        .any(|n| index.column_of(n) == Some((table.as_str(), name.as_str())));
+    let live = plan.live_tables.contains(table)
+        || index
+            .producer(table)
+            .is_some_and(|p| plan.listed.contains(&p.id));
+    if args.iter().any(|a| &a.param == name) || computed || live {
+        return Ok(());
+    }
+    let Some(ds) = ctx.tables.latest(table).await? else {
+        return Ok(());
+    };
+    let schema = arrow::datatypes::Schema::from(ds.schema());
+    match schema.field_with_name(name) {
+        Ok(f) => numeric_cost(op, name, f.data_type()),
+        Err(_) => Err(no_cost_column(
+            op,
+            name,
+            args,
+            &format!("table {table:?}"),
+            &schema,
+        )),
+    }
+}
+
+fn numeric_cost(op: &str, name: &str, t: &DataType) -> Result<()> {
+    match t.is_numeric() {
+        true => Ok(()),
+        false => Err(Error::Planning(format!(
+            "op {op}: Batch(cost={name:?}) names a column of type {t}, not a number"
+        ))),
+    }
+}
+
+fn no_cost_column(op: &str, name: &str, args: &[ArgSpec], table: &str, schema: &Schema) -> Error {
+    let params: Vec<&str> = args.iter().map(|a| a.param.as_str()).collect();
+    let columns: Vec<&str> = schema
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .filter(|c| is_user_column(c))
+        .collect();
+    Error::Planning(format!(
+        "op {op}: Batch(cost={name:?}) names no argument or column of {table} (arguments: {}; columns: {})",
+        params.join(", "),
+        columns.join(", ")
+    ))
+}
+
 /// The cost of each miss: a numeric column (an argument of the op, else a column of the
 /// table), or the `cost` function evaluated by the worker over the whole request.
 async fn costs(
@@ -263,19 +339,19 @@ async fn costs(
         None => match batch.column_by_name(name) {
             Some(a) => (a, Some(misses)),
             None => {
-                return Err(Error::Planning(format!(
-                    "op {}: Batch(cost={name:?}) names no argument or column of the table",
-                    c.op.name
-                )));
+                let schema = batch.schema();
+                return Err(no_cost_column(
+                    &c.op.name,
+                    name,
+                    &c.args,
+                    "the table",
+                    &schema,
+                ));
             }
         },
     };
-    let f = arrow::compute::cast(column, &DataType::Float64).map_err(|e| {
-        Error::Planning(format!(
-            "op {}: Batch(cost={name:?}) is not numeric: {e}",
-            c.op.name
-        ))
-    })?;
+    numeric_cost(&c.op.name, name, column.data_type())?;
+    let f = arrow::compute::cast(column, &DataType::Float64).map_err(Error::storage)?;
     let f = f.as_primitive::<arrow::datatypes::Float64Type>();
     let at = |i: usize| if f.is_null(i) { 0.0 } else { f.value(i) };
     Ok(match rows {

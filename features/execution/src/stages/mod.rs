@@ -4,7 +4,7 @@ pub mod actor;
 pub mod expand;
 pub mod feed;
 pub mod loop_rows;
-mod misses;
+pub(crate) mod misses;
 pub mod of;
 pub mod source;
 pub mod stream;

@@ -18,7 +18,7 @@ use crate::commit::{CommitLog, CommitSink, When};
 use crate::edge::{EdgeKind, Receiver, Sender, edge};
 use crate::stages::actor::{self, Actors};
 use crate::stages::feed::Kept;
-use crate::stages::{expand, loop_rows, of, source, stream, table, view};
+use crate::stages::{expand, loop_rows, misses, of, source, stream, table, view};
 use crate::worker::{RowsResponse, WorkerPool};
 use fg_batching::Batcher;
 
@@ -639,8 +639,10 @@ impl NodeRuntime {
         let mut done_tx = HashMap::new();
         for id in &plan.listed {
             let node = index.node(id)?;
-            if matches!(node.kind, NodeKind::View { .. }) {
-                view::check(&ctx, &index, node).await?;
+            match node.kind {
+                NodeKind::View { .. } => view::check(&ctx, &index, node).await?,
+                NodeKind::Call { .. } => misses::check_cost(&ctx, &index, node).await?,
+                _ => {}
             }
         }
         for t in &wiring.tables {
