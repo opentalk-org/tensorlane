@@ -1646,7 +1646,9 @@ impl NodeHost {
         }
     }
 
-    /// The jobs on this node that hold processes of `project`'s worker `worker`.
+    /// The jobs on this node that hold or may soon hold processes of `project`'s worker
+    /// `worker`: those that defined it (a process not yet sent `Assign` is theirs too), and
+    /// those its processes were assigned to.
     fn worker_jobs(&self, project: &str, worker: &str) -> Vec<String> {
         let jobs = self.jobs.lock().unwrap();
         let mut held: Vec<String> = self
@@ -1657,6 +1659,13 @@ impl NodeHost {
             .filter(|p| p.project == project && p.worker == worker)
             .flat_map(|p| p.assigned.lock().unwrap().clone())
             .filter(|j| jobs.get(j).is_some_and(|j| j.project == project))
+            .chain(
+                jobs.iter()
+                    .filter(|(_, j)| {
+                        j.project == project && j.specs.iter().any(|s| s.name == worker)
+                    })
+                    .map(|(id, _)| id.clone()),
+            )
             .collect();
         held.sort();
         held.dedup();
