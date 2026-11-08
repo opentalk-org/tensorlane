@@ -128,6 +128,31 @@ pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resul
     Ok(out)
 }
 
+/// Plan a view's query over its inputs as they are, so a query naming a column or table
+/// that is not there fails the job before any op runs. A view over an input that is live,
+/// not written yet or gaining a column in the job is planned when it runs instead.
+pub async fn check(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<()> {
+    let stage = ViewStage::new(ctx, index, node)?;
+    let computed = |t: &String| {
+        ctx.plan
+            .listed
+            .iter()
+            .any(|n| index.column_of(n).is_some_and(|(table, _)| table == t))
+    };
+    if !live_inputs(index, &ctx.plan, &stage.inputs).is_empty() || stage.inputs.iter().any(computed)
+    {
+        return Ok(());
+    }
+    for t in stage.inputs.iter().filter(|t| !t.contains('.')) {
+        if ctx.tables.latest(t).await?.is_none() {
+            return Ok(());
+        }
+    }
+    let snap = stage.snapshot(ctx, &BTreeMap::new());
+    ctx.sql.dataframe(&stage.sql, &Params::None, &snap).await?;
+    Ok(())
+}
+
 impl ViewStage {
     pub fn new(ctx: &Arc<Ctx>, index: &GraphIndex<'_>, node: &NodeSpec) -> Result<ViewStage> {
         let (sql, store, inputs) = bound_sql(node)?;

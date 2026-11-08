@@ -637,6 +637,12 @@ impl NodeRuntime {
             }
         }
         let mut done_tx = HashMap::new();
+        for id in &plan.listed {
+            let node = index.node(id)?;
+            if matches!(node.kind, NodeKind::View { .. }) {
+                view::check(&ctx, &index, node).await?;
+            }
+        }
         for t in &wiring.tables {
             let (tx, rx) = watch::channel(false);
             ctx.done.lock().unwrap().insert(t.clone(), rx);

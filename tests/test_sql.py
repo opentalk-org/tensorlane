@@ -472,6 +472,16 @@ def test_params_take_dates_in_views_and_queries(p):
     assert rows(p, "SELECT _id FROM t WHERE d > ?", [datetime.datetime(2020, 1, 2)]) == [{"_id": "2"}]
 
 
+def test_a_view_naming_an_unknown_column_fails_before_any_op_runs(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(double)(t.x)
+    p.table("s", [{"id": "a", "x": 1}])
+    v = p.view("v", "SELECT _id, nope FROM s")
+    j = p.run(t.y, v).wait()
+    assert j.status == "failed" and "nope" in j._error, j._error
+    assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'") == [{"n": 0}]
+
+
 def test_a_views_leading_comments_are_its_description(p):
     p.table("t", [{"id": "a", "ok": True}])
     v = p.view("good", "-- Good rows only.\n-- Second line.\nSELECT _id FROM t WHERE ok")
