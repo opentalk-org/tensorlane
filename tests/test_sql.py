@@ -594,6 +594,19 @@ def test_a_left_join_on_parent_keeps_parents_without_children(p):
     ]
 
 
+def test_a_self_join_is_maintained_from_version_diffs(p):
+    t = p.table("t", [{"id": "a", "nxt": "b", "x": 1}, {"id": "b", "nxt": "a", "x": 2}])
+    v = p.view("pairs", "SELECT s._id, s.x, n.x AS nx FROM t s JOIN t n ON s.nxt = n._id")
+    p.run(v).wait()
+    t.update("b", x=20)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, x, nx FROM pairs ORDER BY _id") == [
+        {"_id": "a", "x": 1, "nx": 20},
+        {"_id": "b", "x": 20, "nx": 1},
+    ]
+
+
 def test_for_version_as_of_in_views_and_sql_agree(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)

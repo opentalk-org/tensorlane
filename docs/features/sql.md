@@ -92,7 +92,8 @@ listed producer or a listed editable table):
   between the two versions. Only fragments that differ are read (`fg_tables::diff_versions`),
   then the view re-runs with that input restricted to the changed `_id`s, at the new versions
   and at the old ones. The difference is the change to the view. This needs a monotone query
-  (no negation, no outer join, no `UNION ALL`); other queries recompute in full.
+  (no negation, no outer join, no `UNION ALL`, no table read twice); other queries recompute
+  in full.
 - **Deletes.** After a streaming run, a view whose row count exceeds its query's distinct
   `_id` count drops the rows whose source is gone. A query with duplicate `_id`s fails the
   job, with the error recorded in `fg.errors`.

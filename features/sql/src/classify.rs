@@ -289,6 +289,13 @@ fn arm_of(
             }
         }
     }
+    // Restricting a table read twice (a self-join) restricts both reads: not monotone.
+    let mut read: BTreeSet<&str> = BTreeSet::new();
+    *monotone &= factors
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .chain(scan.subquery_relations.iter().map(String::as_str))
+        .all(|n| read.insert(n));
     let live_factors: Vec<&(String, String)> =
         factors.iter().filter(|(n, _)| live.contains(n)).collect();
     let driving = factors.first().map(|(n, _)| n.clone());
@@ -612,5 +619,16 @@ mod tests {
             panic!()
         };
         assert!(!monotone);
+        for sql in [
+            "SELECT s._id, n.x FROM t s JOIN t n ON s.nxt = n._id",
+            "SELECT _id FROM t WHERE x IN (SELECT y FROM t)",
+        ] {
+            let ViewShape::RowLocal { monotone, .. } =
+                classify(sql, &live(&[]), &unrelated).unwrap()
+            else {
+                panic!("{sql}")
+            };
+            assert!(!monotone, "{sql}");
+        }
     }
 }
