@@ -136,11 +136,10 @@ impl ExpandStage {
             Waited::Starved(waiting.elapsed()).report(&ctx, [&self.op.name]);
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
-                let gone = self.delete_children(&ctx, &msg.batch).await?;
-                if let Some(o) = &out
-                    && !gone.is_empty()
-                {
-                    o.send(Msg::deleted(gone)).await?;
+                for gone in self.delete_children(&ctx, &msg.batch).await? {
+                    if let Some(o) = &out {
+                        o.send(Msg::deleted_rows(gone)).await?;
+                    }
                 }
                 continue;
             }
@@ -166,13 +165,17 @@ impl ExpandStage {
         super::yields::ensure_declared(&ctx, &self.table, &self.op).await
     }
 
-    /// Children of parents deleted from a live input; returns their `_id`s.
-    async fn delete_children(&self, ctx: &Arc<Ctx>, parents: &RecordBatch) -> Result<Vec<String>> {
+    /// Delete the children of `parents`; returns them in full, as they were.
+    async fn delete_children(
+        &self,
+        ctx: &Arc<Ctx>,
+        parents: &RecordBatch,
+    ) -> Result<Vec<RecordBatch>> {
         let sink = ctx.sink(&self.table);
         sink.flush().await?;
-        if ctx.tables.latest(&self.table).await?.is_none() {
+        let Some(ds) = ctx.tables.latest(&self.table).await? else {
             return Ok(Vec::new());
-        }
+        };
         let list: Vec<String> = strings(parents, "_id")
             .into_iter()
             .flatten()
@@ -181,29 +184,23 @@ impl ExpandStage {
         if list.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "SELECT _id FROM \"{}\" WHERE _parent IN ({})",
-            self.table,
-            list.join(",")
-        );
-        let batches: Vec<RecordBatch> = ctx
-            .sql
-            .query(&sql, &Params::None, &Snapshot::default())
-            .await?
-            .try_collect()
-            .await
-            .map_err(Error::sql)?;
-        let gone: Vec<String> = batches
-            .iter()
-            .flat_map(|b| strings(b, "_id"))
-            .flatten()
-            .collect();
-        for chunk in gone.chunks(1000) {
-            let ids: Vec<String> = chunk.iter().map(|s| quote(s)).collect();
-            sink.write(Write::Delete(format!("_id IN ({})", ids.join(","))))
-                .await?;
+        let filter = format!("_parent IN ({})", list.join(","));
+        let gone = ctx
+            .tables
+            .scan(&ds, None, Some(&filter), ctx.config.batch_rows)
+            .await?;
+        for b in &gone {
+            let ids: Vec<String> = strings(b, "_id")
+                .iter()
+                .flatten()
+                .map(|s| quote(s))
+                .collect();
+            if !ids.is_empty() {
+                sink.write(Write::Delete(format!("_id IN ({})", ids.join(","))))
+                    .await?;
+            }
         }
-        Ok(gone)
+        Ok(gone.into_iter().filter(|b| b.num_rows() > 0).collect())
     }
 
     /// Children whose parent is gone from the version this job read (design §4, validity

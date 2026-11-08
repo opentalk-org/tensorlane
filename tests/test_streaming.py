@@ -1064,6 +1064,28 @@ def test_follow_job_derived_rows_follow_deletes(p):
     job.wait(30)
 
 
+def test_follow_job_deletes_reach_a_view_whose_id_is_an_expression(p):
+    def words(text: str) -> Iterator[dict]:
+        for i, w in enumerate(text.split()):
+            yield {"id": f"{i}", "w": w}
+
+    docs = p.table("docs", [{"id": "a", "text": "x y"}, {"id": "b", "text": "z"}])
+    out = p.table("words", fg.op(words, key=None)(docs.text))
+    direct = p.view("direct", "SELECT 'doc:' || _id AS _id, text FROM docs")
+    derived = p.view("derived", "SELECT 'word:' || _id AS _id, w FROM words")
+    job = p.run(docs, out, direct, derived, follow=True)
+    try:
+        wait_for(lambda: len(rows(p, "SELECT * FROM words")) == 3)
+        wait_for(lambda: len(rows(p, "SELECT _id FROM derived")) == 3)
+        docs.delete("a")
+        wait_for(lambda: [r["w"] for r in rows(p, "SELECT w FROM words")] == ["z"])
+        wait_for(lambda: rows(p, "SELECT _id FROM direct") == [{"_id": "doc:b"}])
+        wait_for(lambda: [r["w"] for r in rows(p, "SELECT w FROM derived")] == ["z"])
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
 def test_continuous_job_rejects_waits_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     s = fg.op(total)(t)

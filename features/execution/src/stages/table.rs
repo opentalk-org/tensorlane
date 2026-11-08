@@ -732,9 +732,21 @@ impl TableStage {
                     .chain(&changes.written)
                     .cloned()
                     .collect();
+                // In full, as `version` held them: a reader maps them through its query.
                 if !gone.is_empty() {
                     let readers: Vec<&Reader> = outs.iter().collect();
-                    send(&readers, &Msg::deleted(gone)).await?;
+                    let old = ctx.tables.at(&self.table, version).await?;
+                    for chunk in gone.chunks(1000) {
+                        let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
+                        let filter = format!("_id IN ({})", list.join(","));
+                        for b in ctx
+                            .tables
+                            .scan(&old, None, Some(&filter), ctx.config.batch_rows)
+                            .await?
+                        {
+                            send(&readers, &Msg::deleted_rows(b)).await?;
+                        }
+                    }
                 }
                 if !changes.written.is_empty()
                     && let Some(ds) = ctx.tables.latest(&self.table).await?
