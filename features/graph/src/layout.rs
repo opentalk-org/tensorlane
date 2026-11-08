@@ -361,19 +361,30 @@ pub(crate) struct Drawing {
     pub(crate) crossed: usize,
 }
 
+/// An edge that found no free lane: the layers of the rows it passes, each with its most
+/// boxes in a row, and the edges of its lane (`from`, `to` keys).
+struct Blocked {
+    layers: Vec<(usize, usize)>,
+    edges: Vec<(String, String)>,
+}
+
 /// One part, with fewer boxes per row in a layer whose rows have no free lane left for an
-/// edge passing them.
+/// edge passing them; once no such layer can shrink, lanes may be shared, and an edge that
+/// still finds none is written in its boxes instead of drawn.
 pub(crate) fn draw_component(d: &Diagram) -> Drawing {
+    let mut d = d.clone();
     let mut caps: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut share = false;
     loop {
-        match draw(d, &caps, false) {
+        match draw(&d, &caps, share) {
             Ok(drawing) => return drawing,
-            Err(full) => {
-                let Some(&(l, widest)) = full.iter().find(|(_, widest)| *widest > 1) else {
-                    return draw(d, &caps, true).expect("lanes may be shared");
-                };
-                caps.insert(l, widest - 1);
-            }
+            Err(blocked) => match blocked.layers.iter().find(|(_, widest)| *widest > 1) {
+                Some(&(l, widest)) => {
+                    caps.insert(l, widest - 1);
+                }
+                None if !share => share = true,
+                None => d = written(&d, &blocked.edges),
+            },
         }
     }
 }
@@ -399,26 +410,40 @@ fn written_far(d: &Diagram) -> Diagram {
         .filter(|(i, (a, b, _))| !r.back.contains(i) && layer[*b] > layer[*a] + MAX_SPAN)
         .map(|(i, _)| i)
         .collect();
-    if far.is_empty() {
+    let gone: Vec<(String, String)> = far
+        .iter()
+        .map(|&i| {
+            let (a, b, _) = r.resolved[i];
+            (d.boxes[a].key.clone(), d.boxes[b].key.clone())
+        })
+        .collect();
+    written(d, &gone)
+}
+
+/// `d` with the edges `gone` (`from`, `to` keys) written in their boxes instead of drawn.
+fn written(d: &Diagram, gone: &[(String, String)]) -> Diagram {
+    if gone.is_empty() {
         return d.clone();
     }
+    let index: BTreeMap<&str, usize> = d
+        .boxes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.key.as_str(), i))
+        .collect();
     let mut reads: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut read_by: BTreeMap<usize, Vec<String>> = BTreeMap::new();
-    for &i in &far {
-        let (a, b, _) = r.resolved[i];
+    for (a, b) in gone {
+        let (Some(&a), Some(&b)) = (index.get(a.as_str()), index.get(b.as_str())) else {
+            continue;
+        };
         reads.entry(b).or_default().push(written_by(&d.boxes[a]));
         read_by
             .entry(a)
             .or_default()
             .push(format!("`{}`", name_of(&d.boxes[b])));
     }
-    let gone: BTreeSet<(&str, &str)> = far
-        .iter()
-        .map(|&i| {
-            let (a, b, _) = r.resolved[i];
-            (d.boxes[a].key.as_str(), d.boxes[b].key.as_str())
-        })
-        .collect();
+    let gone: BTreeSet<(&str, &str)> = gone.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut out = d.clone();
     out.edges
         .retain(|e| !gone.contains(&(e.from.as_str(), e.to.as_str())));
@@ -599,12 +624,7 @@ fn rank(d: &Diagram) -> Ranked<'_> {
     }
 }
 
-/// `Err`: the layers a lane found no free column in, each with its most boxes in a row.
-fn draw(
-    d: &Diagram,
-    caps: &BTreeMap<usize, usize>,
-    share: bool,
-) -> Result<Drawing, Vec<(usize, usize)>> {
+fn draw(d: &Diagram, caps: &BTreeMap<usize, usize>, share: bool) -> Result<Drawing, Blocked> {
     let Ranked {
         resolved,
         back,
@@ -722,9 +742,15 @@ fn draw(
                 .min_by_key(|&c| (c.abs_diff(target), c))
         });
         let Some(lane) = lane else {
-            return Err((ra + 1..rb)
-                .map(|r| (row_layer[r], widest[&row_layer[r]]))
-                .collect());
+            return Err(Blocked {
+                layers: (ra + 1..rb)
+                    .map(|r| (row_layer[r], widest[&row_layer[r]]))
+                    .collect(),
+                edges: edges
+                    .iter()
+                    .map(|&i| (resolved[i].2.from.clone(), resolved[i].2.to.clone()))
+                    .collect(),
+            });
         };
         for band in bands {
             used.insert((band, lane));
@@ -1476,5 +1502,149 @@ mod tests {
         assert!(shown.len() >= 2, "{lines:?}");
         assert_eq!(*count, format!("+{}", cols.len() - shown.len()));
         assert!(shown.iter().all(|h| len(h) >= MIN_COLUMN), "{lines:?}");
+    }
+
+    /// Dense layers whose boxes, one per row, still leave no shared lane for an edge (`one`),
+    /// and a shared draw blocked at a layer that could still shrink (`shrinkable`).
+    #[test]
+    fn dense_layers_draw_without_a_free_lane() {
+        fn diagram(boxes: &[(&str, &[&str])], edges: &[(&str, &str)]) -> Diagram {
+            Diagram {
+                boxes: boxes.iter().map(|(k, c)| b(k, c)).collect(),
+                edges: edges.iter().map(|(f, t)| e(f, t, &["SQL"])).collect(),
+            }
+        }
+        let one = diagram(
+            &[
+                ("t0_0", &["col1xxx", "col2xxx", "col3xxxxxxxxxx"]),
+                ("t0_1", &["col1xxxxxx", "col2xxxxx", "col3"]),
+                ("t0_2", &["col1xx", "col2xxx", "col3xxxxxxxxxx"]),
+                ("t1_0", &["col1xxxxxxxxxx", "col2xxxxxxxxx"]),
+                ("t1_2", &["col1xxxxxxx"]),
+                ("t1_3", &["col3"]),
+                ("t1_4", &["col0xxx"]),
+                ("t1_5", &["col1xxxxxxxxx", "col2xxxxxx", "col3"]),
+                ("t2_0", &["col0xxxx"]),
+                ("t2_2", &["col2xxxxxx", "col3xxxxxxxx"]),
+                ("t2_4", &["col0xxxxxxxxxxx", "col2xx"]),
+                ("t2_6", &["col1xxxx", "col2xxxxxxxxxx"]),
+                ("t2_7", &["col2xxx", "col3xxxxx"]),
+            ],
+            &[
+                ("t0_2", "t1_0"),
+                ("t0_1", "t1_2"),
+                ("t0_0", "t1_3"),
+                ("t0_1", "t1_4"),
+                ("t0_0", "t1_5"),
+                ("t1_5", "t2_0"),
+                ("t1_3", "t2_2"),
+                ("t0_2", "t2_2"),
+                ("t0_2", "t2_4"),
+                ("t0_1", "t2_4"),
+                ("t1_2", "t2_6"),
+                ("t0_0", "t2_6"),
+                ("t0_0", "t2_6"),
+                ("t1_4", "t2_7"),
+                ("t0_2", "t2_7"),
+            ],
+        );
+        let shrinkable = diagram(
+            &[
+                ("t0_0", &["col0xxxxxxxxx", "col1xxxxxxx", "col2xxxxxxxxxx"]),
+                ("t0_1", &["col0xxx"]),
+                ("t0_2", &["col0xx"]),
+                ("t0_3", &["col0xxxxxxx"]),
+                (
+                    "t1_0",
+                    &["col0xxxxxxxxx", "col1xxxxxxxxx", "col2", "col3xx"],
+                ),
+                ("t1_1", &["col0xxxxxxxxxxx", "col1xx"]),
+                (
+                    "t1_2",
+                    &[
+                        "col0xxxxx",
+                        "col1xxxxxxxxxxx",
+                        "col2xxxxxxxxxxx",
+                        "col3xxxxxxxxxxx",
+                    ],
+                ),
+                ("t1_3", &["col0xxxxxxxxxxx", "col1x", "col2x"]),
+                ("t1_4", &["col0x"]),
+                ("t1_5", &["col0xxxxxxxxxx"]),
+                ("t1_6", &["col0x", "col1xxx", "col2x", "col3xxxxxxxxxx"]),
+                ("t1_7", &["col0xxxxxxxxxx"]),
+                ("t2_1", &["col0xxxxxxx", "col1xxxxxxxxxx", "col2xxxxxx"]),
+                ("t2_3", &["col0xxxxxxxx", "col1x"]),
+                ("t2_5", &["col0", "col1xxxxxxxxxxx", "col2xx"]),
+                (
+                    "t2_6",
+                    &["col0xxxxxxxxx", "col1xxxxx", "col2xxxx", "col3xxxxxxxxxxx"],
+                ),
+                (
+                    "t3_0",
+                    &[
+                        "col0xxxxxxxx",
+                        "col1xxxxxxxxx",
+                        "col2xxxxxx",
+                        "col3xxxxxxxxxxx",
+                    ],
+                ),
+                (
+                    "t3_1",
+                    &[
+                        "col0xxxxxxxxxx",
+                        "col1xxxxxxx",
+                        "col2xxxxxxxxxxx",
+                        "col3xxxxxxxxx",
+                    ],
+                ),
+                (
+                    "t3_3",
+                    &[
+                        "col0xxxxxxxx",
+                        "col1xxxxxxxxxxx",
+                        "col2xxxxxxxxxxx",
+                        "col3x",
+                    ],
+                ),
+                ("t3_5", &["col0xx"]),
+                ("t3_6", &["col0x"]),
+                ("t4_0", &["col0xxxxxxxx", "col1xxx"]),
+                ("t4_1", &["col0xxxxxx", "col1xxx", "col2xxxxxx"]),
+                ("t5_2", &["col0xxxx", "col1xxxxxxxxxx"]),
+                ("t5_3", &["col0xxxx", "col1xxxxxxx", "col2xxxxxxx"]),
+            ],
+            &[
+                ("t0_2", "t1_0"),
+                ("t0_1", "t1_1"),
+                ("t0_0", "t1_2"),
+                ("t0_0", "t1_3"),
+                ("t0_3", "t1_4"),
+                ("t0_1", "t1_5"),
+                ("t0_1", "t1_6"),
+                ("t0_2", "t1_7"),
+                ("t1_7", "t2_1"),
+                ("t1_6", "t2_3"),
+                ("t0_3", "t2_3"),
+                ("t1_2", "t2_5"),
+                ("t1_5", "t2_6"),
+                ("t1_4", "t3_0"),
+                ("t1_1", "t3_0"),
+                ("t1_1", "t3_1"),
+                ("t1_0", "t3_3"),
+                ("t2_1", "t3_5"),
+                ("t2_3", "t3_6"),
+                ("t3_3", "t4_0"),
+                ("t3_5", "t4_1"),
+                ("t2_3", "t4_1"),
+                ("t3_6", "t5_2"),
+                ("t4_0", "t5_3"),
+            ],
+        );
+        for d in [one, shrinkable] {
+            let out = render(&d);
+            assert!(out.lines().all(|l| len(l) <= WIDTH), "{out}");
+            assert_eq!(draw_component(&written_far(&d)).crossed, 0, "{out}");
+        }
     }
 }
