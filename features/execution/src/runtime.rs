@@ -1225,7 +1225,7 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
             let Some(out) = index.table_of(id) else {
                 continue;
             };
-            let mut readers = plan
+            let readers: Vec<&String> = plan
                 .listed
                 .iter()
                 .filter(|r| {
@@ -1233,9 +1233,28 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
                         .node(r)
                         .is_ok_and(|n| index.inputs(n).iter().any(|i| i.table == out))
                 })
-                .peekable();
-            if readers.peek().is_some() && readers.all(|r| hits.contains(r) || skipped.contains(r))
-            {
+                .collect();
+            let hit = |r: &&String| hits.contains(*r) || skipped.contains(*r);
+            // A store=False view over fixed inputs, read only by views that do not stream
+            // it: they compute it when they read it, so its own stage would compute it twice.
+            let read_as_sql = match &node.kind {
+                NodeKind::View { inputs, .. } => {
+                    inputs.iter().all(|t| {
+                        !plan.live_tables.contains(t)
+                            && index
+                                .producer(t)
+                                .is_none_or(|p| !plan.listed.contains(&p.id))
+                    }) && readers.iter().all(|r| {
+                        index.node(r).is_ok_and(|n| {
+                            matches!(n.kind, NodeKind::View { .. })
+                                && view::streams(&index, &plan, n)
+                                    .is_ok_and(|s| !s.iter().any(|t| t == out))
+                        })
+                    })
+                }
+                _ => false,
+            };
+            if !readers.is_empty() && (read_as_sql || readers.iter().all(hit)) {
                 skipped.insert(id.clone());
             }
         }

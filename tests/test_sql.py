@@ -499,6 +499,24 @@ def test_store_false_views_are_computed_when_read(p):
     assert rows(p, "SELECT _id FROM bigger ORDER BY _id") == [{"_id": "4"}]
 
 
+def test_a_store_false_view_read_through_sql_is_computed_once(p):
+    p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    p.view("big", "SELECT _id, x FROM t WHERE x >= 3", store=False)
+    v = p.view("by_parity", "SELECT CAST(x % 2 AS VARCHAR) AS _id, count(*) AS n FROM big GROUP BY x % 2")
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, n FROM by_parity ORDER BY _id") == [
+        {"_id": "0", "n": 1},
+        {"_id": "1", "n": 1},
+    ]
+    assert progress_of_or_none(j, "big") in (None, 0), "its reader computes it when read: no stage of its own"
+
+
+def progress_of_or_none(job, op):
+    row = {r["op"]: r for r in job.progress().to_pylist()}.get(op)
+    return None if row is None else row["done"]
+
+
 def test_duplicate_ids_in_a_view_fail_and_are_recorded(p):
     p.table("t", [{"id": str(i), "g": i % 2} for i in range(4)])
     v = p.view("dups", "SELECT CAST(g AS VARCHAR) AS _id FROM t")
