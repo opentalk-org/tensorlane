@@ -733,7 +733,8 @@ impl TableStage {
                     .cloned()
                     .collect();
                 // In full, as `version` held them: a reader maps them through its query.
-                if !gone.is_empty() {
+                // Version 0 is the table before its first commit: no rows to take back.
+                if !gone.is_empty() && version > 0 {
                     let readers: Vec<&Reader> = outs.iter().collect();
                     let old = ctx.tables.at(&self.table, version).await?;
                     for chunk in gone.chunks(1000) {
