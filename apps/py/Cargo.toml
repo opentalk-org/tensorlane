@@ -8,7 +8,6 @@ build = "../../crates/deps-dylib/rpath.rs"
 [lib]
 name = "_native"
 crate-type = ["cdylib", "rlib"]
-test = false
 doctest = false
 
 [dependencies]

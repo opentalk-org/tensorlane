@@ -37,7 +37,39 @@ fn block<T>(
 where
     T: Send,
 {
-    py.detach(|| rt.block_on(f)).map_err(to_py)
+    py.detach(|| caught(rt, f))
+        .map_err(|p| crate::FieldgraphError::new_err(p.to_string()))?
+        .map_err(to_py)
+}
+
+/// A panic of the runtime while it served a call: a bug, after which the project's
+/// in-process state may be inconsistent.
+#[derive(Debug)]
+struct InternalPanic(String);
+
+impl std::fmt::Display for InternalPanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "internal error (a bug in Fieldgraph): {}; recreate the project (fg.project) instead of retrying the call",
+            self.0
+        )
+    }
+}
+
+/// Run `f` to completion, a panic inside it returned as `InternalPanic` instead of
+/// unwinding into Python (where it would be a `PanicException`).
+fn caught<T>(
+    rt: &tokio::runtime::Runtime,
+    f: impl std::future::Future<Output = T>,
+) -> Result<T, InternalPanic> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rt.block_on(f))).map_err(|p| {
+        let text = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned());
+        InternalPanic(text.unwrap_or_else(|| "a panic".into()))
+    })
 }
 
 /// Test mode commits often so tests see rows quickly; `FG_COMMIT_INTERVAL_MS` sets the
@@ -592,5 +624,24 @@ impl Iterator for BlockingReader {
 impl RecordBatchReader for BlockingReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panicking_call_is_an_internal_error() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = caught(&rt, async { panic!("lanes may be shared") }).unwrap_err();
+        let text = err.to_string();
+        assert!(text.starts_with("internal error"), "{text}");
+        assert!(text.contains("lanes may be shared") && text.contains("recreate the project"));
+        assert_eq!(
+            caught(&rt, async { 7 }).unwrap(),
+            7,
+            "the runtime still serves calls"
+        );
     }
 }
