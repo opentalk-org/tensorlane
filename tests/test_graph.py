@@ -183,6 +183,69 @@ def test_an_op_as_a_column_and_inside_a_graph_in_one_run(p):
     ]
 
 
+CALLS: list[int] = []
+
+
+def counted_double(x: int) -> int:
+    CALLS.append(x)
+    return x * 2
+
+
+@pytest.mark.in_process("counts calls in this process")
+def test_an_op_inside_a_graph_runs_once_per_row(p):
+    CALLS.clear()
+    double = fg.op(counted_double)
+    plus = fg.op(lambda x: x + 1, name="plus")
+
+    @fg.graph
+    def double_plus(x: int) -> int:
+        return plus(double(x))
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["g"] = double_plus(t.x)
+    j = p.run(t.g).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT g FROM t ORDER BY _pos") == [{"g": 1}, {"g": 3}, {"g": 5}]
+    assert sorted(CALLS) == [0, 1, 2]
+
+
+@pytest.mark.in_process("counts calls in this process")
+def test_an_op_as_a_column_and_inside_a_graph_runs_once_per_row(p):
+    CALLS.clear()
+    double = fg.op(counted_double)
+    plus = fg.op(lambda x: x + 1, name="plus")
+
+    @fg.graph
+    def double_plus(x: int) -> int:
+        return plus(double(x))
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["d"] = double(t.x)
+    t["g"] = double_plus(t.x)
+    j = p.run(t.d, t.g).wait()
+    assert j.status == "succeeded", j._error
+    assert sorted(CALLS) == [0, 1, 2]
+
+
+@pytest.mark.in_process("counts calls in this process")
+def test_an_op_inside_a_graph_over_a_table_runs_once_per_row(p):
+    CALLS.clear()
+    double = fg.op(counted_double)
+
+    @fg.graph
+    def doubled(docs):
+        out = p.table("doubled", fg.op(split, key=None)(docs.text))
+        out["d"] = double(fg.op(words)(out.text))
+        return out
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}])
+    out = doubled(docs)
+    j = p.run(out.d).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT d FROM doubled ORDER BY _pos") == [{"d": 4}, {"d": 2}]
+    assert sorted(CALLS) == [1, 2]
+
+
 def test_a_cluster_nobody_serves_fails_loudly(tmp_path, monkeypatch):
     ca = tmp_path / "ca.pem"
     ca.write_text("")

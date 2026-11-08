@@ -823,6 +823,9 @@ resolved once per op when a job is planned, never per row:
   on a worker with `count` > 1: a DDP group runs on its own ranks, never inside its reader
   (section 3.5).
 - Otherwise not stored. An op used both named and unnamed is stored.
+- An unnamed per-row call inside a `@fg.graph` of the same op over the same arguments as a
+  named column of its table is that column: listing the graph lists it, and each cell
+  computes once.
 - A column of a `store=False` view is not stored: it is computed for the view's readers.
 - `p.table(name, store=False)` is an error: a named table is stored.
 - An N→1 Value is kept with its call record either way, so an unnamed one still hits. The

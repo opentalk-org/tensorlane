@@ -32,6 +32,35 @@ def anonymous_name(node: Node) -> str:
     return f"_t_{node.id}"
 
 
+def _named_twin(node: Node) -> CallNode | None:
+    """The named column computing what an unnamed per-row call inside a graph computes (the
+    same op over the same arguments of the same table): the graph lists that column instead
+    of computing every cell again."""
+    if (
+        not isinstance(node, CallNode)
+        or node.row_table is None
+        or node.shape not in ("row", "row_stream")
+        or not graphs_containing(node)
+    ):
+        return None
+    columns = node.row_table._columns.values()
+    if any(x is node for x in columns):
+        return None
+    return next((x for x in columns if isinstance(x, CallNode) and _same_call(x, node)), None)
+
+
+def _same_call(a: CallNode, b: CallNode) -> bool:
+    if (a.op._op_key, a.key_base, a.shape, len(a.args)) != (b.op._op_key, b.key_base, b.shape, len(b.args)):
+        return False
+    return all(pa == pb and _same_ref(va, vb) for (pa, va), (pb, vb) in zip(a.args, b.args, strict=True))
+
+
+def _same_ref(a: Any, b: Any) -> bool:
+    if isinstance(a, Column) and isinstance(b, Column):
+        return a._table is b._table and a._node is b._node and (a._name, a._fields) == (b._name, b._fields)
+    return a is b
+
+
 class Builder:
     def __init__(self, project: Project):
         self.project = project
@@ -100,8 +129,10 @@ class Builder:
 
     def column_name(self, c: Column) -> str:
         if c._node is not None:
-            named = [n for n, x in c._table._columns.items() if x is c._node]
+            node = _named_twin(c._node) or c._node
+            named = [n for n, x in c._table._columns.items() if x is node]
             if named:
+                self.add_node(node)
                 return named[0]
             self.add_hidden(c._table, c._node)
             self.add_node(c._node)
@@ -109,6 +140,9 @@ class Builder:
         return c._name
 
     def add_node(self, node: Node) -> str:
+        twin = _named_twin(node)
+        if twin is not None:
+            return self.add_node(twin)
         if node.id in self.nodes:
             return node.id
         self.nodes[node.id] = {}
@@ -202,15 +236,16 @@ class Builder:
                 "fields": node.fields,
             }
         elif isinstance(node, GraphNode):
+            inner = []
             for n in node.inner:
-                self.add_node(n)
+                inner.append(self.add_node(n))
                 self.add_outputs(n)
             self.nodes[node.id] = {
                 "id": node.id,
                 "kind": "graph",
                 "name": node.name,
                 "key": node.key,
-                "inner": [n.id for n in node.inner],
+                "inner": list(dict.fromkeys(inner)),
                 "doc": node.doc,
             }
         for g in graphs_containing(node):
@@ -225,7 +260,7 @@ class Builder:
             for node in t._columns.values():
                 if node is n:
                     self.add_table(t)
-            if isinstance(n, CallNode) and n.id in t._hidden:
+            if isinstance(n, CallNode) and n.id in t._hidden and _named_twin(n) is None:
                 self.add_hidden(t, n)
 
     def target(self, ref: Any) -> dict[str, Any]:
