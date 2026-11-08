@@ -42,8 +42,8 @@ listed producer or a listed editable table):
 
 | Kind | Constructs | Runs |
 | --- | --- | --- |
-| Row-local | filters, projections, `UNION ALL`, lookups against fixed inputs, inner joins `<live>._parent = <live>._id`, and `<live>._id = <live>._id` where one input is upstream of the other | per input batch, in memory |
-| Set-based | `GROUP BY`, `DISTINCT`, aggregates, windows, `ORDER BY`, `LIMIT`, outer joins and joins on anything else of two live inputs, subqueries over live inputs | once, after every input is complete |
+| Row-local | what [design.md](../design.md) §3.7 lists under "Streams" | per input batch, in memory |
+| Set-based | what design.md §3.7 lists under "Waits for complete inputs" | once, after every input is complete |
 
 - **Planning.** A job plans each listed view whose inputs are written, not live and gain no
   column in the job, before any op runs (`view::check`): a query naming a missing column fails

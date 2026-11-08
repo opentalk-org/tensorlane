@@ -493,7 +493,7 @@ One rule decides what a listed streaming call does:
 - **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, aggregates, window functions,
   `ORDER BY`, `LIMIT`, subqueries over a live input, outer joins (`LEFT`, `RIGHT`, `FULL`,
   anti) of two live inputs, other joins of two live inputs, and joins of more than two
-  ([sql.md](features/sql.md), "Views"). This is rule 5: correct either way, only the start time
+  (`features/sql/src/classify.rs`). This is rule 5: correct either way, only the start time
   differs. For per-key logic that must stream, use a streaming function with `by=`, and
   have it yield whole rows instead of joining its output back.
   The node runtime writes a set-based result batch by batch to local disk, then commits it
