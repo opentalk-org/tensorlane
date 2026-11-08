@@ -1,6 +1,7 @@
 """Workers on a local cluster: `fg server` and `fg node` processes on this machine, Python
 worker processes speaking FGP, transports, placement, restarts and failures."""
 
+import importlib.metadata
 import json
 import os
 import pathlib
@@ -839,6 +840,51 @@ def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, mo
         assert sorted(e["x"] for e in counter() if e["op"] == "double") == [1, 5]
         p2.job(job.id).cancel()
         assert p2.job(job.id).wait(30).status == "cancelled"
+    finally:
+        c.close()
+
+
+def test_work_goes_only_to_nodes_on_the_cluster_version(tmp_path, monkeypatch, module, counter):
+    """`fg update` sets the version the cluster runs; a node on another one gets no work until
+    it updates. These tests' `fg` is built by Cargo, which cannot install a version: the
+    command, the coordinator and the node say so and keep running."""
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="1000")
+    try:
+        node = c.node("h1")
+        m = counted_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        assert rows(p, "SELECT version FROM fg.nodes") == [
+            {"version": importlib.metadata.version("fieldgraph")}
+        ]
+        update = subprocess.run(
+            [str(FG), "update", "9.9.9"],
+            env={**c.base, "FG_CLUSTER": c.address},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert update.returncode == 1 and "cannot update itself" in update.stderr, update.stderr
+        state = tmp_path / "state" / "version"
+        assert not state.exists()
+
+        c.kill_server()
+        state.write_text("9.9.9\n")
+        c.start_server()
+        c.server.line_containing("staying on fieldgraph")
+        node.line_containing("staying on fieldgraph")
+        p = fg.project(p.name, cluster=c.address)
+        src = p.table("src", [{"id": "a", "x": 1}])
+        src["d"] = fg.op(m.double)(src.x)
+        job = p.run(src["d"])
+        assert job.wait(3).status == "running"
+        assert counter() == [] and rows(p, "SELECT leases FROM fg.nodes") == [{"leases": []}]
+
+        c.kill_server()
+        state.unlink()
+        c.start_server()
+        # The client dials the restarted coordinator again.
+        assert job.wait(60).status == "succeeded"
+        assert rows(p, "SELECT d FROM src") == [{"d": 2}]
     finally:
         c.close()
 

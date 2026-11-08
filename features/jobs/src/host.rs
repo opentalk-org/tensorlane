@@ -271,6 +271,7 @@ impl ProjectHost {
                 started: now,
                 alive: true,
                 leases: vec![],
+                version: Some(crate::update::VERSION.into()),
             },
             coordinator: self.coordinator.clone(),
         };

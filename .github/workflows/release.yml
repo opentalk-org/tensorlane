@@ -1,6 +1,6 @@
 # Builds the fieldgraph wheel (Linux x86_64, abi3 for Python >= 3.11, with the `fg` script)
-# and the image from it (deploy/docker/Dockerfile). A `v*` tag matching
-# python/pyproject.toml's version publishes both: the wheel to PyPI (trusted publishing,
+# and the image from it (deploy/docker/Dockerfile). A `v*` tag matching the version of
+# Cargo.toml's [workspace.package] publishes both: the wheel to PyPI (trusted publishing,
 # environment `pypi`), the image to ghcr.io/indoxer/fieldgraph as `<version>` and `latest`. A
 # manual run on main pushes `latest` only.
 name: release
@@ -26,7 +26,7 @@ jobs:
       - name: Tag matches the package version
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' python/pyproject.toml)
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
           test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, package $version"; exit 1; }
       # The last build: without it the build takes 30 minutes.
       - uses: actions/cache@v6

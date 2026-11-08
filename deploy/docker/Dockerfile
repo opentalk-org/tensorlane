@@ -5,8 +5,9 @@
 #   docker run --gpus all --network host -e FG_TOKEN=... -v /path/ca.pem:/ca.pem -e FG_CA=/ca.pem \
 #     ghcr.io/indoxer/fieldgraph fg node --connect fg://coordinator:7333
 # Its workers are processes in the same container, without cgroups of their own: the
-# container's limits are the node's. Built by .github/workflows/release.yml from the wheel in
-# `dist/`: docker build -f deploy/docker/Dockerfile .
+# container's limits are the node's. `fg update` installs another version into /opt/fieldgraph;
+# a recreated container starts on the image's and updates again. Built by
+# .github/workflows/release.yml from the wheel in `dist/`: docker build -f deploy/docker/Dockerfile .
 FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 LABEL org.opencontainers.image.source="https://github.com/Indoxer/fieldgraph"
 

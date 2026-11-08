@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
@@ -29,7 +30,9 @@ use crate::to_py;
 #[pyclass(module = "fieldgraph._native")]
 pub struct Client {
     rt: Arc<tokio::runtime::Runtime>,
-    peer: Arc<Peer>,
+    /// The coordinator connection, dialed again when it drops (a coordinator restart).
+    peer: Mutex<Arc<Peer>>,
+    hello: Message,
     /// Where the coordinator listens: a client that cannot reach a node relays through it.
     address: Address,
     cache: PathBuf,
@@ -40,6 +43,13 @@ pub struct Client {
     /// Blobs were uploaded since the data node last made them durable (`settle`).
     unsettled: AtomicBool,
 }
+
+/// Coordinator calls that do the same when sent twice: a call whose connection dropped
+/// is sent again on the next one.
+const REPEATABLE: [&str; 4] = ["wait", "progress", "cancel", "pin"];
+
+/// How long a client dials a coordinator that went away (`fg update` restarts it).
+const REDIAL: Duration = Duration::from_secs(60);
 
 impl Client {
     fn call(&self, py: Python<'_>, method: &str, args: Value) -> PyResult<Value> {
@@ -53,7 +63,36 @@ impl Client {
         args: Value,
         body: Option<RecordBatch>,
     ) -> PyResult<(Value, Option<RecordBatch>)> {
-        call_on(py, &self.rt, self.peer.clone(), method, args, body)
+        let peer = self.peer(py)?;
+        match call_on(
+            py,
+            &self.rt,
+            peer.clone(),
+            method,
+            args.clone(),
+            body.clone(),
+        ) {
+            Err(_) if peer.is_closed() && REPEATABLE.contains(&method) => {
+                call_on(py, &self.rt, self.peer(py)?, method, args, body)
+            }
+            r => r,
+        }
+    }
+
+    /// The coordinator connection; dialed again, for up to `REDIAL`, when it dropped.
+    fn peer(&self, py: Python<'_>) -> PyResult<Arc<Peer>> {
+        let mut peer = self.peer.lock().unwrap();
+        if !peer.is_closed() {
+            return Ok(peer.clone());
+        }
+        let p = py
+            .detach(|| {
+                self.rt
+                    .block_on(connect(&self.address, &self.ca_pem, &self.hello, REDIAL))
+            })
+            .map_err(to_py)?;
+        *peer = p.clone();
+        Ok(p)
     }
 
     fn data(&self, py: Python<'_>) -> PyResult<Arc<Peer>> {
@@ -61,10 +100,11 @@ impl Client {
         if let Some(p) = data.as_ref().filter(|p| !p.is_closed()) {
             return Ok(p.clone());
         }
+        let coord = self.peer(py)?;
         let p = py
             .detach(|| {
                 self.rt.block_on(fg_jobs::data_peer(
-                    &self.peer,
+                    &coord,
                     &self.address,
                     &self.ca_pem,
                     &self.project,
@@ -147,6 +187,26 @@ fn call_on(
     .map_err(to_py)
 }
 
+/// Dial the coordinator, again until `patience` passes while it refuses.
+async fn connect(
+    address: &Address,
+    ca_pem: &str,
+    hello: &Message,
+    patience: Duration,
+) -> Result<Arc<Peer>, Error> {
+    let until = std::time::Instant::now() + patience;
+    loop {
+        let tls = client_config(ca_pem, None)?;
+        match dial(address, hello.clone(), Some(tls)).await {
+            Ok((conn, h)) => return Ok(Peer::start(conn, h).0),
+            Err(_) if std::time::Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(200)).await
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn de<T: serde::de::DeserializeOwned>(v: Value) -> PyResult<T> {
     serde_json::from_value(v).map_err(|e| to_py(Error::protocol(e)))
 }
@@ -182,17 +242,12 @@ impl Client {
             code: Default::default(),
         };
         let peer = py
-            .detach(|| {
-                rt.block_on(async {
-                    let tls = client_config(&ca_pem, None)?;
-                    let (conn, h) = dial(&address, hello, Some(tls)).await?;
-                    Ok::<_, Error>(Peer::start(conn, h).0)
-                })
-            })
+            .detach(|| rt.block_on(connect(&address, &ca_pem, &hello, Duration::ZERO)))
             .map_err(to_py)?;
         Ok(Client {
             rt,
-            peer,
+            peer: Mutex::new(peer),
+            hello,
             address,
             cache: PathBuf::from(cache_dir),
             project,
@@ -432,6 +487,7 @@ impl Client {
     /// `request`; it starts the actor at its first call.
     fn actor(
         &self,
+        py: Python<'_>,
         name: String,
         request: String,
         handle: String,
@@ -440,7 +496,7 @@ impl Client {
         let request: Value =
             serde_json::from_str(&request).map_err(|e| to_py(Error::protocol(e)))?;
         let route = Arc::new(Cluster {
-            coord: self.peer.clone(),
+            coord: self.peer(py)?,
             address: self.address.clone(),
             project: self.project.clone(),
             ca_pem: self.ca_pem.clone(),

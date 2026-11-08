@@ -46,6 +46,7 @@ fn node_row(n: &NodeEntry) -> NodeRow {
         started: n.started,
         alive: true,
         leases: vec![],
+        version: n.version.clone(),
     }
 }
 

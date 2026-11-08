@@ -19,7 +19,7 @@ instance or a DDP group, a call log replayed and rewound, recovery through `resu
 stop, `stop()` and `with`). A local cluster (`fg server`, `fg node`, `fg worker`;
 `fg.project(cluster=...)`) runs per-row, 1→N and source ops with Python worker processes
 over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
-restarts and re-leases (`docs/features/workers.md`); continuous jobs survive node runtime
+restarts and re-leases, cluster updates through `fg update` (`docs/features/workers.md`); continuous jobs survive node runtime
 and coordinator restarts, and DDP groups restart whole. Shared clusters have tokens, mutual
 TLS for nodes, the project boundary, host policies and client-owned stores
 (`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
@@ -64,7 +64,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
-- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`. It composes features; it holds no feature logic
+- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`, `update`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)

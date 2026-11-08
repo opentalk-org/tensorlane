@@ -353,6 +353,9 @@ Rust serving the per-row op `double`.
   `<FG_STATE_DIR>/jobs.json`; a node that rejoins under its id keeps the jobs it reports,
   under their generation, and catches up edits of live tables from the store. Jobs no
   node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again.
+- A client whose coordinator connection drops dials it again at its next call, for up to
+  60 s (`apps/py/src/client.rs`). A `wait`, `progress`, `cancel` or `pin` that was in
+  flight is sent again; any other call fails with the dropped connection.
 - A DDP rank that dies or fails ends the group's attempt: every rank's process is killed
   and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
   yielding is detected only with the op's `timeout=`.
@@ -361,6 +364,40 @@ Rust serving the per-row op `double`.
 - A streaming call whose worker process dies fails that attempt; it resumes like any failed
   attempt (`resume=`). A `by=` bucket's next attempt runs on the next process. A call
   OOM-killed twice at the same read positions fails with `OutOfMemory`, naming the call.
+
+## Updates
+
+`fg update VERSION|latest` sets the fieldgraph version the cluster runs
+(`features/jobs/src/update.rs`, `server/version.rs`).
+
+```
+  fg update 0.2.0 ──> coordinator: uv pip install fieldgraph==0.2.0 into its Python,
+                      writes <FG_STATE_DIR>/version, replies, restarts on 0.2.0
+                                    │
+            node runtime ──"update" every 5 s──> {version, now: holds no work}
+                                    │
+     version differs and now: stop its workers, install it, restart on it, join again
+```
+
+- Only the owner's token (or a cluster without tokens) may run it. `latest` is the
+  newest version uv resolves when the command runs; nothing checks for versions on its
+  own.
+- A process updates itself only when it is the `fg` script of an installed fieldgraph
+  package: `FG_PYTHON` is the interpreter running it. uv installs into that Python
+  (`pip` without uv), and the process runs its command line again (`exec`). A `fg`
+  binary built by Cargo, or an install that leaves another version, fails with the
+  reason in the log; the process keeps running its version, and a node tries again
+  after 10 minutes.
+- A node runtime on another version gets no new job or partition lease: jobs wait for a
+  node on the cluster's version. It finishes what it runs, and still serves queries,
+  uploads and blobs. A node holding a `follow=True` job or an actor holds work until
+  that job ends, so it updates only then.
+- A coordinator that starts on another version than `<FG_STATE_DIR>/version` updates
+  before it serves; so does a node runtime on another version when it joins. A recreated
+  container starts on its image's version and updates again.
+- `fg.nodes.version` is the version each node runtime runs.
+- Processes on two versions talk to each other during an update. Nothing checks that
+  the two speak the same protocol.
 
 ## Blobs
 

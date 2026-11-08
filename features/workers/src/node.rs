@@ -36,6 +36,11 @@ use crate::{bundle, env};
 
 mod actors;
 
+/// How often a node asks the coordinator whether to update, and how long it waits before
+/// trying a failed update again.
+const UPDATE_POLL: Duration = Duration::from_secs(5);
+const UPDATE_RETRY: Duration = Duration::from_secs(600);
+
 pub struct NodeOptions {
     pub coordinator: Address,
     pub mode: Mode,
@@ -382,6 +387,7 @@ async fn join_coordinator(
                 "jobs": jobs,
                 "names": [public_host(&opts.listen)?],
                 "memory": fg_core::machine_memory() as u64,
+                "version": fg_jobs::update::VERSION,
             }),
         )
         .await?;
@@ -567,6 +573,7 @@ impl NodeHost {
         let first: Vec<String> =
             serde_json::from_value(joined["stores"].clone()).unwrap_or_default();
         node.clone().watch_stores(first);
+        node.clone().follow_version();
         loop {
             while let Some(frame) = incoming.recv().await {
                 node.clone().handle_coordinator(frame).await;
@@ -619,6 +626,42 @@ impl NodeHost {
                     }
                 }
                 tokio::time::sleep(every).await;
+            }
+        });
+    }
+
+    /// Ask the coordinator every `UPDATE_POLL` which fieldgraph version the cluster runs
+    /// (`fg update`); on another one, once this node holds no work, stop its workers,
+    /// install that version and restart on it. A failed update is tried again after
+    /// `UPDATE_RETRY`.
+    fn follow_version(self: Arc<Self>) {
+        use fg_jobs::update::{VERSION, update_to};
+        tokio::spawn(async move {
+            let mut failed: Option<(String, std::time::Instant)> = None;
+            loop {
+                tokio::time::sleep(UPDATE_POLL).await;
+                let Ok(r) = self.coord.call("update", json!({"node": self.id})).await else {
+                    continue;
+                };
+                let Some(v) = r["version"].as_str().filter(|v| *v != VERSION) else {
+                    continue;
+                };
+                let retry = failed
+                    .as_ref()
+                    .is_none_or(|(f, at)| f != v || at.elapsed() >= UPDATE_RETRY);
+                if !retry || r["now"] != true || !self.jobs.lock().unwrap().is_empty() {
+                    continue;
+                }
+                tracing::info!("the cluster runs fieldgraph {v}, this node {VERSION}: updating");
+                self.stop_idle_processes();
+                let version = v.to_string();
+                let e = match tokio::task::spawn_blocking(move || update_to(&version)).await {
+                    Ok(Ok(never)) => match never {},
+                    Ok(Err(e)) => e,
+                    Err(e) => Error::Worker(e.to_string()),
+                };
+                tracing::error!("staying on fieldgraph {VERSION}: {e}");
+                failed = Some((v.to_string(), std::time::Instant::now()));
             }
         });
     }

@@ -61,6 +61,9 @@ pub struct NodeRow {
     pub started: i64,
     pub alive: bool,
     pub leases: Vec<LeaseRow>,
+    /// The fieldgraph version it runs.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 /// Per job, per op: the counters of a project's running jobs.
@@ -258,6 +261,7 @@ fn nodes(ns: &[NodeRow]) -> Result<RecordBatch> {
         Field::new("started", ts(), true),
         Field::new("alive", DataType::Boolean, false),
         Field::new("leases", list_of(DataType::Struct(lease_fields())), true),
+        Field::new("version", DataType::Utf8, true),
     ]);
     RecordBatch::try_new(
         Arc::new(schema),
@@ -278,6 +282,7 @@ fn nodes(ns: &[NodeRow]) -> Result<RecordBatch> {
                 ns.iter().map(|n| n.alive).collect::<Vec<_>>(),
             )),
             Arc::new(leases.finish()),
+            strings(ns.iter().map(|n| n.version.clone()).collect()),
         ],
     )
     .map_err(Error::storage)

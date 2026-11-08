@@ -347,7 +347,7 @@ class PermissionDenied(Exception):
 # fg.nodes     id, host (as in fg.workers.host), labels, cpu, gpu, memory (the machine's),
 #              budget (fg node --memory), started, alive,
 #              leases (list of {project, job, generation, lo, hi}: a job's home, lo/hi NULL,
-#              or a partition lease over partitions lo..hi)
+#              or a partition lease over partitions lo..hi), version (the fieldgraph it runs)
 #              fg.projects and fg.nodes show the caller's project and the nodes serving it;
 #              every project and node for a cluster without tokens, test mode, or an owner token
 # Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
@@ -380,3 +380,6 @@ class PermissionDenied(Exception):
 # fg node --policy FILE                   ops and envs this host accepts
 # fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
 # fg store set PROJECT --role ARN         use a client-owned bucket as the project store
+# fg update VERSION|latest                the cluster runs fieldgraph VERSION (owner token): the
+#                                         coordinator installs it and restarts; each node does once
+#                                         it holds no work, and gets no new work until then

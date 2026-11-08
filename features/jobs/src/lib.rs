@@ -10,6 +10,7 @@ mod diagram;
 mod host;
 mod server;
 mod streaming;
+pub mod update;
 
 pub use coordinator::{Coordinator, JobOutcome};
 pub use diagram::{diagram, draw, graph};

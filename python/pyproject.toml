@@ -4,7 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "fieldgraph"
-version = "0.1.0"
+# The version is the Cargo workspace's (`Cargo.toml`): `fg` reports it to `fg update`.
+dynamic = ["version"]
 description = "Streaming dataflow and ML pipeline framework: ordered, versioned tables, a per-cell cache and SQL over everything."
 requires-python = ">=3.11"
 dependencies = ["pyarrow>=15", "pandas>=2", "cloudpickle>=3"]

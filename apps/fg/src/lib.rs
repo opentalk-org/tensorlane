@@ -138,6 +138,11 @@ enum Command {
         #[command(subcommand)]
         action: StoreAction,
     },
+    /// Run fieldgraph VERSION (`latest`: the newest uv finds) on the cluster `FG_CLUSTER`,
+    /// with the owner's token: the coordinator installs it into the Python of its `fg`
+    /// script and restarts on it; each node runtime does the same once it holds no work,
+    /// and gets no new work until then. Prints `{"version", "coordinator"}`.
+    Update { version: String },
 }
 
 #[derive(Subcommand)]
@@ -800,6 +805,15 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Command::Store {
             action: StoreAction::Set { project, role },
         } => fg_auth::Registry::at(&state_dir()).set_store_role(&project, &role)?,
+        Command::Update { version } => {
+            let cluster = std::env::var("FG_CLUSTER")
+                .context("set FG_CLUSTER to the coordinator, fg://host:port")?;
+            let v = coordinator(&cluster, "client", String::new())
+                .await?
+                .call("update", serde_json::json!({"version": version}))
+                .await?;
+            println!("{v}");
+        }
     }
     Ok(())
 }

@@ -26,6 +26,7 @@ use crate::{JobOutcome, ProjectHost};
 
 mod actors;
 mod fleet;
+mod version;
 
 /// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
 pub const DEFAULT_WORKER: &str = "default";
@@ -61,6 +62,8 @@ struct NodeEntry {
     started: i64,
     /// Its machine's memory in bytes (`resources` holds its limit).
     memory: u64,
+    /// The fieldgraph version it runs (`None` from a version that does not say).
+    version: Option<String>,
 }
 
 /// What a node runtime sees at a store root's URI: its store_id, or why it sees none.
@@ -550,6 +553,8 @@ pub struct Server {
     /// Every project this coordinator opened (`fg.projects`).
     known: Mutex<BTreeMap<String, fleet::Known>>,
     departed: Mutex<fleet::Departed>,
+    /// The fieldgraph version the cluster runs, once `fg update` set one.
+    version: Mutex<Option<String>>,
 }
 
 /// A client's one-time pass to a node runtime's data port.
@@ -587,6 +592,8 @@ struct Join {
     /// The machine's memory in bytes.
     #[serde(default)]
     memory: u64,
+    #[serde(default)]
+    version: Option<String>,
 }
 
 fn arg<'a>(args: &'a Value, name: &str) -> Result<&'a Value> {
@@ -890,6 +897,7 @@ impl Server {
             Err(e) => return Err(e.into()),
         };
         let known = fleet::load_known(&opts.state_dir.join("projects.json"))?;
+        let version = version::load(&opts.state_dir)?;
         if !durable.jobs.is_empty() {
             tracing::info!(jobs = durable.jobs.len(), "reloaded unfinished jobs");
         }
@@ -910,6 +918,7 @@ impl Server {
             next_data_node: AtomicU64::new(0),
             known: Mutex::new(known),
             departed: Mutex::default(),
+            version: Mutex::new(version),
         }))
     }
 
@@ -933,6 +942,7 @@ impl Server {
 
     /// Bind the listener and serve until the process ends. Returns the bound address.
     pub async fn start(self: &Arc<Self>) -> Result<String> {
+        self.follow_version().await;
         let id = self
             .authority
             .issue("fieldgraph coordinator", &local_names(&[]))?;
@@ -1106,7 +1116,8 @@ impl Server {
             return;
         };
         let (peer, mut incoming) = Peer::start(conn, hello);
-        if role == "client" {
+        // `fg update` connects for no project.
+        if role == "client" && !project.is_empty() {
             self.record_project(&project, |k| k.opened = Some(now_micros()));
         }
         let mut node_id = None;
@@ -1312,6 +1323,7 @@ impl Server {
                 stores: Arc::default(),
                 started: now_micros(),
                 memory: j.memory,
+                version: j.version,
             }),
         );
         // The store roots of the projects it serves: it probes them and reports what it sees.
@@ -1491,7 +1503,7 @@ impl Server {
             return Ok(());
         };
         let host = self.project(&project).await?;
-        let nodes = self.ready_nodes(&project);
+        let nodes = self.working_nodes(&project);
         let Some(n) = nodes.iter().find(|n| n.id == node) else {
             return Ok(());
         };
@@ -1619,6 +1631,14 @@ impl Server {
             .filter(|n| n.addr.is_some() && !n.peer.is_closed() && n.access.allows(project))
             .cloned()
             .collect()
+    }
+
+    /// Ready nodes that take new work: those on the cluster's version (`fg update`). The
+    /// others still serve queries and uploads, and finish what they run.
+    fn working_nodes(&self, project: &str) -> Vec<Arc<NodeEntry>> {
+        let mut nodes = self.ready_nodes(project);
+        nodes.retain(|n| self.current(n));
+        nodes
     }
 
     /// Nodes that serve `project`, up or not (they learn about its edits and jobs).
@@ -1817,8 +1837,8 @@ impl Server {
         &self,
         project: &str,
         plan: &JobPlan,
+        nodes: Vec<Arc<NodeEntry>>,
     ) -> Result<(Arc<NodeEntry>, Vec<Placement>)> {
-        let nodes = self.ready_nodes(project);
         let busy: HashMap<String, usize> = {
             let jobs = self.jobs.lock().unwrap();
             let mut m = HashMap::new();
@@ -1887,7 +1907,11 @@ impl Server {
         let host = self.project(&project).await?;
         host.coordinator.adopt(&plan).await?;
         self.ensure_seen(&project, &plan.stores).await;
-        let nodes = self.ready_nodes(&project);
+        let nodes = self.working_nodes(&project);
+        if nodes.is_empty() && !self.ready_nodes(&project).is_empty() {
+            tracing::info!(job = %job_id, "waits for a node runtime on the cluster's version");
+            return self.save();
+        }
         let roots = roots_of(&plan, None);
         let seeing: Vec<Arc<NodeEntry>> =
             nodes.iter().filter(|n| sees(n, &roots)).cloned().collect();
@@ -1904,7 +1928,7 @@ impl Server {
         {
             return Ok(());
         }
-        let (home, placement) = self.plan_placement(&project, &plan)?;
+        let (home, placement) = self.plan_placement(&project, &plan, nodes)?;
         // The plan as decided, before any worker starts: a node's deployment mode is no
         // input to it (C-DEP-004 compares these lines across modes).
         tracing::info!(
@@ -2061,7 +2085,7 @@ impl Server {
         producers: BTreeSet<String>,
         tables: BTreeSet<String>,
     ) -> Result<bool> {
-        let (home, home_placement) = self.plan_placement(project, plan)?;
+        let (home, home_placement) = self.plan_placement(project, plan, nodes.to_vec())?;
         // The leases place only the workers of the per-row part.
         let index = fg_graph::GraphIndex::new(&plan.graph)?;
         let ops: BTreeSet<String> = producers
@@ -2461,6 +2485,7 @@ impl Server {
         }
         let project = || arg_str(args, "project");
         match method {
+            "update" => self.node_update(args),
             // A client's edit of an editable table, written by the data node (its rows never
             // come here).
             "edit_reserve" => {
@@ -2718,6 +2743,9 @@ impl Server {
         frame: &Frame,
     ) -> Result<Value> {
         let args = frame.message_args();
+        if method == "update" {
+            return self.update(access, &args).await;
+        }
         if method == "use_store" {
             self.project_in(project, Some(arg_str(&args, "store")?))
                 .await?;
@@ -2995,7 +3023,8 @@ impl Server {
             stores: host.plan_stores(&req.graph).await?,
         };
         self.ensure_seen(project, &probe.stores).await;
-        self.plan_placement(project, &probe)?;
+        // Nodes updating to the cluster's version take the job once they run it.
+        self.plan_placement(project, &probe, self.ready_nodes(project))?;
         let plan = host.plan(req).await?;
         let id = plan.job_id.clone();
         self.jobs.lock().unwrap().insert(
