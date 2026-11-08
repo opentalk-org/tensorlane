@@ -874,6 +874,24 @@ impl NodeHost {
                         let _ = me.coord.current().reply(seq, Ok(seen)).await;
                     });
                 }
+                Message::Request { seq, method, args }
+                    if method == "worker_jobs" || method == "stop_worker" =>
+                {
+                    let project = args["project"].as_str().unwrap_or_default();
+                    let worker = args["worker"].as_str().unwrap_or_default();
+                    let held = node.worker_jobs(project, worker);
+                    let v = match method.as_str() {
+                        "stop_worker" if held.is_empty() => {
+                            Ok(json!(node.stop_worker(project, worker)))
+                        }
+                        "stop_worker" => Err(Error::Worker(format!(
+                            "worker {worker} runs jobs {}",
+                            held.join(", ")
+                        ))),
+                        _ => Ok(json!(held)),
+                    };
+                    let _ = node.coord.current().reply(seq, v).await;
+                }
                 Message::Request { method, args, .. } if method == "job_done" => {
                     let job = args["job"].as_str().unwrap_or_default().to_string();
                     let gone = node.jobs.lock().unwrap().remove(&job);
@@ -1267,10 +1285,7 @@ impl NodeHost {
                     .collect();
                 ids.iter().filter_map(|id| all.remove(id)).collect()
             };
-            for p in procs {
-                p.wanted.store(false, Ordering::SeqCst);
-                kill(p.pid.load(Ordering::SeqCst));
-            }
+            stop_processes(procs);
         });
     }
 
@@ -1631,6 +1646,41 @@ impl NodeHost {
         }
     }
 
+    /// The jobs on this node that hold processes of `project`'s worker `worker`.
+    fn worker_jobs(&self, project: &str, worker: &str) -> Vec<String> {
+        let jobs = self.jobs.lock().unwrap();
+        let mut held: Vec<String> = self
+            .procs
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.project == project && p.worker == worker)
+            .flat_map(|p| p.assigned.lock().unwrap().clone())
+            .filter(|j| jobs.get(j).is_some_and(|j| j.project == project))
+            .collect();
+        held.sort();
+        held.dedup();
+        held
+    }
+
+    /// Stop the processes of `project`'s worker `worker` now (`fg worker stop`), those
+    /// started by hand too; a later job starts them again. How many stopped.
+    fn stop_worker(&self, project: &str, worker: &str) -> usize {
+        let procs: Vec<Arc<Proc>> = {
+            let mut all = self.procs.lock().unwrap();
+            let ids: Vec<String> = all
+                .values()
+                .filter(|p| p.project == project && p.worker == worker)
+                .map(|p| p.id.clone())
+                .collect();
+            ids.iter().filter_map(|id| all.remove(id)).collect()
+        };
+        let n = procs.len();
+        stop_processes(procs);
+        self.rebudget();
+        n
+    }
+
     /// Stop the processes of projects that have no job on this node (`reap_later` would stop
     /// them after `worker_idle`). `true` when one held memory.
     fn stop_idle_processes(&self) -> bool {
@@ -1650,12 +1700,8 @@ impl NodeHost {
                 .collect();
             ids.iter().filter_map(|id| all.remove(id)).collect()
         };
-        let mut freed = false;
-        for p in idle {
-            freed |= p.admitted.load(Ordering::SeqCst) > 0;
-            p.wanted.store(false, Ordering::SeqCst);
-            kill(p.pid.load(Ordering::SeqCst));
-        }
+        let freed = idle.iter().any(|p| p.admitted.load(Ordering::SeqCst) > 0);
+        stop_processes(idle);
         freed
     }
 
@@ -1851,7 +1897,7 @@ impl NodeHost {
         let proc = match found {
             Some(p) => p,
             None => {
-                // A worker started by hand (`fg worker`): it adds a process to its worker.
+                // A worker started by hand (`fg worker start`): it adds a process to its worker.
                 let spec = self
                     .jobs
                     .lock()
@@ -1932,7 +1978,7 @@ impl NodeHost {
             }),
         );
         let transport = peer.kind.as_str();
-        // A worker on another machine (`fg worker --connect fg://`) cannot open the node's
+        // A worker on another machine (`fg worker start --connect fg://`) cannot open the node's
         // files: blobs and values travel as bytes both ways.
         let remote = peer.kind == fg_transport::TransportKind::Tcp;
         proc.assigned.lock().unwrap().clear();
@@ -2968,6 +3014,21 @@ pub(crate) fn set_reply_seq(m: &mut Message, to: u64) {
         | Message::Error { seq, .. }
         | Message::SqlRows { seq, .. } => *seq = to,
         _ => {}
+    }
+}
+
+/// Stop processes taken out of the node's slots: a process the node started is killed (and
+/// not restarted); one started by hand is told to exit by closing its connection.
+fn stop_processes(procs: Vec<Arc<Proc>>) {
+    for p in procs {
+        p.wanted.store(false, Ordering::SeqCst);
+        match (p.hand_started, p.connected()) {
+            (true, Some(peer)) => {
+                tokio::spawn(async move { peer.close().await });
+            }
+            (true, None) => {}
+            (false, _) => kill(p.pid.load(Ordering::SeqCst)),
+        }
     }
 }
 

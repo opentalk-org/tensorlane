@@ -368,7 +368,9 @@ class PermissionDenied(Exception):
 # fg server [--store URL]                 coordinator
 # fg node --connect fg://host:port [--runtime process|docker|k3s]
 #                                         node runtime (one per machine; starts defined workers)
-# fg worker NAME --connect fg://host:port start one worker process by hand
+# fg worker start --connect fg://host:port NAME
+#                                         start one worker process by hand
+# fg worker stop NAME                     stop worker NAME's processes on every node now
 # fg secret set NAME                      store a secret for fg.secret(NAME)
 # fg sql "SELECT ..."                     query from a shell
 # fg gc                                   apply retention now

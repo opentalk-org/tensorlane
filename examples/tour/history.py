@@ -211,4 +211,4 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
             what="the hand-started worker",
         )
         hand.kill()
-        check("fg worker: a process started by hand joins its worker", joined)
+        check("fg worker start: a process started by hand joins its worker", joined)

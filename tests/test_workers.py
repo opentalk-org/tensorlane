@@ -472,7 +472,7 @@ def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counte
     t["d"] = double(t.x)
     p.worker("w", ops=[double])
     hand = cluster._start(
-        [str(FG), "worker", "w", "--connect", f"unix://{node.socket}"],
+        [str(FG), "worker", "start", "--connect", f"unix://{node.socket}", "w"],
         {"FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
     )
     wait_for(
@@ -484,6 +484,66 @@ def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counte
     assert hand.p.pid in pids or len(pids) == 2
     names = rows(p, "SELECT process FROM fg.workers WHERE name = 'w' AND alive")
     assert str(hand.p.pid) in {r["process"] for r in names}
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    with open(f"/proc/{pid}/stat") as f:
+        return f.read().split(") ", 1)[1][0] != "Z"
+
+
+def test_fg_worker_stop_stops_a_workers_processes_now(cluster, monkeypatch, module, tmp_path):
+    node = cluster.node("h1", FG_WORKER_IDLE_MS="600000")
+    gate = tmp_path / "gate"
+    m = module(f"""
+        import os, pathlib, time
+
+        def held(x: int) -> int:
+            deadline = time.monotonic() + 120
+            while not pathlib.Path({str(gate)!r}).exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            return os.getpid()
+    """)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(4)])
+    held = fg.op(m.held)
+    t["pid"] = held(t.x)
+    p.worker("w", ops=[held])
+    env = {**cluster.base, "FG_CLUSTER": cluster.address, "FG_PROJECT": p.name}
+
+    def stop():
+        return subprocess.run([str(FG), "worker", "stop", "w"], env=env, capture_output=True, text=True)
+
+    def alive_pids():
+        got = rows(p, "SELECT process FROM fg.workers WHERE name = 'w' AND alive")
+        return {int(r["process"]) for r in got if r["process"].isdigit()}
+
+    job = p.run(t.pid)
+    started = wait_for(alive_pids, what="the worker to start")
+    hand = cluster._start(
+        [str(FG), "worker", "start", "--connect", f"unix://{node.socket}", "w"],
+        {"FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
+    )
+    wait_for(lambda: hand.p.pid in alive_pids(), what="the hand-started worker to connect")
+    refused = stop()
+    assert refused.returncode != 0 and job.id in refused.stderr and "cancel them first" in refused.stderr
+    assert all(_alive(pid) for pid in started | {hand.p.pid}), "a refused stop stops nothing"
+    gate.write_text("")
+    assert job.wait(120).status == "succeeded", job._error
+
+    done = stop()
+    assert done.returncode == 0, done.stderr
+    wait_for(lambda: not any(_alive(pid) for pid in started), what="the node's processes to exit")
+    assert hand.p.wait(30) == 0, "the hand-started process exits"
+    wait_for(lambda: not alive_pids(), what="fg.workers to show them stopped")
+
+    t.append([{"id": "4", "x": 4}])
+    assert p.run(t.pid).wait(120).status == "succeeded"
+    [again] = rows(p, "SELECT pid FROM nums WHERE _id = '4'")
+    assert again["pid"] not in started | {hand.p.pid}, "a later job starts the worker again"
 
 
 def test_class_loads_once_per_process(cluster, monkeypatch, module, counter):

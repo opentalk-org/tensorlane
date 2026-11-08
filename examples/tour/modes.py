@@ -171,9 +171,9 @@ class LocalCluster:
         return fg.project(name, cluster=self.address)
 
     def hand_worker(self, p: fg.Project, worker: str) -> _Proc:
-        """`fg worker NAME`: one more process of a defined worker, started by hand."""
+        """`fg worker start NAME`: one more process of a defined worker, started by hand."""
         return self._start(
-            [FG, "worker", worker, "--connect", f"unix://{self.socket}"],
+            [FG, "worker", "start", "--connect", f"unix://{self.socket}", worker],
             {"FG_PROJECT": p.name, "PYTHONPATH": os.pathsep.join(sys.path)},
         )
 

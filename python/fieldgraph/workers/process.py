@@ -282,7 +282,7 @@ def main() -> None:
     capture_fds()
     worker_name = os.environ.get("FG_WORKER_NAME", "default")
     host = os.environ.get("FG_HOST_ID") or socket.gethostname()
-    # A worker started by hand on another machine (`fg worker --connect fg://`) dials the
+    # A worker started by hand on another machine (`fg worker start --connect fg://`) dials the
     # node's data port with its certificate; one the node starts, its Unix socket.
     identity = os.environ.pop("FG_WORKER_IDENTITY", None)
     link = _native.WorkerLink(

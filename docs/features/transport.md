@@ -38,5 +38,5 @@ or `unset`. Other messages show no field values, because requests can carry secr
 
 A Python worker the node starts sends its definition's ops and resources in its `Hello`;
 a worker with no ops listed (the `default` worker above) or started by hand with
-`fg worker` sends `ops=[]` and zero resources. The node tells each worker its work with
+`fg worker start` sends `ops=[]` and zero resources. The node tells each worker its work with
 `Assign`.

@@ -31,7 +31,7 @@ reaches a worker, and what the deployment modes do. The semantics are in
 
 - Workers connect only to their node runtime: its Unix socket, or, started by hand on
   another machine, its data port. Blobs, secrets and log lines go through the node. The
-  only call a worker makes to the coordinator is the certificate request of `fg worker
+  only call a worker makes to the coordinator is the certificate request of `fg worker start
   --connect fg://`.
 - A job runs on one node runtime, its home node, unless it splits by partition
   ([partitions.md](partitions.md)). Batches for ops whose workers are placed on other
@@ -78,12 +78,12 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_CATALOG` | `fg server`, `fg gc`, `fg sql` | Postgres URL of the catalog | SQLite in each project's store |
 | `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`), and the SQLite catalog and disk cache of each project whose store is not a local directory (`projects/<org>.<project>/`) | `~/.fieldgraph/server` |
 | `FG_CA` | client, `fg node` | The cluster CA (PEM file) | `~/.fieldgraph/ca.pem` |
-| `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker --connect fg://`: a node token) | `~/.fieldgraph/credentials` (client and `fg worker`; `fg node` reads `FG_TOKEN` only) |
+| `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker start --connect fg://`: a node token) | `~/.fieldgraph/credentials` (client and `fg worker`; `fg node` reads `FG_TOKEN` only) |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
 | `FG_HOST_LABELS` | `fg node` | Comma-separated labels `hosts=` matches | none |
 | `FG_NODE_LISTEN` | `fg node` | Data port for peer nodes; peers dial its IP, or the machine's host name when it binds `0.0.0.0` | `0.0.0.0:0` |
 | `FG_NODE_DIR` | `fg node` | Socket, unpacked bundles, disk cache | `~/.cache/fieldgraph/node-<host>` |
-| `FG_PYTHON` | `fg node`, `fg worker` | The Python with `fieldgraph` installed | `python3` |
+| `FG_PYTHON` | `fg node`, `fg worker start` | The Python with `fieldgraph` installed | `python3` |
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
 | `FG_DISK_CACHE` | `fg node`, test mode | Bytes each project's disk cache keeps (blobs, and blocks of Lance files of `disk_cache=True` tables; design §7); past it the least recently read go (fetched again from the store when read); a soft bound (design §7) | `64GB` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node`, test mode | Commit interval (design §7) | `10000` (test mode: `200`) |
@@ -95,7 +95,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
 | `FG_NODE_NAME` | `fg node --runtime k3s` | Kubernetes node its worker pods are pinned to | the host id |
 | `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command (`org.project` for an owner token or an operator node) | none |
-| `FG_CLUSTER` | `fg worker --connect fg://`, `fg sql`, `fg diagram` | The coordinator | none |
+| `FG_CLUSTER` | `fg worker start --connect fg://`, `fg worker stop`, `fg sql`, `fg diagram` | The coordinator | none |
 
 ## Placement
 
@@ -134,8 +134,12 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A node runtime starts the processes placed on it when it gets the job's `Lease`. A
   process outlives jobs: the next job of the project sends it `Assign` and reuses it.
   When a project has had no job on the node for `FG_WORKER_IDLE_MS`, its processes stop.
+- `fg worker stop NAME` (with `FG_CLUSTER`, `FG_PROJECT`) stops the processes of worker
+  `NAME` on every node now, those started by hand too: the node kills those it started and
+  closes the connection of the others, which then exit. While a job holds one of them it
+  stops nothing and fails, naming the jobs to cancel first. A later job starts them again.
 - A process that exits while still wanted is started again, after 0.1 s doubling to 5 s.
-- `fg worker NAME --connect fg://host:port` starts one more process of `NAME` by hand.
+- `fg worker start --connect fg://host:port NAME` starts one more process of `NAME` by hand.
   It adds to the `count` processes the node runtime starts; it is not restarted.
   - `fg://host:port` is a node's data port (the `peers to` address `fg node` prints), on
     this machine or another. The process gets a certificate from the coordinator

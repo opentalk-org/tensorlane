@@ -16,12 +16,12 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
   | Command | Token | Allows |
   | --- | --- | --- |
   | `fg token create --org O` | organization | a client of every project of O: define, run, query |
-  | `fg token create --node --org O --hosts H [--policy F]` | node | a node runtime for O only, with host labels H; a worker of O started by hand (`fg worker --connect fg://`) |
+  | `fg token create --node --org O --hosts H [--policy F]` | node | a node runtime for O only, with host labels H; a worker of O started by hand (`fg worker start --connect fg://`) |
   | `fg token create --node --hosts H [--policy F]` | operator node | a node runtime for every organization, labels H, within policy F |
   | `fg token create --owner` | owner | a client of every organization; its `fg.projects` and `fg.nodes` list every project and node |
 
 - Clients read `FG_TOKEN`, else `token` in `~/.fieldgraph/credentials` (JSON, with the
-  cluster CA as `ca`). Nodes and `fg worker` read `FG_TOKEN`.
+  cluster CA as `ca`). Nodes and `fg worker start` read `FG_TOKEN`.
 - `fg token create` and `fg store set` run on the coordinator's machine. They write
   `$FG_STATE_DIR/auth.json` (mode 0600), which `fg server` reads at every check. The file
   holds BLAKE3 hashes of token secrets, never the secrets.
@@ -39,7 +39,7 @@ coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
 - A client connects to a node's data port without a certificate, with the one-time ticket
   `data_node` gave it ([workers.md](workers.md#processes)); the node serves it only the
   ticket's project, and only if the node's own token serves that project's organization.
-- A worker started by hand on another machine (`fg worker NAME --connect fg://host:port`)
+- A worker started by hand on another machine (`fg worker start --connect fg://host:port NAME`)
   authenticates like a node: it gets a certificate for its node token from the
   coordinator, then dials the node's data port with it. The node takes it only for a
   project of the organization that token serves ([workers.md](workers.md#processes) for

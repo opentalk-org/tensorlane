@@ -356,7 +356,7 @@ def test_a_worker_started_by_hand_connects_over_tcp_with_a_node_token(cluster, m
         "FG_CA": cluster.ca,
         "PYTHONPATH": os.pathsep.join(sys.path),
     }
-    argv = [str(FG), "worker", "w", "--connect", data_port]
+    argv = [str(FG), "worker", "start", "--connect", data_port, "w"]
 
     # A project token is no worker's credential: the coordinator issues no certificate.
     refused = cluster._start(argv, {**env, "FG_TOKEN": token(cluster, "--org", "pp")})

@@ -1268,7 +1268,7 @@ impl Server {
 
     // ── nodes ───────────────────────────────────────────────────────────────
 
-    /// A worker started by hand on another machine (`fg worker --connect fg://`) gets the
+    /// A worker started by hand on another machine (`fg worker start --connect fg://`) gets the
     /// certificate it presents to a node's data port, bound to its node token: the only
     /// call a worker makes to the coordinator.
     fn worker_cert(&self, access: &Access, args: &Value) -> Result<Value> {
@@ -1666,6 +1666,40 @@ impl Server {
                 tracing::warn!(job = %id, "cannot lease yet: {e}");
             }
         }
+    }
+
+    /// `fg worker stop`: stop `project`'s worker `worker` on every node now, unless a job
+    /// holds its processes. How many processes stopped.
+    async fn stop_worker(&self, project: &str, worker: &str) -> Result<u64> {
+        let nodes: Vec<Arc<NodeEntry>> = self
+            .project_nodes(project)
+            .into_iter()
+            .filter(|n| !n.peer.is_closed())
+            .collect();
+        let args = json!({"project": project, "worker": worker});
+        let mut held = BTreeSet::new();
+        for n in &nodes {
+            let jobs: Vec<String> =
+                serde_json::from_value(n.peer.call("worker_jobs", args.clone()).await?)
+                    .map_err(Error::protocol)?;
+            held.extend(jobs);
+        }
+        if !held.is_empty() {
+            return Err(Error::Worker(format!(
+                "worker {worker:?} of project {project:?} runs for jobs {}: cancel them first",
+                held.into_iter().collect::<Vec<_>>().join(", ")
+            )));
+        }
+        let mut stopped = 0;
+        for n in &nodes {
+            stopped += n
+                .peer
+                .call("stop_worker", args.clone())
+                .await?
+                .as_u64()
+                .unwrap_or(0);
+        }
+        Ok(stopped)
     }
 
     /// Nodes that are up and serve `project`.
@@ -2984,6 +3018,7 @@ impl Server {
                 let retention = fg_cache::retention(args["retention"].as_str())?;
                 host.collect(retention).await?.to_json()
             }
+            "stop_worker" => json!(self.stop_worker(project, arg_str(&args, "worker")?).await?),
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),
         };
         Ok(v)

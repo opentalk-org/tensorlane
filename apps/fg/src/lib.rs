@@ -57,12 +57,10 @@ enum Command {
         #[arg(long)]
         memory: Option<String>,
     },
-    /// Start one worker process by hand: `--connect fg://host:port` (a node's data port,
-    /// with `FG_CLUSTER`, `FG_TOKEN` and `FG_CA`) or `unix:///…/node.sock`.
+    /// Worker processes of a project's worker on a cluster.
     Worker {
-        name: String,
-        #[arg(long)]
-        connect: String,
+        #[command(subcommand)]
+        action: WorkerAction,
     },
     /// Store a secret for fg.secret(NAME).
     Secret {
@@ -154,6 +152,22 @@ enum Command {
     /// script and restarts on it; each node runtime does the same once it holds no work,
     /// and gets no new work until then. Prints `{"version", "coordinator"}`.
     Update { version: String },
+}
+
+#[derive(Subcommand)]
+enum WorkerAction {
+    /// Start one worker process of NAME for `FG_PROJECT` by hand: `--connect fg://host:port`
+    /// (a node's data port, with `FG_CLUSTER`, `FG_TOKEN` and `FG_CA`) or
+    /// `unix:///…/node.sock`.
+    Start {
+        name: String,
+        #[arg(long)]
+        connect: String,
+    },
+    /// Stop the processes of worker NAME of `FG_PROJECT` on every node of the cluster
+    /// `FG_CLUSTER` now, those started by hand too, instead of after `FG_WORKER_IDLE_MS`.
+    /// Fails, stopping nothing, while a job holds them. A later job starts them again.
+    Stop { name: String },
 }
 
 #[derive(Subcommand)]
@@ -577,7 +591,7 @@ async fn node(
     Ok(())
 }
 
-/// `fg worker NAME --connect fg://host:port`: one worker process of `NAME` for the project
+/// `fg worker start --connect fg://host:port NAME`: one worker process of `NAME` for the project
 /// `FG_PROJECT`, started by hand. It adds a process to that worker on the node runtime it
 /// connects to (the runtime's own `count` processes keep running). `fg://host:port` is the
 /// node's data port, on this machine or another: the worker presents a certificate the
@@ -777,7 +791,19 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             policy,
             memory,
         } => node(connect, runtime, policy, memory).await?,
-        Command::Worker { name, connect } => worker(name, connect).await?,
+        Command::Worker {
+            action: WorkerAction::Start { name, connect },
+        } => worker(name, connect).await?,
+        Command::Worker {
+            action: WorkerAction::Stop { name },
+        } => {
+            let address = std::env::var("FG_CLUSTER").context("fg worker stop needs FG_CLUSTER")?;
+            let stopped = cluster_client(&address, None)
+                .await?
+                .call("stop_worker", serde_json::json!({"worker": name}))
+                .await?;
+            println!("stopped {stopped} processes of worker {name}");
+        }
         Command::Token {
             action:
                 TokenAction::Create {

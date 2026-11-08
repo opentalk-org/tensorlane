@@ -74,7 +74,7 @@ with them, not with new features.
 | Generalization, no predefined fields | none | One table kind, one node kind; no training/metric/audio types |
 | 1→1, 1→N, N→M, N→1 | function signature | Section 3.1 |
 | Group nodes as one input → output | `@fg.graph` | One node; fused when one worker serves it |
-| Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker` CLI | FGP over in-process / shared memory / Unix socket / TCP with TLS (QUIC is not implemented); workers in any language |
+| Workers: processes on one protocol, efficient transport | `p.worker`, `fg worker start` / `fg worker stop` CLI | FGP over in-process / shared memory / Unix socket / TCP with TLS (QUIC is not implemented); workers in any language |
 | Run as plain processes, Docker or k3s | `p.worker(env=)` + `fg node --runtime` | One uv lockfile per env, built once per machine from a shared uv cache (section 7) |
 | Client never materializes data | `p.get` and an actor's `Future.result` are the only explicit exceptions | Client sends graphs, receives status and query results |
 | Libraries of nodes | Python packages exporting ops and graphs | Op keys follow the code and package versions each op uses |
@@ -102,7 +102,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`), `fg store set`, `fg share` (`--to`, `--revoke`), `fg update` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`), `fg store set`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
