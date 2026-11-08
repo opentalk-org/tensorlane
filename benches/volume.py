@@ -152,7 +152,7 @@ def main(n: int, first_only: bool, hosts: list[str]) -> None:
         show("source job", *run(p, (t,), procs()))
         targets = (t.y, parts, view, stream, firsts)
         show("first run", *run(p, targets, procs()))
-        db = tmp / "c" / "store" / "vol" / "_catalog.sqlite"
+        db = tmp / "c" / "store" / "local" / "vol" / "_catalog.sqlite"
         with sqlite3.connect(db) as cat:
             leases = cat.execute("SELECT status, count(*) FROM leases GROUP BY status").fetchall()
         print(f"leases {dict(leases)}; catalog {os.path.getsize(db) >> 10} KiB")

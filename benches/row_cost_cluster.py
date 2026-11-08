@@ -180,7 +180,7 @@ def case(address: str, node: Proc, server: Proc, kind: str, n: int, batched: int
     pre = p.table("pre", [{"id": "pre", "v": VALUES[kind](1)[0]}])
     pre["out"] = op(pre.v)
     assert p.run(pre.out).wait().status == "succeeded"  # the op's worker process is up
-    new = workers_of(node, p.name, "default")
+    new = workers_of(node, f"local.{p.name}", "default")
     pids = [os.getpid(), node.p.pid, server.p.pid]
     before = {pid: cpu_seconds(pid) for pid in pids}
     started = {w: cpu_seconds(w) for w in new}

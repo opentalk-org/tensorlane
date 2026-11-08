@@ -66,7 +66,7 @@ def measure(nodes_n: int, seconds: float, windows: int, m) -> None:
         c0, w0 = cpu_seconds(pid), time.monotonic()
         time.sleep(seconds)
         idle = (cpu_seconds(pid) - c0) / (time.monotonic() - w0)
-        store = tmp / "store" / p.name
+        store = tmp / "store" / "local" / p.name
         first, _ = commits(store)
         job = p.run(t.y)
         time.sleep(5)  # leases out, workers started, commits flowing

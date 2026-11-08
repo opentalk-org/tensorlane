@@ -1424,6 +1424,38 @@ it; the hourly loop is not waited for, `fg gc` runs it.
   process, Lance and result batches in flight. It is 1.8x slower for a sort that fits
   in RAM, the price of spilling at this budget.
 
+## Organizations and the correctness fixes
+
+`461ad1e` (before) against `6f4d1a8` (after: the organization boundary and
+the view, graph and table fixes C1–C8, W1, W2), both debug, Python 3.12, run back to back on
+the machine above with other sessions using about 3 of its 6 cores. Medians of 5 runs.
+
+| Bench | Before | After |
+|---|---|---|
+| `worker_overhead.py 100000`, unbatched | 3.89 µs CPU/row | 3.85 µs CPU/row |
+| `worker_overhead.py 100000`, batch=256 | 3.89 µs CPU/row | 3.76 µs CPU/row |
+| `rerun.py 1000000 test`, first run / all-hit rerun | 69.3 s / 0.557 s | 69.3 s / 0.623 s |
+| `rerun.py 200000 cluster`, first run / all-hit rerun | 15.9 s / 0.272 s | 15.9 s / 0.268 s |
+| `first_row.py 10000 test` | 0.063 s | 0.055 s |
+| `first_row.py 10000 cluster` | 0.434 s | 0.464 s |
+| `by_rerun.py 3000 1000`, rerun after one new key | 0.803 s | 0.635 s |
+| `append.py 400000 cluster`, per append | 0.199 s | 0.182 s |
+| `volume.py 1000000 first`, first run (3 nodes) | 25.2 s | 27.2 s |
+| `volume.py 1000000 first`, coordinator peak RSS | 802 MiB | 704 MiB |
+
+`storage.py 200000`, unchanged rerun, median of 5 alternating runs of each side (single runs
+spread up to 2x under the load):
+
+| Class | Before | After |
+|---|---|---|
+| int | 49.4 ms | 52.8 ms |
+| str | 48.4 ms | 53.8 ms |
+| 1→N | 181.6 ms | 187.4 ms |
+| blob | 23.3 ms | 27.0 ms |
+
+Bytes per stored row are unchanged in every class. The unchanged reruns are 3–16 % slower
+after; the first runs and per-row costs are within the spread.
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are

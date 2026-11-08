@@ -129,13 +129,13 @@ def main(n: int, nodes_n: int) -> None:
         start = time.monotonic()
         assert p.run(t.d, parts, parts.p1).wait(3600).status == "succeeded"
         rerun = time.monotonic() - start
-        cat = sqlite3.connect(tmp / "store" / p.name / "_catalog.sqlite")
+        cat = sqlite3.connect(tmp / "store" / "local" / p.name / "_catalog.sqlite")
         counts = {
             tbl: cat.execute(f"SELECT count(*) FROM {tbl}").fetchone()[0]
             for tbl in ("table_versions", "calls", "logs", "leases", "jobs")
         }
-        logs = sorted((tmp / "store" / p.name / "logs").rglob("*.fglog"))
-        per_node = {d.name: len(list(d.glob("*.fglog"))) for d in (tmp / "store" / p.name / "logs").iterdir()}
+        logs = sorted((tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"))
+        per_node = {d.name: len(list(d.glob("*.fglog"))) for d in (tmp / "store" / "local" / p.name / "logs").iterdir()}
         print(f"define + sync literal rows      {defined:8.1f} s")
         print(
             f"per-row job ({nodes_n} node(s))     {per_row:8.1f} s  {3 * n / per_row:12,.0f} cells/s (d, parts, p1)"

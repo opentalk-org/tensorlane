@@ -82,7 +82,7 @@ def main() -> None:
             job = p.run(t.out).wait()
             wall = time.perf_counter() - start_t
             assert job.status == "succeeded", job
-            store = tmp / "store" / "wide"
+            store = tmp / "store" / "local" / "wide"
             stored = p.sql("SELECT count(*) AS n FROM items WHERE out IS NOT NULL")
             assert stored.to_pylist()[0]["n"] == rows
             print(f"{rows} rows x {mb} MB: hop {wall:.2f} s")
