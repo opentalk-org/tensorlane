@@ -187,7 +187,7 @@ Processes, each speaking FGP (Fieldgraph Protocol):
   positions to Lance.
 - **Workers** (`python/fieldgraph/workers`, or any process speaking FGP): call user
   functions on batches. They talk only to their node runtime; a worker started by hand on
-  another machine (`fg worker --connect fg://`) asks the coordinator once for its
+  another machine (`fg worker start --connect fg://`) asks the coordinator once for its
   certificate.
 - **Storage** (`crates/store`, `features/tables`): Lance datasets at
   `store/tables/<t>.lance`, blobs by hash, readable by other tools under the reading
