@@ -102,6 +102,14 @@ def test_batch_cost_naming_no_numeric_column_fails_before_any_op_runs(p, cost):
     assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'inc'") == [{"n": 0}]
 
 
+def test_batch_cost_naming_a_column_none_so_far_runs(p):
+    t = p.table("t", [{"id": str(i), "x": i, "w": None} for i in range(3)])
+    t["z"] = fg.op(costed, batch=fg.Batch(max_items=4, max_cost=6, cost="w"))(t.x)
+    j = p.run(t.z).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT z FROM t ORDER BY _pos") == [{"z": i} for i in range(3)]
+
+
 def test_batch_options_do_not_change_keys():
     a = fg.op(batched, batch=fg.Batch(max_items=4), name="b1")
     b = fg.op(batched, batch=fg.Batch(max_items=64), name="b2")

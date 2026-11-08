@@ -272,6 +272,8 @@ pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpe
     };
     let schema = arrow::datatypes::Schema::from(ds.schema());
     match schema.field_with_name(name) {
+        // None in every row so far: no type yet (`fg.none`).
+        Ok(f) if f.metadata().contains_key(fg_tables::NO_VALUES) => Ok(()),
         Ok(f) => numeric_cost(op, name, f.data_type()),
         Err(_) => Err(no_cost_column(
             op,
@@ -284,7 +286,7 @@ pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpe
 }
 
 fn numeric_cost(op: &str, name: &str, t: &DataType) -> Result<()> {
-    match t.is_numeric() {
+    match t.is_numeric() || t == &DataType::Null {
         true => Ok(()),
         false => Err(Error::Planning(format!(
             "op {op}: Batch(cost={name:?}) names a column of type {t}, not a number"
@@ -350,7 +352,9 @@ async fn costs(
             }
         },
     };
-    numeric_cost(&c.op.name, name, column.data_type())?;
+    if column.null_count() < column.len() {
+        numeric_cost(&c.op.name, name, column.data_type())?;
+    }
     let f = arrow::compute::cast(column, &DataType::Float64).map_err(Error::storage)?;
     let f = f.as_primitive::<arrow::datatypes::Float64Type>();
     let at = |i: usize| if f.is_null(i) { 0.0 } else { f.value(i) };
