@@ -371,7 +371,10 @@ in the worker, waiting for one, blobs or transfer.
 - two different ops with the same `name` in the job (wrap one class twice with distinct
   `name=`)
 - in a continuous job, a node that waits for complete input (N→1, `.result`, set-based SQL,
-  a per-row op with a stream parameter) downstream of a followed node
+  a per-row op with a stream parameter) downstream of a followed node, directly or through
+  other views (a set-based `store=False` view computed for a listed reader counts); the
+  error names the node and the live table and says to run it in a batch run. Set-based
+  views over inputs that are not live run in a continuous job.
 - a listed node that reads a listed table's rows both directly and through an unlisted
   per-row node; list the middle node too
 - a step placed on a host whose policy rejects it (section 6)

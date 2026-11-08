@@ -1151,6 +1151,30 @@ def test_continuous_jobs_reject_each_kind_of_wait(p, kind):
         p.run(t, *extra, target, follow=True)
 
 
+@pytest.mark.parametrize("how", ["listed", "store_false"])
+def test_continuous_jobs_reject_a_set_based_view_reached_through_another_view(p, how):
+    t = p.table("t", [{"id": "a", "x": 1, "k": "u"}])
+    counts = p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k", store=how == "listed")
+    big = p.view("big", "SELECT _id, n FROM counts WHERE n > 0")
+    listed = [t, counts, big] if how == "listed" else [t, big]
+    with pytest.raises(Exception, match=r'view "counts" .*GROUP BY.*"t" is live; run it in a batch run'):
+        p.run(*listed, follow=True)
+
+
+def test_continuous_jobs_take_a_set_based_view_over_fixed_inputs(p):
+    p.table("t", [{"id": "a", "x": 1, "k": "u"}])
+    u = p.table("u", [{"id": "b", "k": "u"}])
+    counts = p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k")
+    assert p.run(counts).wait().status == "succeeded"
+    joined = p.view("joined", "SELECT u._id, c.n FROM u JOIN counts c ON u.k = c._id")
+    job = p.run(u, joined, follow=True)
+    try:
+        wait_for(lambda: rows(p, "SELECT _id, n FROM joined") == [{"_id": "b", "n": 1}])
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
 def test_rank_environments_leave_the_process_environment_working(p, monkeypatch):
     import os
     import subprocess

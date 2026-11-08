@@ -315,7 +315,14 @@ fn waits(index: &GraphIndex<'_>, node: &NodeSpec, live: &dyn Fn(&str) -> bool) -
                 });
             match shape {
                 Ok(fg_sql::ViewShape::SetBased { reason }) => {
-                    Some(format!("set-based SQL ({reason}) needs complete inputs"))
+                    let live: Vec<String> = live_inputs.iter().map(|t| format!("{t:?}")).collect();
+                    Some(format!(
+                        "set-based SQL ({reason}) needs complete inputs, and {} live",
+                        match live.len() {
+                            1 => format!("{} is", live[0]),
+                            _ => format!("{} are", live.join(", ")),
+                        }
+                    ))
                 }
                 _ => None,
             }
@@ -456,7 +463,7 @@ pub(crate) fn check(
         };
         if follow && let Some(reason) = waits(index, node, &outside_live) {
             return Err(Error::Planning(format!(
-                "{} waits for complete input downstream of a followed node in a continuous job: {reason}",
+                "{} waits for complete input downstream of a followed node in a continuous job: {reason}; run it in a batch run (without follow=True)",
                 describe(index, node)
             )));
         }
