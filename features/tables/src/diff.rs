@@ -14,7 +14,7 @@ use lance::table::format::Fragment;
 
 use crate::columns::is_internal;
 
-/// Rows added or changed, and rows deleted, from `old` to `new`.
+/// Rows added, changed or moved (a new `_pos`), and rows deleted, from `old` to `new`.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct VersionDiff {
     pub changed: Vec<String>,
@@ -91,7 +91,10 @@ async fn hashes(
         .fields
         .iter()
         .map(|f| f.name.clone())
-        .filter(|n| n == "_id" || n == "_parent" || !(n.starts_with('_') || is_internal(n)))
+        .filter(|n| {
+            matches!(n.as_str(), "_id" | "_parent" | "_pos")
+                || !(n.starts_with('_') || is_internal(n))
+        })
         .collect();
     let mut scan = ds.scan();
     scan.with_fragments(fragments.to_vec());

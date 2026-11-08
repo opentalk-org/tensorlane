@@ -364,7 +364,8 @@ impl ViewStage {
                 .collect();
             let user = b.project(&keep).map_err(Error::storage)?;
             let mut hashed = user.columns().to_vec();
-            if self.positions == Positions::Ordered {
+            // A row whose position moved is a changed row (numbered positions are new each run).
+            if self.positions != Positions::Sequence {
                 hashed.push(pos_array(pos.clone()));
             }
             let hashes = hash_row_values(&hashed, user.num_rows());

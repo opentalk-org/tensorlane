@@ -607,6 +607,16 @@ def test_a_self_join_is_maintained_from_version_diffs(p):
     ]
 
 
+def test_reordered_rows_reach_a_view(p):
+    p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    v = p.view("v", "SELECT _id, x FROM t WHERE x > 0")
+    p.run(v).wait()
+    p.table("t", [{"id": "b", "x": 2}, {"id": "a", "x": 1}])
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM v ORDER BY _pos")] == ["b", "a"]
+
+
 def test_for_version_as_of_in_views_and_sql_agree(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)

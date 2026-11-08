@@ -54,6 +54,12 @@ def test_literal_rows_switched_back_are_the_table(p):
     assert rows(p, "SELECT _id, x FROM t") == [{"_id": "a", "x": 1}]
 
 
+def test_literal_rows_in_another_order_are_reordered(p):
+    p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    p.table("t", [{"id": "b", "x": 2}, {"id": "a", "x": 1}])
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM t ORDER BY _pos")] == ["b", "a"]
+
+
 def same_twice(n: int) -> Iterator[dict]:
     yield {"id": "same", "v": 1}
     yield {"id": "same", "v": 2}
