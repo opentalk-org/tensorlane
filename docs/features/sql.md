@@ -22,7 +22,15 @@ API.
    | `t@@call-…` | The version and the number of rows (in `_pos` order) in the call's cursor |
    | `iceberg.…`, `delta.…`, `parquet.…` | The data files of the named snapshot (below) |
    | A view with `store=False` | Its own SQL, computed when read |
+   | `project.table`, `org.project.table` | The engine of that project (`SqlEngine::sibling`), read as that project reads it: its recipes, views, and versions for `@@job-…` |
    | Any other table | Its Lance dataset, at the job's fixed version or the latest |
+
+   DataFusion sees `project.table` as a table of schema `project` and `org.project.table`
+   as one of catalog `org` (`reference`). The engine gets other projects from the
+   `Projects` its serving process sets (`SqlEngine::serve_projects`): on a cluster the
+   coordinator's or node runtime's `Siblings`, which ask the coordinator to check the read
+   ([auth.md](auth.md#reading-other-projects)). Test mode and `fg sql` on a store set none,
+   so `project.table` fails there.
 
 5. `*` expands to `_id` plus user columns; internal `__fg_*` columns are never visible, and
    cells computed under a recipe other than the current one read as NULL.
@@ -55,6 +63,11 @@ listed producer or a listed editable table):
   holds the projects, the joined node runtimes, the leases and the running jobs' counters
   in memory. `fg sql` on a store has no fleet: `fg.edges` shows the counters jobs recorded
   when they ended, `fg.projects` and `fg.nodes` are empty.
+  - `fg.projects` has one row per project in scope: `name` within its organization, `org`
+    (`local` in test mode and on a cluster without tokens), `_id` = `org || '.' || name`.
+    Each lease in `fg.nodes.leases` names its `org` and `project`. Their scope is the
+    caller's organization, or the whole cluster for an owner token, a cluster without
+    tokens and test mode ([auth.md](auth.md#the-organization-boundary)).
   - `fg.edges` has one row per `fg_graph::Flow` of each job's graph: the edges `fg diagram
     <job>` draws, in its order, then the columns it draws inside a box (`upstream` =
     `downstream`), then one row without `upstream` for each box nothing flows into.
@@ -131,7 +144,7 @@ A view or `p.sql` names an external table by kind:
 `fg sql "<query>"` reads the project named by `FG_PROJECT`. Its store is `FG_STORE` (default
 `~/.fieldgraph/<project>`). With `FG_CLUSTER` set, it asks that cluster's coordinator for a
 node runtime of the project and runs the query there, as `p.sql` does (`FG_CA` and
-`FG_TOKEN` as for a client). `FG_SQL_FORMAT` picks the output:
+`FG_TOKEN` as for a client; `FG_PROJECT` names the project as `fg.project` does). `FG_SQL_FORMAT` picks the output:
 
 - `table` (the default)
 - `csv` (with a header)

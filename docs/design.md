@@ -80,7 +80,7 @@ with them, not with new features.
 | Libraries of nodes | Python packages exporting ops and graphs | Op keys follow the code and package versions each op uses |
 | Long-lived nodes driven from outside (agents, environments, client-run training loops) | `p.actor`, `Future` | A class instance as a streaming call over its call log (section 3.11) |
 | Credentials | `fg.secret` | Resolved on the worker; never stored or hashed |
-| Shared clusters | `fg token`, `fg node --policy`, `fg store set` | Per-project isolation, host policies (section 6) |
+| Shared clusters | `fg token`, `fg node --policy`, `fg store set`, `fg share` | Per-organization isolation, host policies, read-only shares of single tables across organizations (section 6) |
 | Tests | `fg.project(store=<dir>)` | In-process mode with production semantics (section 3.9) |
 | Run only some stages; finetune; new-data-only; batch plans | rules 3–4 + SQL | Section 9 |
 | Control what is cached | `p.table` names, `store=` on ops and views, `job.pin`, `fg gc` | Named outputs are stored, unnamed ones run inside their readers (section 4) |
@@ -101,8 +101,8 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Future` | `result` |
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
-| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows and bytes), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--project`, `--node`, `--owner`), `fg store set`, `fg update` |
+| SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`), `fg store set`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -454,6 +454,20 @@ One rule decides what a listed streaming call does:
   like any table (the others are read once); and external Iceberg,
   Delta or Parquet tables at a named snapshot (`FROM iceberg.db.events FOR VERSION AS OF
   8812`), read through DataFusion table providers with the snapshot id as their version.
+- **Other projects.** `project.table` names a table or view of another project of the
+  caller's organization; `org.project.table` names one that another organization shares
+  with it (`fg share`, section 6). Both are read-only.
+  - The table reads as its own project reads it: that project's recipes, views and
+    versions. `FOR VERSION AS OF '<job>'` resolves among that project's jobs.
+  - A job reading it records `{"node", "table": "project.table", "version"}` in
+    `fg.jobs.inputs`: the table's latest version when the job starts. The job does not tag
+    that version, so the owning project's GC may remove it; a later read at it fails with
+    `VersionGone`.
+  - SQL never creates a project: naming one no client opened fails with `no project "x"
+    in organization "aa"`.
+  - Test mode and `fg sql` on a store hold one project, so `project.table` fails there.
+  - A fork of another organization's table is a view: `p.view("clips", "SELECT _id, x
+    FROM acme.speech.clips")`.
 - **Streams:** filter, project, `UNION ALL`, joins on `_parent`, joins on `_id` with an
   input upstream of the other (a view of `t` joined back to `t`), and joins whose
   other side is read at a fixed version (an unlisted input, an unlisted editable table, an
@@ -626,7 +640,7 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
 **Execute first, log behind.**
 - The client sends `Request actor_call` to the node holding rank 0, whose address the coordinator gives
   when the actor starts, with a one-time data ticket for the client's project (as for the
-  client's data connection, section 6). The connection is TLS, and the project boundary
+  client's data connection, section 6). The connection is TLS, and the organization boundary
   holds as for every message.
 - The node runs the call at once on every rank (ranks on other machines through their
   node), and rank 0's reply returns as `Reply` on the same connection. Only a reply of the
@@ -914,23 +928,62 @@ idempotent commits by row key absorb duplicates.
 
 **Security and tenancy.** A local project needs none of this; a shared cluster uses all of
 it.
-- **Tokens** (`fg token create`): a project token defines, runs and queries one project; a
-  node token joins one project with a host label; an operator node token serves any project
-  within its host policy; the owner token is a client of every project. Clients read theirs
-  from `FG_TOKEN` or `~/.fieldgraph/credentials`.
+- **Tokens** (`fg token create`): an organization token (`--org O`) defines, runs and
+  queries every project of one organization; a node token (`--node --org O`) joins one
+  organization with host labels; an operator node token (`--node` without `--org`) serves
+  every organization within its host policy; the owner token is a client of every
+  organization. Clients read theirs from `FG_TOKEN` or `~/.fieldgraph/credentials`.
 - **TLS** on every TCP connection; nodes use mutual TLS bound to their token.
-- **The project is the boundary.** Every message carries its project; `p.sql`, `p.get`,
-  system tables, blob fetches and logs see only the caller's project, else
-  `PermissionDenied`. `fg.projects` and `fg.nodes` show a project token its own project and
-  the node runtimes serving it, with their leases of that project only; they show the owner
-  token, a cluster without tokens and test mode every project and node. Each project has its own store, cache, secrets, disk-cache directory
-  and worker processes; processes are never shared across projects.
+- **The organization is the boundary.** A project groups tables, ops and jobs inside one
+  organization.
+  - A client names only the project (`fg.project("speech", cluster=...)`); the organization
+    comes from its token, and the coordinator keys the project `acme.speech`. A client may
+    also write `acme.speech` for its own organization. The owner token serves every
+    organization, so it must write `acme.speech`; a bare `speech` fails with a message
+    naming `"<org>.speech"`. A cluster without tokens and test mode use the organization
+    `local`.
+  - Organization and project names use letters, digits, `_` and `-`; `fg`, `iceberg`,
+    `delta`, `parquet`, `datafusion` and `public` (in any case) are reserved.
+  - Every message carries its project; `p.get`, system tables, blob fetches and logs see
+    only the caller's project. SQL also reads the other projects of the caller's
+    organization (`project.table`, section 3.7). A project of another organization answers
+    `PermissionDenied`, except for the tables it shares.
+  - `fg.projects` and `fg.nodes` show an organization token the projects of its
+    organization and the node runtimes serving it, with their leases of that organization
+    only; they show the owner token, a cluster without tokens and test mode every project
+    and node.
+  - Each project has its own store, cache, secrets, disk-cache directory and worker
+    processes; processes are never shared across projects.
+- **Shares.** `fg share P.T --to ORG` lets organization `ORG` read table or view `T` of
+  project `P` as `org.project.table`; `--to public` lets every organization read it, and
+  `--revoke` takes the grant back.
+  - Only the owning organization's token shares its tables (`FG_CLUSTER`, `FG_TOKEN`,
+    `FG_CA`). The command fails if project `P` has no table or view `T`.
+  - The reader gets nothing but SQL reads; a fork is a view over the shared table
+    (section 3.7).
+  - The coordinator checks the share on every read, so a revoke holds from the next
+    query. A stored view keeps the rows its job read.
+  - An unshared table, a missing table and a missing project all answer the same
+    `PermissionDenied`: `... is not shared with organization ...`.
+  - A read across organizations runs only on a node runtime that serves both, an operator
+    node. A node of one organization refuses it with a message naming that need.
+  - The owning project's catalog holds its shares; `fg.tables.shared` lists them.
 - **Host policies.** `fg node --policy <file>` lists the op names, op keys and envs a host
   accepts; on such hosts code comes from the node's own env, never from a client's bundle. Each step runs only on a host that
   accepts it. An unstored step or fused graph whose reader's host rejects it runs on an
   accepting host and streams to the reader; if no host accepts it, planning fails.
-- **Store credentials.** A project's store is the operator's bucket or the client's own
-  (`fg store set` registers a role); short-lived credentials come with each lease.
+- **Worker environment.** A process worker on a host without a policy gets the node's
+  environment without its `FG_*` settings, memory settings and cloud credentials; on a
+  policy host it gets only the variables the policy names. An op that needs a key reads it
+  with `fg.secret`, stored by `fg secret set` ([secrets.md](features/secrets.md)).
+- **Operator nodes.** An operator node started with `--runtime process` needs `fg node
+  --policy F`; without it, it refuses to start, since its process workers would run as
+  the node's user beside its credentials and other organizations' files.
+  `--runtime docker` and `k3s` need no policy. A node of one organization, and every node
+  of a cluster without tokens, starts without one.
+- **Store credentials.** A project's store is `<org>/<project>` under the operator's store
+  (`fg server --store`), or `<project>` under its organization's own bucket (`fg store set
+  ORG` registers a role); short-lived credentials come with each lease.
 
 ## 7 Execution
 
@@ -1374,7 +1427,7 @@ WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
 | Blocking check (gate) | An N→1 op that raises if a dataset fails (e.g. > 5% bad rows); the trainer takes its Value as an argument, so it never starts on a failed dataset |
 | Human labelling | Candidates view → review-queue view → an editable `reviews` table written by the labelling app → a dataset view joining it. List `reviews` to read labels live (section 3.4) |
 | Test a pipeline | Test mode (section 3.9) with `limit=`; the same code runs in production |
-| Train for others on your GPUs | A shared cluster: per-project tokens, the client's store, host policies that accept only your ops (section 6) |
+| Train for others on your GPUs | A shared cluster: per-organization tokens, the client's store, host policies that accept only your ops (section 6) |
 
 ## 10 Deliberately left out, and known limits
 
@@ -1383,7 +1436,7 @@ Left out:
   127.0.0.1 unless `--listen` names another address, and its endpoints are internal.
 - Schedule, sensor, check and partition objects (sources, continuous jobs, columns and views
   cover them).
-- Roles within a project; the project is the unit of access.
+- Roles within an organization; the organization is the unit of access.
 - A custom bandwidth scheduler, global cross-partition transactions, Merkle snapshot trees.
 - Explode, group, snapshot and latest primitives; `p.lineage` and `p.sql(at=)` (SQL covers
   them).
@@ -1421,6 +1474,20 @@ coordinator's machine or a mount it shares, rows of commit logs pass through the
 store, moving a table while another job writes it is unsupported, and a catalog rebuilt
 from commit logs knows only the tables of the project's store (8); the
 ClickHouse batch plan stays in ClickHouse as an op or is ported to DataFusion.
+
+Known limits of shared clusters (section 6):
+- A process worker runs as the node's user. It reads what that user can: the node's
+  environment in `/proc`, the node's run directory, and a store root on the same
+  machine's disk.
+- A node with the operator store's credentials in its environment can read every
+  organization's prefix of that store: the shared store has no per-organization session
+  policies.
+- Docker workers share the host's network.
+- The node runtime itself is trusted.
+- A read across organizations runs only on an operator node, which needs a policy or
+  `--runtime docker` or `k3s`.
+- A job reading another project's table does not tag the version it read, so the owning
+  project's GC may remove it (3.7).
 
 ## 11 Library (`examples/speech/library/`)
 

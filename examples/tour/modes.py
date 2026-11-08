@@ -18,6 +18,7 @@ import fieldgraph as fg
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FG = os.environ.get("FG_BIN") or str(ROOT / "target" / "debug" / "fg")
+ORG = "tour"  # the organization of the tour's projects on a local cluster
 
 
 def wait_for(cond, timeout=60.0, what="condition"):
@@ -140,10 +141,12 @@ class LocalCluster:
         self.procs.append(_Proc(argv, {**self.base, **env}))
         return self.procs[-1]
 
-    def node(self, label: str, *args: str, **env: str) -> str:
-        """Start `fg node` with host label `label` (and `args`, e.g. `--policy FILE`);
-        its Unix socket. Nodes other than the first get the host id `label`."""
-        token = fg_cli("token", "create", "--node", "--hosts", label, *args, env=self.base).strip()
+    def node(self, label: str, *args: str, org: str = ORG, **env: str) -> str:
+        """Start `fg node` of organization `org` with host label `label` (and `args`, e.g.
+        `--policy FILE`); its Unix socket. Nodes other than the first get the host id `label`."""
+        token = fg_cli(
+            "token", "create", "--node", "--org", org, "--hosts", label, *args, env=self.base
+        ).strip()
         node = self._start(
             [FG, "node", "--connect", self.address, *args],
             {
@@ -157,13 +160,14 @@ class LocalCluster:
         )
         return node.line("fg node ").split("unix://")[1].split(",")[0]
 
-    def token(self, project: str) -> str:
-        if project not in self.tokens:
-            self.tokens[project] = fg_cli("token", "create", "--project", project, env=self.base).strip()
-        return self.tokens[project]
+    def token(self, org: str = ORG) -> str:
+        """A client token of organization `org`."""
+        if org not in self.tokens:
+            self.tokens[org] = fg_cli("token", "create", "--org", org, env=self.base).strip()
+        return self.tokens[org]
 
     def project(self, name: str, token: str | None = None) -> fg.Project:
-        os.environ["FG_TOKEN"] = token or self.token(name)
+        os.environ["FG_TOKEN"] = token or self.token()
         return fg.project(name, cluster=self.address)
 
     def hand_worker(self, p: fg.Project, worker: str) -> _Proc:
@@ -178,7 +182,7 @@ class LocalCluster:
             "FG_PROJECT": p.name,
             "FG_CLUSTER": self.address,
             "FG_CA": self.ca,
-            "FG_TOKEN": self.token(p.name),
+            "FG_TOKEN": self.token(),
         }
 
     def where(self, p: fg.Project) -> list[str]:

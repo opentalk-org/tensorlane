@@ -18,18 +18,20 @@ use crate::catalog_tables::{string_list, strings, times, ts};
 /// live counters, the projects and the node runtimes. Built only for a query naming them.
 pub const FLEET_TABLES: [&str; 3] = ["edges", "nodes", "projects"];
 
-/// Whose rows `fg.projects` and `fg.nodes` show: one project's (a project token), or every
-/// project's (a cluster without tokens, an owner token).
+/// Whose rows `fg.projects` and `fg.nodes` show: one organization's (an organization
+/// token), or every organization's (a cluster without tokens, an owner token).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Scope {
     #[default]
-    Project,
+    Org,
     Cluster,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectRow {
+    pub org: String,
+    /// Its name within the organization.
     pub name: String,
     pub store: String,
     pub created: i64,
@@ -40,6 +42,7 @@ pub struct ProjectRow {
 /// A job lease a node holds: the job's own (`lo`, `hi` None) or a partition lease.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseRow {
+    pub org: String,
     pub project: String,
     pub job: String,
     pub generation: Option<u64>,
@@ -87,6 +90,7 @@ fn u64s(v: Vec<Option<u64>>) -> ArrayRef {
 
 fn lease_fields() -> Fields {
     Fields::from(vec![
+        Field::new("org", DataType::Utf8, false),
         Field::new("project", DataType::Utf8, false),
         Field::new("job", DataType::Utf8, false),
         Field::new("generation", DataType::UInt64, true),
@@ -210,6 +214,7 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
 fn projects(ps: &[ProjectRow]) -> Result<RecordBatch> {
     let schema = Schema::new(vec![
         Field::new("name", DataType::Utf8, false),
+        Field::new("org", DataType::Utf8, false),
         Field::new("store", DataType::Utf8, false),
         Field::new("created", ts(), true),
         Field::new("opened", ts(), true),
@@ -218,6 +223,7 @@ fn projects(ps: &[ProjectRow]) -> Result<RecordBatch> {
         Arc::new(schema),
         vec![
             strings(ps.iter().map(|p| Some(p.name.clone())).collect()),
+            strings(ps.iter().map(|p| Some(p.org.clone())).collect()),
             strings(ps.iter().map(|p| Some(p.store.clone())).collect()),
             times(ps.iter().map(|p| Some(p.created)).collect()),
             times(ps.iter().map(|p| p.opened).collect()),
@@ -233,17 +239,20 @@ fn nodes(ns: &[NodeRow]) -> Result<RecordBatch> {
             let s = leases.values();
             s.field_builder::<StringBuilder>(0)
                 .unwrap()
-                .append_value(&l.project);
+                .append_value(&l.org);
             s.field_builder::<StringBuilder>(1)
                 .unwrap()
+                .append_value(&l.project);
+            s.field_builder::<StringBuilder>(2)
+                .unwrap()
                 .append_value(&l.job);
-            s.field_builder::<UInt64Builder>(2)
+            s.field_builder::<UInt64Builder>(3)
                 .unwrap()
                 .append_option(l.generation);
-            s.field_builder::<UInt32Builder>(3)
+            s.field_builder::<UInt32Builder>(4)
                 .unwrap()
                 .append_option(l.lo);
-            s.field_builder::<UInt32Builder>(4)
+            s.field_builder::<UInt32Builder>(5)
                 .unwrap()
                 .append_option(l.hi);
             s.append(true);

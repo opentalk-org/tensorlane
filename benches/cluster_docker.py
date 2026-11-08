@@ -213,7 +213,7 @@ class Cluster:
         """Run `inside(what, *args)` in a client container on the cluster's network, as a
         new project; its JSON result. `wait=False`: the started `subprocess.Popen`."""
         name = f"p{uuid.uuid4().hex[:8]}"
-        env = {"FG_CA": str(self.ca), "FG_TOKEN": self.token("--project", name)}
+        env = {"FG_CA": str(self.ca), "FG_TOKEN": self.token("--org", name)}
         role = f"client-{uuid.uuid4().hex[:4]}"
         argv = [sys.executable, str(pathlib.Path(__file__).resolve()), "inside", what,
                 json.dumps([f"fg://{self.run}-coord:{COORD_PORT}", name, str(ec or self.tmp / "ec.jsonl"), *args])]  # fmt: skip
@@ -237,7 +237,7 @@ class Cluster:
 
         name = f"p{uuid.uuid4().hex[:8]}"
         os.environ["FG_CA"] = str(self.ca)
-        os.environ["FG_TOKEN"] = self.token("--project", name)
+        os.environ["FG_TOKEN"] = self.token("--org", name)
         return fg.project(name, cluster=self.address)
 
     def catalog_rows(self) -> dict[str, int]:

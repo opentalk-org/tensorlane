@@ -287,7 +287,28 @@ pub async fn tables_table(catalog: &Catalog, tables: &Tables) -> Result<RecordBa
         Field::new("bytes", DataType::UInt64, true),
         Field::new("defined_in_job", DataType::Utf8, false),
         Field::new("defined", crate::catalog_tables::ts(), true),
+        Field::new("project", DataType::Utf8, false),
+        Field::new("org", DataType::Utf8, false),
+        Field::new(
+            "shared",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            false,
+        ),
     ]);
+    // A project of test mode is named without its organization.
+    let key = catalog.project();
+    let (org, project) = match key.split_once('.') {
+        Some(_) => (fg_auth::org_of(key), fg_auth::project_name(key)),
+        None => (fg_auth::LOCAL_ORG, key),
+    };
+    let shares = catalog.shares().await?;
+    let mut shared = ListBuilder::new(StringBuilder::new());
+    for name in ds.keys() {
+        for o in shares.get(name).into_iter().flatten() {
+            shared.values().append_value(o);
+        }
+        shared.append(true);
+    }
     let cols: Vec<ArrayRef> = vec![
         strings(ds.keys().map(|n| Some(n.clone())).collect()),
         strings(ds.values().map(|d| Some(d.kind.to_string())).collect()),
@@ -306,6 +327,9 @@ pub async fn tables_table(catalog: &Catalog, tables: &Tables) -> Result<RecordBa
         Arc::new(UInt64Array::from(bytes)),
         strings(ds.values().map(|d| Some(d.job.clone())).collect()),
         times(ds.values().map(|d| Some(d.defined)).collect()),
+        strings(ds.keys().map(|_| Some(project.to_string())).collect()),
+        strings(ds.keys().map(|_| Some(org.to_string())).collect()),
+        Arc::new(shared.finish()),
     ];
     RecordBatch::try_new(Arc::new(schema), cols).map_err(Error::storage)
 }

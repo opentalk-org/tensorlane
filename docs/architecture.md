@@ -229,6 +229,12 @@ A table declared empty and filled later closes a loop. The whole loop runs as on
 ## 6. Storage layout (section 8)
 
 ```
+<operator root>/                the store of `fg server --store`
+└── <org>/<project>/            one project store (`store/` below) per project
+<bucket uri>/                   an organization's own bucket (`fg store set ORG`)
+└── <project>/                  one project store per project of that organization
+                                (test mode: `store/` is the directory fg.project names)
+
 store/
 ├── _fieldgraph.json            the reading contract: version, store_id, paths, column types
 ├── tables/<table>.lance        rows + computed columns as aligned fragments
@@ -239,7 +245,7 @@ store/
 │                               (Lance)
 └── logs/, _running/            internal: per-machine commit logs, test-mode job locks
 catalog (Postgres)              projects, recipes, op keys, versions, jobs, leases,
-                                store roots and which tables live in them
+                                store roots and which tables live in them, shares
 
 <root>/                         another store root (`store=` a URI): its own
 ├── _fieldgraph.json            _fieldgraph.json, store_id,

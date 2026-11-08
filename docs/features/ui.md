@@ -15,7 +15,9 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - `--listen` (default `127.0.0.1`) is the address it listens on. `--listen 0.0.0.0` serves
   other machines; the URL then names this machine's host name.
 - The store, cluster and project default to `FG_STORE`, `FG_CLUSTER` and `FG_PROJECT`, as
-  for `fg diagram`. On a cluster it uses `FG_TOKEN`, so it sees only that token's project.
+  for `fg diagram`. On a cluster it uses `FG_TOKEN` and opens the project it names within
+  that token's organization (an owner token names `org.project`); `fg.nodes` shows the
+  machines serving that organization.
 - `--port 0` takes a free port.
 
 ## What the page shows

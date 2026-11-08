@@ -148,6 +148,7 @@ impl fg_system::Fleet for InProcess {
                 .running()
                 .into_keys()
                 .map(|job| fg_system::LeaseRow {
+                    org: self.project.org.clone(),
                     project: self.project.name.clone(),
                     job,
                     generation: None,
@@ -231,7 +232,11 @@ impl ProjectHost {
         tables.load_placement(&catalog).await?;
         fg_system::index_by_job(&tables).await?;
         let sql = Arc::new(SqlEngine::new(tables.clone(), catalog.clone(), memory));
-        let coordinator = Arc::new(Coordinator::new(catalog.clone(), tables.clone()));
+        let coordinator = Arc::new(Coordinator::new(
+            catalog.clone(),
+            tables.clone(),
+            sql.clone(),
+        ));
         let host = ProjectHost {
             name: project.to_string(),
             store,
@@ -255,6 +260,7 @@ impl ProjectHost {
         let now = now_micros();
         let fleet = InProcess {
             project: fg_system::ProjectRow {
+                org: fg_auth::LOCAL_ORG.into(),
                 name: self.name.clone(),
                 store: self.store.uri().to_string(),
                 created: self.catalog.created().await?,

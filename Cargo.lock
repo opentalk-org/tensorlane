@@ -2856,6 +2856,7 @@ name = "fg-system"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "fg-auth",
  "fg-catalog",
  "fg-core",
  "fg-graph",

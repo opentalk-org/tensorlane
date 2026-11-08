@@ -289,9 +289,7 @@ def run(p: fg.Project, check) -> SimpleNamespace:
 
     j2 = p.run(*g.targets).wait()
     again = done(j2)
-    stored = {
-        op: n for op, n in again.items() if op not in ("clean", "collate")
-    }  # unnamed ops keep no cache
+    stored = {op: n for op, n in again.items() if op not in ("clean", "collate")}  # unnamed ops keep no cache
     check("rerun: every stored cell is a hit", all(d == 0 for d, _ in stored.values()), again)
 
     g.R.update("r01", text="Fast delivery. Box was perfect.")  # one review edited, one added

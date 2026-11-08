@@ -6,7 +6,7 @@ import pathlib
 import time
 from collections.abc import Iterable, Iterator
 
-from modes import fg_cli, raises, wait_for
+from modes import ORG, fg_cli, raises, wait_for
 
 import fieldgraph as fg
 
@@ -199,11 +199,10 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
         check("fg gc, then VersionGone for a collected version", out.startswith("collected"), out)
     else:
         print("  skip  fg gc: it collects a local store; on a cluster the coordinator owns the store")
-        other = mode.project("intruder")
         with raises(fg.PermissionDenied):
-            mode.project(p.name, token=mode.token(other.name)).sql("SELECT 1 AS one").to_pylist()
+            mode.project(f"{ORG}.{p.name}", token=mode.token("intruder")).sql("SELECT 1 AS one").to_pylist()
         mode.project(p.name)
-        check("PermissionDenied: a token of another project", True)
+        check("PermissionDenied: a token of another organization", True)
         hand = mode.hand_worker(p, "scorer")
         joined = wait_for(
             lambda: (

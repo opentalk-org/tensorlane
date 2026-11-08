@@ -529,6 +529,7 @@ struct Durable {
 }
 
 pub struct Server {
+    me: std::sync::Weak<Server>,
     opts: ServerOptions,
     authority: Authority,
     registry: Registry,
@@ -888,6 +889,33 @@ pub fn parse_memory(s: &str) -> Result<u64> {
         .map_err(|_| Error::Definition(format!("memory={s:?} is not like \"4GB\"")))
 }
 
+/// The projects of one organization, as the coordinator holds them.
+struct Siblings {
+    server: std::sync::Weak<Server>,
+    org: String,
+}
+
+impl fg_sql::Projects for Siblings {
+    fn engine<'a>(
+        &'a self,
+        project: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<fg_sql::SqlEngine>>> {
+        Box::pin(async move {
+            let server = self.server.upgrade().ok_or(Error::Cancelled)?;
+            let project = match project.contains('.') {
+                true => project.to_string(),
+                false => format!("{}.{project}", self.org),
+            };
+            Ok(server
+                .readable(&project, table, &self.org)
+                .await?
+                .sql
+                .clone())
+        })
+    }
+}
+
 impl Server {
     pub fn new(opts: ServerOptions) -> Result<Arc<Server>> {
         let authority = Authority::load_or_create(&opts.state_dir.join("tls"))?;
@@ -901,7 +929,8 @@ impl Server {
         if !durable.jobs.is_empty() {
             tracing::info!(jobs = durable.jobs.len(), "reloaded unfinished jobs");
         }
-        Ok(Arc::new(Server {
+        Ok(Arc::new_cyclic(|me| Server {
+            me: me.clone(),
             registry: Registry::at(&opts.state_dir),
             opts,
             authority,
@@ -993,34 +1022,40 @@ impl Server {
     /// A project, opened on first use: in the client-owned store registered with
     /// `fg store set` (named by the client in `client_store`), else under the cluster's
     /// store root.
+    /// The project `name` (`org.project`); its store is `<store root>/<org>/<project>`, or
+    /// `<bucket>/<project>` when its organization has a client-owned store.
     async fn project_in(&self, name: &str, client_store: Option<&str>) -> Result<Arc<ProjectHost>> {
-        if name.is_empty() || name.contains('/') {
-            return Err(Error::PermissionDenied(format!(
-                "bad project name {name:?}"
-            )));
-        }
+        let (org, project) = (fg_auth::org_of(name), fg_auth::project_name(name));
+        fg_auth::check_name("organization", org)?;
+        fg_auth::check_name("project", project)?;
         if let Some(uri) = client_store {
-            self.registry.set_store_uri(name, uri)?;
+            self.registry.set_store_uri(org, uri)?;
         }
         let mut projects = self.projects.lock().await;
         if let Some(p) = projects.get(name) {
             return Ok(p.clone());
         }
-        let (store, credentials) = match self.registry.client_store(name)? {
+        let (store, credentials) = match self.registry.client_store(org)? {
             Some(c) => {
                 let uri = c.uri.ok_or_else(|| {
                     Error::PermissionDenied(format!(
-                        "project {name:?} has a client-owned store whose bucket no client named yet (fg.project({name:?}, store=..., cluster=...))"
+                        "organization {org:?} has a client-owned store whose bucket no client named yet (fg.project({project:?}, store=..., cluster=...))"
                     ))
                 })?;
                 let source = AssumedRole {
                     role: c.role,
-                    session: format!("fieldgraph-{name}"),
+                    session: format!("fieldgraph-{org}"),
                 };
-                (uri, Some(Arc::new(Credentials::new(Arc::new(source)))))
+                (
+                    format!("{}/{project}", uri.trim_end_matches('/')),
+                    Some(Arc::new(Credentials::new(Arc::new(source)))),
+                )
             }
             None => (
-                format!("{}/{name}", self.opts.store_root.trim_end_matches('/')),
+                format!(
+                    "{}/{org}/{project}",
+                    self.opts.store_root.trim_end_matches('/')
+                ),
                 None,
             ),
         };
@@ -1042,6 +1077,10 @@ impl Server {
                 })?),
                 Err(_) => None,
             };
+        host.sql.serve_projects(Arc::new(Siblings {
+            server: self.me.clone(),
+            org: org.to_string(),
+        }));
         host.catalog.partitions(requested).await?;
         host.retain()?;
         let (uri, created) = (host.store.uri().to_string(), host.catalog.created().await?);
@@ -1055,13 +1094,14 @@ impl Server {
 
     /// Who a connection is (design §6): a token holder, or, while the cluster has no token,
     /// a process on this machine.
+    /// Its access, and the project key (`org.project`) a client names.
     fn authenticate(
         &self,
         remote: &Remote,
         role: &str,
         project: &str,
         token: Option<&str>,
-    ) -> Result<Access> {
+    ) -> Result<(Access, String)> {
         let access = match token {
             Some(t) => self.registry.verify(t)?,
             None if self.registry.is_open()?
@@ -1076,9 +1116,11 @@ impl Server {
             }
         };
         access.check_role(role)?;
-        if role == "client" {
-            access.check(project)?;
-        }
+        // `fg update` connects for no project.
+        let project = match role {
+            "client" if !project.is_empty() => access.qualify(project)?,
+            _ => project.to_string(),
+        };
         if let (Some(cert), Some(id)) = (&remote.cert, access.token_id())
             && self.registry.cert_token(cert)?.as_deref() != Some(id)
         {
@@ -1086,7 +1128,7 @@ impl Server {
                 "the node certificate was not issued to this token".into(),
             ));
         }
-        Ok(access)
+        Ok((access, project))
     }
 
     async fn connection(self: Arc<Self>, incoming: Incoming) {
@@ -1105,7 +1147,7 @@ impl Server {
             return self.relay(incoming, &project, &ticket).await;
         }
         let auth = self.authenticate(incoming.remote(), &role, &project, token.as_deref());
-        let access = match auth {
+        let (access, project) = match auth {
             Ok(a) => a,
             Err(e) => {
                 tracing::warn!(%role, %project, "rejected: {e}");
@@ -1116,7 +1158,6 @@ impl Server {
             return;
         };
         let (peer, mut incoming) = Peer::start(conn, hello);
-        // `fg update` connects for no project.
         if role == "client" && !project.is_empty() {
             self.record_project(&project, |k| k.opened = Some(now_micros()));
         }
@@ -1190,7 +1231,11 @@ impl Server {
             .lock()
             .unwrap()
             .get(ticket)
-            .filter(|t| t.project == project && t.until > std::time::Instant::now())
+            // The client names its project as it named it; the ticket holds its key.
+            .filter(|t| {
+                fg_auth::project_name(&t.project) == fg_auth::project_name(project)
+                    && t.until > std::time::Instant::now()
+            })
             .map(|t| t.node.clone());
         let Some(node) = node else {
             let e = Error::PermissionDenied("unknown or expired data ticket".into());
@@ -1345,6 +1390,7 @@ impl Server {
             "ca": self.authority.cert_pem,
             "labels": labels,
             "stores": stores,
+            "org": access.org(),
         }))
     }
 
@@ -2695,6 +2741,26 @@ impl Server {
                 let host = self.project(project()?).await?;
                 Ok(json!(host.store.dataset_options().await?))
             }
+            "project_store" => {
+                // Where a project keeps its store and catalog: SQL on the node reads
+                // `project.table` there for a project of organization `for`.
+                let (project, reader) = (arg_str(args, "project")?, arg_str(args, "for")?);
+                if fg_auth::org_of(project) != reader && access.check(project).is_err() {
+                    return Err(Error::PermissionDenied(format!(
+                        "reading {project}.{} of another organization needs a node runtime that serves both: an operator node (fg token create --node --hosts H)",
+                        arg_str(args, "table")?
+                    )));
+                }
+                access.check(&format!("{reader}.x"))?;
+                let host = self
+                    .readable(project, arg_str(args, "table")?, reader)
+                    .await?;
+                Ok(json!({
+                    "store": host.store.uri(),
+                    "catalog": host.catalog_url,
+                    "credentials": host.store.dataset_options().await?,
+                }))
+            }
             "check_ticket" => {
                 // A client's data connection to a node runtime: the project its ticket is
                 // for, and where that project's store and catalog are.
@@ -2717,7 +2783,7 @@ impl Server {
             }
             "check_peer" => {
                 // A node's data port asks which projects the node (or hand-started worker)
-                // behind a certificate serves (`"*"`: every project).
+                // behind a certificate serves (`"*"`: every organization).
                 let der = arg_str(args, "cert")?;
                 let der: Vec<u8> = (0..der.len())
                     .step_by(2)
@@ -2726,13 +2792,13 @@ impl Server {
                     .map_err(Error::protocol)?;
                 let open = self.registry.is_open()?;
                 Ok(match self.registry.cert_token(&der)? {
-                    _ if open => json!({"projects": "*"}),
-                    None => json!({"projects": null}),
+                    _ if open => json!({"org": "*"}),
+                    None => json!({"org": null}),
                     Some(token) => match self.registry.grant(&token)? {
-                        Some(Grant::Node { project, .. }) => {
-                            json!({"projects": project.unwrap_or_else(|| "*".into())})
+                        Some(Grant::Node { org, .. }) => {
+                            json!({"org": org.unwrap_or_else(|| "*".into())})
                         }
-                        _ => json!({"projects": null}),
+                        _ => json!({"org": null}),
                     },
                 })
             }
@@ -2874,6 +2940,24 @@ impl Server {
                 Value::Null
             }
             "secret" => json!(host.secret(arg_str(&args, "name")?).await?),
+            "share" => {
+                let (table, to) = (arg_str(&args, "table")?, arg_str(&args, "to")?);
+                if to != "public" {
+                    fg_auth::check_name("organization", to)?;
+                }
+                if host.catalog.table(table).await?.is_none()
+                    && host.catalog.view(table).await?.is_none()
+                {
+                    return Err(Error::NotFound(format!(
+                        "no table {table:?} in project {project:?}"
+                    )));
+                }
+                match args["revoke"].as_bool().unwrap_or(false) {
+                    true => host.catalog.unshare(table, to).await?,
+                    false => host.catalog.share(table, to).await?,
+                }
+                Value::Null
+            }
             "set_secret" => {
                 host.set_secret(arg_str(&args, "name")?, arg_str(&args, "value")?)
                     .await?;
@@ -2987,13 +3071,13 @@ impl Server {
         };
         let scope = match access.sees_cluster() {
             true => fg_system::Scope::Cluster,
-            false => fg_system::Scope::Project,
+            false => fg_system::Scope::Org,
         };
         // A client that sees the cluster gets its fleet rows only through a node serving
-        // every project.
+        // every organization.
         let operators: Vec<Arc<NodeEntry>> = nodes
             .iter()
-            .filter(|n| fleet::serves_every_project(&n.access))
+            .filter(|n| fleet::serves_every_org(&n.access))
             .cloned()
             .collect();
         let nodes = match scope {

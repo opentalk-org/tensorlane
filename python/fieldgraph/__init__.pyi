@@ -31,6 +31,8 @@ T = TypeVar("T")
 def project(name: str, *, store: str | None = None, cluster: str | None = None) -> "Project":
     """Open or create a project.
 
+    name: the project, within the organization of the cluster token (an owner token names
+    "org.project"; a cluster without tokens and test mode use the organization "local").
     store: object store/dir for tables and blobs (None = ~/.fieldgraph/<name>).
     cluster: coordinator address "fg://host:port" (None = start a local one on this machine;
     with a local `store`, everything runs in-process: test mode, same semantics).
@@ -135,6 +137,8 @@ class Project:
         :name placeholders are bound from params (values enter the cache key).
         System tables (fg.jobs, fg.errors, ...) are ordinary inputs. External Iceberg/Delta/
         Parquet tables are readable with a snapshot: `FOR VERSION AS OF <snapshot>`.
+        `project.table` reads a table of another project of the organization, and
+        `org.project.table` one another organization shares (fg share), read-only.
         index: as for p.table; a view with index= stores its rows. store: as for p.table, or
         False: computed for its readers, never kept, with its columns. doc, disk_cache: as
         for p.table (disk_cache needs stored rows)."""
@@ -190,7 +194,8 @@ class Project:
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
-        Never starts computation; missing values are NULL; blobs come back as hashes."""
+        Names tables as p.view does. Never starts computation; missing values are NULL;
+        blobs come back as hashes."""
 
     def get(self, ref: "Value | Column | str") -> Any:
         """Explicitly bring a value to the client (e.g. a final checkpoint). Blobs inside
@@ -307,7 +312,7 @@ class VersionGone(Exception):
 
 
 class PermissionDenied(Exception):
-    """The token does not give access to that project, job, table or blob."""
+    """The token does not give access to that organization, project, job, table or blob."""
 
 
 # ── system tables (SQL), columns frozen; new columns may be added ───────────────
@@ -332,7 +337,8 @@ class PermissionDenied(Exception):
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
 # fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
-#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job, defined:
+#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job, defined,
+#              project, org, shared (organizations it is shared with; "public": every one):
 #              each named table and view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
 #              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
@@ -343,13 +349,15 @@ class PermissionDenied(Exception):
 #              live while the job runs, NULL before it reads; starved_s, saturated_s,
 #              blocked_s (seconds the op's stage waited for input, for a free lane, for
 #              its readers)
-# fg.projects  name, store, created, opened (when a client last connected)
+# fg.projects  name (within its organization), org, store, created, opened (when a client
+#              last connected); _id is "org.name"
 # fg.nodes     id, host (as in fg.workers.host), labels, cpu, gpu, memory (the machine's),
 #              budget (fg node --memory), started, alive,
-#              leases (list of {project, job, generation, lo, hi}: a job's home, lo/hi NULL,
+#              leases (list of {org, project, job, generation, lo, hi}: a job's home, lo/hi NULL,
 #              or a partition lease over partitions lo..hi), version (the fieldgraph it runs)
-#              fg.projects and fg.nodes show the caller's project and the nodes serving it;
-#              every project and node for a cluster without tokens, test mode, or an owner token
+#              fg.projects and fg.nodes show the projects of the caller's organization and the
+#              nodes serving it; every project and node for a cluster without tokens, test
+#              mode, or an owner token
 # Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
 #   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
@@ -374,12 +382,16 @@ class PermissionDenied(Exception):
 # fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 #                                         the same graph as a page on 127.0.0.1, with live
 #                                         counters, estimated rows/s and cache hits per op
-# fg token create (--project P | --node --hosts H [--policy F] | --owner)
-#                                         credentials (shared clusters); --owner: a client of
-#                                         every project that sees the whole cluster
+# fg token create (--org O | --node [--org O] --hosts H [--policy F] | --owner)
+#                                         credentials (shared clusters): a client of every
+#                                         project of O; a node for O, or for every organization;
+#                                         --owner: a client of every organization that sees the
+#                                         whole cluster
 # fg node --policy FILE                   ops and envs this host accepts
 # fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
-# fg store set PROJECT --role ARN         use a client-owned bucket as the project store
+# fg store set ORG --role ARN             use a client-owned bucket as the organization's store
+# fg share P.T --to ORG|public [--revoke] let organization ORG (public: every one) read table T
+#                                         of project P in SQL as <org>.P.T; --revoke takes it back
 # fg update VERSION|latest                the cluster runs fieldgraph VERSION (owner token): the
 #                                         coordinator installs it and restarts; each node does once
 #                                         it holds no work, and gets no new work until then

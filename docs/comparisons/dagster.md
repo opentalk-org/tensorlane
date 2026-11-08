@@ -174,7 +174,7 @@ committed. Dagster is ahead on everything operational, and it exists.
 | Logs | ✅ structured event log, compute logs | ◆ `fg.logs`, `job.logs(follow=True)` |
 | Per-row errors | ◐ in your asset code, reported by checks | ◆ `fg.errors`: failing rows recorded and skipped, others commit |
 | Testing | ✅ `materialize()` in process, unit tests | ◆ test mode: a local-store project runs in-process with production semantics |
-| Multi-user / access control | ✅ Dagster+ RBAC, branch deployments | ◇ per-project tokens, TLS, host policies; no roles within a project |
+| Multi-user / access control | ✅ Dagster+ RBAC, branch deployments | ◇ per-organization tokens, TLS, host policies, read-only table shares across organizations; no roles within an organization |
 | Hosted offering | ✅ Dagster+ Serverless and Hybrid, Terraform provider, MCP server *(preview)* | ❌ |
 
 ## 4. pipeline.py in Dagster, modelled the way an experienced user would

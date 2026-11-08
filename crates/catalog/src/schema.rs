@@ -12,6 +12,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS calls_by_base ON calls (project, base)",
     "CREATE TABLE IF NOT EXISTS workers (project TEXT NOT NULL, name TEXT NOT NULL, process TEXT NOT NULL, host TEXT NOT NULL, env TEXT, cpu DOUBLE PRECISION NOT NULL, gpu DOUBLE PRECISION NOT NULL, memory TEXT NOT NULL, ops TEXT NOT NULL, transport TEXT NOT NULL, started BIGINT NOT NULL, alive BIGINT NOT NULL, status TEXT NOT NULL, reason TEXT, PRIMARY KEY (project, name, process))",
     "CREATE TABLE IF NOT EXISTS secrets (project TEXT NOT NULL, name TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (project, name))",
+    "CREATE TABLE IF NOT EXISTS shares (project TEXT NOT NULL, tbl TEXT NOT NULL, reader TEXT NOT NULL, PRIMARY KEY (project, tbl, reader))",
     "CREATE TABLE IF NOT EXISTS views (project TEXT NOT NULL, name TEXT NOT NULL, sql TEXT NOT NULL, params TEXT NOT NULL, stored BIGINT NOT NULL, PRIMARY KEY (project, name))",
     "CREATE TABLE IF NOT EXISTS logs (project TEXT NOT NULL, path TEXT NOT NULL, node TEXT NOT NULL, applied BIGINT NOT NULL, rejected BIGINT NOT NULL, time BIGINT NOT NULL, PRIMARY KEY (project, path))",
     "CREATE TABLE IF NOT EXISTS leases (project TEXT NOT NULL, job TEXT NOT NULL, generation BIGINT NOT NULL, lo BIGINT NOT NULL, hi BIGINT NOT NULL, node TEXT NOT NULL, status TEXT NOT NULL, started BIGINT NOT NULL, finished BIGINT, PRIMARY KEY (project, generation))",

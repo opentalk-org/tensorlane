@@ -1127,6 +1127,46 @@ impl Catalog {
         Ok(())
     }
 
+    /// Let organization `reader` (or `public`: every one) read `table` (`fg share`).
+    pub async fn share(&self, table: &str, reader: &str) -> Result<()> {
+        sqlx::query("INSERT INTO shares (project, tbl, reader) VALUES ($1, $2, $3) ON CONFLICT (project, tbl, reader) DO NOTHING")
+            .bind(&self.project)
+            .bind(table)
+            .bind(reader)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub async fn unshare(&self, table: &str, reader: &str) -> Result<()> {
+        sqlx::query("DELETE FROM shares WHERE project = $1 AND tbl = $2 AND reader = $3")
+            .bind(&self.project)
+            .bind(table)
+            .bind(reader)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Table → the organizations it is shared with (`public`: every one), sorted.
+    pub async fn shares(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let rows =
+            sqlx::query("SELECT tbl, reader FROM shares WHERE project = $1 ORDER BY tbl, reader")
+                .bind(&self.project)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(err)?;
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for r in rows {
+            out.entry(r.try_get(0).map_err(err)?)
+                .or_default()
+                .push(r.try_get(1).map_err(err)?);
+        }
+        Ok(out)
+    }
+
     pub async fn secret(&self, name: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT value FROM secrets WHERE project = $1 AND name = $2")
             .bind(&self.project)

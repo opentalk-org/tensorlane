@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
-use datafusion::catalog::MemorySchemaProvider;
+use datafusion::catalog::{CatalogProvider, MemoryCatalogProvider, MemorySchemaProvider};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::common::{Column, TableReference};
 use datafusion::datasource::{MemTable, TableProvider};
@@ -73,6 +73,44 @@ pub struct SqlEngine {
     catalog: Catalog,
     memory: Budget,
     fleet: std::sync::OnceLock<Arc<dyn Fleet>>,
+    projects: std::sync::OnceLock<Arc<dyn Projects>>,
+}
+
+/// The other projects whose tables SQL names: `project.table` of the organization, and
+/// `org.project.table` that another organization shares (`fg share`).
+pub trait Projects: Send + Sync {
+    /// The engine of `project` (`project` or `org.project`), to read its `table`.
+    fn engine<'a>(
+        &'a self,
+        project: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<SqlEngine>>>;
+}
+
+/// `project.table` or `org.project.table`: the project as named, and the table.
+pub fn project_table(name: &str) -> Option<(&str, &str)> {
+    let (project, table) = name.rsplit_once('.')?;
+    let head = project.split('.').next().unwrap_or_default();
+    let other = project.matches('.').count() <= 1
+        && !name.contains("@@")
+        && !head.eq_ignore_ascii_case("fg")
+        && parse_external(name).is_none();
+    other.then_some((project, table))
+}
+
+/// How DataFusion names a relation: `fg.jobs` and `project.table` in a schema,
+/// `org.project.table` in a catalog, the rest bare.
+fn reference(name: &str) -> TableReference {
+    if let Some(sys) = name.strip_prefix("fg.") {
+        return TableReference::partial("fg", sys);
+    }
+    match project_table(name) {
+        Some((project, table)) => match project.split_once('.') {
+            Some((org, project)) => TableReference::full(org, project, table),
+            None => TableReference::partial(project, table),
+        },
+        None => TableReference::bare(name),
+    }
 }
 
 fn derr(e: datafusion::error::DataFusionError) -> Error {
@@ -107,6 +145,27 @@ impl SqlEngine {
             catalog,
             memory,
             fleet: std::sync::OnceLock::new(),
+            projects: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Where `project.table` finds the other projects; set once, by the process that serves
+    /// the project's queries. Without it, SQL reads this project's tables only.
+    pub fn serve_projects(&self, projects: Arc<dyn Projects>) {
+        let _ = self.projects.set(projects);
+    }
+
+    pub fn tables(&self) -> &Arc<Tables> {
+        &self.tables
+    }
+
+    /// The engine of `project` (`project` or `org.project`), to read its `table`.
+    pub async fn sibling(&self, project: &str, table: &str) -> Result<Arc<SqlEngine>> {
+        match self.projects.get() {
+            Some(p) => p.engine(project, table).await,
+            None => Err(Error::Sql(format!(
+                "{project}.{table}: only the project's own tables are readable here (test mode holds one project)"
+            ))),
         }
     }
 
@@ -126,6 +185,17 @@ impl SqlEngine {
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
+    }
+
+    /// The current recipe version of each `table.column`.
+    async fn current_recipes(&self) -> Result<HashMap<String, String>> {
+        Ok(self
+            .catalog
+            .current_recipes()
+            .await?
+            .into_iter()
+            .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
+            .collect())
     }
 
     /// The snapshot of a `p.sql` query: the latest versions, with the recipes the client
@@ -207,15 +277,28 @@ impl SqlEngine {
             let relations = relations(&stmt);
             let recipes = match &snapshot.recipes {
                 Some(r) => r.clone(),
-                None => self
-                    .catalog
-                    .current_recipes()
-                    .await?
-                    .into_iter()
-                    .map(|r| (format!("{}.{}", r.table_name, r.column), r.version))
-                    .collect(),
+                None => self.current_recipes().await?,
             };
             let mut fg_tables = HashSet::new();
+            for name in &relations {
+                let Some((project, _)) = project_table(name) else {
+                    continue;
+                };
+                let (catalog, schema) = project.split_once('.').unwrap_or(("datafusion", project));
+                let catalog = match ctx.catalog(catalog) {
+                    Some(c) => c,
+                    None => {
+                        let c: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+                        ctx.register_catalog(catalog, c.clone());
+                        c
+                    }
+                };
+                if catalog.schema(schema).is_none() {
+                    catalog
+                        .register_schema(schema, Arc::new(MemorySchemaProvider::new()))
+                        .map_err(derr)?;
+                }
+            }
             for name in &relations {
                 let carry = snapshot.driving.as_deref() == Some(name.as_str());
                 if let Some(batches) = snapshot.memory.get(name) {
@@ -249,9 +332,14 @@ impl SqlEngine {
                         external::register(&ctx, name, &ext, Some(*n)).await?;
                         continue;
                     }
-                    let (ds, rows) = self.resolve_version(table, version).await?;
+                    let (owner, local) = match project_table(table) {
+                        Some((p, t)) => (Some(self.sibling(p, t).await?), t),
+                        None => (None, table.as_str()),
+                    };
+                    let owner = owner.as_deref().unwrap_or(self);
+                    let (ds, rows) = owner.resolve_version(local, version).await?;
                     let only = snapshot.only.get(table).map(Vec::as_slice);
-                    let provider = self.stored(ds).await?;
+                    let provider = owner.stored(ds).await?;
                     register_dataset(&ctx, name, provider, None, carry, only, rows)?;
                     fg_tables.insert(name.clone());
                     continue;
@@ -260,26 +348,43 @@ impl SqlEngine {
                     external::register(&ctx, name, &ext, None).await?;
                     continue;
                 }
+                // A table of this project, or `project.table` of another one: read as its own
+                // project reads it, at the version this query pins under the full name.
+                let (owner, local) = match project_table(name) {
+                    Some((p, t)) => (Some(self.sibling(p, t).await?), t),
+                    None => (None, name.as_str()),
+                };
+                let owner_recipes;
+                let (owner, recipes) = match &owner {
+                    Some(o) => {
+                        owner_recipes = o.current_recipes().await?;
+                        (o.as_ref(), &owner_recipes)
+                    }
+                    None => (self, &recipes),
+                };
                 let only = snapshot.only.get(name).map(Vec::as_slice);
                 let ds = match snapshot.versions.get(name) {
-                    Some(v) => Some(self.tables.at(name, *v).await?),
-                    None => self.tables.latest(name).await?,
+                    Some(v) => Some(owner.tables.at(local, *v).await?),
+                    None => owner.tables.latest(local).await?,
                 };
-                if let Some(view) = self.catalog.view(name).await?
+                if let Some(view) = owner.catalog.view(local).await?
                     && (!view.stored || ds.is_none())
                 {
                     // A view that stores no rows is computed when read.
                     let params: serde_json::Map<String, serde_json::Value> =
                         serde_json::from_str(&view.params).unwrap_or_default();
                     let inner = bind(&view.sql, &Params::Named(params))?;
-                    let nested = Snapshot {
-                        driving: None,
-                        ..snapshot.clone()
+                    let nested = match std::ptr::eq(owner, self) {
+                        true => Snapshot {
+                            driving: None,
+                            ..snapshot.clone()
+                        },
+                        false => Snapshot::default(),
                     };
-                    let df = self
+                    let df = owner
                         .frame(&inner, &nested, runtime.clone(), depth + 1)
                         .await?;
-                    ctx.register_table(TableReference::bare(name.as_str()), df.into_view())
+                    ctx.register_table(reference(name), df.into_view())
                         .map_err(derr)?;
                     fg_tables.insert(name.clone());
                     continue;
@@ -290,18 +395,18 @@ impl SqlEngine {
                         name,
                         match snapshot.addressed.as_deref() == Some(name.as_str()) {
                             true => crate::provider::extra_provider(ds, Extra::RowAddr),
-                            false => self.stored(ds).await?,
+                            false => owner.stored(ds).await?,
                         },
-                        Some((name, &recipes)),
+                        Some((local, recipes)),
                         carry,
                         only,
                         None,
                     )?,
-                    None if self.catalog.table(name).await?.is_some() => {
+                    None if owner.catalog.table(local).await?.is_some() => {
                         let empty =
                             MemTable::try_new(Arc::new(Schema::new(system_fields())), vec![vec![]])
                                 .map_err(derr)?;
-                        ctx.register_table(TableReference::bare(name.as_str()), Arc::new(empty))
+                        ctx.register_table(reference(name), Arc::new(empty))
                             .map_err(derr)?;
                     }
                     None => continue,
@@ -311,10 +416,7 @@ impl SqlEngine {
             // The system columns each relation has (a view computed when read has none).
             let mut fg_columns: HashMap<String, Vec<String>> = HashMap::new();
             for name in &fg_tables {
-                if let Ok(t) = ctx
-                    .table_provider(TableReference::bare(name.as_str()))
-                    .await
-                {
+                if let Ok(t) = ctx.table_provider(reference(name)).await {
                     let schema = t.schema();
                     let present = SYSTEM_COLUMNS[1..]
                         .iter()
@@ -701,7 +803,8 @@ async fn with_row_columns(ctx: &SessionContext, name: &str, raw: &str, full: &st
                 "jobs" | "nodes" => "id",
                 "ops" => "name || ':' || op_key",
                 "workers" => "name || ':' || process",
-                "projects" | "tables" => "name",
+                "projects" => "org || '.' || name",
+                "tables" => "name",
                 "edges" => "CAST(row_number() OVER () AS VARCHAR)",
                 "recipes" => {
                     "table_name || '.' || \"column\" || ':' || CAST(row_number() OVER () AS VARCHAR)"
@@ -770,11 +873,7 @@ fn register_memory(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    let name = match name.strip_prefix("fg.") {
-        Some(sys) => TableReference::partial("fg", sys),
-        None => TableReference::bare(name),
-    };
-    ctx.register_table(name, view).map_err(derr)?;
+    ctx.register_table(reference(name), view).map_err(derr)?;
     Ok(())
 }
 
@@ -845,11 +944,7 @@ fn register_dataset(
         exprs.push(col("_pos").alias(POS_CARRY));
     }
     let view = df.select(exprs).map_err(derr)?.into_view();
-    let name = match name.strip_prefix("fg.") {
-        Some(sys) => TableReference::partial("fg", sys),
-        None => TableReference::bare(name),
-    };
-    ctx.register_table(name, view).map_err(derr)?;
+    ctx.register_table(reference(name), view).map_err(derr)?;
     Ok(())
 }
 
@@ -998,6 +1093,37 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::*;
+
+    #[test]
+    fn names_of_other_projects_tables() {
+        assert_eq!(project_table("speech.clips"), Some(("speech", "clips")));
+        assert_eq!(
+            project_table("acme.speech.clips"),
+            Some(("acme.speech", "clips"))
+        );
+        for own in [
+            "clips",
+            "fg.jobs",
+            "FG.x.y",
+            "iceberg.db.t",
+            "speech.clips@@job-1",
+            "a.b.c.d",
+        ] {
+            assert_eq!(project_table(own), None, "{own}");
+        }
+        assert_eq!(
+            reference("acme.speech.clips"),
+            TableReference::full("acme", "speech", "clips")
+        );
+        assert_eq!(
+            reference("speech.clips"),
+            TableReference::partial("speech", "clips")
+        );
+        assert_eq!(
+            reference("speech.clips@@job-1"),
+            TableReference::bare("speech.clips@@job-1")
+        );
+    }
 
     async fn setup() -> (fg_testing::TempStore, SqlEngine, Arc<Tables>) {
         setup_within(1 << 30).await

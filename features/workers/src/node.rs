@@ -214,6 +214,8 @@ struct ProjectNode {
 
 pub struct NodeHost {
     pub(crate) opts: NodeOptions,
+    /// The organization it serves; `None` for an operator node, which serves every one.
+    org: Option<String>,
     /// Memory for the buffered batches of every job on this node: the node limit less its
     /// worker processes' `memory=` and headroom (`rebudget`).
     memory: fg_core::Budget,
@@ -478,6 +480,60 @@ impl CredentialSource for LeasedCredentials {
     }
 }
 
+/// The projects SQL of one organization reads, opened on this node.
+struct Siblings {
+    node: std::sync::Weak<NodeHost>,
+    org: String,
+}
+
+impl fg_sql::Projects for Siblings {
+    fn engine<'a>(
+        &'a self,
+        project: &'a str,
+        table: &'a str,
+    ) -> BoxFuture<'a, Result<Arc<SqlEngine>>> {
+        Box::pin(async move {
+            let node = self.node.upgrade().ok_or(Error::Cancelled)?;
+            let project = match project.contains('.') {
+                true => project.to_string(),
+                false => format!("{}.{project}", self.org),
+            };
+            // The coordinator checks every read: a share can be revoked.
+            let args = json!({"project": project, "table": table, "for": self.org});
+            let v = node.coord.call("project_store", args).await?;
+            if let Some(p) = node.projects.lock().await.get(&project) {
+                return Ok(p.sql.clone());
+            }
+            let store = v["store"].as_str().unwrap_or_default().to_string();
+            let credentials: Option<StoreOptions> =
+                serde_json::from_value(v["credentials"].clone()).unwrap_or_default();
+            let catalog = v["catalog"].as_str().unwrap_or_default();
+            Ok(node
+                .project(&project, (store, credentials), catalog)
+                .await?
+                .sql
+                .clone())
+        })
+    }
+}
+
+/// The variables that hand a process the node's cloud credentials: its store's, and every
+/// bucket's they open.
+fn is_cloud_credential(name: &str) -> bool {
+    const NAMES: [&str; 9] = [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "AWS_SECURITY_TOKEN",
+        "AWS_PROFILE",
+        "AWS_WEB_IDENTITY_TOKEN_FILE",
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+    ];
+    NAMES.contains(&name) || name.starts_with("AZURE_")
+}
+
 /// Make this process the kernel's last choice under memory pressure: -800, or as low as an
 /// unprivileged process may set it (its current value).
 fn lower_oom_score() {
@@ -498,6 +554,12 @@ impl NodeHost {
         std::fs::create_dir_all(&opts.run_dir)?;
         let (coord, mut incoming, joined) = join_coordinator(&opts, None, vec![]).await?;
         let id = joined["node"].as_str().unwrap_or_default().to_string();
+        let org = joined["org"].as_str().map(str::to_string);
+        if org.is_none() && opts.mode == Mode::Process && opts.policy.is_none() {
+            return Err(Error::Definition(
+                "an operator node serves every organization, and its process workers would run as this node's user, beside its credentials and the other organizations' files: start it with --runtime docker or k3s, or with --policy F".into(),
+            ));
+        }
         let identity = identity_from(&joined)?;
         save_identity(&opts.run_dir, &identity)?;
         let labels: Vec<String> =
@@ -508,6 +570,7 @@ impl NodeHost {
             _ => None,
         };
         let node = Arc::new(NodeHost {
+            org,
             id,
             identity,
             coord: Arc::new(CoordLink {
@@ -839,7 +902,7 @@ impl NodeHost {
     }
 
     async fn project(
-        &self,
+        self: &Arc<Self>,
         name: &str,
         (store, credentials): (String, Option<StoreOptions>),
         catalog: &str,
@@ -868,6 +931,10 @@ impl NodeHost {
         sql.serve_fleet(Arc::new(CoordFleet {
             coord: self.coord.clone(),
             project: name.to_string(),
+        }));
+        sql.serve_projects(Arc::new(Siblings {
+            node: Arc::downgrade(self),
+            org: fg_auth::org_of(name).to_string(),
         }));
         let log = NodeLog::start(
             name.to_string(),
@@ -1618,8 +1685,8 @@ impl NodeHost {
                 }
                 let mut cmd = tokio::process::Command::new(&argv[0]);
                 // A worker sees the node's environment (`fg.secret` reads it there), less the
-                // node's own `FG_*` settings, credentials and memory settings; on a policy
-                // host, only the variables the policy names.
+                // node's own `FG_*` settings, cloud credentials and memory settings; on a
+                // policy host, only the variables the policy names.
                 let policy = self.opts.policy.as_ref();
                 cmd.args(&argv[1..])
                     .env_clear()
@@ -1627,6 +1694,7 @@ impl NodeHost {
                         Some(p) => p.variables.contains(k),
                         None => {
                             !k.starts_with("FG_")
+                                && !is_cloud_credential(k)
                                 && !fg_core::MEMORY_SETTINGS.contains(&(k.as_str(), v.as_str()))
                         }
                     }))
@@ -1761,9 +1829,15 @@ impl NodeHost {
         else {
             return;
         };
-        let (process, project, worker, token) = (
+        let project = match self.project_key(project) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("worker {process}: {e}; closing");
+                return;
+            }
+        };
+        let (process, worker, token) = (
             process.clone(),
-            project.clone(),
             worker.clone().unwrap_or_else(|| DEFAULT_WORKER.into()),
             token.clone(),
         );
@@ -2223,7 +2297,7 @@ impl NodeHost {
                         .lock()
                         .unwrap()
                         .get(job)
-                        .is_some_and(|j| j.project == serves),
+                        .is_some_and(|j| fg_auth::org_of(&j.project) == serves),
                     _ => true,
                 };
                 if let Message::Batch { job, .. } = &frame.message {
@@ -2270,19 +2344,31 @@ impl NodeHost {
         };
         let hex: String = cert.iter().map(|b| format!("{b:02x}")).collect();
         let v = self.coord.call("check_peer", json!({"cert": hex})).await?;
-        let serves = v["projects"].as_str().map(str::to_string).ok_or_else(|| {
+        let serves = v["org"].as_str().map(str::to_string).ok_or_else(|| {
             Error::PermissionDenied("the certificate belongs to no node token".into())
         })?;
         if let Message::Hello { role, project, .. } = hello
             && role == "worker"
             && serves != "*"
-            && &serves != project
+            && fg_auth::org_of(&self.project_key(project)?) != serves
         {
             return Err(Error::PermissionDenied(format!(
                 "the worker's token does not serve project {project}"
             )));
         }
         Ok(serves)
+    }
+
+    /// The project key (`org.project`) of a project a worker started by hand names
+    /// (`FG_PROJECT`): as named, or in this node's organization.
+    fn project_key(&self, project: &str) -> Result<String> {
+        match (project.contains('.'), &self.org) {
+            (true, _) => Ok(project.to_string()),
+            (false, Some(org)) => Ok(format!("{org}.{project}")),
+            (false, None) => Err(Error::Definition(format!(
+                "this node serves every organization: name the project with its organization, FG_PROJECT=<org>.{project}"
+            ))),
+        }
     }
 
     /// A client's data connection (`data_node` on the coordinator): `p.sql`, uploads and
@@ -2398,7 +2484,7 @@ impl NodeHost {
             .unwrap()
             .get(job)
             .cloned()
-            .filter(|j| serves == "*" || j.project == serves)
+            .filter(|j| serves == "*" || fg_auth::org_of(&j.project) == serves)
             .ok_or_else(|| Error::NotFound(format!("job {job} is not running here")))?;
         let inbox = j
             .inbox
@@ -2434,7 +2520,7 @@ impl NodeHost {
             .lock()
             .await
             .iter()
-            .filter(|(name, _)| serves == "*" || name.as_str() == serves)
+            .filter(|(name, _)| serves == "*" || fg_auth::org_of(name) == serves)
             .map(|(_, p)| p.clone())
             .collect();
         let path = projects
@@ -3009,7 +3095,7 @@ impl fg_system::Fleet for CoordFleet {
     }
 
     fn running(&self) -> BoxFuture<'_, Result<fg_system::Running>> {
-        Box::pin(self.ask("running", fg_system::Scope::Project))
+        Box::pin(self.ask("running", fg_system::Scope::Org))
     }
 }
 

@@ -31,10 +31,10 @@ CATALOG_TABLES = (
 def catalog(c, p, sql, params=()):
     """Rows of project `p` in the coordinator's catalog (`FG_CATALOG`, else the project's
     SQLite file). The query's first `?` is the project."""
-    params = [p.name, *params]
+    params = [f"local.{p.name}", *params]
     url = c.base.get("FG_CATALOG")
     if url is None:
-        with sqlite3.connect(c.tmp / "store" / p.name / "_catalog.sqlite") as conn:
+        with sqlite3.connect(c.tmp / "store" / "local" / p.name / "_catalog.sqlite") as conn:
             return conn.execute(sql, params).fetchall()
     for v in params:
         sql = sql.replace("?", "'" + str(v).replace("'", "''") + "'", 1)
@@ -51,12 +51,12 @@ def drop_catalog(c, p):
     """Empty project `p`'s catalog, as if it were lost."""
     url = c.base.get("FG_CATALOG")
     if url is None:
-        for f in (c.tmp / "store" / p.name).glob("_catalog.sqlite*"):
+        for f in (c.tmp / "store" / "local" / p.name).glob("_catalog.sqlite*"):
             f.unlink()
         return
-    deletes = [f"DELETE FROM {t} WHERE project = '{p.name}'" for t in CATALOG_TABLES]
+    deletes = [f"DELETE FROM {t} WHERE project = 'local.{p.name}'" for t in CATALOG_TABLES]
     subprocess.run(
-        ["psql", url, "-c", "; ".join([*deletes, f"DELETE FROM projects WHERE name = '{p.name}'"])],
+        ["psql", url, "-c", "; ".join([*deletes, f"DELETE FROM projects WHERE name = 'local.{p.name}'"])],
         check=True,
     )
 
@@ -535,8 +535,8 @@ def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypa
         assert all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
         registered = {path for (path,) in catalog(c, p, "SELECT path FROM logs WHERE project = ?")}
         on_disk = {
-            str(f.relative_to(c.tmp / "store" / p.name))
-            for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog")
+            str(f.relative_to(c.tmp / "store" / "local" / p.name))
+            for f in (c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog")
         }
         assert registered <= on_disk
     finally:
@@ -564,7 +564,7 @@ def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, mod
         start = time.monotonic()
         assert p.run(t.d, t.e).wait(180).status == "succeeded"
         seconds = time.monotonic() - start
-        logs = c.tmp / "store" / p.name / "logs"
+        logs = c.tmp / "store" / "local" / p.name / "logs"
         per_node = {d.name: len(list(d.glob("*.fglog"))) for d in logs.iterdir()}
         assert set(per_node) and all(n >= 1 for n in per_node.values())
         # One log per interval while committing and the last one: the ends of a node's
@@ -595,7 +595,7 @@ def test_lease_ends_wait_for_the_nodes_next_log(tmp_path, monkeypatch, module, c
         t["d"] = fg.op(m.double)(t.x)
         assert p.run(t.d).wait(120).status == "succeeded"
         [(leases,)] = catalog(c, p, "SELECT count(*) FROM leases WHERE project = ? AND status = 'done'")
-        logs = sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"))
+        logs = sorted((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"))
         assert leases >= 8 and len(logs) < leases, (leases, [f"{f.parent.name}/{f.name}" for f in logs])
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 400
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE op = 'double'")[0]["n"] > 0
@@ -623,7 +623,7 @@ def test_waiting_for_a_worker_process_does_not_make_an_op_slow(tmp_path, monkeyp
         start = time.monotonic()
         assert p.run(t.e).wait(180).status == "succeeded"
         seconds = time.monotonic() - start
-        logs = list((c.tmp / "store" / p.name / "logs").glob("*/*.fglog"))
+        logs = list((c.tmp / "store" / "local" / p.name / "logs").glob("*/*.fglog"))
         assert len(logs) <= seconds / 2.0 + 3, (len(logs), seconds)
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE e = x")[0]["n"] == 30
     finally:
@@ -747,11 +747,15 @@ def test_outside_readers_see_rows_once_their_log_is_built(tmp_path, monkeypatch,
         t["z"] = fg.op(m.second)(t.y)
         job = p.run(t.y, t.z)
         wait_for(lambda: len(counter()) > 100, what="the second op reading rows")
-        outside = lance.dataset(str(pathlib.Path(c.store) / p.name / "tables" / "nums.lance")).to_table()
+        outside = lance.dataset(
+            str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance")
+        ).to_table()
         assert "y" not in outside.column_names or outside["y"].null_count == 200
         gate.touch()
         assert job.wait(120).status == "succeeded", job._error
-        outside = lance.dataset(str(pathlib.Path(c.store) / p.name / "tables" / "nums.lance")).to_table()
+        outside = lance.dataset(
+            str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance")
+        ).to_table()
         assert sorted(outside["y"].to_pylist()) == list(range(1, 201))
     finally:
         c.close()
@@ -772,7 +776,7 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         query = f"SELECT _id, d FROM nums FOR VERSION AS OF '{job.id}' ORDER BY _id"
         before = rows(p, query)
         assert len(before) == 300
-        for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog"):
+        for f in (c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"):
             b = f.read_bytes()
             assert int.from_bytes(b[-16:-8], "little") + 16 == len(b), "a built log keeps its footer only"
         c.kill_server()
@@ -787,7 +791,7 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         t2["d"] = fg.op(m.double)(t2.x)
         assert progress(p2.run(t2.d).wait(120))["double"]["done"] == 1, "only the late row"
         [(logs,)] = catalog(c, p2, "SELECT count(*) FROM logs WHERE project = ?")
-        assert logs == len(list((c.tmp / "store" / p.name / "logs").rglob("*.fglog")))
+        assert logs == len(list((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog")))
     finally:
         c.close()
 
@@ -810,7 +814,7 @@ def test_a_log_no_coordinator_built_is_built_by_the_rebuild(tmp_path, monkeypatc
         t["d"] = fg.op(m.double)(t.x)
         p.run(t.d)
         wait_for(lambda: len(counter()) > 30, what="rows computed")
-        logs = c.tmp / "store" / p.name / "logs"
+        logs = c.tmp / "store" / "local" / p.name / "logs"
 
         def paths(what):
             plain = (re.sub(r"\x1b\[[0-9;]*m", "", ln) for ln in c.server.lines)
@@ -857,7 +861,7 @@ def test_a_log_no_coordinator_built_is_built_by_the_rebuild(tmp_path, monkeypatc
         built = footer(unbuilt[0])["built"]
         assert built and all("Applied" in b for b in built), built
         assert n["n"] == logged("nums") and n["i"] == 300, (n, logged("nums"))
-        cache = lance.dataset(str(c.tmp / "store" / p.name / "cache" / "double.lance")).to_table()
+        cache = lance.dataset(str(c.tmp / "store" / "local" / p.name / "cache" / "double.lance")).to_table()
         assert cache.num_rows == logged("cache:double") == n["n"], (cache.num_rows, n)
         job = p2.run(t2.d).wait(120)
         assert job.status == "succeeded", job._error
@@ -882,7 +886,7 @@ def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, mo
         assert rows(p, "SELECT count(*) AS n FROM fg.calls WHERE job = ?", [job.id])[0]["n"] > 0
         assert sorted(r["s"] for r in rows(p, "SELECT s FROM per_k")) == [135, 145, 155]
         kinds = set()
-        for f in (c.tmp / "store" / p.name / "logs").rglob("*.fglog"):
+        for f in (c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"):
             b = f.read_bytes()
             n = int.from_bytes(b[-16:-8], "little")
             kinds |= {(e["table"], e["kind"]) for e in json.loads(b[-16 - n : -16])["entries"]}
@@ -915,7 +919,7 @@ def test_small_blobs_are_packed_one_fragment_per_commit(tmp_path, monkeypatch, m
         t["f"] = fg.op(m.blob)(t.x)
         job = p.run(t.f).wait(600)
         assert job.status == "succeeded", job._error
-        store = c.tmp / "store" / p.name
+        store = c.tmp / "store" / "local" / p.name
         logs = len(list((store / "logs").rglob("*.fglog")))
         blobs = lance.dataset(str(store / "blobs.lance"))
         packs = len(blobs.get_fragments())
@@ -1084,7 +1088,7 @@ def sim_log_indexed(s, p, path):
         "postgres",
         "-tA",
         "-c",
-        f"SELECT count(*) FROM logs WHERE project = '{p.name}' AND path = '{path}'",
+        f"SELECT count(*) FROM logs WHERE project = 'local.{p.name}' AND path = '{path}'",
     )
     return int(out.strip()) > 0
 
@@ -1209,7 +1213,7 @@ def test_sim_a_ddp_group_spans_two_machines(sim, module, counter):
 def log_entries(c, p) -> list[dict]:
     """Every commit log's entries, in the order the logs were written."""
     out = []
-    for f in sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"), key=lambda f: f.name):
+    for f in sorted((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"), key=lambda f: f.name):
         b = f.read_bytes()
         n = int.from_bytes(b[-16:-8], "little")
         out += json.loads(b[-16 - n : -16])["entries"]
@@ -1226,7 +1230,7 @@ def test_a_run_ends_with_one_commit_log(tmp_path, monkeypatch, module, counter):
         t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(200)])
         t["d"] = fg.op(m.double)(t.x)
         assert p.run(t.d).wait(180).status == "succeeded"
-        logs = sorted((c.tmp / "store" / p.name / "logs").rglob("*.fglog"))
+        logs = sorted((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog"))
         assert len(logs) == 1, [f.name for f in logs]
         assert {e["table"] for e in log_entries(c, p)} >= {"nums", "cache:double", "fg.calls"}
         assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 200

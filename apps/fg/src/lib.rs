@@ -133,7 +133,18 @@ enum Command {
         #[command(subcommand)]
         action: TokenAction,
     },
-    /// Use a client-owned bucket as the project store.
+    /// Let organization ORG (`public`: every organization) read table T of project P of
+    /// your organization on the cluster `FG_CLUSTER`, in SQL as `<org>.P.T`; `--revoke`
+    /// takes it back. An owner token names the project `org.P`.
+    Share {
+        /// P.T
+        table: String,
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        revoke: bool,
+    },
+    /// Use a client-owned bucket as the organization's store.
     Store {
         #[command(subcommand)]
         action: StoreAction,
@@ -154,14 +165,15 @@ enum SecretAction {
 
 #[derive(Subcommand)]
 enum TokenAction {
-    /// Print a new token. `--project P`: a project token (define, run, query P).
-    /// `--node --hosts H`: an operator node token (any project, host labels H, within
-    /// `--policy F`); with `--project P` too, a node token for P only. `--owner`: the
-    /// cluster owner's client token (any project; every project and node in `fg.projects`
-    /// and `fg.nodes`). Run it where `fg server` runs (it writes `FG_STATE_DIR`).
+    /// Print a new token. `--org O`: a client of organization O (define, run and query its
+    /// projects). `--node --hosts H`: an operator node token (every organization, host
+    /// labels H, within `--policy F`); with `--org O` too, a node token for O only.
+    /// `--owner`: the cluster owner's client token (any project, named `org.project`;
+    /// every organization's projects and nodes in `fg.projects` and `fg.nodes`). Run it
+    /// where `fg server` runs (it writes `FG_STATE_DIR`).
     Create {
         #[arg(long)]
-        project: Option<String>,
+        org: Option<String>,
         #[arg(long)]
         node: bool,
         #[arg(long)]
@@ -175,11 +187,12 @@ enum TokenAction {
 
 #[derive(Subcommand)]
 enum StoreAction {
-    /// The project's store becomes the bucket its first client names
-    /// (`fg.project(P, store="s3://...", cluster=...)`), opened with short-lived
-    /// credentials of `--role`, assumed with the coordinator's own AWS credentials.
+    /// The organization's store becomes the bucket its first client names
+    /// (`fg.project(P, store="s3://...", cluster=...)`), each project at
+    /// `<bucket>/<project>`, opened with short-lived credentials of `--role`, assumed with
+    /// the coordinator's own AWS credentials.
     Set {
-        project: String,
+        org: String,
         #[arg(long)]
         role: String,
     },
@@ -744,6 +757,19 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
         }
+        Command::Share { table, to, revoke } => {
+            let (project, table) = table
+                .rsplit_once('.')
+                .context("fg share P.T: name the project and its table")?;
+            let address = std::env::var("FG_CLUSTER").context("fg share needs FG_CLUSTER")?;
+            cluster_client(&address, Some(project.to_string()))
+                .await?
+                .call(
+                    "share",
+                    serde_json::json!({"table": table, "to": to, "revoke": revoke}),
+                )
+                .await?;
+        }
         Command::Server { store } => server(store).await?,
         Command::Node {
             connect,
@@ -755,7 +781,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Command::Token {
             action:
                 TokenAction::Create {
-                    project,
+                    org,
                     node,
                     owner,
                     hosts,
@@ -769,7 +795,10 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 .filter(|h| !h.is_empty())
                 .map(str::to_string)
                 .collect();
-            let grant = match (project, node) {
+            if let Some(o) = &org {
+                fg_auth::check_name("organization", o)?;
+            }
+            let grant = match (org, node) {
                 (None, false) if owner => {
                     if !hosts.is_empty() || policy.is_some() {
                         bail!("--owner takes no other option");
@@ -777,24 +806,24 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     fg_auth::Grant::Owner
                 }
                 _ if owner => bail!("--owner takes no other option"),
-                (Some(project), false) => {
+                (Some(org), false) => {
                     if !hosts.is_empty() || policy.is_some() {
                         bail!("--hosts and --policy are for node tokens (--node)");
                     }
-                    fg_auth::Grant::Project { project }
+                    fg_auth::Grant::Org { org }
                 }
-                (project, true) => {
+                (org, true) => {
                     if hosts.is_empty() {
                         bail!("a node token needs --hosts H (its host labels)");
                     }
                     fg_auth::Grant::Node {
-                        project,
+                        org,
                         hosts,
                         policy: policy.map(|p| fg_auth::Policy::load(&p)).transpose()?,
                     }
                 }
                 (None, false) => {
-                    bail!("fg token create needs --project P, --node --hosts H or --owner")
+                    bail!("fg token create needs --org O, --node --hosts H or --owner")
                 }
             };
             println!(
@@ -803,8 +832,8 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             );
         }
         Command::Store {
-            action: StoreAction::Set { project, role },
-        } => fg_auth::Registry::at(&state_dir()).set_store_role(&project, &role)?,
+            action: StoreAction::Set { org, role },
+        } => fg_auth::Registry::at(&state_dir()).set_store_role(&org, &role)?,
         Command::Update { version } => {
             let cluster = std::env::var("FG_CLUSTER")
                 .context("set FG_CLUSTER to the coordinator, fg://host:port")?;

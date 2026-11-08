@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use fg_auth::{Access, Grant};
+use fg_auth::{Access, Grant, org_of, project_name};
 use fg_catalog::now_micros;
 use fg_core::{Error, Result};
 use fg_system::{LeaseRow, NodeRow, ProjectRow, Scope};
@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{NodeEntry, Server, arg_str, parse};
+use crate::ProjectHost;
+use std::sync::Arc;
 
 /// A project as `projects.json` keeps it. `store` is unset until the coordinator opens the
 /// project (a client connects before its first call opens it).
@@ -50,29 +52,65 @@ fn node_row(n: &NodeEntry) -> NodeRow {
     }
 }
 
-/// Whether a node runtime serves every project (an operator node, or a cluster without
-/// tokens): only such a node gets every project's fleet rows.
-pub(super) fn serves_every_project(node: &Access) -> bool {
+/// Whether a node runtime serves every organization (an operator node, or a cluster
+/// without tokens): only such a node gets every organization's fleet rows.
+pub(super) fn serves_every_org(node: &Access) -> bool {
     matches!(
         node,
         Access::Local
             | Access::Token {
-                grant: Grant::Node { project: None, .. },
+                grant: Grant::Node { org: None, .. },
                 ..
             }
     )
 }
 
-/// Whose rows a node runtime may ask for: every project's only for a client that sees the
-/// cluster, through a node that serves every project.
+/// Whose rows a node runtime may ask for: every organization's only for a client that sees
+/// the cluster, through a node that serves every organization.
 fn scope_for(node: &Access, asked: Scope) -> Scope {
-    match (asked, serves_every_project(node)) {
+    match (asked, serves_every_org(node)) {
         (Scope::Cluster, true) => Scope::Cluster,
-        _ => Scope::Project,
+        _ => Scope::Org,
     }
 }
 
 impl Server {
+    /// Project `project` (`org.project`), for SQL of organization `reader` to read its
+    /// `table`: one a client opened before (SQL never creates a project), and in another
+    /// organization, one that shares `table` with `reader` or with every one.
+    pub(super) async fn readable(
+        &self,
+        project: &str,
+        table: &str,
+        reader: &str,
+    ) -> Result<Arc<ProjectHost>> {
+        let opened = self
+            .known
+            .lock()
+            .unwrap()
+            .get(project)
+            .is_some_and(|k| k.store.is_some());
+        let own = org_of(project) == reader;
+        if !opened {
+            return Err(match own {
+                true => Error::NotFound(format!(
+                    "no project {:?} in organization {reader:?}",
+                    project_name(project)
+                )),
+                false => not_shared(project, table, reader),
+            });
+        }
+        let host = self.project(project).await?;
+        if !own {
+            let shares = host.catalog.shares().await?;
+            let to = shares.get(table).map(Vec::as_slice).unwrap_or_default();
+            if !to.iter().any(|o| o == reader || o == "public") {
+                return Err(not_shared(project, table, reader));
+            }
+        }
+        Ok(host)
+    }
+
     /// Change the record of `project` and write `projects.json` (atomic rename).
     pub(super) fn record_project(&self, project: &str, change: impl FnOnce(&mut Known)) {
         let mut known = self.known.lock().unwrap();
@@ -118,10 +156,11 @@ impl Server {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(name, _)| scope == Scope::Cluster || *name == project)
+            .filter(|(name, _)| scope == Scope::Cluster || org_of(name) == org_of(project))
             .filter_map(|(name, k)| {
                 Some(ProjectRow {
-                    name: name.clone(),
+                    org: org_of(name).to_string(),
+                    name: project_name(name).to_string(),
                     store: k.store.clone()?,
                     created: k.created,
                     opened: k.opened,
@@ -133,7 +172,7 @@ impl Server {
     /// The node runtimes serving `project` (all of them for `Scope::Cluster`), each with the
     /// leases it holds of the projects in scope.
     fn nodes_of(&self, project: &str, scope: Scope) -> Vec<NodeRow> {
-        let visible = |p: &str| scope == Scope::Cluster || p == project;
+        let visible = |p: &str| scope == Scope::Cluster || org_of(p) == org_of(project);
         let mut rows: Vec<NodeRow> = self
             .nodes
             .lock()
@@ -159,7 +198,8 @@ impl Server {
                 continue;
             }
             let lease = |generation, lo, hi| LeaseRow {
-                project: j.project.clone(),
+                org: org_of(&j.project).to_string(),
+                project: project_name(&j.project).to_string(),
                 job: id.clone(),
                 generation: Some(generation),
                 lo,
@@ -195,23 +235,30 @@ impl Server {
     }
 }
 
+/// The same answer whether or not the project or table exists.
+fn not_shared(project: &str, table: &str, reader: &str) -> Error {
+    Error::PermissionDenied(format!(
+        "{project}.{table} is not shared with organization {reader:?} (fg share)"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn only_an_operator_node_asks_for_every_project() {
-        let node = |project: Option<&str>| Access::Token {
+    fn only_an_operator_node_asks_for_every_organization() {
+        let node = |org: Option<&str>| Access::Token {
             id: "t".into(),
             grant: Grant::Node {
-                project: project.map(str::to_string),
+                org: org.map(str::to_string),
                 hosts: vec![],
                 policy: None,
             },
         };
         assert_eq!(scope_for(&node(None), Scope::Cluster), Scope::Cluster);
-        assert_eq!(scope_for(&node(Some("p")), Scope::Cluster), Scope::Project);
-        assert_eq!(scope_for(&node(None), Scope::Project), Scope::Project);
+        assert_eq!(scope_for(&node(Some("p")), Scope::Cluster), Scope::Org);
+        assert_eq!(scope_for(&node(None), Scope::Org), Scope::Org);
         assert_eq!(scope_for(&Access::Local, Scope::Cluster), Scope::Cluster);
     }
 }

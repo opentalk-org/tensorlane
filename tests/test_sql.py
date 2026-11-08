@@ -146,7 +146,7 @@ SYSTEM_COLUMNS = {
     "logs": "job op worker process time stream line",
     "workers": "name process host env cpu gpu memory ops transport started alive status reason",
     "recipes": "table_name column op_key job defined current",
-    "tables": "name kind doc op columns rows bytes defined_in_job defined",
+    "tables": "name kind doc op columns rows bytes defined_in_job defined project org shared",
 }
 
 

@@ -36,6 +36,8 @@ struct Running {
 pub struct Coordinator {
     catalog: Catalog,
     tables: Arc<Tables>,
+    /// The project's SQL, which reaches the other projects of its organization.
+    sql: Arc<fg_sql::SqlEngine>,
     running: Mutex<HashMap<String, Arc<Running>>>,
 }
 
@@ -131,10 +133,11 @@ impl Coordinator {
         Ok(())
     }
 
-    pub fn new(catalog: Catalog, tables: Arc<Tables>) -> Coordinator {
+    pub fn new(catalog: Catalog, tables: Arc<Tables>, sql: Arc<fg_sql::SqlEngine>) -> Coordinator {
         Coordinator {
             catalog,
             tables,
+            sql,
             running: Mutex::default(),
         }
     }
@@ -672,7 +675,14 @@ impl Coordinator {
 
     /// Tag the latest version of `table` with `job_id` (`FOR VERSION AS OF '<job>'`: the
     /// version the job started reading); that version, 0 for no table.
+    /// The version a job reads of `table`, tagged with the job; a table of another project
+    /// (`project.table`, `org.project.table`) is read at its latest version, untagged: its
+    /// project keeps it.
     async fn tag_latest(&self, table: &str, job_id: &str) -> Result<u64> {
+        if let Some((project, local)) = fg_sql::project_table(table) {
+            let other = self.sql.sibling(project, local).await?;
+            return Ok(other.tables().latest_version(local).await?.unwrap_or(0));
+        }
         let version = self.tables.latest_version(table).await?.unwrap_or(0);
         if version > 0 {
             self.tables.tag(table, job_id, version).await?;

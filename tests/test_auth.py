@@ -115,7 +115,7 @@ def test_fleet_tables_show_every_project_and_node_of_a_cluster_without_tokens(cl
         got = {r["name"]: r for r in rows(p, "SELECT name, store, created, opened FROM fg.projects")}
         assert set(got) == {"aa", "bb"}
         assert got["bb"]["store"].endswith("/bb") and got["bb"]["created"] and got["bb"]["opened"]
-        assert {r["_id"] for r in rows(p, "SELECT _id FROM fg.projects")} == {"aa", "bb"}
+        assert {r["_id"] for r in rows(p, "SELECT _id FROM fg.projects")} == {"local.aa", "local.bb"}
     with gated_job(a, m, tmp_path / "gate") as job:
         assert wait_for(lambda: leased(b, job), what="a lease of the job") == {"h1"}
         [node] = rows(b, "SELECT id, host, labels, cpu, memory, budget, alive, leases FROM fg.nodes")
@@ -126,38 +126,47 @@ def test_fleet_tables_show_every_project_and_node_of_a_cluster_without_tokens(cl
     wait_for(lambda: not leased(b, job), what="a finished job holding no lease")
 
 
-def test_fleet_tables_show_a_project_token_its_project_and_the_nodes_serving_it(
-    cluster, monkeypatch, tmp_path
-):
-    cluster.node("shared", [], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
-    cluster.node("qonly", [], FG_TOKEN=token(cluster, "--node", "--project", "qq", "--hosts", "q"))
+def test_fleet_tables_show_an_org_token_its_org_and_the_nodes_serving_it(cluster, monkeypatch, tmp_path):
+    # An operator node runs process workers only within a policy; this one accepts no op.
+    none = write(tmp_path / "none.json", json.dumps({"ops": {}}))
+    cluster.node(
+        "shared",
+        [],
+        ["--policy", str(none)],
+        FG_TOKEN=token(cluster, "--node", "--hosts", "cpu", "--policy", str(none)),
+    )
+    cluster.node("qonly", [], FG_TOKEN=token(cluster, "--node", "--org", "qq", "--hosts", "q"))
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
-    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
-    q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--org", "pp"))
+    q = client(cluster, monkeypatch, "qq", token(cluster, "--org", "qq"))
     owner_tok = token(cluster, "--owner")
     p.table("nums", [{"id": "a", "x": 1}])
     with gated_job(q, m, tmp_path / "gate") as job:
         assert wait_for(lambda: leased(q, job), what="a lease of the job") <= {"shared", "qonly"}
-        assert {r["name"] for r in rows(p, "SELECT name FROM fg.projects")} == {"pp"}
+        assert rows(p, "SELECT name, org FROM fg.projects") == [{"name": "pp", "org": "pp"}]
         assert {r["name"] for r in rows(q, "SELECT name FROM fg.projects")} == {"qq"}
         assert {r["host"] for r in rows(p, "SELECT host FROM fg.nodes")} == {"shared"}
         assert {r["host"] for r in rows(q, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
         assert not leased(p, job), "pp sees no lease of qq's job"
         assert not rows(p, "SELECT job FROM fg.edges WHERE job = ?", [job.id])
-        # Each open of qq, which two nodes serve, takes a data connection to one of them.
+        # The owner names the organization; each open of qq, which two nodes serve, takes a
+        # data connection to one of them.
+        with pytest.raises(Exception, match='"<org>.qq"'):
+            client(cluster, monkeypatch, "qq", owner_tok)
         for _ in range(4):
-            owner = client(cluster, monkeypatch, "qq", owner_tok)
+            owner = client(cluster, monkeypatch, "qq.qq", owner_tok)
             assert {r["name"] for r in rows(owner, "SELECT name FROM fg.projects")} == {"pp", "qq"}
             assert {r["host"] for r in rows(owner, "SELECT host FROM fg.nodes")} == {"shared", "qonly"}
             assert leased(owner, job) and leased(owner, job) <= {"shared", "qonly"}, "it sees qq's leases"
     with pytest.raises(Exception, match="--owner takes no other option"):
-        token(cluster, "--owner", "--project", "pp")
+        token(cluster, "--owner", "--org", "pp")
 
 
-def test_project_tokens_keep_projects_apart(cluster, monkeypatch, tmp_path):
-    node_tok = token(cluster, "--node", "--hosts", "cpu")
+def test_org_tokens_keep_organizations_apart(cluster, monkeypatch, tmp_path):
+    node_tok = token(cluster, "--node", "--org", "pp", "--hosts", "cpu")
     cluster.node("h1", ["ignored"], FG_TOKEN=node_tok)
-    tp, tq = token(cluster, "--project", "pp"), token(cluster, "--project", "qq")
+    cluster.node("h2", [], FG_TOKEN=token(cluster, "--node", "--org", "qq", "--hosts", "cpu"))
+    tp, tq = token(cluster, "--org", "pp"), token(cluster, "--org", "qq")
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
     blob = fg.op(m.blob)
 
@@ -169,16 +178,23 @@ def test_project_tokens_keep_projects_apart(cluster, monkeypatch, tmp_path):
     h = rows(p, "SELECT f FROM files")[0]["f"]
     assert pathlib.Path(p.get(h)).read_text() == "payload 1"
 
-    # Q's token: P's project, tables, jobs and blobs are out of reach.
+    # Q's token: P's organization, its projects, tables, jobs and blobs are out of reach.
+    # A project named "pp" under Q's token is Q's own.
     q = client(cluster, monkeypatch, "qq", tq)
     with pytest.raises(fg.PermissionDenied):
-        client(cluster, monkeypatch, "pp", tq).sql("SELECT 1 AS one").to_pylist()
+        client(cluster, monkeypatch, "pp.pp", tq).sql("SELECT 1 AS one").to_pylist()
+    with pytest.raises(Exception, match="files"):
+        client(cluster, monkeypatch, "pp", tq).sql("SELECT * FROM files").to_pylist()
     with pytest.raises(Exception, match="files"):
         q.sql("SELECT * FROM files").to_pylist()
     qt = q.table("nums", [{"id": "b", "x": 2}])
     qt["w"] = fg.op(m.where)(qt.x)
     qjob = q.run(qt.w).wait(120)
     assert {r["id"] for r in rows(q, "SELECT id FROM fg.jobs")} == {qjob.id}
+    assert {(r["org"], r["name"]) for r in rows(q, "SELECT org, name FROM fg.projects")} == {
+        ("qq", "qq"),
+        ("qq", "pp"),
+    }, "every project of its organization, none of another's"
     with pytest.raises(fg.PermissionDenied) as foreign:
         q.get(h)
     with pytest.raises(fg.PermissionDenied) as nowhere:
@@ -196,14 +212,12 @@ def test_project_tokens_keep_projects_apart(cluster, monkeypatch, tmp_path):
 
 
 def test_a_node_token_serves_one_project_with_its_labels(cluster, monkeypatch, tmp_path):
-    n = cluster.node(
-        "box", ["from-env"], FG_TOKEN=token(cluster, "--node", "--project", "pp", "--hosts", "gpu")
-    )
+    n = cluster.node("box", ["from-env"], FG_TOKEN=token(cluster, "--node", "--org", "pp", "--hosts", "gpu"))
     assert n.line("fg node ").endswith("labels gpu")
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
     where = fg.op(m.where)
 
-    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--org", "pp"))
     t = p.table("nums", [{"id": "a", "x": 1}])
     t["w"] = where(t.x)
     p.worker("g", ops=[where], hosts="gpu")
@@ -211,15 +225,15 @@ def test_a_node_token_serves_one_project_with_its_labels(cluster, monkeypatch, t
     assert rows(p, "SELECT w FROM nums")[0]["w"].startswith("box:")
 
     # Uploads run on a node runtime too, and none serves project qq.
-    q = client(cluster, monkeypatch, "qq", token(cluster, "--project", "qq"))
+    q = client(cluster, monkeypatch, "qq", token(cluster, "--org", "qq"))
     with pytest.raises(Exception, match="no node runtime serving project"):
         q.table("nums", [{"id": "a", "x": 1}])
 
 
-def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkeypatch, tmp_path):
-    cluster.node("shared", ["cpu"], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
+def test_a_node_runs_each_project_of_its_organization_in_its_own_processes(cluster, monkeypatch, tmp_path):
+    cluster.node("shared", ["cpu"], FG_TOKEN=token(cluster, "--node", "--org", "aa", "--hosts", "cpu"))
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
-    tp, tq = token(cluster, "--project", "pp"), token(cluster, "--project", "qq")
+    tp = tq = token(cluster, "--org", "aa")
 
     # P's secret, set over stdin under P's token.
     env = {
@@ -246,7 +260,7 @@ def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkey
     )
     assert not out["pp_workers"] & out["qq_workers"]
     caches = {d.name for d in (cluster.tmp).glob("node-shared-*/cache/*")}
-    assert {"pp", "qq"} <= caches, caches
+    assert {"aa.pp", "aa.qq"} <= caches, caches
     # Q cannot resolve P's secret.
     q = client(cluster, monkeypatch, "qq", tq)
     assert out["qq"][0]["s"] is None
@@ -254,7 +268,7 @@ def test_an_operator_node_runs_each_project_in_its_own_processes(cluster, monkey
 
 
 def test_node_certificates_are_bound_to_their_token(cluster, monkeypatch, tmp_path):
-    ta, tb = token(cluster, "--node", "--hosts", "a"), token(cluster, "--node", "--hosts", "b")
+    ta, tb = (token(cluster, "--node", "--org", "x", "--hosts", h) for h in "ab")
     a = cluster.node("a", [], FG_TOKEN=ta)
     peers = a.line("fg node ").split("peers to ")[1].split(",")[0]
     a.kill()
@@ -299,7 +313,7 @@ def raw_hello(addr: str, ca: str, role: str, tok: str | None) -> tuple[bytes, li
 
 
 def test_a_data_port_answers_an_unauthenticated_peer_with_an_error_alone(cluster):
-    node_tok = token(cluster, "--node", "--project", "pp", "--hosts", "cpu")
+    node_tok = token(cluster, "--node", "--org", "pp", "--hosts", "cpu")
     node = cluster.node("h1", [], FG_TOKEN=node_tok)
     data_port = node.line("fg node ").split("peers to ")[1].split(",")[0]
     # No client certificate, and no ticket, a forged one, or another credential as the ticket.
@@ -329,12 +343,12 @@ STAMP = """
 
 
 def test_a_worker_started_by_hand_connects_over_tcp_with_a_node_token(cluster, monkeypatch, tmp_path):
-    node_tok = token(cluster, "--node", "--project", "pp", "--hosts", "cpu")
+    node_tok = token(cluster, "--node", "--org", "pp", "--hosts", "cpu")
     node = cluster.node("h1", [], FG_TOKEN=node_tok)
     data_port = node.line("fg node ").split("peers to ")[1].split(",")[0]
     m = fresh_module(monkeypatch, write(tmp_path / "lib" / "stampops.py", STAMP).parent, "stampops")
     stamp = fg.op(m.stamp)
-    p = client(cluster, monkeypatch, "pp", token(cluster, "--project", "pp"))
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--org", "pp"))
     p.worker("w", ops=[stamp])
     env = {
         "FG_PROJECT": "pp",
@@ -345,7 +359,7 @@ def test_a_worker_started_by_hand_connects_over_tcp_with_a_node_token(cluster, m
     argv = [str(FG), "worker", "w", "--connect", data_port]
 
     # A project token is no worker's credential: the coordinator issues no certificate.
-    refused = cluster._start(argv, {**env, "FG_TOKEN": token(cluster, "--project", "pp")})
+    refused = cluster._start(argv, {**env, "FG_TOKEN": token(cluster, "--org", "pp")})
     wait_for(lambda: refused.p.poll() is not None, 60, "the worker with a project token to exit")
     assert refused.p.returncode != 0 and any("cannot connect as a worker" in ln for ln in refused.lines)
 
@@ -561,9 +575,15 @@ def test_hosted_training_for_a_client(cluster, monkeypatch, tmp_path):
             "PYTHONPATH": str(tmp_path / "hostlib"),
         },
     ).line("fg node ")
-    cluster.node("owner-cpu", ["cpu"], FG_TOKEN=token(cluster, "--node", "--hosts", "cpu"))
+    none = write(tmp_path / "none.json", json.dumps({"ops": {}}))
+    cluster.node(
+        "owner-cpu",
+        ["cpu"],
+        ["--policy", str(none)],
+        FG_TOKEN=token(cluster, "--node", "--hosts", "cpu", "--policy", str(none)),
+    )
 
-    p = client(cluster, monkeypatch, "client-a", token(cluster, "--project", "client-a"))
+    p = client(cluster, monkeypatch, "client-a", token(cluster, "--org", "client-a"))
     train_tts = fg.op(lib.train_tts, name="train_tts", stream=["examples"])
     data = p.table("tts_train", [{"id": str(i), "text": f"t{i}"} for i in range(20)])
     run = train_tts(data, steps=5)
@@ -600,7 +620,7 @@ def s3(monkeypatch):
     server.stop()
 
 
-def test_a_client_owned_store_holds_the_project(tmp_path, monkeypatch, s3):
+def test_a_client_owned_store_holds_the_projects_of_its_organization(tmp_path, monkeypatch, s3):
     import boto3
 
     owner = {
@@ -617,13 +637,14 @@ def test_a_client_owned_store_holds_the_project(tmp_path, monkeypatch, s3):
         node_env = {k: "" for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")}
         cluster.node("n", ["cpu"], **node_env)
         subprocess.run(
-            [str(FG), "store", "set", "pp", "--role", "arn:aws:iam::123456789012:role/fieldgraph"],
+            [str(FG), "store", "set", "local", "--role", "arn:aws:iam::123456789012:role/fieldgraph"],
             env=cluster.base,
             check=True,
         )
         m = fresh_module(monkeypatch, write(tmp_path / "lib" / "authops.py", OPS).parent, "authops")
         out = {}
-        for name, store in (("pp", "s3://client-bucket/pp"), ("qq", None)):
+        # The first client names the bucket; every project of the organization is in it.
+        for name, store in (("pp", "s3://client-bucket/c"), ("qq", None)):
             p = client(cluster, monkeypatch, name, None, **({"store": store} if store else {}))
             t = p.table("nums", [{"id": str(i), "x": i} for i in range(10)])
             t["f"] = fg.op(m.secret_of)(t.x, value="v")
@@ -638,28 +659,134 @@ def test_a_client_owned_store_holds_the_project(tmp_path, monkeypatch, s3):
                 aws_access_key_id="x",
                 aws_secret_access_key="x",
                 region_name="us-east-1",
-            ).list_objects_v2(Bucket="client-bucket", Prefix="pp/")["Contents"]
+            ).list_objects_v2(Bucket="client-bucket", Prefix="c/")["Contents"]
         ]
-        assert any(k.startswith("pp/tables/nums.lance/") for k in keys)
-        assert "pp/_fieldgraph.json" in keys
+        for name in ("pp", "qq"):
+            assert any(k.startswith(f"c/{name}/tables/nums.lance/") for k in keys), keys
+            assert f"c/{name}/_fieldgraph.json" in keys
         # The coordinator keeps the bucket's catalog in its own catalog (`FG_CATALOG`) or
         # its state directory, not in a cache that outlives the cluster.
         url = cluster.base.get("FG_CATALOG")
-        state = cluster.tmp / "state" / "projects" / "pp" / "pp.sqlite"
-        assert sorted(cluster.tmp.rglob("pp.sqlite")) == ([] if url else [state])
+        state = cluster.tmp / "state" / "projects" / "local.pp" / "local.pp.sqlite"
+        assert sorted(cluster.tmp.rglob("local.pp.sqlite")) == ([] if url else [state])
         if url:
             store = subprocess.run(
-                ["psql", url, "-At", "-c", "SELECT store FROM projects WHERE name = 'pp'"],
+                ["psql", url, "-At", "-c", "SELECT store FROM projects WHERE name = 'local.pp'"],
                 capture_output=True,
                 text=True,
                 check=True,
             ).stdout.split()
-            assert store == ["s3://client-bucket/pp"]
-        # Naming a different bucket for the project later is refused.
+            assert store == ["s3://client-bucket/c/pp"]
+        # Naming a different bucket for the organization later is refused.
         with pytest.raises(fg.PermissionDenied):
-            client(cluster, monkeypatch, "pp", None, store="s3://elsewhere/pp")
-        # A project with no `fg store set` cannot point the cluster at a bucket.
-        with pytest.raises(fg.PermissionDenied):
-            client(cluster, monkeypatch, "rr", None, store="s3://client-bucket/rr")
+            client(cluster, monkeypatch, "rr", None, store="s3://elsewhere/c")
     finally:
         cluster.close()
+
+
+ENVIRON = """
+    import os
+
+    def environ(x: int) -> str:
+        return ",".join(sorted(k for k in os.environ if k.startswith(("AWS_", "AZURE_", "GOOGLE_", "PLAIN_"))))
+"""
+
+
+def test_an_organization_s_workers_get_none_of_the_node_s_cloud_credentials(cluster, monkeypatch, tmp_path):
+    keys = {
+        "AWS_ACCESS_KEY_ID": "node-key",
+        "AWS_SECRET_ACCESS_KEY": "node-secret",
+        "AWS_SESSION_TOKEN": "node-session",
+        "AZURE_STORAGE_ACCOUNT_KEY": "node-azure",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/node/gcp.json",
+        "PLAIN_SETTING": "kept",
+    }
+    cluster.node("h1", ["cpu"], FG_TOKEN=token(cluster, "--node", "--org", "aa", "--hosts", "cpu"), **keys)
+    m = fresh_module(monkeypatch, write(tmp_path / "lib" / "envops.py", ENVIRON).parent, "envops")
+    p = client(cluster, monkeypatch, "pp", token(cluster, "--org", "aa"))
+    t = p.table("nums", [{"id": "a", "x": 1}])
+    t["e"] = fg.op(m.environ)(t.x)
+    assert p.run(t.e).wait(120).status == "succeeded"
+    assert rows(p, "SELECT e FROM nums") == [{"e": "PLAIN_SETTING"}]
+
+
+def test_an_operator_node_runs_no_process_workers_without_a_policy(cluster):
+    argv = [str(FG), "node", "--connect", cluster.address, "--memory", "1TB"]
+    env = {"FG_HOST_ID": "op", "FG_NODE_DIR": str(cluster.tmp / "node-op")}
+    refused = cluster._start(argv, {**env, "FG_TOKEN": token(cluster, "--node", "--hosts", "cpu")})
+    wait_for(lambda: refused.p.poll() is not None, 60, "the operator node to exit")
+    assert refused.p.returncode != 0
+    assert any("--runtime docker or k3s, or with --policy" in ln for ln in refused.lines), refused.lines
+
+
+def test_sql_reads_tables_of_the_other_projects_of_its_organization(cluster, monkeypatch, tmp_path):
+    cluster.node("a", ["cpu"], FG_TOKEN=token(cluster, "--node", "--org", "aa", "--hosts", "cpu"))
+    cluster.node("b", ["cpu"], FG_TOKEN=token(cluster, "--node", "--org", "bb", "--hosts", "cpu"))
+    ta = token(cluster, "--org", "aa")
+    raw = client(cluster, monkeypatch, "raw", ta)
+    clips = raw.table("clips", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    speech = client(cluster, monkeypatch, "speech", ta)
+    assert rows(speech, "SELECT _id, x FROM raw.clips ORDER BY x") == [
+        {"_id": "a", "x": 1},
+        {"_id": "b", "x": 2},
+    ]
+    # A view reads it at the version its job started with, which fg.jobs records.
+    big = speech.view("big", "SELECT _id, x FROM raw.clips WHERE x > 1")
+    job = speech.run(big).wait(120)
+    assert job.status == "succeeded", job._error
+    assert rows(speech, "SELECT _id, x FROM big") == [{"_id": "b", "x": 2}]
+    [inputs] = [r["inputs"] for r in rows(speech, "SELECT inputs FROM fg.jobs WHERE id = ?", [job.id])]
+    assert [(i["table"], i["version"] > 0) for i in inputs] == [("raw.clips", True)], inputs
+    clips.append([{"id": "c", "x": 3}])
+    assert rows(speech, "SELECT count(*) AS n FROM raw.clips") == [{"n": 3}]
+    assert rows(speech, "SELECT _id FROM big") == [{"_id": "b"}], "the view keeps what its job read"
+    with pytest.raises(Exception, match='no project "nothere" in organization "aa"'):
+        rows(speech, "SELECT * FROM nothere.clips")
+    # Another organization's `raw` is its own project, which nobody opened.
+    other = client(cluster, monkeypatch, "speech", token(cluster, "--org", "bb"))
+    with pytest.raises(Exception, match='no project "raw" in organization "bb"'):
+        rows(other, "SELECT * FROM raw.clips")
+
+
+def test_fg_share_lets_another_organization_read_one_table(cluster, monkeypatch, tmp_path):
+    # Reading across organizations takes a node runtime that serves both: an operator node,
+    # whose process workers need a policy (this one accepts no op; SQL needs none).
+    none = write(tmp_path / "none.json", json.dumps({"ops": {}}))
+    op_tok = token(cluster, "--node", "--hosts", "cpu", "--policy", str(none))
+    cluster.node("op", [], ["--policy", str(none)], FG_TOKEN=op_tok)
+    ta, tb = token(cluster, "--org", "acme"), token(cluster, "--org", "lab")
+
+    def share(*args, tok=ta):
+        env = {**cluster.base, "FG_CLUSTER": cluster.address, "FG_CA": cluster.ca, "FG_TOKEN": tok}
+        return subprocess.run([str(FG), "share", *args], env=env, capture_output=True, text=True)
+
+    speech = client(cluster, monkeypatch, "speech", ta)
+    tables = speech.table("clips", [{"id": "a", "x": 1}]), speech.table("private", [{"id": "p", "x": 9}])
+    assert speech.run(*tables).wait(120).status == "succeeded"
+    reader = client(cluster, monkeypatch, "work", tb)
+    with pytest.raises(Exception, match="not shared with organization"):
+        rows(reader, "SELECT * FROM acme.speech.clips")
+    with pytest.raises(Exception, match="not shared with organization"):
+        rows(reader, "SELECT * FROM acme.nothere.clips")
+
+    assert share("speech.clips", "--to", "lab").returncode == 0
+    assert rows(reader, "SELECT _id, x FROM acme.speech.clips") == [{"_id": "a", "x": 1}]
+    with pytest.raises(Exception, match="not shared with organization"):
+        rows(reader, "SELECT * FROM acme.speech.private")
+    assert rows(speech, "SELECT name, project, org, shared FROM fg.tables ORDER BY name") == [
+        {"name": "clips", "project": "speech", "org": "acme", "shared": ["lab"]},
+        {"name": "private", "project": "speech", "org": "acme", "shared": []},
+    ]
+    # A fork: a view of the reader's project, at the version its job read.
+    fork = reader.view("clips", "SELECT _id, x FROM acme.speech.clips")
+    job = reader.run(fork).wait(120)
+    assert job.status == "succeeded", job._error
+    assert rows(reader, "SELECT _id, x FROM clips") == [{"_id": "a", "x": 1}]
+
+    # The reader cannot share the owner's table: its `speech` is its own project.
+    refused = share("speech.clips", "--to", "public", tok=tb)
+    assert refused.returncode != 0 and "no table" in refused.stderr, refused.stderr
+    assert share("speech.clips", "--to", "lab", "--revoke").returncode == 0
+    with pytest.raises(Exception, match="not shared with organization"):
+        rows(reader, "SELECT * FROM acme.speech.clips")
+    assert rows(reader, "SELECT _id, x FROM clips") == [{"_id": "a", "x": 1}], "the fork keeps its rows"

@@ -39,3 +39,24 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
 - `fg diagram` draws the current tables, views and ops as boxes; `fg diagram --json`
   prints the same as JSON.
+
+On a cluster, SQL also reads the other projects of your organization as `project.table`,
+and a table another organization shared with yours as `org.project.table`. Both are
+read-only:
+
+```text
+SELECT _id, x FROM raw.clips
+SELECT _id, x FROM acme.speech.clips
+```
+
+- To keep a copy, make a view of it in your project:
+  `p.view("clips", "SELECT _id, x FROM acme.speech.clips")`. Its job records the version
+  it read in `fg.jobs.inputs`.
+- `fg.tables` shows each table's `project`, `org` and `shared` (the organizations it is
+  shared with; `public` is every one).
+- `fg share speech.clips --to lab` (with `FG_CLUSTER`, `FG_CA` and your organization's
+  `FG_TOKEN`) lets organization `lab` read `clips` of your project `speech`; `--revoke`
+  takes it back.
+- `is not shared with organization` means no share, or no such project or table: the
+  answer is the same for all three.
+- Test mode holds one project: `project.table` fails there.

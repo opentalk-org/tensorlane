@@ -9,6 +9,7 @@ doctest = false
 
 [dependencies]
 futures.workspace = true
+fg-auth.workspace = true
 fg-core.workspace = true
 fg-catalog.workspace = true
 fg-graph.workspace = true

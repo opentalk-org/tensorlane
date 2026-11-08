@@ -61,7 +61,8 @@ def run(p: fg.Project, check, tmp: pathlib.Path, mode: LocalCluster) -> None:
         got,
     )
 
-    # fg store set: a project whose tables live in the client's bucket (S3 here is moto).
+    # fg store set: the organization's own bucket holds the tables of each of its projects
+    # (S3 here is moto).
     logging.getLogger("werkzeug").setLevel(logging.ERROR)  # one line per S3 request otherwise
     s3 = ThreadedMotoServer(port=0)
     s3.start()
@@ -75,7 +76,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, mode: LocalCluster) -> None:
         bucket.create_bucket(Bucket="client-bucket")
         hosted = LocalCluster(tmp / "hosted", **owner)
         try:
-            hosted.node("cpu", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
+            hosted.node("cpu", org="client", AWS_ACCESS_KEY_ID="", AWS_SECRET_ACCESS_KEY="")
             role = "arn:aws:iam::123456789012:role/fieldgraph"
             subprocess.run([FG, "store", "set", "client", "--role", role], env=hosted.base, check=True)
             os.environ["FG_TOKEN"] = hosted.token("client")

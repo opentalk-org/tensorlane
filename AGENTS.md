@@ -21,8 +21,12 @@ stop, `stop()` and `with`). A local cluster (`fg server`, `fg node`, `fg worker`
 over shared memory, Unix sockets and TCP with TLS, uv envs, placement by host labels,
 restarts and re-leases, cluster updates through `fg update` (`docs/features/workers.md`); continuous jobs survive node runtime
 and coordinator restarts, and DDP groups restart whole. Shared clusters have tokens, mutual
-TLS for nodes, the project boundary, host policies and client-owned stores
-(`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
+TLS for nodes, the organization boundary (organization tokens; projects group tables, ops and
+jobs inside one organization), SQL over the other projects of the organization
+(`project.table`), read-only shares of single tables to other organizations (`fg share`,
+`org.project.table`, read on an operator node), worker environments without the node's
+cloud credentials, operator nodes that run process workers only under a host policy, host
+policies and client-owned stores per organization (`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
 leases across node runtimes, commits through per-machine commit logs that the coordinator
 fences by lease generation, and an empty catalog is rebuilt from those logs
 (`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
@@ -61,10 +65,10 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7)
 - `features/transport/` - FGP transports: direct call, shared-memory Arrow arena, Unix socket, TCP with TLS (§6); QUIC is not implemented
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
-- `features/auth/` - Tokens, the project boundary (`PermissionDenied`), host policies, `fg store set` (§6)
+- `features/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
 - `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
-- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `secret`, `update`. It composes features; it holds no feature logic
+- `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `share`, `secret`, `update`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI
 - `python/` - The `fieldgraph` Python package (built with maturin from `apps/py`)
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)

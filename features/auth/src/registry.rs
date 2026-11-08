@@ -7,22 +7,57 @@ use serde::{Deserialize, Serialize};
 
 use crate::Policy;
 
-/// What a token allows.
+/// The organization of clusters without tokens and of test mode.
+pub const LOCAL_ORG: &str = "local";
+
+/// What a token allows. The organization is the boundary: its projects group tables, ops
+/// and jobs, and the coordinator names each one `org.project` from the connection on.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Grant {
-    /// Defines, runs and queries one project.
-    Project { project: String },
-    /// The cluster owner's client: any project, and every project and node in `fg.projects`
-    /// and `fg.nodes`.
+    /// Defines, runs and queries every project of one organization.
+    Org { org: String },
+    /// The cluster owner's client: any project of any organization (named `org.project`),
+    /// and every project and node in `fg.projects` and `fg.nodes`.
     Owner,
-    /// Joins as a node runtime with host labels `hosts`: for one project, or for every
-    /// project (`project: None`, an operator node), within `policy` if one is set.
+    /// Joins as a node runtime with host labels `hosts`: for one organization, or for every
+    /// one (`org: None`, an operator node), within `policy` if one is set.
     Node {
-        project: Option<String>,
+        org: Option<String>,
         hosts: Vec<String>,
         policy: Option<Policy>,
     },
+}
+
+/// The organization of a project key `org.project`.
+pub fn org_of(project: &str) -> &str {
+    project.split_once('.').map_or(project, |(o, _)| o)
+}
+
+/// The name of a project key `org.project` within its organization.
+pub fn project_name(project: &str) -> &str {
+    project.split_once('.').map_or(project, |(_, p)| p)
+}
+
+/// Names SQL reads as the system tables (`fg.jobs`), external tables
+/// (`iceberg.db.events`) or its own catalog, and `fg share --to public`: no organization or
+/// project takes them.
+const RESERVED: [&str; 6] = ["fg", "iceberg", "delta", "parquet", "datafusion", "public"];
+
+/// An organization or project name: letters, digits, `_` and `-`, and none of `RESERVED`.
+pub fn check_name(kind: &str, name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && !RESERVED.contains(&name.to_ascii_lowercase().as_str())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Definition(format!(
+            "{kind} name {name:?}: use letters, digits, `_` and `-`, and none of {RESERVED:?}"
+        )))
+    }
 }
 
 /// Who is on the other end of a connection.
@@ -37,22 +72,25 @@ pub enum Access {
 }
 
 impl Access {
-    /// Whether this peer may act for `project`.
+    /// The organization it acts for, which an unqualified project name is in: `None` for
+    /// the owner and operator nodes, which act for every one (and `local` without tokens).
+    pub fn org(&self) -> Option<&str> {
+        match self {
+            Access::Local => Some(LOCAL_ORG),
+            Access::Token { grant, .. } => match grant {
+                Grant::Org { org } => Some(org),
+                Grant::Node { org, .. } => org.as_deref(),
+                Grant::Owner => None,
+            },
+        }
+    }
+
+    /// Whether this peer may act for the project `org.project`. Without tokens, everything
+    /// is the cluster owner's.
     pub fn allows(&self, project: &str) -> bool {
         match self {
-            Access::Local
-            | Access::Token {
-                grant: Grant::Owner,
-                ..
-            } => true,
-            Access::Token {
-                grant: Grant::Project { project: p },
-                ..
-            } => p == project,
-            Access::Token {
-                grant: Grant::Node { project: p, .. },
-                ..
-            } => p.as_deref().is_none_or(|p| p == project),
+            Access::Local => true,
+            Access::Token { .. } => self.org().is_none_or(|o| o == org_of(project)),
         }
     }
 
@@ -61,9 +99,30 @@ impl Access {
             Ok(())
         } else {
             Err(Error::PermissionDenied(format!(
-                "these credentials do not grant access to project {project:?}"
+                "these credentials do not grant access to project {:?} of organization {:?}",
+                project_name(project),
+                org_of(project)
             )))
         }
+    }
+
+    /// The project key `org.project` of a project a client names: `org.project`, or
+    /// `project` in the organization of its token.
+    pub fn qualify(&self, name: &str) -> Result<String> {
+        let (org, project) = match (name.split_once('.'), self.org()) {
+            (Some((o, p)), _) => (o, p),
+            (None, Some(o)) => (o, name),
+            (None, None) => {
+                return Err(Error::Definition(format!(
+                    "these credentials serve every organization: name the project with its organization, \"<org>.{name}\""
+                )));
+            }
+        };
+        check_name("organization", org)?;
+        check_name("project", project)?;
+        let key = format!("{org}.{project}");
+        self.check(&key)?;
+        Ok(key)
     }
 
     /// Whether it may connect in `role` ("client", "node", or "worker": a hand-started
@@ -74,7 +133,7 @@ impl Access {
             (Access::Local, _)
                 | (
                     Access::Token {
-                        grant: Grant::Project { .. } | Grant::Owner,
+                        grant: Grant::Org { .. } | Grant::Owner,
                         ..
                     },
                     "client"
@@ -96,7 +155,7 @@ impl Access {
         }
     }
 
-    /// Whether it sees every project in `fg.projects` and `fg.nodes`, not only its own.
+    /// Whether it sees every organization in `fg.projects` and `fg.nodes`, not only its own.
     pub fn sees_cluster(&self) -> bool {
         matches!(
             self,
@@ -122,12 +181,13 @@ struct State {
     tokens: BTreeMap<String, TokenEntry>,
     /// BLAKE3 of a node certificate (DER) → the token it was issued to.
     certs: BTreeMap<String, String>,
-    /// Project → its client-owned store.
+    /// Organization → its client-owned store.
     stores: BTreeMap<String, ClientStore>,
 }
 
 /// A client-owned store (`fg store set`): the role that opens it, and the bucket, which the
-/// project's first client names (`fg.project(name, store=..., cluster=...)`).
+/// organization's first client names (`fg.project(name, store=..., cluster=...)`). Each
+/// project of the organization is `<uri>/<project>`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientStore {
     pub role: String,
@@ -261,15 +321,16 @@ impl Registry {
         Ok(self.read()?.certs.get(&cert_fingerprint(der)).cloned())
     }
 
-    /// Register the role that opens `project`'s client-owned store (`fg store set`).
-    pub fn set_store_role(&self, project: &str, role: &str) -> Result<()> {
+    /// Register the role that opens `org`'s client-owned store (`fg store set`).
+    pub fn set_store_role(&self, org: &str, role: &str) -> Result<()> {
         if role.is_empty() {
             return Err(Error::Definition("fg store set needs --role ARN".into()));
         }
+        check_name("organization", org)?;
         self.update(|s| {
-            let uri = s.stores.remove(project).and_then(|c| c.uri);
+            let uri = s.stores.remove(org).and_then(|c| c.uri);
             s.stores.insert(
-                project.to_string(),
+                org.to_string(),
                 ClientStore {
                     role: role.to_string(),
                     uri,
@@ -279,21 +340,21 @@ impl Registry {
         })
     }
 
-    pub fn client_store(&self, project: &str) -> Result<Option<ClientStore>> {
-        Ok(self.read()?.stores.get(project).cloned())
+    pub fn client_store(&self, org: &str) -> Result<Option<ClientStore>> {
+        Ok(self.read()?.stores.get(org).cloned())
     }
 
-    /// Record the bucket of `project`'s client-owned store; a project keeps its store.
-    pub fn set_store_uri(&self, project: &str, uri: &str) -> Result<()> {
+    /// Record the bucket of `org`'s client-owned store; an organization keeps its store.
+    pub fn set_store_uri(&self, org: &str, uri: &str) -> Result<()> {
         self.update(|s| {
-            let entry = s.stores.get_mut(project).ok_or_else(|| {
+            let entry = s.stores.get_mut(org).ok_or_else(|| {
                 Error::PermissionDenied(format!(
-                    "project {project:?} has no client-owned store: run `fg store set {project} --role ARN` on the coordinator"
+                    "organization {org:?} has no client-owned store: run `fg store set {org} --role ARN` on the coordinator"
                 ))
             })?;
             match &entry.uri {
                 Some(u) if u != uri => Err(Error::PermissionDenied(format!(
-                    "project {project:?} uses the store {u}, not {uri}"
+                    "organization {org:?} uses the store {u}, not {uri}"
                 ))),
                 _ => {
                     entry.uri = Some(uri.to_string());
@@ -308,19 +369,20 @@ impl Registry {
 mod tests {
     use super::*;
 
+    fn org(r: &Registry, name: &str) -> Access {
+        r.verify(&r.create_token(Grant::Org { org: name.into() }).unwrap())
+            .unwrap()
+    }
+
     #[test]
-    fn tokens_verify_and_scope() {
+    fn tokens_verify_and_scope_to_their_organization() {
         let dir = tempfile::tempdir().unwrap();
         let r = Registry::at(dir.path());
         assert!(r.is_open().unwrap());
-        let t = r
-            .create_token(Grant::Project {
-                project: "p".into(),
-            })
-            .unwrap();
+        let t = r.create_token(Grant::Org { org: "a".into() }).unwrap();
         assert!(!r.is_open().unwrap());
         let a = r.verify(&t).unwrap();
-        assert!(a.allows("p") && !a.allows("q"));
+        assert!(a.allows("a.p") && a.allows("a.q") && !a.allows("b.p"));
         a.check_role("client").unwrap();
         assert!(a.check_role("node").is_err());
         let forged = format!("{}x", &t[..t.len() - 1]);
@@ -334,51 +396,69 @@ mod tests {
     }
 
     #[test]
-    fn an_owner_token_is_a_client_of_every_project_that_sees_the_cluster() {
+    fn a_client_names_a_project_of_its_organization() {
         let dir = tempfile::tempdir().unwrap();
         let r = Registry::at(dir.path());
+        let a = org(&r, "a");
+        assert_eq!(a.qualify("speech").unwrap(), "a.speech");
+        assert_eq!(a.qualify("a.speech").unwrap(), "a.speech");
+        assert!(matches!(
+            a.qualify("b.speech"),
+            Err(Error::PermissionDenied(_))
+        ));
+        assert_eq!(Access::Local.qualify("speech").unwrap(), "local.speech");
+        assert_eq!(Access::Local.qualify("b.speech").unwrap(), "b.speech");
+        for bad in ["fg", "x/y", "", "a.b.c", "a.fg", "Delta", "iceberg.x"] {
+            assert!(a.qualify(bad).is_err(), "{bad}");
+        }
         let owner = r.verify(&r.create_token(Grant::Owner).unwrap()).unwrap();
-        assert!(owner.allows("p") && owner.allows("q") && owner.sees_cluster());
-        owner.check_role("client").unwrap();
-        assert!(owner.check_role("node").is_err());
-        let project = r
-            .verify(
-                &r.create_token(Grant::Project {
-                    project: "p".into(),
-                })
-                .unwrap(),
-            )
-            .unwrap();
-        assert!(!project.sees_cluster());
+        let e = owner.qualify("speech").unwrap_err();
+        assert!(e.to_string().contains("<org>.speech"), "{e}");
+        assert_eq!(owner.qualify("b.speech").unwrap(), "b.speech");
+        assert_eq!(
+            (org_of("b.speech"), project_name("b.speech")),
+            ("b", "speech")
+        );
     }
 
     #[test]
-    fn operator_nodes_serve_every_project() {
+    fn an_owner_token_is_a_client_of_every_organization_that_sees_the_cluster() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = Registry::at(dir.path());
+        let owner = r.verify(&r.create_token(Grant::Owner).unwrap()).unwrap();
+        assert!(owner.allows("a.p") && owner.allows("b.q") && owner.sees_cluster());
+        owner.check_role("client").unwrap();
+        assert!(owner.check_role("node").is_err());
+        assert!(!org(&r, "a").sees_cluster());
+    }
+
+    #[test]
+    fn operator_nodes_serve_every_organization() {
         let dir = tempfile::tempdir().unwrap();
         let r = Registry::at(dir.path());
         let op = r
             .verify(
                 &r.create_token(Grant::Node {
-                    project: None,
+                    org: None,
                     hosts: vec!["gpu".into()],
                     policy: None,
                 })
                 .unwrap(),
             )
             .unwrap();
-        assert!(op.allows("p") && op.allows("q"));
+        assert!(op.allows("a.p") && op.allows("b.q"));
         assert!(op.check_role("client").is_err());
         let one = r
             .verify(
                 &r.create_token(Grant::Node {
-                    project: Some("p".into()),
+                    org: Some("a".into()),
                     hosts: vec![],
                     policy: None,
                 })
                 .unwrap(),
             )
             .unwrap();
-        assert!(one.allows("p") && !one.allows("q"));
+        assert!(one.allows("a.p") && one.allows("a.q") && !one.allows("b.p"));
     }
 
     #[test]
@@ -388,16 +468,17 @@ mod tests {
         r.bind_cert(b"cert-a", "t1").unwrap();
         assert_eq!(r.cert_token(b"cert-a").unwrap().as_deref(), Some("t1"));
         assert_eq!(r.cert_token(b"cert-b").unwrap(), None);
-        assert!(r.set_store_uri("p", "s3://b/p").is_err());
-        r.set_store_role("p", "arn:aws:iam::1:role/x").unwrap();
-        r.set_store_uri("p", "s3://b/p").unwrap();
-        assert!(r.set_store_uri("p", "s3://other/p").is_err());
-        r.set_store_role("p", "arn:aws:iam::1:role/y").unwrap();
-        let c = r.client_store("p").unwrap().unwrap();
+        assert!(r.set_store_uri("a", "s3://b/a").is_err());
+        r.set_store_role("a", "arn:aws:iam::1:role/x").unwrap();
+        r.set_store_uri("a", "s3://b/a").unwrap();
+        assert!(r.set_store_uri("a", "s3://other/a").is_err());
+        r.set_store_role("a", "arn:aws:iam::1:role/y").unwrap();
+        let c = r.client_store("a").unwrap().unwrap();
         assert_eq!(
             (c.role.as_str(), c.uri.as_deref()),
-            ("arn:aws:iam::1:role/y", Some("s3://b/p"))
+            ("arn:aws:iam::1:role/y", Some("s3://b/a"))
         );
-        assert!(r.set_store_role("p", "").is_err());
+        assert!(r.set_store_role("a", "").is_err());
+        assert!(r.set_store_role("a.b", "arn:aws:iam::1:role/y").is_err());
     }
 }

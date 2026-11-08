@@ -469,7 +469,7 @@ def test_a_store_root_holds_the_tables_of_one_project(p, tmp_path, request, monk
         other = request.getfixturevalue("shared_cluster").project(monkeypatch)
     else:
         other = fg.project("other", store=str(tmp_path / "other"))
-    with pytest.raises(ValueError, match=f'holds the tables of project "{p.name}"'):
+    with pytest.raises(ValueError, match=f'holds the tables of project "(local\\.)?{p.name}"'):
         other.table("a", [{"id": "b"}], store=str(shared))
     with pytest.raises(ValueError, match="a project as its own store"):
         other.table("b", [{"id": "b"}], store=p._runtime.store_uri)
@@ -825,7 +825,7 @@ def cell_keys(q, tables: pathlib.Path):
 def test_cell_keys_are_the_same_in_test_mode_and_on_a_cluster(shared_cluster, tmp_path, monkeypatch):
     local = cell_keys(fg.project("keys", store=str(tmp_path / "store")), tmp_path / "store" / "tables")
     q = shared_cluster.project(monkeypatch)
-    remote = cell_keys(q, pathlib.Path(shared_cluster.store) / q.name / "tables")
+    remote = cell_keys(q, pathlib.Path(shared_cluster.store) / "local" / q.name / "tables")
     assert local and local == remote
 
 

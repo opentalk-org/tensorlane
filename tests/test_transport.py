@@ -50,7 +50,7 @@ def test_every_connection_begins_with_hello_and_a_workers_hello_names_it(tmp_pat
             assert first and set(first.values()) == {"Hello"}, first
         hellos = [fields(rest) for _, d, msg, rest in traced(node.lines) if (d, msg) == ("recv", "Hello")]
         worker = next(h for h in hellos if h["role"] == "worker")
-        assert worker["project"] == p.name and worker["language"] == "python"
+        assert worker["project"] == f"local.{p.name}" and worker["language"] == "python"
         assert worker["worker"] == 'Some("dbl")' and worker["token"] == "set"
         assert worker["ops"] == '["double"]', worker
         assert (worker["cpu"], worker["gpu"], worker["memory"]) == ("2", "0", str(2**30)), worker
@@ -138,7 +138,7 @@ def test_a_raw_fetch_returns_the_range_of_its_own_projects_blob_only(tmp_path, m
             assert out.returncode == 0, out.stderr
             return out.stdout.strip()
 
-        tp, tq = token("--project", "pp"), token("--project", "qq")
+        tp, tq = token("--org", "pp"), token("--org", "qq")
         data = os.urandom(1 << 20)
         (tmp_path / "big.bin").write_bytes(data)
         monkeypatch.setenv("FG_CA", c.ca)

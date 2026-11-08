@@ -577,7 +577,7 @@ class Sim:
                 FG_CA=str(self.ca),
                 FG_HOST_ID=m.name,
                 FG_HOST_LABELS=m.name,
-                FG_TOKEN=self.token("--node", "--hosts", m.name),
+                FG_TOKEN=self.token("--node", "--org", "sim", "--hosts", m.name),
                 FG_NODE_DIR=str(m.root / "node"),
                 FG_CACHE_ROOT=str(m.root / "cache"),
                 **env,
@@ -592,7 +592,7 @@ class Sim:
 
         name = name or f"s{uuid.uuid4().hex[:8]}"
         os.environ["FG_CA"] = str(self.ca)
-        os.environ["FG_TOKEN"] = self.token("--project", name)
+        os.environ["FG_TOKEN"] = self.token("--org", "sim")
         return fg.project(name, cluster=self.address)
 
     def close(self):

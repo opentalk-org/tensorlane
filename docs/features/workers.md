@@ -68,7 +68,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | --- | --- | --- |
 | `--connect fg://host:port` | The coordinator | required |
 | `--runtime process\|docker\|k3s` | How workers run (below) | `process` |
-| `--policy FILE` | What this host accepts (`docs/features/auth.md`) | none |
+| `--policy FILE` | What this host accepts (`docs/features/auth.md`); an operator node with `--runtime process` refuses to start without one | none |
 | `--memory SIZE\|PERCENT` | Memory for everything on the node, its workers included: `64GB`, `512MB`, `80%` | the node's cgroup `memory.max`, else `MemTotal` |
 
 
@@ -76,7 +76,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | --- | --- | --- | --- |
 | `FG_LISTEN` | `fg server` | Bind address for clients and nodes | `0.0.0.0:7333` |
 | `FG_CATALOG` | `fg server`, `fg gc`, `fg sql` | Postgres URL of the catalog | SQLite in each project's store |
-| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`), and the SQLite catalog and disk cache of each project whose store is not a local directory (`projects/<project>/`) | `~/.fieldgraph/server` |
+| `FG_STATE_DIR` | `fg server` | Directory of the cluster CA (`tls/ca.pem`), and the SQLite catalog and disk cache of each project whose store is not a local directory (`projects/<org>.<project>/`) | `~/.fieldgraph/server` |
 | `FG_CA` | client, `fg node` | The cluster CA (PEM file) | `~/.fieldgraph/ca.pem` |
 | `FG_TOKEN` | client, `fg node`, `fg worker` | Credentials (`fg worker --connect fg://`: a node token) | `~/.fieldgraph/credentials` (client and `fg worker`; `fg node` reads `FG_TOKEN` only) |
 | `FG_HOST_ID` | `fg node` | Host id; equal ids share memory | the host name |
@@ -94,7 +94,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_DOCKER_SOCKET` | `fg node --runtime docker` | Docker Engine API socket | `/var/run/docker.sock` |
 | `FG_KUBE_API` | `fg node --runtime k3s` | Kubernetes API server | the in-cluster service |
 | `FG_NODE_NAME` | `fg node --runtime k3s` | Kubernetes node its worker pods are pinned to | the host id |
-| `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command | none |
+| `FG_PROJECT` | `fg worker`, `fg sql` | Project of the command (`org.project` for an owner token or an operator node) | none |
 | `FG_CLUSTER` | `fg worker --connect fg://`, `fg sql`, `fg diagram` | The coordinator | none |
 
 ## Placement
@@ -141,7 +141,9 @@ At `p.run` the coordinator places every worker definition before it records the 
     this machine or another. The process gets a certificate from the coordinator
     `FG_CLUSTER` for its node token `FG_TOKEN`, once at start, as `fg node` does when it
     joins. Then it dials the data port with mutual TLS (cluster CA `FG_CA`); the node
-    takes it if the token serves `FG_PROJECT`.
+    takes it if the token serves the organization of `FG_PROJECT`. A bare `FG_PROJECT=speech`
+    is a project of the node's organization; a node serving every organization (an operator
+    node) needs `FG_PROJECT=<org>.speech`.
   - Over TCP the node sends blobs and `Value`s as bytes, which the process keeps in
     `~/.cache/fieldgraph/worker-blobs`, and it sends the files it returns as bytes.
   - `unix://<node dir>/node.sock` connects to the node's socket on its own machine,
@@ -150,6 +152,9 @@ At `p.run` the coordinator places every worker definition before it records the 
   `CPUQuota` and `MemoryMax` from `cpu=` and `memory=`), inside the node's slice
   `fg-node-<pid>.slice`, whose `MemoryMax` is the node limit. A machine that gives the user
   no cgroups makes `fg node` fail at start, unless `FG_NO_CGROUP` is set.
+- A `process` worker runs as the node's user. Without a policy it gets the node's
+  environment minus its `FG_*` settings and cloud credentials; with one, only the
+  variables the policy names ([secrets.md](secrets.md)).
 
 ## Memory
 
@@ -191,7 +196,7 @@ the image's Python; a worker refuses code pickled by value by another version.
   from the machine's uv cache `<root>/uv`, with hard links. A file lock makes concurrent
   builds wait for the first.
 - Lockfiles with path, directory, editable or git sources build under
-  `<root>/projects/<project>/`, so other projects never see those packages.
+  `<root>/projects/<org>.<project>/`, so other projects never see those packages.
 - Workers in a uv env append the node's `fieldgraph` and its runtime dependencies to
   `sys.path`, after the env's own packages.
 - `env="docker://<image>@sha256:<digest>"` runs that image in `docker` and `k3s` mode. In

@@ -790,14 +790,14 @@ def test_a_dead_rank_restarts_the_whole_group(cluster, monkeypatch, ec):
     t.stop()
 
 
-def test_a_token_of_another_project_reaches_no_actor(tmp_path, monkeypatch, ec):
+def test_a_token_of_another_organization_reaches_no_actor(tmp_path, monkeypatch, ec):
     from test_auth import token
 
     c = Cluster(tmp_path / "auth")
     try:
-        node_tok = token(c, "--node", "--hosts", "cpu")
+        node_tok = token(c, "--node", "--org", "pa", "--hosts", "cpu")
         node = c.node("h1", FG_TOKEN=node_tok)
-        ta, tb = token(c, "--project", "pa"), token(c, "--project", "pb")
+        ta, tb = token(c, "--org", "pa"), token(c, "--org", "pb")
         monkeypatch.setenv("FG_CA", c.ca)
         monkeypatch.setenv("FG_TOKEN", ta)
         pa = fg.project("pa", cluster=c.address)
@@ -812,7 +812,7 @@ def test_a_token_of_another_project_reaches_no_actor(tmp_path, monkeypatch, ec):
             _native.Client("pa", addr, pathlib.Path(c.ca).read_text(), tb, str(tmp_path / "cache"))
         monkeypatch.setenv("FG_TOKEN", tb)
         with pytest.raises(fg.PermissionDenied):
-            fg.project("pa", cluster=c.address).actor("guarded", counter(ec)).add(1).result()
+            fg.project("pa.pa", cluster=c.address).actor("guarded", counter(ec)).add(1).result()
         assert len(ec_lines(ec)) == n
         t.stop()
     finally:
