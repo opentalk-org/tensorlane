@@ -385,22 +385,16 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
-            if let Some(graphs) = self.graphs_of.get(id.as_str()) {
-                for g in graphs {
-                    if let NodeKind::Graph { inner, .. } = &self.node(g)?.kind {
-                        for i in inner {
-                            if listed.insert(i.clone()) {
-                                frontier.push(i.clone());
-                            }
-                        }
-                    }
-                }
-            }
             let node = self.node(&id)?;
-            if let NodeKind::Graph { inner, .. } = &node.kind {
-                for i in inner {
-                    if listed.insert(i.clone()) {
-                        frontier.push(i.clone());
+            let graphs = self.graphs_of.get(id.as_str()).into_iter().flatten();
+            for g in graphs.map(|g| self.node(g)).chain([Ok(node)]) {
+                // A graph lists its inner nodes and the editable tables it creates.
+                if let NodeKind::Graph { inner, tables, .. } = &g?.kind {
+                    live_tables.extend(tables.iter().cloned());
+                    for i in inner {
+                        if listed.insert(i.clone()) {
+                            frontier.push(i.clone());
+                        }
                     }
                 }
             }

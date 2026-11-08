@@ -511,8 +511,10 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
     def call(*args: Any, **kwargs: Any) -> Any:
         passed = list({id(t): t for t in _tables_in((args, kwargs))}.values())
         before = {id(t): set(t._columns) for t in passed}
-        with capture() as nodes:
+        with capture() as captured:
             out = fn(*args, **kwargs)
+        nodes = [n for n in captured if not isinstance(n, Table)]
+        tables = [t for t in captured if isinstance(t, Table)]
         for t in passed:
             added = sorted(set(t._columns) - before[id(t)])
             if added:
@@ -525,7 +527,7 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
                 )
         inner_keys = [getattr(n, "key_base", None) or getattr(n, "sql", None) or n.kind for n in nodes]
         key = blake3_hex(("graph|" + fn.__qualname__ + "|" + "|".join(str(k) for k in inner_keys)).encode())
-        GraphNode(fn.__qualname__, list(nodes), key, inspect.getdoc(fn))
+        GraphNode(fn.__qualname__, nodes, key, inspect.getdoc(fn), tables)
         return out
 
     call.__fg_graph__ = fn.__qualname__  # type: ignore[attr-defined]

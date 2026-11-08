@@ -299,7 +299,7 @@ has `type` and the yields' fields as columns.
   call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
-  reach its readers.
+  reach its readers. Listing a `@fg.graph` call lists the editable tables created inside it.
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.

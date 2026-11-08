@@ -321,6 +321,7 @@ impl Coordinator {
                 key,
                 inner,
                 doc,
+                ..
             } = &node.kind
             else {
                 continue;

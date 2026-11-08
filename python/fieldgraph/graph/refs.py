@@ -64,10 +64,19 @@ class OfNode(Node):
 
 
 class GraphNode(Node):
-    def __init__(self, name: str, inner: list[Node], key: str, doc: str | None = None):
+    def __init__(
+        self,
+        name: str,
+        inner: list[Node],
+        key: str,
+        doc: str | None = None,
+        tables: list[Table] | None = None,
+    ):
         super().__init__("graph")
         self.name = name
         self.inner = inner
+        # Editable tables created inside the graph: listed with it.
+        self.tables = tables or []
         self.key = key
         self.doc = doc
         for n in inner:
@@ -81,10 +90,10 @@ def graphs_containing(node: Node) -> list[GraphNode]:
     return _graph_index.get(node.id, [])
 
 
-_captures: list[list[Node]] = []
+_captures: list[list[Node | Table]] = []
 
 
-def _capture(node: Node) -> None:
+def _capture(node: Node | Table) -> None:
     for c in _captures:
         c.append(node)
 
@@ -92,8 +101,8 @@ def _capture(node: Node) -> None:
 class capture:
     """Collect the nodes created inside a `with` block (an `@fg.graph` call)."""
 
-    def __enter__(self) -> list[Node]:
-        self.nodes: list[Node] = []
+    def __enter__(self) -> list[Node | Table]:
+        self.nodes: list[Node | Table] = []
         _captures.append(self.nodes)
         return self.nodes
 
@@ -171,6 +180,8 @@ class Table:
         object.__setattr__(self, "_doc", None)
         # `disk_cache=` of the p.table / p.view naming it: machines keep its files and blobs.
         object.__setattr__(self, "_disk_cache", False)
+        if editable:
+            _capture(self)
         # p.table(name, op(t.x)): its `value` column, run whenever the table is.
         object.__setattr__(self, "_value", None)
         # `store=` of the p.table / p.view naming it: where it is kept (a URI) or whether.

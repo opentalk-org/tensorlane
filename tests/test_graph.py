@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, progress, rows
+from conftest import FG, progress, rows, wait_for
 
 INITS = []
 
@@ -244,6 +244,31 @@ def test_an_op_inside_a_graph_over_a_table_runs_once_per_row(p):
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT d FROM doubled ORDER BY _pos") == [{"d": 4}, {"d": 2}]
     assert sorted(CALLS) == [1, 2]
+
+
+def test_editable_tables_inside_a_listed_graph_are_listed(p):
+    @fg.graph
+    def labelled(docs):
+        labels = p.table("labels", [{"id": "a", "label": "good"}])
+        return labels, p.view(
+            "joined", "SELECT l._id, d.text, l.label FROM labels l JOIN docs d ON d._id = l._id"
+        )
+
+    docs = p.table("docs", [{"id": "a", "text": "x"}, {"id": "b", "text": "y"}])
+    labels, joined = labelled(docs)
+    job = p.run(joined, follow=True)
+    try:
+        wait_for(lambda: rows(p, "SELECT _id FROM joined"), what="the first row")
+        [rec] = rows(p, "SELECT inputs FROM fg.jobs WHERE id = ?", [job.id])
+        assert {"node": "labels", "table": "labels"}.items() <= next(
+            i for i in rec["inputs"] if i["table"] == "labels"
+        ).items(), rec["inputs"]
+        labels.append([{"id": "b", "label": "bad"}])
+        wait_for(lambda: len(rows(p, "SELECT _id FROM joined")) == 2, what="the appended label")
+        assert job.status == "running"
+    finally:
+        job.cancel()
+    job.wait(30)
 
 
 def test_a_cluster_nobody_serves_fails_loudly(tmp_path, monkeypatch):
