@@ -1,6 +1,9 @@
 """Tables: ids, order, versions, editing, yields (design section 3.3, 8)."""
 
 import dataclasses
+import datetime
+import decimal
+import enum
 import json
 import os
 import pathlib
@@ -317,6 +320,15 @@ def test_an_op_output_without_rows_has_its_declared_columns(p):
     assert rows(p, "SELECT _id, label, score FROM none") == []
 
 
+class Color(enum.Enum):
+    RED = "red"
+    BLUE = 2
+
+
+class Level(enum.IntEnum):
+    LOW = 1
+
+
 @dataclasses.dataclass
 class Fetched:
     audio: pathlib.Path | None
@@ -330,11 +342,17 @@ class Download:
     sizes: list[int]
     rate: int | float
     spectrum: "npt.NDArray[np.float16] | None"
+    color: Color
+    tags: set[str]
+    took: datetime.timedelta | None
+    ref: uuid.UUID | None
+    pair: tuple[int, ...]
+    counts: dict[int, float]
 
 
 def downloads(rows: Iterable[dict]) -> Iterator[Download]:
     for r in rows:
-        yield Download(r["text"], None, [], 0, None)
+        yield Download(r["text"], None, [], 0, None, Color.RED, set(), None, None, (), {})
 
 
 def nothing(text: str) -> Iterator[dict]:
@@ -349,7 +367,13 @@ def test_an_of_table_without_rows_has_the_columns_its_type_declares(p):
     fetched = p.view("fetched", "SELECT _id, url FROM downloads d WHERE d.fetched.audio IS NOT NULL")
     j = p.run(run, fetched).wait()
     assert j.status == "succeeded", j._error
-    assert rows(p, "SELECT url, fetched, sizes, rate, spectrum FROM downloads") == []
+    assert (
+        rows(
+            p,
+            "SELECT url, fetched, sizes, rate, spectrum, color, tags, took, ref, pair, counts FROM downloads",
+        )
+        == []
+    )
     assert rows(p, "SELECT url FROM fetched") == []
 
 
@@ -372,7 +396,19 @@ def test_annotations_declare_the_schema_of_a_first_row():
 
     from fieldgraph.tables import codec
 
-    row = Download("u", Fetched(None, 1), [1], 1, np.zeros(3, np.float16))
+    row = Download(
+        "u",
+        Fetched(None, 1),
+        [1],
+        1,
+        np.zeros(3, np.float16),
+        Color.RED,
+        {"a"},
+        datetime.timedelta(1),
+        uuid.UUID(int=1),
+        (1, 2),
+        {1: 0.5},
+    )
     name, fields = codec.as_record(row)
     first = codec.encode_records([fields], lambda path: "h", None, codec.record_hints(name)).schema
     declared = pa.ipc.read_schema(pa.py_buffer(bytes.fromhex(codec.declared_schema(Download))))
@@ -388,6 +424,70 @@ def test_a_table_without_columns_says_why(p):
     why = "table empty has no columns: op nothing yielded no rows and its row type is not declared"
     with pytest.raises(Exception, match=why):
         rows(p, "SELECT w FROM empty")
+
+
+NATIVE = {
+    "duration": datetime.timedelta(seconds=90, microseconds=5),
+    "time": datetime.time(12, 30, 1, 7),
+    "uuid": uuid.UUID(int=7),
+    "decimal": decimal.Decimal("1.250"),
+    "enum": Color.BLUE,
+    "intenum": Level.LOW,
+    "set": {3, 1, 2},
+    "frozenset": frozenset({"b", "a"}),
+    "tuple": (1, 2),
+    "intkeys": {1: "a", 2: "b"},
+    "emptydict": {},
+    "nested": [{uuid.UUID(int=1): (Color.RED, Color.BLUE)}],
+}
+
+NATIVE_SQL = {
+    "duration": ("SELECT v > INTERVAL '1 minute' AS x FROM t", True),
+    "time": ("SELECT date_part('hour', v) AS x FROM t", 12),
+    "uuid": ("SELECT v = '00000000-0000-0000-0000-000000000007' AS x FROM t", True),
+    "decimal": ("SELECT CAST(v AS DOUBLE) AS x FROM t", 1.25),
+    "enum": ("SELECT v AS x FROM t", "BLUE"),
+    "intenum": ("SELECT v AS x FROM t", "LOW"),
+    "set": ("SELECT array_length(v) AS x FROM t", 3),
+    "frozenset": ("SELECT v[1] AS x FROM t", "a"),
+    "tuple": ("SELECT v[2] AS x FROM t", 2),
+    "intkeys": ("SELECT v[1]['key'] AS x FROM t", 1),
+    "emptydict": ("SELECT array_length(v) AS x FROM t", 0),
+    "nested": ("SELECT v[1][1]['value'][2] AS x FROM t", "BLUE"),
+}
+
+
+def native(kind: str):
+    return NATIVE[kind]
+
+
+@pytest.mark.parametrize("kind", list(NATIVE))
+def test_common_types_are_stored_natively_and_come_back_as_they_were(p, kind):
+    t = p.table("t", [{"id": "a", "kind": kind}])
+    t["v"] = fg.op(native)(t.kind)
+    j = p.run(t.v).wait()
+    assert j.status == "succeeded", j._error
+    [back] = p.get(t.v)
+    want = NATIVE[kind]
+    assert back == want and type(back) is type(want), back
+    if kind == "nested":
+        [(key, value)] = back[0].items()
+        assert type(key) is uuid.UUID and type(value) is tuple and type(value[0]) is Color
+    sql, x = NATIVE_SQL[kind]
+    assert rows(p, sql) == [{"x": x}]
+    import lance
+
+    field = lance.dataset(str(pathlib.Path(p._runtime.store_uri) / "tables" / "t.lance")).schema.field("v")
+    assert b"fg.pickle" not in (field.metadata or {}), field
+
+
+def test_unknown_objects_and_mixed_columns_still_pickle():
+    from fieldgraph.tables import codec
+
+    for values in ([1j], [range(3)], [1, "a"], [[1], (1,)], [Color.RED, Level.LOW]):
+        f, a = codec.encode("v", values, lambda path: "h")
+        assert f.metadata and codec.PICKLE in f.metadata, (values, f)
+        assert codec.decode(a, f, lambda h: h) == values
 
 
 def test_reading_contract(p):

@@ -84,6 +84,28 @@ and the node runtime that wrote an edit for the edit.
   the job; a process that never saw it keeps the BTREEs the table has.
 - Op caches (`cache:<op>`) and views kept as references get none.
 
+**Python values** (`python/fieldgraph/tables/codec.py`). These types are stored natively and
+decode as the same type:
+
+| Python | Stored as | Field metadata |
+|---|---|---|
+| `None`, `bool`, `int`, `float`, `str`, `bytes` | NULL, Boolean, Int64, Float64, Utf8, Binary | |
+| `datetime` (aware ones in UTC), `date` | Timestamp(us), Date32 | |
+| `timedelta`, naive `time` | Duration(us), Time64(us) | |
+| `uuid.UUID`, `decimal.Decimal` | Utf8 of `str(v)` | `fg.uuid`, `fg.decimal` |
+| `Enum` member (also `IntEnum`) | Utf8 of its name | `fg.enum`: the class |
+| dataclass | Struct | `fg.class`: the class |
+| `dict` with str keys | Struct over the union of the keys | |
+| other `dict` (int, UUID, enum keys; `{}`), a field annotated `dict[K, V]` | `list<struct<key, value>>` | `fg.map` |
+| `list`; `tuple`, `set`, `frozenset` | List (a set sorted) | `fg.seq`: the type, for the last three |
+| `Path` | Utf8 blob hash | `fg.blob` |
+| arrays, tensors, NumPy scalars | below | |
+
+Anything else pickles into a Binary column marked `fg.pickle`: other objects (`complex`,
+`range`, an aware `time`, a class of a library), and a column whose values do not merge
+into one type (an int and a str, a list and a tuple, members of two enums). SQL reads a
+duration as an interval, a uuid as its text and a decimal as text to `CAST`.
+
 **Arrays and tensors** (`python/fieldgraph/tables/tensors.py`):
 - A NumPy array or a strided torch tensor is a struct `{data: list<T>, shape: list<int64>,
   dtype: utf8}` (field metadata `fg.tensor`): C-order elements, so other tools read the

@@ -1,22 +1,35 @@
 """Python values <-> Arrow columns.
 
-Dataclasses become structs (field metadata `fg.class` names the class), `Path`s become blob
-hashes (`fg.blob`; a directory is one blob, a tar archive whose first member is
-`.fieldgraph-directory`, unpacked next to the blob when read), dicts become structs over the union of their keys (a dataclass field
-annotated `dict[str, X]` is a map, stored as `list<struct<key, value>>` with `fg.map`), lists
-become Arrow lists, NumPy arrays, torch tensors and pyarrow arrays are stored natively
-(`tensors.py`), datetimes become timestamps (aware ones in UTC) and dates dates,
-and anything else is pickled into a binary column (`fg.pickle`). Fields
-take their type from the dataclass annotations when those fix one (`declared_schema`, also
-the columns of a table with no rows yet): a union is the merge of its members, as rows of
-mixed members are; `npt.NDArray[X]` is a tensor of X. Decoding rebuilds the
-values from that metadata, so a worker receives the objects its function returned upstream.
+Native forms (decoding gives back the same type):
+- `None`, `bool`, `int` (int64), `float`, `str`, `bytes`: their Arrow types.
+- `datetime` a timestamp (aware ones in UTC), `date` a date, `timedelta` a duration (us),
+  a naive `time` a time64 (us).
+- `uuid.UUID` and `decimal.Decimal`: their text (`fg.uuid`, `fg.decimal`), so SQL compares
+  and casts them; an `Enum` member: its name (`fg.enum` names the class).
+- Dataclasses: structs (`fg.class` names the class). Dicts with str keys: structs over the
+  union of their keys. Other dicts (int, UUID, enum, ... keys; the empty dict) and dataclass
+  fields annotated `dict[K, V]`: maps, stored as `list<struct<key, value>>` (`fg.map`).
+- Lists: Arrow lists; tuples, sets and frozensets too, marked `fg.seq` (a set's elements in
+  sorted order).
+- `Path`s: blob hashes (`fg.blob`; a directory is one blob, a tar archive whose first member
+  is `.fieldgraph-directory`, unpacked next to the blob when read).
+- NumPy arrays and scalars, torch tensors and pyarrow arrays (`tensors.py`).
+
+Anything else is pickled into a binary column (`fg.pickle`): other objects, an aware `time`,
+and a column whose values do not merge into one type (an int and a str, a list and a tuple,
+members of two enums). Fields take their type from the dataclass annotations when those fix
+one (`declared_schema`, also the columns of a table with no rows yet): a union is the merge
+of its members, as rows of mixed members are; `npt.NDArray[X]` is a tensor of X. Decoding
+rebuilds the values from that metadata, so a worker receives the objects its function
+returned upstream.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import datetime
+import decimal
+import enum
 import importlib
 import os
 import pathlib
@@ -25,6 +38,7 @@ import tarfile
 import tempfile
 import types
 import typing
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -37,12 +51,16 @@ CLASS = b"fg.class"
 BLOB = b"fg.blob"
 PICKLE = b"fg.pickle"
 MAP = b"fg.map"
+ENUM = b"fg.enum"
+UUID = b"fg.uuid"
+DECIMAL = b"fg.decimal"
+SEQ = b"fg.seq"
 
 _INT64 = (-(2**63), 2**63 - 1)
 
 
 class _Kind:
-    __slots__ = ("tag", "fields", "cls", "elem")
+    __slots__ = ("tag", "fields", "cls", "elem", "key")
 
     def __init__(
         self,
@@ -50,15 +68,36 @@ class _Kind:
         fields: dict[str, _Kind] | None = None,
         cls: str | None = None,
         elem: _Kind | None = None,
+        key: _Kind | None = None,
     ):
         self.tag = tag
         self.fields = fields
         self.cls = cls
         self.elem = elem
+        # The key kind of a map (`None`: str).
+        self.key = key
 
 
 _NULL = _Kind("null")
 _PICKLE = _Kind("pickle")
+_STR = _Kind("str")
+_SEQUENCES = ("list", "tuple", "set", "frozenset")
+# Kinds a map key can have.
+_KEYS = (
+    "null",
+    "bool",
+    "int",
+    "float",
+    "str",
+    "bytes",
+    "datetime",
+    "utc",
+    "date",
+    "duration",
+    "time",
+    "uuid",
+    "enum",
+)
 
 
 _EXACT_FLOAT = 2**53
@@ -101,6 +140,8 @@ def class_name(t: type) -> str:
 def _kind(v: Any) -> _Kind:
     if v is None:
         return _NULL
+    if isinstance(v, enum.Enum):
+        return _Kind("enum", cls=class_name(type(v)))
     if isinstance(v, bool):
         return _Kind("bool")
     if isinstance(v, int):
@@ -117,6 +158,14 @@ def _kind(v: Any) -> _Kind:
         return _Kind("datetime" if v.tzinfo is None else "utc")
     if isinstance(v, datetime.date):
         return _Kind("date")
+    if isinstance(v, datetime.timedelta):
+        return _Kind("duration")
+    if isinstance(v, datetime.time):
+        return _Kind("time") if v.tzinfo is None else _PICKLE
+    if isinstance(v, uuid.UUID):
+        return _Kind("uuid")
+    if isinstance(v, decimal.Decimal):
+        return _Kind("decimal")
     if isinstance(v, pathlib.PurePath):
         return _Kind("path")
     if dataclasses.is_dataclass(v) and not isinstance(v, type):
@@ -126,15 +175,16 @@ def _kind(v: Any) -> _Kind:
             {f.name: _hinted(getattr(v, f.name), hints.get(f.name, _NULL)) for f in dataclasses.fields(v)},
             cls=class_name(type(v)),
         )
-    if isinstance(v, Mapping) and all(isinstance(k, str) for k in v):
-        if not v:
-            return _PICKLE
-        return _Kind("struct", {k: _kind(x) for k, x in v.items()})
-    if isinstance(v, list | tuple):
+    if isinstance(v, Mapping):
+        if v and all(isinstance(k, str) for k in v):
+            return _Kind("struct", {k: _kind(x) for k, x in v.items()})
+        return _map_kind(v, _NULL, _NULL)
+    if isinstance(v, list | tuple | set | frozenset):
         elem = _NULL
         for x in v:
             elem = _merge(elem, _kind(x))
-        return _Kind("list", elem=elem)
+        tag = "list" if isinstance(v, list) else "tuple" if isinstance(v, tuple) else type(v).__name__
+        return _Kind(tag if tag in _SEQUENCES else "list", elem=elem)
     described = tensors.describe(v)
     if described is not None:
         return _Kind(described[0], cls=described[1])
@@ -142,6 +192,16 @@ def _kind(v: Any) -> _Kind:
     if callable(item) and getattr(v, "shape", None) == ():
         return _kind(item())
     return _PICKLE
+
+
+def _map_kind(v: Mapping, key: _Kind, elem: _Kind) -> _Kind:
+    """A dict as a map: its keys of one kind a map key can have, its values merged."""
+    for k, x in v.items():
+        key = _merge(key, _kind(k))
+        elem = _merge(elem, _kind(x))
+    if key.tag not in _KEYS:
+        return _PICKLE
+    return _Kind("map", elem=elem, key=key)
 
 
 _ARRAYS = ("tensor", "array", "chunked", "npscalar")
@@ -162,6 +222,10 @@ _SIMPLE = {
     bytes: "bytes",
     datetime.datetime: "datetime",
     datetime.date: "date",
+    datetime.timedelta: "duration",
+    datetime.time: "time",
+    uuid.UUID: "uuid",
+    decimal.Decimal: "decimal",
 }
 _hints: dict[type, dict[str, _Kind]] = {}
 
@@ -175,6 +239,8 @@ def _hint(tp: Any, depth: int = 0) -> _Kind:
         return _Kind(_SIMPLE[tp])
     if isinstance(tp, type) and issubclass(tp, pathlib.PurePath):
         return _Kind("path")
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return _Kind("enum", cls=class_name(tp))
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
         return _Kind(
             "struct",
@@ -196,10 +262,22 @@ def _hint(tp: Any, depth: int = 0) -> _Kind:
                 return _NULL
             merged = _merge(merged, k)
         return merged
-    if origin in (list, tuple) and args:
-        return _Kind("list", elem=_hint(args[0], depth + 1))
-    if origin is dict and args and args[0] is str:
-        return _Kind("map", elem=_hint(args[1], depth + 1) if len(args) > 1 else _NULL)
+    if origin in (list, tuple, set, frozenset) and args:
+        elem = _NULL
+        for a in args:
+            if a is Ellipsis:
+                continue
+            k = _hint(a, depth + 1)
+            if k.tag == "null":
+                elem = _NULL
+                break
+            elem = _merge(elem, k)
+        return _Kind(origin.__name__, elem=elem)
+    if origin is dict and len(args) == 2:
+        key = _hint(args[0], depth + 1)
+        if key.tag not in _KEYS:
+            return _NULL
+        return _Kind("map", elem=_hint(args[1], depth + 1), key=key)
     return _NULL
 
 
@@ -208,10 +286,7 @@ def _hinted(v: Any, hint: _Kind) -> _Kind:
     if v is None:
         return hint
     if hint.tag == "map" and isinstance(v, Mapping):
-        elem = hint.elem or _NULL
-        for x in v.values():
-            elem = _merge(elem, _kind(x))
-        return _Kind("map", elem=elem)
+        return _map_kind(v, hint.key or _STR, hint.elem or _NULL)
     return _kind(v)
 
 
@@ -260,8 +335,15 @@ def _merge(a: _Kind, b: _Kind) -> _Kind:
             for k, v in (b.fields or {}).items():
                 fields[k] = _merge(fields[k], v) if k in fields else v
             return _Kind("struct", fields, cls=a.cls if a.cls == b.cls else None)
-        if a.tag in ("list", "map"):
+        if a.tag in _SEQUENCES:
             return _Kind(a.tag, elem=_merge(a.elem or _NULL, b.elem or _NULL))
+        if a.tag == "map":
+            key = _merge(a.key or _STR, b.key or _STR)
+            if key.tag not in _KEYS:
+                return _PICKLE
+            return _Kind("map", elem=_merge(a.elem or _NULL, b.elem or _NULL), key=key)
+        if a.tag == "enum" and a.cls != b.cls:
+            return _PICKLE
         return a
     if {a.tag, b.tag} <= {"int", "float"}:
         return _Kind("float")
@@ -292,6 +374,19 @@ def _field(name: str, k: _Kind) -> pa.Field:
         t = pa.timestamp("us", tz="UTC")
     elif k.tag == "date":
         t = pa.date32()
+    elif k.tag == "duration":
+        t = pa.duration("us")
+    elif k.tag == "time":
+        t = pa.time64("us")
+    elif k.tag == "uuid":
+        t = pa.string()
+        meta[UUID] = b"1"
+    elif k.tag == "decimal":
+        t = pa.string()
+        meta[DECIMAL] = b"1"
+    elif k.tag == "enum":
+        t = pa.string()
+        meta[ENUM] = (k.cls or "").encode()
     elif k.tag == "path":
         t = pa.string()
         meta[BLOB] = b"1"
@@ -299,12 +394,15 @@ def _field(name: str, k: _Kind) -> pa.Field:
         t = pa.struct([_field(n, v) for n, v in (k.fields or {}).items()])
         if k.cls:
             meta[CLASS] = k.cls.encode()
-    elif k.tag == "list":
+    elif k.tag in _SEQUENCES:
         t = pa.list_(_field("item", k.elem or _NULL))
+        if k.tag != "list":
+            meta[SEQ] = k.tag.encode()
     elif k.tag == "map":
         # Stored as list<struct<key, value>> (every reader handles that layout).
-        value = _field("value", k.elem or _Kind("str"))
-        t = pa.list_(pa.field("item", pa.struct([pa.field("key", pa.string(), nullable=False), value])))
+        value = _field("value", k.elem if k.elem and k.elem.tag != "null" else _STR)
+        key = _field("key", k.key if k.key and k.key.tag != "null" else _STR).with_nullable(False)
+        t = pa.list_(pa.field("item", pa.struct([key, value])))
         meta[MAP] = b"1"
     else:
         t = pa.binary()
@@ -333,15 +431,33 @@ def _to_arrow_value(v: Any, k: _Kind, put_blob: Callable[[pathlib.Path], str]) -
         return bytes(v)
     if tag == "utc":
         return v.astimezone(datetime.UTC)
+    if tag in ("uuid", "decimal"):
+        return str(v)
+    if tag == "enum":
+        return v.name
     if tag == "struct":
         get = (lambda n: getattr(v, n, None)) if not isinstance(v, Mapping) else v.get
         return {n: _to_arrow_value(get(n), fk, put_blob) for n, fk in (k.fields or {}).items()}
-    if tag == "list":
+    if tag in _SEQUENCES:
+        if tag in ("set", "frozenset"):
+            v = _ordered(v)
         return [_to_arrow_value(x, k.elem or _NULL, put_blob) for x in v]
     if tag == "map":
-        elem = k.elem or _Kind("str")
-        return [{"key": str(n), "value": _to_arrow_value(x, elem, put_blob)} for n, x in v.items()]
+        key, elem = k.key or _STR, k.elem or _STR
+        return [
+            {"key": _to_arrow_value(n, key, put_blob), "value": _to_arrow_value(x, elem, put_blob)}
+            for n, x in v.items()
+        ]
     return v
+
+
+def _ordered(v: set | frozenset) -> list:
+    """A set's elements in a fixed order (sorted when they compare), so equal sets store
+    equal cells."""
+    try:
+        return sorted(v)
+    except TypeError:
+        return sorted(v, key=repr)
 
 
 def encode(
@@ -580,6 +696,10 @@ def _needs_rebuild(f: pa.Field) -> bool:
         or BLOB in f.metadata
         or CLASS in f.metadata
         or MAP in f.metadata
+        or ENUM in f.metadata
+        or UUID in f.metadata
+        or DECIMAL in f.metadata
+        or SEQ in f.metadata
     ):
         return True
     t = f.type
@@ -624,10 +744,22 @@ def _rebuilder(f: pa.Field, blob_path: Callable[[str], str]) -> Callable[[Any], 
         return cloudpickle.loads
     if BLOB in meta:
         return lambda v: _local_path(pathlib.Path(blob_path(v)))
+    if UUID in meta:
+        return uuid.UUID
+    if DECIMAL in meta:
+        return decimal.Decimal
+    if ENUM in meta:
+        cls = _load_class(meta[ENUM].decode())
+        return (lambda v: cls[v]) if isinstance(cls, type) and issubclass(cls, enum.Enum) else (lambda v: v)
     t = f.type
     if MAP in meta:
-        sub = _optional(t.value_type.field("value"), blob_path)
-        return lambda v: {e["key"]: sub(e["value"]) for e in v}
+        entry = t.value_type
+        key, sub = _optional(entry.field("key"), blob_path), _optional(entry.field("value"), blob_path)
+        return lambda v: {key(e["key"]): sub(e["value"]) for e in v}
+    if SEQ in meta:
+        make = {b"tuple": tuple, b"set": set, b"frozenset": frozenset}[meta[SEQ]]
+        sub = _optional(t.value_field, blob_path)
+        return lambda v: make(sub(x) for x in v)
     if pa.types.is_struct(t):
         subs = [(t.field(i).name, _optional(t.field(i), blob_path)) for i in range(t.num_fields)]
         cls = _load_class(meta[CLASS].decode()) if CLASS in meta else None
