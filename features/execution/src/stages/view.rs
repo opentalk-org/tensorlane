@@ -938,18 +938,26 @@ impl ViewStage {
                 let fresh = msg.kind.is_fresh() || changed_def;
                 for r in self.finish_rows(ctx, out_rows, &mut next).await? {
                     total += r.num_rows() as u64;
-                    let r = match &sink {
-                        Some(s) if fresh => {
-                            s.write(Write::Sync(r.clone())).await?;
-                            r
+                    let (written, kept) = match &sink {
+                        Some(_) if !fresh => {
+                            let (changed, kept) = self.against_committed(ctx, &r).await?;
+                            done += changed.num_rows() as u64;
+                            (changed, Some(kept))
                         }
-                        Some(_) => self.committed_rows(ctx, &r).await?,
-                        None => r,
+                        _ => (r, None),
                     };
-                    if let Some(o) = &out
-                        && r.num_rows() > 0
+                    if let Some(s) = &sink
+                        && written.num_rows() > 0
                     {
-                        o.send(Msg::rows(r, fresh)).await?;
+                        s.write(Write::Sync(written.clone())).await?;
+                    }
+                    if let Some(o) = &out {
+                        if written.num_rows() > 0 {
+                            o.send(Msg::rows(written, fresh || sink.is_some())).await?;
+                        }
+                        if let Some(kept) = kept.filter(|k| k.num_rows() > 0) {
+                            o.send(Msg::rows(kept, false)).await?;
+                        }
                     }
                 }
             }
@@ -994,48 +1002,63 @@ impl ViewStage {
         Ok(ids)
     }
 
-    /// The committed rows (with the view's own computed columns and their keys) for the rows
-    /// a replayed batch produced, so downstream columns probe their stored cells.
-    async fn committed_rows(&self, ctx: &Ctx, rows: &RecordBatch) -> Result<RecordBatch> {
+    /// Rows a replayed batch produced, split against the view's committed rows: those it
+    /// does not hold as they are (edited or added since the view last read its input), and
+    /// the committed rows of the others (with the view's own computed columns and their
+    /// keys), so downstream columns probe their stored cells.
+    async fn against_committed(
+        &self,
+        ctx: &Ctx,
+        rows: &RecordBatch,
+    ) -> Result<(RecordBatch, RecordBatch)> {
+        let ids: Vec<Option<String>> = strings(rows, "_id");
         let Some(ds) = ctx.tables.latest(&self.name).await? else {
-            return Ok(rows.clone());
+            return Ok((rows.clone(), rows.slice(0, 0)));
         };
-        let has_columns = ds
-            .schema()
-            .fields
-            .iter()
-            .any(|f| f.name.starts_with("__fg_key_"));
-        if !has_columns {
-            return Ok(rows.clone());
-        }
-        let ids: Vec<String> = strings(rows, "_id")
-            .into_iter()
-            .flatten()
-            .map(|i| quote(&i))
-            .collect();
+        let quoted: Vec<String> = ids.iter().flatten().map(|i| quote(i)).collect();
         let found = ctx
             .tables
             .scan(
                 &ds,
                 None,
-                Some(&format!("_id IN ({})", ids.join(", "))),
+                Some(&format!("_id IN ({})", quoted.join(", "))),
                 ctx.config.batch_rows,
             )
             .await?;
         if found.is_empty() {
-            return Ok(rows.clone());
+            return Ok((rows.clone(), rows.slice(0, 0)));
         }
         let all = concat_batches(&found[0].schema(), &found).map_err(Error::storage)?;
-        let at: HashMap<String, u32> = strings(&all, "_id")
+        let hash = |b: &RecordBatch, i: usize| {
+            b.column_by_name(HASH_COLUMN)
+                .map(|c| c.as_fixed_size_binary().value(i).to_vec())
+        };
+        let (all_pos, rows_pos) = (positions(&all), positions(rows));
+        let at: HashMap<String, usize> = strings(&all, "_id")
             .into_iter()
             .enumerate()
-            .filter_map(|(i, id)| id.map(|id| (id, i as u32)))
+            .filter_map(|(i, id)| id.map(|id| (id, i)))
             .collect();
-        let order: Vec<u32> = strings(rows, "_id")
-            .into_iter()
-            .filter_map(|id| id.and_then(|id| at.get(&id).copied()))
-            .collect();
-        crate::util::take_rows(&all, &order)
+        let (mut changed, mut kept, mut committed) = (vec![], vec![], vec![]);
+        for (i, id) in ids.iter().enumerate() {
+            match id.as_ref().and_then(|id| at.get(id)) {
+                Some(&j) if hash(&all, j) == hash(rows, i) && all_pos[j] == rows_pos[i] => {
+                    kept.push(i as u32);
+                    committed.push(j as u32);
+                }
+                _ => changed.push(i as u32),
+            }
+        }
+        let has_columns = all
+            .schema()
+            .fields()
+            .iter()
+            .any(|f| f.name().starts_with("__fg_key_"));
+        let kept = match has_columns {
+            true => crate::util::take_rows(&all, &committed)?,
+            false => crate::util::take_rows(rows, &kept)?,
+        };
+        Ok((crate::util::take_rows(rows, &changed)?, kept))
     }
 
     /// After a streaming run: drop view rows whose source rows are gone, and reject duplicate

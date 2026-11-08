@@ -560,6 +560,23 @@ def test_set_based_views_recompute_with_early_cutoff(p):
     assert COUNT.get("n", 0) == 0, "the groups' values did not change: downstream hits"
 
 
+def test_edits_to_a_listed_editable_table_reach_a_stored_view(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}, {"id": "c", "x": 3}])
+    v = p.view("v", "SELECT _id, x FROM t WHERE x > 0")
+    j = p.run(t, v).wait()
+    assert j.status == "succeeded", j._error
+    t.update("a", x=10)
+    t.delete("b")
+    t.append([{"id": "d", "x": 4}])
+    j = p.run(t, v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, x FROM v ORDER BY _id") == [
+        {"_id": "a", "x": 10},
+        {"_id": "c", "x": 3},
+        {"_id": "d", "x": 4},
+    ]
+
+
 def test_for_version_as_of_in_views_and_sql_agree(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["y"] = fg.op(double)(t.x)
