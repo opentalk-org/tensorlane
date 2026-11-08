@@ -408,9 +408,10 @@ class Project:
         if _native.selects_id(sql) is False:
             raise ValueError(f"view {name!r} must select a unique _id (`*` includes it)")
         inputs = _native.referenced_tables(sql)
+        params = _sql_params(dict(params or {}))
         if not store:
-            self._runtime.define_view(name, sql, json.dumps(dict(params or {}), default=str))
-        t = Table(self, name=name, node=ViewNode(sql, params or {}, store is not False, inputs))
+            self._runtime.define_view(name, sql, json.dumps(params))
+        t = Table(self, name=name, node=ViewNode(sql, params, store is not False, inputs))
         object.__setattr__(t, "_store", store)
         object.__setattr__(t, "_disk_cache", disk_cache)
         object.__setattr__(t, "_index", columns)
@@ -687,7 +688,7 @@ class Project:
         payload = (
             None
             if params is None
-            else json.dumps(list(params) if isinstance(params, Sequence) else dict(params), default=str)
+            else json.dumps(_sql_params(list(params) if isinstance(params, Sequence) else dict(params)))
         )
         # The recipes defined here: a column no job has computed yet reads as NULL.
         recipes = {
@@ -779,6 +780,12 @@ def _graph_ops() -> dict[str, set[str]]:
         for g in gs:
             out.setdefault(g.name, set()).update(n.op.name for n in g.inner if isinstance(n, CallNode))
     return out
+
+
+def _sql_params(params: Any) -> Any:
+    """SQL parameters as JSON values; a value JSON has no type for (a datetime, a date) is
+    its `str`, which SQL compares and casts like the literal."""
+    return json.loads(json.dumps(params, default=str))
 
 
 def _check_doc(name: str, doc: str | None) -> None:

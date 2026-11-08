@@ -459,6 +459,19 @@ def test_params_enter_the_key_and_are_values(p):
     assert (progress_of(j, "part")["done"], progress_of(j, "part")["cached"]) == (0, 6)
 
 
+def test_params_take_dates_in_views_and_queries(p):
+    import datetime
+
+    p.table("t", [{"id": str(i), "d": datetime.datetime(2020, 1, 1 + i)} for i in range(3)])
+    after = {"d": datetime.datetime(2020, 1, 2)}
+    for store in (True, False):
+        v = p.view("later", "SELECT _id, d FROM t WHERE d > :d", params=after, store=store)
+        j = p.run(v).wait()
+        assert j.status == "succeeded", j._error
+        assert rows(p, "SELECT _id FROM later") == [{"_id": "2"}]
+    assert rows(p, "SELECT _id FROM t WHERE d > ?", [datetime.datetime(2020, 1, 2)]) == [{"_id": "2"}]
+
+
 def test_a_views_leading_comments_are_its_description(p):
     p.table("t", [{"id": "a", "ok": True}])
     v = p.view("good", "-- Good rows only.\n-- Second line.\nSELECT _id FROM t WHERE ok")
