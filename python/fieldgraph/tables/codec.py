@@ -339,7 +339,7 @@ def encode(
         fast = _encode_uniform(name, values, hint)
         return fast if fast is not None else _encode_general(name, values, put_blob, hint)
     except _Unfit as e:
-        raise ValueError(f"column {name!r}: {e}") from None
+        raise _Unfit(f"column {name!r}: {e}") from None
 
 
 def _encode_general(
