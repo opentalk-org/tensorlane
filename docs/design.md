@@ -36,7 +36,7 @@ with them, not with new features.
    in SQL as `t FOR VERSION AS OF '<job or call>'`, and every job records what it read.
 4. **One run rule.** `p.run` runs the listed nodes and nothing else.
    - A listed table is the whole dataset: the node producing its rows and every current
-     column. A listed column is that column.
+     column. A listed column is that column, not the table's other columns.
    - Listed nodes read each other live (streaming); so do they read listed editable tables.
    - Unlisted inputs are read at the version committed when the job starts.
    - The nodes of a feedback loop run together, as one node (section 3.10).
@@ -313,9 +313,9 @@ declared (`dict`, no annotation) fails with an error saying so.
 - A table target is the whole dataset. Listing a table lists the node producing its rows
   and every current column of it: the columns the script defines and, for each other column
   with a current recipe, that recipe (section 3.1). The per-cell cache makes the rows and
-  cells already computed hits. A table the script reopens by name (`p.table(name)`) keeps
-  its rows as committed and runs its columns.
-- Listing a column lists only the node computing it.
+  cells already computed hits. An op output or view the script reopens by name
+  (`p.table(name)`) keeps its rows as committed and runs its columns.
+- Listing a column lists the node computing it, not the table's other columns.
 - A `t.of(T)` table is produced by the call whose yields it selects: listing it runs that
   call.
 - Listed nodes stream into each other.
