@@ -170,14 +170,25 @@ pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
     })
 }
 
-/// Pick the column type for pieces of one column: the first non-null type.
+/// Merge nested null types across pieces of one column.
 pub fn common_type(pieces: &[&ArrayRef]) -> DataType {
-    pieces
+    let first = pieces
         .iter()
         .find(|p| p.data_type() != &DataType::Null && p.null_count() < p.len())
         .or_else(|| pieces.iter().find(|p| p.data_type() != &DataType::Null))
         .map(|p| p.data_type().clone())
-        .unwrap_or(DataType::Null)
+        .unwrap_or(DataType::Null);
+    let mut field = Field::new("value", first, true);
+    for piece in pieces {
+        let mut merged = field.clone();
+        if merged
+            .try_merge(&Field::new("value", piece.data_type().clone(), true))
+            .is_ok()
+        {
+            field = merged;
+        }
+    }
+    field.data_type().clone()
 }
 
 pub fn str_array(v: Vec<Option<String>>) -> ArrayRef {
@@ -212,7 +223,7 @@ where
 }
 
 /// Bring batches with different user columns to one schema: the union of their columns,
-/// each with the first non-null type (missing columns are null).
+/// merging nested null types (missing columns are null).
 pub fn unify(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
     let mut names: Vec<String> = Vec::new();
     for b in batches {
@@ -287,6 +298,22 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
+
+    #[test]
+    fn empty_nested_lists_merge_with_populated_lists() {
+        let null_words = DataType::List(Arc::new(Field::new("item", DataType::Null, true)));
+        let words = DataType::List(Arc::new(Field::new(
+            "item",
+            DataType::Struct(vec![Field::new("word", DataType::Utf8, true)].into()),
+            true,
+        )));
+        let empty = DataType::Struct(vec![Field::new("words", null_words, true)].into());
+        let populated = DataType::Struct(vec![Field::new("words", words, true)].into());
+        let a = new_null_array(&empty, 1);
+        let b = new_null_array(&populated, 1);
+        assert_eq!(common_type(&[&a, &b]), populated);
+        assert_eq!(common_type(&[&b, &a]), populated);
+    }
 
     #[tokio::test]
     async fn ids_are_deleted_before_the_next_batch_is_read() {

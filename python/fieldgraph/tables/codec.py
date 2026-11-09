@@ -288,6 +288,8 @@ def _hinted(v: Any, hint: _Kind) -> _Kind:
         return hint
     if hint.tag == "map" and isinstance(v, Mapping):
         return _map_kind(v, hint.key or _STR, hint.elem or _NULL)
+    if hint.tag in ("list", "tuple", "set", "frozenset"):
+        return _merge(hint, _kind(v))
     return _kind(v)
 
 
