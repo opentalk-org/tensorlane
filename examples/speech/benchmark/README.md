@@ -1,0 +1,101 @@
+# TTS benchmark
+
+The benchmark accepts a model, a synthesis callback, and voice references. It runs generation and separate cached Fieldgraph scoring operations, returns JSON, and renders a guided listening review. Model loading and model-specific generation stay in the callback.
+
+```python
+from examples.speech.benchmark import load_voices, run_benchmark, render_benchmark
+
+voices = load_voices("voices.json")
+
+def synth(model, request):
+    return model.generate(
+        text=request.text,
+        language=request.language,
+        reference_audio=request.voice.reference_audio,
+        reference_text=request.voice.reference_text,
+        seed=request.seed,
+    )  # WAV path, Audio(samples, sample_rate), or (samples, sample_rate)
+
+result = run_benchmark(model, synth, voices=voices, output_dir="run")
+render_benchmark(result, "review")
+```
+
+Adapt only the callback to each model's API. Use `name` and an immutable `revision` to identify checkpoints. Reuse `output_dir` to reuse cached results. A callback receives one active reference clip; the benchmark expands references and seeds automatically. Voices generate only their declared languages.
+
+## Voice inputs
+
+A selection-page export or this manifest works with `load_voices`:
+
+```json
+{
+  "voices": [
+    {
+      "id": "agent-pl",
+      "name": "Agent",
+      "language": "pl",
+      "references": [
+        {"id": "a", "audio": "references/a.wav", "text": "Dzień dobry. W czym mogę pomóc?"},
+        {"id": "b", "audio": "references/b.wav", "text": "Proszę zaczekać, sprawdzę pańskie zgłoszenie."}
+      ]
+    }
+  ]
+}
+```
+
+Each voice needs at least two distinct recordings with transcripts. Relative paths resolve against the manifest. Python callers can construct `Voice(..., references=(Reference(...), Reference(...)))` directly. The default uses all cases and two seeds per reference. Thirteen voices with two references each produce four generations per case and voice.
+
+## Fieldgraph pipeline
+
+Requests use literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, and conditioning fields). Operators receive those columns directly; no request JSON column is stored or parsed.
+
+- `references.generated` imports reference audio as typed blobs.
+- `references.acoustic`, `asr`, `voice`, `utmos`, `pesq` score reference recordings separately.
+- `references.features` derives local tempo, aligned text errors, marked-ending pitch range, and spectral balance.
+- `voice_calibration` groups reference measurements by voice; `thresholds` stores typed reference baselines and criterion ranges.
+- `samples.generated` calls the caller's synthesis function once per uncached request.
+- `samples.acoustic`, `asr`, `voice`, `utmos`, `pesq`, `features` are independent cached columns.
+- `repeats.consistency` measures minimum identity similarity across references and seeds for the same voice and text.
+- `decisions.criteria` joins sample measurements, reference thresholds, and repeat similarity. Each criterion stores its value, allowed range, failure decision, applicability, and provenance.
+- `voice_results.summary` aggregates criteria and core metrics per voice through a separate cached operation.
+
+Changing a threshold does not rerun synthesis or measurement. Changing the speaker encoder does not invalidate ASR or UTMOS. Scores and decisions are native Fieldgraph structs; exported JSON and HTML read those rows.
+
+```python
+import fieldgraph as fg
+p = fg.project("tts-benchmark", store="run/store")
+rows = p.sql("SELECT _id, criteria FROM decisions").to_pylist()
+```
+
+## Decisions and review
+
+All criterion questions describe problems: **Yes means failure**. Any affirmative hard gate disqualifies the voice in that evaluation. Missing measurements remain pending; irrelevant checks are marked not applicable. Automatic ranking places voices with hard failures last, then uses the fraction of applicable criteria passed, including missing checks in the denominator. An automatic suggestion never creates a human approval. Model budget exhaustion should raise `GenerationLimitError`; callback deadlines should raise `TimeoutError`, which remain explicit failure rows.
+
+The page starts with per-voice automatic ranks and editable manual ranks. Review shows both reference recordings, the generated sample, another generation for comparison, and all yes/no checks together. It advances through each sample and then the next voice. The results page compares automatic values and decisions against human decisions in one table, filtered by voice and sample. Reviews, notes, and manual ranks persist in browser storage, keyed by the actual generated audio. JSON export includes human verdicts per voice and for the checkpoint. Failed generations can be skipped and remain pending.
+
+Automatic criteria are **screening proxies**, not validated perceptual judgments. The WER/CER check fails when WER exceeds 0.08 or CER exceeds 0.04, excluding confirmed looping. Pronunciation uses acoustic phoneme evidence from the pinned multilingual XLSR checkpoint, independently of the Parakeet transcript. Pitch variation and marked-ending F0 range cannot establish appropriate emotion or question intonation. Human listening confirms these categories.
+
+`samples.pronunciation` and `references.pronunciation` are separate cached, batched Fieldgraph operations. Parakeet timestamps locate word windows; phonetic CTC paths find the expected sounds within those windows. English accepts eSpeak US and UK variants; Polish uses eSpeak Polish. Each word records its acoustic margin, detected and expected phones, confidence, timestamp, and overlap with a transcript substitution. Missing words, shared numeric timestamps, unsupported phones, and insufficient evidence remain unresolved. Words shorter than three phonemes are not evaluated.
+
+`pronunciation_calibration` derives separate PL/EN thresholds from reference words: the first percentile minus 0.5, capped at -2 log units per phone, with at least 30 words. Candidates also require acoustic confidence of 0.65. These thresholds need human validation; they do not establish accent correctness. A candidate sharing a word with a failed WER/CER check remains visible but adds no second pronunciation penalty. An acoustic candidate on a different word remains a separate finding. Raw WER/CER are never changed. Unresolved words keep an otherwise unflagged pronunciation check pending.
+
+Thresholds use the supplied recordings with explicit operational margins and floor values. Two clips are a small calibration sample. Reference transcripts should be independently checked; reusing ASR-generated transcripts can bias the reference WER baseline. Large WER alone is not looping: the loop rule also requires repeated trigrams and excess generated words. Excess duration has a separate reference-rate check; generation deadline failures are retained.
+
+## Corpus
+
+The PL/EN corpus contains independent call-center texts and paired translations. Numbers, dates, amounts, and symbols are written as words. It includes one/two/three words, one/two/three sentences, independent texts near fifty, one hundred, one hundred fifty, two hundred, two hundred fifty, three hundred, four hundred, and five hundred characters; two question and two exclamation scenarios; commas, periods, ellipsis, quotations, mixed punctuation, tongue twisters, uppercase words, and expressive scenarios.
+
+## Measurements and workers
+
+`Evaluation` selects the scoring device and worker. Local CPU is the default. `Evaluation(device="cuda")` requires local CUDA; a Fieldgraph cluster uses native workers with `worker_env` pointing to a locked uv environment. The benchmark never rents GPUs. Metric operations use separate `Acoustic`, `ASR`, `VoiceSimilarity`, `UTMOS`, and `PESQ` classes. PESQ is unavailable without a matching codec/aligned reference.
+
+Voice similarity uses WeSpeaker ResNet34-LM pinned to `f0c48c298fd835726c27956a5d617bad7115627e`. UTMOS and ASR revisions are pinned in the environment and `Evaluation`. A requested CUDA worker fails if its GPU provider is unavailable.
+
+The callable API and graph wiring are in `run.py`, measurements in `metrics.py`, calibrated decisions in `criteria.py`, voice loading in `voices.py`, and guided HTML export in `render.py` and `report/`. Checkpoint implementations live in [models](../models/). Fieldgraph owns worker processes, transport, environments, and retries.
+
+## Validation
+
+```sh
+PYTHONPATH=. examples/speech/benchmark/.venv/bin/python -m unittest discover -s examples/speech/benchmark/tests -v
+```
+
+`tests/review.cjs` exercises the guided page in Chromium with Playwright, including resume, manual ranks, all checks, export, and failed sample handling. `python -m examples.speech.benchmark.diagram run/results.json` exports the native diagram of an actual benchmark job. It does not register dummy jobs.

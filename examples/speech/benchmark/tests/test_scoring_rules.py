@@ -1,0 +1,326 @@
+import copy
+import unittest
+
+from examples.speech.benchmark.alignment import normalize_words, tokens
+from examples.speech.benchmark.criteria import Features, RepeatScore, calibrate, decide, repeat_similarity
+from examples.speech.benchmark.prosody import MarkedEnding, local_tempo_ratio
+
+
+def reference(embedding):
+    return dict(
+        embedding=embedding,
+        metrics=dict(
+            wer=0.0,
+            cer=0.0,
+            phonemes_per_second=10.0,
+            utmosv2=4.0,
+            clipping_ratio=0.0,
+            click_prominence=0.0,
+            nisqa_noisiness=4.0,
+            nisqa_discontinuity=4.0,
+            nisqa_coloration=4.0,
+        ),
+        features=dict(pitch_range=4.0, spectral_ratio=-10.0, tempo_ratio=1.0),
+        events=[dict(label="Laughter", score=0.01)],
+    )
+
+
+class RuleTests(unittest.TestCase):
+    def setUp(self):
+        self.calibration = calibrate("voice", [reference([1.0, 0.0]), reference([0.8, 0.6])])
+        self.features = Features(
+            reference_words=20,
+            word_count=20,
+            repeated_fraction=0.0,
+            tempo_ratio=1.0,
+            pitch_range=4.0,
+            marked_endings=[MarkedEnding("question", 3.0, -2.0, 0.0)],
+        )
+        self.metrics = dict(
+            wer=0.0,
+            cer=0.0,
+            phoneme_count=20,
+            phonemes_per_second=10.0,
+            voice_similarity=0.9,
+            utmosv2=4.0,
+            clipping_ratio=0.0,
+            click_prominence=0.0,
+            nisqa_noisiness=4.0,
+            nisqa_discontinuity=4.0,
+            nisqa_coloration=4.0,
+            audio_events=[dict(label="Laughter", score=0.01)],
+            punctuation_events=[
+                dict(kind="comma", duration_s=0.075, after="hello"),
+                dict(kind="dot", duration_s=0.15, after="there"),
+            ],
+        )
+        self.generated = dict(status="ok", duration_s=2.0)
+        self.repeat = RepeatScore(0.9, 2, 2, 1.0, 1.0, 1.0)
+
+    def decisions(self, **changes):
+        metrics = {**self.metrics, **changes}
+        return {
+            c.name: c
+            for c in decide(
+                "Hello, there. Are you ready?",
+                self.generated,
+                metrics,
+                self.features,
+                self.calibration,
+                self.repeat,
+            )
+        }
+
+    def test_identity_uses_independent_reference_similarity_minus_margin(self):
+        limit = next(v for v in self.calibration.limits if v.name == "wrong_speaker")
+        self.assertAlmostEqual(limit.lower, 0.72)
+        self.assertTrue(self.decisions(voice_similarity=0.71)["wrong_speaker"].failed)
+        self.assertFalse(self.decisions(voice_similarity=0.73)["wrong_speaker"].failed)
+
+    def test_fixed_error_thresholds_and_loop_exclusion(self):
+        self.assertTrue(self.decisions(wer=0.081)["skipped_words"].failed)
+        self.assertFalse(self.decisions(wer=0.08)["skipped_words"].failed)
+        self.assertTrue(self.decisions(cer=0.041)["skipped_words"].failed)
+        self.assertIsNone(self.decisions(cer=0.041)["mispronunciation"].failed)
+        self.generated["duration_s"] = 5.0
+        self.features.word_count = 60
+        decisions = self.decisions(wer=1.2, cer=0.9)
+        self.assertTrue(decisions["not_stopping"].failed)
+        self.assertEqual(decisions["skipped_words"].applicability, "not_applicable")
+        self.assertIsNone(decisions["skipped_words"].failed)
+        self.assertIsNone(decisions["mispronunciation"].failed)
+
+    def test_duration_alone_is_warning_and_does_not_hide_text_errors(self):
+        self.generated["duration_s"] = 8.0
+        checks = self.decisions(wer=0.1, cer=0.05)
+        self.assertIsNone(checks["not_stopping"].failed)
+        self.assertTrue(checks["skipped_words"].failed)
+        self.assertIsNone(checks["mispronunciation"].failed)
+        self.assertEqual(checks["skipped_words"].applicability, "applicable")
+
+    def test_duration_allows_reference_boundary_and_punctuation_pauses(self):
+        self.calibration.baseline.boundary_s = 0.4
+        self.calibration.baseline.comma_pause_s = 0.15
+        self.calibration.baseline.dot_pause_s = 0.3
+        self.calibration.baseline.unmarked_gap_s = 0.01
+        self.generated["duration_s"] = 1.2
+        checks = self.decisions(phoneme_count=5)
+        self.assertFalse(checks["not_stopping"].failed)
+        self.assertLess(checks["not_stopping"].value, 2.0)
+
+    def test_pace_and_every_punctuation_boundary(self):
+        self.features.tempo_ratio = 1.81
+        self.assertTrue(self.decisions()["tempo_changes"].failed)
+        self.assertFalse(self.decisions()["punctuation_ignored"].failed)
+        self.metrics["punctuation_events"][0]["duration_s"] = 0.074
+        self.assertTrue(self.decisions()["punctuation_ignored"].failed)
+        self.metrics["punctuation_events"][0]["duration_s"] = 0.075
+        self.metrics["punctuation_events"][1]["duration_s"] = 0.149
+        self.assertTrue(self.decisions()["punctuation_ignored"].failed)
+
+    def test_clarity_only_has_lower_reference_margin(self):
+        self.assertFalse(self.decisions(utmosv2=3.6)["bad_quality"].failed)
+        self.assertTrue(self.decisions(utmosv2=3.59)["bad_quality"].failed)
+        self.assertFalse(self.decisions(utmosv2=4.8)["bad_quality"].failed)
+
+    def test_vocalization_is_audio_event_evidence(self):
+        self.assertFalse(self.decisions()["hallucinated_vocalizations"].failed)
+        self.assertTrue(
+            self.decisions(audio_events=[dict(label="Laughter", score=0.5)])[
+                "hallucinated_vocalizations"
+            ].failed
+        )
+
+    def test_artifacts_include_clicks_discontinuity_and_noise(self):
+        self.assertFalse(self.decisions()["acoustic_artifact"].failed)
+        for changes in [
+            dict(click_prominence=20.0),
+            dict(nisqa_discontinuity=3.4),
+            dict(nisqa_noisiness=3.4),
+            dict(nisqa_coloration=3.0),
+        ]:
+            self.assertTrue(self.decisions(**changes)["acoustic_artifact"].failed)
+
+    def test_consistency_checks_identity_rate_local_timing_and_intonation(self):
+        self.assertFalse(self.decisions()["inconsistent_generations"].failed)
+        for key, value in [
+            ("minimum_similarity", 0.7),
+            ("rate_ratio", 1.3),
+            ("intonation_rms", 3.1),
+            ("local_rate_ratio", 1.6),
+        ]:
+            original = copy.deepcopy(self.repeat)
+            setattr(self.repeat, key, value)
+            self.assertTrue(self.decisions()["inconsistent_generations"].failed, key)
+            self.repeat = original
+        raw = repeat_similarity(
+            [[1.0, 0.0], [1.0, 0.0]], [10, 10], [[-3, 3], [3, -3]], [[0.2] * 8, [0.2] * 8]
+        )
+        self.assertEqual(raw.minimum_similarity, 1.0)
+        self.assertAlmostEqual(raw.intonation_rms, 6.0)
+
+    def test_exclamation_failure_requires_both_alternative_cues(self):
+        for pitch, energy, failed in [
+            (None, 0.0, None),
+            (0.2, None, None),
+            (3.0, None, False),
+            (None, 3.0, False),
+            (0.2, 0.0, True),
+        ]:
+            self.features.marked_endings = [MarkedEnding("exclamation", pitch, None, energy)]
+            self.assertIs(self.decisions()["question_exclamation_ignored"].failed, failed)
+
+    def test_marked_ending_rules_allow_falling_questions_and_energy_exclamations(self):
+        self.assertFalse(self.decisions()["question_exclamation_ignored"].failed)
+        self.features.marked_endings = [MarkedEnding("question", 0.3, 0.0, 0.0)]
+        self.assertTrue(self.decisions()["question_exclamation_ignored"].failed)
+        self.features.marked_endings = [MarkedEnding("exclamation", 0.2, 0.0, 3.0)]
+        self.assertFalse(self.decisions()["question_exclamation_ignored"].failed)
+        self.features.marked_endings[0].energy_delta = 0.1
+        self.assertTrue(self.decisions()["question_exclamation_ignored"].failed)
+        self.features.marked_endings = [MarkedEnding("unaligned", None, None, None)]
+        self.assertIsNone(self.decisions()["question_exclamation_ignored"].failed)
+
+    def test_tempo_uses_parakeet_word_times_and_excludes_pauses(self):
+        words = [dict(word="hello", start=i * 2.0, end=i * 2.0 + 0.25) for i in range(8)]
+        self.assertAlmostEqual(local_tempo_ratio(words), 1.0)
+
+
+class NormalizationTests(unittest.TestCase):
+    def check(self, language, reference_text, asr):
+        words = [dict(word=w, start=i * 0.25, end=(i + 1) * 0.25) for i, w in enumerate(asr.split())]
+        actual = normalize_words(words, reference_text, language)
+        self.assertEqual([w["word"] for w in actual], tokens(reference_text))
+
+    def test_polish_currency(self):
+        self.check(
+            "pl",
+            "Na rachunku pozostało sto dwadzieścia trzy euro i czterdzieści pięć centów.",
+            "Na rachunku pozostało 123,45 euro.",
+        )
+
+    def test_english_currency(self):
+        self.check(
+            "en",
+            "The balance is one hundred twenty three euros and forty five cents.",
+            "The balance is 123.45 euros.",
+        )
+
+    def test_numbers_and_polish_date(self):
+        self.check("pl", "siedemset dwadzieścia pięć", "725")
+        self.check("en", "seven hundred twenty five", "725")
+        self.check(
+            "pl",
+            "drugiego listopada dwa tysiące dwudziestego szóstego roku o ósmej zero pięć",
+            "2 listopada 2026 roku o 08:05",
+        )
+        self.check("en", "November second twenty twenty six at eight oh five", "November 2nd 2026 at 08:05")
+
+    def test_integer_currency_does_not_invent_zero_cents(self):
+        self.check(
+            "en", "one hundred twenty three euros and forty five cents", "123 euros and forty five cents"
+        )
+        self.check(
+            "pl",
+            "sto dwadzieścia trzy złote i czterdzieści pięć groszy",
+            "123 złotych i czterdzieści pięć groszy",
+        )
+
+    def test_incorrect_numeric_value_stays_incorrect(self):
+        words = normalize_words([dict(word="724", start=0, end=1)], "siedemset dwadzieścia pięć", "pl")
+        self.assertNotEqual([w["word"] for w in words], tokens("siedemset dwadzieścia pięć"))
+
+
+class AlignedProsodyTests(unittest.TestCase):
+    def test_flat_and_moving_question_endings(self):
+        import numpy as np
+
+        from examples.speech.benchmark.prosody import aligned_prosody
+
+        rate = 16000
+        audio = (0.1 * np.sin(2 * np.pi * 200 * np.arange(3 * rate) / rate)).astype(np.float32)
+        words = [
+            dict(word=w, start=a, end=b)
+            for w, a, b in [("hello", 1.0, 1.4), ("are", 1.5, 1.8), ("you", 2.0, 2.4), ("ready", 2.5, 2.9)]
+        ]
+        flat = np.full(300, 200.0)
+        flat[:100] = 800.0  # Unaligned sound must not influence the speech pitch baseline.
+        endings, profile, durations = aligned_prosody("Hello, are you ready?", words, flat, 0.01, audio, rate)
+        self.assertEqual(endings[0].pitch_range, 0.0)
+        self.assertTrue(all(v is None or abs(v) < 1e-6 for v in profile))
+        self.assertEqual(len(durations), 4)
+        falling = flat.copy()
+        falling[250:290] = np.linspace(300, 150, 40)
+        endings, _, _ = aligned_prosody("Hello, are you ready?", words, falling, 0.01, audio, rate)
+        self.assertGreater(endings[0].pitch_range, 5.0)
+        self.assertLess(endings[0].pitch_slope, 0.0)
+
+    def test_exclamation_detects_local_energy_emphasis(self):
+        import numpy as np
+
+        from examples.speech.benchmark.prosody import aligned_prosody
+
+        rate = 16000
+        audio = (0.1 * np.sin(2 * np.pi * 200 * np.arange(3 * rate) / rate)).astype(np.float32)
+        audio[round(2.5 * rate) :] *= 4
+        words = [
+            dict(word=w, start=a, end=b)
+            for w, a, b in [
+                ("please", 1.0, 1.4),
+                ("wait", 1.5, 1.8),
+                ("right", 2.0, 2.4),
+                ("there", 2.5, 2.9),
+            ]
+        ]
+        endings, _, _ = aligned_prosody("Please wait right there!", words, [200.0] * 300, 0.01, audio, rate)
+        self.assertGreater(endings[0].energy_delta, 10.0)
+        self.assertEqual(endings[0].pitch_range, 0.0)
+
+
+class SharedAlignmentTests(unittest.TestCase):
+    def test_expanded_tokens_do_not_invent_per_word_timing_or_pitch(self):
+        import numpy as np
+
+        from examples.speech.benchmark.prosody import aligned_prosody
+
+        words = [
+            dict(word=w, start=a, end=b)
+            for w, a, b in [
+                ("say", 0.0, 0.2),
+                ("one", 0.3, 1.3),
+                ("hundred", 0.3, 1.3),
+                ("twenty", 0.3, 1.3),
+                ("three", 0.3, 1.3),
+                ("now", 1.4, 1.8),
+            ]
+        ]
+        audio = np.sin(2 * np.pi * 200 * np.arange(32000) / 16000).astype(np.float32)
+        _, profile, durations = aligned_prosody(
+            "Say one hundred twenty three now.", words, [200.0] * 200, 0.01, audio, 16000
+        )
+        self.assertEqual(durations[1:5], [None] * 4)
+        self.assertEqual(profile[2:10], [None] * 8)
+        self.assertAlmostEqual(durations[0], 0.2)
+
+    def test_word_timings_and_energy_do_not_require_f0(self):
+        import numpy as np
+
+        from examples.speech.benchmark.prosody import aligned_prosody
+
+        audio = (0.1 * np.sin(2 * np.pi * 200 * np.arange(48000) / 16000)).astype(np.float32)
+        audio[40000:] *= 4
+        words = [
+            dict(word=w, start=a, end=b)
+            for w, a, b in [
+                ("please", 1.0, 1.4),
+                ("wait", 1.5, 1.8),
+                ("right", 2.0, 2.4),
+                ("there", 2.5, 2.9),
+            ]
+        ]
+        endings, profile, durations = aligned_prosody(
+            "Please wait right there!", words, [], 0.01, audio, 16000
+        )
+        self.assertTrue(all(v is not None for v in durations))
+        self.assertTrue(all(v is None for v in profile))
+        self.assertGreater(endings[0].energy_delta, 10.0)
