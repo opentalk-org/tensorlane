@@ -552,6 +552,39 @@ def test_a_lease_node_lost_while_tailing_a_source_leaves_no_gaps(tmp_path, monke
         c.close()
 
 
+def test_a_split_job_leased_again_while_its_source_writes_runs_whole(tmp_path, monkeypatch, module, counter):
+    """A job leased again runs its source again, which rewrites the rows it wrote: leases
+    tailing the table would read those rows out of table order. It runs on one node."""
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="300", FG_REJOIN_GRACE_MS="2000")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        home = c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path, slow=0.01)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500, pause=0.2))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out)
+        wait_for(lambda: sum(e["op"] == "consume" for e in counter()) > 100, 90, "rows at the consumer")
+        c.kill_server()
+        home.kill()
+        c.start_server()
+        c.node("t2", ["trainer"])
+        p2 = fg.project(p.name, cluster=c.address)
+        assert rows(p2, "SELECT count(*) AS n FROM nums")[0]["n"] < 1500, "the source still writes"
+        assert p2.job(job.id).wait(240).status == "succeeded", p2.job(job.id)._error
+        assert rows(p2, "SELECT x, d FROM nums ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p2, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        after = [e for e in counter() if e["op"] == "double" and e["host"] in ("a", "b", "c")]
+        assert after, "the per-row op ran on the cpu nodes"
+    finally:
+        c.close()
+
+
 def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:

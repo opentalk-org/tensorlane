@@ -142,6 +142,10 @@ pub(crate) struct JobState {
     pub project: String,
     pub plan: JobPlan,
     pub generation: AtomicU64,
+    /// It runs on this node whole (its home node, not split, no partition leases): the job
+    /// a rejoin after a coordinator restart reports. A restarted coordinator does not know
+    /// the leases of split and partitioned jobs and leases those again.
+    whole: AtomicBool,
     /// Where its workers run; the coordinator sends a new one when a machine holding some
     /// is lost.
     placement: Mutex<Vec<Placement>>,
@@ -751,6 +755,7 @@ impl NodeHost {
                 .lock()
                 .unwrap()
                 .iter()
+                .filter(|(_, j)| j.whole.load(Ordering::SeqCst))
                 .map(|(id, j)| (id.clone(), j.generation.load(Ordering::SeqCst)))
                 .collect();
             match join_coordinator(&self.opts, Some(&self.id), jobs).await {
@@ -830,7 +835,8 @@ impl NodeHost {
                     chunked,
                 } => {
                     // Registered in frame order, so a `Cancel` sent after the lease finds it.
-                    let registered = node.register(&project, &plan, placement, generation);
+                    let whole = home == node.id && !chunked && plan.split.is_none();
+                    let registered = node.register(&project, &plan, placement, generation, whole);
                     let me = node.clone();
                     tokio::spawn(async move {
                         let (p, job) = (project.clone(), plan.job_id.clone());
@@ -1006,11 +1012,13 @@ impl NodeHost {
         plan: &JobPlan,
         placement: Vec<Placement>,
         generation: u64,
+        whole: bool,
     ) -> Result<Registered> {
         let job_id = &plan.job_id;
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(j) = jobs.get(job_id) {
             j.generation.store(generation, Ordering::SeqCst);
+            j.whole.store(whole, Ordering::SeqCst);
             *j.placement.lock().unwrap() = placement;
             return Ok(Registered::Running(j.clone()));
         }
@@ -1031,6 +1039,7 @@ impl NodeHost {
             project: project.to_string(),
             plan: plan.clone(),
             generation: AtomicU64::new(generation),
+            whole: AtomicBool::new(whole),
             placement: Mutex::new(placement),
             specs,
             cancelled: AtomicBool::new(false),

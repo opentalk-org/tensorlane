@@ -360,7 +360,10 @@ Rust serving the per-row op `double`.
 - When the coordinator goes away, node runtimes keep running their jobs (calls to it wait)
   and dial it again. `fg server` keeps unfinished jobs and the lease generation in
   `<FG_STATE_DIR>/jobs.json`; a node that rejoins under its id keeps the jobs it reports,
-  under their generation, and catches up edits of live tables from the store. Jobs no
+  under their generation, and catches up edits of live tables from the store. A node
+  reports only the jobs it runs whole as their home node: the restarted coordinator does
+  not know the partition leases of a split or partitioned job, so it leases such a job
+  again (a split job then runs whole on one node, `docs/features/partitions.md`). Jobs no
   node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again.
 - A client whose coordinator connection drops dials it again at its next call, for up to
   60 s (`apps/py/src/client.rs`). A `wait`, `progress`, `cancel` or `pin` that was in
