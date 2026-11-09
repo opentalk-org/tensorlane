@@ -304,9 +304,7 @@ def test_8_3_train_on_data_someone_else_prepared(tmp_path):
         rows_view, rows_view, initial_checkpoint=Checkpoint("tiny"), learning_rate=1e-3, steps=4, seed=0
     )  # [7]
     me.table("my_ckpts", run.of(Checkpoint))  # [8]
-    # [9] lists the view too: unlisted, it would be read as committed (rule 4), and it has no
-    # committed version yet (architecture 8.3 lists only rows.pitch and run).
-    job = me.run(rows_view, rows_view.pitch, run).wait(60)  # [9]
+    job = me.run(rows_view, run).wait(60)  # [9]
     assert job.status == "succeeded", job._error
     assert len(rows(me, "SELECT pitch FROM my_rows WHERE pitch IS NOT NULL")) == 4
     # the team adds data: with FOR VERSION AS OF, a rerun is all hits

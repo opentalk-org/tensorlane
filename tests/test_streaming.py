@@ -1117,15 +1117,27 @@ def test_a_failing_gate_stops_the_trainer(p, tmp_path):
     assert rows(p, "SELECT op FROM fg.errors")[0]["op"].endswith("gate")
 
 
-def test_a_listed_table_read_directly_and_through_an_unlisted_column_is_rejected(p):
+def twice_of(x: int) -> Iterator[dict]:
+    yield {"y": x}
+    yield {"y": 2 * x}
+
+
+def test_a_listed_table_read_directly_and_through_an_unlisted_per_row_op_is_rejected(p):
     t = p.table("t", [{"id": "a", "x": 1}])
-    t["m"] = fg.op(lambda x: x * 2, name="double")(t.x)
-    p.run(t["m"]).wait()
-    v = p.view("v", "SELECT _id, x, m FROM t")
-    with pytest.raises(Exception, match="double"):
+    m = p.table("m", fg.op(twice_of, key=None)(t.x))
+    p.run(m).wait()
+    v = p.view("v", "SELECT m._id, t.x, m.y FROM t JOIN m ON m._parent = t._id")
+    with pytest.raises(Exception, match="twice_of"):
         p.run(t, v)
-    job = p.run(t, t["m"], v).wait()
+    job = p.run(t, m, v).wait()
     assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT x, y FROM v ORDER BY y") == [{"x": 1, "y": 1}, {"x": 1, "y": 2}]
+    # A listed table lists its columns, so a view naming one reads it live.
+    t["c"] = fg.op(lambda x: x * 3, name="triple")(t.x)
+    u = p.view("u", "SELECT _id, x, c FROM t")
+    job = p.run(t, u).wait()
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT c FROM u") == [{"c": 3}]
     # A view that does not name the column does not read it through its op.
     w = p.view("w", "SELECT _id, x + 1 AS y FROM t WHERE x > 0")
     job = p.run(t, w).wait()

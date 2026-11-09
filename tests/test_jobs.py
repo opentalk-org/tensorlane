@@ -43,6 +43,33 @@ def test_unlisted_inputs_read_at_job_start_and_recorded(p):
     assert {i["table"] for i in job["inputs"]} == {"t"}
 
 
+def test_a_listed_table_runs_its_columns(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    t["e"] = fg.op(plus_one)(t.d)
+    j = p.run(t).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"double", "plus_one"}
+    assert rows(p, "SELECT d, e FROM t") == [{"d": 2, "e": 3}]
+
+
+def numbers_upto(n: int) -> Iterator[dict]:
+    for i in range(n):
+        yield {"id": f"r{i}", "v": i}
+
+
+def test_rerunning_a_source_runs_its_columns(p):
+    cfg = p.table("cfg", [{"id": "a", "n": 3}])
+    src = p.table("src", fg.op(numbers_upto)(cfg.n))
+    src["d"] = fg.op(double)(src.v)
+    assert p.run(src).wait().status == "succeeded"
+    cfg.update("a", n=5)
+    j = p.run(src).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(d) AS d FROM src") == [{"n": 5, "d": 5}]
+    assert (progress(j)["double"]["cached"], progress(j)["double"]["done"]) == (3, 2)
+
+
 def bundled(p, job_id: str, name: str) -> str:
     """A file of the code bundle `fg.jobs` records for a job."""
     [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])
@@ -976,6 +1003,34 @@ def test_a_new_script_runs_a_stored_column_without_declaring_it(p, module):
         fresh(p).run(fresh(p).table("t").loud)
     with pytest.raises(ValueError, match="not a computed column"):
         fresh(p).run(fresh(p).table("t").text)
+
+
+def test_a_new_script_runs_the_stored_columns_of_a_listed_table(p, module):
+    m = module(SHOUT.format(bang="!"))
+    t = p.table("t", [{"id": "a", "text": "hi"}])
+    t["loud"] = fg.op(m.shout)(t.text)
+    t["n"] = fg.op(double_len)(t.text)
+    words = p.table("words", fg.op(split, key=None)(t.text))
+    words["n"] = fg.op(double_len)(words.w)
+    assert p.run(t, words).wait().status == "succeeded"
+
+    q = fresh(p)
+    clips = q.table("t")
+    clips.append([{"id": "b", "text": "yo"}])
+    j = q.run(clips).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(q, "SELECT _id, loud, n FROM t ORDER BY _pos") == [
+        {"_id": "a", "loud": "HI!", "n": 4},
+        {"_id": "b", "loud": "YO!", "n": 4},
+    ]
+    assert (progress(j)["shout"]["done"], progress(j)["shout"]["cached"]) == (1, 1)
+    j = q.run(q.table("words")).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"double_len"}, "a reopened op output keeps its rows as committed"
+
+    module(SHOUT.format(bang="?"))
+    with pytest.raises(ValueError, match="the code of op 'shout' changed since job"):
+        fresh(p).run(fresh(p).table("t"))
 
 
 def test_a_new_script_runs_two_stored_columns_of_one_table(p, module):

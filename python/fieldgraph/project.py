@@ -502,7 +502,8 @@ class Project:
         limit: int | None = None,
         name: str | None = None,
     ) -> Job:
-        """Run the nodes that produced the targets. Nothing else runs."""
+        """Run the nodes that produced the targets (a table: its rows and every current
+        column). Nothing else runs."""
         if not targets:
             raise ValueError("p.run needs at least one target")
         if limit is not None and (not isinstance(limit, int) or limit < 1):
@@ -596,6 +597,16 @@ class Project:
         """Attach to an existing job."""
         self._runtime.status(id)
         return Job(self, id)
+
+    def _stored_columns(self, table: Table) -> None:
+        """Define on `table` every column with a current recipe that the script does not define."""
+        found = self.sql(
+            'SELECT "column" FROM fg.recipes WHERE table_name = ? AND current ORDER BY "column"',
+            [table.name],
+        ).to_pylist()
+        for r in found:
+            if r["column"] not in table._columns:
+                self._stored_column(table, r["column"])
 
     def _stored_column(self, table: Table, column: str) -> Column | None:
         """`table[column]` as its current recipe defines it, rebuilt from the job that defined

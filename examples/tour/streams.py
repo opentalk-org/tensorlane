@@ -109,7 +109,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
     # follow=True: a continuous job; rows appended while it runs flow in.
     inbox = p.table("inbox", [{"id": "m0", "text": "hello"}])
     inbox["chars"] = fg.op(length)(inbox.text)
-    job = p.run(inbox, inbox.chars, follow=True)
+    job = p.run(inbox, follow=True)
     wait_for(lambda: p.sql("SELECT chars FROM inbox").to_pylist() == [{"chars": 5}], what="the first row")
     inbox.append([{"id": "m1", "text": "is anyone there"}])
     wait_for(

@@ -160,15 +160,17 @@ class Project:
     def run(self, *targets: "Column | Table | Value", follow: bool = False,
             refresh: Sequence["Op"] = (), limit: int | None = None,
             name: str | None = None) -> "Job":
-        """Run the nodes that produced the targets: an op, or a whole @graph. Nothing else runs.
+        """Run the nodes that produced the targets. Nothing else runs. A Table is the whole
+        dataset: the node producing its rows and every current column. A Column is its op.
 
         Listed nodes stream into each other. Everything they read from unlisted nodes is
         read as committed when the job starts (recorded in fg.jobs.inputs). Unstored
         nodes run inside whoever reads them. Within each node, only rows/calls whose cache
         key is missing compute; streaming calls continue, rewind or start new (docs/design.md 3.5).
         A listed editable table is read live (rows written during the job flow in).
-        A listed column this script did not define runs its current recipe as the job that
-        defined it stored it (its op and arguments); it fails if that op's code changed since.
+        A listed column this script did not define, or such a column of a listed table, runs
+        its current recipe as the job that defined it stored it (its op and arguments); it
+        fails if that op's code changed since.
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these

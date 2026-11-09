@@ -23,6 +23,7 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
 - `id` becomes the row's `_id`. Appending an existing `id` again is an error; use
   `clips.update("main", audio=...)` to replace a row's fields.
 - Rows computed before are cache hits. `fg.calls.rows_cached` counts them.
+- `p.run(clips)` runs every column of the table, each by its stored recipe.
 - To run a whole chain, list its last output: `p.run(p.table("scores").mos)` computes
   every listed column's inputs that are missing.
 - `the code of op '…' changed since job` means the function was edited since the column

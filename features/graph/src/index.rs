@@ -365,19 +365,26 @@ impl<'a> GraphIndex<'a> {
         let mut live_tables = BTreeSet::new();
         for t in targets {
             match t {
-                Target::Table { table } => match self.producer(table) {
-                    Some(n) => {
+                // A table target is the whole dataset: its rows and every named column.
+                Target::Table { table } => {
+                    let spec = self.table(table)?;
+                    let columns: Vec<&str> = spec
+                        .columns
+                        .iter()
+                        .filter(|c| !c.name.starts_with('~'))
+                        .map(|c| c.node.as_str())
+                        .collect();
+                    if let Some(n) = self.producer(table) {
                         listed.insert(n.id.clone());
-                    }
-                    None => {
-                        if !matches!(self.table(table)?.source, TableSource::Editable) {
-                            return Err(Error::Planning(format!(
-                                "{table} is not defined here, so it cannot be run"
-                            )));
-                        }
+                    } else if matches!(spec.source, TableSource::Editable) {
                         live_tables.insert(table.clone());
+                    } else if columns.is_empty() {
+                        return Err(Error::Planning(format!(
+                            "{table} is not defined here, so it cannot be run"
+                        )));
                     }
-                },
+                    listed.extend(columns.into_iter().map(str::to_string));
+                }
                 Target::Column { table, column } => {
                     let n = self.column_node(table, column).ok_or_else(|| {
                         Error::Planning(format!("{table}.{column} is not a computed column"))
@@ -555,11 +562,16 @@ mod tests {
             .unwrap();
         assert_eq!(listed.into_iter().collect::<Vec<_>>(), vec!["n1"]);
         assert!(live.is_empty());
-        let (_, live) = g
+        let (listed, live) = g
             .listed(&[Target::Table {
                 table: "docs".into(),
             }])
             .unwrap();
+        assert_eq!(
+            listed.into_iter().collect::<Vec<_>>(),
+            vec!["n1"],
+            "a table target runs its columns"
+        );
         assert!(live.contains("docs"));
         assert_eq!(g.inputs(g.node("n1").unwrap())[0].columns, vec!["text"]);
     }

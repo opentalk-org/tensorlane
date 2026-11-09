@@ -645,7 +645,7 @@ impl Coordinator {
 
     /// The nodes a job without `limit=` runs: its targets', plus every node whose output, among
     /// the tables they write or read, a job with `limit=` committed last (design §3.9). Where
-    /// it committed rows, the table's producer and all its computed columns run.
+    /// it committed rows, the whole table is a target.
     async fn listed_completing_samples(
         &self,
         index: &GraphIndex<'_>,
@@ -659,7 +659,7 @@ impl Coordinator {
         let mut checked = BTreeSet::new();
         loop {
             let (listed, live_tables) = index.listed(&targets)?;
-            let mut more = BTreeSet::new();
+            let mut more = Vec::new();
             for id in &listed {
                 let written = index
                     .table_of(id)
@@ -693,21 +693,20 @@ impl Coordinator {
                              limit completes: define {t} and its columns in this script"
                         )));
                     }
-                    if rows && let Some(p) = index.producer(&t) {
-                        more.insert(p.id.clone());
-                    }
-                    for c in columns {
-                        if rows || parts.contains(&c.name) {
-                            more.insert(c.node.clone());
-                        }
+                    if rows {
+                        more.push(Target::Table { table: t });
+                    } else {
+                        more.extend(parts.into_iter().map(|column| Target::Column {
+                            table: t.clone(),
+                            column,
+                        }));
                     }
                 }
             }
-            more.retain(|n| !listed.contains(n));
             if more.is_empty() {
                 return Ok((listed, live_tables));
             }
-            targets.extend(more.into_iter().map(|node| Target::Node { node }));
+            targets.extend(more);
         }
     }
 

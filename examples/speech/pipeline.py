@@ -323,25 +323,23 @@ def base_call():
 
 
 # ── what to run: list the stages; everything unlisted is read as committed ─────
-# A stage output runs the steps of its stage that it reads. The columns named on `parts`
-# and on the ASR sets are read by nothing in their stage, so the runs list them.
+# A stage output runs the steps of its stage that it reads; a listed table runs every column
+# named on it (`parts`, the ASR sets).
 # In "all", style/voice prompts wait for the trained classifiers and TTS rows wait for the
 # final G2P model (init Values); drop classifiers or g2p_model from the list to use the
 # committed ones and stream immediately.
-processed = [parts.disagreement, parts.mos, parts.processed]
 RUNS = {
-    "all":        lambda: [recordings, *classifiers.values(), *processed, g2p_model,
+    "all":        lambda: [recordings, *classifiers.values(), parts, g2p_model,
                            *tts.values(), tts_model, tts_ckpts.eval,
-                           *(s.features for s in asr_sets.values()), asr_model,
-                           asr_ckpts.eval, best_asr, best_asr.export],
+                           *asr_sets.values(), asr_model, asr_ckpts.eval, best_asr],
     "classifiers": lambda: [*classifiers.values()],   # stage 2 only
     # a) process only the new audio, then retrain on all of tts_train
-    "new-audio":  lambda: [recordings, *processed, *tts.values(), tts_model],
+    "new-audio":  lambda: [recordings, parts, *tts.values(), tts_model],
     # b) and c) train on committed data only
     "train-tts":  lambda: [tts_model],
     "eval-tts":   lambda: [tts_ckpts.eval],                       # evaluate committed checkpoints
     # process new audio, then finetune the last model on the rows it never read
-    "finetune-new": lambda: [recordings, *processed, *tts.values(), *finetune_new(base_call())],
+    "finetune-new": lambda: [recordings, parts, *tts.values(), *finetune_new(base_call())],
 }
 
 if __name__ == "__main__":

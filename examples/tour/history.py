@@ -120,9 +120,9 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
 
     nums = p.table("numbers", fg.op(counter)(n=50))
     nums["d"] = fg.op(double)(nums.v)
-    p.run(nums, nums.d, limit=10).wait()
+    p.run(nums, limit=10).wait()
     dev = p.sql("SELECT count(*) AS n FROM numbers").to_pylist()
-    j = p.run(nums, nums.d).wait()
+    j = p.run(nums).wait()
     pr = {r["op"]: r for r in j.progress().to_pylist()}["double"]
     check(
         "limit=: a dev run, reused by the full run",

@@ -115,10 +115,10 @@ mode.
 │ client sends graph + targets │
 └──────────────┬───────────────┘
                v
-┌──────────────────────────────┐   rule 4: listed nodes run live; unlisted inputs
-│ plan (coordinator)           │   are read at the version committed at job start
-│ - op keys, call keys         │   (recorded in fg.jobs.inputs)
-│ - plan errors (follow+wait,  │
+┌──────────────────────────────┐   rule 4: a listed table lists its producer and
+│ plan (coordinator)           │   every column; listed nodes run live; unlisted
+│ - op keys, call keys         │   inputs are read at the version committed at
+│ - plan errors (follow+wait,  │   job start (recorded in fg.jobs.inputs)
 │   diamonds, waits in loops)  │
 └──────────────┬───────────────┘
                v
@@ -473,7 +473,7 @@ rows = p.view("my_rows", """
 rows["pitch"] = prosody(rows.audio)              # own preprocessing on top        # [6]
 run = my_train(rows, initial=mylib.Checkpoint("tiny"), steps=20_000)              # [7]
 p.table("my_ckpts", run.of(mylib.Checkpoint))                                     # [8]
-p.run(rows, rows.pitch, run)                                                      # [9]
+p.run(rows, run)                                                                  # [9]
 ```
 
 ```

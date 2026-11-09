@@ -180,17 +180,28 @@ def test_a_graph_output_runs_the_inner_steps_it_reads(p):
     parts = prepare(docs)
     j = p.run(parts).wait()
     assert j.status == "succeeded", j._error
-    assert set(progress(j)) == {"split"}, "the table's rows do not read its column n"
-    assert rows(p, "SELECT text, n FROM parts ORDER BY _pos") == [
-        {"text": "One two", "n": None},
-        {"text": "Three", "n": None},
-    ]
-    j = p.run(parts.n).wait()
-    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"split", "words"}, "a table target runs its columns"
     assert rows(p, "SELECT text, n FROM parts ORDER BY _pos") == [
         {"text": "One two", "n": 2},
         {"text": "Three", "n": 1},
     ]
+
+
+def test_a_returned_table_of_a_graph_runs_its_columns(p):
+    @fg.graph
+    def stage(src):
+        v = p.view("v", f"SELECT _id, x FROM {src.name}")
+        v["d"] = fg.op(times_ten)(v.x)
+        w = p.view("w", f"SELECT _id, x FROM {v.name} WHERE x > 1")
+        w["t"] = fg.op(plus_one)(w.x)
+        return v
+
+    src = p.table("src", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    v = stage(src)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"v", "times_ten"}, "w is not part of v"
+    assert rows(p, "SELECT _id, d FROM v ORDER BY _id") == [{"_id": "a", "d": 10}, {"_id": "b", "d": 20}]
 
 
 def plus_one(x: int) -> int:

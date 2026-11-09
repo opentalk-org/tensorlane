@@ -15,7 +15,7 @@ signature.
 1. Never copy an op or table to a new name (`_v2`, `_new`, `_fixed`). Edit it in place.
 2. Work only on what `fg.tables` and `fg.ops WHERE current` list. The rest is history.
 3. Put `LIMIT` on every query that can return many rows.
-4. List in `p.run` only what you were asked to compute. A run computes only what it lists.
+4. List in `p.run` only what you were asked to compute. A run computes only what it lists; a listed table computes every column on it.
 5. Read data with SQL. `p.get` copies it to the client; use it only for one small value.
 6. Let failures raise. Never catch an exception in an op to return it as a value (an
    error row, a score of -1, `None`): a returned value is a result and is cached. A

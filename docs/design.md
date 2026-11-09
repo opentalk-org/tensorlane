@@ -35,6 +35,8 @@ with them, not with new features.
 3. **Versions are data.** Every committed state of a table is a version. It is addressable
    in SQL as `t FOR VERSION AS OF '<job or call>'`, and every job records what it read.
 4. **One run rule.** `p.run` runs the listed nodes and nothing else.
+   - A listed table is the whole dataset: the node producing its rows and every current
+     column. A listed column is that column.
    - Listed nodes read each other live (streaming); so do they read listed editable tables.
    - Unlisted inputs are read at the version committed when the job starts.
    - The nodes of a feedback loop run together, as one node (section 3.10).
@@ -193,7 +195,8 @@ stay readable. The current ones are what the next script builds on:
   retention. It fails while a current definition or a running job reads the table.
 
 **Running a stored recipe.** A script that lists a column it does not define, such as
-`p.run(p.table("clips").text)`, runs the column's current recipe:
+`p.run(p.table("clips").text)`, or a table with such a column, runs the column's current
+recipe:
 - The client loads the op from the call sites of the job that defined the column
   (section 6) and calls it on the same arguments.
 - The op key is the stored one, so rows computed before are cache hits; only new rows run.
@@ -307,6 +310,12 @@ declared (`dict`, no annotation) fails with an error saying so.
 **The rule.** `p.run(*targets)` runs the nodes that produced the targets, and nothing else.
 - A node is one op or one SQL node. A `@fg.graph` call groups nodes; it is listed
   through its outputs (below).
+- A table target is the whole dataset. Listing a table lists the node producing its rows
+  and every current column of it: the columns the script defines and, for each other column
+  with a current recipe, that recipe (section 3.1). The per-cell cache makes the rows and
+  cells already computed hits. A table the script reopens by name (`p.table(name)`) keeps
+  its rows as committed and runs its columns.
+- Listing a column lists only the node computing it.
 - A `t.of(T)` table is produced by the call whose yields it selects: listing it runs that
   call.
 - Listed nodes stream into each other.
@@ -450,8 +459,8 @@ One rule decides what a listed streaming call does:
   unit for pipeline stages: listing its outputs brings their upstream steps up to date.
   - A step whose result no listed output reads does not run. Return it to run it with the
     stage, or list it by name.
-  - A table's rows do not read the columns named on it: a graph returning a table runs
-    the columns named inside it only when they are returned or read.
+  - A returned table is a table target: listing it runs every column named on it
+    (section 3.4).
   - A listed op still fills its named yields (`t.of(T)` tables, a trainer's metrics).
 - **No hidden columns.** It may create and name its own tables and columns, but never adds
   columns to tables passed in; the caller names its outputs.
@@ -555,8 +564,7 @@ One rule decides what a listed streaming call does:
 - `limit=N` caps rows from each listed source, for dev runs. Its sample is never what a run
   without `limit` reads:
   - a run without `limit` also runs every node whose output, in a table it writes or reads,
-    a limited run committed last; a sample of rows runs the table's producer and all its
-    computed columns;
+    a limited run committed last; a sample of rows makes its table a target (section 3.4);
   - it fails when planned if the script does not define such a node;
   - the cells the limited run computed are hits of that run;
   - calls that read a whole input (N→1, N→M) have another key in a limited run, so the
@@ -1427,7 +1435,7 @@ copies a move left behind.
 
 | Use case | How |
 | --- | --- |
-| a) New audio: process, then train | `p.run(recordings, *processed, *tts.values(), tts_model)`, where `processed` lists the columns named on `parts`. Only new rows are processed; `tts_train` changed, so training is a new call on all data |
+| a) New audio: process, then train | `p.run(recordings, parts, *tts.values(), tts_model)`: listing `parts` runs every column named on it. Only new rows are processed; `tts_train` changed, so training is a new call on all data |
 | b) Changed TTS config | `p.run(tts_model)`. Only training runs, on committed data |
 | c) b, ignoring someone's new audio | `p.run(tts_model)` if their audio is not in `tts_train` yet. If it is, train on a view `tts_train FOR VERSION AS OF '<job>'` pinned to the version you want |
 | Evaluate checkpoints | `p.run(tts_ckpts.eval)` (section 3.4) |

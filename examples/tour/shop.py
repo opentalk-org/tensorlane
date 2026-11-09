@@ -239,8 +239,8 @@ def build(p: fg.Project) -> SimpleNamespace:
 
     p.worker("scorer", ops=[sentiment], cpu=1, memory="1GB", count=2, hosts="*")  # two processes
     p.worker("trainer", ops=[prepare, trainer])  # the stage runs fused with the trainer
-    targets = [P.band, ORD.discount, streak, R.words, R.language, vocab, parts, parts.sentiment, mood, facts]
-    targets += [by_category, best, run, metrics, checkpoints, scored, scored.predicted]
+    targets = [P.band, ORD.discount, streak, R.words, R.language, vocab, parts, mood, facts]
+    targets += [by_category, best, run, metrics, checkpoints, scored]
     return SimpleNamespace(**locals())
 
 
