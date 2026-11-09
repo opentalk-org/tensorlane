@@ -944,6 +944,43 @@ def test_rows_failed_before_a_coordinator_restart_make_the_job_partial(tmp_path,
         c.close()
 
 
+def test_a_cancelled_job_never_runs_again_when_its_node_comes_back(tmp_path, monkeypatch, module, counter):
+    m = module(
+        f"""
+        import json, time
+
+        def slow(x: int) -> int:
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"op": "slow", "x": x}}) + "\\n")
+            time.sleep(0.2)
+            return x
+
+        def same(x: int) -> int:
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
+    try:
+        first = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(200)])
+        t["s"] = fg.op(m.slow)(t.x)
+        job = p.run(t.s)
+        wait_for(lambda: counter(), what="the first call")
+        first.kill()
+        job.cancel()
+        assert job.wait(30).status == "cancelled"
+        seen = len(counter())
+        c.node("h2")
+        u = p.table("u", [{"id": "0", "x": 1}])
+        u["s"] = fg.op(m.same)(u.x)
+        assert p.run(u.s).wait(60).status == "succeeded"
+        assert job.status == "cancelled"
+        assert len(counter()) == seen, "the cancelled job ran again on h2"
+    finally:
+        c.close()
+
+
 def test_work_goes_only_to_nodes_on_the_cluster_version(tmp_path, monkeypatch, module, counter):
     """`fg update` sets the version the cluster runs; a node on another one gets no work until
     it updates. These tests' `fg` is built by Cargo, which cannot install a version: the

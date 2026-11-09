@@ -369,7 +369,9 @@ Rust serving the per-row op `double`.
   and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
   yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
-  and its node runtime starts it again.
+  and its node runtime starts it again. `jobs.json` keeps the cancel: a job whose node is
+  gone ends `cancelled` at once, and a job leased again after a node or coordinator
+  restart ends `cancelled` instead of running.
 - A job's status counts its failed rows from its `fg.errors` rows, and a job leased again
   goes on from the counters its last commit saved: rows that failed before a coordinator
   restart still make it `partial`.

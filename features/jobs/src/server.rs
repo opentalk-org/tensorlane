@@ -325,6 +325,10 @@ struct JobEntry {
     /// holding every row its source wrote, once the home node reported it.
     #[serde(default)]
     produced: BTreeMap<String, u64>,
+    /// A client cancelled it: kept across coordinator and node restarts, so a lease handed
+    /// out again ends it instead of running it.
+    #[serde(default)]
+    cancelled: bool,
 }
 
 /// The partition leases of a job: handed to node runtimes as they ask, moved off slow nodes
@@ -2008,15 +2012,28 @@ impl Server {
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
-        let (project, mut plan, first) = {
+        let (project, mut plan, first, cancelled) = {
             let jobs = self.jobs.lock().unwrap();
             let j = jobs
                 .get(job_id)
                 .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
-            (j.project.clone(), j.plan.clone(), j.generation == 0)
+            (
+                j.project.clone(),
+                j.plan.clone(),
+                j.generation == 0,
+                j.cancelled,
+            )
         };
         plan.split = None;
         let host = self.project(&project).await?;
+        if cancelled {
+            self.jobs.lock().unwrap().remove(job_id);
+            self.save()?;
+            host.coordinator.adopt(&plan).await?;
+            host.finish(job_id, JobOutcome::Cancelled).await?;
+            self.job_done(job_id).await;
+            return Ok(());
+        }
         host.coordinator.adopt(&plan).await?;
         self.ensure_seen(&project, &plan.stores).await;
         let nodes = self.working_nodes(&project);
@@ -2972,12 +2989,18 @@ impl Server {
                 let job = arg_str(&args, "job")?;
                 host.own_job(job).await?;
                 host.cancel(job);
-                // A partitioned job with no lease running ends now; else when they stop.
-                let idle = self.jobs.lock().unwrap().get_mut(job).and_then(|j| {
-                    let c = j.chunks.as_mut()?;
-                    c.cancel();
-                    Some(c.running.is_empty() && !matches!(c.home, HomePart::Running))
+                // A job no node runs ends now; else when its nodes stop it.
+                let idle = self.jobs.lock().unwrap().get_mut(job).map(|j| {
+                    j.cancelled = true;
+                    match j.chunks.as_mut() {
+                        Some(c) => {
+                            c.cancel();
+                            c.running.is_empty() && !matches!(c.home, HomePart::Running)
+                        }
+                        None => j.home.is_none(),
+                    }
                 });
+                self.save()?;
                 if idle == Some(true) {
                     self.jobs.lock().unwrap().remove(job);
                     self.save()?;
@@ -3236,6 +3259,7 @@ impl Server {
                 chunks: None,
                 placed: Vec::new(),
                 produced: BTreeMap::new(),
+                cancelled: false,
             },
         );
         if let Err(e) = self.lease(&id).await {
