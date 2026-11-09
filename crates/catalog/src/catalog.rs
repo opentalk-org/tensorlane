@@ -519,6 +519,8 @@ impl Catalog {
     /// write: `col` is "" for the node producing the table's rows, else a computed column's
     /// name.
     pub async fn record_identities(&self, job: &str, ids: &[Identity]) -> Result<()> {
+        // One transaction: SQLite syncs its WAL once instead of once per statement.
+        let mut tx = self.pool.begin().await.map_err(err)?;
         for i in ids {
             sqlx::query(
                 "INSERT INTO identities (project, job, tbl, col, key) VALUES ($1, $2, $3, $4, $5)",
@@ -528,7 +530,7 @@ impl Catalog {
             .bind(&i.table)
             .bind(&i.part)
             .bind(&i.key)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(err)?;
             sqlx::query(
@@ -539,11 +541,11 @@ impl Catalog {
             .bind(&i.table)
             .bind(&i.part)
             .bind(&i.code)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(err)?;
         }
-        Ok(())
+        tx.commit().await.map_err(err)
     }
 
     /// What wrote each of `parts` of `table` ("" its rows, else a computed column), when a
