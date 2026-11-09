@@ -981,6 +981,47 @@ def test_a_cancelled_job_never_runs_again_when_its_node_comes_back(tmp_path, mon
         c.close()
 
 
+def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, monkeypatch, module, counter):
+    m = module(
+        f"""
+        import json, time
+
+        def slow(x: int) -> int:
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"op": "slow", "x": x}}) + "\\n")
+            time.sleep(0.2)
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
+    try:
+        node = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
+        t["s"] = fg.op(m.slow)(t.x)
+        job = p.run(t.s)
+        wait_for(lambda: counter(), what="the first call")
+        # The node cannot rejoin while the coordinator restarts and the job is cancelled.
+        os.kill(node.p.pid, signal.SIGSTOP)
+        try:
+            c.kill_server()
+            c.start_server()
+            p2 = fg.project(p.name, cluster=c.address)
+            p2.job(job.id).cancel()
+            assert p2.job(job.id).wait(30).status == "cancelled"
+        finally:
+            os.kill(node.p.pid, signal.SIGCONT)
+        wait_for(
+            lambda: rows(p2, "SELECT count(*) AS n FROM fg.workers WHERE alive") == [{"n": 0}],
+            30,
+            "the node to stop the job and its workers",
+        )
+        assert p2.job(job.id).status == "cancelled"
+        assert len(counter()) < 300
+    finally:
+        c.close()
+
+
 def test_work_goes_only_to_nodes_on_the_cluster_version(tmp_path, monkeypatch, module, counter):
     """`fg update` sets the version the cluster runs; a node on another one gets no work until
     it updates. These tests' `fg` is built by Cargo, which cannot install a version: the

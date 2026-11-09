@@ -1359,23 +1359,31 @@ impl Server {
                 serde_json::from_value(args["jobs"].clone()).unwrap_or_default();
             let mut adopted = Vec::new();
             let mut cancelled = Vec::new();
+            let mut ended = Vec::new();
             {
                 let mut jobs = self.jobs.lock().unwrap();
                 for (job, generation) in running {
-                    if let Some(e) = jobs.get_mut(&job)
-                        && e.generation == generation
-                        && e.home.is_none()
-                    {
-                        if e.cancelled {
-                            cancelled.push((job.clone(), e.project.clone(), e.plan.clone()));
-                            jobs.remove(&job);
-                            continue;
-                        }
-                        tracing::info!(%job, node = %id, generation, "adopted after rejoin");
-                        e.home = Some(id.clone());
-                        adopted.push((e.project.clone(), e.plan.clone()));
+                    let Some(e) = jobs
+                        .get_mut(&job)
+                        .filter(|e| e.generation == generation && e.home.is_none())
+                    else {
+                        // Ended meanwhile, or leased again elsewhere: the node stops it.
+                        ended.push(job);
+                        continue;
+                    };
+                    if e.cancelled {
+                        cancelled.push((job.clone(), e.project.clone(), e.plan.clone()));
+                        jobs.remove(&job);
+                        continue;
                     }
+                    tracing::info!(%job, node = %id, generation, "adopted after rejoin");
+                    e.home = Some(id.clone());
+                    adopted.push((e.project.clone(), e.plan.clone()));
                 }
+            }
+            for job in ended {
+                tracing::info!(%job, node = %id, "ended while its node was away");
+                let _ = peer.send_message(Message::Cancel { job }).await;
             }
             for (project, plan) in adopted {
                 self.project(&project)
