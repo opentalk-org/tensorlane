@@ -18,22 +18,28 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
   `t.delete` marks the row deleted in its fragment.
 
 **Table order.** Lance keeps a manifest's fragments in id order. Readers of a committed
-version get table order (`_pos`) from the fragments sorted by their first live row's `_pos`
-(`order.rs`):
-- Every write stores its rows sorted by `_pos`. A source's rows of one commit are a
-  fragment of their own (`Tables::sync_rows`), so a source that grows after a later one
-  adds a fragment that sorts between theirs.
-- The first `_pos` of a fragment is read once per process (one row of `_pos`, a
-  `list<int64>` with no zone map) and kept while the fragment's files and deletions stay
-  the same. A version whose id order is table order is scanned as Lance orders it.
-- The unfiltered scans of `Tables` (`scan`, `scan_stream`, `scan_addressed`) read in table
-  order: the table stage, its partition leases, its rereads. Filtered scans keep Lance's
-  order, since they read through the indexes. SQL orders only by `ORDER BY`; the streaming
-  readers sort by `_pos`.
-- Fragments whose `_pos` ranges overlap read out of table order: rows an upsert replaces
-  (deleted, then appended with their `_pos`) and every commit of a `by=` output, which
-  spans its buckets. A split job's merge fails on them
-  ([partitions.md](partitions.md)); see design section 10.
+version get table order (`_pos`) from the fragments' `_pos` ranges (`order.rs`):
+- Every write stores a fragment's rows sorted by `_pos`. A source's rows of one commit are
+  a fragment of their own (`Tables::sync_rows`), so a source that grows after a later one
+  adds a fragment that sorts between theirs. A stored view stages its rows again in `_pos`
+  order when its query gave them in another order.
+- Fragments overlap in `_pos` range where rows were written into the middle of the table:
+  rows an upsert replaces (deleted, then appended with their `_pos`) and every commit of a
+  `by=` output, which spans its buckets.
+- A read splits the fragments into chains: sorted by their first `_pos`, each fragment
+  joins the first chain that ends before it starts. Each chain is one Lance scan; the read
+  merges the chains by `_pos`, run by run: a run of one chain that no other chain's next row
+  comes before passes on as a slice of its batch, and rows of several chains are gathered
+  into one batch. There are as many chains as fragments overlap at most.
+- A version with one chain in id order is scanned as Lance orders it: no merge, no
+  `with_fragments`. The first and last `_pos` of a fragment are read once per process (two
+  rows of `_pos`, a `list<int64>` with no zone map) and kept while the fragment's files and
+  deletions stay the same.
+- The scans of `Tables` (`scan`, `scan_stream`, `scan_addressed`) read in table order: the
+  table stage, its partition leases and the fragments a lease tails, its rereads. A
+  filtered scan of several chains, or of fragments out of id order, is merged too: Lance
+  gives filtered rows in its own order. A merged read fails when a chain goes back in
+  `_pos` instead of passing rows on out of order. SQL orders only by `ORDER BY`.
 
 **Upserts by `_id`.** A commit sink writes rows idempotently by `_id`:
 - Rows whose `_id` the table lacks are appended. Rows it holds are deleted and appended
@@ -54,9 +60,19 @@ for a job in test mode.
   and the indexes follow the rows. Fragments the `_id` index covers and fragments it does
   not are compacted apart.
 - Each planned rewrite is cut where its fragments stop following each other in table
-  order, so a rewritten fragment holds a run of rows in table order and sorts where they
-  were. A run of one fragment is rewritten only to drop its deleted rows. Lance gives the
-  new fragment an id above every other; table order does not depend on it.
+  order, or overlap, so a rewritten fragment holds a run of rows in table order and sorts
+  where they were. A run of one fragment is rewritten only to drop its deleted rows. Lance
+  gives the new fragment an id above every other; table order does not depend on it.
+- Chains of overlapping fragments merge as in a log-structured merge tree: chains of one
+  size class (rows within a factor of 4) are rewritten as one run in `_pos` order once
+  there are 4 of them, among fragments the same index segments cover. A row is rewritten
+  about once each time its chain grows 4 times. Fragments that no segment covers yet, or
+  another set of segments, stay apart until the indexes fold them in, so a read merges a
+  few chains per size class and coverage.
+- Lance's remap takes a rewrite's old rows in address order, so the remap of a merge maps
+  each old address to the new address of the row written in its place (`order::Permuted`).
+  It holds an entry per row rewritten (about 50 bytes), so one merge rewrites at most 2^24
+  rows (about 800 MB); larger chains are not merged.
 - The files are rewritten while commits go on. The compaction commits between this
   process's commits, under the table's write lock. When a commit since then rewrote one of
   its fragments or an index (another process's index fold), it plans again, up to 3 times.

@@ -98,7 +98,7 @@ fn wanted(schema: &Schema, btrees: &[String]) -> Vec<Wanted> {
         .collect()
 }
 
-fn ours(name: &str) -> bool {
+pub(crate) fn ours(name: &str) -> bool {
     name == ID_INDEX || name.starts_with(BTREE_PREFIX) || name.starts_with(ZONE_PREFIX)
 }
 

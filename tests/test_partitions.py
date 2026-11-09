@@ -428,6 +428,12 @@ def streaming_ops(module, ec, slow=0.0):
             yield {{"part": 0, "v": d}}
             yield {{"part": 1, "v": -d}}
 
+        def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
+            for r in rows:
+                if r["x"] % 10 == 0:
+                    time.sleep(0.02)
+                yield {{"id": r["id"], "x": r["x"]}}
+
         def numbers(n: int, pause: float = 0.0) -> Iterator[dict]:
             for i in range(n):
                 if i % 20 == 0:
@@ -703,6 +709,37 @@ def test_a_split_job_reads_in_table_order_after_a_compaction_out_of_id_order(
         firsts = [f.to_table(columns=["_pos"]).column("_pos")[0].as_py() for f in ds.get_fragments()]
         assert firsts != sorted(firsts), "the compaction put the fragments out of id order"
         assert split_consumer(c, p, m, t, counter) == [x for x in range(90) if x != 3]
+    finally:
+        c.close()
+
+
+def test_a_split_job_reads_a_by_output_in_table_order(tmp_path, monkeypatch, module, counter):
+    import lance
+
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        events = p.table("events", [{"id": f"r{i:04d}", "x": i, "key": f"k{i % 20}"} for i in range(600)])
+        tag = fg.op(m.tag_slowly, by="key")
+        run = tag(events)
+        t = p.table("tagged", run.of(dict))
+        p.worker("tagger", ops=[tag], hosts="trainer")
+        job = p.run(run, t).wait(180)
+        assert job.status == "succeeded", job._error
+        want = [r["x"] for r in rows(p, "SELECT x FROM tagged ORDER BY _pos")]
+        assert want != sorted(want)
+        ds = lance.dataset(f"{p._runtime.store_uri}/tables/tagged.lance")
+        spans = sorted(
+            (pos[0], pos[-1])
+            for f in ds.get_fragments()
+            if (pos := f.to_table(columns=["_pos"]).column("_pos").to_pylist())
+        )
+        assert any(b[0] <= a[1] for a, b in zip(spans, spans[1:], strict=False)), "no fragments overlap"
+        assert split_consumer(c, p, m, t, counter) == want
     finally:
         c.close()
 

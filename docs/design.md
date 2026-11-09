@@ -1402,7 +1402,8 @@ frozen and versioned like the API:
 - Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
   files in the same fragments.
 - Lance scans a dataset's fragments in id order, which is not table order once a
-  compaction rewrote some or a source grew after a later one. `ORDER BY _pos` gives table
+  compaction rewrote some, a source grew after a later one, an upsert replaced rows or a
+  `by=` output committed (their fragments overlap in `_pos`). `ORDER BY _pos` gives table
   order to every reader.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
@@ -1644,10 +1645,7 @@ since its last `resume=` value (3.11); after a crash, the calls of an actor's du
 run again, so a non-deterministic method's logged reply can differ from the one the client
 already received, and their side effects can repeat (3.11); a reply or argument whose type
 does not unify with what the call log holds (a method returning a str where another returned
-an int) is kept whole for replay but reads as NULL in SQL (3.11); rows an upsert replaced and the
-rows of a `by=` output sit in fragments whose `_pos` ranges overlap, which scans read out of
-table order: a split job over such a table fails ("out of table order"), streaming calls and
-`ORDER BY _pos` sort them (8, `docs/features/tables.md`); outside readers see compacted versions only (8); the
+an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
 coordinator applies every commit, so a store root on local disk works only on the
 coordinator's machine or a mount it shares, rows of commit logs pass through the project
 store, moving a table while another job writes it is unsupported, and a catalog rebuilt

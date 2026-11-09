@@ -751,9 +751,7 @@ impl InPlace {
         let scan = ctx
             .tables
             .scan_stream(&ds, columns, None, batch_rows)
-            .await?
-            .map(|b| b.map_err(Error::storage))
-            .boxed();
+            .await?;
         Ok(Some(InPlace::new(scan, rows, batch_rows)))
     }
 

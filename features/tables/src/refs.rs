@@ -204,6 +204,12 @@ impl Tables {
             mode,
             ..self.create_params(table).await?
         };
+        let batches = match schema.field_with_name("_pos") {
+            Ok(_) => vec![crate::order::sort_by_pos(
+                arrow::compute::concat_batches(&schema, &batches).map_err(Error::storage)?,
+            )?],
+            Err(_) => batches,
+        };
         let reader =
             arrow::record_batch::RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
         let ds = Dataset::write(reader, self.uri(table).as_str(), Some(params))

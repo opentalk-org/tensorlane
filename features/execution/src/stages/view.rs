@@ -758,7 +758,7 @@ impl ViewStage {
             Ok(())
         }
         .await;
-        let staged = stager.finish(fed).await?;
+        let staged = stager.finish(ctx, fed).await?;
         if let Some(ds) = &staged.rows
             && let Some(id) = ctx.sql.duplicate_id(ds).await?
         {
@@ -841,7 +841,7 @@ impl ViewStage {
             Ok(())
         }
         .await;
-        stager.finish(fed).await.map(Some)
+        stager.finish(ctx, fed).await.map(Some)
     }
 
     /// Make the view hold exactly the staged rows and send them downstream as `emit` says.
@@ -1822,11 +1822,14 @@ impl ViewStage {
 }
 
 /// Rows written to a scratch directory as they come, so a whole result is never held in
-/// memory: checked there, then committed or sent on.
+/// memory: checked there, then committed or sent on. Rows that came out of `_pos` order are
+/// staged again in order, since a table stores each fragment's rows in order.
 struct Stager {
     tx: tokio::sync::mpsc::Sender<RecordBatch>,
     writer: tokio::task::JoinHandle<Result<Option<lance::Dataset>>>,
     dir: tempfile::TempDir,
+    /// The `_pos` of the last row pushed; `None` once a row came before it.
+    last: std::sync::Mutex<Option<Option<Vec<u64>>>>,
 }
 
 /// Staged rows (`None`: there were none); the directory goes when this drops.
@@ -1843,28 +1846,68 @@ impl Stager {
         let rows =
             futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|b| (b, rx)) });
         let writer = tokio::spawn(fg_tables::Tables::stage(uri, Box::pin(rows)));
-        Ok(Stager { tx, writer, dir })
+        Ok(Stager {
+            tx,
+            writer,
+            dir,
+            last: std::sync::Mutex::new(Some(None)),
+        })
     }
 
     /// A writer that failed takes no more rows; `finish` returns why.
     async fn push(&self, rows: RecordBatch) {
+        {
+            let mut last = self.last.lock().unwrap();
+            if let Some(prev) = last.as_mut()
+                && rows.num_rows() > 0
+                && rows.column_by_name("_pos").is_some()
+            {
+                let pos = positions(&rows);
+                let ordered = prev.as_ref().is_none_or(|p| *p <= pos[0])
+                    && pos.windows(2).all(|w| w[0] <= w[1]);
+                *last = ordered.then(|| pos.last().cloned());
+            }
+        }
         let _ = self.tx.send(rows).await;
     }
 
     /// Waits for the writer even when feeding it failed (`fed`), so nothing writes into the
     /// directory once it is removed.
-    async fn finish(self, fed: Result<()>) -> Result<Staged> {
+    async fn finish(self, ctx: &Ctx, fed: Result<()>) -> Result<Staged> {
+        let (staged, ordered) = self.written(fed).await?;
+        let Some(ds) = staged.rows.as_ref().filter(|_| !ordered) else {
+            return Ok(staged);
+        };
+        let again = Stager::new()?;
+        let mut sorted = ctx.sql.ordered(ds).await?;
+        let fed = async {
+            while let Some(b) = sorted.next().await {
+                again.push(b.map_err(Error::sql)?).await;
+            }
+            Ok(())
+        }
+        .await;
+        match again.written(fed).await? {
+            (staged, true) => Ok(staged),
+            (_, false) => Err(Error::Storage(
+                "a view's rows sorted by _pos came out of order".into(),
+            )),
+        }
+    }
+
+    /// The staged rows, and whether they came in `_pos` order.
+    async fn written(self, fed: Result<()>) -> Result<(Staged, bool)> {
         drop(self.tx);
         let rows = self
             .writer
             .await
             .map_err(|e| Error::Storage(format!("staging a view's rows: {e}")));
         fed?;
-        let rows = rows??;
-        Ok(Staged {
-            rows,
+        let staged = Staged {
+            rows: rows??,
             _dir: self.dir,
-        })
+        };
+        Ok((staged, self.last.into_inner().unwrap().is_some()))
     }
 }
 

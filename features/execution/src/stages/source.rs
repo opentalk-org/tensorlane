@@ -128,7 +128,7 @@ impl SourceStage {
             .await?;
         let mut n = 0;
         while let Some(b) = stream.next().await {
-            let b = b.map_err(Error::storage)?;
+            let b = b?;
             n += b.num_rows() as u64;
             out.send(Msg::rows(b, false)).await?;
         }

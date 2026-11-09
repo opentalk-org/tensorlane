@@ -9,7 +9,7 @@ from collections.abc import Generator, Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import Cluster, progress, rows
+from conftest import Cluster, fg_cli, progress, rows
 
 
 @dataclasses.dataclass
@@ -608,6 +608,148 @@ def test_readers_of_a_call_that_continues_get_the_yields_it_keeps(p):
         job = p.run(marked, kept, n, out).wait()
         assert job.status == "succeeded", job._error
         assert rows(p, "SELECT n FROM out") == [{"n": total}]
+
+
+def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
+    for r in rows:
+        if r["x"] % 25 == 0:
+            time.sleep(0.003)
+        yield {"id": r["id"], "x": r["x"]}
+
+
+def double_x(x: int) -> int:
+    return 2 * x
+
+
+def xs_read(rows: Iterable[dict]) -> Iterator[dict]:
+    yield {"id": "all", "xs": json.dumps([r["x"] for r in rows])}
+
+
+def xs_listed(rows: Iterable[dict]) -> Iterator[dict]:
+    yield {"id": "all", "xs": json.dumps([r["x"] for r in rows])}
+
+
+def xs_of(p, table):
+    return json.loads(rows(p, f"SELECT xs FROM {table}")[0]["xs"])
+
+
+def overlapping_ranges(p, table) -> int:
+    """How many of `table`'s fragments overlap the one before in `_pos` range; each holds its
+    rows in `_pos` order."""
+    import lance
+
+    ds = lance.dataset(f"{p._runtime.store_uri}/tables/{table}.lance")
+    spans = []
+    for f in ds.get_fragments():
+        pos = f.to_table(columns=["_pos"]).column("_pos").to_pylist()
+        assert pos == sorted(pos), f"fragment {f.fragment_id} of {table} is out of order"
+        if pos:
+            spans.append((pos[0], pos[-1]))
+    spans.sort()
+    return sum(1 for a, b in zip(spans, spans[1:], strict=False) if b[0] <= a[1])
+
+
+def by_output(tmp_path, monkeypatch):
+    """A `by=` output committed many times, each commit spanning every bucket; its `x`s in
+    table order."""
+    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "10")
+    p = fg.project("byorder", store=str(tmp_path / "store"))
+    t = p.table("events", [{"id": f"r{i:05d}", "x": i, "key": f"k{i % 50}"} for i in range(3000)])
+    run = fg.op(tag_slowly, by="key", name="tag")(t)
+    tagged = p.table("tagged", run.of(dict))
+    job = p.run(run, tagged).wait()
+    assert job.status == "succeeded", job._error
+    assert overlapping_ranges(p, "tagged") > 0
+    return p, tagged, [r["x"] for r in rows(p, "SELECT x FROM tagged ORDER BY _pos")]
+
+
+def read_in_a_job(p, tagged):
+    """Read `tagged` through a per-row op and a row-local view, each into a stream."""
+    tagged["d"] = fg.op(double_x)(tagged.x)
+    v = p.view("tagged_v", "SELECT _id, x FROM tagged")
+    read_t = fg.op(xs_read, name="read_t")(tagged)
+    read_v = fg.op(xs_read, name="read_v")(v)
+    out_t, out_v = p.table("out_t", read_t.of(dict)), p.table("out_v", read_v.of(dict))
+    job = p.run(tagged.d, v, read_t, out_t, read_v, out_v).wait()
+    assert job.status == "succeeded", job._error
+    return xs_of(p, "out_t"), xs_of(p, "out_v")
+
+
+def test_readers_of_a_by_output_read_it_in_table_order(tmp_path, monkeypatch):
+    p, tagged, want = by_output(tmp_path, monkeypatch)
+    assert want != sorted(want)
+    assert read_in_a_job(p, tagged) == (want, want)
+    # A streaming call over the stored table reads it in table order too.
+    later = fg.op(xs_listed, name="read_later")(tagged)
+    job = p.run(later, p.table("out_later", later.of(dict))).wait()
+    assert job.status == "succeeded", job._error
+    assert xs_of(p, "out_later") == want
+
+
+def test_a_compacted_by_output_reads_in_table_order(tmp_path, monkeypatch):
+    p, tagged, want = by_output(tmp_path, monkeypatch)
+    before = overlapping_ranges(p, "tagged")
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert overlapping_ranges(p, "tagged") < before
+    assert [r["x"] for r in rows(p, "SELECT x FROM tagged ORDER BY _pos")] == want
+    assert read_in_a_job(p, tagged) == (want, want)
+
+
+def test_a_stored_view_over_a_by_output_reads_in_table_order(tmp_path, monkeypatch):
+    p, tagged, want = by_output(tmp_path, monkeypatch)
+    # Its query reads `tagged` in no particular order; the view keeps `tagged`'s positions.
+    v = p.view("tagged_v", "SELECT _id, x + 0 AS x FROM tagged")
+    job = p.run(v).wait()
+    assert job.status == "succeeded", job._error
+    assert overlapping_ranges(p, "tagged_v") == 0
+    assert [r["x"] for r in rows(p, "SELECT x FROM tagged_v ORDER BY _pos")] == want
+    v["d"] = fg.op(double_x)(v.x)
+    read = fg.op(xs_read, name="read_v")(v)
+    job = p.run(v.d, read, p.table("out_v", read.of(dict))).wait()
+    assert job.status == "succeeded", job._error
+    assert xs_of(p, "out_v") == want
+
+
+def test_rows_a_source_replaced_read_in_table_order(p):
+    a = p.table("a_rows", [{"id": f"a{i}", "x": i} for i in range(40)])
+    b = p.table("b_rows", [{"id": f"b{i}", "x": 100 + i} for i in range(40)])
+    s = p.table("samples")
+    s.sources["a"] = a
+    s.sources["b"] = b
+    assert p.run(s).wait().status == "succeeded"
+    # The changed row is written again at its `_pos`, in a fragment of its own.
+    a.update("a5", x=5000)
+    assert p.run(s).wait().status == "succeeded"
+    want = [r["x"] for r in rows(p, "SELECT x FROM samples ORDER BY _pos")]
+    assert want[5] == 5000
+    s["d"] = fg.op(double_x)(s.x)
+    read = fg.op(xs_read, name="read_s")(s)
+    job = p.run(s.d, read, p.table("out_s", read.of(dict))).wait()
+    assert job.status == "succeeded", job._error
+    assert xs_of(p, "out_s") == want
+
+
+def count_new(rows: Iterable[dict], seen: Seen | None = None) -> Iterator:
+    seen = seen or Seen([])
+    for r in rows:
+        seen.keys.append(r["x"])
+        yield Seen(list(seen.keys))
+    yield {"id": "all", "xs": json.dumps(seen.keys)}
+
+
+def test_a_resumed_stream_over_a_grown_by_output_reads_every_row_once(tmp_path, monkeypatch):
+    p, tagged, want = by_output(tmp_path, monkeypatch)
+    read = fg.op(count_new, name="count_new", resume="seen")(tagged)
+    out = p.table("out_n", read.of(dict))
+    assert p.run(read, out).wait().status == "succeeded"
+    assert xs_of(p, "out_n") == want
+    events = p.table("events")
+    events.append([{"id": f"r{i:05d}", "x": i, "key": f"k{i % 50}"} for i in range(3000, 3500)])
+    run = fg.op(tag_slowly, by="key", name="tag")(events)
+    job = p.run(run, tagged, read, out).wait()
+    assert job.status == "succeeded", job._error
+    got = xs_of(p, "out_n")
+    assert sorted(got) == list(range(3500))
 
 
 def test_buckets_that_read_past_their_last_yield_keep_their_output(p, tmp_path):
