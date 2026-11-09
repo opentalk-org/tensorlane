@@ -524,8 +524,7 @@ class Project:
         if not targets:
             raise ValueError("p.diagram needs at least one target")
         b = Builder(self)
-        for t in _with_values(targets):
-            b.target(t)
+        b.targets(_with_values(targets))
         out = self._runtime.diagram(_json.dumps(b.spec()), json)
         return _json.loads(out) if json else out
 
@@ -542,7 +541,7 @@ class Project:
         """The JSON run request of a job over `targets`."""
         targets = _with_values(targets)
         b = Builder(self)
-        target_specs = [b.target(t) for t in targets]
+        target_specs = b.targets(targets)
         spec = b.spec()
         for t in b.table_objs.values():
             if t.name and t.name.startswith("_") and t not in self._anonymous:

@@ -932,6 +932,26 @@ def test_a_new_script_runs_a_stored_column_without_declaring_it(p, module):
         fresh(p).run(fresh(p).table("t").text)
 
 
+def test_a_new_script_runs_two_stored_columns_of_one_table(p, module):
+    m = module(SHOUT.format(bang="!"))
+    t = p.table("t", [{"id": "a", "text": "hi"}])
+    t["loud"] = fg.op(m.shout)(t.text)
+    assert p.run(t.loud).wait().status == "succeeded"
+    t["n"] = fg.op(double_len)(t.text)
+    assert p.run(t.n).wait().status == "succeeded"
+
+    q = fresh(p)
+    clips = q.table("t")
+    clips.append([{"id": "b", "text": "yo!"}])
+    j = q.run(clips.loud, clips.n).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(q, "SELECT _id, loud, n FROM t ORDER BY _pos") == [
+        {"_id": "a", "loud": "HI!", "n": 4},
+        {"_id": "b", "loud": "YO!!", "n": 6},
+    ]
+    assert (progress(j)["shout"]["done"], progress(j)["double_len"]["done"]) == (1, 1)
+
+
 def test_a_script_in_another_process_and_directory_runs_a_stored_column(tmp_path):
     proj, other, store = tmp_path / "proj", tmp_path / "other", tmp_path / "store"
     proj.mkdir()

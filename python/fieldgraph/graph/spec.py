@@ -19,6 +19,8 @@ from fieldgraph.graph.refs import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from fieldgraph.project import Project
 
 
@@ -265,14 +267,23 @@ class Builder:
             if isinstance(n, CallNode) and n.id in t._hidden and _named_twin(n) is None:
                 self.add_hidden(t, n)
 
+    def targets(self, refs: Sequence[Any]) -> list[dict[str, Any]]:
+        # Every stored recipe joins its table before any table goes into the spec, which
+        # copies a table's columns once.
+        return [self.target(ref) for ref in [self.stored(ref) for ref in refs]]
+
+    def stored(self, ref: Any) -> Any:
+        """A listed column the script does not define, as its stored recipe defines it."""
+        if isinstance(ref, Column) and ref._node is None and ref._table.name is not None and not ref._fields:
+            stored = self.project._stored_column(ref._table, ref._name)
+            return ref if stored is None else stored
+        return ref
+
     def target(self, ref: Any) -> dict[str, Any]:
         if isinstance(ref, Table):
             name = self.add_table(ref)
             return {"target": "table", "table": name}
         if isinstance(ref, Column):
-            if ref._node is None and ref._table.name is not None and not ref._fields:
-                stored = self.project._stored_column(ref._table, ref._name)
-                ref = ref if stored is None else stored
             if ref._node is None:
                 raise ValueError(f"{ref!r} is not a computed column; list its table instead")
             name = self.add_table(ref._table)
