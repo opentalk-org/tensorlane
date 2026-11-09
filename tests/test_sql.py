@@ -623,7 +623,7 @@ def test_a_stored_view_before_its_first_commit_reads_empty(p, module, tmp_path):
     )
     samples = p.table("samples", [{"id": f"r{i}", "audio": f"a{i}"} for i in range(3)])
     samples["transcript"] = fg.op(m.up)(samples.audio)
-    fixes = p.table("fixes", [{"id": "r0", "text": "FIXED"}])
+    p.table("fixes", [{"id": "r0", "text": "FIXED"}])
     train = p.view(
         "train",
         "SELECT s._id, coalesce(f.text, s.transcript) AS text FROM samples s LEFT JOIN fixes f ON s._id = f._id",
