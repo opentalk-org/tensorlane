@@ -334,6 +334,72 @@ def test_a_view_over_a_capped_root_holds_the_sample_until_a_full_run(p):
         assert rows(p, "SELECT count(*) AS n FROM both") == [{"n": n}], limit
 
 
+def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
+    for r in rows:
+        if r["x"] % 25 == 0:
+            time.sleep(0.003)
+        yield {"id": r["id"], "x": r["x"]}
+
+
+def xs_read(rows: Iterable[dict]) -> Iterator[dict]:
+    yield {"id": "all", "xs": json.dumps(sorted(r["x"] for r in rows))}
+
+
+def unordered_fragments(p, table) -> int:
+    """How many of `table`'s fragments, in the order Lance scans them, start at or before
+    the end of the one before in `_pos`."""
+    import lance
+
+    ds = lance.dataset(f"{p._runtime.store_uri}/tables/{table}.lance")
+    spans = [
+        (pos[0], pos[-1])
+        for f in ds.get_fragments()
+        if (pos := f.to_table(columns=["_pos"]).column("_pos").to_pylist())
+    ]
+    return sum(1 for a, b in zip(spans, spans[1:], strict=False) if b[0] <= a[1])
+
+
+def test_limit_takes_the_same_rows_in_a_stage_a_stream_and_sql(tmp_path, monkeypatch):
+    # Every reader takes a capped root's first N rows in `_pos` order, also when Lance scans
+    # its fragments in another order (a compaction that ran beside appends lists the
+    # fragment it wrote after later ones). A `by=` output, whose fragments overlap in
+    # `_pos`, is no root: every reader takes all of it.
+    import lance
+
+    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "10")
+    p = fg.project("capped", store=str(tmp_path / "store"))
+    events = p.table("events", [{"id": f"r{i:05d}", "x": i, "key": f"k{i % 50}"} for i in range(3000)])
+    run = fg.op(tag_slowly, by="key", name="tag")(events)
+    tagged = p.table("tagged", run.of(dict))
+    assert p.run(run, tagged).wait().status == "succeeded"
+    assert unordered_fragments(p, "tagged") > 0
+    edited = p.table("edited", [{"id": "a0000", "x": 0}])
+    for k in range(1, 400):
+        edited.append([{"id": f"a{k * 10 + i:04d}", "x": k * 10 + i} for i in range(10)])
+        if k % 70 == 0 and unordered_fragments(p, "edited"):
+            break
+    assert unordered_fragments(p, "edited") > 0
+    scanned = lance.dataset(f"{p._runtime.store_uri}/tables/edited.lance").to_table(columns=["_id"])
+    scanned = scanned.column("_id").to_pylist()
+    ordered = [r["_id"] for r in rows(p, "SELECT _id FROM edited ORDER BY _pos")]
+    cap = next(n for n in range(1, len(ordered)) if set(scanned[:n]) != set(ordered[:n]))
+    for t, limit, n in [(edited, cap, cap), (tagged, 700, 3000)]:
+        first = rows(p, f"SELECT _id, x FROM {t.name} ORDER BY _pos LIMIT {n}")
+        want = [r["_id"] for r in first]
+        t["d"] = fg.op(double, name=f"d_{t.name}")(t.x)
+        read = fg.op(xs_read, name=f"read_{t.name}")(t)
+        out = p.table(f"out_{t.name}", read.of(dict))
+        view = p.view(f"ordered_{t.name}", f"SELECT _id, x FROM {t.name} ORDER BY x")
+        j = p.run(t.d, read, out, view, limit=limit).wait()
+        assert j.status == "succeeded", j._error
+        computed = rows(p, f"SELECT _id FROM {t.name} WHERE d IS NOT NULL ORDER BY _pos")
+        assert [r["_id"] for r in computed] == want, t.name
+        streamed = json.loads(rows(p, f"SELECT xs FROM out_{t.name}")[0]["xs"])
+        assert streamed == sorted(r["x"] for r in first), t.name
+        queried = rows(p, f"SELECT _id FROM ordered_{t.name}")
+        assert sorted(r["_id"] for r in queried) == sorted(want), t.name
+
+
 def bundled(p, job_id: str, name: str) -> str:
     """A file of the code bundle `fg.jobs` records for a job."""
     [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])
