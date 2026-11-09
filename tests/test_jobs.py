@@ -134,6 +134,11 @@ def test_a_view_pinning_a_version_reads_it_whatever_changed_since(p):
     job = p.run(old).wait()
     assert job.status == "succeeded", job._error
     assert rows(p, "SELECT d FROM old") == [{"d": 2}]
+    mixed = p.view(
+        "mixed", f"SELECT _id, d FROM t WHERE _id IN (SELECT _id FROM t FOR VERSION AS OF '{j.id}')"
+    )
+    with pytest.raises(ValueError, match=r"t\.d: op 'add' changed"):
+        p.run(mixed)
 
 
 def test_a_listed_editable_table_no_listed_step_reads_is_an_error(p):
@@ -441,7 +446,9 @@ def test_reading_a_sample_a_script_does_not_define_is_an_error(p):
     assert p.run(src, src.d, limit=10).wait().status == "succeeded"
     q = fresh(p)
     train = q.view("train", "SELECT _id, d FROM src")
-    with pytest.raises(Exception, match="limit="):
+    with pytest.raises(
+        Exception, match=r"src: holds the sample of job \S+ \(limit=\); this script does not define it"
+    ):
         q.run(train)
 
 

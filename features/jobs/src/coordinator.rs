@@ -731,19 +731,9 @@ impl Coordinator {
             .collect::<Result<_>>()?;
         while let Some(node) = todo.pop() {
             let reader = (!listed.contains(&node.id)).then(|| step_name(index, &node.id));
-            let pinned: BTreeSet<String> = match &node.kind {
-                NodeKind::View { sql, .. } => fg_sql::rewrite_versions(sql)?
-                    .1
-                    .into_iter()
-                    .map(|(t, _)| t)
-                    .collect(),
-                _ => BTreeSet::new(),
-            };
+            // A view's inputs leave out the tables it reads only `FOR VERSION AS OF`.
             for (table, columns) in index.reads(node) {
-                if table.starts_with("fg.")
-                    || fg_sql::project_table(table).is_some()
-                    || pinned.contains(table)
-                {
+                if table.starts_with("fg.") || fg_sql::project_table(table).is_some() {
                     continue;
                 }
                 let mut parts: Vec<(&str, Option<&NodeSpec>)> = Vec::new();
@@ -790,7 +780,10 @@ impl Coordinator {
                 for (part, n, name) in unseen {
                     let Some(w) = writers.get(part) else { continue };
                     if w.limited && req.limit.is_none() {
-                        let why = format!("holds the sample of job {} (limit=)", w.job);
+                        let mut why = format!("holds the sample of job {} (limit=)", w.job);
+                        if n.is_none() {
+                            why.push_str("; this script does not define it: define it here");
+                        }
                         behind.insert(name, (why, None));
                         continue;
                     }

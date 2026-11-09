@@ -348,7 +348,8 @@ declared (`dict`, no annotation) fails with an error saying so.
 - Exempt from the code check, and read as stored:
   - reads pinned with `FOR VERSION AS OF` (section 3.7): pinning on purpose is SQL;
   - roots: steps that read no table (crawls, downloads, literal sources). A source runs
-    only when its table is a target, so a code change in it never pulls new rows unasked;
+    only when it is listed (its table a target, or a step a listed stage output reads), so a
+    code change in it never pulls new rows unasked;
   - feedback loops and actors, which keep their own rules (sections 3.10, 3.11);
   - tables the script reopens by name without defining them (`p.table(name)`): they are
     read as their current definitions left them (a sample in them still fails the run).
