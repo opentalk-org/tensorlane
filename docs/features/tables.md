@@ -65,14 +65,17 @@ for a job in test mode.
   gives the new fragment an id above every other; table order does not depend on it.
 - Chains of overlapping fragments merge as in a log-structured merge tree: chains of one
   size class (rows within a factor of 4) are rewritten as one run in `_pos` order once
-  there are 4 of them, among fragments the same index segments cover. A row is rewritten
-  about once each time its chain grows 4 times. Fragments that no segment covers yet, or
-  another set of segments, stay apart until the indexes fold them in, so a read merges a
-  few chains per size class and coverage.
+  there are 4 of them. A row is rewritten about once each time its chain grows 4 times.
+  Past 8 chains, the smallest are also merged, so a compaction leaves at most 8.
+- A rewrite keeps fragments of one index coverage together, as Lance requires. When
+  fragments that different index segments cover (or none) leave more than 8 chains, the
+  compaction first folds each index into one segment over every fragment, then merges.
+  Between compactions (every 64 commits) a read merges up to 8 chains plus one per commit.
+  `benches/by_order.py` measures the chains.
 - Lance's remap takes a rewrite's old rows in address order, so the remap of a merge maps
   each old address to the new address of the row written in its place (`order::Permuted`).
-  It holds an entry per row rewritten (about 50 bytes), so one merge rewrites at most 2^24
-  rows (about 800 MB); larger chains are not merged.
+  It holds a map entry per row rewritten. One merge rewrites at most 2^24 rows (an
+  estimate of about 800 MB, not measured); larger chains are not merged.
 - The files are rewritten while commits go on. The compaction commits between this
   process's commits, under the table's write lock. When a commit since then rewrote one of
   its fragments or an index (another process's index fold), it plans again, up to 3 times.

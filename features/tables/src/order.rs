@@ -189,51 +189,89 @@ pub(crate) fn chains(mut spans: Vec<(Fragment, Span)>) -> Vec<Chain> {
 
 /// Chains of about the same size (rows within a factor of `TIER`) that compaction merges
 /// once there are `TIER_CHAINS` of them, as in a log-structured merge tree: a row is
-/// rewritten about once per factor of `TIER` its chain grows, and a read merges at most
-/// `TIER_CHAINS - 1` chains per such size class.
+/// rewritten about once per factor of `TIER` its chain grows.
 const TIER: u32 = 4;
 const TIER_CHAINS: usize = 4;
-/// Rows one merge rewrites at most: Lance's index remap holds an entry per row rewritten
-/// (about 50 bytes with the merge's own list of addresses), so a merge needs at most about
-/// 800 MB. Chains past it are not merged.
+/// Chains of one index coverage that compaction leaves at most: past them, it also merges
+/// the smallest.
+pub(crate) const MAX_CHAINS: usize = 8;
+/// Rows one merge rewrites at most (an estimate, not measured: Lance's index remap holds a
+/// hash map entry per row rewritten and the merge a list of addresses, about 50 bytes a
+/// row, so about 800 MB). Chains past it are not merged.
 const MERGE_ROWS: u64 = 1 << 24;
 
-/// The groups of fragments that compaction rewrites as one run in `_pos` order. `class`
-/// names the indexes that cover a fragment: a rewrite keeps fragments of one class
-/// together, as Lance's own plan does.
+/// What compaction merges.
+pub(crate) struct Merges {
+    /// The groups of fragments it rewrites, each as one run in `_pos` order.
+    pub groups: Vec<Vec<Fragment>>,
+    /// Chains left in each index coverage, summed: at most `MAX_CHAINS` per coverage
+    /// (bar chains past `MERGE_ROWS`), and at least the chains a read then merges.
+    pub chains: usize,
+    /// The index coverages of the fragments.
+    pub classes: usize,
+}
+
+/// What compaction merges of `spans`. `class` names the index segments that cover a
+/// fragment: a rewrite keeps fragments of one class together, as Lance's own plan does.
 pub(crate) fn merges(
     spans: Vec<(Fragment, Span)>,
     class: impl Fn(&Fragment) -> Vec<usize>,
-) -> Vec<Vec<Fragment>> {
+) -> Merges {
     let mut classes: HashMap<Vec<usize>, Vec<(Fragment, Span)>> = HashMap::new();
     for s in spans {
         classes.entry(class(&s.0)).or_default().push(s);
     }
-    let mut out = Vec::new();
+    let mut out = Merges {
+        groups: Vec::new(),
+        chains: 0,
+        classes: classes.len(),
+    };
+    let mut group = |chains: Vec<Chain>, left: &mut Vec<Chain>| {
+        let mut rows = 0;
+        let (group, rest): (Vec<Chain>, Vec<Chain>) = chains.into_iter().partition(|c| {
+            rows += c.rows;
+            rows <= MERGE_ROWS
+        });
+        left.extend(rest);
+        match group.len() {
+            0 => 0,
+            1 => {
+                left.extend(group);
+                0
+            }
+            _ => {
+                out.groups
+                    .push(group.into_iter().flat_map(|c| c.fragments).collect());
+                1
+            }
+        }
+    };
     for spans in classes.into_values() {
+        let mut chains = chains(spans);
+        chains.sort_by_key(|c| c.rows);
         let mut tiers: HashMap<u32, Vec<Chain>> = HashMap::new();
-        for c in chains(spans) {
+        for c in chains {
             tiers
                 .entry(c.rows.max(1).ilog(TIER as u64))
                 .or_default()
                 .push(c);
         }
+        let (mut merged, mut left) = (0, Vec::new());
         for (_, chains) in tiers {
             if chains.len() < TIER_CHAINS {
-                continue;
-            }
-            let mut rows = 0;
-            let group: Vec<Chain> = chains
-                .into_iter()
-                .take_while(|c| {
-                    rows += c.rows;
-                    rows <= MERGE_ROWS
-                })
-                .collect();
-            if group.len() > 1 {
-                out.push(group.into_iter().flat_map(|c| c.fragments).collect());
+                left.extend(chains);
+            } else {
+                merged += group(chains, &mut left);
             }
         }
+        if left.len() + merged > MAX_CHAINS {
+            left.sort_by_key(|c| c.rows);
+            let n = (left.len() + merged + 1 - MAX_CHAINS).min(left.len());
+            let rest = left.split_off(n);
+            let smallest = std::mem::replace(&mut left, rest);
+            merged += group(smallest, &mut left);
+        }
+        out.chains += left.len() + merged;
     }
     out
 }
@@ -601,22 +639,36 @@ mod tests {
 
     #[test]
     fn compaction_merges_chains_of_one_size_once_there_are_four() {
+        let none = |_: &Fragment| vec![];
         // A large chain, then five commits of 100 rows that each span it.
         let mut spans = vec![fragment(0, 100_000, 0, 999_999)];
         spans.extend((1..6).map(|i| fragment(i, 100, i as i64, 900_000 + i as i64)));
         assert_eq!(chains(spans.clone()).len(), 6);
-        assert_eq!(
-            ids(&merges(spans.clone(), |_| vec![])),
-            vec![vec![1, 2, 3, 4, 5]]
-        );
+        let m = merges(spans.clone(), none);
+        assert_eq!(ids(&m.groups), vec![vec![1, 2, 3, 4, 5]]);
+        assert_eq!((m.chains, m.classes), (2, 1));
         // Three of a size wait for a fourth.
-        assert!(merges(spans[..4].to_vec(), |_| vec![]).is_empty());
-        // Fragments other indexes cover are merged apart.
+        assert!(merges(spans[..4].to_vec(), none).groups.is_empty());
+        // Fragments other index segments cover are merged apart.
         let class = |f: &Fragment| if f.id <= 3 { vec![0] } else { vec![] };
-        assert!(merges(spans.clone(), class).is_empty());
+        let m = merges(spans.clone(), class);
+        assert!(m.groups.is_empty());
+        assert_eq!((m.chains, m.classes), (6, 2));
         // A merge rewrites at most `MERGE_ROWS` rows.
         let big = MERGE_ROWS as usize / 3;
         let spans: Vec<_> = (0..4).map(|i| fragment(i, big, i as i64, 100)).collect();
-        assert_eq!(ids(&merges(spans, |_| vec![])), vec![vec![0, 1, 2]]);
+        assert_eq!(ids(&merges(spans, none).groups), vec![vec![0, 1, 2]]);
+    }
+
+    #[test]
+    fn compaction_leaves_at_most_max_chains_of_one_coverage() {
+        // Chains of sizes 4^1..4^12, three of each: no tier has four.
+        let spans: Vec<_> = (0..36u64)
+            .map(|i| fragment(i, 4usize.pow(1 + i as u32 / 3), i as i64, 1000))
+            .collect();
+        let m = merges(spans, |_| vec![]);
+        assert_eq!(m.chains, MAX_CHAINS);
+        // The smallest are merged.
+        assert_eq!(ids(&m.groups), vec![(0..29).collect::<Vec<u64>>()]);
     }
 }

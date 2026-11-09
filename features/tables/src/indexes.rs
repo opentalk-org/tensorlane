@@ -189,6 +189,30 @@ impl Tables {
         }
     }
 
+    /// Fold each of `ds`'s indexes into one segment that covers every fragment of `table`.
+    pub(crate) async fn fold_indexes(&self, table: &str, mut ds: Dataset) -> Result<()> {
+        let indices = ds.load_indices().await.map_err(lerr)?;
+        let mut segments: HashMap<&str, usize> = HashMap::new();
+        for i in indices.iter().filter(|i| ours(&i.name)) {
+            *segments.entry(i.name.as_str()).or_default() += 1;
+        }
+        let mut fold: HashMap<usize, Vec<String>> = HashMap::new();
+        for (name, n) in segments {
+            fold.entry(n).or_default().push(name.to_string());
+        }
+        for (merged, names) in fold {
+            let options = OptimizeOptions::new()
+                .num_indices_to_merge(Some(merged))
+                .index_names(names);
+            match ds.optimize_indices(&options).await.map_err(lerr) {
+                Err(e) if is_commit_conflict(&e) => return Ok(()),
+                r => r?,
+            }
+        }
+        self.committed(table, &ds);
+        Ok(())
+    }
+
     async fn maintain_indexes_now(&self, table: &str, mut ds: Dataset) -> Result<()> {
         // An op cache is probed by key (`fg_cache::OpCache`), never by a column; a view kept
         // as references holds runs, not rows: its rows are its input's.

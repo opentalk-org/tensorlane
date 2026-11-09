@@ -1045,6 +1045,7 @@ impl Tables {
         if let Compaction::Purge = how {
             options.materialize_deletions_threshold = 0.0;
         }
+        let mut folded = false;
         for _ in 0..COMPACT_TRIES {
             let Some(mut ds) = self.latest(table).await? else {
                 return Ok(None);
@@ -1058,7 +1059,7 @@ impl Tables {
                         .iter()
                         .filter(|i| crate::indexes::ours(&i.name))
                         .collect();
-                    crate::order::merges(spans.clone(), |f| {
+                    let merges = crate::order::merges(spans.clone(), |f| {
                         (0..covering.len())
                             .filter(|i| {
                                 covering[*i]
@@ -1067,7 +1068,15 @@ impl Tables {
                                     .is_some_and(|b| b.contains(f.id as u32))
                             })
                             .collect()
-                    })
+                    });
+                    // Overlapping fragments that index segments split apart are merged once
+                    // one segment covers them all.
+                    if merges.classes > 1 && merges.chains > crate::order::MAX_CHAINS && !folded {
+                        folded = true;
+                        self.fold_indexes(table, ds).await?;
+                        continue;
+                    }
+                    merges.groups
                 }
                 None => Vec::new(),
             };
@@ -4171,6 +4180,37 @@ mod layout_tests {
                 .count(),
             1
         );
+        // Ten more commits, which the index does not cover: chains past `MAX_CHAINS` are
+        // merged once one segment covers them all.
+        for k in 6..16 {
+            t.upsert_rows("t", vec![bucket_rows(40, k * 250, 250)])
+                .await
+                .unwrap();
+        }
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert_eq!(chains_of(&ds).await, 12);
+        let want = xs(&t.scan(&ds, None, None, 4096).await.unwrap());
+        assert!(want.windows(2).all(|w| w[0] < w[1]));
+        t.compact("t", Compaction::Merge).await.unwrap().unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert!(chains_of(&ds).await <= crate::order::MAX_CHAINS);
+        assert_eq!(xs(&t.scan(&ds, None, None, 4096).await.unwrap()), want);
+        let found = t
+            .lookup_ids(
+                &ds,
+                &["b3-3999", "b39-0"],
+                &["_id".to_string(), "x".to_string()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got: Vec<i64> = found
+            .column(1)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values()
+            .to_vec();
+        got.sort();
+        assert_eq!(got, vec![303_999, 3_900_000]);
     }
 }
 
