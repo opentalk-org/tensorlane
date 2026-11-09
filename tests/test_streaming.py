@@ -1086,6 +1086,30 @@ def test_follow_job_deletes_reach_a_view_whose_id_is_an_expression(p):
     job.wait(30)
 
 
+def test_follow_job_reads_an_unlisted_editable_table_live(p):
+    def double(x: int) -> int:
+        return 2 * x
+
+    fixes = p.table("fixes", [{"id": "a", "x": 1}])
+    fixes["d"] = fg.op(double)(fixes.x)
+    train = p.view("train", "SELECT _id, x FROM fixes")
+    assert p.run(fixes.d).wait().status == "succeeded"
+    job = p.run(train, fixes.d, follow=True)
+    try:
+        wait_for(lambda: rows(p, "SELECT _id FROM train") == [{"_id": "a"}])
+        fixes.append([{"id": "b", "x": 2}])
+        wait_for(
+            lambda: (
+                rows(p, "SELECT _id, x FROM train ORDER BY _id")
+                == [{"_id": "a", "x": 1}, {"_id": "b", "x": 2}]
+            )
+        )
+        wait_for(lambda: rows(p, "SELECT d FROM fixes WHERE _id = 'b'") == [{"d": 4}])
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
 def test_continuous_job_rejects_waits_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     s = fg.op(total)(t)

@@ -24,7 +24,7 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
   `clips.update("main", audio=...)` to replace a row's fields.
 - Rows computed before are cache hits. `fg.calls.rows_cached` counts them.
 - `p.run(clips)` runs every column of the table, each by its stored recipe.
-- To run a whole chain, list its last output: `p.run(p.table("scores").mos)` computes
-  every listed column's inputs that are missing.
-- `the code of op '…' changed since job` means the function was edited since the column
-  was defined. Define the column in the script as in [edit-op.md](edit-op.md).
+- To run a whole chain, list every step of it: `p.run(clips, scores)`. Steps upstream
+  that are not listed are read as stored; new rows stop there.
+- `changed since job … computed it` means the function was edited since the column
+  was computed. Define the column in the script as in [edit-op.md](edit-op.md).

@@ -136,3 +136,25 @@ pub struct ViewRow {
     pub params: String,
     pub stored: bool,
 }
+
+/// What a job's plan records for one part of a table its listed nodes write.
+#[derive(Clone, Debug)]
+pub struct Identity {
+    pub table: String,
+    /// "" for the table's rows, else a computed column.
+    pub part: String,
+    /// The node's identity (its definition and what it reads), hex.
+    pub key: String,
+    /// The node's own definition (`code_key`), hex.
+    pub code: String,
+}
+
+/// The job that last wrote a part of a table (`Catalog::writers`).
+#[derive(Clone, Debug)]
+pub struct Writer {
+    pub job: String,
+    /// The code key the job recorded for it, if it recorded one.
+    pub code: Option<String>,
+    /// The job ran with `limit=`: the part holds a sample.
+    pub limited: bool,
+}

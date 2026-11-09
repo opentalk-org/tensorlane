@@ -9,20 +9,28 @@ use fg_protocol::{ArgValue, NodeKind, NodeSpec, TableSource};
 use crate::index::GraphIndex;
 
 impl<'a> GraphIndex<'a> {
-    /// The nodes whose outputs `node` reads: the producers of the tables it reads, the
-    /// columns it reads (a stream or SQL read takes every column of the table; a row passed
-    /// as a record, none), and the calls of the Values it takes.
-    pub fn deps(&self, node: &NodeSpec) -> BTreeSet<&'a str> {
-        let mut out = BTreeSet::new();
-        let table = |t: &str, columns: Option<&[&str]>, out: &mut BTreeSet<&'a str>| {
-            let Ok(spec) = self.table(t) else { return };
-            if let TableSource::Node { node } = &spec.source {
-                out.insert(node.as_str());
-            }
-            for c in &spec.columns {
-                if columns.is_none_or(|cs| cs.contains(&c.name.as_str())) {
-                    out.insert(c.node.as_str());
+    /// The tables `node` reads, each with the computed columns it reads (`None`: every
+    /// one; a stream or SQL read takes every column, a row passed as a record none).
+    pub fn reads(&self, node: &'a NodeSpec) -> Vec<(&'a str, Option<Vec<&'a str>>)> {
+        let mut out: Vec<(&'a str, Option<Vec<&'a str>>)> = Vec::new();
+        let mut read = |t: &'a str, columns: Option<&[&'a str]>| {
+            let at = match out.iter().position(|(x, _)| *x == t) {
+                Some(i) => i,
+                None => {
+                    out.push((t, Some(Vec::new())));
+                    out.len() - 1
                 }
+            };
+            match (&mut out[at].1, columns) {
+                (Some(have), Some(cs)) => {
+                    for c in cs {
+                        if !have.contains(c) {
+                            have.push(c);
+                        }
+                    }
+                }
+                (all, None) => *all = None,
+                (None, Some(_)) => {}
             }
         };
         match &node.kind {
@@ -30,27 +38,23 @@ impl<'a> GraphIndex<'a> {
                 args, row_table, ..
             } => {
                 if let Some(t) = row_table {
-                    table(t, Some(&[]), &mut out);
+                    read(t, Some(&[]));
                 }
                 for a in args {
                     match &a.value {
                         ArgValue::Column {
                             table: t, column, ..
-                        } => table(t, Some(&[column.as_str()]), &mut out),
-                        // A row as a record holds the row's own columns, not computed ones.
-                        ArgValue::Rows { table: t } => table(t, Some(&[]), &mut out),
+                        } => read(t, Some(&[column.as_str()])),
+                        ArgValue::Rows { table: t } => read(t, Some(&[])),
                         ArgValue::Stream {
                             table: t, column, ..
                         } => match column {
-                            Some(c) => table(t, Some(&[c.as_str()]), &mut out),
-                            None => table(t, None, &mut out),
+                            Some(c) => read(t, Some(&[c.as_str()])),
+                            None => read(t, None),
                         },
-                        ArgValue::Value { node } => {
-                            if let Ok(n) = self.node(node) {
-                                out.insert(n.id.as_str());
-                            }
-                        }
-                        ArgValue::Const { .. } | ArgValue::Secret { .. } => {}
+                        ArgValue::Value { .. }
+                        | ArgValue::Const { .. }
+                        | ArgValue::Secret { .. } => {}
                     }
                 }
             }
@@ -58,20 +62,50 @@ impl<'a> GraphIndex<'a> {
                 for t in inputs {
                     match self.table(t) {
                         Ok(spec) if !selects_all(sql) => {
-                            let read: Vec<&str> = spec
+                            let named: Vec<&str> = spec
                                 .columns
                                 .iter()
                                 .map(|c| c.name.as_str())
                                 .filter(|c| names(sql, c))
                                 .collect();
-                            table(t, Some(&read), &mut out);
+                            read(t, Some(&named));
                         }
-                        _ => table(t, None, &mut out),
+                        _ => read(t, None),
                     }
                 }
             }
-            NodeKind::Of { table: t, .. } => table(t, Some(&[]), &mut out),
+            NodeKind::Of { table: t, .. } => read(t, Some(&[])),
             NodeKind::Graph { .. } => {}
+        }
+        out
+    }
+
+    /// The nodes whose outputs `node` reads: the producers of the tables it reads, the
+    /// columns it reads (`reads`), and the calls of the Values it takes.
+    pub fn deps(&self, node: &'a NodeSpec) -> BTreeSet<&'a str> {
+        let mut out = BTreeSet::new();
+        for (t, columns) in self.reads(node) {
+            let Ok(spec) = self.table(t) else { continue };
+            if let TableSource::Node { node } = &spec.source {
+                out.insert(node.as_str());
+            }
+            for c in &spec.columns {
+                if columns
+                    .as_ref()
+                    .is_none_or(|cs| cs.contains(&c.name.as_str()))
+                {
+                    out.insert(c.node.as_str());
+                }
+            }
+        }
+        if let NodeKind::Call { args, .. } = &node.kind {
+            for a in args {
+                if let ArgValue::Value { node } = &a.value
+                    && let Ok(n) = self.node(node)
+                {
+                    out.insert(n.id.as_str());
+                }
+            }
         }
         out.remove(node.id.as_str());
         out

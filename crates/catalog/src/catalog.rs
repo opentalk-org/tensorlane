@@ -6,7 +6,9 @@ use fg_core::{Error, Result};
 use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, Row};
 
-use crate::records::{CallRow, JobRow, OpRow, RecipeRow, TableRow, ViewRow, WorkerRow};
+use crate::records::{
+    CallRow, Identity, JobRow, OpRow, RecipeRow, TableRow, ViewRow, WorkerRow, Writer,
+};
 use crate::schema::MIGRATIONS;
 
 pub fn now_micros() -> i64 {
@@ -513,27 +515,95 @@ impl Catalog {
         Ok(lance_version)
     }
 
-    /// The node identities a job planned for the tables its listed nodes write: `col` is
-    /// "" for the node producing the table's rows, else a computed column's name.
-    pub async fn record_identities(
-        &self,
-        job: &str,
-        ids: &[(String, String, String)],
-    ) -> Result<()> {
-        for (tbl, col, key) in ids {
+    /// The node identities and code keys a job planned for the tables its listed nodes
+    /// write: `col` is "" for the node producing the table's rows, else a computed column's
+    /// name.
+    pub async fn record_identities(&self, job: &str, ids: &[Identity]) -> Result<()> {
+        for i in ids {
             sqlx::query(
                 "INSERT INTO identities (project, job, tbl, col, key) VALUES ($1, $2, $3, $4, $5)",
             )
             .bind(&self.project)
             .bind(job)
-            .bind(tbl)
-            .bind(col)
-            .bind(key)
+            .bind(&i.table)
+            .bind(&i.part)
+            .bind(&i.key)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+            sqlx::query(
+                "INSERT INTO codes (project, job, tbl, col, code) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(&self.project)
+            .bind(job)
+            .bind(&i.table)
+            .bind(&i.part)
+            .bind(&i.code)
             .execute(&self.pool)
             .await
             .map_err(err)?;
         }
         Ok(())
+    }
+
+    /// What wrote each of `parts` of `table` ("" its rows, else a computed column), when a
+    /// job did: the job of its last commit (a job's commit of rows may write any column, an
+    /// edit writes none), the code key that job recorded for it, and whether it ran with
+    /// `limit=`.
+    pub async fn writers(&self, table: &str, parts: &[&str]) -> Result<BTreeMap<String, Writer>> {
+        let rows = sqlx::query(
+            "SELECT job, columns FROM table_versions WHERE project = $1 AND tbl = $2 ORDER BY seq DESC",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        let mut jobs: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        for r in rows {
+            if parts.iter().all(|p| jobs.contains_key(p)) {
+                break;
+            }
+            let job: Option<String> = r.try_get(0).map_err(err)?;
+            let columns: Option<Vec<String>> = r
+                .try_get::<Option<String>, _>(1)
+                .map_err(err)?
+                .map(|c| serde_json::from_str(&c).unwrap_or_default());
+            for p in parts {
+                let wrote = match &columns {
+                    Some(cs) => cs.iter().any(|c| c == p),
+                    None => p.is_empty() || job.is_some(),
+                };
+                if wrote {
+                    jobs.entry(p).or_insert_with(|| job.clone());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        for (part, job) in jobs {
+            let Some(job) = job else { continue };
+            let code = sqlx::query(
+                "SELECT code FROM codes WHERE project = $1 AND job = $2 AND tbl = $3 AND col = $4",
+            )
+            .bind(&self.project)
+            .bind(&job)
+            .bind(table)
+            .bind(part)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?
+            .map(|r| r.try_get(0).map_err(err))
+            .transpose()?;
+            let limited = sqlx::query("SELECT 1 FROM limited WHERE project = $1 AND job = $2")
+                .bind(&self.project)
+                .bind(&job)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(err)?
+                .is_some();
+            out.insert(part.to_string(), Writer { job, code, limited });
+        }
+        Ok(out)
     }
 
     /// The job of the last commit of `table`'s rows at or before `lance_version`, and of each
@@ -605,38 +675,6 @@ impl Catalog {
             .await
             .map_err(err)?;
         Ok(())
-    }
-
-    /// The jobs that ran with `limit=`.
-    pub async fn limited_jobs(&self) -> Result<BTreeSet<String>> {
-        let rows = sqlx::query("SELECT job FROM limited WHERE project = $1")
-            .bind(&self.project)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(err)?;
-        rows.iter().map(|r| r.try_get(0).map_err(err)).collect()
-    }
-
-    /// What of `table` at `lance_version` one of the `limited` jobs committed last: "" for
-    /// its rows, else the names of the columns whose cells it wrote, as `col` in
-    /// `record_identities`.
-    pub async fn limited_parts(
-        &self,
-        table: &str,
-        lance_version: u64,
-        limited: &BTreeSet<String>,
-    ) -> Result<Vec<String>> {
-        let (rows_job, columns) = self.last_writers(table, lance_version).await?;
-        let is_limited = |job: &Option<String>| job.as_ref().is_some_and(|j| limited.contains(j));
-        let mut parts: Vec<String> = columns
-            .into_iter()
-            .filter(|(_, job)| is_limited(job))
-            .map(|(c, _)| c)
-            .collect();
-        if is_limited(&rows_job) {
-            parts.insert(0, String::new());
-        }
-        Ok(parts)
     }
 
     // ── recipes ────────────────────────────────────────────────────────────────

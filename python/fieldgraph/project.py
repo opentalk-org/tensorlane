@@ -636,9 +636,13 @@ class Project:
             )
         now = reached(site.op._fn, site.op.name)
         if (now.code_hash, now.packages) != (site.op._code_hash, site.op._packages):
-            raise ValueError(
-                f"{table.name}.{column}: the code of op {site.op.name!r} changed since job {job} "
-                "defined it; declare the column in the script to run the code as it is now"
+            # A step whose code is behind, as the coordinator reports one (design 3.4).
+            found = self.sql("SELECT rows FROM fg.tables WHERE name = ?", [table.name]).to_pylist()
+            n = (found[0]["rows"] if found else None) or 0
+            raise _native.PlanningError(
+                f"{table.name}.{column}: op {site.op.name!r} changed since job {job} computed it "
+                f"(up to {n} row{'' if n == 1 else 's'}); define the column in the "
+                "script to run the code as it is now"
             )
         kwargs = dict(site.consts)
         for a in node["args"]:

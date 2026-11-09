@@ -412,16 +412,13 @@ def test_an_op_inside_a_graph_over_a_table_runs_once_per_row(p):
     assert sorted(CALLS) == [1, 2]
 
 
-def test_editable_tables_inside_a_graph_that_a_listed_output_reads_are_read_live(p):
+def test_editable_tables_inside_a_graph_that_a_continuous_job_reads_are_read_live(p):
     @fg.graph
-    def labelled(docs):
+    def labelled():
         labels = p.table("labels", [{"id": "a", "label": "good"}])
-        return labels, p.view(
-            "joined", "SELECT l._id, d.text, l.label FROM labels l JOIN docs d ON d._id = l._id"
-        )
+        return labels, p.view("joined", "SELECT _id, label FROM labels")
 
-    docs = p.table("docs", [{"id": "a", "text": "x"}, {"id": "b", "text": "y"}])
-    labels, joined = labelled(docs)
+    labels, joined = labelled()
     job = p.run(joined, follow=True)
     try:
         wait_for(lambda: rows(p, "SELECT _id FROM joined"), what="the first row")

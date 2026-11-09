@@ -2,12 +2,12 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fg_catalog::{CallRow, Catalog, JobRow, OpRow, ViewRow, now_micros};
+use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, now_micros};
 use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
-    CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, Progress, RunRequest,
-    Shape, TableSource, Target,
+    CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, NodeSpec, Progress,
+    RunRequest, Shape, TableSource, Target,
 };
 use fg_tables::Tables;
 use futures::future::{BoxFuture, try_join_all};
@@ -68,6 +68,57 @@ fn target_name(t: &Target) -> String {
         Target::Column { table, column } => format!("{table}.{column}"),
         Target::Node { node } => node.clone(),
     }
+}
+
+/// How a run names a node's output: `table.column` for a column, else its table.
+fn step_name(index: &GraphIndex, id: &str) -> String {
+    match (index.column_of(id), index.table_of(id)) {
+        (Some((t, c)), _) => format!("{t}.{c}"),
+        (None, Some(t)) => t.to_string(),
+        (None, None) => id.to_string(),
+    }
+}
+
+/// What a step is, in an error.
+fn kind_of(node: &NodeSpec) -> String {
+    match &node.kind {
+        NodeKind::Call { op, .. } => format!("op '{op}'"),
+        NodeKind::View { .. } => "view".into(),
+        NodeKind::Of { type_name, .. } => format!("of({type_name})"),
+        NodeKind::Graph { name, .. } => format!("graph '{name}'"),
+    }
+}
+
+/// A listed editable table that steps of this script read, none of them listed: listing it
+/// runs nothing, so the run would leave those steps behind (design §3.4). Alone it records a
+/// version of the table under the job (`FOR VERSION AS OF '<job>'`).
+fn check_editable_targets(
+    index: &GraphIndex,
+    targets: &[Target],
+    listed: &BTreeSet<String>,
+) -> Result<()> {
+    let read = index.editable_reads(listed);
+    for t in targets {
+        let Target::Table { table } = t else { continue };
+        if !matches!(index.table(table)?.source, TableSource::Editable) || read.contains(table) {
+            continue;
+        }
+        let readers: BTreeSet<String> = index
+            .spec
+            .nodes
+            .iter()
+            .filter(|n| index.reads(n).iter().any(|(r, _)| r == table))
+            .map(|n| step_name(index, &n.id))
+            .collect();
+        if !readers.is_empty() {
+            let readers: Vec<String> = readers.into_iter().collect();
+            return Err(Error::Planning(format!(
+                "{table} is listed, but no step of this run reads it: list its readers ({})",
+                readers.join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Recipes of every named column a graph defines: `table.column` → recipe key.
@@ -149,11 +200,16 @@ impl Coordinator {
     /// Plan a run (design §3.4) and record the job. Nothing has run when this returns.
     pub async fn submit(&self, req: RunRequest) -> Result<JobPlan> {
         let index = GraphIndex::new(&req.graph)?;
-        let (listed, live_tables) = match req.limit {
-            Some(_) => index.listed(&req.targets)?,
-            None => self.listed_completing_samples(&index, &req.targets).await?,
-        };
+        let (listed, mut live_tables) = index.listed(&req.targets)?;
+        check_editable_targets(&index, &req.targets, &listed)?;
+        // Editable tables are read at their latest version: in a continuous job as they
+        // change, and with `limit=` as the roots it caps (design §3.4, §3.9).
+        if req.follow || req.limit.is_some() {
+            live_tables.extend(index.editable_reads(&listed));
+        }
         crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
+        self.check_upstream(&index, &req, &listed, &live_tables)
+            .await?;
         for op in &req.refresh {
             // store=False ops run inside whoever reads them and have no cache to ignore.
             let runs = index.op(op).is_ok_and(|o| !o.options.store)
@@ -583,10 +639,15 @@ impl Coordinator {
                 limit: req.limit,
             },
         )?;
-        let identities: Vec<(String, String, String)> = streaming
+        let identities: Vec<Identity> = streaming
             .identities
             .iter()
-            .map(|(t, c, k)| (t.clone(), c.clone(), k.to_hex()))
+            .map(|(t, c, k, code)| Identity {
+                table: t.clone(),
+                part: c.clone(),
+                key: k.to_hex(),
+                code: code.to_hex(),
+            })
             .collect();
         self.catalog.record_identities(&job_id, &identities).await?;
         self.catalog
@@ -643,71 +704,166 @@ impl Coordinator {
         })
     }
 
-    /// The nodes a job without `limit=` runs: its targets', plus every node whose output, among
-    /// the tables they write or read, a job with `limit=` committed last (design §3.9). Where
-    /// it committed rows, the whole table is a target.
-    async fn listed_completing_samples(
+    /// Rule 2 of design §3.4: listed nodes read the steps they do not list as stored, so
+    /// planning fails when such a step, upstream through any chain, holds rows its definition
+    /// here no longer computes, or a sample of a run with `limit=` (unless this run has a
+    /// limit too). The error names each step, the rows it reads (an upper bound of the rows
+    /// to redo) and the run that brings them and the steps between up to date. Exempt: reads
+    /// pinned with `FOR VERSION AS OF`, steps reading no table (sources), feedback loops and
+    /// actors, and tables this script does not define (read as their definitions left them).
+    async fn check_upstream(
         &self,
         index: &GraphIndex<'_>,
-        targets: &[Target],
-    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
-        let limited = self.catalog.limited_jobs().await?;
-        if limited.is_empty() {
-            return index.listed(targets);
-        }
-        let mut targets = targets.to_vec();
-        let mut checked = BTreeSet::new();
-        loop {
-            let (listed, live_tables) = index.listed(&targets)?;
-            let mut more = Vec::new();
-            for id in &listed {
-                let written = index
-                    .table_of(id)
-                    .or_else(|| index.column_of(id).map(|(t, _)| t))
-                    .map(str::to_string);
-                let read = index.inputs(index.node(id)?).into_iter().map(|i| i.table);
-                for t in written.into_iter().chain(read) {
-                    if t.starts_with("fg.")
-                        || fg_sql::project_table(&t).is_some()
-                        || !checked.insert(t.clone())
+        req: &RunRequest,
+        listed: &BTreeSet<String>,
+        live_tables: &BTreeSet<String>,
+    ) -> Result<()> {
+        let in_loops: BTreeSet<String> = index.loops().into_iter().flatten().collect();
+        // A step's name → the names of the unlisted steps that read it.
+        let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        // A step's name → why it is not current, and its node when the script defines it.
+        let mut behind: BTreeMap<String, (String, Option<&NodeSpec>)> = BTreeMap::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut visited: BTreeSet<&str> = listed.iter().map(String::as_str).collect();
+        let mut todo: Vec<&NodeSpec> = listed
+            .iter()
+            .map(|id| index.node(id))
+            .collect::<Result<_>>()?;
+        while let Some(node) = todo.pop() {
+            let reader = (!listed.contains(&node.id)).then(|| step_name(index, &node.id));
+            let pinned: BTreeSet<String> = match &node.kind {
+                NodeKind::View { sql, .. } => fg_sql::rewrite_versions(sql)?
+                    .1
+                    .into_iter()
+                    .map(|(t, _)| t)
+                    .collect(),
+                _ => BTreeSet::new(),
+            };
+            for (table, columns) in index.reads(node) {
+                if table.starts_with("fg.")
+                    || fg_sql::project_table(table).is_some()
+                    || pinned.contains(table)
+                {
+                    continue;
+                }
+                let mut parts: Vec<(&str, Option<&NodeSpec>)> = Vec::new();
+                if !live_tables.contains(table) {
+                    parts.push(("", index.producer(table)));
+                }
+                for c in index.table(table).map_or(&[][..], |s| s.columns.as_slice()) {
+                    if !c.name.starts_with('~')
+                        && columns
+                            .as_ref()
+                            .is_none_or(|cs| cs.contains(&c.name.as_str()))
+                    {
+                        parts.push((c.name.as_str(), Some(index.node(&c.node)?)));
+                    }
+                }
+                let mut unseen = Vec::new();
+                for (part, n) in parts {
+                    let name = match part {
+                        "" => table.to_string(),
+                        c => format!("{table}.{c}"),
+                    };
+                    if let Some(n) = n
+                        && (listed.contains(&n.id) || !index.stores(n))
                     {
                         continue;
                     }
-                    let Some(v) = self.tables.latest_version(&t).await? else {
-                        continue;
-                    };
-                    let parts = self.catalog.limited_parts(&t, v, &limited).await?;
-                    let rows = parts.iter().any(String::is_empty);
-                    let columns = index.table(&t).map_or(&[][..], |s| s.columns.as_slice());
-                    let unknown = parts.iter().find(|part| match part.as_str() {
-                        "" => index.producer(&t).is_none(),
-                        c => !columns.iter().any(|x| x.name == c),
-                    });
-                    if let Some(part) = unknown {
-                        let what = match part.as_str() {
-                            "" => format!("{t}'s rows"),
-                            c => format!("{t}.{c}"),
-                        };
-                        return Err(Error::Planning(format!(
-                            "{what} hold the sample of a run with limit=, which a run without \
-                             limit completes: define {t} and its columns in this script"
-                        )));
+                    if let Some(r) = &reader {
+                        readers.entry(name.clone()).or_default().insert(r.clone());
                     }
-                    if rows {
-                        more.push(Target::Table { table: t });
-                    } else {
-                        more.extend(parts.into_iter().map(|column| Target::Column {
-                            table: t.clone(),
-                            column,
-                        }));
+                    if let Some(n) = n
+                        && visited.insert(n.id.as_str())
+                    {
+                        todo.push(n);
+                    }
+                    if seen.insert(name.clone()) {
+                        unseen.push((part, n, name));
+                    }
+                }
+                if unseen.is_empty() {
+                    continue;
+                }
+                let wanted: Vec<&str> = unseen.iter().map(|(p, _, _)| *p).collect();
+                let writers = self.catalog.writers(table, &wanted).await?;
+                for (part, n, name) in unseen {
+                    let Some(w) = writers.get(part) else { continue };
+                    if w.limited && req.limit.is_none() {
+                        let why = format!("holds the sample of job {} (limit=)", w.job);
+                        behind.insert(name, (why, None));
+                        continue;
+                    }
+                    let Some(n) = n else { continue };
+                    let exempt = in_loops.contains(&n.id)
+                        || (index.reads(n).is_empty() && index.deps(n).is_empty())
+                        || matches!(
+                            &n.kind,
+                            NodeKind::Call {
+                                shape: Shape::Actor,
+                                ..
+                            }
+                        );
+                    let code = crate::streaming::code_key(index, n).to_hex();
+                    if !exempt && w.code.as_ref().is_some_and(|c| *c != code) {
+                        let why = format!("{} changed since job {} computed it", kind_of(n), w.job);
+                        behind.insert(name, (why, Some(n)));
                     }
                 }
             }
-            if more.is_empty() {
-                return Ok((listed, live_tables));
-            }
-            targets.extend(more);
         }
+        if behind.is_empty() {
+            return Ok(());
+        }
+        let mut lines = Vec::new();
+        for (name, (why, node)) in &behind {
+            let bound = match node {
+                Some(n) => {
+                    let mut rows = 0;
+                    for (t, _) in index.reads(n) {
+                        if t.starts_with("fg.") || fg_sql::project_table(t).is_some() {
+                            continue;
+                        }
+                        if let Some(ds) = self.tables.latest(t).await? {
+                            rows += ds.count_rows(None).await.map_err(Error::storage)?;
+                        }
+                    }
+                    format!(" (up to {rows} row{})", if rows == 1 { "" } else { "s" })
+                }
+                None => String::new(),
+            };
+            lines.push(format!("- {name}: {why}{bound}"));
+        }
+        // The steps behind, and the unlisted ones reading them, then the targets.
+        let mut fix: BTreeSet<String> = behind.keys().cloned().collect();
+        let mut todo: Vec<String> = fix.iter().cloned().collect();
+        while let Some(name) = todo.pop() {
+            for r in readers.get(&name).into_iter().flatten() {
+                if fix.insert(r.clone()) {
+                    todo.push(r.clone());
+                }
+            }
+        }
+        let tables: BTreeSet<String> = fix.iter().filter(|n| !n.contains('.')).cloned().collect();
+        let mut run: Vec<String> = fix
+            .into_iter()
+            .filter(|n| n.split_once('.').is_none_or(|(t, _)| !tables.contains(t)))
+            .collect();
+        for t in &req.targets {
+            let name = match t {
+                Target::Node { node } => step_name(index, node),
+                t => target_name(t),
+            };
+            if !run.contains(&name) {
+                run.push(name);
+            }
+        }
+        Err(Error::Planning(format!(
+            "this run would read steps as stored that are not current:\n{}\nrun them first with \
+             the steps between, or add them to this run: p.run({})",
+            lines.join("\n"),
+            run.join(", ")
+        )))
     }
 
     /// Tag a job's outputs with the job id at their final version (`FOR VERSION AS OF

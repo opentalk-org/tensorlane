@@ -18,6 +18,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS leases (project TEXT NOT NULL, job TEXT NOT NULL, generation BIGINT NOT NULL, lo BIGINT NOT NULL, hi BIGINT NOT NULL, node TEXT NOT NULL, status TEXT NOT NULL, started BIGINT NOT NULL, finished BIGINT, PRIMARY KEY (project, generation))",
     "CREATE TABLE IF NOT EXISTS collected (project TEXT NOT NULL, job TEXT NOT NULL, time BIGINT NOT NULL, PRIMARY KEY (project, job))",
     "CREATE TABLE IF NOT EXISTS limited (project TEXT NOT NULL, job TEXT NOT NULL, PRIMARY KEY (project, job))",
+    "CREATE TABLE IF NOT EXISTS codes (project TEXT NOT NULL, job TEXT NOT NULL, tbl TEXT NOT NULL, col TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (project, job, tbl, col))",
     "CREATE TABLE IF NOT EXISTS identities (project TEXT NOT NULL, job TEXT NOT NULL, tbl TEXT NOT NULL, col TEXT NOT NULL, key TEXT NOT NULL, PRIMARY KEY (project, job, tbl, col))",
     "CREATE TABLE IF NOT EXISTS stores (project TEXT NOT NULL, uri TEXT NOT NULL, store_id TEXT NOT NULL, PRIMARY KEY (project, uri))",
     "CREATE TABLE IF NOT EXISTS locations (project TEXT NOT NULL, name TEXT NOT NULL, store TEXT NOT NULL, PRIMARY KEY (project, name))",

@@ -198,9 +198,6 @@ pub enum NodeKind {
         inner: Vec<String>,
         #[serde(default)]
         doc: Option<String>,
-        /// Editable tables created inside the graph: read live by the listed inner nodes.
-        #[serde(default)]
-        tables: Vec<String>,
     },
 }
 

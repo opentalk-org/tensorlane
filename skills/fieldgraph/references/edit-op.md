@@ -2,8 +2,9 @@
 
 A transcript column counts characters and should count words. The agent edits the
 function under the same name and defines the column again. Fieldgraph gives the op a new
-key, recomputes that column and everything downstream of it, and keeps the old results:
-reverting the edit later is a cache hit.
+key, recomputes that column and the steps downstream listed with it, and keeps the old
+results: reverting the edit later is a cache hit. A run that reads the column unlisted fails
+before it starts while the column holds the old code's cells, and names the run to make.
 
 1. Find the op's code: `SELECT name, reaches[1] AS defined_by FROM fg.ops WHERE current`.
    `defined_by` is `module.qualname=hash`. Edit that function in its file.

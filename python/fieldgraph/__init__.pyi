@@ -6,9 +6,11 @@ Model (docs/design.md section 1):
 2. One kind of node: a function (Python or SQL) from input tables to an output table.
 3. Versions are data: every committed state of a table is addressable in SQL
    (FOR VERSION AS OF '<job or call>').
-4. One run rule: p.run runs the listed nodes; they read unlisted inputs at the version
-   committed when the job starts, and listed nodes and editable tables live. A feedback
-   loop runs as one node.
+4. One run rule: p.run runs the listed nodes; they read unlisted steps as stored, at the
+   version committed when the job starts, and listed nodes and listed editable tables
+   live. Nothing upstream runs unasked; a step whose code changed since it computed its
+   rows fails the run. Editable tables are read at their latest version. A feedback loop
+   runs as one node.
 5. Results depend only on what was read, never on how it ran. Options that only affect
    speed or placement (batch, by, concurrency, store, workers, fusion) never change results;
    `count` on a streaming op without `by` is a group size (like a DDP world size) and part
@@ -164,22 +166,28 @@ class Project:
         dataset: the node producing its rows and every current column. A Column is its op.
 
         Listed nodes stream into each other. Everything they read from unlisted nodes is
-        read as committed when the job starts (recorded in fg.jobs.inputs). Unstored
-        nodes run inside whoever reads them. Within each node, only rows/calls whose cache
-        key is missing compute; streaming calls continue, rewind or start new (docs/design.md 3.5).
-        A listed editable table is read live (rows written during the job flow in).
+        read as stored, at the version committed when the job starts (recorded in
+        fg.jobs.inputs): nothing upstream runs unasked. Editable tables are read at their
+        latest version; a listed one, or any in a continuous job, live (rows written during
+        the job flow in). Unstored nodes run inside whoever reads them. Within each node,
+        only rows/calls whose cache key is missing compute; streaming calls continue, rewind
+        or start new (docs/design.md 3.5).
         A listed column this script did not define, or such a column of a listed table, runs
         its current recipe as the job that defined it stored it (its op and arguments); it
         fails if that op's code changed since.
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these
-        ops. limit: at most N rows from each listed source (dev runs); a later run without
-        limit also runs the nodes whose sample it reads (docs/design.md 3.9).
+        ops. limit: at most N rows from each root the run reads (listed sources, editable
+        tables; dev runs); a run without limit never reads its sample (docs/design.md 3.9).
         Feedback loops: listing any node runs the whole loop; it ends when its returning
         calls have returned (docs/design.md 3.10).
-        Planning errors: a node waiting for complete input downstream of a followed node; a
-        listed node reading a listed table both directly and via an unlisted per-row node."""
+        Planning errors: a step upstream whose definition here differs from the one that
+        computed its stored rows, or that holds a limit= sample, naming each step, an upper
+        bound of the rows to redo and the run that fixes it (FOR VERSION AS OF reads and
+        steps reading no table are exempt); a listed editable table read only by unlisted
+        nodes; a node waiting for complete input downstream of a followed node; a listed
+        node reading a listed table both directly and via an unlisted per-row node."""
 
     def diagram(self, *targets: "Column | Table | Value", json: bool = False) -> "str | dict":
         """The nodes p.run(*targets) would run, as `fg diagram` draws them, without running

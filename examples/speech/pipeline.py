@@ -6,7 +6,8 @@ name.
 Shapes come from signatures: return = column, yield = new rows, Iterable param = stream in.
 Stages are @fg.graph nodes. p.run runs exactly the stage outputs/ops you list and the steps
 of their stage they read; listed ones stream into each other, unlisted ones are read as
-committed when the job starts.
+committed when the job starts (a run fails before it starts if one of them has other code
+here than the rows it holds).
 """
 import dataclasses
 import sys

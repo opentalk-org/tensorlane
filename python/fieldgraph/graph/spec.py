@@ -249,7 +249,6 @@ class Builder:
                 "name": node.name,
                 "key": node.key,
                 "inner": list(dict.fromkeys(inner)),
-                "tables": [self.add_table(t) for t in node.tables],
                 "doc": node.doc,
             }
         for g in graphs_containing(node):

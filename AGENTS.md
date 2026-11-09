@@ -14,6 +14,8 @@ with `init` Values, `@fg.graph`
 per-row ops, tables kept in other store roots (`store=` a URI), sealed secrets, `fg sql`, retention applied every hour and by `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui`, `fg.tables` with `doc=`, `current` on `fg.ops` and `fg.recipes`, `p.drop`, where a per-row call's time goes (`fg.calls`) and where each stage waits (`fg.edges`), stored columns run by a script that does not define them, streaming calls (N→M, N→1, value calls,
 per-row ops with a stream; hit, continue, rewind, resume, skipped rows), `by=` and DDP groups
 (ranks are threads in test mode; ops load from the job's pickled call sites, as workers do), live editable tables, `follow=True` within one process,
+the run rule (a listed table is the whole dataset; upstream steps are read as stored, and one whose
+code changed, or that holds a `limit=` sample, fails planning; `limit=` caps every root a run reads),
 feedback loops, and actors (`p.actor`: method calls run at once in order on a class
 instance or a DDP group, a call log replayed and rewound, recovery through `resume=`, idle
 stop, `stop()` and `with`). A local cluster (`fg server`, `fg node`, `fg worker`;

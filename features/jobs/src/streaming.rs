@@ -10,8 +10,9 @@ use fg_protocol::{ArgValue, CallPlan, LoopPlan, NodeKind, NodeSpec, Shape};
 pub(crate) struct StreamingPlan {
     pub calls: BTreeMap<String, CallPlan>,
     pub loops: Vec<LoopPlan>,
-    /// (table, column or "" for its rows, identity) of what this job's listed nodes write.
-    pub identities: Vec<(String, String, Key)>,
+    /// (table, column or "" for its rows, identity, `code_key`) of what this job's listed
+    /// nodes write.
+    pub identities: Vec<(String, String, Key, Key)>,
 }
 
 pub(crate) struct Inputs<'p> {
@@ -54,6 +55,54 @@ pub(crate) fn ranks(index: &GraphIndex<'_>, node: &NodeSpec) -> u32 {
     }
 }
 
+/// A node's own definition, without what it reads: its call site (op key and constant
+/// arguments), SQL or projected type. Rows a node committed are current while it stays.
+pub(crate) fn code_key(index: &GraphIndex<'_>, node: &NodeSpec) -> Key {
+    let mut h = Hasher::new("fg-code");
+    definition(&mut h, index, node, None);
+    h.finish()
+}
+
+/// Hash a node's definition into `h`; `ranks`: also its group size, and for a view that
+/// reads an external table without a snapshot, a fresh id (an identity, not code).
+fn definition(h: &mut Hasher, index: &GraphIndex<'_>, node: &NodeSpec, ranks: Option<u32>) {
+    match &node.kind {
+        NodeKind::Call {
+            key_base,
+            shape,
+            op,
+            ..
+        } => {
+            h.raw(&key_base.0);
+            if let Some(r) = ranks {
+                h.field(&r.to_le_bytes());
+            }
+            // An actor's key base names its log only (design §3.11).
+            if *shape == Shape::Actor
+                && let Ok(o) = index.op(op)
+            {
+                h.raw(&o.op_key.0);
+            }
+        }
+        NodeKind::View { sql, params, .. } => {
+            h.field(sql.as_bytes());
+            h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
+            if ranks.is_some() && fg_sql::reads_unversioned(sql) {
+                h.field(fg_core::new_call_id().as_bytes());
+            }
+        }
+        NodeKind::Of {
+            type_name, fields, ..
+        } => {
+            h.field(type_name.as_bytes());
+            h.field(serde_json::to_string(fields).unwrap_or_default().as_bytes());
+        }
+        NodeKind::Graph { key, .. } => {
+            h.raw(&key.0);
+        }
+    }
+}
+
 struct Identities<'a, 'p> {
     index: &'p GraphIndex<'a>,
     inputs: &'p Inputs<'p>,
@@ -68,39 +117,7 @@ impl Identities<'_, '_> {
         if let Some(l) = self.inputs.limit {
             h.field(b"limit").field(&l.to_le_bytes());
         }
-        match &node.kind {
-            NodeKind::Call {
-                key_base,
-                shape,
-                op,
-                ..
-            } => {
-                h.raw(&key_base.0);
-                h.field(&ranks(self.index, node).to_le_bytes());
-                // An actor's key base names its log only (design §3.11).
-                if *shape == Shape::Actor
-                    && let Ok(o) = self.index.op(op)
-                {
-                    h.raw(&o.op_key.0);
-                }
-            }
-            NodeKind::View { sql, params, .. } => {
-                h.field(sql.as_bytes());
-                h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
-                if fg_sql::reads_unversioned(sql) {
-                    h.field(fg_core::new_call_id().as_bytes());
-                }
-            }
-            NodeKind::Of {
-                type_name, fields, ..
-            } => {
-                h.field(type_name.as_bytes());
-                h.field(serde_json::to_string(fields).unwrap_or_default().as_bytes());
-            }
-            NodeKind::Graph { key, .. } => {
-                h.raw(&key.0);
-            }
-        }
+        definition(&mut h, self.index, node, Some(ranks(self.index, node)));
         h.finish()
     }
 
@@ -582,11 +599,13 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
     let mut identities = Vec::new();
     for t in &index.spec.tables {
         if let Some(p) = index.producer(&t.name).filter(|p| listed.contains(&p.id)) {
-            identities.push((t.name.clone(), String::new(), ids.node(&p.id)));
+            let code = code_key(index, p);
+            identities.push((t.name.clone(), String::new(), ids.node(&p.id), code));
         }
         for c in &t.columns {
             if listed.contains(&c.node) && !c.name.starts_with('~') {
-                identities.push((t.name.clone(), c.name.clone(), ids.node(&c.node)));
+                let code = code_key(index, index.node(&c.node)?);
+                identities.push((t.name.clone(), c.name.clone(), ids.node(&c.node), code));
             }
         }
     }

@@ -70,6 +70,115 @@ def test_rerunning_a_source_runs_its_columns(p):
     assert (progress(j)["double"]["cached"], progress(j)["double"]["done"]) == (3, 2)
 
 
+def add(x: int, k: int) -> int:
+    return x + k
+
+
+def test_a_run_reading_a_step_whose_code_changed_fails_before_it_starts(p):
+    t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    t["d"] = fg.op(add)(t.x, k=1)
+    v = p.view("v", "SELECT _id, d FROM t")
+    w = p.view("w", "SELECT _id, d FROM v")
+    assert p.run(t.d, v, w).wait().status == "succeeded"
+    jobs = rows(p, "SELECT count(*) AS n FROM fg.jobs")
+    recipe = rows(p, "SELECT op_key, job FROM fg.recipes WHERE table_name = 't' AND current")
+
+    t["d"] = fg.op(add)(t.x, k=10)
+    with pytest.raises(
+        ValueError, match=r"t\.d: op 'add' changed since job \S+ computed it \(up to 2 rows\)"
+    ) as e:
+        p.run(w)
+    assert "p.run(t.d, v, w)" in str(e.value), "it names the run that fixes it"
+    assert type(e.value).__name__ == "PlanningError"
+    assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == jobs, "no job was recorded"
+    assert rows(p, "SELECT op_key, job FROM fg.recipes WHERE table_name = 't' AND current") == recipe
+
+    assert p.run(t.d, v, w).wait().status == "succeeded"
+    assert rows(p, "SELECT _id, d FROM w ORDER BY _id") == [{"_id": "a", "d": 11}, {"_id": "b", "d": 12}]
+
+    p.view("v", "SELECT _id, d + 1 AS d FROM t")
+    with pytest.raises(ValueError, match=r"v: view changed since job \S+ computed it \(up to 2 rows\)"):
+        p.run(w)
+
+
+def test_a_step_whose_rows_are_behind_is_read_as_stored(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(add)(t.x, k=1)
+    v = p.view("v", "SELECT _id, d FROM t")
+    assert p.run(t.d, v).wait().status == "succeeded"
+    t.append([{"id": "b", "x": 2}])
+    w = p.view("w", "SELECT _id, d FROM v")
+    j = p.run(w).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"w"}, "nothing upstream runs unasked"
+    assert rows(p, "SELECT _id, d FROM w") == [{"_id": "a", "d": 2}]
+
+
+def test_a_source_whose_code_changed_is_read_as_stored(p):
+    src = p.table("src", fg.op(numbers_upto)(n=2))
+    v = p.view("v", "SELECT _id, v FROM src")
+    assert p.run(src, v).wait().status == "succeeded"
+    src = p.table("src", fg.op(numbers_upto)(n=3))
+    w = p.view("w", "SELECT _id FROM v")
+    j = p.run(w).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM w")) == 2, "a source runs only as a target"
+
+
+def test_a_view_pinning_a_version_reads_it_whatever_changed_since(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(add)(t.x, k=1)
+    j = p.run(t.d).wait()
+    t["d"] = fg.op(add)(t.x, k=10)
+    old = p.view("old", f"SELECT _id, d FROM t FOR VERSION AS OF '{j.id}'")
+    job = p.run(old).wait()
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT d FROM old") == [{"d": 2}]
+
+
+def test_a_listed_editable_table_no_listed_step_reads_is_an_error(p):
+    q = p.table("q", [{"id": "a", "text": "x"}])
+    hits = p.table("hits", fg.op(split, key=None)(q.text))
+    v = p.view("v", "SELECT _id, w FROM hits")
+    assert p.run(hits, v).wait().status == "succeeded"
+    with pytest.raises(
+        ValueError, match=r"q is listed, but no step of this run reads it: list its readers \(hits\)"
+    ):
+        p.run(v, q)
+
+
+def length(text: str) -> int:
+    return len(text)
+
+
+def twice(text: str) -> Iterator[dict]:
+    for i in range(2):
+        yield {"id": f"{text}{i}", "w": text}
+
+
+def test_limit_caps_the_editable_tables_a_run_reads(p):
+    # Design 3.9: limit=N caps each root a run reads, whatever the targets.
+    q = p.table("q", [{"id": c, "text": c} for c in "abc"])
+    q["n"] = fg.op(length)(q.text)
+    samples = p.table("samples", fg.op(twice)(q.text))
+    samples["n"] = fg.op(double_len)(samples.w)
+    j = p.run(samples, limit=1).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(n) AS c FROM samples") == [{"n": 2, "c": 2}]
+    assert p.run(q, limit=2).wait().status == "succeeded"
+    assert rows(p, "SELECT count(n) AS c FROM q") == [{"c": 2}]
+
+    v = p.view("v", "SELECT _id, n FROM samples")
+    with pytest.raises(
+        ValueError, match=r"(?s)samples: holds the sample of job \S+ \(limit=\).*p\.run\(samples, v\)"
+    ):
+        p.run(v)
+    j = p.run(samples, v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(n) AS c FROM v") == [{"n": 6, "c": 6}]
+    assert (progress(j)["double_len"]["cached"], progress(j)["double_len"]["done"]) == (2, 4)
+
+
 def bundled(p, job_id: str, name: str) -> str:
     """A file of the code bundle `fg.jobs` records for a job."""
     [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])
@@ -288,13 +397,15 @@ def test_limit_caps_sources_and_full_run_reuses(p):
     assert progress(j2)["double"]["done"] == 40
 
 
-def test_a_run_without_limit_completes_what_a_limited_run_left(p):
+def test_a_run_without_limit_never_reads_what_a_limited_run_left(p):
     # Design 3.9: the sample is never what a full run reads, and its cells are hits.
     src = p.table("src", fg.op(numbers)(n=50))
     src["d"] = fg.op(double)(src.v)
     train = p.view("train", "SELECT _id, d FROM src")
     assert p.run(src, src.d, limit=10).wait().status == "succeeded"
-    j = p.run(train).wait()
+    with pytest.raises(ValueError, match=r"(?s)src: holds the sample of job .*p\.run\(src, train\)"):
+        p.run(train)
+    j = p.run(src, train).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT count(*) AS n, count(d) AS d FROM train") == [{"n": 50, "d": 50}]
     assert (progress(j)["double"]["cached"], progress(j)["double"]["done"]) == (10, 40)
@@ -999,7 +1110,9 @@ def test_a_new_script_runs_a_stored_column_without_declaring_it(p, module):
     assert (progress(j)["shout"]["done"], progress(j)["shout"]["cached"]) == (1, 1)
 
     module(SHOUT.format(bang="?"))
-    with pytest.raises(ValueError, match="the code of op 'shout' changed since job"):
+    with pytest.raises(
+        ValueError, match=r"t\.loud: op 'shout' changed since job \S+ computed it \(up to 2 rows\)"
+    ):
         fresh(p).run(fresh(p).table("t").loud)
     with pytest.raises(ValueError, match="not a computed column"):
         fresh(p).run(fresh(p).table("t").text)
@@ -1029,7 +1142,9 @@ def test_a_new_script_runs_the_stored_columns_of_a_listed_table(p, module):
     assert set(progress(j)) == {"double_len"}, "a reopened op output keeps its rows as committed"
 
     module(SHOUT.format(bang="?"))
-    with pytest.raises(ValueError, match="the code of op 'shout' changed since job"):
+    with pytest.raises(
+        ValueError, match=r"t\.loud: op 'shout' changed since job \S+ computed it \(up to 2 rows\)"
+    ):
         fresh(p).run(fresh(p).table("t"))
 
 

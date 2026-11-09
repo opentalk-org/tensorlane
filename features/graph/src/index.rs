@@ -410,7 +410,7 @@ impl<'a> GraphIndex<'a> {
             }
             let node = self.node(&id)?;
             // Inside a graph call, a node lists what it reads from the same outermost call,
-            // stored or not, and the editable tables created inside it.
+            // stored or not.
             let stages = self
                 .stages_of
                 .get(id.as_str())
@@ -421,15 +421,6 @@ impl<'a> GraphIndex<'a> {
                         .iter()
                         .any(|g| self.members[g.id.as_str()].contains(n))
                 };
-                for input in self.inputs(node) {
-                    for g in stages {
-                        if let NodeKind::Graph { tables, .. } = &g.kind
-                            && tables.contains(&input.table)
-                        {
-                            live_tables.insert(input.table.clone());
-                        }
-                    }
-                }
                 let init = self.op_of(node).into_iter().flat_map(|o| &o.init_values);
                 let deps = self.deps(node);
                 for n in deps.into_iter().chain(init.map(|v| v.node.as_str())) {
@@ -489,6 +480,22 @@ impl<'a> GraphIndex<'a> {
         }
         listed.retain(|id| !matches!(self.nodes[id.as_str()].kind, NodeKind::Graph { .. }));
         Ok((listed, live_tables))
+    }
+
+    /// The editable tables that `listed` nodes read (rule 3 of design §3.4: roots, read at
+    /// their latest version).
+    pub fn editable_reads(&self, listed: &BTreeSet<String>) -> BTreeSet<String> {
+        listed
+            .iter()
+            .filter_map(|id| self.nodes.get(id.as_str()))
+            .flat_map(|n| self.reads(n))
+            .filter(|(t, _)| {
+                self.tables
+                    .get(t)
+                    .is_some_and(|s| matches!(s.source, TableSource::Editable))
+            })
+            .map(|(t, _)| t.to_string())
+            .collect()
     }
 
     /// The nodes of `table`'s named columns that have no committed version: columns of a
@@ -593,7 +600,7 @@ mod tests {
                 call("na", "a", "x"), call("nb", "b", "a"), call("nc", "c", "x"),
                 {"id": "v", "kind": "view", "sql": "SELECT * FROM docs JOIN other.events USING (_id)", "params": {}, "store": true, "inputs": ["docs", "other.events"]},
                 {"id": "inner", "kind": "graph", "name": "inner", "key": "2".repeat(64), "inner": ["na"]},
-                {"id": "g", "kind": "graph", "name": "stage", "key": "3".repeat(64), "inner": ["na", "inner", "nb", "nc", "v"], "tables": ["docs", "notes"]}
+                {"id": "g", "kind": "graph", "name": "stage", "key": "3".repeat(64), "inner": ["na", "inner", "nb", "nc", "v"]}
             ],
             "tables": [
                 {"name": "docs", "source": "editable", "named": true, "columns": [
@@ -612,8 +619,9 @@ mod tests {
                     column: column.into(),
                 }])
                 .unwrap();
+            assert!(live.is_empty(), "an unlisted editable table is no target");
             assert_eq!(
-                live.into_iter().collect::<Vec<_>>(),
+                g.editable_reads(&listed).into_iter().collect::<Vec<_>>(),
                 vec!["docs"],
                 "notes is not read"
             );

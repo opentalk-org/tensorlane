@@ -117,9 +117,11 @@ mode.
                v
 ┌──────────────────────────────┐   rule 4: a listed table lists its producer and
 │ plan (coordinator)           │   every column; listed nodes run live; unlisted
-│ - op keys, call keys         │   inputs are read at the version committed at
-│ - plan errors (follow+wait,  │   job start (recorded in fg.jobs.inputs)
-│   diamonds, waits in loops)  │
+│ - op keys, call keys         │   steps are read as stored, at the version
+│ - plan errors (follow+wait,  │   committed at job start (recorded in
+│   diamonds, waits in loops,  │   fg.jobs.inputs); editable tables at their
+│   upstream code changed or   │   latest version, live in a continuous job
+│   a limit= sample upstream)  │
 └──────────────┬───────────────┘
                v
 ┌──────────────────────────────┐
@@ -573,7 +575,7 @@ p.run(*data.values(), run, ckpts.eval)                                          
 ```
 ┌──────────────────────────────┐   ┌──────────────────────────────┐
 │ [1] stage on 200 source rows │──>│ [2] fg.errors: the failing   │
-│ (limit= per listed source)   │   │ rows, tracebacks, attempts   │
+│ (limit= per root it reads)   │   │ rows, tracebacks, attempts   │
 └──────────────┬───────────────┘   └──────────────────────────────┘
                │ committed like any run
                v
@@ -589,9 +591,10 @@ p.run(*data.values(), run, ckpts.eval)                                          
 └──────────────────────────────┘
 ```
 
-Development runs and production runs use the same code. `limit=` only cuts the source.
-The cells computed on the sample are hits of the full run; calls that read a whole input
-run again (design §3.9).
+Development runs and production runs use the same code. `limit=` only cuts the roots the
+run reads: its sources and editable tables. The cells computed on the sample are hits of
+the full run; calls that read a whole input run again (design §3.9). A full run that would
+read the sample of a step it does not list fails when planned and names the run to make.
 
 ## 9. An actor call (section 3.11)
 

@@ -60,7 +60,9 @@ Orient with one query, act with one script, verify, stop.
 
 | Message contains | Do |
 |---|---|
-| `the code of op '…' changed since job` | Define the column in the script with the current function ([edit-op.md](references/edit-op.md)). |
+| `changed since job … computed it` | A step upstream (or a stored column) has other code than the rows it holds. Run the `p.run(...)` the message names; for a stored column, define it in the script with the current function ([edit-op.md](references/edit-op.md)). |
+| `holds the sample of job … (limit=)` | A dev run left a sample. Run the `p.run(...)` the message names; its cells are hits. |
+| `is listed, but no step of this run reads it` | Listing an editable table runs nothing: list the readers it names. |
 | `stored no code` | The job predates stored code: define the column in the script once. |
 | `is not a computed column; list its table instead` | Pass the table to `p.run`, or the column an op computes. |
 | `Schema error: No field named …` with only `_id`, `_pos`, … valid | The table was never computed: list it in `p.run` too. |

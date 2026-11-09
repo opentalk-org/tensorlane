@@ -43,7 +43,8 @@ print(job.status)
 - `p.run` computes only what it lists. A listed table is the whole dataset: its rows and
   every column on it. A listed column runs without the table's other columns. An unlisted
   table is read as last committed, so `p.run(ws.loud)` alone reads no words if `words`
-  never ran.
+  never ran. A run fails before it starts when a step it reads unlisted has other code in
+  the script than the rows it holds; the error names the `p.run(...)` that fixes it.
 - A yielded `id` field becomes the row's `_id`. With `key=None`, `_id` is the parent's
   `_id` plus an index.
 - Give every table and view `doc=` and every op a docstring. `fg.tables` and `fg.ops` show

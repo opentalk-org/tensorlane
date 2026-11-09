@@ -38,7 +38,10 @@ with them, not with new features.
    - A listed table is the whole dataset: the node producing its rows and every current
      column. A listed column is that column, not the table's other columns.
    - Listed nodes read each other live (streaming); so do they read listed editable tables.
-   - Unlisted inputs are read at the version committed when the job starts.
+   - Unlisted steps are read as stored, at the version committed when the job starts.
+     Nothing upstream runs unasked, and a step whose definition changed since it computed
+     its rows fails the run before it starts (section 3.4).
+   - Editable tables are read at their latest version; a continuous job reads them live.
    - The nodes of a feedback loop run together, as one node (section 3.10).
 5. **Results depend only on what was read, never on how it ran.**
    - A node starts as early as its kind allows: row-local nodes per row, streaming
@@ -64,7 +67,7 @@ with them, not with new features.
 | Run jobs | `p.run`, `Job`, `p.job` | Runs exactly the listed nodes; `progress`, `logs`, `cancel` |
 | Schedules, sensors, alerts | source ops, `follow=True`, views over system tables | Continuous jobs (section 3.4); recipes in section 9 |
 | Data checks | columns, views, N→1 ops | Row checks filter; a failing gate stops what depends on it (section 9) |
-| Human in the loop | editable tables | Listed editable tables are read live (section 3.4) |
+| Human in the loop | editable tables | Editable tables are read at their latest version; listed ones, and any in a continuous job, live (section 3.4) |
 | Ultrafast, Rust where it can be | none (implementation) | Rust coordinator, node runtime, protocol, Lance, DataFusion, BLAKE3; Python only in user functions |
 | Resilient to failures | `retries=`, `timeout=`, `resume=` | Idempotent commits with read positions; generator resume; continuous jobs survive restarts |
 | Batching, dynamic batching, collating | `fg.Batch`; streaming functions | Dynamic cost-sorted batches for 1→1 ops; collating is `Iterator → Iterator` |
@@ -320,22 +323,42 @@ declared (`dict`, no annotation) fails with an error saying so.
   call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
-  reach its readers.
+  reach its readers. Listing one runs nothing by itself, so a listed editable table that
+  nodes of the script read, none of them listed, fails the run when it is planned, naming
+  those nodes. Listed alone, it records its version under the job.
 - A listed node inside a `@fg.graph` call lists the nodes of the same outermost graph call
-  that it reads, stored or not, transitively. The editable tables created inside that
-  call that listed nodes read are read live. Nested graphs count as the outermost call: listing an inner graph's
-  output runs the steps of other inner graphs it reads. Steps of the graph that the
-  listed outputs do not read do not run (section 3.6).
-- Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
-  committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
-  later are not seen.
+  that it reads, stored or not, transitively. Nested graphs count as the outermost call:
+  listing an inner graph's output runs the steps of other inner graphs it reads. Steps of
+  the graph that the listed outputs do not read do not run (section 3.6).
+- **Nothing upstream runs unasked.** Whatever listed nodes read from unlisted nodes is read
+  as stored, at the version committed when the job starts, and recorded in
+  `fg.jobs.inputs`. Rows another job commits later are not seen. A step whose input has rows
+  it has not processed yet (its data is behind) is read as it is.
+- **Nothing stale is read silently.** A step upstream of the listed nodes, through any
+  chain of unlisted steps, whose definition in the script differs from the one that
+  computed its stored rows (its code is behind: an edited op, other constant arguments,
+  other SQL) fails the run when it is planned, before anything runs. So does a step holding
+  the sample of a run with `limit=` (section 3.9), unless this run has a `limit=` too. The
+  error is the planning error, and it names:
+  - each such step (`table` for its rows, `table.column` for a column) and what changed,
+    with the job that computed what it holds;
+  - an upper bound of the rows to redo: the rows of the tables the step reads;
+  - the run that fixes it: those steps, the unlisted steps between them and the targets,
+    and the targets, as in `p.run(samples.n, train, model)`.
+- Exempt from the code check, and read as stored:
+  - reads pinned with `FOR VERSION AS OF` (section 3.7): pinning on purpose is SQL;
+  - roots: steps that read no table (crawls, downloads, literal sources). A source runs
+    only when its table is a target, so a code change in it never pulls new rows unasked;
+  - feedback loops and actors, which keep their own rules (sections 3.10, 3.11);
+  - tables the script reopens by name without defining them (`p.table(name)`): they are
+    read as their current definitions left them (a sample in them still fails the run).
+- **Editable tables are roots**, read at their latest version: in a job, the version
+  committed when it starts; in a continuous job, live, as a listed one is.
 - A node that is not stored (an unnamed op output, or a `store=False` view; section 4) has no
   committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. An unstored streaming call read
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
   with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
-- A run without `limit=` also runs the nodes whose output it would read as a limited run
-  left it (section 3.9).
 
 **Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of
 finishing.
@@ -396,7 +419,12 @@ in the worker, waiting for one, blobs or transfer.
   a per-row op with a stream parameter) downstream of a followed node, directly or through
   other views (a set-based `store=False` view computed for a listed reader counts); the
   error names the node and the live table and says to run it in a batch run. Set-based
-  views over inputs that are not live run in a continuous job.
+  views over inputs that are not live run in a continuous job; the editable tables it reads
+  are live (a join of two of them waits). To join against an editable table as it was, pin
+  it with `FOR VERSION AS OF`.
+- a step upstream whose code is behind, or that holds a sample of a run with `limit=`
+  (above)
+- a listed editable table whose readers in the script are all unlisted
 - a listed node that reads a listed table's rows both directly and through an unlisted
   per-row node; list the middle node too
 - a step placed on a host whose policy rejects it (section 6)
@@ -561,11 +589,11 @@ One rule decides what a listed streaming call does:
   results, streamed, with blobs as hashes.
 - `p.get` is the explicit way to bring a value (and its files) to the client; an actor's
   `Future.result` brings back that call's reply (section 3.11).
-- `limit=N` caps rows from each listed source, for dev runs. Its sample is never what a run
-  without `limit` reads:
-  - a run without `limit` also runs every node whose output, in a table it writes or reads,
-    a limited run committed last; a sample of rows makes its table a target (section 3.4);
-  - it fails when planned if the script does not define such a node;
+- `limit=N` caps the rows a run takes from each root it reads, whatever the targets, for
+  dev runs: the first N rows of each listed source call, and of each editable table a
+  listed node reads. Its sample is never what a run without `limit` reads:
+  - a run without `limit` that reads a step holding a limited run's sample fails when
+    planned, naming the step and the run that completes it (section 3.4);
   - the cells the limited run computed are hits of that run;
   - calls that read a whole input (N→1, N→M) have another key in a limited run, so the
     full run computes them.
@@ -1482,7 +1510,7 @@ WHERE _id NOT IN (SELECT _id FROM tts_train FOR VERSION AS OF :base_call)
 | --- | --- |
 | Row checks | A column (`parts["ok"] = check(...)`); the next view filters `WHERE ok` |
 | Blocking check (gate) | An N→1 op that raises if a dataset fails (e.g. > 5% bad rows); the trainer takes its Value as an argument, so it never starts on a failed dataset |
-| Human labelling | Candidates view → review-queue view → an editable `reviews` table written by the labelling app → a dataset view joining it. List `reviews` to read labels live (section 3.4) |
+| Human labelling | Candidates view → review-queue view → an editable `reviews` table written by the labelling app → a dataset view joining it. A continuous job reads `reviews` live, listed or not (section 3.4) |
 | Test a pipeline | Test mode (section 3.9) with `limit=`; the same code runs in production |
 | Train for others on your GPUs | A shared cluster: per-organization tokens, the client's store, host policies that accept only your ops (section 6) |
 
