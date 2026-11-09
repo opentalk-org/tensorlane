@@ -635,6 +635,97 @@ wheels = [
 ]
 
 [[package]]
+name = "miniaudio"
+version = "1.72"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d1/87/d2204926942c9005ad0387c48845ce97204964b774afbe9736aa3ec7c82b/miniaudio-1.72-cp312-cp312-macosx_10_13_x86_64.whl", hash = "sha256:f0a3370532ae66627953795408010da506b71a89accdbfa21bde573a00e2ed12", size = 408545, upload-time = "2026-11-07T19:36:17.982Z" },
+    { url = "https://files.pythonhosted.org/packages/31/76/cec44ccbb6ce0cbe679f8ac218b63f182951d3f252a9cc83b9b33f2b4fbf/miniaudio-1.72-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:40b9611da2b04ea256f47226ba4bad37e203367875dad7ab699ce1afb94c1e31", size = 386287, upload-time = "2026-11-07T19:36:19.158Z" },
+    { url = "https://files.pythonhosted.org/packages/81/8f/a961d4024f54e33833683065ff7bc2c39b6ce96709aec7016e9dc5ff0323/miniaudio-1.72-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:1c0fef56a23a56429b189b76753282af5ba172c013c750db83733e5b74125ba3", size = 683307, upload-time = "2026-11-07T19:36:20.084Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/35/583e3b965d811bc431a98bccbc837b491c7b33799386622c512d2f17e50a/miniaudio-1.72-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:278d7f9ec20b78befded12b302ed957e652a67bf27e023ea1e0daa3e13423e6a", size = 688090, upload-time = "2026-11-07T19:36:21.189Z" },
+    { url = "https://files.pythonhosted.org/packages/58/86/6eec91f702fcc4d6173f973cbefb5d5c9a1a1317af0298decfa3d68652da/miniaudio-1.72-cp312-cp312-manylinux_2_31_armv7l.whl", hash = "sha256:931212027c69b9181e0acdf3ed7246cce6b85c88f935eddceb9b43c232a46381", size = 608023, upload-time = "2026-11-07T19:36:22.663Z" },
+    { url = "https://files.pythonhosted.org/packages/9e/61/65958ffc495e37891399d17bc0d2cacd8fe853f133e118891ab6f9cf2bb1/miniaudio-1.72-cp312-cp312-musllinux_1_2_aarch64.whl", hash = "sha256:3f920493fee4d5b189752bba958a8b4bc4ba6b228c3b0a48c39e3f7ae58803c5", size = 702560, upload-time = "2026-11-07T19:36:23.732Z" },
+    { url = "https://files.pythonhosted.org/packages/49/04/9510479170ac7228cdf647b0b541cc6b8341587d9683cc448f12245f5ad4/miniaudio-1.72-cp312-cp312-musllinux_1_2_armv7l.whl", hash = "sha256:ecf9ccf538ffee59550ffba21fa36eda4595c8028d2b19bb2790feb37121a2f7", size = 612038, upload-time = "2026-11-07T19:36:24.807Z" },
+    { url = "https://files.pythonhosted.org/packages/e6/4e/14d387b6379ee8303752d88faad900e4b571ed5fb6fc8f4ebab907e8fb16/miniaudio-1.72-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:7e82e456f71b63eca5c8d341a9de2668e985b69e6409476ee99ed25457493398", size = 690559, upload-time = "2026-11-07T19:36:26.15Z" },
+    { url = "https://files.pythonhosted.org/packages/82/58/b61cbf1fae88d5d545ed01f8e3987209d5ad2397d36171bfb9ff37445507/miniaudio-1.72-cp312-cp312-win32.whl", hash = "sha256:018ddf94f98128b9be482a722e95d3616a5d25e75b4019891b49f0a423b3ca43", size = 250366, upload-time = "2026-11-07T19:36:27.221Z" },
+    { url = "https://files.pythonhosted.org/packages/98/b5/5cbccb596613bd5d07aea7e27c9285ab15f37b912d839b4de388e56a9f32/miniaudio-1.72-cp312-cp312-win_amd64.whl", hash = "sha256:de71dc7d13d6bcaa0f4792a3c5213e61412081b41f4861814def45ba46452ec3", size = 288646, upload-time = "2026-11-07T19:36:28.268Z" },
+    { url = "https://files.pythonhosted.org/packages/5f/99/1743696f8a6c2b9680e25dbd763a7b6c80c2626fe2c60fa8bd8602d7a132/miniaudio-1.72-cp312-cp312-win_arm64.whl", hash = "sha256:8d3824fb72eb9bbb9eca9c722ced5a9d5fe27ad18580c7c79e2c05e19085d68a", size = 258534, upload-time = "2026-11-07T19:36:29.212Z" },
+]
+
+[[package]]
+name = "mlx"
+version = "0.32.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "mlx-metal", marker = "sys_platform == 'darwin'" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/69/b0/e726ce51e1b445e4ed08c2d0e036a01c7532f4d1a856328da546a6f883bd/mlx-0.32.4-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:ff1d7be54758ea3a875b8fe54eff13bed17ad9566505e301f5d7851bf869680f", size = 667597, upload-time = "2026-10-14T21:16:00.688Z" },
+    { url = "https://files.pythonhosted.org/packages/6d/92/7a999dcf6460525a31e555905cdca2f835ec0d786c528e969e04cd00d158/mlx-0.32.4-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:f0604cb3015091f285c79c7b7dbfcabcfa9948248728c7bab6e0263513c3d3fe", size = 667599, upload-time = "2026-10-14T21:16:02.467Z" },
+    { url = "https://files.pythonhosted.org/packages/af/44/90bbdc3cdd120e1181f7c4f617ff996530159f2ea3ba3c08b83b08314d21/mlx-0.32.4-cp312-cp312-macosx_26_0_arm64.whl", hash = "sha256:7928869076db6267ab3ebdb253b2c80be1e738b3032c783170bd1d59d460c578", size = 667622, upload-time = "2026-10-14T21:16:04.219Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/3f/3f935d7bdb77e124077a2e043857cd00ebe966b3ef2a87e70e45d382be3d/mlx-0.32.4-cp312-cp312-manylinux_2_35_aarch64.whl", hash = "sha256:0c3cb35b709275d1791d435d2f1c4bd734e8a82ba99c340954cdda68570acaa2", size = 696253, upload-time = "2026-10-14T21:16:05.975Z" },
+    { url = "https://files.pythonhosted.org/packages/73/73/b2c85f71e1852ab0396d800985ea9c27ff6d8d7cf120259da6c4aa602b5e/mlx-0.32.4-cp312-cp312-manylinux_2_35_x86_64.whl", hash = "sha256:b517badcb8174f8937699465a0ba5b58c2daeaa9bd13d69b1e6ab13401d24a74", size = 773181, upload-time = "2026-10-14T21:16:07.469Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/78/13ae5e3b10724e8cdb54561af3aec30f03036bd257d73d04f6703f3d0d27/mlx-0.32.4-cp312-cp312-win_amd64.whl", hash = "sha256:9dee6ddc835bc16968daaa0fb804ef99bcc3cca5abf6c33bca17c52a1dd99823", size = 646827, upload-time = "2026-10-14T21:16:09.204Z" },
+    { url = "https://files.pythonhosted.org/packages/36/ca/6c274b04656f6c5c15890d3f7faa2fd4ae6154d4602d40af4bd313e66f55/mlx-0.32.4-cp312-cp312-win_arm64.whl", hash = "sha256:82716e3051bbf12d67d95397ce5018236c15edb87fe55f949bc383e5668d8f1e", size = 638392, upload-time = "2026-10-14T21:16:10.946Z" },
+]
+
+[package.optional-dependencies]
+cuda13 = [
+    { name = "mlx-cuda-13" },
+]
+
+[[package]]
+name = "mlx-audio"
+version = "0.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "huggingface-hub" },
+    { name = "miniaudio" },
+    { name = "mlx" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "sentencepiece" },
+    { name = "sounddevice" },
+    { name = "tqdm" },
+    { name = "transformers" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f6/37/9e25593fdb67bff1522105ab00f8b36af5fbbb45470e7180e80aa8fea1c7/mlx_audio-0.6.0.tar.gz", hash = "sha256:9b6a2cbc9b03fe0d4d14459d55744e5ac78e9ff48e339928df5c5785a2cb4ef3", size = 1895086, upload-time = "2026-10-19T15:28:29.96Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/40/93/ab3595aedfbb1e8e870f9962d4cdde27a6fee36467ca7c324fb996d111e1/mlx_audio-0.6.0-py3-none-any.whl", hash = "sha256:8b397405c9d2dfb4e2283dd8a4be7ae6cd5fdef015c379e878f607ced9bd5ad3", size = 2279201, upload-time = "2026-10-19T15:28:28.024Z" },
+]
+
+[[package]]
+name = "mlx-cuda-13"
+version = "0.32.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nvidia-cublas" },
+    { name = "nvidia-cuda-nvrtc" },
+    { name = "nvidia-cuda-runtime" },
+    { name = "nvidia-cudnn-cu13" },
+    { name = "nvidia-cufft" },
+    { name = "nvidia-cusolver" },
+    { name = "nvidia-nccl-cu13" },
+]
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/01/3f/69bda81076a5c41c549a641f50ec6b2cee5541aec77b9d3df1c7a5d1ff13/mlx_cuda_13-0.32.4-py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:cf8a67b49cebff85cd98b1d118c09f6c8ee966b899a914c50cc74d614b25616e", size = 86840998, upload-time = "2026-10-14T21:15:06.624Z" },
+    { url = "https://files.pythonhosted.org/packages/04/71/6aa03c097939a45ac7bafc5deec3c6429d5272af5a817228bff35ad73f35/mlx_cuda_13-0.32.4-py3-none-manylinux_2_35_x86_64.whl", hash = "sha256:94cb48fba73e5ee39467e51c35c51c691123359ca17bafd1a24cf92ad6732bee", size = 89793098, upload-time = "2026-10-14T21:15:11.655Z" },
+]
+
+[[package]]
+name = "mlx-metal"
+version = "0.32.4"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/77/24/7e5b7ed5d28abacab4577c7a8dd1fca6e9058504f5f95ae4333c09420e2e/mlx_metal-0.32.4-py3-none-macosx_14_0_arm64.whl", hash = "sha256:8019b2db622599267d66cc168b2f0dbf5af929790a6c3b3913e00eabc42a7947", size = 44958619, upload-time = "2026-10-14T21:14:45.727Z" },
+    { url = "https://files.pythonhosted.org/packages/54/8c/9754dd6c4db485037f59cc8be6495738e14cdeb8bf19d5bddb5e96da890f/mlx_metal-0.32.4-py3-none-macosx_15_0_arm64.whl", hash = "sha256:9f0a3cc26d89724434d9684932fc6f3e4e83669d2a895d858ed2c8a55eb84e8b", size = 44942974, upload-time = "2026-10-14T21:14:50.012Z" },
+    { url = "https://files.pythonhosted.org/packages/2a/d6/4340ed6e184f71693d7f531c9ae55d677451351245760d71f8dd714dcbe5/mlx_metal-0.32.4-py3-none-macosx_26_0_arm64.whl", hash = "sha256:514df92d41a286895d2564b4b18f4da45096bd7a4a0c47e1042f345ad5a7f936", size = 78106861, upload-time = "2026-10-14T21:14:56.184Z" },
+]
+
+[[package]]
 name = "mpmath"
 version = "1.3.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1394,6 +1485,22 @@ wheels = [
 ]
 
 [[package]]
+name = "sounddevice"
+version = "0.5.6"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cffi" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/db/0c890e2d9aab9ba284021efc02e1d3aebfecab1b611762d7434602209bcf/sounddevice-0.5.6.tar.gz", hash = "sha256:8ec9fbfde2e32f020b167e348f3ab3bac6625a5f15af524d790108ac7147a410", size = 1120094, upload-time = "2026-08-17T07:55:05.048Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/72/1f/62eef605172bddc1017508469a12f75bc7c4194ece35c734f822795f53b1/sounddevice-0.5.6-py3-none-any.whl", hash = "sha256:de099612311ad81e55d31ccbd83f43ea6bf4d87b48f9b6ea55a1fbcde0eee4e0", size = 32793, upload-time = "2026-08-17T07:54:57.507Z" },
+    { url = "https://files.pythonhosted.org/packages/b6/84/85e719d49cf98b2f406d9ac9c338892286c4448eb42ef0b2625ccf159616/sounddevice-0.5.6-py3-none-macosx_10_6_x86_64.macosx_10_6_universal2.whl", hash = "sha256:e3aef00ad8b1d1740eb66d9a7671eab88a4d2b8fa4ab33498d742e63b65c309c", size = 1009647, upload-time = "2026-08-17T07:54:58.814Z" },
+    { url = "https://files.pythonhosted.org/packages/c5/6f/6292145099f72a153a710245f46ae43e5fb6c77bec1b6086cb76c12dc280/sounddevice-0.5.6-py3-none-win32.whl", hash = "sha256:b36b807eb02abd257198bf84b2af05e4fea199a9d2f0019014169c7136d45e9c", size = 1009627, upload-time = "2026-08-17T07:55:00.401Z" },
+    { url = "https://files.pythonhosted.org/packages/8d/3e/cbc593c31a5f0d817b3fe97e64aa8461bd0f55cb07b67ce1b776296ae336/sounddevice-0.5.6-py3-none-win_amd64.whl", hash = "sha256:7f4162f514f007b0bf25a3ccfed3f1705bc2ec311888a90232729eec4f57a4f4", size = 1009630, upload-time = "2026-08-17T07:55:02.088Z" },
+    { url = "https://files.pythonhosted.org/packages/60/a4/b0c21c9f215a6fd9606b8f8748c21212dc098e5d5a2d93068c50edcf19b4/sounddevice-0.5.6-py3-none-win_arm64.whl", hash = "sha256:c8ae19173e5f27f8c12d4b5eee2dbfe542cee125d591e663e0fb4dfb75246d45", size = 1009630, upload-time = "2026-08-17T07:55:03.689Z" },
+]
+
+[[package]]
 name = "soundfile"
 version = "0.14.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1443,6 +1550,8 @@ dependencies = [
     { name = "huggingface-hub" },
     { name = "jiwer" },
     { name = "librosa" },
+    { name = "mlx", extra = ["cuda13"], marker = "sys_platform == 'linux'" },
+    { name = "mlx-audio" },
     { name = "num2words" },
     { name = "numpy" },
     { name = "nvidia-cublas-cu12" },
@@ -1473,6 +1582,8 @@ requires-dist = [
     { name = "huggingface-hub" },
     { name = "jiwer", specifier = "==4.0.0" },
     { name = "librosa", specifier = "==1.0.0" },
+    { name = "mlx", extras = ["cuda13"], marker = "sys_platform == 'linux'", specifier = "==0.32.4" },
+    { name = "mlx-audio", specifier = "==0.6.0" },
     { name = "num2words", specifier = "==0.5.14" },
     { name = "numpy", specifier = "==2.5.4" },
     { name = "nvidia-cublas-cu12", specifier = "==12.9.2.10" },
