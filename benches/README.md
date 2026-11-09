@@ -29,6 +29,7 @@ cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
 cargo bench -p fg-benches --bench blobs     # FG_BENCH_PHASES=durable,small,big,read,packs
 cargo bench -p fg-benches --bench system    # FG_BENCH_ROWS=1000000,10000000
+cargo bench -p fg-benches --bench by_order  # FG_BENCH_ROWS=1000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -45,7 +46,6 @@ uv run --project python python benches/recompute_copies.py 200000  # bytes a rec
 uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
 uv run --project python python benches/sources.py 200000 4 sources  # a table of 4 sources vs one table (single, view)
 uv run --project python python benches/purge.py 2000000             # bytes a purge of one row near the start rewrites
-uv run --project python python benches/by_order.py 1000000          # a by= output read in table order, before and after fg gc
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB

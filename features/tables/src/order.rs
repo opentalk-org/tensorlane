@@ -15,7 +15,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use arrow::array::{Array, AsArray, RecordBatch};
 use arrow::datatypes::{Schema, SchemaRef, UInt64Type};
-use arrow::row::{OwnedRow, RowConverter, Rows, SortField};
 use fg_core::{Error, Result};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -194,7 +193,7 @@ const TIER: u32 = 4;
 const TIER_CHAINS: usize = 4;
 /// Chains of one index coverage that compaction leaves at most: past them, it also merges
 /// the smallest.
-pub(crate) const MAX_CHAINS: usize = 8;
+pub(crate) const MAX_CHAINS: usize = 4;
 /// Rows one merge rewrites at most (an estimate, not measured: Lance's index remap holds a
 /// hash map entry per row rewritten and the merge a list of addresses, about 50 bytes a
 /// row, so about 800 MB). Chains past it are not merged.
@@ -414,27 +413,30 @@ impl IndexRemapper for PermutedRemapper {
 /// One stream of a merge.
 struct Head {
     stream: BoxStream<'static, Result<RecordBatch>>,
-    /// The batch being read and its `_pos` keys; `None` before the next one is read.
-    batch: Option<(RecordBatch, Rows)>,
+    /// The batch being read and its `_pos`; `None` before the next one is read.
+    batch: Option<(RecordBatch, Pos)>,
     at: usize,
-    last: Option<OwnedRow>,
+    last: Option<Vec<i64>>,
     /// The batch's index among the next output's sources, once a row of it is picked.
     source: Option<usize>,
 }
 
 struct Merge {
     heads: Vec<Head>,
-    converter: Option<RowConverter>,
-    /// The batches the next output takes rows from, and its rows: (batch, row).
+    /// The heads with rows left, by their next row.
+    order: Vec<usize>,
+    started: bool,
+    /// The batches the next output takes rows from, and its runs: (batch, first row, rows).
     sources: Vec<RecordBatch>,
-    picks: Vec<(usize, usize)>,
+    runs: Vec<(usize, usize, usize)>,
+    rows: usize,
     batch_rows: usize,
 }
 
 /// `streams`, each in `_pos` order, merged into one in `_pos` order, in batches of at most
-/// `batch_rows`. A run of rows of one stream that no other stream's next row comes before
-/// passes on as a slice of its batch; rows of several are gathered. A stream whose rows go
-/// back in `_pos` fails the read.
+/// `batch_rows`. Each step takes the run of rows of the stream with the first row that no
+/// other stream's next row comes before; an output of long runs concatenates them, one of
+/// short runs gathers its rows. A stream whose rows go back in `_pos` fails the read.
 pub(crate) fn merge(
     streams: Vec<BoxStream<'static, Result<RecordBatch>>>,
     batch_rows: usize,
@@ -450,9 +452,11 @@ pub(crate) fn merge(
                 source: None,
             })
             .collect(),
-        converter: None,
+        order: Vec::new(),
+        started: false,
         sources: Vec::new(),
-        picks: Vec::new(),
+        runs: Vec::new(),
+        rows: 0,
         batch_rows: batch_rows.max(1),
     };
     futures::stream::try_unfold(state, |mut st| async move {
@@ -461,90 +465,108 @@ pub(crate) fn merge(
     .boxed()
 }
 
+/// A batch's `_pos` values, each compared as a slice.
+struct Pos {
+    offsets: arrow::buffer::OffsetBuffer<i32>,
+    values: arrow::buffer::ScalarBuffer<i64>,
+}
+
+impl Pos {
+    fn of(b: &RecordBatch) -> Result<Pos> {
+        let l = b
+            .column_by_name("_pos")
+            .and_then(|c| c.as_list_opt::<i32>())
+            .ok_or_else(|| Error::Storage("a merged read without _pos".into()))?;
+        let values = l
+            .values()
+            .as_primitive_opt::<arrow::datatypes::Int64Type>()
+            .ok_or_else(|| Error::Storage("_pos is not a list of int64".into()))?;
+        Ok(Pos {
+            offsets: l.offsets().clone(),
+            values: values.values().clone(),
+        })
+    }
+
+    fn at(&self, i: usize) -> &[i64] {
+        &self.values[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+    }
+
+    fn len(&self) -> usize {
+        self.offsets.len() - 1
+    }
+}
+
 /// Read `h`'s next batch with rows; false at its end.
-async fn load(converter: &mut Option<RowConverter>, h: &mut Head) -> Result<bool> {
+async fn load(h: &mut Head) -> Result<bool> {
     while let Some(b) = h.stream.try_next().await? {
         if b.num_rows() == 0 {
             continue;
         }
-        let pos = b
-            .column_by_name("_pos")
-            .ok_or_else(|| Error::Storage("a merged read without _pos".into()))?
-            .clone();
-        if converter.is_none() {
-            *converter = Some(
-                RowConverter::new(vec![SortField::new(pos.data_type().clone())])
-                    .map_err(Error::storage)?,
-            );
-        }
-        let keys = converter
-            .as_ref()
-            .unwrap()
-            .convert_columns(&[pos])
-            .map_err(Error::storage)?;
-        let back = h.last.as_ref().is_some_and(|l| l.row() > keys.row(0))
-            || (1..keys.num_rows()).any(|i| keys.row(i - 1) > keys.row(i));
+        let pos = Pos::of(&b)?;
+        let back = h.last.as_deref().is_some_and(|l| l > pos.at(0))
+            || (1..pos.len()).any(|i| pos.at(i - 1) > pos.at(i));
         if back {
             return Err(Error::Storage(
                 "rows of a fragment are out of table order (_pos)".into(),
             ));
         }
-        h.last = Some(keys.row(keys.num_rows() - 1).owned());
-        h.batch = Some((b, keys));
+        h.last = Some(pos.at(pos.len() - 1).to_vec());
+        h.batch = Some((b, pos));
         h.at = 0;
         return Ok(true);
     }
     Ok(false)
 }
 
-fn head(h: &Head) -> arrow::row::Row<'_> {
-    let (_, keys) = h.batch.as_ref().unwrap();
-    keys.row(h.at)
+fn head(h: &Head) -> &[i64] {
+    let (_, pos) = h.batch.as_ref().unwrap();
+    pos.at(h.at)
 }
 
+/// Runs an output averages at least to be concatenated rather than gathered row by row.
+const CONCAT_RUN_ROWS: usize = 32;
+
 impl Merge {
+    /// Read `i`'s next batch if it has none, and put it back in `order` by its next row.
+    async fn place(&mut self, i: usize) -> Result<()> {
+        if self.heads[i].batch.is_none() && !load(&mut self.heads[i]).await? {
+            return Ok(());
+        }
+        let heads = &self.heads;
+        let key = head(&heads[i]);
+        let at = self.order.partition_point(|j| head(&heads[*j]) <= key);
+        self.order.insert(at, i);
+        Ok(())
+    }
+
     async fn next(&mut self) -> Result<Option<RecordBatch>> {
-        loop {
-            let mut i = 0;
-            while i < self.heads.len() {
-                if self.heads[i].batch.is_none()
-                    && !load(&mut self.converter, &mut self.heads[i]).await?
-                {
-                    self.heads.remove(i);
-                } else {
-                    i += 1;
-                }
+        if !self.started {
+            self.started = true;
+            for i in 0..self.heads.len() {
+                self.place(i).await?;
             }
-            if self.heads.is_empty() || self.picks.len() >= self.batch_rows {
-                return self.flush();
-            }
-            // The head with the first row, and the head with the next one after it.
-            let (mut lead, mut next) = (0, None::<usize>);
-            for i in 1..self.heads.len() {
-                if head(&self.heads[i]) < head(&self.heads[lead]) {
-                    next = Some(lead);
-                    lead = i;
-                } else if next.is_none_or(|n| head(&self.heads[i]) < head(&self.heads[n])) {
-                    next = Some(i);
-                }
-            }
+        }
+        while self.rows < self.batch_rows {
+            let Some(&lead) = self.order.first() else {
+                break;
+            };
             let end = {
                 let h = &self.heads[lead];
-                let (batch, keys) = h.batch.as_ref().unwrap();
+                let (batch, pos) = h.batch.as_ref().unwrap();
                 let mut end = batch.num_rows();
-                if let Some(n) = next {
-                    let bound = head(&self.heads[n]);
+                if let Some(n) = self.order.get(1) {
+                    let bound = head(&self.heads[*n]);
                     let mut lo = h.at + 1;
                     while lo < end {
                         let mid = (lo + end) / 2;
-                        if keys.row(mid) < bound {
+                        if pos.at(mid) < bound {
                             lo = mid + 1;
                         } else {
                             end = mid;
                         }
                     }
                 }
-                end.min(h.at + self.batch_rows - self.picks.len())
+                end.min(h.at + self.batch_rows - self.rows)
             };
             let h = &mut self.heads[lead];
             let (batch, _) = h.batch.as_ref().unwrap();
@@ -552,31 +574,44 @@ impl Merge {
                 self.sources.push(batch.clone());
                 self.sources.len() - 1
             });
-            self.picks.extend((h.at..end).map(|r| (source, r)));
+            self.runs.push((source, h.at, end - h.at));
+            self.rows += end - h.at;
             h.at = end;
             if h.at == batch.num_rows() {
                 h.batch = None;
                 h.source = None;
             }
+            self.order.remove(0);
+            self.place(lead).await?;
         }
+        self.flush()
     }
 
     fn flush(&mut self) -> Result<Option<RecordBatch>> {
         let sources = std::mem::take(&mut self.sources);
-        let picks = std::mem::take(&mut self.picks);
+        let runs = std::mem::take(&mut self.runs);
+        let rows = std::mem::replace(&mut self.rows, 0);
         for h in &mut self.heads {
             h.source = None;
         }
-        let Some(&(_, first)) = picks.first() else {
-            return Ok(None);
-        };
-        if let [b] = &sources[..]
-            && picks
-                .last()
-                .is_some_and(|(_, r)| r - first + 1 == picks.len())
-        {
-            return Ok(Some(b.slice(first, picks.len())));
+        match runs[..] {
+            [] => return Ok(None),
+            [(b, at, n)] => return Ok(Some(sources[b].slice(at, n))),
+            _ => {}
         }
+        if rows >= runs.len() * CONCAT_RUN_ROWS {
+            let slices: Vec<RecordBatch> = runs
+                .iter()
+                .map(|(b, at, n)| sources[*b].slice(*at, *n))
+                .collect();
+            return arrow::compute::concat_batches(&slices[0].schema(), &slices)
+                .map(Some)
+                .map_err(Error::storage);
+        }
+        let picks: Vec<(usize, usize)> = runs
+            .iter()
+            .flat_map(|(b, at, n)| (*at..at + n).map(move |r| (*b, r)))
+            .collect();
         let refs: Vec<&RecordBatch> = sources.iter().collect();
         arrow::compute::interleave_record_batch(&refs, &picks)
             .map(Some)
@@ -669,6 +704,9 @@ mod tests {
         let m = merges(spans, |_| vec![]);
         assert_eq!(m.chains, MAX_CHAINS);
         // The smallest are merged.
-        assert_eq!(ids(&m.groups), vec![(0..29).collect::<Vec<u64>>()]);
+        assert_eq!(
+            ids(&m.groups),
+            vec![(0..(37 - MAX_CHAINS) as u64).collect::<Vec<u64>>()]
+        );
     }
 }
