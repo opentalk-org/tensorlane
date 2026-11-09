@@ -53,6 +53,8 @@ pub struct Snapshot {
     pub memory: HashMap<String, Vec<RecordBatch>>,
     /// Relations restricted to these `_id`s (maintaining a view from a version diff).
     pub only: HashMap<String, Vec<String>>,
+    /// Relations cut to their first rows in `_pos` order (the roots `limit=` caps).
+    pub caps: HashMap<String, u64>,
     /// The relation whose `_pos` the result carries as `__fg_pos` (positions of row-local
     /// views are inherited, design §3.3).
     pub driving: Option<String>,
@@ -449,7 +451,7 @@ impl SqlEngine {
                         Some((local, recipes)),
                         carry,
                         only,
-                        None,
+                        snapshot.caps.get(name).copied(),
                     )?,
                     None if owner.catalog.table(local).await?.is_some() => {
                         let empty =

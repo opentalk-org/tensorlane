@@ -547,12 +547,7 @@ impl TableStage {
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
                 if let Some(ds) = ds {
-                    // `limit=` counts rows read from the source.
-                    let left = if ctx.plan.live_tables.contains(&this.table) {
-                        ctx.plan.limit.map(|l| l as usize)
-                    } else {
-                        None
-                    };
+                    let left = ctx.plan.cap(&this.table).map(|l| l as usize);
                     let scan = ctx
                         .tables
                         .scan_addressed(&ds, None, ctx.config.batch_rows)

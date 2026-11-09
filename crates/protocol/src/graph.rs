@@ -546,4 +546,9 @@ impl JobPlan {
             .get(&format!("{table}.{column}"))
             .map(String::as_str)
     }
+    /// The rows this job reads of `table`, when `limit=` caps it: a root it reads (design
+    /// §3.9), whose first rows in `_pos` order every reader sees.
+    pub fn cap(&self, table: &str) -> Option<u64> {
+        self.limit.filter(|_| self.live_tables.contains(table))
+    }
 }

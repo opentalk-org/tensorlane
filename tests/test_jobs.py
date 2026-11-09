@@ -282,6 +282,26 @@ def test_limit_caps_the_editable_tables_a_run_reads(p):
     assert (progress(j)["double_len"]["cached"], progress(j)["double_len"]["done"]) == (2, 4)
 
 
+def plus_count(x: int, xs: Iterable[dict]) -> int:
+    return x + len(list(xs))
+
+
+def read_twice(xs: Iterable[dict]) -> int:
+    return len(list(xs)) + len(list(xs))
+
+
+def test_limit_caps_the_streams_a_run_reads(p):
+    # A per-row op's stream and every pass of a call's stream read the capped root.
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
+    t["y"] = fg.op(plus_count)(t.x, xs=s)
+    twice = fg.op(read_twice)(s)
+    j = p.run(t.y, twice, limit=10).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [10, 11, 12]
+    assert p.get(twice) == 20
+
+
 def bundled(p, job_id: str, name: str) -> str:
     """A file of the code bundle `fg.jobs` records for a job."""
     [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])

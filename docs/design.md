@@ -669,7 +669,8 @@ One rule decides what a listed streaming call does:
   `Future.result` brings back that call's reply (section 3.11).
 - `limit=N` caps the rows a run takes from each root it reads, whatever the targets, for
   dev runs: the first N rows of each listed source call, and of each editable table a
-  listed node reads. Its sample is never what a run without `limit` reads:
+  listed node reads (in `_pos` order; every stream over it and each pass of a stream reads
+  the same N rows). Its sample is never what a run without `limit` reads:
   - a run without `limit` that reads a step holding a limited run's sample fails when
     planned, naming the step and the run that completes it (section 3.4);
   - the cells the limited run computed are hits of that run;
