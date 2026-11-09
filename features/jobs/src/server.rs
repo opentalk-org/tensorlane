@@ -2707,17 +2707,25 @@ impl Server {
             }
             "produced" => {
                 let (job, table) = (arg_str(args, "job")?, arg_str(args, "table")?);
+                let jobs = self.jobs.lock().unwrap();
+                Ok(jobs
+                    .get(job)
+                    .and_then(|j| j.produced.get(table))
+                    .map_or(Value::Null, |v| json!(v)))
+            }
+            "report_produced" => {
+                let (job, table) = (arg_str(args, "job")?, arg_str(args, "table")?);
+                let v = args["version"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Protocol("report_produced needs a version".into()))?;
                 let mut jobs = self.jobs.lock().unwrap();
                 let Some(j) = jobs.get_mut(job) else {
                     return Ok(Value::Null);
                 };
-                let Some(v) = args["version"].as_u64() else {
-                    return Ok(j.produced.get(table).map_or(Value::Null, |v| json!(v)));
-                };
                 j.produced.insert(table.to_string(), v);
                 drop(jobs);
                 self.save()?;
-                Ok(json!(v))
+                Ok(Value::Null)
             }
             "chunk_done" => {
                 self.chunk_done(

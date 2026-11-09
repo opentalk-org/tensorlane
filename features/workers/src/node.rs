@@ -3331,7 +3331,21 @@ impl ControlPlane for RemoteControl {
         })
     }
 
-    fn produced(&self, table: &str, version: Option<u64>) -> BoxFuture<'_, Result<Option<u64>>> {
+    fn report_produced(&self, table: &str, version: u64) -> BoxFuture<'_, Result<()>> {
+        let table = table.to_string();
+        Box::pin(async move {
+            self.node
+                .coord
+                .call(
+                    "report_produced",
+                    json!({"job": self.job.plan.job_id, "table": table, "version": version}),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>> {
         let table = table.to_string();
         Box::pin(async move {
             let v = self
@@ -3339,7 +3353,7 @@ impl ControlPlane for RemoteControl {
                 .coord
                 .call(
                     "produced",
-                    json!({"job": self.job.plan.job_id, "table": table, "version": version}),
+                    json!({"job": self.job.plan.job_id, "table": table}),
                 )
                 .await?;
             Ok(v.as_u64())

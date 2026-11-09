@@ -1083,7 +1083,15 @@ impl ControlPlane for Coordinator {
         Box::pin(async move { fg_cache::index_cache(&self.tables, &table).await })
     }
 
-    fn produced(&self, _table: &str, _version: Option<u64>) -> BoxFuture<'_, Result<Option<u64>>> {
+    fn report_produced(&self, _table: &str, _version: u64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(Error::Planning(
+                "only a split job on a cluster tails a table".into(),
+            ))
+        })
+    }
+
+    fn produced(&self, _table: &str) -> BoxFuture<'_, Result<Option<u64>>> {
         Box::pin(async {
             Err(Error::Planning(
                 "only a split job on a cluster tails a table".into(),

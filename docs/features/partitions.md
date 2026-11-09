@@ -212,11 +212,11 @@ side).
   restart): the source run again rewrites rows it wrote.
 - The home node runs the source, which commits its rows through the node's commit log;
   no table stage reads them there. Once the source's last flush is built into Lance, the
-  home node reports that version of the table to the coordinator (`produced`).
+  home node reports that version of the table to the coordinator (`report_produced`).
 - Each lease reads the table as it commits: every 200 ms it opens the latest version and
   scans the fragments it has not read, keeping its partitions' rows after the last
   position it read (a compaction rewrites fragments it read before). It asks the
-  coordinator for the reported version and ends once it read a version at or past it.
+  coordinator for the reported version (`produced`) and ends once it read a version at or past it.
 - Rows reach the leases once their log is built: a commit interval after the source
   wrote them, or at 64 MB.
 - A lease waiting for the source's commits writes no log, yet is not handed off: every

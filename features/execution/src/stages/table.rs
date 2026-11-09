@@ -762,7 +762,7 @@ impl TableStage {
                 }
                 ctx.check_cancelled()?;
                 if t.end.is_none() {
-                    t.end = ctx.control.produced(&this.table, None).await?;
+                    t.end = ctx.control.produced(&this.table).await?;
                 }
                 let ds = ctx.tables.latest(&this.table).await?;
                 let version = ds.as_ref().map_or(0, |d| d.version().version);

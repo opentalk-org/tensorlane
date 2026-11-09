@@ -814,7 +814,7 @@ impl NodeRuntime {
                         // Its rows are in Lance: the leases may end once they read this.
                         if let Some(t) = tail {
                             let v = ctx2.tables.latest_version(&t).await?.unwrap_or(0);
-                            ctx2.control.produced(&t, Some(v)).await?;
+                            ctx2.control.report_produced(&t, v).await?;
                         }
                         Ok(())
                     }));
