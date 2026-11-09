@@ -22,6 +22,7 @@ API.
    | `t@@call-…` | The version and the number of rows (in `_pos` order) in the call's cursor |
    | `iceberg.…`, `delta.…`, `parquet.…` | The data files of the named snapshot (below) |
    | A view with `store=False` | Its own SQL, computed when read |
+   | A stored view before its first commit | No rows, with the columns of its SQL: its first run may still be computing the cells it reads |
    | `project.table`, `org.project.table` | The engine of that project (`SqlEngine::sibling`), read as that project reads it: its recipes, views, and versions for `@@job-…` |
    | Any other table | Its Lance dataset, at the job's fixed version or the latest |
 

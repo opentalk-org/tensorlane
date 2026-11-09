@@ -568,7 +568,8 @@ One rule decides what a listed streaming call does:
 - **Any SQL** in the DataFusion dialect is allowed in `p.view`, plus `FOR VERSION AS OF`
   and DataFusion's built-in functions (no user-defined SQL functions, section 10). A view
   is a node like any op: stored, cached and versioned. With `store=False`, it is
-  recomputed when read.
+  recomputed when read. A stored view reads empty until its first commit: half-computed
+  rows never show.
 - **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
   `fg.logs`, …), of which `fg.calls`, `fg.errors` and `fg.logs` stream in continuous jobs
   like any table (the others are read once); and external Iceberg,
