@@ -581,13 +581,14 @@ mod tests {
                 call("na", "a", "x"), call("nb", "b", "a"), call("nc", "c", "x"),
                 {"id": "v", "kind": "view", "sql": "SELECT * FROM docs JOIN other.events USING (_id)", "params": {}, "store": true, "inputs": ["docs", "other.events"]},
                 {"id": "inner", "kind": "graph", "name": "inner", "key": "2".repeat(64), "inner": ["na"]},
-                {"id": "g", "kind": "graph", "name": "stage", "key": "3".repeat(64), "inner": ["na", "inner", "nb", "nc", "v"], "tables": ["docs"]}
+                {"id": "g", "kind": "graph", "name": "stage", "key": "3".repeat(64), "inner": ["na", "inner", "nb", "nc", "v"], "tables": ["docs", "notes"]}
             ],
             "tables": [
                 {"name": "docs", "source": "editable", "named": true, "columns": [
                     {"name": "a", "node": "na", "stored": true}, {"name": "b", "node": "nb", "stored": true},
                     {"name": "c", "node": "nc", "stored": true}]},
-                {"name": "joined", "source": "node", "node": "v", "named": true, "columns": []}
+                {"name": "joined", "source": "node", "node": "v", "named": true, "columns": []},
+                {"name": "notes", "source": "editable", "named": true, "columns": []}
             ]
         }))
         .unwrap();
@@ -599,7 +600,11 @@ mod tests {
                     column: column.into(),
                 }])
                 .unwrap();
-            assert!(live.contains("docs"));
+            assert_eq!(
+                live.into_iter().collect::<Vec<_>>(),
+                vec!["docs"],
+                "notes is not read"
+            );
             listed.into_iter().collect::<Vec<_>>()
         };
         assert_eq!(listed("b"), vec!["na", "nb"]);

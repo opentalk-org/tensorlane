@@ -305,15 +305,16 @@ declared (`dict`, no annotation) fails with an error saying so.
 ### 3.4 What a run computes
 
 **The rule.** `p.run(*targets)` runs the nodes that produced the targets, and nothing else.
-- A node is one op, one SQL node or one `@fg.graph` call.
+- A node is one op or one SQL node. A `@fg.graph` call groups nodes; it is listed
+  through its outputs (below).
 - A `t.of(T)` table is produced by the call whose yields it selects: listing it runs that
   call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
   reach its readers.
 - A listed node inside a `@fg.graph` call lists the nodes of the same outermost graph call
-  that it reads, stored or not, transitively, and reads the editable tables created inside
-  that call live. Nested graphs count as the outermost call: listing an inner graph's
+  that it reads, stored or not, transitively. The editable tables created inside that
+  call that listed nodes read are read live. Nested graphs count as the outermost call: listing an inner graph's
   output runs the steps of other inner graphs it reads. Steps of the graph that the
   listed outputs do not read do not run (section 3.6).
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
@@ -1427,7 +1428,7 @@ copies a move left behind.
 | Compute a slice first (backfill) | The column on a view of the slice (`recent["asr"] = asr(recent.audio)`); cell keys do not depend on the table, so the full table later hits those rows |
 | Batch plan, then stream it into training | A SQL node or external-SQL op yields plan rows in batch order (one row per sample with `batch_idx`). Per-row `fetch` and `decode` keep that order; a `collate` streaming op (no `by=`, `count=1`) groups consecutive rows by `batch_idx`; the trainer reads batches. Store the plan (name it with `p.table`) or recompute it (leave it unnamed) |
 | Dedup and quotas while streaming | Streaming functions with `by=` and `resume=` that yield whole rows; they continue over new rows and rewind on edits |
-| Full pipeline | List every stage in one `p.run`; they stream end to end |
+| Full pipeline | List every stage output in one `p.run`; they stream end to end |
 | Async RL: players use the newest policy, the trainer streams their episodes | A feedback loop (section 3.10); see [rl.py](../examples/speech/rl.py) |
 | Co-training A and B | Slow feedback: alternating rounds unrolled in Python, `a = train_A(a, b).result; b = train_B(a, b).result`, each round cached. Step-level: one trainer holding both models, or a feedback loop |
 
