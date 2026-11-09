@@ -905,6 +905,45 @@ def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, mo
         c.close()
 
 
+def test_rows_failed_before_a_coordinator_restart_make_the_job_partial(tmp_path, monkeypatch, module):
+    gate = tmp_path / "gate"
+    m = module(
+        f"""
+        import os, time
+
+        def check(x: int) -> int:
+            if x < 0:
+                raise ValueError("negative")
+            return x
+
+        def held(x: int) -> int:
+            deadline = time.monotonic() + 120
+            while not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000")
+    try:
+        c.node("h1")
+        p = c.project(monkeypatch)
+        a = p.table("a", [{"id": "0", "x": 1}, {"id": "1", "x": -1}])
+        a["c"] = fg.op(m.check)(a.x)
+        b = p.table("b", [{"id": "0", "x": 1}])
+        held = fg.op(m.held)
+        b["h"] = held(b.x)
+        p.worker("holder", ops=[held])
+        job = p.run(a.c, b.h)
+        wait_for(lambda: progress(job).get("check", {}).get("failed"), what="the failed row")
+        c.kill_server()
+        c.start_server()
+        gate.touch()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert p2.job(job.id).wait(120).status == "partial"
+    finally:
+        c.close()
+
+
 def test_work_goes_only_to_nodes_on_the_cluster_version(tmp_path, monkeypatch, module, counter):
     """`fg update` sets the version the cluster runs; a node on another one gets no work until
     it updates. These tests' `fg` is built by Cargo, which cannot install a version: the

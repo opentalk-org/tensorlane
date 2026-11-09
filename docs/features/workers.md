@@ -370,6 +370,9 @@ Rust serving the per-row op `double`.
   yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
   and its node runtime starts it again.
+- A job's status counts its failed rows from its `fg.errors` rows, and a job leased again
+  goes on from the counters its last commit saved: rows that failed before a coordinator
+  restart still make it `partial`.
 - A streaming call whose worker process dies fails that attempt; it resumes like any failed
   attempt (`resume=`). A `by=` bucket's next attempt runs on the next process. A call
   OOM-killed twice at the same read positions fails with `OutOfMemory`, naming the call.

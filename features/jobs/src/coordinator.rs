@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow_array::cast::AsArray;
 use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, now_micros};
 use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
@@ -10,6 +11,7 @@ use fg_protocol::{
     RunRequest, Shape, TableSource, Target,
 };
 use fg_tables::Tables;
+use futures::TryStreamExt;
 use futures::future::{BoxFuture, try_join_all};
 
 /// How a job ended.
@@ -173,14 +175,16 @@ impl Coordinator {
         let index = GraphIndex::new(&plan.graph)?;
         let recipes = defined_recipes(&index, &plan.graph)?;
         let outputs = self.catalog.tables_committed_by(&plan.job_id).await?;
+        // A job leased again after a restart goes on from the counters its last commit saved.
+        let progress = self.saved_progress(&plan.job_id).await?;
         self.running.lock().unwrap().insert(
             plan.job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
-                progress: Mutex::default(),
+                progress: Mutex::new(progress.clone()),
                 recipes,
                 outputs: Mutex::new(outputs.into_iter().collect()),
-                saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
+                saved: tokio::sync::Mutex::new(Some(progress)),
             }),
         );
         Ok(())
@@ -873,7 +877,9 @@ impl Coordinator {
     pub async fn record_outputs(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
         let running = self.running.lock().unwrap().remove(job_id);
         let Some(r) = running else {
-            return Ok(BTreeMap::new());
+            let mut progress = self.saved_progress(job_id).await?;
+            self.count_failed(job_id, &mut progress).await?;
+            return Ok(progress);
         };
         let outputs = r.outputs.lock().unwrap().clone();
         try_join_all(outputs.iter().map(|t| async move {
@@ -885,10 +891,54 @@ impl Coordinator {
         .await?;
         let mut saved = r.saved.lock().await;
         *saved = None;
-        let progress = r.progress.lock().unwrap().clone();
+        let mut progress = r.progress.lock().unwrap().clone();
+        self.count_failed(job_id, &mut progress).await?;
         let json = serde_json::to_string(&progress).map_err(Error::storage)?;
         self.catalog.set_job_progress(job_id, &json).await?;
         Ok(progress)
+    }
+
+    /// The counters a job's last commit wrote to the catalog.
+    async fn saved_progress(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
+        match self.catalog.job_progress(job_id).await? {
+            Some(json) => serde_json::from_str(&json).map_err(Error::storage),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Raise each op's `failed` to the rows of the job in `fg.errors`, which outlive the
+    /// counters of a coordinator that restarted while the job ran.
+    async fn count_failed(
+        &self,
+        job_id: &str,
+        progress: &mut BTreeMap<String, Progress>,
+    ) -> Result<()> {
+        let query =
+            "SELECT op, count(*) AS n FROM fg.errors WHERE job = ? AND op <> '' GROUP BY op";
+        let params = fg_sql::Params::Positional(vec![job_id.into()]);
+        let batches: Vec<_> = self
+            .sql
+            .query(query, &params, &fg_sql::Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        for b in &batches {
+            let ops = b.column(0).as_string_opt::<i32>();
+            let counts = b
+                .column(1)
+                .as_primitive_opt::<arrow_array::types::Int64Type>();
+            let (Some(ops), Some(counts)) = (ops, counts) else {
+                return Err(Error::Storage("fg.errors counts of a job".into()));
+            };
+            for (op, n) in ops.iter().zip(counts.iter()) {
+                if let (Some(op), Some(n)) = (op, n) {
+                    let e = progress.entry(op.to_string()).or_default();
+                    e.failed = e.failed.max(n as u64);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Write a running job's counters to the catalog when they changed since the last
@@ -949,10 +999,7 @@ impl Coordinator {
         if let Some(r) = self.running.lock().unwrap().get(job_id) {
             return Ok(r.progress.lock().unwrap().clone());
         }
-        match self.catalog.job_progress(job_id).await? {
-            Some(json) => serde_json::from_str(&json).map_err(Error::storage),
-            None => Ok(BTreeMap::new()),
-        }
+        self.saved_progress(job_id).await
     }
 
     /// Per-op counters of every job this coordinator runs.
