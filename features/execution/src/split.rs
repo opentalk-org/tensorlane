@@ -5,8 +5,8 @@
 //!
 //! A lease whose node dies or is handed off runs again under a newer generation, from the
 //! start of its range. The home node then drops the older generation's rows, and of the
-//! newer one's the rows at or before the last position it passed on: no row twice, none
-//! missing.
+//! newer one's the rows at or before the last position it passed on from that range: no row
+//! twice, none missing. A lease's rows that do not come in table order fail the merge.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -131,6 +131,11 @@ struct Stream {
     rx: Option<Receiver>,
     head: Option<Head>,
     ended: bool,
+    /// The last of its rows passed on, by any generation: a resent row at or before it
+    /// already went.
+    sent: Option<Vec<u64>>,
+    /// The last row its generation pushed.
+    last: Option<Vec<u64>>,
 }
 
 struct Head {
@@ -163,9 +168,11 @@ pub(crate) async fn merge(
             rx: None,
             head: None,
             ended: false,
+            sent: None,
+            last: None,
         })
         .collect();
-    // The last position passed on: a resent row at or before it already went.
+    // The last position passed on: every row still to come is after it.
     let mut passed: Option<Vec<u64>> = None;
     loop {
         // Rows held from a generation a newer one replaced are fenced off.
@@ -183,6 +190,7 @@ pub(crate) async fn merge(
         }
         // Take rows in position order while every open stream has a head.
         let mut picks: Vec<(usize, usize)> = Vec::new();
+        let mut last_picks: Vec<Option<usize>> = vec![None; streams.len()];
         let mut fresh = None;
         while let Some(i) = (0..streams.len())
             .filter(|i| streams[*i].head.is_some())
@@ -199,13 +207,19 @@ pub(crate) async fn merge(
             }
             fresh = Some(f);
             picks.push((i, h.at));
+            last_picks[i] = Some(h.at);
             h.at += 1;
             if h.at == h.pos.len() {
                 break;
             }
         }
-        if let Some(&(i, row)) = picks.last() {
-            passed = Some(streams[i].head.as_ref().unwrap().pos[row].clone());
+        for (s, row) in streams.iter_mut().zip(last_picks) {
+            if let Some(row) = row {
+                s.sent = Some(s.head.as_ref().unwrap().pos[row].clone());
+            }
+        }
+        if let Some(&(i, _)) = picks.last() {
+            passed.clone_from(&streams[i].sent);
         }
         if !picks.is_empty() {
             let batch = interleave(&streams, &picks)?;
@@ -219,14 +233,16 @@ pub(crate) async fn merge(
     }
 }
 
-/// The next batch of a stream's rows after `passed`, or its end. A newer generation of its
-/// lease replaces the stream it reads.
+/// The next batch of a stream's rows it did not pass on yet, or its end. A newer generation
+/// of its lease replaces the stream it reads. Rows out of table order fail: a row before
+/// `passed` that the merge did not pass on would be lost.
 async fn fill(inbox: &Inbox, table: &str, s: &mut Stream, passed: Option<&[u64]>) -> Result<()> {
     loop {
         let Some(rx) = s.rx.as_mut() else {
             let (g, rx) = inbox.next_stream(table, s.lo, s.generation).await;
             s.generation = Some(g);
             s.rx = Some(rx);
+            s.last = None;
             continue;
         };
         let generation = s.generation.unwrap_or(0);
@@ -236,10 +252,20 @@ async fn fill(inbox: &Inbox, table: &str, s: &mut Stream, passed: Option<&[u64]>
                     continue;
                 }
                 let pos = positions(&msg.batch)?;
-                let at = pos
-                    .iter()
-                    .position(|p| passed.is_none_or(|q| p.as_slice() > q))
-                    .unwrap_or(pos.len());
+                let ordered = s.last.iter().chain(&pos).is_sorted_by(|a, b| a < b);
+                let at = pos.partition_point(|p| s.sent.as_ref().is_some_and(|q| p <= q));
+                if !ordered
+                    || pos
+                        .get(at)
+                        .zip(passed)
+                        .is_some_and(|(p, q)| p.as_slice() <= q)
+                {
+                    return Err(Error::Storage(format!(
+                        "{table}: rows of the partition lease at {} are out of table order",
+                        s.lo
+                    )));
+                }
+                s.last = pos.last().cloned().or(s.last.take());
                 if at < pos.len() {
                     s.head = Some(Head { msg, pos, at });
                     return Ok(());
@@ -377,5 +403,33 @@ mod tests {
             got.extend(x.values().iter().copied());
         }
         assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 6, 8]);
+    }
+
+    #[tokio::test]
+    async fn rows_of_a_lease_out_of_table_order_fail_the_merge() {
+        let budget = Budget::new(1 << 30);
+        let inbox = Arc::new(Inbox::new(&budget));
+        let (tx, _rx) = edge(EdgeKind::Stored, &budget);
+        let outs = vec![Reader {
+            out: tx.into_ordered(),
+            reads: Reads::Rows,
+            node: "reader".into(),
+        }];
+        let merged = tokio::spawn(merge(inbox.clone(), "t".into(), vec![0, 512], 100, outs));
+        // Range 0 scans a fragment of later rows first (a compaction moved it).
+        inbox.deliver("t", 0, 1, Some(rows(&[10]))).await.unwrap();
+        inbox
+            .deliver("t", 512, 2, Some(rows(&[1, 20])))
+            .await
+            .unwrap();
+        inbox.deliver("t", 0, 1, Some(rows(&[5]))).await.unwrap();
+        inbox.deliver("t", 0, 1, None).await.unwrap();
+        inbox.deliver("t", 512, 2, None).await.unwrap();
+        let r = merged.await.unwrap();
+        assert!(
+            r.as_ref()
+                .is_err_and(|e| e.to_string().contains("out of table order")),
+            "{r:?}"
+        );
     }
 }

@@ -285,15 +285,15 @@ class Builder:
 
     def targets(self, refs: Sequence[Any]) -> list[dict[str, Any]]:
         # Every stored recipe joins its table before any table goes into the spec, which
-        # copies a table's columns once.
+        # copies a table's columns once. A listed table gets every current recipe of its
+        # columns.
+        self.project._stored_columns(
+            [getattr(r, "_filled_by", None) or r for r in refs if isinstance(r, Table) and r.name is not None]
+        )
         return [self.target(ref) for ref in [self.stored(ref) for ref in refs]]
 
     def stored(self, ref: Any) -> Any:
-        """A listed column the script does not define, as its stored recipe defines it; a
-        listed table with every current recipe of its columns."""
-        if isinstance(ref, Table) and ref.name is not None:
-            self.project._stored_columns(getattr(ref, "_filled_by", None) or ref)
-            return ref
+        """A listed column the script does not define, as its stored recipe defines it."""
         if isinstance(ref, Column) and ref._node is None and ref._table.name is not None and not ref._fields:
             stored = self.project._stored_column(ref._table, ref._name)
             return ref if stored is None else stored

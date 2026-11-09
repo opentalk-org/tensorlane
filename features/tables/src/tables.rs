@@ -1033,8 +1033,34 @@ impl Tables {
     /// refused as stale (`is_stale`) and prepared again. Returns the version it compacted and
     /// the version it made, if it committed.
     pub async fn compact(&self, table: &str, how: Compaction) -> Result<Option<(u64, u64)>> {
+        for _ in 0..COMPACT_TRIES {
+            let Some(ds) = self.latest(table).await? else {
+                return Ok(None);
+            };
+            if let Some(done) = self.compact_from(table, how, ds).await? {
+                return Ok(Some(done));
+            }
+        }
+        Ok(None)
+    }
+
+    /// One compaction planned on `ds`; `None` after a commit conflict.
+    ///
+    /// Lance gives rewritten fragments new ids above every other and keeps a manifest's
+    /// fragments in id order, so rewritten rows move after every fragment the rewrite leaves
+    /// alone. To keep the table order, every fragment after the first one rewritten is
+    /// rewritten too: the plan's, the ones Lance skips (a lone fragment the `_id` index does
+    /// not cover, a full one), and the ones committed since `ds`.
+    async fn compact_from(
+        &self,
+        table: &str,
+        how: Compaction,
+        mut ds: Dataset,
+    ) -> Result<Option<(u64, u64)>> {
         use lance::dataset::index::DatasetIndexRemapperOptions;
-        use lance::dataset::optimize::{CompactionOptions, commit_compaction, plan_compaction};
+        use lance::dataset::optimize::{
+            CompactionOptions, CompactionTask, TaskData, commit_compaction, plan_compaction,
+        };
         let mut options = CompactionOptions {
             target_rows_per_fragment: FRAGMENT_ROWS,
             ..CompactionOptions::default()
@@ -1042,35 +1068,51 @@ impl Tables {
         if let Compaction::Purge = how {
             options.materialize_deletions_threshold = 0.0;
         }
-        for _ in 0..COMPACT_TRIES {
-            let Some(mut ds) = self.latest(table).await? else {
-                return Ok(None);
-            };
-            let read_version = ds.version().version;
-            let plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
-            let read = &ds;
-            let rewritten: Vec<_> = futures::future::try_join_all(
-                plan.compaction_tasks()
-                    .map(|t| async move { t.execute(read).await }),
-            )
-            .await
-            .map_err(lerr)?;
-            let lock = self.lock(table);
-            let _guard = lock.lock().await;
-            let remap = Arc::new(DatasetIndexRemapperOptions::default());
-            match commit_compaction(&mut ds, rewritten, remap, &options)
-                .await
-                .map_err(lerr)
+        let read_version = ds.version().version;
+        let mut plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
+        plan.tasks = to_the_end(std::mem::take(&mut plan.tasks), ds.fragments());
+        let read = &ds;
+        let mut rewritten: Vec<_> = futures::future::try_join_all(
+            plan.compaction_tasks()
+                .map(|t| async move { t.execute(read).await }),
+        )
+        .await
+        .map_err(lerr)?;
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        if !rewritten.is_empty()
+            && let Some(latest) = self.latest(table).await?
+            && latest.version().version != read_version
+        {
+            let planned: HashSet<u64> = ds.fragments().iter().map(|f| f.id).collect();
+            for f in latest
+                .fragments()
+                .iter()
+                .filter(|f| !planned.contains(&f.id))
             {
-                Err(e) if is_commit_conflict(&e) => continue,
-                Err(e) => return Err(e),
-                Ok(_) => {
-                    self.committed(table, &ds);
-                    return Ok(Some((read_version, ds.version().version)));
-                }
+                let task = CompactionTask {
+                    task: TaskData {
+                        fragments: vec![f.clone()],
+                    },
+                    read_version: latest.version().version,
+                    options: plan.options.clone(),
+                };
+                rewritten.push(task.execute(&latest).await.map_err(lerr)?);
+            }
+            ds = latest;
+        }
+        let remap = Arc::new(DatasetIndexRemapperOptions::default());
+        match commit_compaction(&mut ds, rewritten, remap, &options)
+            .await
+            .map_err(lerr)
+        {
+            Err(e) if is_commit_conflict(&e) => Ok(None),
+            Err(e) => Err(e),
+            Ok(_) => {
+                self.committed(table, &ds);
+                Ok(Some((read_version, ds.version().version)))
             }
         }
-        Ok(None)
     }
 
     /// Note a commit of rows to `table`: every `COMPACT_AFTER` of them, `table` is compacted
@@ -1610,6 +1652,34 @@ impl Tables {
         sc.batch_size(batch_rows);
         sc.try_into_stream().await.map_err(lerr)
     }
+}
+
+/// Compaction tasks covering every fragment from the first one `tasks` rewrite to the last,
+/// in fragment order: a fragment no task holds is rewritten alone.
+fn to_the_end(
+    tasks: Vec<lance::dataset::optimize::TaskData>,
+    fragments: &[lance::table::format::Fragment],
+) -> Vec<lance::dataset::optimize::TaskData> {
+    use lance::dataset::optimize::TaskData;
+    let task_of: HashMap<u64, usize> = tasks
+        .iter()
+        .enumerate()
+        .flat_map(|(i, t)| t.fragments.iter().map(move |f| (f.id, i)))
+        .collect();
+    let Some(first) = fragments.iter().position(|f| task_of.contains_key(&f.id)) else {
+        return tasks;
+    };
+    let mut tasks: Vec<Option<TaskData>> = tasks.into_iter().map(Some).collect();
+    let mut out = Vec::new();
+    for f in &fragments[first..] {
+        match task_of.get(&f.id) {
+            Some(i) => out.extend(tasks[*i].take()),
+            None => out.push(TaskData {
+                fragments: vec![f.clone()],
+            }),
+        }
+    }
+    out
 }
 
 /// A Lance transaction whose files are written and which nothing references yet. In a commit
@@ -3244,6 +3314,55 @@ mod layout_tests {
         t.write_cells("t", vec![addressed]).await.unwrap();
         let y = |i: usize| Some(format!("Yr{i}"));
         assert_eq!(ys(&t).await, vec![y(0), y(1), None, y(3), None, None]);
+    }
+
+    async fn positions(t: &Tables) -> Vec<u64> {
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let read: Vec<RecordBatch> = t
+            .scan_addressed(&ds, 100)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        read.iter()
+            .flat_map(|b| {
+                let l = b.column_by_name("_pos").unwrap().as_list::<i32>().clone();
+                (0..l.len()).map(move |i| crate::pos_values(l.value(i).as_ref())[0])
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_compaction_keeps_the_rows_in_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        // Eight fragments get the `_id` index; the ninth, appended after, has none, so the
+        // compaction rewrites the first eight apart from it.
+        for i in 0..9 {
+            t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
+                .await
+                .unwrap();
+        }
+        t.compact("t", Compaction::Merge).await.unwrap();
+        assert_eq!(positions(&t).await, (0..18).collect::<Vec<_>>());
+
+        // Rows committed while a compaction rewrites files stay after the rows it rewrote.
+        for i in 9..12 {
+            t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
+                .await
+                .unwrap();
+        }
+        let planned = t.latest("t").await.unwrap().unwrap();
+        t.append_rows("t", vec![rows(24..26)]).await.unwrap();
+        t.compact_from("t", Compaction::Merge, planned)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(positions(&t).await, (0..26).collect::<Vec<_>>());
     }
 
     #[tokio::test]

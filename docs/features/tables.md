@@ -35,9 +35,14 @@ for a job in test mode.
 - Small fragments are rewritten into fragments of up to 65 536 rows, in their order, and the
   indexes follow the rows. Fragments the `_id` index covers and fragments it does not are
   compacted apart.
+- Lance gives rewritten fragments new ids above every other and keeps fragments in id
+  order, so a compaction rewrites every fragment after the first one it rewrites: a
+  fragment it would leave alone (full, or a lone one the `_id` index does not cover) is
+  rewritten as it is. A compaction then never moves a row ahead of another.
 - The files are rewritten while commits go on. The compaction commits between this
-  process's commits, under the table's write lock. When a commit since then rewrote one of
-  its fragments or an index (another process's index fold), it plans again, up to 3 times.
+  process's commits, under the table's write lock, after rewriting there the fragments
+  committed since it planned. When a commit since then rewrote one of its fragments or an
+  index (another process's index fold), it plans again, up to 3 times.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
   holds its row, so the cell finds its row by `_id`.

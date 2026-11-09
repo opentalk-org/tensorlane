@@ -1483,6 +1483,78 @@ table). Medians of 5 runs.
   against 0.277 s for the view, which numbers new rows from the table's counter.
 - An unchanged rerun reads one `fg.calls` record per source: 0.135 s against 0.109 s.
 
+## Release v0.3.0 against the run rule and table sources
+
+v0.3.0 (the PyPI wheel) against `df18531` (the run rule, `limit=`, live set-based views,
+table sources, `fg.errors` attempts, `fg.calls.args`) and `21efabf` (two planning fixes
+below). Both sides are release builds: the PyPI wheel (manylinux 2_28) and `maturin build
+--profile dist` of the commit (linked with mold), each in its own Python 3.12 venv with the
+same pyarrow 26.0.1, pylance 13.0.0 and numpy 2.5.4. Each side runs its own bench scripts
+from its `benches/` directory, so the code bundle walks that directory only. Runs alternate
+between the sides; each cell lists every run, each run the median of 5 (append: of 20).
+
+Two sessions on the machine above: `df18531` with load 0.7–3.6 from other sessions, then,
+after a reboot, `21efabf` with load 0.3–0.8. Each session has its own v0.3.0 runs.
+
+| Bench | v0.3.0 | `df18531` | v0.3.0 | `21efabf` |
+|---|---|---|---|---|
+| `worker_overhead.py 100000`, unbatched, µs CPU/row | 2.63, 2.60 | 2.58, 2.59 | 2.53, 2.50 | 2.54, 2.54 |
+| `worker_overhead.py 100000`, batch=256, µs CPU/row | 2.06, 2.03 | 2.02, 2.07 | 1.96, 2.02 | 2.01, 2.01 |
+| `first_row.py 10000 test` | 0.036–0.042 s (5 runs) | 0.043–0.050 s (5 runs) | 0.032–0.035 s | 0.034–0.037 s |
+| `first_row.py 10000 cluster` | 0.399, 0.369 s | 0.379, 0.404 s | 0.359, 0.336 s | 0.368, 0.361 s |
+| `by_rerun.py 3000 1000` | 0.562, 0.565 s | 0.555, 0.563 s | 0.508, 0.485 s | 0.497, 0.503 s |
+| `rerun.py 1000000 test`, all-hit rerun | 0.242, 0.260 s | 0.281, 0.278 s | 0.250, 0.254 s | 0.255, 0.227 s |
+| `rerun.py 200000 cluster`, all-hit rerun | 0.203, 0.207 s | 0.211, 0.211 s | 0.197, 0.194 s | 0.192, 0.192 s |
+| `append.py 400000 cluster`, per append | 0.185, 0.180 s | 0.203, 0.182 s | 0.142, 0.142 s | 0.150, 0.146 s |
+| `storage.py 200000` rerun, int | 32.3, 29.6 ms | 30.8, 29.3 ms | 30.2, 32.9 ms | 29.7, 31.0 ms |
+| `storage.py 200000` rerun, str | 30.8, 30.6 ms | 31.3, 30.0 ms | 30.2, 30.0 ms | 29.6, 30.2 ms |
+| `storage.py 200000` rerun, 1→N | 96.2, 100.4 ms | 113.4, 106.2 ms | 103.5, 98.5 ms | 95.8, 99.5 ms |
+| `storage.py 200000` rerun, blob | 17.5, 18.1 ms | 17.5, 17.4 ms | 15.1, 16.0 ms | 15.9, 16.1 ms |
+
+- The first runs of `rerun.py` take 65.7 s (1M rows, test mode) and 14.5–14.8 s (200 000
+  rows, cluster) on every side. Bytes per stored row (`storage.py`) are equal on every side.
+- `row_cost_cluster.py 200000` (v0.3.0 and `21efabf` only, 2 runs each): node runtime
+  2.05–2.55 µs CPU/row and 277 000–389 000 rows/s on both sides, every type and batch size.
+- `sources.py 200000 4 sources` (no v0.3.0 figure): unchanged rerun 0.087 / 0.086 s, rerun
+  +1 row 0.106 / 0.104 s, first run 2.94 s at `df18531` / `21efabf`.
+
+Planning, timed apart from the rest of the job (`p.run` returns when the job is planned):
+
+| Probe | v0.3.0 | `df18531` | `b54701d` | `21efabf` |
+|---|---|---|---|---|
+| `rerun.py`'s pipeline at 200 000 rows, `p.run`, median of 20 reruns | 14.7–15.4 ms | 17.3–18.1 ms | 12.8–13.5 ms | |
+| `first_row.py`'s job, `p.run`, median of 20 fresh projects | 15.3 ms | 21.8 ms | | 16.3 ms |
+
+- The run rule records a code key per planned node (`codes`). Each catalog INSERT ran in its
+  own SQLite transaction, which syncs the WAL: 0.44 ms each. `record_identities` writes one
+  transaction per job (`b54701d`), which saves 4–5 ms on a 5-op job.
+- A listed table gets every current recipe of its columns. The client asked `fg.recipes`
+  once per listed table, 1.6 ms each in test mode; one query serves every listed table
+  (`21efabf`).
+- What is left: planning `first_row.py`'s job takes 1 ms more than at v0.3.0, and its
+  medians are 1–3 ms higher, inside the spread of its runs.
+
+`volume.py 1000000 first` (3 node runtimes) measures a different plan at each side. Its source
+job lists the table `events`. At v0.3.0 that runs the source op only. Under the run rule a
+listed table is the whole dataset, so the job also runs the 1→1 column `y` (`inc`). The job
+streams `y` on the home node, while the first run of v0.3.0 computes it in partition leases
+over the 3 nodes. Source job + first run, in seconds:
+
+| Side | Source job | First run | Total |
+|---|---|---|---|
+| v0.3.0, source job `p.run(t)` | 5.4, 5.4 | 19.4, 19.9 | 24.8, 25.3 |
+| v0.3.0, source job `p.run(t, t.y)` | 35.1, 41.9, 36.4 | 21.0, 21.3, 10.9 (partial) | 56.1, 63.2 |
+| `df18531` | 36.0, 34.4, 41.3, 36.7 | 10.0 (partial), 21.5, failed, 21.6 | 55.9, 58.3 |
+| `b54701d` | 34.6, 38.0 | 11.6 (partial), 29.3 | 67.3 |
+
+- "partial": the first run reports `succeeded`, but `split` reads 526 400–597 568 of the
+  1 000 000 rows of `events`. Then `parts` and `pos` hold 53–60 % of their rows. It happens in
+  1 of 3 runs at v0.3.0 when the source job lists `t.y`, and in 2 of 6 runs at the later
+  commits. Right after the source job, all 1 000 000 rows of `y` are readable. It did not
+  happen in 3 runs of 300 000 rows.
+- "failed": the first run failed with `protocol: peer closed`. One run at 300 000 rows
+  failed with a `dedup` WorkerDied. Both happened while other sessions used 15 of the 21 GB.
+
 ## Known limits these numbers show
 
 - **Cells of rows new to a stage** (arriving from an upstream stage in the same job) are

@@ -182,8 +182,10 @@ side).
 - **Fencing and dedupe.** Each push names its lease's range and generation. A newer
   generation of a range replaces the older one's stream: the older one's queued rows and
   later pushes are dropped. The merge drops a row at or before the last position it passed
-  on, so a lease run again from the start of its range (a lost node, a hand-off) adds no row
-  twice and misses none.
+  on from that row's range, so a lease run again from the start of its range (a lost node,
+  a hand-off) adds no row twice and misses none.
+- A lease's rows that come out of table order (`_pos`) fail the job: the merge could pass
+  them on only out of order, or not at all.
 - The job ends when every lease is done and the home node's steps finished. A failed lease
   cancels the home node's steps; a failed or cancelled home node cancels the leases. A lost
   home node fails the job (not re-leased).
