@@ -9,6 +9,7 @@ mod coordinator;
 mod diagram;
 mod host;
 mod server;
+mod sources;
 mod streaming;
 pub mod update;
 

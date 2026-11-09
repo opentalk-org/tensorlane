@@ -20,7 +20,7 @@ Stability rule: names and meanings below never change. Evolution is additive onl
 keyword-only options, new methods, new columns in system tables. Every option is
 keyword-only, and unknown keywords are errors, so additions never break existing code.
 """
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, TypeVar
 
 import pyarrow
 import pandas
@@ -248,6 +248,19 @@ class Table:
     def of(self, type_: type) -> "Table":
         """Yields of exactly this type; its fields (dict: keys) become columns."""
 
+    @property
+    def sources(self) -> MutableMapping[str, "Table"]:
+        """Tables whose rows are rows of this one (p.table(name) with no rows, or a table
+        that has sources). t.sources[name] = a table, view or op output Table: its rows
+        join t with _id "<name>:<its _id>" and _source = name; columns match by name, a
+        missing one is NULL, and types that do not unify fail, naming both sources. Each
+        source is its own definition: assigning a name again replaces only that source,
+        scripts adding different sources never conflict, and p.run(t) runs every source
+        and every column (columns apply to the rows of every source). Rows are in the order
+        sources were first added, each source's rows in its own order; a new source never
+        moves existing rows. del t.sources[name] removes the source and its rows (an error
+        for an unknown name, or while a running job writes that source)."""
+
     # Editable tables only (p.table with literal rows or None):
     def append(self, rows: Iterable[Mapping | Any]) -> None: ...
     def update(self, row_id: str, **values: Any) -> None: ...
@@ -374,6 +387,7 @@ class PermissionDenied(Exception):
 # Every table has: _id, _pos (order), _job (job that committed the row; NULL for rows that
 #   p.table, append, update and delete write outside a job).
 # Op-output tables also have: _parent (1→N), _call (producing call), _cursor (input read positions).
+# Tables with sources also have: _source (the name of the source a row comes from).
 # Stored tables are Lance datasets readable without fieldgraph (docs/design.md 8, reading contract).
 #
 # ── CLI ─────────────────────────────────────────────────────────────────────────

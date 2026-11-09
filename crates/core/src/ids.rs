@@ -3,8 +3,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::Hasher;
 
-/// System columns every table has, in their fixed order (design §8, reading contract).
-pub const SYSTEM_COLUMNS: [&str; 6] = ["_id", "_pos", "_job", "_parent", "_call", "_cursor"];
+/// System columns, in their fixed order (design §8, reading contract): every table has the
+/// first six; tables with sources also have `_source`.
+pub const SYSTEM_COLUMNS: [&str; 7] = [
+    "_id",
+    "_pos",
+    "_job",
+    "_parent",
+    "_call",
+    "_cursor",
+    SOURCE_COLUMN,
+];
+
+/// The source a row of a table with sources came from (`t.sources`).
+pub const SOURCE_COLUMN: &str = "_source";
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 

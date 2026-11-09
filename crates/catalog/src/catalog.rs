@@ -7,7 +7,7 @@ use sqlx::any::{AnyPoolOptions, AnyRow};
 use sqlx::{AnyPool, Row};
 
 use crate::records::{
-    CallRow, Identity, JobRow, OpRow, RecipeRow, TableRow, ViewRow, WorkerRow, Writer,
+    CallRow, Identity, JobRow, OpRow, RecipeRow, SourceRow, TableRow, ViewRow, WorkerRow, Writer,
 };
 use crate::schema::MIGRATIONS;
 
@@ -747,6 +747,97 @@ impl Catalog {
             .await
             .map_err(err)?;
         Ok(())
+    }
+
+    // ── sources ────────────────────────────────────────────────────────────────
+
+    /// The rank of source `name` of `table`: the one it got when first added, else a new one.
+    /// A source removed (`delete_source`) gets a new rank when it is added again.
+    pub async fn reserve_source(&self, table: &str, name: &str) -> Result<i64> {
+        if let Some(rank) = self.source_rank(table, name).await? {
+            return Ok(rank);
+        }
+        let rank = self.next(&format!("sources:{table}")).await?;
+        sqlx::query("INSERT INTO sources (project, tbl, name, rank, input, job, state) VALUES ($1, $2, $3, $4, NULL, NULL, 'reserved')")
+            .bind(&self.project)
+            .bind(table)
+            .bind(name)
+            .bind(rank)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        // Two reservations at once: both take the first.
+        Ok(self.source_rank(table, name).await?.unwrap_or(rank))
+    }
+
+    async fn source_rank(&self, table: &str, name: &str) -> Result<Option<i64>> {
+        let row = sqlx::query("SELECT min(rank) FROM sources WHERE project = $1 AND tbl = $2 AND name = $3 AND state != 'deleted'")
+            .bind(&self.project)
+            .bind(table)
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(err)?;
+        row.try_get::<Option<i64>, _>(0).map_err(err)
+    }
+
+    /// Record `input` as the current source `name` of `table`, defined by `job`.
+    pub async fn define_source(
+        &self,
+        table: &str,
+        name: &str,
+        input: &str,
+        job: &str,
+    ) -> Result<()> {
+        let rank = self.reserve_source(table, name).await?;
+        sqlx::query("UPDATE sources SET input = $4, job = $5, state = 'current' WHERE project = $1 AND tbl = $2 AND rank = $3")
+            .bind(&self.project)
+            .bind(table)
+            .bind(rank)
+            .bind(input)
+            .bind(job)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// Remove source `name` of `table` (`del t.sources[name]`); whether it was current.
+    pub async fn delete_source(&self, table: &str, name: &str) -> Result<bool> {
+        let current = self.sources(table).await?.iter().any(|s| s.name == name);
+        sqlx::query(
+            "UPDATE sources SET state = 'deleted' WHERE project = $1 AND tbl = $2 AND name = $3",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(name)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(current)
+    }
+
+    /// The current sources of `table`, in rank order.
+    pub async fn sources(&self, table: &str) -> Result<Vec<SourceRow>> {
+        let rows = sqlx::query("SELECT name, rank, input, job FROM sources WHERE project = $1 AND tbl = $2 AND state = 'current' ORDER BY rank")
+            .bind(&self.project)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok(SourceRow {
+                    name: r.try_get(0).map_err(err)?,
+                    rank: r.try_get(1).map_err(err)?,
+                    input: r
+                        .try_get::<Option<String>, _>(2)
+                        .map_err(err)?
+                        .unwrap_or_default(),
+                    job: r.try_get(3).map_err(err)?,
+                })
+            })
+            .collect()
     }
 
     // ── ops ────────────────────────────────────────────────────────────────────

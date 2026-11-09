@@ -157,6 +157,21 @@ mode.
 - **Streaming nodes:** the call key is the op key plus the args plus the identity of each input.
 
 So every key is known before the run, and rerunning an unchanged pipeline is all hits.
+**Tables with sources (section 3.3).** A table takes rows from named sources, and its
+columns compute for the rows of every source. The coordinator joins each script's sources
+with the catalog's when it plans a job; the view stage keeps each source's rows up to date
+from that source's version diff:
+
+```
+┌──────────────────────┐ sources["spotify"]   ┌──────────────────────────────────────┐
+│ table `spotify_rows` ├─────────────────────>│ table `samples`                      │
+│ _id 1, 2             │                      │ _id       │ _source │ _pos  │ mos    │
+└──────────────────────┘                      │ spotify:1 │ spotify │ [1,0] │ 2.0    │
+┌──────────────────────┐ sources["hf"]        │ spotify:2 │ spotify │ [1,1] │ 3.0    │
+│ op output `hf`       ├─────────────────────>│ hf:1      │ hf      │ [2,0] │ 1.0    │
+│ _id 1                │                      └──────────────────────────────────────┘
+└──────────────────────┘                        samples["mos"] = mos(samples.audio)
+```
 
 **Streaming calls (section 3.5)** end in one of four ways:
 - **hit:** nothing to do

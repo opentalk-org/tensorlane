@@ -44,6 +44,17 @@ fn referenced_tables(sql: &str) -> PyResult<Vec<String>> {
     fg_sql::referenced_tables(sql).map_err(to_py)
 }
 
+/// A column two declared row types (hex Arrow IPC schemas) give types that do not unify,
+/// with both types: two sources of one table that cannot be one column.
+#[pyfunction]
+fn type_conflict(a: &str, b: &str) -> PyResult<Option<(String, String, String)>> {
+    let (a, b) = (
+        fg_tables::declared_schema("", a).map_err(to_py)?,
+        fg_tables::declared_schema("", b).map_err(to_py)?,
+    );
+    Ok(fg_tables::type_conflict(&a, &b).map(|(c, x, y)| (c, x.to_string(), y.to_string())))
+}
+
 /// Whether a view's query selects `_id` in every arm; `None` when it cannot tell.
 #[pyfunction]
 fn selects_id(sql: &str) -> Option<bool> {
@@ -70,6 +81,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
     m.add_function(wrap_pyfunction!(selects_id, m)?)?;
+    m.add_function(wrap_pyfunction!(type_conflict, m)?)?;
     m.add_class::<runtime::Runtime>()?;
     m.add_class::<actor::ActorLink>()?;
     m.add_class::<actor::ActorReply>()?;

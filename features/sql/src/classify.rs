@@ -355,7 +355,7 @@ fn union_arms<'a>(s: &'a SetExpr, out: &mut Vec<&'a SetExpr>) -> std::result::Re
         SetExpr::SetOperation {
             left,
             op: SetOperator::Union,
-            set_quantifier: SetQuantifier::All,
+            set_quantifier: SetQuantifier::All | SetQuantifier::AllByName,
             right,
         } => {
             union_arms(left, out)?;

@@ -27,6 +27,16 @@ impl RecipeRow {
     }
 }
 
+/// A current source of a table (`t.sources[name] = input`), recorded by the job that
+/// defined it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRow {
+    pub name: String,
+    pub rank: i64,
+    pub input: String,
+    pub job: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpRow {
     pub name: String,

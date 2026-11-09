@@ -15,4 +15,4 @@ pub use external::{current_snapshot, parse_external};
 pub use fg_catalog::DELETED;
 pub use refs::{RefShape, ref_shape};
 
-pub use rewrite::{VersionRef, identifiers, referenced_tables, rewrite_versions};
+pub use rewrite::{VersionRef, identifiers, referenced_tables, rewrite_versions, sources_sql};

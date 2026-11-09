@@ -3016,6 +3016,12 @@ impl Server {
                     .await?;
                 Value::Null
             }
+            "sources" => json!(host.sources(arg_str(&args, "table")?).await?),
+            "delete_source" => {
+                host.delete_source(arg_str(&args, "table")?, arg_str(&args, "name")?)
+                    .await?;
+                Value::Null
+            }
             "table_uri" => json!(host.table_uri(arg_str(&args, "table")?)),
             "store_uri" => json!(host.store.uri()),
             "gc" => {
@@ -3132,8 +3138,9 @@ impl Server {
         &self,
         project: &str,
         host: &Arc<ProjectHost>,
-        req: RunRequest,
+        mut req: RunRequest,
     ) -> Result<String> {
+        crate::sources::resolve(&host.catalog, &mut req.graph).await?;
         // Workers must fit the cluster before anything is recorded.
         let probe = JobPlan {
             job_id: String::new(),

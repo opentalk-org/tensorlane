@@ -537,7 +537,8 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
                 )
         inner_keys = [getattr(n, "key_base", None) or getattr(n, "sql", None) or n.kind for n in nodes]
         key = blake3_hex(("graph|" + fn.__qualname__ + "|" + "|".join(str(k) for k in inner_keys)).encode())
-        GraphNode(fn.__qualname__, nodes, key, inspect.getdoc(fn))
+        tables = [t for t in captured if isinstance(t, Table)]
+        GraphNode(fn.__qualname__, nodes, key, inspect.getdoc(fn), tables)
         return out
 
     call.__fg_graph__ = fn.__qualname__  # type: ignore[attr-defined]

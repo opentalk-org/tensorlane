@@ -1178,6 +1178,10 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     clips["text"] = fg.op(describe_text)(clips.audio)
     j = p.run(clips.text).wait()
     assert j.status == "succeeded", j._error
+    samples = p.table("samples")
+    samples.sources["clips"] = clips
+    samples["text"] = fg.op(describe_text)(samples.audio)
+    assert p.run(samples).wait().status == "succeeded"
     fill = {
         "<table>": "clips",
         "<job>": j.id,
@@ -1209,7 +1213,8 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     q = opened()
     [tables] = out["SKILL.md"]
     assert [(t["name"], t["kind"], t["doc"], t["rows"]) for t in tables] == [
-        ("clips", "editable", "Audio clips.", 1)
+        ("clips", "editable", "Audio clips.", 1),
+        ("samples", "view", None, 1),
     ]
     assert [(c["name"], c["op"]) for c in tables[0]["columns"]] == [
         ("id", None),
@@ -1217,18 +1222,28 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
         ("text", "describe_text"),
     ]
     ops, versions, columns, jobs, source = out["references/sql.md"]
-    assert [(o["name"], o["doc"]) for o in ops] == [("describe_text", "The length of a file's text.")]
-    assert versions == [{"name": "describe_text", "versions": 1, "current": True}]
-    assert [c["name"] for c in columns] == ["id", "audio", "text"] and jobs[0]["id"] == j.id
+    assert [(o["name"], o["doc"]) for o in ops] == [
+        ("describe_text", "The length of a file's text."),
+        ("samples", None),
+    ]
+    assert {"name": "describe_text", "versions": 1, "current": True} in versions
+    assert [c["name"] for c in columns] == ["id", "audio", "text"] and jobs[1]["id"] == j.id
     assert tarfile.is_tarfile(q.get(source[0]["bundle"]))
-    [new_data] = out["references/new-data.md"]
+    new_data, added = out["references/new-data.md"]
     ran = progress(new_data)["describe_text"]
     assert (ran["done"], ran["cached"]) == (1, 1), "rows computed before are cache hits"
+    ran = progress(added)["describe_text"]
+    assert (ran["done"], ran["cached"]) == (0, 3), "the new source's file was computed before"
     _, compared = out["references/edit-op.md"]
     assert {r["_id"]: (r["text"], r["before"]) for r in compared} == {"a": ("1 words", "5 chars")}
     assert rows(q, "SELECT _id, text FROM clips ORDER BY _pos") == [
         {"_id": "a", "text": "1 words"},
         {"_id": "main", "text": "2 words"},
+    ]
+    assert rows(q, "SELECT _id, _source FROM samples ORDER BY _pos") == [
+        {"_id": "clips:a", "_source": "clips"},
+        {"_id": "clips:main", "_source": "clips"},
+        {"_id": "more:main", "_source": "more"},
     ]
     names = {t["name"] for t in rows(q, "SELECT name FROM fg.tables")}
     assert {"docs", "words", "fixes", "final_text", "metrics", "checkpoints"} <= names

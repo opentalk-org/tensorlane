@@ -114,6 +114,23 @@ listed producer or a listed editable table):
   deletes the rows they produce, so a view that selects another `_id` drops them too. A
   view passes on only the `_id`s it deleted, so a view over that view drops rows with the
   same `_id`.
+- **Sources.** A table with sources ([design.md](../design.md) §3.3) is a stored view the
+  coordinator builds when it plans a job (`fg_jobs::sources::resolve`): node
+  `<table>:sources`, one `UNION ALL BY NAME` arm per source (`fg_sql::sources_sql`), each
+  selecting `'<name>:' || _id`, `_source` and `[rank] ++ _pos` as `__fg_pos`. The catalog's
+  `sources` table keeps each source's rank and input; the client sends only the sources its
+  script defines. The view stage runs each arm on its own (`compute_sources`):
+  - each source has its own `fg.calls` record (op `<table>:<source>`, cursor: input table,
+    rank and version), so a source whose input did not change is not read;
+  - a changed input is diffed between the recorded version and the new one, and only the
+    changed and deleted `_id`s of that source are written (`Write::Sync`, `Write::Delete`);
+  - a new rank or input table, a diff too large to hold, or `refresh=` deletes the
+    source's rows (`_source = '<name>'`) and writes them again;
+  - a source produced in the job streams: each batch runs through its arm as it comes
+    (`run_sources`), and afterwards the source's rows whose input rows are gone are deleted;
+  - a source's column that the table computes is left out: the table's recipe defines it;
+  - column types are checked pairwise across sources before any op runs (`check_sources`)
+    and against the stored table at each commit, with errors naming both sources.
 - **Storage.** A stored view is either rows or position references (design section 8):
   - `ViewStage::new` decides that a view may be references: stored, all inputs fixed in the
     job, one input, `SELECT _id, <columns> FROM t [WHERE ...]` with plain or renamed

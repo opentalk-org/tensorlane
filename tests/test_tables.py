@@ -7,6 +7,7 @@ import enum
 import json
 import os
 import pathlib
+import re
 import time
 import uuid
 from collections.abc import Iterable, Iterator
@@ -1203,3 +1204,221 @@ def test_a_commit_reads_no_more_of_a_table_the_more_commits_it_holds(tmp_path, m
         reads.append(proxy.count("GET", r"/tables/t\.lance/data/", since))
     assert max(reads[20:]) <= max(reads[:10]), reads
     proxy.close()
+
+
+def another_script(p):
+    """Another `Project` of the same project, as a new script opens it."""
+    if p._cluster is not None:
+        return fg.project(p.name, cluster=p._cluster)
+    return fg.project(p.name, store=p._runtime.store_uri)
+
+
+def test_sources_from_two_scripts_keep_each_other_and_their_order(p):
+    def mos(audio: str) -> float:
+        return float(len(audio))
+
+    a = p.table("spotify_rows", [{"id": "1", "audio": "aa"}, {"id": "2", "audio": "aaa"}])
+    samples = p.table("samples")
+    samples.sources["spotify"] = a
+    samples["mos"] = fg.op(mos, name="mos")(samples.audio)
+    assert p.run(samples).wait().status == "succeeded"
+
+    q = another_script(p)
+    hf = q.table("hf_rows", [{"id": "1", "audio": "h"}])  # the same id as a row of spotify
+    s2 = q.table("samples")
+    s2.sources["hf"] = hf
+    s2["mos"] = fg.op(mos, name="mos")(s2.audio)
+    j = q.run(s2).wait()
+    assert j.status == "succeeded", j._error
+    assert sorted(s2.sources) == ["hf", "spotify"]
+    assert rows(q, "SELECT _id, _source, _pos, mos FROM samples ORDER BY _pos") == [
+        {"_id": "spotify:1", "_source": "spotify", "_pos": [1, 0], "mos": 2.0},
+        {"_id": "spotify:2", "_source": "spotify", "_pos": [1, 1], "mos": 3.0},
+        {"_id": "hf:1", "_source": "hf", "_pos": [2, 0], "mos": 1.0},
+    ]
+    assert rows(q, "SELECT * FROM samples WHERE _source = 'hf'") == [
+        {"_id": "hf:1", "id": "1", "audio": "h", "mos": 1.0}
+    ]
+    assert (progress(j)["mos"]["done"], progress(j)["mos"]["cached"]) == (1, 2)
+
+    # The first script runs again without knowing hf: hf's rows stay, nothing recomputes.
+    j = p.run(samples).wait()
+    assert j.status == "succeeded", j._error
+    assert progress(j)["mos"]["done"] == 0
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM samples ORDER BY _pos")] == [
+        "spotify:1",
+        "spotify:2",
+        "hf:1",
+    ]
+
+    # A row added to the first source keeps every other row where it was.
+    a.append([{"id": "3", "audio": "abcd"}])
+    j = p.run(samples).wait()
+    assert (progress(j)["mos"]["done"], progress(j)["mos"]["cached"]) == (1, 3)
+    assert rows(p, "SELECT _id, _pos FROM samples ORDER BY _pos") == [
+        {"_id": "spotify:1", "_pos": [1, 0]},
+        {"_id": "spotify:2", "_pos": [1, 1]},
+        {"_id": "spotify:3", "_pos": [1, 2]},
+        {"_id": "hf:1", "_pos": [2, 0]},
+    ]
+
+
+def test_a_source_assigned_again_replaces_only_itself_and_del_removes_it(p):
+    samples = p.table("samples")
+    samples.sources["a"] = p.table("a_rows", [{"id": "1", "x": 1}])
+    samples.sources["b"] = p.table("b_rows", [{"id": "1", "x": 10}])
+    assert p.run(samples).wait().status == "succeeded"
+    samples.sources["a"] = p.table("a2_rows", [{"id": "9", "x": 9}])
+    assert p.run(samples).wait().status == "succeeded"
+    assert rows(p, "SELECT _id, _pos, x FROM samples ORDER BY _pos") == [
+        {"_id": "a:9", "_pos": [1, 0], "x": 9},
+        {"_id": "b:1", "_pos": [2, 0], "x": 10},
+    ]
+    del samples.sources["a"]
+    assert rows(p, "SELECT _id FROM samples") == [{"_id": "b:1"}]
+    assert list(another_script(p).table("samples").sources) == ["b"]
+    with pytest.raises(KeyError, match="no source 'nope'"):
+        del samples.sources["nope"]
+    with pytest.raises(Exception, match="no source"):
+        del another_script(p).table("samples").sources["a"]
+
+
+def test_an_op_output_source_streams_into_a_follow_job(p):
+    queries = p.table("queries", [{"id": "q", "query": "q"}])
+
+    def download(query: str) -> Iterator[dict]:
+        for k in range(2):
+            yield {"id": f"{query}{k}", "audio": f"{query}-{k}"}
+
+    samples = p.table("samples")
+    samples.sources["web"] = fg.op(download)(queries.query)
+    local = p.table("local_rows", [{"id": "l", "audio": "local"}])
+    samples.sources["local"] = local
+    samples["n"] = fg.op(lambda audio: len(audio), name="length")(samples.audio)
+    job = p.run(samples, follow=True)
+
+    def computed():
+        try:
+            return len(rows(p, "SELECT n FROM samples WHERE n IS NOT NULL"))
+        except Exception as e:  # samples or its column n is not committed yet
+            assert "No field named n" in str(e) or "not found" in str(e), e
+            return 0
+
+    try:
+        wait_for(lambda: computed() == 3)
+        queries.append([{"id": "r", "query": "rrr"}])
+        wait_for(lambda: computed() == 5)
+        local.append([{"id": "m", "audio": "more"}])
+        wait_for(lambda: computed() == 6)
+        with pytest.raises(Exception, match=f"job {job.id} uses it"):
+            del samples.sources["web"]
+        assert job.status == "running", job._error
+    finally:
+        job.cancel()
+    assert job.wait(30).status == "cancelled"
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM samples ORDER BY _pos")] == [
+        "web:q0",
+        "web:q1",
+        "web:rrr0",
+        "web:rrr1",
+        "local:l",
+        "local:m",
+    ]
+
+
+def test_sources_whose_columns_have_other_types_fail_naming_both(p):
+    @dataclasses.dataclass
+    class A:
+        v: int
+
+    @dataclasses.dataclass
+    class B:
+        v: str
+
+    def make_a(x: int) -> Iterator[A]:
+        yield A(x)
+
+    def make_b(x: int) -> Iterator[B]:
+        yield B(str(x))
+
+    t = p.table("t", [{"id": "1", "x": 1}])
+    samples = p.table("samples")
+    samples.sources["a"] = fg.op(make_a)(t.x)
+    with pytest.raises(TypeError, match=r"samples: column v is .* in source 'a' and .* in source 'b'"):
+        samples.sources["b"] = fg.op(make_b)(t.x)
+
+    # Undeclared types fail at the commit, naming both sources.
+    other = p.table("other")
+    other.sources["a"] = p.table("ints", [{"id": "1", "v": 1}])
+    assert p.run(other).wait().status == "succeeded"
+    other.sources["b"] = p.table("strs", [{"id": "1", "v": "one"}])
+    j = p.run(other).wait()
+    assert j.status == "failed"
+    assert re.search(r"other: column v is Int64 in source \"a\" and Utf8 in source \"b\"", j._error), j._error
+
+
+def test_a_table_with_sources_is_a_source_of_another(p):
+    inner = p.table("inner")
+    inner.sources["x"] = p.table("x_rows", [{"id": "1", "v": 1}])
+    outer = p.table("outer")
+    outer.sources["inner"] = inner
+    outer.sources["y"] = p.table("y_rows", [{"id": "1", "v": 2}])
+    j = p.run(outer).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, _source, v FROM outer ORDER BY _pos") == [
+        {"_id": "inner:x:1", "_source": "inner", "v": 1},
+        {"_id": "y:1", "_source": "y", "v": 2},
+    ]
+    with pytest.raises(ValueError, match="among its sources"):
+        inner.sources["back"] = outer
+    with pytest.raises(ValueError, match="editable table with rows"):
+        p.table("x_rows").sources["z"] = p.table("z_rows", [{"id": "1", "v": 3}])
+    with pytest.raises(TypeError, match="takes sources"):
+        p.view("v", "SELECT * FROM x_rows").sources  # noqa: B018
+
+
+def test_a_column_the_table_computes_takes_the_place_of_a_sources_column(p):
+    clips = p.table("clips", [{"id": "a", "audio": "hello"}])
+    clips["text"] = fg.op(lambda audio: audio.upper(), name="upper")(clips.audio)
+    samples = p.table("samples")
+    samples.sources["clips"] = clips
+    samples["text"] = fg.op(lambda audio: len(audio), name="length")(samples.audio)
+    j = p.run(clips.text, samples).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT _id, text FROM samples") == [{"_id": "clips:a", "text": 5}]
+
+
+@dataclasses.dataclass
+class Count:
+    n: int
+
+
+def test_a_row_added_to_an_earlier_source_rewinds_a_resumed_reader_to_it(p, tmp_path):
+    # Design 3.3 and 3.5: the new row sits before the later sources' rows, so a reader that
+    # resumes reads it there, as a fresh run would, not after them.
+    log = tmp_path / "reads.txt"
+
+    def number(rows: Iterable[dict], seen: Count | None = None) -> Iterator:
+        n = seen.n if seen else 0
+        for r in rows:
+            with open(log, "a") as f:
+                f.write(f"{r['x']}\n")
+            n += 1
+            yield {"id": f"x{r['x']}", "n": n}
+            yield Count(n)
+
+    a = p.table("a", [{"id": str(i), "x": i} for i in range(3)])
+    samples = p.table("samples")
+    samples.sources["a"] = a
+    samples.sources["b"] = p.table("b", [{"id": str(i), "x": 10 + i} for i in range(3)])
+    run = fg.op(number, name="number", resume="seen")(samples)
+    out = p.table("out", run.of(dict))
+    assert p.run(samples, run, out).wait().status == "succeeded"
+    log.unlink()
+    a.append([{"id": "9", "x": 9}])
+    j = p.run(samples, run, out).wait()
+    assert j.status == "succeeded", j._error
+    assert [int(x) for x in log.read_text().split()] == [9, 10, 11, 12], "from the new row on"
+    assert rows(p, "SELECT _id, n FROM out ORDER BY _pos") == [
+        {"_id": f"x{x}", "n": i + 1} for i, x in enumerate([0, 1, 2, 9, 10, 11, 12])
+    ]

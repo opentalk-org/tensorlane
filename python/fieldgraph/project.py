@@ -22,7 +22,7 @@ from fieldgraph import streaming as _actors
 from fieldgraph.cache.keys import blake3_hex, git_state, reached
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
-from fieldgraph.graph.refs import CallNode, Column, Table, Value, ViewNode
+from fieldgraph.graph.refs import CallNode, Column, Sources, Table, Value, ViewNode
 from fieldgraph.graph.spec import Builder
 from fieldgraph.streaming import Actor
 from fieldgraph.tables import codec
@@ -248,10 +248,15 @@ class Project:
     ) -> Table:
         location = self._location(store) if isinstance(store, str) else None
         if source is None:
+            if name in self._tables and self._tables[name]._sources is not None:
+                return self._tables[name]
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
             kind, kept = self._runtime.declare(name, location, disk_cache)
-            if kind is not None:
+            if kind == "sources":
+                t = Table(self, name=name)
+                object.__setattr__(t, "_sources", Sources(t))
+            elif kind is not None:
                 # An op's output or a view the project has: read as committed, its definition
                 # kept; a later p.table(name, source) in this script fills it (a loop).
                 t = Table(self, name=name, existing=True)

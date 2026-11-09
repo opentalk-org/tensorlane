@@ -112,6 +112,12 @@ impl<'a> GraphIndex<'a> {
                     t.name
                 )));
             }
+            if let TableSource::Sources { .. } = &t.source {
+                return Err(Error::Definition(format!(
+                    "table {:?}: its sources are resolved before it is planned",
+                    t.name
+                )));
+            }
             if let TableSource::Node { node } = &t.source {
                 if !nodes.contains_key(node.as_str()) {
                     return Err(Error::Definition(format!(
@@ -270,7 +276,7 @@ impl<'a> GraphIndex<'a> {
     pub fn producer(&self, table: &str) -> Option<&'a NodeSpec> {
         match &self.tables.get(table)?.source {
             TableSource::Node { node } => self.nodes.get(node.as_str()).copied(),
-            TableSource::Editable | TableSource::Existing => None,
+            TableSource::Editable | TableSource::Existing | TableSource::Sources { .. } => None,
         }
     }
 
@@ -360,30 +366,52 @@ impl<'a> GraphIndex<'a> {
     /// graph call lists the nodes of its outermost call that it reads, transitively; nodes
     /// that have no committed version (unnamed columns, `store=False` ops) run inside the
     /// listed nodes that read them.
+    /// A table target is the whole dataset: its rows, every named column, and each source
+    /// the script defines, as a table target of its own.
+    fn list_table(
+        &self,
+        table: &str,
+        listed: &mut BTreeSet<String>,
+        live_tables: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        let spec = self.table(table)?;
+        let columns: Vec<&str> = spec
+            .columns
+            .iter()
+            .filter(|c| !c.name.starts_with('~'))
+            .map(|c| c.node.as_str())
+            .collect();
+        if let Some(n) = self.producer(table) {
+            listed.insert(n.id.clone());
+            if let NodeKind::View { sources, .. } = &n.kind {
+                for a in sources.iter().filter(|a| a.defined) {
+                    // A source with nothing to run (editable, or reopened by name) is read
+                    // as committed; a continuous job reads an editable one live.
+                    if self.producer(&a.table).is_some()
+                        || !self.table(&a.table)?.columns.is_empty()
+                    {
+                        self.list_table(&a.table, listed, live_tables)?;
+                    }
+                }
+            }
+        } else if matches!(spec.source, TableSource::Editable) {
+            live_tables.insert(table.to_string());
+        } else if columns.is_empty() {
+            return Err(Error::Planning(format!(
+                "{table} is not defined here, so it cannot be run"
+            )));
+        }
+        listed.extend(columns.into_iter().map(str::to_string));
+        Ok(())
+    }
+
     pub fn listed(&self, targets: &[Target]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         let mut listed = BTreeSet::new();
         let mut live_tables = BTreeSet::new();
         for t in targets {
             match t {
-                // A table target is the whole dataset: its rows and every named column.
                 Target::Table { table } => {
-                    let spec = self.table(table)?;
-                    let columns: Vec<&str> = spec
-                        .columns
-                        .iter()
-                        .filter(|c| !c.name.starts_with('~'))
-                        .map(|c| c.node.as_str())
-                        .collect();
-                    if let Some(n) = self.producer(table) {
-                        listed.insert(n.id.clone());
-                    } else if matches!(spec.source, TableSource::Editable) {
-                        live_tables.insert(table.clone());
-                    } else if columns.is_empty() {
-                        return Err(Error::Planning(format!(
-                            "{table} is not defined here, so it cannot be run"
-                        )));
-                    }
-                    listed.extend(columns.into_iter().map(str::to_string));
+                    self.list_table(table, &mut listed, &mut live_tables)?;
                 }
                 Target::Column { table, column } => {
                     let n = self.column_node(table, column).ok_or_else(|| {

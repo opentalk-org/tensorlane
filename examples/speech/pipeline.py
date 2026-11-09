@@ -139,16 +139,13 @@ def ingest():
 # ── stage 2: HF emotions → voice and style classifiers ──────────────────────────
 @fg.graph
 def train_classifiers(hf_raw):
-    arms = []
+    labeled = p.table("labeled_voices")
     for spec in HF_DATASETS:
         name = hf_name(spec)
-        p.table(f"{name}_emotions", hf_emotions(
+        labeled.sources[name] = p.table(f"{name}_emotions", hf_emotions(
             hf_raw[name], audio_column=spec["audio_column"],
             emotion_column=spec["emotion_column"], speaker_column=spec["speaker_column"],
             age_column=spec["age_column"], gender_column=spec["gender_column"]))  # [box] Extract emotions to common format; drop unlabeled; keep voice labels / IDs
-        arms.append(f"""SELECT '{name}:' || _id AS _id, audio, emotion, speaker, age, gender
-                        FROM {name}_emotions""")
-    labeled = p.view("labeled_voices", " UNION ALL ".join(arms))
     labeled["features"] = prosody(labeled.audio)                              # [box] Extract F0 and other audio features
     voice = train_voice(                                                       # [box] Train voice classifier: age, gender, timbre
         examples=p.view("voice_data", """

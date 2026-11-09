@@ -92,6 +92,20 @@ class Builder:
                 "named": True,
                 "disk_cache": t._disk_cache,
             }
+        elif t._sources is not None and not t._editable:
+            sources: list[dict[str, str]] = []
+            self.tables[name] = {
+                "name": name,
+                "source": "sources",
+                "sources": sources,
+                "columns": [],
+                "named": True,
+                "index": t._index,
+                "doc": t._doc,
+                "disk_cache": t._disk_cache,
+            }
+            for n, src in t._sources._defined.items():
+                sources.append({"name": n, "table": self.add_table(src)})
         elif t._node is None:
             self.tables[name] = {
                 "name": name,
@@ -243,6 +257,10 @@ class Builder:
             for n in node.inner:
                 inner.append(self.add_node(n))
                 self.add_outputs(n)
+            for t in node.tables:
+                if t._sources is not None and not t._editable:
+                    # The node the coordinator makes of its sources (features/jobs/src/sources.rs).
+                    inner.append(f"{self.add_table(t)}:sources")
             self.nodes[node.id] = {
                 "id": node.id,
                 "kind": "graph",
@@ -309,7 +327,7 @@ class Builder:
         one, or a named `t.of(T)` of the op's yields."""
         named: set[str] = set()
         for t in [*self.project._tables.values(), *self.table_objs.values()]:
-            if t.name is None or t.name.startswith("_"):
+            if t.name is None or (t.name.startswith("_") and t._source_of is None):
                 continue
             node = t._node.base._node if isinstance(t._node, OfNode) else t._node
             if isinstance(node, CallNode):

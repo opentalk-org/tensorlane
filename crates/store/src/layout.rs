@@ -551,7 +551,7 @@ impl Store {
             },
             "system_columns": {
                 "_id": "utf8", "_pos": "list<int64>", "_job": "utf8",
-                "_parent": "utf8", "_call": "utf8",
+                "_parent": "utf8", "_call": "utf8", "_source": "utf8",
                 "_cursor": "list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>"
             },
             "internal_columns": "__fg_*",

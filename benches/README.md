@@ -43,6 +43,7 @@ uv run --project python python benches/tensor_handoff.py        # tensors betwee
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
+uv run --project python python benches/sources.py 200000 4 sources  # a table of 4 sources vs one table (single, view)
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
@@ -1455,6 +1456,32 @@ spread up to 2x under the load):
 
 Bytes per stored row are unchanged in every class. The unchanged reruns are 3–16 % slower
 after; the first runs and per-row costs are within the spread.
+
+## Tables with sources
+
+`benches/sources.py 200000 4 MODE`, test mode, debug build, one run per mode back to back.
+200 000 rows with a 1→1 column `y` (`Batch(max_items=4096)`) and a streaming reader of every
+row: `single` is one editable table; `view` is 4 editable tables of 50 000 rows joined by a
+hand-written stored `UNION ALL` view; `sources` is the same 4 tables as
+`t.sources["s0".."s3"]`. The rerun appends one row to the first input (`single`: to the
+table). Medians of 5 runs.
+
+| | single | view | sources |
+| --- | --- | --- | --- |
+| First run | 2.83 s | 3.06 s | 3.22 s |
+| Table on disk | 97.6 B/row | 108.6 B/row | 117.5 B/row |
+| After 5 appends | 97.9 B/row | 108.8 B/row | 117.8 B/row |
+| Unchanged rerun | 0.060 s | 0.109 s | 0.135 s |
+| Rerun +1 row | 0.063 s | 0.277 s | 0.167 s |
+| `SELECT *` | 17.6 ms | 14.8 ms | 17.6 ms |
+| Filter count | 6.4 ms | 6.0 ms | 6.1 ms |
+| Stream read | 0.274 s | 0.251 s | 0.290 s |
+
+- The rows are copied into the table, as a stored view's are. Over `view`, a row costs
+  9 B more: `_source` and a `_pos` one element longer.
+- A source keeps its rows from its own version diff, so a one-row append costs 0.167 s
+  against 0.277 s for the view, which numbers new rows from the table's counter.
+- An unchanged rerun reads one `fg.calls` record per source: 0.135 s against 0.109 s.
 
 ## Known limits these numbers show
 

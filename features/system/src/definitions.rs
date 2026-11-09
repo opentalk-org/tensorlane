@@ -178,6 +178,8 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                     continue;
                 }
                 TableSource::Editable => ("editable", None),
+                // Job graphs hold sources resolved into views.
+                TableSource::Sources { .. } => ("view", None),
                 TableSource::Node { node } => match graph.node(node).map(|n| &n.kind) {
                     Some(NodeKind::View { .. }) => {
                         writers.insert(t.name.clone());

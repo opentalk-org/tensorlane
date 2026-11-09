@@ -129,6 +129,25 @@ pub fn widened(stored: &DataType, new: &DataType) -> DataType {
     }
 }
 
+/// The first column of one name in `a` and `b`, a user column (not `_*` or `__fg_*`), whose
+/// types do not unify, with both types. A column with no values yet takes any type.
+pub fn type_conflict(a: &Schema, b: &Schema) -> Option<(String, DataType, DataType)> {
+    a.fields().iter().find_map(|f| {
+        let g = b.field_with_name(f.name()).ok()?;
+        let conflict = !f.name().starts_with('_')
+            && !f.metadata().contains_key(NO_VALUES)
+            && !g.metadata().contains_key(NO_VALUES)
+            && unify(f.data_type(), g.data_type()).is_none();
+        conflict.then(|| {
+            (
+                f.name().clone(),
+                f.data_type().clone(),
+                g.data_type().clone(),
+            )
+        })
+    })
+}
+
 /// One schema for several batches, unifying the types of equally named columns.
 pub fn unify_schemas(schemas: &[SchemaRef]) -> Result<SchemaRef> {
     let mut fields: Vec<Field> = Vec::new();

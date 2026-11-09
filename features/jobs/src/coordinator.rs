@@ -257,7 +257,7 @@ impl Coordinator {
             // Whether every column the table can get is known: else a column it lacks may
             // still come with its rows.
             let known = match &t.source {
-                TableSource::Existing => continue,
+                TableSource::Existing | TableSource::Sources { .. } => continue,
                 TableSource::Editable => true,
                 TableSource::Node { node } => match index.node(node).map(|n| &n.kind) {
                     Ok(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
@@ -335,6 +335,7 @@ impl Coordinator {
                     .await?;
             }
         }
+        crate::sources::record(&self.catalog, &req.graph, &job_id).await?;
         // The plan pins every current recipe, so readers can tell stale cells from current ones.
         let pinned: BTreeMap<String, String> = self
             .catalog
@@ -352,6 +353,7 @@ impl Coordinator {
             let kind = match index.producer(&t.name) {
                 None => "editable",
                 Some(n) => match &n.kind {
+                    NodeKind::View { sources, .. } if !sources.is_empty() => "sources",
                     NodeKind::View { .. } => "view",
                     NodeKind::Of { .. } => "of",
                     NodeKind::Call {

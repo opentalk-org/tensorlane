@@ -179,6 +179,11 @@ pub enum NodeKind {
         params: BTreeMap<String, serde_json::Value>,
         store: bool,
         inputs: Vec<String>,
+        /// The sources of a table with sources (`t.sources`), in rank order, as the
+        /// coordinator resolves them (`TableSource::Sources`); `sql` is their union
+        /// (`fg_sql::sources_sql`). Empty for every other view.
+        #[serde(default)]
+        sources: Vec<SourceArm>,
     },
     /// `t.of(T)`: yields of one type, its fields as columns (`fields` = None for `dict`:
     /// every column the yields have).
@@ -283,6 +288,30 @@ pub enum TableSource {
     Existing,
     /// The output of a node (a yielding call, a view or an `of`).
     Node { node: String },
+    /// A table with sources (`t.sources`): the sources this client defines. The coordinator
+    /// adds the table's other current sources and turns it into a view (`NodeKind::View`
+    /// with `sources`) before the job is planned.
+    Sources { sources: Vec<SourceDef> },
+}
+
+/// One source a client defines for a table: its name and the table holding its rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceDef {
+    pub name: String,
+    pub table: String,
+}
+
+/// One source of a table, resolved: rows of `table` become rows `name:<_id>` of the table,
+/// at positions `[rank] ++ _pos` (design §3.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceArm {
+    pub name: String,
+    pub table: String,
+    /// Given when the source was first added; never reused for another source of the table.
+    pub rank: u64,
+    /// The job's client defines it, so the job records it as current; else it is the
+    /// table's current source in the catalog.
+    pub defined: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

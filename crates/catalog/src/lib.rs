@@ -8,5 +8,6 @@ mod schema;
 
 pub use catalog::{Catalog, now_micros};
 pub use records::{
-    CallRow, DELETED, Identity, JobRow, OpRow, RecipeRow, ViewRow, WorkerRow, WorkerStatus, Writer,
+    CallRow, DELETED, Identity, JobRow, OpRow, RecipeRow, SourceRow, ViewRow, WorkerRow,
+    WorkerStatus, Writer,
 };

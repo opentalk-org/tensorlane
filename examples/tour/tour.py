@@ -5,7 +5,7 @@ the first wrong result.
     python examples/tour/tour.py test       # test mode: in-process, a temporary store
     python examples/tour/tour.py cluster    # a local cluster: fg server + fg node, tokens
 
-Sections: shop.py (op shapes, views, @graph, a trainer, the cache), kinds.py (blobs,
+Sections: shop.py (op shapes, views, @graph, a trainer, the cache, sources), kinds.py (blobs,
 arrays, structs, Parquet), streams.py (follow, resume and rewind, DDP, a feedback loop),
 history.py (system tables, the job API, errors, the CLI), and on a cluster deploy.py
 (uv envs, host policies, a client-owned store). `fg diagram` draws the project

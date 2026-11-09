@@ -4,7 +4,8 @@ them. Defining refs runs nothing; `p.run` sends the nodes they reach."""
 from __future__ import annotations
 
 import itertools
-from collections.abc import Iterable, Mapping
+import re
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -72,12 +73,15 @@ class GraphNode(Node):
         inner: list[Node],
         key: str,
         doc: str | None = None,
+        tables: list[Table] | None = None,
     ):
         super().__init__("graph")
         self.name = name
         self.inner = inner
         self.key = key
         self.doc = doc
+        # Tables created inside: those given sources are steps of the graph too.
+        self.tables = tables or []
         for n in inner:
             _graph_index.setdefault(n.id, []).append(self)
 
@@ -185,6 +189,10 @@ class Table:
         object.__setattr__(self, "_value", None)
         # `store=` of the p.table / p.view naming it: where it is kept (a URI) or whether.
         object.__setattr__(self, "_store", None)
+        # A table with sources (`t.sources`); None for every other table.
+        object.__setattr__(self, "_sources", None)
+        # The table this one holds the rows of a source for, when only that names it.
+        object.__setattr__(self, "_source_of", None)
 
     @property
     def name(self) -> str | None:
@@ -225,6 +233,18 @@ class Table:
         self._columns.pop(column, None)
         if self.name is not None:
             self._project._runtime.delete_recipe(self.name, column)
+
+    @property
+    def sources(self) -> Sources:
+        """Tables whose rows are rows of this one (docs/design.md 3.3)."""
+        if self._sources is None:
+            if not self._editable or self.name is None:
+                raise TypeError(
+                    "only a table named by p.table(name) without a source takes sources; "
+                    f"{self!r} has its rows from its definition"
+                )
+            object.__setattr__(self, "_sources", Sources(self))
+        return self._sources
 
     def of(self, type_: type) -> Table:
         """Yields of exactly this type (not its subclasses); its fields (dict: keys) become columns."""
@@ -272,3 +292,107 @@ class Table:
 
     def __bool__(self) -> bool:
         return True
+
+
+_SOURCE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+
+
+def _declared(t: Table) -> str | None:
+    """The row type a source's op declares (hex Arrow IPC schema), if any."""
+    node = t._node
+    if isinstance(node, OfNode):
+        return node.schema
+    if isinstance(node, CallNode):
+        return node.op._yield_schema
+    return None
+
+
+class Sources(MutableMapping[str, Table]):
+    """The sources of a table (`t.sources`): name → the table, view or op output whose rows
+    are rows of it, with `_id` "name:<_id>" and `_source` the name. Each is its own
+    definition: assigning a name replaces that source only, and `del` removes it with its
+    rows."""
+
+    def __init__(self, table: Table):
+        self._table = table
+        # The sources this script defines, in the order it defined them.
+        self._defined: dict[str, Table] = {}
+
+    def _stored(self) -> dict[str, str]:
+        if self._table._editable:
+            return {}
+        return dict(self._table._project._runtime.sources(self._table.name))
+
+    def __getitem__(self, name: str) -> Table:
+        if name in self._defined:
+            return self._defined[name]
+        stored = self._stored()
+        if name not in stored:
+            raise KeyError(name)
+        project = self._table._project
+        return project._tables.get(stored[name]) or Table(project, name=stored[name], existing=True)
+
+    def __setitem__(self, name: str, source: Table) -> None:
+        table = self._table
+        if not isinstance(name, str) or not _SOURCE_NAME.fullmatch(name):
+            raise ValueError(
+                f"{table.name}.sources[{name!r}]: a source name is letters, digits, '_' and '-', "
+                "not starting with '_' or '-'"
+            )
+        if not isinstance(source, Table):
+            raise TypeError(
+                f"{table.name}.sources[{name!r}] = … takes a Table: a table, a view or an op's output"
+            )
+        if source is table or _reaches(source, table):
+            raise ValueError(f"{table.name}.sources[{name!r}]: that table has {table.name} among its sources")
+        declared = _declared(source)
+        if declared is not None:
+            for other, t in self._defined.items():
+                theirs = _declared(t)
+                if other == name or theirs is None:
+                    continue
+                from fieldgraph import _native
+
+                conflict = _native.type_conflict(theirs, declared)
+                if conflict is not None:
+                    column, a, b = conflict
+                    raise TypeError(
+                        f"{table.name}: column {column} is {a} in source {other!r} and {b} in source {name!r}"
+                    )
+        if table._editable:
+            found = table._project.sql(f'SELECT count(*) AS n FROM "{table.name}"').to_pylist()
+            if found and found[0]["n"]:
+                raise ValueError(
+                    f"{table.name}.sources[{name!r}]: {table.name} is an editable table with rows; "
+                    f"make them a source of their own (p.table('{table.name}_rows', rows))"
+                )
+            object.__setattr__(table, "_editable", False)
+        if source.name is None:
+            object.__setattr__(source, "_name", f"_{table.name}~{name}")
+            object.__setattr__(source, "_source_of", table.name)
+        self._defined[name] = source
+
+    def __delitem__(self, name: str) -> None:
+        defined = self._defined.pop(name, None)
+        if name in self._stored():
+            self._table._project._runtime.delete_source(self._table.name, name)
+        elif defined is None:
+            raise KeyError(f"{self._table.name} has no source {name!r}")
+
+    def __iter__(self) -> Iterator[str]:
+        stored = self._stored()
+        yield from stored
+        yield from (n for n in self._defined if n not in stored)
+
+    def __len__(self) -> int:
+        return len(set(self._stored()) | set(self._defined))
+
+    def __repr__(self) -> str:
+        return f"Sources({self._table.name}: {', '.join(self)})"
+
+
+def _reaches(t: Table, target: Table) -> bool:
+    """Whether `target` is among `t`'s sources, at any depth."""
+    if t._sources is None:
+        return False
+    return any(s is target or _reaches(s, target) for s in t._sources._defined.values())

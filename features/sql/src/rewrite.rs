@@ -256,6 +256,25 @@ fn quote_external(toks: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// The SQL of a table with sources (design §3.3): one arm per source, `(name, table, rank)`,
+/// in rank order. Each arm namespaces `_id` as `name:<_id>`, names the source in `_source`,
+/// and gives its rows the positions `[rank] ++ _pos`; columns match by name.
+pub fn sources_sql<'a>(arms: impl IntoIterator<Item = (&'a str, &'a str, u64)>) -> String {
+    let arms: Vec<String> = arms
+        .into_iter()
+        .map(|(name, table, rank)| {
+            let lit = name.replace('\'', "''");
+            format!(
+                "SELECT '{lit}:' || _id AS _id, '{lit}' AS _source, \
+                 array_prepend(CAST({rank} AS BIGINT), _pos) AS __fg_pos, * EXCLUDE (_id) \
+                 FROM \"{}\"",
+                table.replace('"', "\"\"")
+            )
+        })
+        .collect();
+    arms.join(" UNION ALL BY NAME ")
+}
+
 /// Project tables a query reads, best effort from tokens following FROM/JOIN, without
 /// version suffixes or external tables. Used to find a view's inputs.
 pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {

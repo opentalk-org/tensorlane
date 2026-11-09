@@ -28,3 +28,27 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
   that are not listed are read as stored; new rows stop there.
 - `changed since job … computed it` means the function was edited since the column
   was computed. Define the column in the script as in [edit-op.md](edit-op.md).
+
+## Add a dataset as a source
+
+A table that takes its rows from sources (`fg.tables` shows it as a `view`, and its rows
+have `_source`) gets a new dataset as one more source. Its columns then compute for the
+new rows too, by their stored recipes:
+
+```python
+from pathlib import Path
+
+import fieldgraph as fg
+
+p = fg.project("<name>", store="<store>")
+samples = p.table("samples")  # reopens the table with its sources and columns
+samples.sources["more"] = p.table("more_clips", [{"id": "main", "audio": Path("<file>")}])
+job = p.run(samples).wait()
+print(job.status, p.sql("SELECT _id, _source, text FROM samples ORDER BY _pos").to_pylist())
+```
+
+- A row's `_id` is `"<source>:<its id>"`, so two sources may use the same ids.
+- The new source's rows come after the rows already there; existing rows keep their place.
+- Assigning `samples.sources["more"]` again replaces that source only; sources other
+  scripts added stay. `del samples.sources["more"]` removes it and its rows.
+- `SELECT _source, count(*) FROM samples GROUP BY _source` counts the rows of each source.
