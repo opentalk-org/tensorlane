@@ -2490,7 +2490,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "fg"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "fg-auth"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aws-config",
  "aws-credential-types",
@@ -2529,7 +2529,7 @@ dependencies = [
 
 [[package]]
 name = "fg-batching"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "fg-core",
@@ -2540,7 +2540,7 @@ dependencies = [
 
 [[package]]
 name = "fg-benches"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "fg-batching",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "fg-cache"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "fg-catalog"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fg-core",
  "serde",
@@ -2598,7 +2598,7 @@ dependencies = [
 
 [[package]]
 name = "fg-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "fg-deps-dylib",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "fg-deps"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "arrow",
@@ -2667,7 +2667,7 @@ dependencies = [
 
 [[package]]
 name = "fg-execution"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2695,7 +2695,7 @@ dependencies = [
 
 [[package]]
 name = "fg-graph"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "fg-core",
  "fg-protocol",
@@ -2704,7 +2704,7 @@ dependencies = [
 
 [[package]]
 name = "fg-jobs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow-array",
  "datafusion",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "fg-partitions"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "bytes",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "fg-protocol"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2759,7 +2759,7 @@ dependencies = [
 
 [[package]]
 name = "fg-py"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "blake3",
@@ -2783,7 +2783,7 @@ dependencies = [
 
 [[package]]
 name = "fg-secrets"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "blake3",
  "fg-catalog",
@@ -2793,7 +2793,7 @@ dependencies = [
 
 [[package]]
 name = "fg-sql"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2821,7 +2821,7 @@ dependencies = [
 
 [[package]]
 name = "fg-store"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "fg-streaming"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "arrow-ipc",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "fg-system"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "fg-auth",
@@ -2874,7 +2874,7 @@ dependencies = [
 
 [[package]]
 name = "fg-tables"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "async-trait",
@@ -2896,14 +2896,14 @@ dependencies = [
 
 [[package]]
 name = "fg-testing"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "fg-transport"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -2926,7 +2926,7 @@ dependencies = [
 
 [[package]]
 name = "fg-ui"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "fg-catalog",
@@ -2943,7 +2943,7 @@ dependencies = [
 
 [[package]]
 name = "fg-workers"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "arrow",
  "arrow-array",
