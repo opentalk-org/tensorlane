@@ -259,6 +259,11 @@ impl Ctx {
 
     /// The blob holding a call node's return value (see `value`).
     pub async fn value_blob(&self, node: &str) -> Result<String> {
+        Ok(self.value_call(node).await?.1)
+    }
+
+    /// The call that returned a call node's value, and the blob holding it.
+    pub async fn value_call(&self, node: &str) -> Result<(String, String)> {
         let rx = self
             .calls_done
             .lock()
@@ -298,7 +303,7 @@ impl Ctx {
         let mut named = Vec::new();
         fg_store::batch_blobs(&value, &mut named);
         blobs.keep(named.iter().map(|k| k.to_hex()));
-        Ok(blob)
+        Ok((call.id, blob))
     }
 
     /// The live stream inputs of a 1→1 op inside a feedback loop; `None` outside loops.
@@ -928,6 +933,7 @@ impl NodeRuntime {
                 rows_cached: u64::from(hit),
                 cursor: None,
                 gpu_seconds: 0.0,
+                args: None,
                 times: None,
             });
         }

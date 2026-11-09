@@ -145,5 +145,6 @@ fn call(i: u64, job: &str) -> CallEvent {
         cursor: None,
         gpu_seconds: 0.0,
         times: None,
+        args: None,
     }
 }

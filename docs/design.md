@@ -440,6 +440,12 @@ rows' errors (section 3.3).
   `bytes_out` are the Arrow bytes of its input and its values. Other calls leave them
   NULL, and so does a worker that does not report `worker_s` (and so `transfer_s`). The
   waits of chunks in flight at once add up: their sum can pass the job's wall time.
+- `args` is each argument of the call's call site, as a `map<utf8, utf8>` (`args['lr']`,
+  `GROUP BY args['config']`): a plain value as itself when it is a string, else as its
+  Python repr (past 200 characters cut, ending with the start of its hash); a column as
+  `table.column`; a table as its name; a `Value` as the id of the call that returned it
+  (`JOIN fg.calls v ON c.args['model'] = v.id`); a secret as `secret('NAME')`, never its
+  value. A feedback loop's row has NULL `args`.
 
 **Where a stage waits.** `fg.edges` has, per op, the seconds its stage waited while the
 job ran: `starved_s` for input, `saturated_s` for a free lane (every chunk it may run at

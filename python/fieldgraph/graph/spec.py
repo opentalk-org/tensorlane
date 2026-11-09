@@ -209,9 +209,8 @@ class Builder:
                 if secret is not None:
                     args.append({"param": param, "arg": "secret", "name": secret})
                 else:
-                    args.append(
-                        {"param": param, "arg": "const", "hash": value_hash(v), "repr": _short_repr(v)}
-                    )
+                    h = value_hash(v)
+                    args.append({"param": param, "arg": "const", "hash": h, "text": _text(v, h)})
             row_table = self.add_table(node.row_table) if node.row_table is not None else None
             self.nodes[node.id] = {
                 "id": node.id,
@@ -405,6 +404,7 @@ class Builder:
         }
 
 
-def _short_repr(v: Any) -> str:
-    r = repr(v)
-    return r if len(r) <= 200 else r[:197] + "..."
+def _text(v: Any, h: str) -> str:
+    """A plain argument as `ArgValue::Const.text` (crates/protocol/src/graph.rs)."""
+    r = v if isinstance(v, str) else repr(v)
+    return r if len(r) <= 200 else f"{r[:180]}...#{h[:16]}"

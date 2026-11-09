@@ -14,7 +14,7 @@ use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
-use fg_system::{CallEvent, CallTimes};
+use fg_system::{CallArgs, CallEvent, CallTimes};
 
 use super::Waited;
 use fg_tables::{
@@ -60,6 +60,8 @@ pub(crate) struct ColumnPlan {
     init_values: Vec<String>,
     /// `Value` arguments, resolved when the stage starts.
     values: Vec<ResolvedValue>,
+    /// `fg.calls.args`, set when the stage starts.
+    call_args: Arc<CallArgs>,
     /// Batches whose cells all hit.
     hits_only: super::Hits,
     /// In `refresh=`, or reads a refreshed column by identity: computes every cell.
@@ -231,6 +233,7 @@ impl TableStage {
                 args: args.clone(),
                 init_values,
                 values: Vec::new(),
+                call_args: Arc::default(),
                 hits_only: Default::default(),
                 refreshed: false,
                 lazy: false,
@@ -299,6 +302,7 @@ impl TableStage {
                 .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", c.op.name)))?;
             c.values = values;
             c.key_base = key;
+            c.call_args = super::args_text(ctx, &c.args).await?;
         }
         Ok(())
     }
@@ -582,7 +586,8 @@ impl TableStage {
             }
         }
         for c in &this.columns {
-            c.hits_only.record(&ctx, &c.op.name, c.op_key);
+            c.hits_only
+                .record(&ctx, &c.op.name, c.op_key, Some(c.call_args.clone()));
         }
         Ok(())
     }
@@ -1255,6 +1260,7 @@ impl TableStage {
                 cursor: None,
                 gpu_seconds: 0.0,
                 times,
+                args: Some(c.call_args.clone()),
             });
             // Cache entries for the cells just computed.
             let ok: Vec<u32> = (0..misses.len() as u32)

@@ -2,8 +2,8 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{
-    ArrayRef, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt32Array,
-    UInt64Array,
+    Array, ArrayRef, Float64Array, MapBuilder, RecordBatch, StringArray, StringBuilder,
+    TimestampMicrosecondArray, UInt32Array, UInt64Array,
 };
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use fg_core::{Error, Key, Result};
@@ -41,7 +41,13 @@ pub struct CallEvent {
     pub gpu_seconds: f64,
     /// Where a per-row call's time went; `None` for other calls.
     pub times: Option<CallTimes>,
+    /// `fg.calls.args`: each argument of the call site as text; `None` for a call of no
+    /// call site (a feedback loop).
+    pub args: Option<Arc<CallArgs>>,
 }
+
+/// A call's arguments by parameter, as `fg.calls.args` holds them.
+pub type CallArgs = Vec<(String, String)>;
 
 /// Where the time of one per-row call went, in seconds, and the Arrow bytes it moved.
 #[derive(Clone, Copy, Debug, Default)]
@@ -267,6 +273,7 @@ fn calls_batch(c: &[CallEvent]) -> Result<RecordBatch> {
         Field::new("transfer_s", DataType::Float64, true),
         Field::new("bytes_in", DataType::UInt64, true),
         Field::new("bytes_out", DataType::UInt64, true),
+        Field::new("args", args_type(), true),
     ]);
     let f = |g: fn(&CallTimes) -> Option<f64>| -> ArrayRef {
         Arc::new(Float64Array::from(
@@ -319,9 +326,39 @@ fn calls_batch(c: &[CallEvent]) -> Result<RecordBatch> {
             f(|t| t.transfer),
             b(|t| t.bytes_in),
             b(|t| t.bytes_out),
+            args_array(c),
         ],
     )
     .map_err(Error::storage)
+}
+
+fn args_builder() -> MapBuilder<StringBuilder, StringBuilder> {
+    MapBuilder::new(None, StringBuilder::new(), StringBuilder::new())
+}
+
+/// `map<utf8, utf8>`, as `MapBuilder` builds it.
+fn args_type() -> DataType {
+    args_builder().finish().data_type().clone()
+}
+
+fn args_array(c: &[CallEvent]) -> ArrayRef {
+    let mut m = args_builder();
+    for e in c {
+        match &e.args {
+            Some(args) => {
+                for (k, v) in args.iter() {
+                    m.keys().append_value(k);
+                    m.values().append_value(v);
+                }
+                m.append(true)
+                    .expect("keys and values are appended in pairs");
+            }
+            None => m
+                .append(false)
+                .expect("keys and values are appended in pairs"),
+        }
+    }
+    Arc::new(m.finish())
 }
 
 fn errors_batch(e: &[ErrorEvent], hashes: Vec<String>) -> Result<RecordBatch> {

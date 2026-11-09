@@ -34,6 +34,8 @@ pub struct LoopRowsStage {
     computed: Vec<String>,
     streams: Vec<StreamArg>,
     key_base: Key,
+    /// `fg.calls.args`, set when the stage starts.
+    call_args: Arc<fg_system::CallArgs>,
 }
 
 /// Live stream parameters of a node inside a loop: each table read through a live log, the
@@ -213,6 +215,7 @@ impl LoopRowsStage {
                 .unwrap_or_default(),
             streams: stream_args(node),
             key_base: *key_base,
+            call_args: Arc::default(),
             node: node.clone(),
         })
     }
@@ -222,13 +225,16 @@ impl LoopRowsStage {
     }
 
     pub async fn run(
-        self,
+        mut self,
         ctx: Arc<Ctx>,
         mut input: Receiver,
         logs: HashMap<String, (Arc<LiveLog>, Kept)>,
         out: Option<Sender>,
     ) -> Result<()> {
         let values = resolve_values(&ctx, &self.node).await?;
+        if let NodeKind::Call { args, .. } = &self.node.kind {
+            self.call_args = super::args_text(&ctx, args).await?;
+        }
         let this = Arc::new(self);
         let mut calls: JoinSet<Result<()>> = JoinSet::new();
         let mut started = HashSet::new();
@@ -388,6 +394,7 @@ impl LoopRowsStage {
             cursor: None,
             gpu_seconds: 0.0,
             times: None,
+            args: Some(self.call_args.clone()),
         });
         ctx.control.record_call(record(status)).await
     }

@@ -419,6 +419,10 @@ impl ActorStage {
             },
             types,
         };
+        let call_args = match &self.node.kind {
+            NodeKind::Call { args, .. } => super::args_text(ctx, args).await?,
+            _ => Arc::default(),
+        };
         let mut session = Session {
             stage: self,
             ctx,
@@ -427,6 +431,7 @@ impl ActorStage {
             attempt: 1,
             group: None,
             driver: None,
+            call_args,
         };
         session.record(&log, CallStatus::Running).await?;
         let flusher = tokio::spawn(flush_behind(
@@ -563,6 +568,8 @@ struct Session<'a> {
     attempt: u32,
     group: Option<Group>,
     driver: Option<Driver>,
+    /// `fg.calls.args` of the actor's call site.
+    call_args: Arc<fg_system::CallArgs>,
 }
 
 impl Session<'_> {
@@ -616,6 +623,7 @@ impl Session<'_> {
             cursor: Some(cursor),
             gpu_seconds: 0.0,
             times: None,
+            args: Some(self.call_args.clone()),
         });
     }
 

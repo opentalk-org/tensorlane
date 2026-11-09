@@ -260,7 +260,7 @@ impl<'a> Builder<'a> {
 
     fn arg(&self, a: &ArgSpec) -> String {
         match &a.value {
-            ArgValue::Const { repr, .. } => format!("{}={repr}", a.param),
+            ArgValue::Const { text, .. } => format!("{}={text}", a.param),
             ArgValue::Column { column, fields, .. } => std::iter::once(self.column(column))
                 .chain(fields.iter().cloned())
                 .collect::<Vec<_>>()

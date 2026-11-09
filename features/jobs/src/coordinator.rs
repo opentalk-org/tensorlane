@@ -494,8 +494,8 @@ impl Coordinator {
                 .iter()
                 .flat_map(|args| {
                     args.iter().filter_map(|a| match &a.value {
-                        fg_protocol::ArgValue::Const { repr, .. } => {
-                            Some(format!("{}={repr}", a.param))
+                        fg_protocol::ArgValue::Const { text, .. } => {
+                            Some(format!("{}={text}", a.param))
                         }
                         fg_protocol::ArgValue::Secret { name } => {
                             Some(format!("{}=secret('{name}')", a.param))

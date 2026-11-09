@@ -18,7 +18,7 @@ use arrow::array::{ArrayRef, RecordBatch};
 use arrow::datatypes::{Field, Schema};
 use fg_core::{Error, Key, Result};
 use fg_protocol::{ArgSpec, ArgValue};
-use fg_system::{ErrorEvent, LogEvent};
+use fg_system::{CallArgs, ErrorEvent, LogEvent};
 
 use crate::runtime::Ctx;
 use crate::util::{extract, row_struct};
@@ -167,6 +167,39 @@ where
     Ok((attempts, failures))
 }
 
+/// `fg.calls.args` of a call site: plain values as their text, columns and tables by name,
+/// a `Value` by the id of the call that returned it, a secret by its name only.
+pub(crate) async fn args_text(ctx: &Ctx, args: &[ArgSpec]) -> Result<Arc<CallArgs>> {
+    let mut out = Vec::with_capacity(args.len());
+    for a in args {
+        let named = |parts: Vec<&String>| {
+            parts
+                .into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(".")
+        };
+        let text = match &a.value {
+            ArgValue::Const { text, .. } => text.clone(),
+            ArgValue::Column {
+                table,
+                column,
+                fields,
+            } => named([table, column].into_iter().chain(fields).collect()),
+            ArgValue::Rows { table } => table.clone(),
+            ArgValue::Stream {
+                table,
+                column,
+                fields,
+            } => named(std::iter::once(table).chain(column).chain(fields).collect()),
+            ArgValue::Value { node } => ctx.value_call(node).await?.0,
+            ArgValue::Secret { name } => format!("secret('{name}')"),
+        };
+        out.push((a.param.clone(), text));
+    }
+    Ok(Arc::new(out))
+}
+
 pub(crate) fn report_errors(
     ctx: &Ctx,
     op: &str,
@@ -291,7 +324,7 @@ impl Hits {
         }
     }
 
-    pub(crate) fn record(&self, ctx: &Ctx, op: &str, op_key: Key) {
+    pub(crate) fn record(&self, ctx: &Ctx, op: &str, op_key: Key, args: Option<Arc<CallArgs>>) {
         let Some(s) = self.0.lock().unwrap().take() else {
             return;
         };
@@ -316,6 +349,7 @@ impl Hits {
             cursor: None,
             gpu_seconds: 0.0,
             times: None,
+            args,
         });
     }
 }

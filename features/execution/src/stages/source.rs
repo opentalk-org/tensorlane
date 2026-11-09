@@ -29,6 +29,8 @@ pub struct SourceStage {
     key_base: Key,
     call_key: Key,
     table: String,
+    /// `fg.calls.args`, set when the stage starts.
+    call_args: Arc<fg_system::CallArgs>,
 }
 
 /// The call key of a source call: the record holding its `.result`.
@@ -55,6 +57,7 @@ impl SourceStage {
             key_base: *key_base,
             call_key,
             table: table.to_string(),
+            call_args: Arc::default(),
         })
     }
 
@@ -65,7 +68,13 @@ impl SourceStage {
                 if !values.is_empty() {
                     self.call_key = result_call_key(&key);
                 }
-                self.run_calls(&ctx, out).await
+                match super::args_text(&ctx, &self.args).await {
+                    Ok(args) => {
+                        self.call_args = args;
+                        self.run_calls(&ctx, out).await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(Error::Planning(format!(
                 "op {}: Value argument: {e}",
@@ -84,7 +93,12 @@ impl SourceStage {
         {
             let hit = super::Hits::default();
             hit.add(0, prev.rows_out, 1, Some(self.call_key));
-            hit.record(ctx, &self.op.name, self.op.op_key);
+            hit.record(
+                ctx,
+                &self.op.name,
+                self.op.op_key,
+                Some(self.call_args.clone()),
+            );
             return self.replay(ctx, &prev.id, out).await;
         }
         let mut attempt = 0;
@@ -288,6 +302,7 @@ impl SourceStage {
             cursor: None,
             gpu_seconds: 0.0,
             times: None,
+            args: Some(self.call_args.clone()),
         });
         ctx.control
             .record_call(record(status, produced, result_blob))

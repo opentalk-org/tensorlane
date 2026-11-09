@@ -51,5 +51,9 @@ print(job.status, p.get(run.result))
   runs.
 - `p.get(run.result)` is the generator's return value.
 - A changed config or code reruns training only; the data's processing stays cached.
+- Runs compare by their arguments: `fg.calls.args` maps each parameter to its value as
+  text, so `SELECT args['lr'] AS lr, count(*) FROM fg.calls WHERE op = '<op>' GROUP BY 1`
+  lists the learning rates tried, and `JOIN fg.calls t ON e.args['model'] = t.id` takes an
+  eval call to the training call whose `Value` it read.
 - `fg.jobs` records what ran: `git_commit`, `bundle` (the exact source) and `inputs`
   (the version of each table read).

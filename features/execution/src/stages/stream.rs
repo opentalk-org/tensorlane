@@ -332,6 +332,8 @@ pub struct StreamStage {
     sums: Arc<tokio::sync::Mutex<SumsByVersion>>,
     /// Calls (`by=` buckets) that hit or whose rows did not change.
     hits: Arc<super::Hits>,
+    /// `fg.calls.args`, set when the stage starts.
+    call_args: Arc<fg_system::CallArgs>,
 }
 
 /// Per bucket: how many rows it has, and a hash over their digests in table order.
@@ -375,6 +377,7 @@ impl StreamStage {
             slots: Arc::new(tokio::sync::Semaphore::new(SETUP_SLOTS)),
             sums: Default::default(),
             hits: Default::default(),
+            call_args: Arc::default(),
         })
     }
 
@@ -404,12 +407,15 @@ impl StreamStage {
     }
 
     pub async fn run(
-        self,
+        mut self,
         ctx: Arc<Ctx>,
         logs: HashMap<String, (Arc<LiveLog>, Kept)>,
         out: Option<Sender>,
     ) -> Result<()> {
         let values = resolve_values(&ctx, &self.node).await?;
+        if let NodeKind::Call { args, .. } = &self.node.kind {
+            self.call_args = super::args_text(&ctx, args).await?;
+        }
         let this = Arc::new(self);
         let first = match this.plan.by {
             None => {
@@ -423,6 +429,7 @@ impl StreamStage {
             &ctx,
             &this.op.name,
             group_op_key(this.op.op_key, this.plan.ranks),
+            Some(this.call_args.clone()),
         );
         if let Some(t) = &this.table {
             if ctx.has_sink(t) {
@@ -1280,6 +1287,7 @@ impl StreamStage {
                         cursor: Some(cursor_json),
                         gpu_seconds: 0.0,
                         times: None,
+                        args: Some(self.call_args.clone()),
                     });
                     ctx.control.progress(
                         &ctx.job_id,
@@ -1345,6 +1353,7 @@ impl StreamStage {
                         cursor: None,
                         gpu_seconds: 0.0,
                         times: None,
+                        args: Some(self.call_args.clone()),
                     });
                     if error.out_of_memory && row.is_none() {
                         if oom_at.as_ref() == Some(&positions) {

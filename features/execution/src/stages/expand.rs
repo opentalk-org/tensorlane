@@ -63,6 +63,8 @@ pub struct ExpandStage {
     partitions: u32,
     /// Parents whose children came from the cache.
     hits: super::Hits,
+    /// `fg.calls.args`, set when the stage starts.
+    call_args: Arc<fg_system::CallArgs>,
 }
 
 impl ExpandStage {
@@ -95,6 +97,7 @@ impl ExpandStage {
             had_rows: false,
             partitions: 1,
             hits: Default::default(),
+            call_args: Arc::default(),
         })
     }
 
@@ -109,6 +112,7 @@ impl ExpandStage {
             .map_err(|e| Error::Planning(format!("op {}: Value argument: {e}", self.op.name)))?;
         self.values = values;
         self.key_base = key;
+        self.call_args = super::args_text(&ctx, &self.args).await?;
         self.partitions = match ctx.plan.partition {
             Some(r) => r.count,
             None => ctx.sql.catalog().partitions(None).await?,
@@ -161,7 +165,12 @@ impl ExpandStage {
         ctx.sink(&format!("cache:{}", self.op.name))
             .finish()
             .await?;
-        self.hits.record(&ctx, &self.op.name, self.op.op_key);
+        self.hits.record(
+            &ctx,
+            &self.op.name,
+            self.op.op_key,
+            Some(self.call_args.clone()),
+        );
         super::yields::ensure_declared(&ctx, &self.table, &self.op).await
     }
 
@@ -427,6 +436,7 @@ impl ExpandStage {
                 cursor: None,
                 gpu_seconds: 0.0,
                 times: None,
+                args: Some(self.call_args.clone()),
             });
         }
         let mut order = Vec::new();

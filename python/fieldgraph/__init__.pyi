@@ -355,7 +355,8 @@ class PermissionDenied(Exception):
 #              status, rows_in, rows_out, rows_cached, cursor, gpu_seconds,
 #              wait_s, blob_s, worker_s, transfer_s, bytes_in, bytes_out (a per-row batch:
 #              seconds waiting for a worker, fetching blobs, in the worker, in transfer;
-#              Arrow bytes in and out; NULL for other calls)
+#              Arrow bytes in and out; NULL for other calls),
+#              args (map<utf8, utf8> of the call site's arguments: args['lr'])
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
 #              followed), init, args, defined_in_job, doc (from the docstring), current
 #              (the latest version of its name, and it still writes what it wrote)

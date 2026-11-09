@@ -1317,3 +1317,46 @@ def test_calls_and_edges_say_where_a_job_spent_its_time(p):
     }
     assert waited["slow_len"]["saturated_s"] > waited["slow_len"]["starved_s"], "its own worker limits it"
     assert waited["split"]["blocked_s"] >= 0 and waited["split"]["saturated_s"] == 0
+
+
+def fit(rows: Iterable[dict], lr: float, optimizer: str, config: dict) -> Iterator[dict]:
+    for r in rows:
+        yield {"id": str(r["x"]), "loss": r["x"] * lr}
+    return {"lr": lr}
+
+
+def score(x: int, model: dict) -> float:
+    return x * model["lr"]
+
+
+def test_fg_calls_args_hold_each_calls_arguments(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(1, 4)])
+    u = p.table("u", [{"id": "a", "x": 1}])
+    runs = []
+    for lr in (0.1, 0.01):
+        run = fg.op(fit, name="fit")(t, lr=lr, optimizer="adam", config={"layers": 2, "lr": lr})
+        runs.append(p.table(f"metrics_{lr}".replace(".", "_"), run))
+        u[f"s_{lr}".replace(".", "_")] = fg.op(score)(u.x, model=run.result)
+    j = p.run(*runs, u).wait()
+    assert j.status == "succeeded", j._error
+    best = rows(
+        p,
+        "SELECT c.args['lr'] AS lr, min(m.loss) AS best FROM metrics_0_1 m JOIN fg.calls c ON m._call = c.id "
+        "GROUP BY c.args['lr']",
+    )
+    assert best == [{"lr": "0.1", "best": 0.1}]
+    fits = rows(
+        p,
+        "SELECT id, args['lr'] AS lr, args['optimizer'] AS opt, args['config'] AS config, args['rows'] AS rows "
+        "FROM fg.calls WHERE op = 'fit' ORDER BY args['lr']",
+    )
+    assert [(f["lr"], f["opt"], f["config"], f["rows"]) for f in fits] == [
+        ("0.01", "adam", "{'layers': 2, 'lr': 0.01}", "t"),
+        ("0.1", "adam", "{'layers': 2, 'lr': 0.1}", "t"),
+    ]
+    scored = rows(
+        p,
+        "SELECT s.args['x'] AS x, f.args['lr'] AS lr FROM fg.calls s JOIN fg.calls f ON s.args['model'] = f.id "
+        "WHERE s.op = 'score' ORDER BY lr",
+    )
+    assert scored == [{"x": "u.x", "lr": "0.01"}, {"x": "u.x", "lr": "0.1"}]

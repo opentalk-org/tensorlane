@@ -217,7 +217,9 @@ pub struct ArgSpec {
 #[serde(tag = "arg", rename_all = "snake_case")]
 pub enum ArgValue {
     /// A plain value, hashed by value on the client; the worker holds the value itself.
-    Const { hash: Key, repr: String },
+    /// `text`: a string as itself, any other value as its Python repr; past 200 characters
+    /// cut, ending with the start of `hash` so that two long values never read the same.
+    Const { hash: Key, text: String },
     /// Per-row values of a column (named, or the hidden name of an unnamed computed column),
     /// with struct field access.
     Column {
