@@ -829,6 +829,8 @@ impl NodeHost {
                     credentials,
                     chunked,
                 } => {
+                    // Registered in frame order, so a `Cancel` sent after the lease finds it.
+                    let registered = node.register(&project, &plan, placement, generation);
                     let me = node.clone();
                     tokio::spawn(async move {
                         let (p, job) = (project.clone(), plan.job_id.clone());
@@ -838,11 +840,13 @@ impl NodeHost {
                             credentials,
                             catalog,
                             home,
-                            placement,
-                            generation,
                             chunked,
                         };
-                        if let Err(e) = me.clone().lease(lease, *plan).await {
+                        let leased = match registered {
+                            Ok(r) => me.clone().lease(lease, r, *plan).await,
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = leased {
                             // A job this node cannot take (its workers' env does not build,
                             // its policy rejects a step) fails instead of waiting.
                             tracing::error!("lease of {job} failed: {e}");
@@ -994,31 +998,27 @@ impl NodeHost {
         Ok(())
     }
 
-    async fn lease(self: Arc<Self>, lease: Leased, plan: JobPlan) -> Result<()> {
-        let Leased {
-            project,
-            store,
-            credentials,
-            catalog,
-            home,
-            placement,
-            generation,
-            chunked,
-        } = lease;
-        let store = (store, credentials);
-        let job_id = plan.job_id.clone();
-        let running = self.jobs.lock().unwrap().get(&job_id).cloned();
-        if let Some(j) = running {
+    /// Take a leased job into `jobs`: a new one, or one this node runs already (a re-lease
+    /// moves its generation and placement).
+    fn register(
+        &self,
+        project: &str,
+        plan: &JobPlan,
+        placement: Vec<Placement>,
+        generation: u64,
+    ) -> Result<Registered> {
+        let job_id = &plan.job_id;
+        let mut jobs = self.jobs.lock().unwrap();
+        if let Some(j) = jobs.get(job_id) {
             j.generation.store(generation, Ordering::SeqCst);
-            *j.placement.lock().unwrap() = placement.clone();
-            let pn = self.project(&project, store, &catalog).await?;
-            return self.start_share(&j, &pn).await;
+            *j.placement.lock().unwrap() = placement;
+            return Ok(Registered::Running(j.clone()));
         }
-        let specs = worker_specs(&plan);
+        let specs = worker_specs(plan);
         if let Some(policy) = &self.opts.policy {
             for p in placement.iter().filter(|p| p.node == self.id) {
                 if let Some(spec) = specs.iter().find(|s| s.name == p.worker)
-                    && let Some(why) = policy_rejects(&Some(policy.clone()), spec, &plan)
+                    && let Some(why) = policy_rejects(&Some(policy.clone()), spec, plan)
                 {
                     return Err(Error::PermissionDenied(format!(
                         "host policy rejects worker {:?} of {job_id}: {why}",
@@ -1027,6 +1027,49 @@ impl NodeHost {
                 }
             }
         }
+        let job = Arc::new(JobState {
+            project: project.to_string(),
+            plan: plan.clone(),
+            generation: AtomicU64::new(generation),
+            placement: Mutex::new(placement),
+            specs,
+            cancelled: AtomicBool::new(false),
+            inbox: plan
+                .split
+                .as_ref()
+                .filter(|s| s.home == self.id)
+                .map(|_| Arc::new(Inbox::new(&self.memory))),
+            code: Mutex::default(),
+        });
+        jobs.insert(job_id.clone(), job.clone());
+        drop(jobs);
+        self.job_added.notify_waiters();
+        Ok(Registered::New(job))
+    }
+
+    async fn lease(
+        self: Arc<Self>,
+        lease: Leased,
+        registered: Registered,
+        plan: JobPlan,
+    ) -> Result<()> {
+        let Leased {
+            project,
+            store,
+            credentials,
+            catalog,
+            home,
+            chunked,
+        } = lease;
+        let store = (store, credentials);
+        let job_id = plan.job_id.clone();
+        let job = match registered {
+            Registered::Running(j) => {
+                let pn = self.project(&project, store, &catalog).await?;
+                return self.start_share(&j, &pn).await;
+            }
+            Registered::New(j) => j,
+        };
         let pn = self.project(&project, store, &catalog).await?;
         // Where the coordinator placed the plan's datasets as it planned the job.
         pn.tables.load_placement(&pn.catalog).await?;
@@ -1037,25 +1080,6 @@ impl NodeHost {
                 pn.tables.record_edit(t, v, vec![], vec![]);
             }
         }
-        let job = Arc::new(JobState {
-            project: project.clone(),
-            plan: plan.clone(),
-            generation: AtomicU64::new(generation),
-            placement: Mutex::new(placement.clone()),
-            specs: specs.clone(),
-            cancelled: AtomicBool::new(false),
-            inbox: plan
-                .split
-                .as_ref()
-                .filter(|s| s.home == self.id)
-                .map(|_| Arc::new(Inbox::new(&self.memory))),
-            code: Mutex::default(),
-        });
-        self.jobs
-            .lock()
-            .unwrap()
-            .insert(job_id.clone(), job.clone());
-        self.job_added.notify_waiters();
 
         self.start_share(&job, &pn).await?;
 
@@ -3050,14 +3074,19 @@ pub(crate) fn kill(pid: u32) {
 }
 
 /// A job's lease as the coordinator sent it.
+/// A leased job as `NodeHost::register` took it.
+enum Registered {
+    New(Arc<JobState>),
+    /// A re-lease of a job this node runs: its workers start again where they are missing.
+    Running(Arc<JobState>),
+}
+
 struct Leased {
     project: String,
     store: String,
     credentials: Option<StoreOptions>,
     catalog: String,
     home: String,
-    placement: Vec<Placement>,
-    generation: u64,
     chunked: bool,
 }
 
