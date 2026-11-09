@@ -100,7 +100,7 @@ fn main() {
             tables.append_rows(&view, batches).await.unwrap();
             let m = tables.latest(&view).await.unwrap().unwrap();
             let mut runs = RunBuilder::new(base.clone());
-            let mut scan = tables.scan_addressed(&base, 8192).await.unwrap();
+            let mut scan = tables.scan_addressed(&base, None, 8192).await.unwrap();
             while let Some(b) = scan.try_next().await.unwrap() {
                 let a = b.column_by_name(ROWADDR_COLUMN).unwrap();
                 let a = a.as_primitive::<arrow::datatypes::UInt64Type>();

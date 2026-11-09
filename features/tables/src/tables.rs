@@ -3122,7 +3122,7 @@ mod replace_tests {
         // One fragment per source and commit: the first commit's two, then the second's.
         assert_eq!(ds.fragments().len(), 4);
         let read: Vec<RecordBatch> = t
-            .scan_addressed(&ds, 100)
+            .scan_addressed(&ds, None, 100)
             .await
             .unwrap()
             .try_collect()
