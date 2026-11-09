@@ -6,6 +6,6 @@
 mod cursor;
 mod live;
 
-pub use cursor::{CallCursor, PassRead, Position, StreamRead, YieldPoint, resume_point};
+pub use cursor::{CallCursor, PassRead, Position, ReadOrder, StreamRead, YieldPoint, resume_point};
 
 pub use live::LiveLog;

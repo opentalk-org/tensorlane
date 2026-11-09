@@ -17,6 +17,24 @@ sections 3.3 and 8). The reading contract itself is in design section 8.
 - An edit of an editable table's row (`t.update`) writes its columns the same way. A
   `t.delete` marks the row deleted in its fragment.
 
+**Table order.** Lance keeps a manifest's fragments in id order. Readers of a committed
+version get table order (`_pos`) from the fragments sorted by their first live row's `_pos`
+(`order.rs`):
+- Every write stores its rows sorted by `_pos`. A source's rows of one commit are a
+  fragment of their own (`Tables::sync_rows`), so a source that grows after a later one
+  adds a fragment that sorts between theirs.
+- The first `_pos` of a fragment is read once per process (one row of `_pos`, a
+  `list<int64>` with no zone map) and kept while the fragment's files and deletions stay
+  the same. A version whose id order is table order is scanned as Lance orders it.
+- The unfiltered scans of `Tables` (`scan`, `scan_stream`, `scan_addressed`) read in table
+  order: the table stage, its partition leases, its rereads. Filtered scans keep Lance's
+  order, since they read through the indexes. SQL orders only by `ORDER BY`; the streaming
+  readers sort by `_pos`.
+- Fragments whose `_pos` ranges overlap read out of table order: rows an upsert replaces
+  (deleted, then appended with their `_pos`) and every commit of a `by=` output, which
+  spans its buckets. A split job's merge fails on them
+  ([partitions.md](partitions.md)); see design section 10.
+
 **Upserts by `_id`.** A commit sink writes rows idempotently by `_id`:
 - Rows whose `_id` the table lacks are appended. Rows it holds are deleted and appended
   again, keeping their `_pos`.
@@ -32,17 +50,16 @@ and every commit reads and writes a manifest listing them all. The process that 
 table's rows compacts the table in the background after every 64 such commits, one
 compaction per table at a time: the coordinator for commit logs and edits, the node runtime
 for a job in test mode.
-- Small fragments are rewritten into fragments of up to 65 536 rows, in their order, and the
-  indexes follow the rows. Fragments the `_id` index covers and fragments it does not are
-  compacted apart.
-- Lance gives rewritten fragments new ids above every other and keeps fragments in id
-  order, so a compaction rewrites every fragment after the first one it rewrites: a
-  fragment it would leave alone (full, or a lone one the `_id` index does not cover) is
-  rewritten as it is. A compaction then never moves a row ahead of another.
+- Lance plans which fragments to rewrite: small ones into fragments of up to 65 536 rows,
+  and the indexes follow the rows. Fragments the `_id` index covers and fragments it does
+  not are compacted apart.
+- Each planned rewrite is cut where its fragments stop following each other in table
+  order, so a rewritten fragment holds a run of rows in table order and sorts where they
+  were. A run of one fragment is rewritten only to drop its deleted rows. Lance gives the
+  new fragment an id above every other; table order does not depend on it.
 - The files are rewritten while commits go on. The compaction commits between this
-  process's commits, under the table's write lock, after rewriting there the fragments
-  committed since it planned. When a commit since then rewrote one of its fragments or an
-  index (another process's index fold), it plans again, up to 3 times.
+  process's commits, under the table's write lock. When a commit since then rewrote one of
+  its fragments or an index (another process's index fold), it plans again, up to 3 times.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
   holds its row, so the cell finds its row by `_id`.

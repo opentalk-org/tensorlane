@@ -14,7 +14,7 @@ import time
 import pytest
 
 import fieldgraph as fg
-from conftest import Cluster, progress, rows, wait_for
+from conftest import Cluster, fg_cli, progress, rows, wait_for
 from fieldgraph import _native
 
 
@@ -477,6 +477,72 @@ def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, mo
         assert got == sorted([2 * i for i in range(600)] + [-2 * i for i in range(600)])
         assert sorted(r["v"] for r in rows(p, "SELECT v FROM pos")) == [2 * i for i in range(600)]
         assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(600)]
+    finally:
+        c.close()
+
+
+def split_consumer(c, p, m, t, counter):
+    """Run `consume` over `t` with `double` split across nodes; the `x`s it read, in order."""
+    double, consume = fg.op(m.double), fg.op(m.consume)
+    t["d"] = double(t.x)
+    out = p.table("out", consume(t))
+    p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+    p.worker("trainer", ops=[consume], hosts="trainer")
+    job = p.run(t.d, out).wait(180)
+    assert job.status == "succeeded", job._error
+    leases = catalog(
+        c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+    )
+    assert len(leases) == 3, leases
+    return [e["x"] for e in counter() if e["op"] == "consume"]
+
+
+def test_a_split_job_reads_a_source_that_grew_after_a_later_one_in_table_order(
+    tmp_path, monkeypatch, module, counter
+):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        a = p.table("a_in", [{"id": f"a{i}", "x": i} for i in range(60)])
+        b = p.table("b_in", [{"id": f"b{i}", "x": 1000 + i} for i in range(60)])
+        t = p.table("nums")
+        t.sources["a"] = a
+        t.sources["b"] = b
+        assert p.run(t).wait(180).status == "succeeded"
+        a.append([{"id": f"a{i}", "x": i} for i in range(60, 80)])
+        assert p.run(t).wait(180).status == "succeeded"
+        assert split_consumer(c, p, m, t, counter) == [*range(80), *range(1000, 1060)]
+    finally:
+        c.close()
+
+
+def test_a_split_job_reads_in_table_order_after_a_compaction_out_of_id_order(
+    tmp_path, monkeypatch, module, counter
+):
+    import lance
+
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        # Eight fragments have the `_id` index and the ninth not yet: the purge rewrites the
+        # eight into a fragment whose id follows the ninth's.
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(10)])
+        for k in range(1, 9):
+            t.append([{"id": f"r{i}", "x": i} for i in range(10 * k, 10 * k + 10)])
+        t.delete("r3")
+        fg_cli(p, "gc", FG_RETENTION="0")
+        ds = lance.dataset(f"{p._runtime.store_uri}/tables/nums.lance")
+        firsts = [f.to_table(columns=["_pos"]).column("_pos")[0].as_py() for f in ds.get_fragments()]
+        assert firsts != sorted(firsts), "the compaction put the fragments out of id order"
+        assert split_consumer(c, p, m, t, counter) == [x for x in range(90) if x != 3]
     finally:
         c.close()
 

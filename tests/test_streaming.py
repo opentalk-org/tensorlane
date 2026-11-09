@@ -3,6 +3,7 @@ continue / rewind / new call."""
 
 import dataclasses
 import json
+import time
 from collections.abc import Generator, Iterable, Iterator
 
 import pytest
@@ -547,6 +548,66 @@ def test_continue_reads_only_new_rows(p, tmp_path):
     assert job.status == "succeeded", job._error
     assert reads(log) == list(range(100, 120))
     assert len(rows(p, "SELECT _id FROM unique")) == 60
+
+
+@dataclasses.dataclass
+class Read:
+    n: int
+
+
+def mark(rows: Iterator[dict], tag: str, read: Read = None) -> Iterator:
+    for r in rows:
+        time.sleep(0.002)
+        yield {"id": f"{tag}{r['x']}", "x": r["x"]}
+        yield Read(r["x"])
+
+
+def ids_read(rows: Iterator[dict], seen: Seen = None) -> Iterator:
+    ids = list(seen.keys) if seen else []
+    for r in rows:
+        ids.append(r["id"])
+        if len(ids) % 7 == 0:
+            yield Seen(list(ids))
+    yield {"id": "all", "ids": ",".join(ids)}
+
+
+def test_a_stream_over_sources_produced_in_its_job_continues_over_every_row_once(p):
+    # The first run reads the two sources' rows as they arrive, interleaved; the next one
+    # cannot continue at an offset into that order, so it reads the table again.
+    a = p.table("a_in", [{"id": str(i), "x": i} for i in range(40)])
+    b = p.table("b_in", [{"id": str(i), "x": i} for i in range(40)])
+    mark_a = fg.op(mark, name="mark_a", resume="read")(a, tag="a")
+    mark_b = fg.op(mark, name="mark_b", resume="read")(b, tag="b")
+    s = p.table("samples")
+    s.sources["a"] = p.table("a_rows", mark_a.of(dict))
+    s.sources["b"] = p.table("b_rows", mark_b.of(dict))
+    run = fg.op(ids_read, name="ids_read", resume="seen")(s)
+    out = p.table("out", run.of(dict))
+    for n in (40, 45):
+        if n > 40:
+            b.append([{"id": str(i), "x": i} for i in range(40, n)])
+        job = p.run(mark_a, mark_b, s, run, out).wait()
+        assert job.status == "succeeded", job._error
+        ids = rows(p, "SELECT ids FROM out WHERE _id = 'all'")[0]["ids"].split(",")
+        assert sorted(ids) == sorted([f"a{i}" for i in range(40)] + [f"b{i}" for i in range(n)])
+
+
+def count(rows: Iterator[dict]) -> Iterator[dict]:
+    yield {"id": "n", "n": sum(1 for _ in rows)}
+
+
+def test_readers_of_a_call_that_continues_get_the_yields_it_keeps(p):
+    t = p.table("t_in", [{"id": str(i), "x": i} for i in range(40)])
+    marked = fg.op(mark, name="mark", resume="read")(t, tag="r")
+    kept = p.table("kept", marked.of(dict))
+    n = fg.op(count, name="count")(kept)
+    out = p.table("out", n.of(dict))
+    for total in (40, 45):
+        if total > 40:
+            t.append([{"id": str(i), "x": i} for i in range(40, total)])
+        job = p.run(marked, kept, n, out).wait()
+        assert job.status == "succeeded", job._error
+        assert rows(p, "SELECT n FROM out") == [{"n": total}]
 
 
 def test_buckets_that_read_past_their_last_yield_keep_their_output(p, tmp_path):

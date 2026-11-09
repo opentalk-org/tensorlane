@@ -1,6 +1,7 @@
-//! The live log of a table produced in this job: the rows its producer emits, in table
-//! order, readable from any offset by any number of readers (each pass of each call). Its
-//! batches draw on the node's memory budget (`fg_core::Budget`), up to `STORED_WINDOW`
+//! The live log of a table produced in this job: the rows its producers emit, as they
+//! arrive (table order from one producer; a `UNION ALL` of live inputs interleaves them, and
+//! `LiveLog::order` says so), readable from any offset by any number of readers (each pass
+//! of each call). Its batches draw on the node's memory budget (`fg_core::Budget`), up to `STORED_WINDOW`
 //! bytes: past that the oldest batches spill to a local file and the newest stays in memory
 //! (a live pass reads it next), so a slow reader never holds the producer back and memory
 //! stays bounded.
@@ -19,6 +20,8 @@ use arrow::array::{Array, AsArray, RecordBatch, UInt32Array};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use fg_core::{Budget, Error, Holder, Result, STORED_WINDOW};
+
+use crate::cursor::ReadOrder;
 use tokio::sync::{Notify, watch};
 
 enum Place {
@@ -47,6 +50,9 @@ struct State {
     /// Every rewrite: its epoch, the first offset it changed and the rows it touched
     /// (deleted, or written back by an update).
     edits: Vec<Edit>,
+    /// Whether every row so far came after the rows before it in `_pos`, and the last one.
+    order: ReadOrder,
+    last_pos: Vec<i64>,
 }
 
 struct Edit {
@@ -84,6 +90,8 @@ impl LiveLog {
                 closed: false,
                 deleted: HashSet::new(),
                 edits: Vec::new(),
+                order: ReadOrder::Table,
+                last_pos: Vec::new(),
             }),
             grew: Notify::new(),
             epoch: watch::Sender::new(0),
@@ -209,6 +217,7 @@ impl LiveLog {
         st: &mut State,
         mut f: impl FnMut(RecordBatch, u64) -> Result<Vec<RecordBatch>>,
     ) -> Result<()> {
+        let order = st.order;
         let mut old = std::mem::replace(
             st,
             State {
@@ -222,6 +231,8 @@ impl LiveLog {
                 closed: false,
                 deleted: HashSet::new(),
                 edits: Vec::new(),
+                order,
+                last_pos: Vec::new(),
             },
         );
         st.closed = old.closed;
@@ -288,6 +299,27 @@ impl LiveLog {
     }
 
     fn append(&self, st: &mut State, batch: RecordBatch) -> Result<()> {
+        if st.order == ReadOrder::Table
+            && let Some(c) = batch.column_by_name("_pos")
+        {
+            let l = c.as_list::<i32>();
+            let values = l
+                .values()
+                .as_primitive::<arrow::datatypes::Int64Type>()
+                .values();
+            let offsets = l.value_offsets();
+            let at = |i: usize| &values[offsets[i] as usize..offsets[i + 1] as usize];
+            let mut last = std::mem::take(&mut st.last_pos);
+            for i in 0..l.len() {
+                if at(i) < &last[..] {
+                    st.order = ReadOrder::Arrival;
+                    break;
+                }
+                last.clear();
+                last.extend_from_slice(at(i));
+            }
+            st.last_pos = last;
+        }
         let rows = batch.num_rows() as u64;
         let bytes = batch.get_array_memory_size();
         let start = st.rows;
@@ -326,6 +358,12 @@ impl LiveLog {
     pub fn close(&self) {
         self.state.lock().unwrap().closed = true;
         self.grew.notify_waiters();
+    }
+
+    /// The order of the rows pushed so far: `Arrival` once a row came before one pushed
+    /// earlier (rows of several producers, or of a scan out of table order).
+    pub fn order(&self) -> ReadOrder {
+        self.state.lock().unwrap().order
     }
 
     pub fn rows(&self) -> u64 {
@@ -466,6 +504,26 @@ mod tests {
             .unwrap()
             .values()
             .to_vec()
+    }
+
+    fn at(pos: &[[i64; 2]]) -> RecordBatch {
+        let l = arrow::array::ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(
+            pos.iter()
+                .map(|p| Some(p.iter().copied().map(Some).collect::<Vec<_>>())),
+        );
+        RecordBatch::try_from_iter([("_pos", Arc::new(l) as ArrayRef)]).unwrap()
+    }
+
+    #[test]
+    fn a_row_before_one_pushed_earlier_makes_the_log_arrival_order() {
+        let log = LiveLog::new(&Budget::new(1 << 20));
+        log.push(at(&[[1, 0], [1, 1]])).unwrap();
+        log.push(at(&[[2, 0]])).unwrap();
+        assert_eq!(log.order(), ReadOrder::Table);
+        log.push(at(&[[1, 2]])).unwrap();
+        assert_eq!(log.order(), ReadOrder::Arrival);
+        log.push(at(&[[3, 0]])).unwrap();
+        assert_eq!(log.order(), ReadOrder::Arrival);
     }
 
     #[tokio::test]

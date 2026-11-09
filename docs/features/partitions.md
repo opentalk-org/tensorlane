@@ -184,8 +184,11 @@ side).
   later pushes are dropped. The merge drops a row at or before the last position it passed
   on from that row's range, so a lease run again from the start of its range (a lost node,
   a hand-off) adds no row twice and misses none.
-- A lease's rows that come out of table order (`_pos`) fail the job: the merge could pass
-  them on only out of order, or not at all.
+- A lease scans the job's version of the table in table order: its fragments sorted by
+  their first `_pos` ([tables.md](tables.md), "Table order"), whatever their ids after a
+  compaction or a source that grew. A lease's rows that still come out of table order
+  (`_pos`), from fragments whose ranges overlap (rows an upsert replaced, `by=` outputs),
+  fail the job: the merge could pass them on only out of order, or not at all.
 - The job ends when every lease is done and the home node's steps finished. A failed lease
   cancels the home node's steps; a failed or cancelled home node cancels the leases. A lost
   home node fails the job (not re-leased).

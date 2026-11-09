@@ -321,7 +321,8 @@ depends on timing, batching or placement:
   and readers see one ordered Lance dataset (section 8).
 - In a job that produces a source, its rows stream on as they commit, like a `UNION ALL` of
   live inputs: readers get them in arrival order, and the table's order holds once
-  committed.
+  committed. A streaming call that read them in arrival order starts over in the next run
+  instead of continuing (3.5): its read positions name rows of that order only.
 - `del t.sources["s"]` deletes the source and its rows at once. An unknown name is an
   error, and so is a source that a queued or running job writes (the error names the job).
 - A table with sources can be a source of another table: `_id` nests (`"outer:inner:id"`).
@@ -497,6 +498,7 @@ One rule decides what a listed streaming call does:
 | Same call key, finished before | Hit: nothing runs (for an unstored call, only through its `t.of(T)` tables, section 3.4) |
 | Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
+| As above, but it read rows in arrival order (live inputs interleaved, section 3.3) | **Rewind** to its start |
 | Anything else | A new call |
 
 - **Call key** = hash(op key, plain args, identity of each input). A listed input's
@@ -512,6 +514,8 @@ One rule decides what a listed streaming call does:
   | Reads its stream once and never ends, with `resume=` (dedup, quotas, pollers, online learning) | **Continues** over the new rows |
   | Reads several passes or stops at `steps` (epoch trainers) | **New call**: retrains on all data, so the model depends on the data, not on when it arrived |
   | Finetune | An explicit second call from `base.result` (section 9) |
+- Readers in the same job of a call that continues or rewinds get the yields it keeps,
+  then its new ones.
 - **Failure.** With `resume=`, the call continues from its last yield. Without it, the call
   restarts and its yields are replaced. A streaming call that fails at the same input row
   `retries` times records that row in `fg.errors` and skips it; the row counts as failed
@@ -1383,6 +1387,9 @@ cell's current recipe (section 3.3) beside it. Numbers are in `benches/README.md
 frozen and versioned like the API:
 - Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
   files in the same fragments.
+- Lance scans a dataset's fragments in id order, which is not table order once a
+  compaction rewrote some or a source grew after a later one. `ORDER BY _pos` gives table
+  order to every reader.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
 - System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<int64>` (not
@@ -1623,7 +1630,10 @@ since its last `resume=` value (3.11); after a crash, the calls of an actor's du
 run again, so a non-deterministic method's logged reply can differ from the one the client
 already received, and their side effects can repeat (3.11); a reply or argument whose type
 does not unify with what the call log holds (a method returning a str where another returned
-an int) is kept whole for replay but reads as NULL in SQL (3.11); outside readers see compacted versions only (8); the
+an int) is kept whole for replay but reads as NULL in SQL (3.11); rows an upsert replaced and the
+rows of a `by=` output sit in fragments whose `_pos` ranges overlap, which scans read out of
+table order: a split job over such a table fails ("out of table order"), streaming calls and
+`ORDER BY _pos` sort them (8, `docs/features/tables.md`); outside readers see compacted versions only (8); the
 coordinator applies every commit, so a store root on local disk works only on the
 coordinator's machine or a mount it shares, rows of commit logs pass through the project
 store, moving a table while another job writes it is unsupported, and a catalog rebuilt

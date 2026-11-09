@@ -44,6 +44,7 @@ uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
 uv run --project python python benches/sources.py 200000 4 sources  # a table of 4 sources vs one table (single, view)
+uv run --project python python benches/purge.py 2000000             # bytes a purge of one row near the start rewrites
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
@@ -1435,7 +1436,7 @@ the machine above with other sessions using about 3 of its 6 cores. Medians of 5
 |---|---|---|
 | `worker_overhead.py 100000`, unbatched | 3.89 µs CPU/row | 3.85 µs CPU/row |
 | `worker_overhead.py 100000`, batch=256 | 3.89 µs CPU/row | 3.76 µs CPU/row |
-| `rerun.py 1000000 test`, first run / all-hit rerun | 69.3 s / 0.557 s | 69.3 s / 0.623 s |
+| `rerun.py 1000000`, first run / all-hit rerun | 69.3 s / 0.557 s | 69.3 s / 0.623 s |
 | `rerun.py 200000 cluster`, first run / all-hit rerun | 15.9 s / 0.272 s | 15.9 s / 0.268 s |
 | `first_row.py 10000 test` | 0.063 s | 0.055 s |
 | `first_row.py 10000 cluster` | 0.434 s | 0.464 s |
@@ -1503,7 +1504,7 @@ after a reboot, `21efabf` with load 0.3–0.8. Each session has its own v0.3.0 r
 | `first_row.py 10000 test` | 0.036–0.042 s (5 runs) | 0.043–0.050 s (5 runs) | 0.032–0.035 s | 0.034–0.037 s |
 | `first_row.py 10000 cluster` | 0.399, 0.369 s | 0.379, 0.404 s | 0.359, 0.336 s | 0.368, 0.361 s |
 | `by_rerun.py 3000 1000` | 0.562, 0.565 s | 0.555, 0.563 s | 0.508, 0.485 s | 0.497, 0.503 s |
-| `rerun.py 1000000 test`, all-hit rerun | 0.242, 0.260 s | 0.281, 0.278 s | 0.250, 0.254 s | 0.255, 0.227 s |
+| `rerun.py 1000000`, all-hit rerun | 0.242, 0.260 s | 0.281, 0.278 s | 0.250, 0.254 s | 0.255, 0.227 s |
 | `rerun.py 200000 cluster`, all-hit rerun | 0.203, 0.207 s | 0.211, 0.211 s | 0.197, 0.194 s | 0.192, 0.192 s |
 | `append.py 400000 cluster`, per append | 0.185, 0.180 s | 0.203, 0.182 s | 0.142, 0.142 s | 0.150, 0.146 s |
 | `storage.py 200000` rerun, int | 32.3, 29.6 ms | 30.8, 29.3 ms | 30.2, 32.9 ms | 29.7, 31.0 ms |
@@ -1610,3 +1611,38 @@ over the 3 nodes. Source job + first run, in seconds:
   two GCs, commit cost grows with the packs added (`packs` phase above).
 - **Stored views as references** are kept only when their rows form runs of 4096+ input
   rows on average (`views` bench above); every other stored view is materialized.
+
+## Table order from fragments sorted by their first `_pos`
+
+`5ffe6d5` (compaction rewrites every fragment after the first one it rewrites) against this
+section's commit (Lance's plan cut into runs in table order; readers sort fragments by their
+first `_pos`). Both sides are `maturin build --profile dist` wheels in their own Python 3.12
+venvs (pyarrow 26.0.1, pylance 13.0.0), test mode, load 0.6–3.6, two alternating runs per side;
+each timing cell lists both runs, each run the median of 5.
+
+| Bench | `5ffe6d5` | after |
+|---|---|---|
+| `purge.py 2000000`, data bytes the purge wrote (table 58.8 MB) | 58.82, 58.77 MB | 1.70, 1.70 MB |
+| `purge.py 2000000`, `fg gc` wall time | 1.59, 1.58 s | 0.68, 0.68 s |
+| `storage.py 200000` rerun, int | 27.6, 26.1 ms | 26.8, 27.6 ms |
+| `storage.py 200000` rerun, str | 28.2, 27.8 ms | 27.6, 27.4 ms |
+| `storage.py 200000` rerun, 1→N | 98.3, 95.9 ms | 92.6, 90.7 ms |
+| `storage.py 200000` rerun, blob | 15.0, 17.3 ms | 15.5, 16.7 ms |
+| `sources.py 200000 4 sources`, first run | 2.94, 2.93 s | 2.95, 2.96 s |
+| `sources.py 200000 4 sources`, unchanged rerun | 0.087, 0.087 s | 0.088, 0.086 s |
+| `sources.py 200000 4 sources`, rerun +1 row | 0.106, 0.104 s | 0.107, 0.104 s |
+| `sources.py 200000 4 sources`, `SELECT *` | 11.5, 12.0 ms | 12.8, 12.2 ms |
+| `sources.py 200000 4 sources`, stream read | 0.236, 0.233 s | 0.241, 0.237 s |
+| `rerun.py 1000000`, first run | 65.65, 65.65 s | 65.65, 65.55 s |
+| `rerun.py 1000000`, all-hit rerun | 0.243, 0.242 s | 0.247, 0.247 s |
+
+- The purge drops one row of the first of 31 full fragments. Before, every fragment after
+  it was rewritten too; after, only that fragment, whose rewrite then has the highest id.
+- Bytes per stored row (`storage.py`) are equal on both sides; `sources.py`'s table is
+  118.3 against 117.5 B/row (each source's rows of a commit are their own fragment).
+- `volume.py 1000000 first`, with `c.base.pop("FG_COMMIT_INTERVAL_MS")` replaced by
+  `c.base["FG_COMMIT_INTERVAL_MS"] = "50"` (about 320 versions of `events`, so the coordinator
+  compacts it during the job) and a check of `events` added after each job: 10 runs after,
+  each with the fragments out of id order after its compactions, 0 rows out of table order
+  and every row (`y` 1 000 000, `parts` 2 000 000, `pos` 1 000 000). `5ffe6d5`, 3 runs: the
+  same counts, with the fragments in id order.
