@@ -85,7 +85,7 @@ fn definition(h: &mut Hasher, index: &GraphIndex<'_>, node: &NodeSpec, ranks: Op
             }
         }
         NodeKind::View { sql, params, .. } => {
-            h.field(sql.as_bytes());
+            h.field(fg_sql::normalized_sql(sql).as_bytes());
             h.field(serde_json::to_string(params).unwrap_or_default().as_bytes());
             if ranks.is_some() && fg_sql::reads_unversioned(sql) {
                 h.field(fg_core::new_call_id().as_bytes());

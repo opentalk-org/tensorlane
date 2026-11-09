@@ -44,6 +44,12 @@ fn referenced_tables(sql: &str) -> PyResult<Vec<String>> {
     fg_sql::referenced_tables(sql).map_err(to_py)
 }
 
+/// The text a view's SQL is keyed by: reformatting it is not a code change.
+#[pyfunction]
+fn normalized_sql(sql: &str) -> String {
+    fg_sql::normalized_sql(sql)
+}
+
 /// A column two declared row types (hex Arrow IPC schemas) give types that do not unify,
 /// with both types: two sources of one table that cannot be one column.
 #[pyfunction]
@@ -80,6 +86,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cli, m)?)?;
     m.add_function(wrap_pyfunction!(hash_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(referenced_tables, m)?)?;
+    m.add_function(wrap_pyfunction!(normalized_sql, m)?)?;
     m.add_function(wrap_pyfunction!(selects_id, m)?)?;
     m.add_function(wrap_pyfunction!(type_conflict, m)?)?;
     m.add_class::<runtime::Runtime>()?;

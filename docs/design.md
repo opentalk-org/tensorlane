@@ -867,6 +867,9 @@ Limits are in section 10.
     whether an op is stored does change the keys of same-table cells computed from it
     (below). Where a table is kept (`store=` a URI) enters no key at all.
   - Secrets contribute only their name. A graph's key is the hash of its inner keys.
+  - **A view's code** is its SQL as parsed and printed back (sqlparser), so whitespace,
+    comments and keyword case do not count; any other change of the query does. SQL that
+    does not parse back to the same tree is keyed by its text. Identifier case counts.
   - `fg.ops` records `code_hash`, `packages` and `reaches`. Each entry of `reaches` is a
     qualified name followed and the hash of what it adds to the key, as `name=hash`: a
     function's code and the constants it reads, a package function's version, a graph's

@@ -237,7 +237,7 @@ impl ViewStage {
             ViewShape::SetBased { .. } => Positions::Sequence,
         };
         let mut def = Hasher::new("fg-view-def");
-        def.field(sql.as_bytes());
+        def.field(fg_sql::normalized_sql(&sql).as_bytes());
         let read_in_graph = index
             .spec
             .nodes

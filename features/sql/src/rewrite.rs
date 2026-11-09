@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 
 use datafusion::sql::sqlparser::dialect::GenericDialect;
 use datafusion::sql::sqlparser::keywords::Keyword;
+use datafusion::sql::sqlparser::parser::Parser;
 use datafusion::sql::sqlparser::tokenizer::{Token, Tokenizer, Word};
 use fg_core::{Error, Result};
 
@@ -275,6 +276,29 @@ pub fn sources_sql<'a>(arms: impl IntoIterator<Item = (&'a str, &'a str, u64)>) 
     arms.join(" UNION ALL BY NAME ")
 }
 
+/// The text a view is keyed by: its parsed statements printed back, so whitespace, comments
+/// and keyword case are not its code. SQL that does not parse, or whose printed form parses
+/// to another tree (sqlparser prints `'it''s'` as `'it's'`), is keyed by its own text.
+pub fn normalized_sql(sql: &str) -> String {
+    let parse = |s: &str| Parser::parse_sql(&GenericDialect {}, s).ok();
+    let Ok((rewritten, _)) = rewrite_versions(sql) else {
+        return sql.to_string();
+    };
+    let Some(stmts) = parse(&rewritten) else {
+        return sql.to_string();
+    };
+    let printed = stmts
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(";\n");
+    if parse(&printed).as_ref() == Some(&stmts) {
+        printed
+    } else {
+        sql.to_string()
+    }
+}
+
 /// Project tables a query reads, best effort from tokens following FROM/JOIN, without
 /// version suffixes or external tables. Used to find a view's inputs.
 pub fn referenced_tables(sql: &str) -> Result<Vec<String>> {
@@ -364,6 +388,35 @@ pub fn identifiers(sql: &str) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reformatted_sql_normalizes_to_one_text_and_other_sql_does_not() {
+        let a = normalized_sql("SELECT _id, x * 2 AS y FROM t WHERE x > :min");
+        let b =
+            normalized_sql("select _id,\n   x*2 as y -- doubled\n from t /* all */ where x > :min");
+        assert_eq!(a, b);
+        assert_ne!(
+            a,
+            normalized_sql("SELECT _id, x * 2 AS y FROM t WHERE x > :max")
+        );
+        assert_ne!(
+            a,
+            normalized_sql("SELECT _id, x * 3 AS y FROM t WHERE x > :min")
+        );
+        assert_eq!(
+            normalized_sql("SELECT * FROM t FOR VERSION AS OF 'job-1'"),
+            normalized_sql("select *\nfrom t for version as of 'job-1'")
+        );
+        assert_ne!(
+            normalized_sql("SELECT * FROM t FOR VERSION AS OF 'job-1'"),
+            normalized_sql("SELECT * FROM t FOR VERSION AS OF 'job-2'")
+        );
+        // One string holding quotes is not two strings around an OR.
+        assert_ne!(
+            normalized_sql("SELECT * FROM t WHERE a = 'x'' OR ''y'"),
+            normalized_sql("SELECT * FROM t WHERE a = 'x' OR 'y'")
+        );
+    }
 
     #[test]
     fn identifiers_are_the_words_a_query_names() {

@@ -404,7 +404,11 @@ impl Coordinator {
                         Some(format!("{op}={}", &key[..16]))
                     }
                     Ok(NodeKind::View { sql, params, .. }) => {
-                        let version = format!("{sql}\n{}", serde_json::to_string(params).ok()?);
+                        let version = format!(
+                            "{}\n{}",
+                            fg_sql::normalized_sql(sql),
+                            serde_json::to_string(params).ok()?
+                        );
                         let hash = fg_core::Key::of(version.as_bytes()).to_hex();
                         Some(format!("{}={}", index.table_of(i)?, &hash[..16]))
                     }
@@ -448,7 +452,7 @@ impl Coordinator {
                 )?
             };
             let mut key = Hasher::new("fg-view-def");
-            key.field(bound.as_bytes());
+            key.field(fg_sql::normalized_sql(&bound).as_bytes());
             let key = key.finish().to_hex();
             let args: Vec<String> = params.iter().map(|(k, v)| format!("{k}={v}")).collect();
             let doc: Vec<&str> = sql

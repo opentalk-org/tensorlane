@@ -14,6 +14,7 @@ import typing
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import Any
 
+from fieldgraph import _native
 from fieldgraph.cache.keys import blake3_hex, reached, value_hash
 from fieldgraph.graph.refs import CallNode, Column, GraphNode, Table, Value, capture
 from fieldgraph.tables import codec
@@ -535,7 +536,10 @@ def graph(fn: Callable[..., Any]) -> Callable[..., Any]:
                     "passed in: a graph never adds columns to its inputs; return the Column and let "
                     "the caller name it, or create and name a table inside the graph"
                 )
-        inner_keys = [getattr(n, "key_base", None) or getattr(n, "sql", None) or n.kind for n in nodes]
+        inner_keys = [
+            getattr(n, "key_base", None) or (_native.normalized_sql(n.sql) if n.kind == "view" else n.kind)
+            for n in nodes
+        ]
         key = blake3_hex(("graph|" + fn.__qualname__ + "|" + "|".join(str(k) for k in inner_keys)).encode())
         tables = [t for t in captured if isinstance(t, Table)]
         GraphNode(fn.__qualname__, nodes, key, inspect.getdoc(fn), tables)

@@ -1255,3 +1255,22 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     assert [(r["op"], r["rows"]) for r in split] == [("describe_text", 1)] and split[0]["worker"] > 0
     errors, logs, calls, _ = out["references/debug.md"][:4]
     assert errors == [] and logs[0]["line"].startswith("reading ") and calls[0]["op"] == "describe_text"
+
+
+def test_reformatting_a_views_sql_is_not_a_code_change(p):
+    p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    v = p.view("big", "SELECT _id, x FROM t WHERE x > 1")
+    v["y"] = fg.op(double)(v.x)
+    assert p.run(v, v.y).wait().status == "succeeded"
+    v = p.view("big", "select _id,\n       x   -- the value\n  from t /* all rows */ where x>1")
+    v["y"] = fg.op(double)(v.x)
+    again = p.run(v.y).wait()
+    assert again.status == "succeeded", again._error
+    assert progress(again)["double"]["done"] == 0
+    v = p.view("big", "SELECT _id, x FROM t WHERE x > 2")
+    v["y"] = fg.op(double)(v.x)
+    with pytest.raises(Exception, match="changed since job"):
+        p.run(v.y)
+    changed = p.run(v, v.y).wait()
+    assert changed.status == "succeeded", changed._error
+    assert rows(p, "SELECT _id, y FROM big ORDER BY _pos") == [{"_id": "3", "y": 6}, {"_id": "4", "y": 8}]
