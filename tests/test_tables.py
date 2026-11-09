@@ -846,7 +846,9 @@ def test_a_job_committing_often_keeps_its_table_compacted(tmp_path, monkeypatch)
     m = p.table("metrics", fg.op(ticks)(seed, n=300))
     assert p.run(m).wait(120).status == "succeeded"
     path = str(tmp_path / "store" / "tables" / "metrics.lance")
-    assert len(lance.dataset(path).versions()) > 128
+    files = [int(v["metadata"]["total_data_files"]) for v in lance.dataset(path).versions()]
+    commits = sum(b > a for a, b in zip(files, files[1:], strict=False))
+    assert commits > 128, f"{commits} commits of rows"
     wait_for(lambda: len(lance.dataset(path).get_fragments()) < 64, what="compaction")
     assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(300))
 
