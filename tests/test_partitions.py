@@ -439,6 +439,23 @@ def streaming_ops(module, ec, slow=0.0):
                 if i % 20 == 0:
                     time.sleep(pause)
                 yield {{"id": f"r{{i}}", "x": i}}
+
+        def numbers_in_commits(n: int, k: int, table: str) -> Iterator[dict]:
+            import lance
+
+            def rows():
+                try:
+                    return lance.dataset(table).count_rows()
+                except (OSError, ValueError):
+                    return 0
+
+            for i in range(n):
+                yield {{"id": f"r{{i}}", "x": i}}
+                if (i + 1) % k == 0:
+                    deadline = time.monotonic() + 120
+                    while rows() <= i:
+                        assert time.monotonic() < deadline, f"rows to {{i}} not committed"
+                        time.sleep(0.01)
         """
     )
 
@@ -529,9 +546,12 @@ def test_leases_tailing_a_source_read_each_row_once_across_compactions(
         c.node("t", ["trainer"])
         m = streaming_ops(module, counter.path)
         p = c.project(monkeypatch)
-        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
-        n = 6000
-        t = p.table("nums", source(n=n, pause=0.02))
+        source, double, consume = fg.op(m.numbers_in_commits), fg.op(m.double), fg.op(m.consume)
+        # Each 40 rows wait for their commit: 100 commits of rows, past the 64 that
+        # start a compaction, however slow the host.
+        n = 4000
+        path = str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance")
+        t = p.table("nums", source(n=n, k=40, table=path))
         t["d"] = double(t.x)
         out = p.table("out", consume(t))
         p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
@@ -540,7 +560,7 @@ def test_leases_tailing_a_source_read_each_row_once_across_compactions(
         assert job.status == "succeeded", job._error
         assert sorted(e["x"] for e in counter() if e["op"] == "double") == list(range(n))
         assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(n)]
-        ds = lance.dataset(str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance"))
+        ds = lance.dataset(path)
         versions = [ds.checkout_version(v["version"]) for v in ds.versions()]
         ids = [{f.fragment_id for f in v.get_fragments()} for v in versions]
         rewrote = next(i for i in range(1, len(ids)) if ids[i - 1] - ids[i])

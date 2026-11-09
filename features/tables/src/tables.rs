@@ -106,7 +106,8 @@ pub struct Tables {
     others: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Per table, held by a compaction from its plan to its commit and by index maintenance:
-    /// an index commit in between would preempt the compaction.
+    /// an index commit in between would preempt the compaction. Commits that change
+    /// fragments already written wait for it (`after_compaction`).
     maintaining: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
     /// The latest version of each table opened or committed so far, with the GC marker of a
@@ -458,6 +459,13 @@ impl Tables {
             .clone()
     }
 
+    /// Wait for a running compaction of `table` to commit. A commit that changes fragments it
+    /// rewrites (cells, deletes, replaced rows) would preempt it, and a table whose cells a
+    /// job writes all along would keep every small fragment. Appends need not wait.
+    async fn after_compaction(&self, table: &str) {
+        drop(self.maintenance(table).lock().await);
+    }
+
     pub(crate) fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.locks
             .lock()
@@ -768,6 +776,9 @@ impl Tables {
         if batches.is_empty() {
             return Ok(None);
         }
+        if rows == Rows::Merge {
+            self.after_compaction(table).await;
+        }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         match self.latest(table).await? {
@@ -976,6 +987,9 @@ impl Tables {
     /// Its indexes are the committing side's to maintain (`maintain_indexes`).
     pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
         use lance::dataset::transaction::Operation;
+        if !matches!(prepared.tx.operation, Operation::Append { .. }) {
+            self.after_compaction(table).await;
+        }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. })
@@ -1208,6 +1222,7 @@ impl Tables {
         if writes.is_empty() {
             return Ok(None);
         }
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let mut ds = self
@@ -1485,6 +1500,7 @@ impl Tables {
             }
             Some(_) => {}
         }
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
@@ -1592,6 +1608,7 @@ impl Tables {
 
     /// Delete rows matching a Lance SQL predicate. Returns the new version if any row went.
     pub async fn delete(&self, table: &str, predicate: &str) -> Result<Option<u64>> {
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let Some(mut ds) = self.latest(table).await? else {
@@ -3820,6 +3837,43 @@ mod layout_tests {
         }
         t.compact("t", Compaction::Merge).await.unwrap();
         assert_eq!(positions(&t).await, (0..24).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_commits_while_cells_are_written_all_along() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Arc::new(Tables::new(store));
+        for i in 0..40 {
+            t.append_rows("t", vec![rows(i * 4..i * 4 + 4)])
+                .await
+                .unwrap();
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (stop, written) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let writer = tokio::spawn({
+            let (t, stop, written) = (t.clone(), stop.clone(), written.clone());
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let id = format!("r{}", written.load(Ordering::Relaxed) % 160);
+                    t.write_cells("t", vec![cells(&[&id])]).await.unwrap();
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        while written.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let compacted = t.compact("t", Compaction::Merge).await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(compacted.is_some(), "preempted by the cells' commits");
+        assert_eq!(positions(&t).await, (0..160).collect::<Vec<_>>());
     }
 
     #[tokio::test]

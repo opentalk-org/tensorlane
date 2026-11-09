@@ -77,12 +77,18 @@ for a job in test mode.
   each old address to the new address of the row written in its place (`order::Permuted`).
   It holds a map entry per row rewritten. One merge rewrites at most 2^24 rows (an
   estimate of about 800 MB, not measured); larger chains are not merged.
-- The files are rewritten while commits go on. The compaction commits between this
-  process's commits, under the table's write lock. Index maintenance of this process
-  waits for it: a commit made while a compaction runs skips maintenance, and the
-  compaction maintains the indexes once it commits, so no index commit of this process
-  preempts it. When a commit since then rewrote one of
-  its fragments or an index (another process's index fold), it plans again, up to 3 times.
+- The files are rewritten while appends go on. The compaction commits between this
+  process's commits, under the table's write lock. No other commit of this process
+  preempts it:
+  - a commit that changes fragments already written (cells, deletes, replaced rows) waits
+    until the compaction committed, then writes onto the rewritten fragments. Otherwise a
+    job writing cells all along preempts every compaction of its table, which keeps every
+    small fragment while the job runs;
+  - a commit made while a compaction runs skips index maintenance, and the compaction
+    maintains the indexes once it commits.
+
+  When a commit of another process since then rewrote one of its fragments or an index
+  (an index fold), it plans again, up to 3 times.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer
   holds its row, so the cell finds its row by `_id`.
