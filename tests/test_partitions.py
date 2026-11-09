@@ -200,7 +200,9 @@ def test_scale_out_gives_what_one_node_gives(tmp_path, monkeypatch, module, coun
     assert results[0] == results[1]
 
 
-def test_a_partitioned_job_is_leased_again_after_a_coordinator_restart(tmp_path, monkeypatch, module, counter):
+def test_a_partitioned_job_is_leased_again_after_a_coordinator_restart(
+    tmp_path, monkeypatch, module, counter
+):
     """A restarted coordinator does not know the partition leases it handed out: nodes do
     not report them when they rejoin, and the job is leased again after the rejoin grace."""
     c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000")

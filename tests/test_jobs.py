@@ -125,7 +125,8 @@ def test_a_step_a_cancelled_job_with_new_code_partly_rewrote_is_code_behind(p, m
     assert job.wait(60).status == "cancelled"
     assert rows(p, "SELECT count(*) AS n FROM t WHERE d = x + 10")[0]["n"] < 400
     with pytest.raises(
-        ValueError, match=r"t\.d: job \S+, which did not complete, computed part of it with other code than job"
+        ValueError,
+        match=r"t\.d: job \S+, which did not complete, computed part of it with other code than job",
     ):
         p.run(w)
     t["d"] = fg.op(m.add)(t.x, k=10, delay=0)
