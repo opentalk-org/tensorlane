@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -99,6 +100,102 @@ def test_a_run_reading_a_step_whose_code_changed_fails_before_it_starts(p):
     p.view("v", "SELECT _id, d + 1 AS d FROM t")
     with pytest.raises(ValueError, match=r"v: view changed since job \S+ computed it \(up to 2 rows\)"):
         p.run(w)
+
+
+SLOW_ADD = """
+import time
+
+def add(x: int, k: int, delay: float) -> int:
+    time.sleep(delay)
+    return x + k
+"""
+
+
+def test_a_step_a_cancelled_job_with_new_code_partly_rewrote_is_code_behind(p, module):
+    m = module(SLOW_ADD)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(400)])
+    t["d"] = fg.op(m.add)(t.x, k=1, delay=0)
+    w = p.view("w", "SELECT _id, d FROM t")
+    assert p.run(t.d).wait().status == "succeeded"
+
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0.05)
+    job = p.run(t.d)
+    wait_for(lambda: rows(p, "SELECT count(*) AS n FROM t WHERE d = x + 10")[0]["n"] > 0, what="new cells")
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+    assert rows(p, "SELECT count(*) AS n FROM t WHERE d = x + 10")[0]["n"] < 400
+    with pytest.raises(
+        ValueError, match=r"t\.d: job \S+, which did not complete, computed part of it with other code than job"
+    ):
+        p.run(w)
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0)
+    assert p.run(t.d, w).wait().status == "succeeded"
+    assert rows(p, "SELECT count(*) AS n FROM w WHERE d = CAST(_id AS BIGINT) + 10")[0]["n"] == 400
+
+
+def test_a_step_the_script_does_not_define_is_checked_against_its_current_recipe(p, module):
+    m = module(SLOW_ADD)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(400)])
+    t["d"] = fg.op(m.add)(t.x, k=1, delay=0)
+    assert p.run(t.d).wait().status == "succeeded"
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0.05)
+    job = p.run(t.d)
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+
+    q = fresh(p)
+    w = q.view("w", "SELECT _id, d FROM t")
+    with pytest.raises(
+        ValueError,
+        match=r"t\.d: its current definition changed since job \S+ computed it.*this script does not define it",
+    ):
+        q.run(w)
+    v = q.view("v", "SELECT _id, x FROM t")
+    assert q.run(v).wait().status == "succeeded", "a view not reading t.d does not check it"
+
+
+def test_a_step_with_no_recorded_code_is_checked_against_the_graph_its_job_ran(tmp_path):
+    """A store from before code keys were recorded: the code of a step is derived from the
+    graph its job ran; with no graph either, the step counts as behind. Each script runs in
+    a process of its own, as it would on such a store."""
+    import sqlite3
+
+    (tmp_path / "lib.py").write_text(SLOW_ADD)
+    (tmp_path / "s.py").write_text(
+        "import sys\nimport fieldgraph as fg\nfrom lib import add\n"
+        "p = fg.project('old', store=sys.argv[1])\n"
+        "t = p.table('t', [{'id': 'a', 'x': 1}, {'id': 'b', 'x': 2}])\n"
+        "t['d'] = fg.op(add)(t.x, k=int(sys.argv[2]), delay=0)\n"
+        "w = p.view('w', 'SELECT _id, d FROM t')\n"
+        "try:\n"
+        "    print(p.run(t.d if sys.argv[3] == 'd' else w).wait().status)\n"
+        "except ValueError as e:\n"
+        "    print(e)\n"
+    )
+    store = tmp_path / "store"
+
+    def run(k, target):
+        r = subprocess.run(
+            [sys.executable, "s.py", str(store), str(k), target],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    def catalog(sql):
+        [db] = store.rglob("_catalog.sqlite")
+        with sqlite3.connect(db) as con:
+            con.execute(sql)
+
+    assert run(1, "d").strip() == "succeeded"
+    catalog("DELETE FROM codes")
+    assert run(1, "w").strip() == "succeeded", "the code its job ran is the code here"
+    assert re.search(r"t\.d: op 'add' changed since job \S+ computed it", run(10, "w"))
+    catalog("DELETE FROM job_graphs")
+    assert re.search(r"t\.d: job \S+ recorded no code for it", run(1, "w"))
 
 
 def test_a_step_whose_rows_are_behind_is_read_as_stored(p):

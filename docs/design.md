@@ -375,11 +375,19 @@ declared (`dict`, no annotation) fails with an error saying so.
   `fg.jobs.inputs`. Rows another job commits later are not seen. A step whose input has rows
   it has not processed yet (its data is behind) is read as it is.
 - **Nothing stale is read silently.** A step upstream of the listed nodes, through any
-  chain of unlisted steps, whose definition in the script differs from the one that
-  computed its stored rows (its code is behind: an edited op, other constant arguments,
-  other SQL) fails the run when it is planned, before anything runs. So does a step holding
-  the sample of a run with `limit=` (section 3.9), unless this run has a `limit=` too. The
-  error is the planning error, and it names:
+  chain of unlisted steps, whose code is behind fails the run when it is planned, before
+  anything runs. Its code is behind when:
+  - its definition differs from the one that computed its stored rows (an edited op, other
+    constant arguments, other SQL): its definition in the script, or, for a step the script
+    does not define (a table it reopens by name or only names in SQL), its current
+    definition (section 3.1);
+  - a job that did not complete (failed, cancelled or still running) computed part of it
+    with other code than the job before it: its rows hold both;
+  - the code that computed it is not known: it is recorded per job and step, derived from
+    the graph the job ran when no record exists, and missing only when neither exists.
+
+  So does a step holding the sample of a run with `limit=` (section 3.9), unless this run
+  has a `limit=` too. The error is the planning error, and it names:
   - each such step (`table` for its rows, `table.column` for a column) and what changed,
     with the job that computed what it holds;
   - an upper bound of the rows to redo: the rows of the tables the step reads;
@@ -390,9 +398,7 @@ declared (`dict`, no annotation) fails with an error saying so.
   - roots: steps that read no table (crawls, downloads, literal sources). A source runs
     only when it is listed (its table a target, or a step a listed stage output reads), so a
     code change in it never pulls new rows unasked;
-  - feedback loops and actors, which keep their own rules (sections 3.10, 3.11);
-  - tables the script reopens by name without defining them (`p.table(name)`): they are
-    read as their current definitions left them (a sample in them still fails the run).
+  - feedback loops and actors, which keep their own rules (sections 3.10, 3.11).
 - **Editable tables are roots**, read at their latest version: in a job, the version
   committed when it starts; in a continuous job, live, as a listed one is. So is one the
   script reopens by name, or that a reopened definition reads (a stored recipe's argument,

@@ -41,7 +41,37 @@ pub fn batch_bytes(b: &RecordBatch) -> usize {
         .sum()
 }
 
+/// The computed columns a set of writes fills (each write's `cell_columns`), or `None`
+/// when one of them writes rows.
+pub fn cell_columns(each: impl IntoIterator<Item = Option<Vec<String>>>) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for cs in each {
+        for c in cs? {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    Some(out)
+}
+
 impl Write {
+    /// `Some`: the computed columns whose cells it writes, and nothing else; `None`: rows.
+    pub fn cell_columns(&self) -> Option<Vec<String>> {
+        match self {
+            Write::Cells(b) => Some(
+                b.schema()
+                    .fields()
+                    .iter()
+                    .map(|f| f.name().clone())
+                    .filter(|n| !n.starts_with('_'))
+                    .collect(),
+            ),
+            Write::Prepared(p) => p.cells().map(<[String]>::to_vec),
+            _ => None,
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         match self {
             Write::Upsert(b)
@@ -212,27 +242,7 @@ pub async fn apply(
     mark: Option<(&Mark, &Done)>,
 ) -> Result<Applied> {
     let rows: u64 = writes.iter().map(Write::rows).sum();
-    let mut columns: Option<Vec<String>> = Some(Vec::new());
-    for w in &writes {
-        match (w, columns.as_mut()) {
-            (Write::Cells(b), Some(cs)) => {
-                for f in b.schema().fields() {
-                    let n = f.name();
-                    if !n.starts_with('_') && !cs.contains(n) {
-                        cs.push(n.clone());
-                    }
-                }
-            }
-            (Write::Prepared(p), Some(cs)) if p.cells().is_some() => {
-                for n in p.cells().unwrap() {
-                    if !cs.contains(n) {
-                        cs.push(n.clone());
-                    }
-                }
-            }
-            _ => columns = None,
-        }
-    }
+    let columns = cell_columns(writes.iter().map(Write::cell_columns));
     let groups = group(writes)?;
     let mut version = None;
     for (c, g) in groups.into_iter().enumerate() {

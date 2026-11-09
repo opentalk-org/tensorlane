@@ -8,6 +8,7 @@ use sqlx::{AnyPool, Row};
 
 use crate::records::{
     CallRow, Identity, JobRow, OpRow, RecipeRow, SourceRow, TableRow, ViewRow, WorkerRow, Writer,
+    WriterCode,
 };
 use crate::schema::MIGRATIONS;
 
@@ -548,11 +549,15 @@ impl Catalog {
         tx.commit().await.map_err(err)
     }
 
-    /// What wrote each of `parts` of `table` ("" its rows, else a computed column), when a
-    /// job did: the job of its last commit (a job's commit of rows may write any column, an
-    /// edit writes none), the code key that job recorded for it, and whether it ran with
-    /// `limit=`.
-    pub async fn writers(&self, table: &str, parts: &[&str]) -> Result<BTreeMap<String, Writer>> {
+    /// The jobs that committed each of `parts` of `table` ("" its rows, else a computed
+    /// column), newest first: a job's commit of rows may write any column, an edit writes
+    /// none. Each part's list ends at its first complete job that computed it (or recorded
+    /// no code keys), whose cells every later job wrote over.
+    pub async fn writers(
+        &self,
+        table: &str,
+        parts: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Writer>>> {
         let rows = sqlx::query(
             "SELECT job, columns FROM table_versions WHERE project = $1 AND tbl = $2 ORDER BY seq DESC",
         )
@@ -561,51 +566,121 @@ impl Catalog {
         .fetch_all(&self.pool)
         .await
         .map_err(err)?;
-        let mut jobs: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        let mut out: BTreeMap<String, Vec<Writer>> = BTreeMap::new();
+        let mut ended: BTreeSet<&str> = BTreeSet::new();
         for r in rows {
-            if parts.iter().all(|p| jobs.contains_key(p)) {
+            if ended.len() == parts.len() {
                 break;
             }
-            let job: Option<String> = r.try_get(0).map_err(err)?;
+            let Some(job) = r.try_get::<Option<String>, _>(0).map_err(err)? else {
+                continue;
+            };
             let columns: Option<Vec<String>> = r
                 .try_get::<Option<String>, _>(1)
                 .map_err(err)?
                 .map(|c| serde_json::from_str(&c).unwrap_or_default());
             for p in parts {
-                let wrote = match &columns {
-                    Some(cs) => cs.iter().any(|c| c == p),
-                    None => p.is_empty() || job.is_some(),
-                };
-                if wrote {
-                    jobs.entry(p).or_insert_with(|| job.clone());
+                let wrote = columns.as_ref().is_none_or(|cs| cs.iter().any(|c| c == p));
+                let list = out.entry(p.to_string()).or_default();
+                if !wrote || ended.contains(p) || list.iter().any(|w| w.job == job) {
+                    continue;
                 }
+                let w = self.writer(&job, table, p).await?;
+                if w.complete && w.code != WriterCode::NotComputed {
+                    ended.insert(p);
+                }
+                list.push(w);
             }
         }
-        let mut out = BTreeMap::new();
-        for (part, job) in jobs {
-            let Some(job) = job else { continue };
-            let code = sqlx::query(
-                "SELECT code FROM codes WHERE project = $1 AND job = $2 AND tbl = $3 AND col = $4",
-            )
-            .bind(&self.project)
-            .bind(&job)
-            .bind(table)
-            .bind(part)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(err)?
-            .map(|r| r.try_get(0).map_err(err))
-            .transpose()?;
-            let limited = sqlx::query("SELECT 1 FROM limited WHERE project = $1 AND job = $2")
+        out.retain(|_, l| !l.is_empty());
+        Ok(out)
+    }
+
+    async fn writer(&self, job: &str, table: &str, part: &str) -> Result<Writer> {
+        let code: Option<String> = sqlx::query(
+            "SELECT code FROM codes WHERE project = $1 AND job = $2 AND tbl = $3 AND col = $4",
+        )
+        .bind(&self.project)
+        .bind(job)
+        .bind(table)
+        .bind(part)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?
+        .map(|r| r.try_get(0).map_err(err))
+        .transpose()?;
+        let code = match code {
+            Some(c) => WriterCode::Recorded(c),
+            None => {
+                let coded = sqlx::query("SELECT 1 FROM codes WHERE project = $1 AND job = $2")
+                    .bind(&self.project)
+                    .bind(job)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(err)?
+                    .is_some();
+                match coded {
+                    true => WriterCode::NotComputed,
+                    false => WriterCode::Unrecorded,
+                }
+            }
+        };
+        let status: Option<String> =
+            sqlx::query("SELECT status FROM jobs WHERE project = $1 AND id = $2")
                 .bind(&self.project)
-                .bind(&job)
+                .bind(job)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(err)?
-                .is_some();
-            out.insert(part.to_string(), Writer { job, code, limited });
-        }
-        Ok(out)
+                .map(|r| r.try_get(0).map_err(err))
+                .transpose()?;
+        let limited = sqlx::query("SELECT 1 FROM limited WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(job)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?
+            .is_some();
+        Ok(Writer {
+            job: job.to_string(),
+            complete: matches!(status.as_deref(), Some("succeeded" | "partial")),
+            code,
+            limited,
+        })
+    }
+
+    /// The code key the latest job planning `part` of `table` recorded for it: the current
+    /// definition of a part no recipe names (the rows of an op's output).
+    pub async fn latest_code(&self, table: &str, part: &str) -> Result<Option<(String, String)>> {
+        let row = sqlx::query(
+            "SELECT c.job, c.code FROM codes c JOIN jobs j ON j.project = c.project AND j.id = c.job \
+             WHERE c.project = $1 AND c.tbl = $2 AND c.col = $3 ORDER BY j.submitted DESC LIMIT 1",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(part)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .transpose()
+    }
+
+    /// Record the code key `job` computed `part` of `table` with, unless it is recorded (a
+    /// catalog rebuilt from commit logs).
+    pub async fn restore_code(&self, job: &str, table: &str, part: &str, code: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO codes (project, job, tbl, col, code) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.project)
+        .bind(job)
+        .bind(table)
+        .bind(part)
+        .bind(code)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(())
     }
 
     /// The job of the last commit of `table`'s rows at or before `lance_version`, and of each
@@ -671,7 +746,7 @@ impl Catalog {
 
     /// Record that a job runs with `limit=`: what it commits is a sample.
     pub async fn mark_limited(&self, job: &str) -> Result<()> {
-        sqlx::query("INSERT INTO limited (project, job) VALUES ($1, $2)")
+        sqlx::query("INSERT INTO limited (project, job) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(&self.project)
             .bind(job)
             .execute(&self.pool)
@@ -978,6 +1053,18 @@ impl Catalog {
     }
 
     /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg diagram`.
+    /// The definitions job `id` was submitted with (JSON `GraphSpec`), if recorded.
+    pub async fn job_graph(&self, id: &str) -> Result<Option<String>> {
+        sqlx::query("SELECT graph FROM job_graphs WHERE project = $1 AND job = $2")
+            .bind(&self.project)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(err)?
+            .map(|r| r.try_get(0).map_err(err))
+            .transpose()
+    }
+
     pub async fn set_job_graph(&self, id: &str, graph: &str) -> Result<()> {
         sqlx::query("INSERT INTO job_graphs (project, job, graph) VALUES ($1, $2, $3) ON CONFLICT (project, job) DO UPDATE SET graph = excluded.graph")
             .bind(&self.project)

@@ -1020,6 +1020,42 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         c.close()
 
 
+def test_a_rebuilt_catalog_keeps_the_code_and_limit_of_each_step(tmp_path, monkeypatch, module):
+    """The commit logs carry the code key of each step a job computed and whether it ran
+    with limit=: a catalog rebuilt from them tells a step whose code changed, or that holds
+    a sample, as the lost catalog did."""
+    m = module("def add(x: int) -> int:\n    return x + 1\n")
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(20)])
+        t["d"] = fg.op(m.add)(t.x)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        s = p.table("s", [{"id": f"r{i}", "x": i} for i in range(20)])
+        s["d"] = fg.op(m.add)(s.x)
+        assert p.run(s.d, limit=5).wait(120).status == "succeeded"
+        c.kill_server()
+        drop_catalog(c, p)
+        c.start_server()
+
+        p2 = fg.project(p.name, cluster=c.address)
+        t2, s2 = p2.table("nums"), p2.table("s")
+        t2["d"] = fg.op(m.add)(t2.x)
+        s2["d"] = fg.op(m.add)(s2.x)
+        v = p2.view("v", "SELECT _id, d FROM nums")
+        assert p2.run(v).wait(120).status == "succeeded", "the same code is current"
+        w = p2.view("w", "SELECT _id, d FROM s")
+        with pytest.raises(ValueError, match=r"s\.d: holds the sample of job \S+ \(limit=\)"):
+            p2.run(w)
+        m = module("def add(x: int) -> int:\n    return x + 2\n")
+        t2["d"] = fg.op(m.add)(t2.x)
+        with pytest.raises(ValueError, match=r"nums\.d: op 'add' changed since job \S+ computed it"):
+            p2.run(v)
+    finally:
+        c.close()
+
+
 def footer(f: pathlib.Path) -> dict:
     b = f.read_bytes()
     n = int.from_bytes(b[-16:-8], "little")

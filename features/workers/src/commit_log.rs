@@ -49,6 +49,10 @@ impl Due {
 
 struct Pending {
     job: String,
+    /// The code keys of the job's parts of `table`, and whether it runs with `limit=`
+    /// (`LogEntry::codes`, `LogEntry::limited`).
+    codes: std::collections::BTreeMap<String, String>,
+    limited: bool,
     generation: u64,
     partitions: Option<PartitionRange>,
     table: String,
@@ -110,6 +114,8 @@ impl NodeLog {
         let (done, rx) = oneshot::channel();
         let p = Pending {
             job: String::new(),
+            codes: Default::default(),
+            limited: false,
             generation: 0,
             partitions: None,
             table: String::new(),
@@ -350,12 +356,10 @@ async fn flush(
                 generation: p.generation,
                 merged,
                 table: p.table.clone(),
-                kind: String::new(),
                 partitions: p.partitions,
-                rows: 0,
-                offset: 0,
-                len: 0,
-                predicate: None,
+                codes: p.codes.clone(),
+                limited: p.limited,
+                ..LogEntry::default()
             },
             w,
         ));
@@ -534,6 +538,8 @@ impl CommitLog for JobLog {
         Box::pin(async move {
             let p = Pending {
                 job: self.job.plan.job_id.clone(),
+                codes: self.job.plan.codes.get(&table).cloned().unwrap_or_default(),
+                limited: self.job.plan.limit.is_some(),
                 generation: self
                     .generation
                     .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst)),
@@ -599,6 +605,8 @@ mod tests {
             let (done, rx) = oneshot::channel();
             let p = Pending {
                 job: "job-1".into(),
+                codes: Default::default(),
+                limited: false,
                 generation,
                 partitions: None,
                 table: "t".into(),

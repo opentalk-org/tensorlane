@@ -327,6 +327,7 @@ mod tests {
             recipes: Default::default(),
             refresh: Default::default(),
             limit: Some(5),
+            codes: Default::default(),
             follow: false,
             calls: Default::default(),
             loops: Default::default(),

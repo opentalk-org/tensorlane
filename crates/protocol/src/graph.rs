@@ -401,6 +401,10 @@ pub struct JobPlan {
     pub recipes: BTreeMap<String, String>,
     pub refresh: BTreeSet<String>,
     pub limit: Option<u64>,
+    /// The code key (hex) of each part its listed nodes write, by table then part ("" its
+    /// rows, else a column): commit logs carry them for a catalog rebuilt from the logs.
+    #[serde(default)]
+    pub codes: BTreeMap<String, BTreeMap<String, String>>,
     pub follow: bool,
     /// Calls that read whole streams or Values (N→M, N→1, value calls, and per-row calls
     /// with a stream parameter), keyed by node id: their keys are known before the run.

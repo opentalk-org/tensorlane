@@ -18,6 +18,8 @@ use arrow::ipc::reader::StreamDecoder;
 use arrow::ipc::writer::StreamWriter;
 use fg_core::{Error, Result};
 use fg_store::Store;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use fg_core::PartitionRange;
@@ -29,7 +31,7 @@ pub const LOG_DIR: &str = "logs";
 const MAGIC: &[u8; 8] = b"FGLOG001";
 const TRAILER: u64 = 16;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct LogEntry {
     pub job: String,
     /// The lease generation the writer held; the coordinator refuses stale ones.
@@ -46,6 +48,16 @@ pub struct LogEntry {
     pub offset: u64,
     pub len: u64,
     pub predicate: Option<String>,
+    /// `Some`: the entry writes only these computed columns' cells; `None`: rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    /// The code key of each part of `table` the job's listed nodes compute ("" its rows),
+    /// as the job planned them, and whether the job ran with `limit=`: what a catalog
+    /// rebuilt from the logs needs to tell stale steps (design §3.4).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub codes: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub limited: bool,
 }
 
 impl LogEntry {
@@ -122,6 +134,7 @@ pub async fn write_log(
     for (mut e, w) in writes {
         e.kind = w.kind().to_string();
         e.rows = w.rows();
+        e.columns = w.cell_columns();
         e.offset = body.len() as u64;
         match &w {
             Write::Delete(p) => e.predicate = Some(p.clone()),
@@ -246,10 +259,7 @@ mod tests {
                 lo,
                 hi: lo + 1,
             }),
-            rows: 0,
-            offset: 0,
-            len: 0,
-            predicate: None,
+            ..LogEntry::default()
         }
     }
 

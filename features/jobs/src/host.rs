@@ -669,11 +669,18 @@ impl ProjectHost {
 
     /// Rebuild the catalog's records from the store (design §7: logs are self-describing):
     /// tables from the datasets (op outputs when a log wrote them), their versions from
-    /// Lance, the jobs that wrote them (succeeded when they tagged an output), and the log
-    /// index of the built logs.
+    /// Lance with the job and columns of the log entries that made them, the jobs that wrote
+    /// them (succeeded when they tagged an output) with the code keys and `limit=` their
+    /// entries carry, and the log index of the built logs.
     async fn rebuild(&self, footers: &[(String, fg_partitions::LogFooter)]) -> Result<()> {
-        let mut written: std::collections::BTreeSet<String> = Default::default();
-        let mut jobs: std::collections::BTreeMap<String, (i64, i64)> = Default::default();
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut written: BTreeSet<String> = Default::default();
+        let mut jobs: BTreeMap<String, (i64, i64)> = Default::default();
+        let mut codes: BTreeSet<(&str, &str, &str, &str)> = Default::default();
+        let mut limited: BTreeSet<&str> = Default::default();
+        // Per table, the job and the computed columns of each version the logs made.
+        type Made<'a> = (&'a str, Option<Vec<String>>);
+        let mut made: BTreeMap<&str, BTreeMap<u64, Made>> = Default::default();
         for (path, footer) in footers {
             for e in &footer.entries {
                 written.insert(e.table.clone());
@@ -682,6 +689,24 @@ impl ProjectHost {
                     .or_insert((footer.written, footer.written));
                 span.0 = span.0.min(footer.written);
                 span.1 = span.1.max(footer.written);
+                for (part, code) in &e.codes {
+                    codes.insert((&e.job, &e.table, part, code));
+                }
+                if e.limited {
+                    limited.insert(&e.job);
+                }
+            }
+            for (e, b) in footer.entries.iter().zip(footer.built.iter().flatten()) {
+                if let fg_partitions::Built::Applied(Some(v)) = b {
+                    let at = made.entry(&e.table).or_default();
+                    let columns = match at.remove(v) {
+                        Some((_, before)) => {
+                            fg_partitions::cell_columns([before, e.columns.clone()])
+                        }
+                        None => e.columns.clone(),
+                    };
+                    at.insert(*v, (&e.job, columns));
+                }
             }
             if let Some(built) = footer.built.as_deref() {
                 let rejected = refused(built);
@@ -709,12 +734,16 @@ impl ProjectHost {
             };
             self.catalog.ensure_table(name, kind).await?;
             for (version, tags) in self.tables.history(name).await? {
-                let job = tags.iter().find(|t| t.starts_with("job-"));
-                if let Some(j) = job {
+                let tag = tags.iter().find(|t| t.starts_with("job-"));
+                if let Some(j) = tag {
                     tagged.insert(j.clone());
                 }
+                let (job, columns) = match made.get(name.as_str()).and_then(|m| m.get(&version)) {
+                    Some((job, columns)) => (Some(*job), columns.as_deref()),
+                    None => (tag.map(String::as_str), None),
+                };
                 self.catalog
-                    .record_commit(name, version, job.map(String::as_str), 0, None)
+                    .record_commit(name, version, job, 0, columns)
                     .await?;
             }
         }
@@ -738,6 +767,12 @@ impl ProjectHost {
                     error: (!ok).then(|| "rebuilt from commit logs: no output tagged".to_string()),
                 })
                 .await?;
+        }
+        for (job, table, part, code) in codes {
+            self.catalog.restore_code(job, table, part, code).await?;
+        }
+        for job in limited {
+            self.catalog.mark_limited(job).await?;
         }
         tracing::warn!(
             logs = footers.len(),
@@ -1911,6 +1946,7 @@ mod tests {
             offset: 0,
             len: 0,
             predicate: None,
+            ..Default::default()
         };
         let refs = || fg_partitions::Write::Refs {
             runs: runs.clone(),
@@ -2238,6 +2274,7 @@ mod tests {
             offset: 0,
             len: 0,
             predicate: None,
+            ..Default::default()
         };
         let mut writes = Vec::new();
         for (table, w) in [
@@ -2338,6 +2375,7 @@ mod tests {
             offset: 0,
             len: 0,
             predicate: None,
+            ..Default::default()
         };
         let mut paths = Vec::new();
         for node in ["a", "b"] {
@@ -2428,6 +2466,7 @@ mod tests {
                 offset: 0,
                 len: 0,
                 predicate: None,
+                ..Default::default()
             };
             let footer = fg_partitions::LogFooter {
                 format: 1,
@@ -2492,6 +2531,7 @@ mod tests {
             offset: 0,
             len: 0,
             predicate: None,
+            ..Default::default()
         };
         let footer = |entries| fg_partitions::LogFooter {
             format: 1,

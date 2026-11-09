@@ -247,9 +247,12 @@ never applied, so no row computed after a lease moved appears in any version.
 
 `fg server` opening a project whose catalog has no tables while its store holds commit
 logs rebuilds the records from the store (the logs' footers and the Lance datasets): one table per dataset (an op output when a log
-wrote it, else editable), each Lance version as a commit (with the job whose tag is on
-it), one job per job id in the logs (`succeeded` when it tagged an output, else
-`failed`), and the log index. The rows a log carried (cache entries, system records) are in
+wrote it, else editable), each Lance version as a commit (with the job and computed
+columns of the log entries that made it, else the job whose tag is on it), one job per job
+id in the logs (`succeeded` when it tagged an output, else `failed`), the code key of each
+step a job computed and whether it ran with `limit=` (each log entry carries those of its
+job and table, `LogEntry::codes` and `LogEntry::limited`), and the log index. The run rule
+then tells steps whose code is behind, or that hold a sample, as before (design §3.4). The rows a log carried (cache entries, system records) are in
 Lance from the moment it was built, before it was replaced by its footer.
 `FOR VERSION AS OF '<job>'` then reads what it read before. Not rebuilt: view definitions,
 recipes, ops, calls and job inputs, which only the coordinator records, and tables kept in
