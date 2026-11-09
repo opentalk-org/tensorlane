@@ -621,15 +621,21 @@ class Project:
         self._runtime.status(id)
         return Job(self, id)
 
-    def _stored_columns(self, table: Table) -> None:
-        """Define on `table` every column with a current recipe that the script does not define."""
+    def _stored_columns(self, tables: list[Table]) -> None:
+        """Define on each of `tables` every column with a current recipe that the script does
+        not define."""
+        if not tables:
+            return
+        names = list(dict.fromkeys(t.name for t in tables))
         found = self.sql(
-            'SELECT "column" FROM fg.recipes WHERE table_name = ? AND current ORDER BY "column"',
-            [table.name],
+            f'SELECT table_name, "column" FROM fg.recipes WHERE table_name IN ({", ".join("?" * len(names))})'
+            ' AND current ORDER BY "column"',
+            names,
         ).to_pylist()
-        for r in found:
-            if r["column"] not in table._columns:
-                self._stored_column(table, r["column"])
+        for table in tables:
+            for r in found:
+                if r["table_name"] == table.name and r["column"] not in table._columns:
+                    self._stored_column(table, r["column"])
 
     def _stored_column(self, table: Table, column: str) -> Column | None:
         """`table[column]` as its current recipe defines it, rebuilt from the job that defined
