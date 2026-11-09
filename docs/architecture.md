@@ -589,8 +589,9 @@ p.run(*data.values(), run, ckpts.eval)                                          
 └──────────────────────────────┘
 ```
 
-Development runs and production runs use the same code. `limit=` only cuts the source,
-and everything computed on the sample is reused by the full run.
+Development runs and production runs use the same code. `limit=` only cuts the source.
+The cells computed on the sample are hits of the full run; calls that read a whole input
+run again (design §3.9).
 
 ## 9. An actor call (section 3.11)
 

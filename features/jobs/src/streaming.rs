@@ -22,6 +22,8 @@ pub(crate) struct Inputs<'p> {
     /// Identities of unlisted inputs that earlier jobs' listed nodes wrote and nothing
     /// changed since, as `identities` of those jobs' plans recorded them.
     pub recorded: &'p BTreeMap<String, BTreeMap<String, Key>>,
+    /// `limit=`: what each listed node computes from a sample is another identity.
+    pub limit: Option<u64>,
 }
 
 /// `count` of the worker serving an op (1 on the implicit default worker).
@@ -63,6 +65,9 @@ struct Identities<'a, 'p> {
 impl Identities<'_, '_> {
     fn self_key(&self, node: &NodeSpec) -> Key {
         let mut h = Hasher::new("fg-self");
+        if let Some(l) = self.inputs.limit {
+            h.field(b"limit").field(&l.to_le_bytes());
+        }
         match &node.kind {
             NodeKind::Call {
                 key_base,

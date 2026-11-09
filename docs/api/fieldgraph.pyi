@@ -172,7 +172,8 @@ class Project:
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these
-        ops. limit: at most N rows from each listed source (dev runs).
+        ops. limit: at most N rows from each listed source (dev runs); a later run without
+        limit also runs the nodes whose sample it reads (docs/design.md 3.9).
         Feedback loops: listing any node runs the whole loop; it ends when its returning
         calls have returned (docs/design.md 3.10).
         Planning errors: a node waiting for complete input downstream of a followed node; a

@@ -325,6 +325,8 @@ declared (`dict`, no annotation) fails with an error saying so.
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
   with its call key and no others; the hit replays their rows to readers in the job.
 - Inside each listed node, only rows/calls without a cache entry compute (section 4).
+- A run without `limit=` also runs the nodes whose output it would read as a limited run
+  left it (section 3.9).
 
 **Continuous jobs (`follow=True`).** Listed nodes keep consuming new rows instead of
 finishing.
@@ -550,8 +552,15 @@ One rule decides what a listed streaming call does:
   results, streamed, with blobs as hashes.
 - `p.get` is the explicit way to bring a value (and its files) to the client; an actor's
   `Future.result` brings back that call's reply (section 3.11).
-- `limit=N` caps rows from each listed source, for dev runs; what it computes is reused by
-  the full run.
+- `limit=N` caps rows from each listed source, for dev runs. Its sample is never what a run
+  without `limit` reads:
+  - a run without `limit` also runs every node whose output, in a table it writes or reads,
+    a limited run committed last; a sample of rows runs the table's producer and all its
+    computed columns;
+  - it fails when planned if the script does not define such a node;
+  - the cells the limited run computed are hits of that run;
+  - calls that read a whole input (N→1, N→M) have another key in a limited run, so the
+    full run computes them.
 - **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
   coordinator, node runtime and workers in-process (direct-call transport) with the same
   semantics, so pipelines are tested under pytest on the code path production uses.

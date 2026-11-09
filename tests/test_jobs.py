@@ -261,6 +261,52 @@ def test_limit_caps_sources_and_full_run_reuses(p):
     assert progress(j2)["double"]["done"] == 40
 
 
+def test_a_run_without_limit_completes_what_a_limited_run_left(p):
+    # Design 3.9: the sample is never what a full run reads, and its cells are hits.
+    src = p.table("src", fg.op(numbers)(n=50))
+    src["d"] = fg.op(double)(src.v)
+    train = p.view("train", "SELECT _id, d FROM src")
+    assert p.run(src, src.d, limit=10).wait().status == "succeeded"
+    j = p.run(train).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(d) AS d FROM train") == [{"n": 50, "d": 50}]
+    assert (progress(j)["double"]["cached"], progress(j)["double"]["done"]) == (10, 40)
+
+
+def test_rerunning_a_limited_source_keeps_the_columns_it_computed(p):
+    src = p.table("src", fg.op(numbers)(n=50))
+    src["d"] = fg.op(double)(src.v)
+    assert p.run(src, src.d, limit=10).wait().status == "succeeded"
+    j = p.run(src).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT count(*) AS n, count(d) AS d FROM src") == [{"n": 50, "d": 50}]
+    assert (progress(j)["double"]["cached"], progress(j)["double"]["done"]) == (10, 40)
+
+
+def sum_of(d: Iterator[int]) -> int:
+    return sum(d)
+
+
+def test_a_call_reading_a_whole_sample_is_not_a_hit_of_the_full_run(p):
+    src = p.table("src", fg.op(numbers)(n=50))
+    src["d"] = fg.op(double)(src.v)
+    s = fg.op(sum_of)(src.d)
+    assert p.run(src, src.d, s, limit=10).wait().status == "succeeded"
+    assert p.get(s) == sum(2 * i for i in range(10))
+    assert p.run(src, src.d, s).wait().status == "succeeded"
+    assert p.get(s) == sum(2 * i for i in range(50))
+
+
+def test_reading_a_sample_a_script_does_not_define_is_an_error(p):
+    src = p.table("src", fg.op(numbers)(n=50))
+    src["d"] = fg.op(double)(src.v)
+    assert p.run(src, src.d, limit=10).wait().status == "succeeded"
+    q = fresh(p)
+    train = q.view("train", "SELECT _id, d FROM src")
+    with pytest.raises(Exception, match="limit="):
+        q.run(train)
+
+
 def test_logs_are_captured_per_job(p):
     def talk(x: int) -> int:
         print(f"row {x}")

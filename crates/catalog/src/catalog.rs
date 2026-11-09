@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -229,7 +229,7 @@ impl Catalog {
     }
 
     /// The tables whose files and blobs machines keep in their disk cache (`disk_cache=`).
-    pub async fn disk_cached(&self) -> Result<std::collections::BTreeSet<String>> {
+    pub async fn disk_cached(&self) -> Result<BTreeSet<String>> {
         let rows = sqlx::query("SELECT name FROM disk_cached WHERE project = $1")
             .bind(&self.project)
             .fetch_all(&self.pool)
@@ -536,14 +536,13 @@ impl Catalog {
         Ok(())
     }
 
-    /// The identities `table` at `lance_version` still has from the jobs that wrote it (by
-    /// `col`, as in `record_identities`): the rows', when the last commit of rows came from a
-    /// succeeded job that recorded them, and each column's, when its last commit did.
-    pub async fn identities(
+    /// The job of the last commit of `table`'s rows at or before `lance_version`, and of each
+    /// column committed alone after it (a commit of rows may write any column).
+    async fn last_writers(
         &self,
         table: &str,
         lance_version: u64,
-    ) -> Result<BTreeMap<String, String>> {
+    ) -> Result<(Option<String>, BTreeMap<String, Option<String>>)> {
         let rows = sqlx::query(
             "SELECT job, columns FROM table_versions WHERE project = $1 AND tbl = $2 AND lance_version <= $3 ORDER BY seq DESC",
         )
@@ -553,24 +552,30 @@ impl Catalog {
         .fetch_all(&self.pool)
         .await
         .map_err(err)?;
-        // The job of each column's last commit; a commit of rows may write any column.
-        let mut last: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut rows_job: Option<Option<String>> = None;
+        let mut columns: BTreeMap<String, Option<String>> = BTreeMap::new();
         for r in rows {
             let job: Option<String> = r.try_get(0).map_err(err)?;
             match r.try_get::<Option<String>, _>(1).map_err(err)? {
-                None => {
-                    rows_job = Some(job);
-                    break;
-                }
+                None => return Ok((job, columns)),
                 Some(c) => {
                     for c in serde_json::from_str::<Vec<String>>(&c).unwrap_or_default() {
-                        last.entry(c).or_insert_with(|| job.clone());
+                        columns.entry(c).or_insert_with(|| job.clone());
                     }
                 }
             }
         }
-        let rows_job = rows_job.flatten();
+        Ok((None, columns))
+    }
+
+    /// The identities `table` at `lance_version` still has from the jobs that wrote it (by
+    /// `col`, as in `record_identities`): the rows', when the last commit of rows came from a
+    /// succeeded job that recorded them, and each column's, when its last commit did.
+    pub async fn identities(
+        &self,
+        table: &str,
+        lance_version: u64,
+    ) -> Result<BTreeMap<String, String>> {
+        let (rows_job, last) = self.last_writers(table, lance_version).await?;
         let recorded = sqlx::query(
             "SELECT i.job, i.col, i.key FROM identities i JOIN jobs j ON j.project = i.project AND j.id = i.job \
              WHERE i.project = $1 AND i.tbl = $2 AND j.status = 'succeeded'",
@@ -589,6 +594,49 @@ impl Catalog {
             }
         }
         Ok(out)
+    }
+
+    /// Record that a job runs with `limit=`: what it commits is a sample.
+    pub async fn mark_limited(&self, job: &str) -> Result<()> {
+        sqlx::query("INSERT INTO limited (project, job) VALUES ($1, $2)")
+            .bind(&self.project)
+            .bind(job)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// The jobs that ran with `limit=`.
+    pub async fn limited_jobs(&self) -> Result<BTreeSet<String>> {
+        let rows = sqlx::query("SELECT job FROM limited WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(|r| r.try_get(0).map_err(err)).collect()
+    }
+
+    /// What of `table` at `lance_version` one of the `limited` jobs committed last: "" for
+    /// its rows, else the names of the columns whose cells it wrote, as `col` in
+    /// `record_identities`.
+    pub async fn limited_parts(
+        &self,
+        table: &str,
+        lance_version: u64,
+        limited: &BTreeSet<String>,
+    ) -> Result<Vec<String>> {
+        let (rows_job, columns) = self.last_writers(table, lance_version).await?;
+        let is_limited = |job: &Option<String>| job.as_ref().is_some_and(|j| limited.contains(j));
+        let mut parts: Vec<String> = columns
+            .into_iter()
+            .filter(|(_, job)| is_limited(job))
+            .map(|(c, _)| c)
+            .collect();
+        if is_limited(&rows_job) {
+            parts.insert(0, String::new());
+        }
+        Ok(parts)
     }
 
     // ── recipes ────────────────────────────────────────────────────────────────

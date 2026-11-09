@@ -149,7 +149,10 @@ impl Coordinator {
     /// Plan a run (design §3.4) and record the job. Nothing has run when this returns.
     pub async fn submit(&self, req: RunRequest) -> Result<JobPlan> {
         let index = GraphIndex::new(&req.graph)?;
-        let (listed, live_tables) = index.listed(&req.targets)?;
+        let (listed, live_tables) = match req.limit {
+            Some(_) => index.listed(&req.targets)?,
+            None => self.listed_completing_samples(&index, &req.targets).await?,
+        };
         crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
         for op in &req.refresh {
             // store=False ops run inside whoever reads them and have no cache to ignore.
@@ -244,6 +247,9 @@ impl Coordinator {
             error: None,
         };
         self.catalog.insert_job(&row).await?;
+        if req.limit.is_some() {
+            self.catalog.mark_limited(&job_id).await?;
+        }
         self.catalog
             .set_job_graph(
                 &job_id,
@@ -574,6 +580,7 @@ impl Coordinator {
                 live_tables: &live_tables,
                 versions: &versions,
                 recorded: &recorded,
+                limit: req.limit,
             },
         )?;
         let identities: Vec<(String, String, String)> = streaming
@@ -634,6 +641,74 @@ impl Coordinator {
             idle_ms: req.idle_ms,
             stores: Default::default(),
         })
+    }
+
+    /// The nodes a job without `limit=` runs: its targets', plus every node whose output, among
+    /// the tables they write or read, a job with `limit=` committed last (design §3.9). Where
+    /// it committed rows, the table's producer and all its computed columns run.
+    async fn listed_completing_samples(
+        &self,
+        index: &GraphIndex<'_>,
+        targets: &[Target],
+    ) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+        let limited = self.catalog.limited_jobs().await?;
+        if limited.is_empty() {
+            return index.listed(targets);
+        }
+        let mut targets = targets.to_vec();
+        let mut checked = BTreeSet::new();
+        loop {
+            let (listed, live_tables) = index.listed(&targets)?;
+            let mut more = BTreeSet::new();
+            for id in &listed {
+                let written = index
+                    .table_of(id)
+                    .or_else(|| index.column_of(id).map(|(t, _)| t))
+                    .map(str::to_string);
+                let read = index.inputs(index.node(id)?).into_iter().map(|i| i.table);
+                for t in written.into_iter().chain(read) {
+                    if t.starts_with("fg.")
+                        || fg_sql::project_table(&t).is_some()
+                        || !checked.insert(t.clone())
+                    {
+                        continue;
+                    }
+                    let Some(v) = self.tables.latest_version(&t).await? else {
+                        continue;
+                    };
+                    let parts = self.catalog.limited_parts(&t, v, &limited).await?;
+                    let rows = parts.iter().any(String::is_empty);
+                    let columns = index.table(&t).map_or(&[][..], |s| s.columns.as_slice());
+                    let unknown = parts.iter().find(|part| match part.as_str() {
+                        "" => index.producer(&t).is_none(),
+                        c => !columns.iter().any(|x| x.name == c),
+                    });
+                    if let Some(part) = unknown {
+                        let what = match part.as_str() {
+                            "" => format!("{t}'s rows"),
+                            c => format!("{t}.{c}"),
+                        };
+                        return Err(Error::Planning(format!(
+                            "{what} hold the sample of a run with limit=, which a run without \
+                             limit completes: define {t} and its columns in this script"
+                        )));
+                    }
+                    if rows && let Some(p) = index.producer(&t) {
+                        more.insert(p.id.clone());
+                    }
+                    for c in columns {
+                        if rows || parts.contains(&c.name) {
+                            more.insert(c.node.clone());
+                        }
+                    }
+                }
+            }
+            more.retain(|n| !listed.contains(n));
+            if more.is_empty() {
+                return Ok((listed, live_tables));
+            }
+            targets.extend(more.into_iter().map(|node| Target::Node { node }));
+        }
     }
 
     /// Tag a job's outputs with the job id at their final version (`FOR VERSION AS OF
