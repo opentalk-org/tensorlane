@@ -669,13 +669,14 @@ One rule decides what a listed streaming call does:
   `Future.result` brings back that call's reply (section 3.11).
 - `limit=N` caps the rows a run takes from each root it reads, whatever the targets, for
   dev runs: the first N rows of each listed source call, and of each editable table a
-  listed node reads (in `_pos` order; every stream over it and each pass of a stream reads
-  the same N rows). Its sample is never what a run without `limit` reads:
+  listed node reads (in `_pos` order; every stream over it, each pass of a stream and every
+  view over it reads the same N rows). Its sample is never what a run without `limit` reads:
   - a run without `limit` that reads a step holding a limited run's sample fails when
     planned, naming the step and the run that completes it (section 3.4);
   - the cells the limited run computed are hits of that run;
-  - calls that read a whole input (N→1, N→M), and the cells of a per-row op with a stream
-    parameter, have another key for each limit, so the full run computes them.
+  - calls that read a whole input (N→1, N→M), the cells of a per-row op with a stream
+    parameter, and views over a capped table have another key for each limit, so the full
+    run computes them.
 - **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
   coordinator, node runtime and workers in-process (direct-call transport) with the same
   semantics, so pipelines are tested under pytest on the code path production uses.

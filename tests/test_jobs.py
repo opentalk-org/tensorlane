@@ -313,6 +313,20 @@ def test_a_cell_over_a_capped_stream_is_keyed_by_the_limit(p):
         assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [plus, plus + 1, plus + 2], limit
 
 
+def test_a_view_over_a_capped_root_holds_the_sample_until_a_full_run(p):
+    s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
+    rowwise = p.view("rowwise", "SELECT _id, x FROM s WHERE x >= 0")
+    counted = p.view("counted", "SELECT 'all' AS _id, count(*) AS n FROM s")
+    both = p.table("both")
+    both.sources["s"] = s
+    for limit, n in [(10, 10), (None, 50), (20, 20), (None, 50)]:
+        j = p.run(rowwise, counted, both, limit=limit).wait()
+        assert j.status == "succeeded", j._error
+        assert rows(p, "SELECT count(*) AS n FROM rowwise") == [{"n": n}], limit
+        assert rows(p, "SELECT n FROM counted") == [{"n": n}], limit
+        assert rows(p, "SELECT count(*) AS n FROM both") == [{"n": n}], limit
+
+
 def bundled(p, job_id: str, name: str) -> str:
     """A file of the code bundle `fg.jobs` records for a job."""
     [job] = rows(p, "SELECT bundle FROM fg.jobs WHERE id = ?", [job_id])
@@ -1382,7 +1396,7 @@ def test_an_editable_table_a_reopened_definition_reads_is_an_editable_root(p, mo
     t2 = q.table("t")
     q.table("refs").append([{"id": "3", "v": 5}])
     assert q.run(t2, limit=1).wait().status == "succeeded"
-    assert rows(q, "SELECT count(*) AS n FROM t") == [{"n": 3}], "limit=1 takes no row past the first of refs"
+    assert rows(q, "SELECT count(*) AS n FROM t") == [{"n": 1}], "limit=1 takes the first row of refs only"
     job = q.run(t2, follow=True)
     try:
         wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 4}], what="every row of refs")

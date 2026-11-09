@@ -83,6 +83,9 @@ struct ArmRecord {
     table: String,
     rank: u64,
     version: u64,
+    /// The rows of the input it read, when `limit=` capped it.
+    #[serde(default)]
+    limit: Option<u64>,
 }
 
 /// What a computation of a table with sources sends downstream as fresh: rows of `sources`
@@ -238,6 +241,13 @@ impl ViewStage {
         };
         let mut def = Hasher::new("fg-view-def");
         def.field(fg_sql::normalized_sql(&sql).as_bytes());
+        // A view over a root `limit=` caps holds a sample: neither a hit nor maintained for
+        // a run that reads another number of its rows.
+        for t in &inputs {
+            if let Some(cap) = ctx.plan.cap(t) {
+                def.field(t.as_bytes()).field(&cap.to_le_bytes());
+            }
+        }
         let read_in_graph = index
             .spec
             .nodes
@@ -380,6 +390,10 @@ impl ViewStage {
 
     fn snapshot(&self, ctx: &Ctx, versions: &BTreeMap<String, u64>) -> Snapshot {
         Snapshot {
+            caps: versions
+                .keys()
+                .filter_map(|t| Some((t.clone(), ctx.plan.cap(t)?)))
+                .collect(),
             versions: versions
                 .iter()
                 .filter(|(_, v)| **v > 0)
@@ -1062,6 +1076,9 @@ impl ViewStage {
         key.field(record.table.as_bytes())
             .field(&record.rank.to_le_bytes())
             .field(&record.version.to_le_bytes());
+        if let Some(l) = record.limit {
+            key.field(b"limit").field(&l.to_le_bytes());
+        }
         ctx.control
             .record_call(CallRecord {
                 id: new_call_id(),
@@ -1093,6 +1110,7 @@ impl ViewStage {
             table: s.table.clone(),
             rank: s.rank,
             version,
+            limit: ctx.plan.cap(&s.table),
         };
         let exists = ctx.tables.latest(&self.name).await?.is_some();
         let prev = self.source_record(ctx, s).await?.filter(|_| exists);
@@ -1101,7 +1119,12 @@ impl ViewStage {
         }
         let diff = match &prev {
             Some(p)
-                if p.table == now.table && p.rank == now.rank && p.version > 0 && version > 0 =>
+                if p.table == now.table
+                    && p.rank == now.rank
+                    && p.limit.is_none()
+                    && now.limit.is_none()
+                    && p.version > 0
+                    && version > 0 =>
             {
                 match (
                     ctx.tables.at(&s.table, p.version).await,
@@ -1253,7 +1276,9 @@ impl ViewStage {
         else {
             return Ok(None);
         };
+        // A diff's rows are not the first rows a cap keeps.
         if self.reads_system
+            || self.inputs.iter().any(|t| ctx.plan.cap(t).is_some())
             || ctx.tables.latest(&self.name).await?.is_none()
             || self.inputs.iter().any(|t| !prev.inputs.contains_key(t))
         {
@@ -1435,6 +1460,7 @@ impl ViewStage {
                 table: s.table.clone(),
                 rank: s.rank,
                 version,
+                limit: ctx.plan.cap(&s.table),
             };
             self.record_source(ctx, s, &record).await?;
         }
