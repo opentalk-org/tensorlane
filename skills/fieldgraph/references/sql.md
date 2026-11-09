@@ -37,6 +37,7 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `reaches[1]` is `module.qualname=hash` of the op's function or class; the rest of
   `reaches` lists every project function it calls.
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
+- A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.
 - `fg diagram` draws the current tables, views and ops as boxes; `fg diagram --json`
   prints the same as JSON.
 
