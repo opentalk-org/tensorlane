@@ -200,6 +200,28 @@ def test_scale_out_gives_what_one_node_gives(tmp_path, monkeypatch, module, coun
     assert results[0] == results[1]
 
 
+def test_a_partitioned_job_is_leased_again_after_a_coordinator_restart(tmp_path, monkeypatch, module, counter):
+    """A restarted coordinator does not know the partition leases it handed out: nodes do
+    not report them when they rejoin, and the job is leased again after the rejoin grace."""
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h)
+        m = ops(module, counter.path, slow_host="a", delay=0.02)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(600)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d)
+        wait_for(lambda: len(counter()) > 100, what="rows computed")
+        c.kill_server()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert p2.job(job.id).wait(180).status == "succeeded", p2.job(job.id)._error
+        assert rows(p2, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 600
+    finally:
+        c.close()
+
+
 def test_partition_count_is_fixed_per_project(tmp_path, monkeypatch):
     c = Cluster(tmp_path, FG_PARTITIONS="256")
     try:

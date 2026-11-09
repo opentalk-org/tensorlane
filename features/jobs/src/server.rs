@@ -1358,6 +1358,7 @@ impl Server {
             let running: Vec<(String, u64)> =
                 serde_json::from_value(args["jobs"].clone()).unwrap_or_default();
             let mut adopted = Vec::new();
+            let mut cancelled = Vec::new();
             {
                 let mut jobs = self.jobs.lock().unwrap();
                 for (job, generation) in running {
@@ -1365,6 +1366,11 @@ impl Server {
                         && e.generation == generation
                         && e.home.is_none()
                     {
+                        if e.cancelled {
+                            cancelled.push((job.clone(), e.project.clone(), e.plan.clone()));
+                            jobs.remove(&job);
+                            continue;
+                        }
                         tracing::info!(%job, node = %id, generation, "adopted after rejoin");
                         e.home = Some(id.clone());
                         adopted.push((e.project.clone(), e.plan.clone()));
@@ -1377,6 +1383,19 @@ impl Server {
                     .coordinator
                     .adopt(&plan)
                     .await?;
+            }
+            // A cancel the node may have missed while it was away: it ends the job now.
+            if !cancelled.is_empty() {
+                self.save()?;
+            }
+            for (job, project, plan) in cancelled {
+                let _ = peer
+                    .send_message(Message::Cancel { job: job.clone() })
+                    .await;
+                let host = self.project(&project).await?;
+                host.coordinator.adopt(&plan).await?;
+                host.finish(&job, JobOutcome::Cancelled).await?;
+                self.job_done(&job).await;
             }
         }
         let identity = self.authority.issue(

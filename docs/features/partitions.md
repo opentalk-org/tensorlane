@@ -50,7 +50,9 @@ side).
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
-  back; nothing means the job is over for that node.
+  back; nothing means the job is over for that node. A lease of the job that comes after
+  the node stopped asking (a restarted coordinator leases its partitioned jobs again)
+  makes it ask again.
 - **Locality.** A node asking `next_chunk` gets first a queued range overlapping one it
   last finished in that project, whose data its disk cache likely holds (design §7);
   else the front of the queue. The coordinator remembers one holder per range, in memory.
@@ -200,7 +202,7 @@ side).
 ┌───────────────────────┐ commit logs ┌─────────────┐ new fragments ┌──────────────────┐
 │ home node: source     ├────────────>│ coordinator ├──────────────>│ lease: 1→1 ops   │
 │ writes `events` rows  │             │ builds them │ (Lance)       │ over its range   │
-│                       │  produced   │ into Lance  │  produced?    │ push to the home │
+│                       │  reports v  │ into Lance  │  asks for v   │ push to the home │
 │ last flush ───────────┼────────────>│ table: v    │<──────────────┤ node, end at v   │
 └───────────────────────┘             └─────────────┘               └──────────────────┘
 ```
