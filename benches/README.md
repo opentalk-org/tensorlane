@@ -1547,12 +1547,27 @@ over the 3 nodes. Source job + first run, in seconds:
 | v0.3.0, source job `p.run(t, t.y)` | 35.1, 41.9, 36.4 | 21.0, 21.3, 10.9 (partial) | 56.1, 63.2 |
 | `df18531` | 36.0, 34.4, 41.3, 36.7 | 10.0 (partial), 21.5, failed, 21.6 | 55.9, 58.3 |
 | `b54701d` | 34.6, 38.0 | 11.6 (partial), 29.3 | 67.3 |
+| `5ffe6d5` | 33.4, 34.1 | 18.0, 18.9 | 51.4, 53.0 |
+| `437287c` (one `_id` index per log) | 30.7, 28.9 | 19.6, 19.3 | 50.3, 48.2 |
+| the commit that added these rows (tailing leases) | 14.3, 14.1 | 19.3, 18.7 | 33.6, 32.8 |
 
 - "partial": the first run reports `succeeded`, but `split` reads 526 400–597 568 of the
   1 000 000 rows of `events`. Then `parts` and `pos` hold 53–60 % of their rows. It happens in
   1 of 3 runs at v0.3.0 when the source job lists `t.y`, and in 2 of 6 runs at the later
   commits. Right after the source job, all 1 000 000 rows of `y` are readable. It did not
   happen in 3 runs of 300 000 rows.
+- The last three rows are a third session (load 1.5–4.2, no v0.3.0 runs), every run
+  with all rows (no "partial").
+- Up to `437287c`, `y` streams on node a. Node a takes 22–23 CPU s at `5ffe6d5`: a commit
+  log folded each write of cells into the log's rows by hashing the `_id`s of every
+  earlier write again; `437287c` indexes them once. At `437287c` the source job alone
+  (1M rows, 3 nodes) makes 3168 `inc` calls of 316 rows on average (the source's
+  batches), node a takes 17.8 CPU s against 1.3 for the source without `y`, and `inc`
+  waits 27 s for a free lane.
+- With tailing leases ([partitions.md](../docs/features/partitions.md), "Tailing a
+  source") `y` runs in leases on nodes b and c over the source's commits: 1954 calls,
+  1.9 CPU s on each node. The first `inc` call starts 2.8 s after the source does, before
+  it ends (5.0 s).
 - "failed": the first run failed with `protocol: peer closed`. One run at 300 000 rows
   failed with a `dedup` WorkerDied. Both happened while other sessions used 15 of the 21 GB.
 

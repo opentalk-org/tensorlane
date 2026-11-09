@@ -1584,9 +1584,13 @@ impl Tables {
     pub async fn scan_addressed(
         &self,
         ds: &Dataset,
+        fragments: Option<Vec<lance::table::format::Fragment>>,
         batch_rows: usize,
     ) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
         let mut sc = ds.scan();
+        if let Some(f) = fragments {
+            sc.with_fragments(f);
+        }
         sc.with_row_address();
         in_table_order(&mut sc, ds).await?;
         sc.batch_size(batch_rows);
@@ -3455,7 +3459,7 @@ mod layout_tests {
             .0;
         // r3's cell carries the address it was read at.
         let read: Vec<RecordBatch> = t
-            .scan_addressed(&before, 100)
+            .scan_addressed(&before, None, 100)
             .await
             .unwrap()
             .try_collect()
@@ -3502,7 +3506,7 @@ mod layout_tests {
     async fn positions(t: &Tables) -> Vec<u64> {
         let ds = t.latest("t").await.unwrap().unwrap();
         let read: Vec<RecordBatch> = t
-            .scan_addressed(&ds, 100)
+            .scan_addressed(&ds, None, 100)
             .await
             .unwrap()
             .try_collect()

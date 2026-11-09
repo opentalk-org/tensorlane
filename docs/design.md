@@ -1310,8 +1310,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
-  other listed steps (1→N ops, streaming calls, views) on the home node, each lease pushes its rows
-  to the home node over node-to-node TCP as they are computed, and commits behind them.
+  other listed steps (1→N ops, streaming calls, views, the source of a table they compute
+  columns of) on the home node, each lease pushes its rows to the home node over
+  node-to-node TCP as they are computed, and commits behind them. Leases over a table a
+  source fills in the same job read its rows as they commit.
   The home node merges the leases' streams by `_pos`; a lease run again under a newer
   generation replaces the older one's rows, and rows already passed on are dropped, so its
   steps read each row once, in table order.

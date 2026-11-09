@@ -30,9 +30,10 @@ jobs inside one organization), SQL over the other projects of the organization
 (`project.table`), read-only shares of single tables to other organizations (`fg share`,
 `org.project.table`, read on an operator node), worker environments without the node's
 cloud credentials, operator nodes that run process workers only under a host policy, host
-policies and client-owned stores per organization (`docs/features/auth.md`). Scale-out runs per-row ops over committed tables as partition
-leases across node runtimes, commits through per-machine commit logs that the coordinator
-fences by lease generation, and an empty catalog is rebuilt from those logs
+policies and client-owned stores per organization (`docs/features/auth.md`). Scale-out runs
+per-row ops over committed tables, and over a new table a source of the same job fills as
+it commits, as partition leases across node runtimes, commits through per-machine commit
+logs that the coordinator fences by lease generation, and an empty catalog is rebuilt from those logs
 (`docs/features/partitions.md`); `by=` keys hash to 4096 buckets, each one call that moves
 with its state. Blobs are packed into `store/blobs.lance`, one fragment per commit.
 Scale-out is measured on up to 4 simulated machines on one 6-core host (network, mount and

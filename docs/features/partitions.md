@@ -34,9 +34,10 @@ side).
 - A job splits by partition when every listed node is a per-row op (1→1, 1→N) over
   committed tables: no streaming, source or value calls, views, loops, live tables,
   `follow=True` or `limit=`. It needs two or more ready node runtimes.
-- A job whose listed 1→1 ops are over committed tables, next to other listed steps
-  (1→N ops, streaming calls, N→1 and value calls, views), splits too: its 1→1 ops run in
-  partition leases, the rest on its home node, which reads their rows as they come
+- A job whose listed 1→1 ops are over committed tables, or over a table its listed
+  source fills in this job ("Tailing a source" below), next to other listed steps (1→N
+  ops, streaming calls, N→1 and value calls, views, that source), splits too: its 1→1 ops
+  run in partition leases, the rest on its home node, which reads their rows as they come
   ("Streaming into the home node" below). Its leases go to the nodes other than the home
   node that can host the per-row ops' workers (the home node runs every other step and
   the merge), and each such node runs them on its own share of those workers' processes
@@ -192,6 +193,33 @@ side).
 - The job ends when every lease is done and the home node's steps finished. A failed lease
   cancels the home node's steps; a failed or cancelled home node cancels the leases. A lost
   home node fails the job (not re-leased).
+
+## Tailing a source
+
+```
+┌───────────────────────┐ commit logs ┌─────────────┐ new fragments ┌──────────────────┐
+│ home node: source     ├────────────>│ coordinator ├──────────────>│ lease: 1→1 ops   │
+│ writes `events` rows  │             │ builds them │ (Lance)       │ over its range   │
+│                       │  produced   │ into Lance  │  produced?    │ push to the home │
+│ last flush ───────────┼────────────>│ table: v    │<──────────────┤ node, end at v   │
+└───────────────────────┘             └─────────────┘               └──────────────────┘
+```
+
+- A listed 1→1 column of a table whose listed source runs in the same job splits when
+  the source has no `resume=` and the table had no version when the job was planned
+  (`JobPlan::new_tables`): its rows are then appends, in table order. Any other listed
+  producer keeps the job on one node.
+- The home node runs the source, which commits its rows through the node's commit log;
+  no table stage reads them there. Once the source's last flush is built into Lance, the
+  home node reports that version of the table to the coordinator (`produced`).
+- Each lease reads the table as it commits: every 200 ms it opens the latest version and
+  scans the fragments it has not read, keeping its partitions' rows after the last
+  position it read (a compaction rewrites fragments it read before). It asks the
+  coordinator for the reported version and ends once it read a version at or past it.
+- Rows reach the leases once their log is built: a commit interval after the source
+  wrote them, or at 64 MB.
+- A lease waiting for the source's commits writes no log, yet is not handed off: every
+  lease of the job ends with the source, so no node of the job is idle before then.
 
 ## Reads before commits
 

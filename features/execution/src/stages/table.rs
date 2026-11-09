@@ -528,6 +528,16 @@ impl TableStage {
                 this.drive(&ctx, msgs, &outs).await?;
             }
             None if this.table.starts_with("fg.") => this.follow_system(&ctx, &outs).await?,
+            None if ctx.plan.partition.is_some()
+                && ctx
+                    .plan
+                    .split
+                    .as_ref()
+                    .is_some_and(|s| s.tailed.contains(&this.table)) =>
+            {
+                let msgs = this.clone().tail(ctx.clone());
+                this.drive(&ctx, msgs, &outs).await?;
+            }
             None => {
                 let version = ctx.plan.fixed.get(&this.table).copied();
                 let ds = match version {
@@ -545,7 +555,7 @@ impl TableStage {
                     };
                     let scan = ctx
                         .tables
-                        .scan_addressed(&ds, ctx.config.batch_rows)
+                        .scan_addressed(&ds, None, ctx.config.batch_rows)
                         .await?;
                     let msgs = futures::stream::try_unfold(
                         (scan, left, this.clone(), ctx.clone()),
@@ -710,6 +720,75 @@ impl TableStage {
             .unwrap_or(1);
         let timed = self.columns.iter().any(|c| c.op.options.timeout.is_some());
         ChunkRows::new(min, if timed { min } else { batch_rows }, lanes)
+    }
+
+    /// A partition lease's rows of a table its source fills on the home node of a split job
+    /// (`SplitPlan::tailed`), as they commit: the fragments of each version not read yet,
+    /// less the rows at or before the last one read (a compaction rewrites fragments read
+    /// before), until it read a version holding every row the source wrote.
+    fn tail(self: Arc<Self>, ctx: Arc<Ctx>) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        struct Tail {
+            read: std::collections::HashSet<u64>,
+            last: Option<Vec<u64>>,
+            end: Option<u64>,
+            scan: Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
+            done: bool,
+        }
+        let start = Tail {
+            read: Default::default(),
+            last: None,
+            end: None,
+            scan: None,
+            done: false,
+        };
+        futures::stream::try_unfold((start, self, ctx), |(mut t, this, ctx)| async move {
+            loop {
+                if let Some(scan) = t.scan.as_mut() {
+                    let Some(b) = scan.try_next().await? else {
+                        t.scan = None;
+                        continue;
+                    };
+                    let b = in_partitions(&b, ctx.plan.partition.unwrap())?;
+                    let b = after_pos(&b, t.last.as_deref())?;
+                    if b.num_rows() == 0 {
+                        continue;
+                    }
+                    t.last = last_pos(&b)?;
+                    let m = Msg::rows(this.mask_stale(&ctx, b)?, false);
+                    return Ok(Some((m, (t, this, ctx))));
+                }
+                if t.done {
+                    return Ok(None);
+                }
+                ctx.check_cancelled()?;
+                if t.end.is_none() {
+                    t.end = ctx.control.produced(&this.table, None).await?;
+                }
+                let ds = ctx.tables.latest(&this.table).await?;
+                let version = ds.as_ref().map_or(0, |d| d.version().version);
+                t.done = t.end.is_some_and(|v| version >= v);
+                if let Some(ds) = ds {
+                    let fresh: Vec<_> = ds
+                        .get_fragments()
+                        .iter()
+                        .filter(|f| t.read.insert(f.id() as u64))
+                        .map(|f| f.metadata().clone())
+                        .collect();
+                    if !fresh.is_empty() {
+                        let scan = ctx
+                            .tables
+                            .scan_addressed(&ds, Some(fresh), ctx.config.batch_rows)
+                            .await?;
+                        t.scan = Some(scan.boxed());
+                        continue;
+                    }
+                }
+                if !t.done {
+                    tokio::time::sleep(TAIL_POLL).await;
+                }
+            }
+        })
+        .boxed()
     }
 
     /// A listed editable table is read live (design §3.4): edits after the version read at
@@ -1492,10 +1571,27 @@ async fn reread(
     };
     let read = ds.version().version;
     let rows = tables
-        .scan_addressed(&ds, batch_rows)
+        .scan_addressed(&ds, None, batch_rows)
         .await?
         .map(|b| b.map(|b| Msg::rows(b, true)));
     Ok((read, gone.chain(rows).boxed()))
+}
+
+/// How often a partition lease looks for new commits of a table it tails.
+const TAIL_POLL: Duration = Duration::from_millis(200);
+
+/// The rows of `b` after position `last`.
+fn after_pos(b: &RecordBatch, last: Option<&[u64]>) -> Result<RecordBatch> {
+    let Some(last) = last else {
+        return Ok(b.clone());
+    };
+    let pos = crate::split::positions(b)?;
+    let keep: BooleanArray = pos.iter().map(|p| Some(p.as_slice() > last)).collect();
+    arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
+}
+
+fn last_pos(b: &RecordBatch) -> Result<Option<Vec<u64>>> {
+    Ok(crate::split::positions(&b.slice(b.num_rows().saturating_sub(1), 1))?.pop())
 }
 
 fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBatch> {

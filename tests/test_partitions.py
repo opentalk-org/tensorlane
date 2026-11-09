@@ -403,6 +403,12 @@ def streaming_ops(module, ec, slow=0.0):
             note(op="split", x=d)
             yield {{"part": 0, "v": d}}
             yield {{"part": 1, "v": -d}}
+
+        def numbers(n: int, pause: float = 0.0) -> Iterator[dict]:
+            for i in range(n):
+                if i % 20 == 0:
+                    time.sleep(pause)
+                yield {{"id": f"r{{i}}", "x": i}}
         """
     )
 
@@ -445,6 +451,70 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
             c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
         )
         assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+    finally:
+        c.close()
+
+
+def test_a_source_and_its_1_to_1_column_in_one_job_split_by_partition(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out).wait(180)
+        assert job.status == "succeeded", job._error
+        leases = catalog(
+            c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+        )
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        ec = counter()
+        doubled = [e for e in ec if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(1500)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b", "c"}
+        consumed = [e for e in ec if e["op"] == "consume"]
+        assert [e["x"] for e in consumed] == list(range(1500)), "the consumer reads rows in table order"
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 1500
+    finally:
+        c.close()
+
+
+def test_leases_tailing_a_source_read_each_row_once_across_compactions(
+    tmp_path, monkeypatch, module, counter
+):
+    import lance
+
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="50")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        n = 6000
+        t = p.table("nums", source(n=n, pause=0.02))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out).wait(300)
+        assert job.status == "succeeded", job._error
+        assert sorted(e["x"] for e in counter() if e["op"] == "double") == list(range(n))
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(n)]
+        ds = lance.dataset(str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance"))
+        versions = [ds.checkout_version(v["version"]) for v in ds.versions()]
+        ids = [{f.fragment_id for f in v.get_fragments()} for v in versions]
+        rewrote = next(i for i in range(1, len(ids)) if ids[i - 1] - ids[i])
+        assert versions[rewrote].count_rows() < n, "a compaction ran while the source still wrote"
     finally:
         c.close()
 

@@ -380,7 +380,7 @@ mod tests {
         let keep = |x: i64| (2_000..9_000).contains(&x) || (15_000..25_000).contains(&x);
         let mut runs = RunBuilder::new(base.clone());
         let mut want = Vec::new();
-        let mut scan = t.scan_addressed(&base, 4096).await.unwrap();
+        let mut scan = t.scan_addressed(&base, None, 4096).await.unwrap();
         while let Some(b) = scan.try_next().await.unwrap() {
             let a = b
                 .column_by_name(ROWADDR_COLUMN)

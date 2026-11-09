@@ -321,6 +321,10 @@ struct JobEntry {
     /// Nodes other than the home node that run its workers (not partition leases).
     #[serde(skip)]
     placed: Vec<String>,
+    /// Per table a split job's leases read as it commits (`SplitPlan::tailed`), the version
+    /// holding every row its source wrote, once the home node reported it.
+    #[serde(default)]
+    produced: BTreeMap<String, u64>,
 }
 
 /// The partition leases of a job: handed to node runtimes as they ask, moved off slow nodes
@@ -469,9 +473,10 @@ fn partitionable(plan: &JobPlan) -> bool {
 
 /// The per-row part of a job that splits by partition while its other listed steps (1→N
 /// ops among them) run on the home node, reading its rows as they come (design §7): its
-/// listed 1→1 columns, over tables no listed step produces, and those tables. `None` when there is no such part or
+/// listed 1→1 columns, over tables no listed step produces or a listed source fills in
+/// this job (`Split::tailed`), and those tables. `None` when there is no such part or
 /// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
-fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+fn split_part(plan: &JobPlan) -> Option<Split> {
     use fg_protocol::{NodeKind, Shape};
     if plan.follow || !plan.loops.is_empty() || !plan.live_tables.is_empty() || plan.limit.is_some()
     {
@@ -488,8 +493,22 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
             _ => None,
         }
     };
-    let (mut producers, mut tables, mut home_columns) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    // A source without `resume=` filling a table with no version yet appends its rows in
+    // table order, which the leases read as they commit.
+    let tails = |t: &str| {
+        plan.new_tables.contains(t)
+            && index.producer(t).is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    NodeKind::Call {
+                        shape: Shape::Source,
+                        ..
+                    }
+                ) && index.op_of(p).is_none_or(|o| o.options.resume.is_none())
+            })
+    };
+    let mut split = Split::default();
+    let mut home_columns = BTreeSet::new();
     for id in &plan.listed {
         match &index.node(id).ok()?.kind {
             NodeKind::Call {
@@ -500,10 +519,13 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
                     .producer(&t)
                     .is_some_and(|p| plan.listed.contains(&p.id))
                 {
-                    return None;
+                    if !tails(&t) {
+                        return None;
+                    }
+                    split.tailed.insert(t.clone());
                 }
-                producers.insert(id.clone());
-                tables.insert(t);
+                split.producers.insert(id.clone());
+                split.tables.insert(t);
             }
             NodeKind::Call {
                 shape: Shape::RowStream,
@@ -515,9 +537,17 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
             _ => {}
         }
     }
-    let rest = plan.listed.len() - producers.len();
-    (rest > 0 && !producers.is_empty() && tables.is_disjoint(&home_columns))
-        .then_some((producers, tables))
+    let rest = plan.listed.len() - split.producers.len();
+    (rest > 0 && !split.producers.is_empty() && split.tables.is_disjoint(&home_columns))
+        .then_some(split)
+}
+
+/// What `split_part` gives a split job's leases.
+#[derive(Default)]
+struct Split {
+    producers: BTreeSet<String>,
+    tables: BTreeSet<String>,
+    tailed: BTreeSet<String>,
 }
 
 /// What survives a coordinator restart: the jobs not finished yet and the lease generation
@@ -2011,9 +2041,9 @@ impl Server {
                 .await;
         }
         if nodes.len() > 1
-            && let Some((producers, tables)) = split_part(&plan)
+            && let Some(split) = split_part(&plan)
             && self
-                .lease_split(job_id, &project, &host, &plan, &nodes, producers, tables)
+                .lease_split(job_id, &project, &host, &plan, &nodes, split)
                 .await?
         {
             return Ok(());
@@ -2164,7 +2194,6 @@ impl Server {
     /// the nodes that can host that part's workers, which push their rows to the home node
     /// running the other steps. `false`: no node but the home node could run a lease, so
     /// the job runs whole on one node.
-    #[allow(clippy::too_many_arguments)]
     async fn lease_split(
         &self,
         job_id: &str,
@@ -2172,9 +2201,13 @@ impl Server {
         host: &ProjectHost,
         plan: &JobPlan,
         nodes: &[Arc<NodeEntry>],
-        producers: BTreeSet<String>,
-        tables: BTreeSet<String>,
+        split: Split,
     ) -> Result<bool> {
+        let Split {
+            producers,
+            tables,
+            tailed,
+        } = split;
         let (home, home_placement) = self.plan_placement(project, plan, nodes.to_vec())?;
         // The leases place only the workers of the per-row part.
         let index = fg_graph::GraphIndex::new(&plan.graph)?;
@@ -2219,6 +2252,7 @@ impl Server {
             home_addr,
             producers,
             tables,
+            tailed,
             ranges: ranges.clone(),
         });
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
@@ -2668,6 +2702,20 @@ impl Server {
                     Some(None) => json!({"wait": true}),
                     None => Value::Null,
                 })
+            }
+            "produced" => {
+                let (job, table) = (arg_str(args, "job")?, arg_str(args, "table")?);
+                let mut jobs = self.jobs.lock().unwrap();
+                let Some(j) = jobs.get_mut(job) else {
+                    return Ok(Value::Null);
+                };
+                let Some(v) = args["version"].as_u64() else {
+                    return Ok(j.produced.get(table).map_or(Value::Null, |v| json!(v)));
+                };
+                j.produced.insert(table.to_string(), v);
+                drop(jobs);
+                self.save()?;
+                Ok(json!(v))
             }
             "chunk_done" => {
                 self.chunk_done(
@@ -3177,6 +3225,7 @@ impl Server {
                 redone: false,
                 chunks: None,
                 placed: Vec::new(),
+                produced: BTreeMap::new(),
             },
         );
         if let Err(e) = self.lease(&id).await {

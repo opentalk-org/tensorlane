@@ -3330,6 +3330,21 @@ impl ControlPlane for RemoteControl {
             Ok(())
         })
     }
+
+    fn produced(&self, table: &str, version: Option<u64>) -> BoxFuture<'_, Result<Option<u64>>> {
+        let table = table.to_string();
+        Box::pin(async move {
+            let v = self
+                .node
+                .coord
+                .call(
+                    "produced",
+                    json!({"job": self.job.plan.job_id, "table": table, "version": version}),
+                )
+                .await?;
+            Ok(v.as_u64())
+        })
+    }
 }
 
 /// The buffer budget of a node: its limit less the memory its workers hold and headroom,

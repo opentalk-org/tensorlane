@@ -666,8 +666,15 @@ impl NodeRuntime {
         }
         let mut table_in: HashMap<String, Receiver> = HashMap::new();
         let mut producer_out: HashMap<String, Sender> = HashMap::new();
+        // A table the leases read as it commits takes its source's rows from storage.
+        let tailed: BTreeSet<&String> = match (&plan.split, &self.split) {
+            (Some(split), Some(SplitSide::Home(_))) => split.tailed.iter().collect(),
+            _ => BTreeSet::new(),
+        };
         for t in &wiring.tables {
-            if let Some(p) = wiring.listed_producer.get(t) {
+            if let Some(p) = wiring.listed_producer.get(t)
+                && !tailed.contains(t)
+            {
                 let (tx, rx) = edge(EdgeKind::Stored, &self.memory);
                 producer_out.insert(p.clone(), tx);
                 table_in.insert(t.clone(), rx);
@@ -797,10 +804,20 @@ impl NodeRuntime {
                 } if index.op_of(node).is_none_or(|o| o.options.resume.is_none()) => {
                     let stage = source::SourceStage::new(&ctx, &index, node)?;
                     let ctx2 = ctx.clone();
-                    set.spawn(blamed(
-                        op.clone(),
-                        async move { stage.run(ctx2, out).await },
-                    ));
+                    let tail = wiring
+                        .listed_producer
+                        .iter()
+                        .find(|(t, p)| *p == id && tailed.contains(t))
+                        .map(|(t, _)| t.clone());
+                    set.spawn(blamed(op.clone(), async move {
+                        stage.run(ctx2.clone(), out).await?;
+                        // Its rows are in Lance: the leases may end once they read this.
+                        if let Some(t) = tail {
+                            let v = ctx2.tables.latest_version(&t).await?.unwrap_or(0);
+                            ctx2.control.produced(&t, Some(v)).await?;
+                        }
+                        Ok(())
+                    }));
                 }
                 NodeKind::Call {
                     shape: Shape::Row | Shape::RowStream,

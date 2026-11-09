@@ -454,6 +454,10 @@ pub struct SplitPlan {
     pub producers: BTreeSet<String>,
     /// The tables whose listed columns the partition leases compute.
     pub tables: BTreeSet<String>,
+    /// Those of `tables` whose source runs on the home node in this job: the leases read
+    /// their rows as they commit, until the home node reports the source's last version.
+    #[serde(default)]
+    pub tailed: BTreeSet<String>,
     /// The partition leases, each one ordered stream of rows into the home node.
     pub ranges: Vec<fg_core::PartitionRange>,
 }
