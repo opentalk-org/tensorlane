@@ -759,7 +759,8 @@ def test_process_workers_get_cgroup_limits(cluster, monkeypatch, module, counter
     p.worker("two_cpus", ops=[cpu], cpu=2)
     p.worker("small", ops=[hog], memory="64MB")
     job = p.run(t.cpu, t.hog)
-    assert job.wait(120).status == "succeeded"
+    assert job.wait(120).status == "failed"
+    assert "every row of hog (1 row) failed" in job._error
     assert rows(p, "SELECT cpu FROM nums")[0]["cpu"].startswith("200000 ")
     errors = rows(p, "SELECT op, error_type FROM fg.errors WHERE job = ?", [job.id])
     assert {"op": "hog", "error_type": "OutOfMemory"} in errors
