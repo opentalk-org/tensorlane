@@ -45,7 +45,8 @@ with them, not with new features.
    - The nodes of a feedback loop run together, as one node (section 3.10).
 5. **Results depend only on what was read, never on how it ran.**
    - A node starts as early as its kind allows: row-local nodes per row, streaming
-     functions per row in order, set-based SQL when its inputs are complete.
+     functions per row in order, set-based SQL when its inputs are complete (in a
+     continuous job, over editable tables, at each version they settle at).
    - Placement and speed options (`batch`, `by`, `concurrency`, `store`, workers, fusion)
      never change results. The one exception is `count` on a streaming op without `by=`:
      it is a group size, like a DDP world size, so it is part of that op's key.
@@ -419,10 +420,11 @@ in the worker, waiting for one, blobs or transfer.
 - in a continuous job, a node that waits for complete input (N→1, `.result`, set-based SQL,
   a per-row op with a stream parameter) downstream of a followed node, directly or through
   other views (a set-based `store=False` view computed for a listed reader counts); the
-  error names the node and the live table and says to run it in a batch run. Set-based
-  views over inputs that are not live run in a continuous job; the editable tables it reads
-  are live (a join of two of them waits). To join against an editable table as it was, pin
-  it with `FOR VERSION AS OF`.
+  error names the node and the live table and says to run it in a batch run. A stored
+  set-based view whose live inputs are all editable tables is not rejected: it runs again
+  each time they settle (section 3.7). Set-based views over inputs that are not live run
+  in a continuous job. To join against an editable table as it was, pin it with
+  `FOR VERSION AS OF`.
 - a step upstream whose code is behind, or that holds a sample of a run with `limit=`
   (above)
 - a listed editable table whose readers in the script are all unlisted
@@ -549,6 +551,21 @@ One rule decides what a listed streaming call does:
   The node runtime writes a set-based result batch by batch to local disk, then commits it
   once. Its query spills like every query (section 7, "Memory"). A duplicate `_id`
   anywhere in the result fails the view before anything is committed.
+- **Set-based views in a continuous job.** Editable tables are live in a continuous job, so
+  a set-based view over them never has complete inputs. A stored one runs again each time
+  they settle instead:
+  - an editable table settles when its table stage has computed and committed the cells of
+    every edit it has seen; the view runs at those versions, so a new row never shows
+    with a cell of the job not yet computed;
+  - versions that settle while the view runs are taken together by its next run;
+  - each run commits a whole version of the view (rows that did not change keep their
+    `_job` and `_pos`);
+  - nodes reading the view in the job get what an edit of an editable table gives them:
+    the rows gone or changed as deletes, then the changed rows.
+  Corrections joined in SQL (section 3.3) are such a view: `coalesce(f.text, s.text)`
+  over a `LEFT JOIN` of the samples and the editable table of fixes. Over other live
+  inputs (outputs of nodes in the job, growing system tables), or with `store=False`, the
+  view is rejected when planned (section 3.4).
 - **`params`** are bound values: they enter the cache key, and the SQL text stays fixed.
   Switching back to an earlier value is a hit while that run's version is kept: its rows
   are committed again, and the query does not run.
@@ -1539,7 +1556,9 @@ Known limits (each explained where it is defined): timing-dependent order across
 `UNION ALL` of live sources and in reads of live inputs (3.3, rule 5); epoch trainers
 retrain on new data, online trainers continue (3.5); a feedback loop is timing-dependent
 and cached only as a whole (3.10); one hot `by=` key is one process (7); joins of two live
-inputs wait unless they are on `_parent` or on `_id` with an upstream input, catalog-backed
+inputs wait unless they are on `_parent` or on `_id` with an upstream input (in a
+continuous job, a stored one over editable tables runs again at each settled version),
+catalog-backed
 system tables (`fg.jobs`, `fg.ops`, `fg.recipes`, `fg.tables`, `fg.workers`, `fg.edges`, `fg.projects`,
 `fg.nodes`) are read once even in a
 continuous job, the computed columns of a `store=False` view are not stored, and set-based SQL waits for complete inputs and recomputes in full when one

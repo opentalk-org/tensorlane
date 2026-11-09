@@ -711,7 +711,8 @@ impl TableStage {
     /// job start flow through the columns to the readers. An updated row is sent as a delete
     /// then the new row; a deleted row as a delete. Edits not known by `_id` (too many, or
     /// one too large to diff) send the table again (`reread`). A finite job takes the edits
-    /// made until its scan ends; a continuous job follows edits until it is cancelled.
+    /// made until its scan ends; a continuous job follows edits until it is cancelled, and
+    /// settles each time it caught up (`settle`).
     async fn follow_edits(
         self: &Arc<Self>,
         ctx: &Arc<Ctx>,
@@ -719,6 +720,7 @@ impl TableStage {
         mut version: u64,
     ) -> Result<()> {
         let mut rx = ctx.tables.subscribe(&self.table);
+        let mut settled = None;
         loop {
             ctx.check_cancelled()?;
             let Some(changes) = ctx.tables.changes_since(&self.table, version) else {
@@ -775,8 +777,38 @@ impl TableStage {
             if !ctx.plan.follow {
                 return Ok(());
             }
+            if settled != Some(version) && self.settle(ctx, version).await? {
+                settled = Some(version);
+            }
             let _ = tokio::time::timeout(std::time::Duration::from_millis(200), rx.changed()).await;
         }
+    }
+
+    /// When a followed view reads this table and no edit came after `version`: commit the
+    /// cells computed so far and report the version they leave, which holds every edit seen
+    /// with its cells. An edit seen while committing waits for the next round. Returns
+    /// whether it settled.
+    async fn settle(&self, ctx: &Arc<Ctx>, version: u64) -> Result<bool> {
+        let Some(tx) = ctx.settler(&self.table) else {
+            return Ok(true);
+        };
+        let caught_up = || {
+            ctx.tables
+                .changes_since(&self.table, version)
+                .is_some_and(|c| c.version == version)
+        };
+        if !caught_up() {
+            return Ok(false);
+        }
+        if ctx.has_sink(&self.table) {
+            ctx.sink(&self.table).flush().await?;
+        }
+        let v = ctx.tables.latest_version(&self.table).await?.unwrap_or(0);
+        if !caught_up() {
+            return Ok(false);
+        }
+        tx.send_if_modified(|s| s.replace(v) != Some(v));
+        Ok(true)
     }
 
     /// Send every row of the table again after a delete of every row of `version`; returns

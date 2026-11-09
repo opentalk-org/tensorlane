@@ -73,7 +73,10 @@ edges (`edge.rs`):
   clock or a poller hands on each yield as it comes.
 - **View** (`stages/view.rs`): a row-local view over live inputs gets an edge from each
   input it reads row by row and runs per batch; a set-based view, or one over fixed inputs
-  only, waits until its inputs are committed and runs once. Details in [sql.md](sql.md).
+  only, waits until its inputs are committed and runs once. In a continuous job, a stored
+  set-based view over editable tables runs again at each version they settle at: their
+  table stage, once caught up with the edits it has seen, flushes its sink and sends the
+  version it left (`TableStage::settle`, `Ctx::settled`). Details in [sql.md](sql.md).
 - **Of** (`stages/of.rs`): filters yields by `type`.
 - **Stream feeds** (`stages/feed.rs`): a call's stream parameters (`Read` / `Rows`). A feed
   that serves a worker (`CallFeed::fetching_blobs`) fetches the blobs of the rows it hands

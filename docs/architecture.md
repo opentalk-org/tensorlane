@@ -164,6 +164,23 @@ So every key is known before the run, and rerunning an unchanged pipeline is all
 - **rewind:** a row the call had already read was edited
 - **new call:** for example, a trainer retraining on new data
 
+**Set-based views in a continuous job (section 3.7).** A stored set-based view over
+editable tables, such as corrections joined to transcripts, runs again at each version
+its inputs settle at:
+
+```
+┌─────────────────┐ edit  ┌───────────────────────┐ settled ┌──────────────────────┐
+│ editable table  │ ────> │ table stage: computes │ ──────> │ view stage: runs the │
+│ fixes, samples  │       │ and commits the cells │ version │ query, commits one   │
+└─────────────────┘       │ of every edit it saw  │         │ whole view version   │
+                          └───────────────────────┘         └──────────┬───────────┘
+                                                                       │ deletes, then
+                                                                       v changed rows
+                                                            ┌──────────────────────┐
+                                                            │ readers in the job   │
+                                                            └──────────────────────┘
+```
+
 ## 4. Streaming into a trainer
 
 Steps listed in one run stream into each other, so the trainer starts on the first rows

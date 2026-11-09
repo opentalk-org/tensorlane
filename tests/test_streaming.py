@@ -1110,6 +1110,87 @@ def test_follow_job_reads_an_unlisted_editable_table_live(p):
     job.wait(30)
 
 
+def test_follow_job_keeps_a_join_with_live_fixes_up_to_date(p):
+    def upper(x: str) -> str:
+        return x.upper()
+
+    samples = p.table("samples", [{"id": f"r{i}", "audio": f"a{i}"} for i in range(3)])
+    samples["transcript"] = fg.op(upper)(samples.audio)
+    fixes = p.table("fixes", None)
+    fixes.append([{"id": "r0", "text": "FIXED"}])
+    train = p.view(
+        "train",
+        "SELECT s._id, coalesce(f.text, s.transcript) AS text "
+        "FROM samples s LEFT JOIN fixes f ON s._id = f._id",
+    )
+    loud = p.view("loud", "SELECT _id, text || '!' AS t FROM train")
+    job = p.run(samples, train, loud, follow=True)
+
+    def stored():
+        """The committed rows of `train` (`_pos` exists only once it is committed)."""
+        try:
+            return {r["_id"]: (r["text"], r["_pos"]) for r in rows(p, "SELECT _id, text, _pos FROM train")}
+        except Exception:
+            return {}
+
+    def texts():
+        return {k: v[0] for k, v in stored().items()}
+
+    try:
+        wait_for(lambda: texts() == {"r0": "FIXED", "r1": "A1", "r2": "A2"})
+        pos = {k: v[1] for k, v in stored().items()}
+        fixes.append([{"id": "r1", "text": "FIX1"}])
+        wait_for(lambda: texts() == {"r0": "FIXED", "r1": "FIX1", "r2": "A2"})
+        # Rows the fix did not change stay as they were: downstream gets only the change.
+        now = {k: v[1] for k, v in stored().items()}
+        assert (now["r0"], now["r2"]) == (pos["r0"], pos["r2"])
+        fixes.update("r0", text="FIXED2")
+        wait_for(lambda: texts() == {"r0": "FIXED2", "r1": "FIX1", "r2": "A2"})
+        fixes.delete("r1")
+        wait_for(lambda: texts() == {"r0": "FIXED2", "r1": "A1", "r2": "A2"})
+        # A new sample shows up once its transcript is computed, never with a NULL text.
+        seen = []
+        samples.append([{"id": "r3", "audio": "a3"}])
+        wait_for(lambda: seen.append(texts()) or seen[-1].get("r3") == "A3")
+        assert all(s.get("r3", "A3") == "A3" for s in seen)
+        wait_for(
+            lambda: (
+                {r["_id"]: r["t"] for r in rows(p, "SELECT _id, t, _pos FROM loud")}
+                == {"r0": "FIXED2!", "r1": "A1!", "r2": "A2!", "r3": "A3!"}
+            )
+        )
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
+def test_follow_job_keeps_a_group_by_over_an_unlisted_editable_table_up_to_date(p):
+    t = p.table("t", [{"id": "a", "k": "u"}, {"id": "b", "k": "v"}])
+    counts = p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k")
+    many = p.view("many", "SELECT _id, n FROM counts WHERE n > 1")
+    job = p.run(counts, many, follow=True)
+
+    def table(name):
+        """Committed rows only: `_pos` exists once the view is committed."""
+        try:
+            return {r["_id"]: r["n"] for r in rows(p, f"SELECT _id, n, _pos FROM {name}")}
+        except Exception:
+            return None
+
+    try:
+        wait_for(lambda: table("counts") == {"u": 1, "v": 1})
+        t.append([{"id": "c", "k": "u"}, {"id": "d", "k": "w"}])
+        wait_for(lambda: table("counts") == {"u": 2, "v": 1, "w": 1})
+        wait_for(lambda: table("many") == {"u": 2})
+        t.delete("b")
+        t.update("c", k="w")
+        wait_for(lambda: table("counts") == {"u": 1, "w": 2})
+        wait_for(lambda: table("many") == {"w": 2})
+    finally:
+        job.cancel()
+    job.wait(30)
+
+
 def test_continuous_job_rejects_waits_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     s = fg.op(total)(t)
@@ -1169,7 +1250,7 @@ def test_a_listed_table_read_directly_and_through_an_unlisted_per_row_op_is_reje
     assert rows(p, "SELECT y FROM w") == [{"y": 2}]
 
 
-@pytest.mark.parametrize("kind", ["result", "row_stream", "set_sql"])
+@pytest.mark.parametrize("kind", ["result", "row_stream"])
 def test_continuous_jobs_reject_each_kind_of_wait(p, kind):
     t = p.table("t", [{"id": "a", "x": 1}])
     extra = []
@@ -1177,24 +1258,28 @@ def test_continuous_jobs_reject_each_kind_of_wait(p, kind):
         run = fg.op(passes)(t)
         extra = [run]
         target = fg.op(total)(run)  # N→1 over a followed stream
-    elif kind == "row_stream":
+    else:
         u = p.table("u", [{"id": "b", "x": 2}])
         u["n"] = fg.op(lambda x, xs: x + len(list(xs)), name="plus", stream=["xs"])(u.x, xs=t)
         target = u["n"]
-    else:
-        target = p.view("counts", "SELECT 'all' AS _id, count(*) AS n FROM t")
     with pytest.raises(Exception, match="waits for complete input"):
         p.run(t, *extra, target, follow=True)
 
 
-@pytest.mark.parametrize("how", ["listed", "store_false"])
-def test_continuous_jobs_reject_a_set_based_view_reached_through_another_view(p, how):
+def test_continuous_jobs_reject_an_unstored_set_based_view_over_live_inputs(p):
     t = p.table("t", [{"id": "a", "x": 1, "k": "u"}])
-    counts = p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k", store=how == "listed")
+    p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k", store=False)
     big = p.view("big", "SELECT _id, n FROM counts WHERE n > 0")
-    listed = [t, counts, big] if how == "listed" else [t, big]
-    with pytest.raises(Exception, match=r'view "counts" .*GROUP BY.*"t" is live; run it in a batch run'):
-        p.run(*listed, follow=True)
+    with pytest.raises(Exception, match=r'view "counts" .*GROUP BY.*"t" is live, and with store=False'):
+        p.run(t, big, follow=True)
+
+
+def test_continuous_jobs_reject_a_set_based_view_over_an_op_output(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    m = p.table("m", fg.op(twice_of, key=None)(t.x))
+    v = p.view("v", "SELECT 'all' AS _id, count(*) AS n FROM m")
+    with pytest.raises(Exception, match=r'"m" is not an editable table'):
+        p.run(t, m, v, follow=True)
 
 
 def test_continuous_jobs_take_a_set_based_view_over_fixed_inputs(p):

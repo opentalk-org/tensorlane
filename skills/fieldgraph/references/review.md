@@ -22,6 +22,9 @@ print(job.status)
 ```
 
 - `append`, `update` and `delete` work on tables `p.table` made from rows or `None`.
+- While people correct, `p.run(final, follow=True)` keeps `final_text` up to date: each
+  fix commits a new version of the view, and nodes reading it in the same job get only
+  the rows that changed. `job.cancel()` stops it.
 - A review UI writes to `fixes` with the same calls. Fieldgraph has no annotation UI.
 - Which clips need review is a view too, e.g. `WHERE confidence < 0.5`.
 - Read what a job saw:

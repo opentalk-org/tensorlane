@@ -4,6 +4,9 @@
 //!   memory, joined with fixed inputs (lookups) and, for `_parent` joins between two live
 //!   inputs, with the parent's committed rows.
 //! - Set-based SQL, and views whose inputs are all fixed, run once their inputs are complete.
+//!   In a continuous job, a stored set-based view over editable tables read live runs again
+//!   each time those tables settle at newer versions, and sends downstream only the rows
+//!   that changed (`run_followed`).
 //! - A stored view records, per run, its definition and the input versions it read. A later
 //!   run over changed inputs diffs those versions and re-joins only the changed `_id`s when
 //!   the query is monotone (no negation, no outer join, no union); otherwise it recomputes.
@@ -26,7 +29,7 @@ use fg_sql::{
 };
 use fg_system::ErrorEvent;
 use fg_tables::{
-    DIFF_ROWS, Diff, HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, diff_versions,
+    DIFF_ROWS, Diff, HASH_COLUMN, RefTarget, RunBuilder, SystemColumns, VersionDiff, diff_versions,
     internal_recipe_column, key_array, pos_array, with_system_columns,
 };
 use futures::{StreamExt, TryStreamExt};
@@ -41,6 +44,16 @@ use crate::util::{is_user_column, positions, quote, set_column, strings};
 /// this many input rows on average; shorter runs read too slowly and are materialized
 /// (`benches/benches/views.rs`).
 const MIN_RUN_ROWS: u64 = 4096;
+
+/// What a computation of the view sends downstream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emit {
+    /// Every committed row, those that changed marked fresh: a job's first computation.
+    All,
+    /// Rows gone or changed since the view's last version as deletes (the rows that version
+    /// held), then the changed rows: a followed view's later computations.
+    Changes,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Positions {
@@ -74,6 +87,8 @@ pub struct ViewStage {
     refs: Option<RefShape>,
     /// Columns ops compute on the view's rows: not part of its result.
     computed: Vec<String>,
+    /// The live inputs a stored set-based view follows in a continuous job (`followed`).
+    followed: Vec<String>,
 }
 
 /// Inputs of a view that are live in this job (listed producers, listed editable tables,
@@ -108,6 +123,22 @@ fn bound_sql(node: &NodeSpec) -> Result<(String, bool, Vec<String>)> {
         Params::Named(params.clone().into_iter().collect())
     };
     Ok((bind(sql, &params)?, *store, inputs.clone()))
+}
+
+/// The live inputs of a stored set-based view in a continuous job: it runs again each time
+/// they settle at newer versions (`ViewStage::run_followed`). Empty for every other view.
+pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
+    let (sql, store, inputs) = bound_sql(node)?;
+    let live = live_inputs(index, plan, &inputs);
+    if !plan.follow || !store || live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (rewritten, _) = rewrite_versions(&sql)?;
+    let shape = classify(&rewritten, &live, &|a, b| index.derives_from(a, b))?;
+    Ok(match shape.is_set_based() {
+        true => live.into_iter().collect(),
+        false => Vec::new(),
+    })
 }
 
 /// The live inputs a view reads row by row in this job: each gets an edge.
@@ -207,9 +238,14 @@ impl ViewStage {
             .table(name)
             .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default();
+        let followed = match ctx.plan.follow && store && shape.is_set_based() {
+            true => live.into_iter().collect(),
+            false => Vec::new(),
+        };
         Ok(ViewStage {
             refs,
             computed,
+            followed,
             name: name.to_string(),
             def: def.finish(),
             sql,
@@ -230,10 +266,10 @@ impl ViewStage {
         edges: Vec<(String, Receiver)>,
         out: Option<Sender>,
     ) -> Result<()> {
-        let r = if edges.is_empty() {
-            self.run_whole(&ctx, out).await
-        } else {
-            self.run_streaming(&ctx, edges, out).await
+        let r = match (edges.is_empty(), self.followed.is_empty()) {
+            (false, _) => self.run_streaming(&ctx, edges, out).await,
+            (true, true) => self.run_whole(&ctx, out).await,
+            (true, false) => self.run_followed(&ctx, out).await,
         };
         if let Err(Error::Sql(msg)) = &r {
             ctx.system.error(ErrorEvent {
@@ -496,6 +532,59 @@ impl ViewStage {
             ctx.wait_done(t).await?;
         }
         let versions = self.input_versions(ctx).await?;
+        self.compute(ctx, &out, versions, Emit::All).await
+    }
+
+    /// A followed view (`followed`): computed once every input it follows has settled, then
+    /// again at each newer set of settled versions. Versions that settle while it computes
+    /// are taken together by the next computation. Each one commits a whole version of the
+    /// view.
+    async fn run_followed(&self, ctx: &Arc<Ctx>, out: Option<Sender>) -> Result<()> {
+        let mut settled = Vec::new();
+        for t in &self.inputs {
+            match self.followed.contains(t) {
+                true => settled.push((t.clone(), ctx.settled(t)?)),
+                false => ctx.wait_done(t).await?,
+            }
+        }
+        let (mut emit, mut last) = (Emit::All, None);
+        loop {
+            ctx.check_cancelled()?;
+            let mut versions = self.input_versions(ctx).await?;
+            let mut ready = true;
+            for (t, rx) in &mut settled {
+                match *rx.borrow_and_update() {
+                    Some(v) => {
+                        versions.insert(t.clone(), v);
+                    }
+                    None => ready = false,
+                }
+            }
+            if ready && last.as_ref() != Some(&versions) {
+                self.compute(ctx, &out, versions.clone(), emit).await?;
+                (emit, last) = (Emit::Changes, Some(versions));
+            }
+            let changed = futures::future::select_all(
+                settled.iter_mut().map(|(_, rx)| Box::pin(rx.changed())),
+            );
+            tokio::select! {
+                (r, _, _) = changed => r.map_err(|_| {
+                    Error::Planning(format!("an input of view {} stopped settling", self.name))
+                })?,
+                _ = ctx.cancelled() => return Err(Error::Cancelled),
+            }
+        }
+    }
+
+    /// The view at `versions` of its inputs: a hit, an earlier result, references, a
+    /// maintained or a full computation, committed and sent downstream as `emit` says.
+    async fn compute(
+        &self,
+        ctx: &Arc<Ctx>,
+        out: &Option<Sender>,
+        versions: BTreeMap<String, u64>,
+        emit: Emit,
+    ) -> Result<()> {
         let key = self.key(&versions);
         let refresh = ctx.refresh(&self.name);
         // A hit only when the committed rows are this key's: the last call wrote them.
@@ -505,10 +594,10 @@ impl ViewStage {
             && prev.call_key == key.to_hex()
             && ctx.tables.latest(&self.name).await?.is_some()
         {
-            let n = self
-                .emit_committed(ctx, &out, Some(&HashSet::new()))
-                .await?;
-            self.progress(ctx, n, 0, n);
+            if emit == Emit::All {
+                let n = self.emit_committed(ctx, out, Some(&HashSet::new())).await?;
+                self.progress(ctx, n, 0, n);
+            }
             return Ok(());
         }
         let as_refs = match ctx.tables.latest(&self.name).await? {
@@ -517,7 +606,7 @@ impl ViewStage {
         };
         // An earlier run with this key (its parameters switched back): its rows, no query.
         if !refresh && let Some(staged) = self.earlier(ctx, key).await? {
-            let n = self.commit(ctx, &out, &staged, as_refs, true).await?;
+            let n = self.commit(ctx, out, &staged, as_refs, true, emit).await?;
             return self.record(ctx, versions, n).await;
         }
         let snap = self.snapshot(ctx, &versions);
@@ -536,7 +625,7 @@ impl ViewStage {
         if let Some(prev) = previous
             && let Some(changed) = self.maintain(ctx, &prev, &versions).await?
         {
-            let n = self.emit_committed(ctx, &out, Some(&changed)).await?;
+            let n = self.emit_committed(ctx, out, Some(&changed)).await?;
             self.progress(
                 ctx,
                 changed.len() as u64,
@@ -585,7 +674,7 @@ impl ViewStage {
                 while let Some(b) = s.next().await {
                     let b = b.map_err(Error::storage)?;
                     total += b.num_rows() as u64;
-                    if let Some(o) = &out {
+                    if let Some(o) = out {
                         o.send(Msg::rows(b, true)).await?;
                     }
                 }
@@ -593,7 +682,7 @@ impl ViewStage {
             self.progress(ctx, total, total, 0);
             return Ok(());
         }
-        let total = self.commit(ctx, &out, &staged, as_refs, false).await?;
+        let total = self.commit(ctx, out, &staged, as_refs, false, emit).await?;
         self.record(ctx, versions, total).await
     }
 
@@ -655,7 +744,7 @@ impl ViewStage {
         stager.finish(fed).await.map(Some)
     }
 
-    /// Make the view hold exactly the staged rows and send the changed ones downstream.
+    /// Make the view hold exactly the staged rows and send them downstream as `emit` says.
     /// Returns the rows written; `hit`: they are an earlier result, not computed now.
     async fn commit(
         &self,
@@ -664,6 +753,7 @@ impl ViewStage {
         staged: &Staged,
         as_refs: bool,
         hit: bool,
+        emit: Emit,
     ) -> Result<u64> {
         let before = ctx.tables.latest(&self.name).await?.filter(|_| !as_refs);
         let sink = ctx.sink(&self.name);
@@ -682,22 +772,86 @@ impl ViewStage {
             }
         };
         sink.flush().await?;
-        let changed = match (before, ctx.tables.latest(&self.name).await?) {
+        let diff = match (&before, ctx.tables.latest(&self.name).await?) {
             (Some(old), Some(new)) => {
-                match diff_versions(&old, &new, hash_row_values, DIFF_ROWS).await? {
-                    Diff::Rows(d) => Some(d.ids().cloned().collect::<HashSet<String>>()),
+                match diff_versions(old, &new, hash_row_values, DIFF_ROWS).await? {
+                    Diff::Rows(d) => Some(d),
                     Diff::TooLarge => None,
                 }
             }
             _ => None,
         };
-        let n_changed = changed.as_ref().map(|c| c.len() as u64).unwrap_or(total);
-        self.emit_committed(ctx, out, changed.as_ref()).await?;
+        let n_changed = diff
+            .as_ref()
+            .map(|d| d.ids().count() as u64)
+            .unwrap_or(total);
+        match emit {
+            Emit::All => {
+                let changed = diff.map(|d| d.ids().cloned().collect::<HashSet<String>>());
+                self.emit_committed(ctx, out, changed.as_ref()).await?;
+            }
+            Emit::Changes => self.emit_changes(ctx, out, before.as_ref(), diff).await?,
+        }
         match hit {
             true => self.progress(ctx, total, 0, total),
             false => self.progress(ctx, total, n_changed, total.saturating_sub(n_changed)),
         }
         Ok(total)
+    }
+
+    /// Send what `diff` found between the view's version `before` and its latest one: the
+    /// rows gone or changed, as `before` held them, as deletes, then the changed rows. Without
+    /// a diff (none, or too large) every row of `before` goes and every row is sent again.
+    async fn emit_changes(
+        &self,
+        ctx: &Ctx,
+        out: &Option<Sender>,
+        before: Option<&lance::Dataset>,
+        diff: Option<VersionDiff>,
+    ) -> Result<()> {
+        let Some(o) = out else {
+            return Ok(());
+        };
+        let Some(diff) = diff else {
+            if let Some(old) = before {
+                let mut s = old.scan().try_into_stream().await.map_err(Error::storage)?;
+                while let Some(b) = s.try_next().await.map_err(Error::storage)? {
+                    o.send(Msg::deleted_rows(b)).await?;
+                }
+            }
+            self.emit_committed(ctx, out, None).await?;
+            return Ok(());
+        };
+        let in_list = |chunk: &[String]| {
+            let list: Vec<String> = chunk.iter().map(|i| quote(i)).collect();
+            format!("_id IN ({})", list.join(","))
+        };
+        if let Some(old) = before {
+            let gone: Vec<String> = diff.ids().cloned().collect();
+            for chunk in gone.chunks(1000) {
+                let filter = in_list(chunk);
+                for b in ctx
+                    .tables
+                    .scan(old, None, Some(&filter), ctx.config.batch_rows)
+                    .await?
+                {
+                    o.send(Msg::deleted_rows(b)).await?;
+                }
+            }
+        }
+        if let Some(new) = ctx.tables.latest(&self.name).await? {
+            for chunk in diff.changed.chunks(1000) {
+                let filter = in_list(chunk);
+                for b in ctx
+                    .tables
+                    .scan(&new, None, Some(&filter), ctx.config.batch_rows)
+                    .await?
+                {
+                    o.send(Msg::rows(b, true)).await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Keep the view as references into its input when the rows it selects form runs of at

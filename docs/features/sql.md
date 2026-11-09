@@ -97,6 +97,15 @@ listed producer or a listed editable table):
   and at the old ones. The difference is the change to the view. This needs a monotone query
   (no negation, no outer join, no `UNION ALL`, no table read twice); other queries recompute
   in full. A row that moved (a new `_pos`) is a changed row.
+- **Followed views.** In a continuous job, a stored set-based view over editable tables
+  (`view::followed`) runs in `ViewStage::run_followed`: it waits until each table it
+  follows has settled once, computes the view at those versions, then computes it again
+  each time a newer set has settled. Each computation is one `fg.calls` row with its input
+  versions, like a batch run. Its first computation sends every row downstream; later
+  ones send the diff of the view's two versions (`emit_changes`): the rows gone or
+  changed, read from the old version, as deletes, then the changed rows. A diff too large
+  to hold sends every old row as a delete and every row again. The planner
+  (`fg_jobs::streaming::not_followed`) accepts exactly the views this stage follows.
 - **Deletes.** After a streaming run, a view whose row count exceeds its query's distinct
   `_id` count drops the rows whose source is gone. A query with duplicate `_id`s fails the
   job, with the error recorded in `fg.errors`.

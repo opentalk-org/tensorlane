@@ -414,6 +414,42 @@ fn reads_live(
     })
 }
 
+/// Why a node that waits for complete input in a continuous job cannot instead run again at
+/// each settled version of its live inputs; `None` when it can. That is a stored set-based
+/// view outside loops whose live inputs are all editable tables read live (the execution
+/// feature's `view::followed`).
+fn not_followed(
+    index: &GraphIndex<'_>,
+    node: &NodeSpec,
+    in_loop: bool,
+    live_tables: &BTreeSet<String>,
+    live: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let NodeKind::View { inputs, .. } = &node.kind else {
+        return Some(String::new());
+    };
+    if in_loop {
+        return Some(String::new());
+    }
+    if !index.stores(node) {
+        return Some(", and with store=False no version of it is kept up to date".into());
+    }
+    let other: Vec<String> = inputs
+        .iter()
+        .filter(|t| live(t) && !live_tables.contains(*t))
+        .map(|t| format!("{t:?}"))
+        .collect();
+    let kept = "a continuous job keeps a view up to date over editable tables only";
+    match other.as_slice() {
+        [] => None,
+        [one] => Some(format!(", and {one} is not an editable table ({kept})")),
+        _ => Some(format!(
+            ", and {} are not editable tables ({kept})",
+            other.join(", ")
+        )),
+    }
+}
+
 /// Plans rejected before anything runs: waits inside loops, waits downstream of followed
 /// nodes in a continuous job, and diamonds through an unlisted per-row node.
 pub(crate) fn check(
@@ -483,9 +519,12 @@ pub(crate) fn check(
             });
             !in_same_loop && live(name)
         };
-        if follow && let Some(reason) = waits(index, node, &outside_live) {
+        if follow
+            && let Some(reason) = waits(index, node, &outside_live)
+            && let Some(why) = not_followed(index, node, loop_of.is_some(), live_tables, &live)
+        {
             return Err(Error::Planning(format!(
-                "{} waits for complete input downstream of a followed node in a continuous job: {reason}; run it in a batch run (without follow=True)",
+                "{} waits for complete input downstream of a followed node in a continuous job: {reason}{why}; run it in a batch run (without follow=True)",
                 describe(index, node)
             )));
         }

@@ -46,6 +46,9 @@ pub struct Ctx {
     /// Tables whose stage ran in this job: the version it left (its rows with this job's
     /// cells), set before `done`.
     finished_at: Mutex<HashMap<String, u64>>,
+    /// Editable tables a followed view reads (`view::followed`): the version their table
+    /// stage last left with every edit it had seen computed and committed.
+    settled: HashMap<String, watch::Sender<Option<u64>>>,
     /// Calls whose Value others take: `Some(succeeded)` once they end.
     calls_done: Mutex<HashMap<String, watch::Sender<Option<bool>>>>,
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
@@ -191,6 +194,23 @@ impl Ctx {
                 .map_err(|_| Error::Planning(format!("{table} never completed")))?;
         }
         Ok(())
+    }
+
+    /// The versions at which a table a followed view reads settles (`settled`).
+    pub(crate) fn settled(&self, table: &str) -> Result<watch::Receiver<Option<u64>>> {
+        self.settled
+            .get(table)
+            .map(|tx| tx.subscribe())
+            .ok_or_else(|| {
+                Error::Planning(format!(
+                    "{table} is not an editable table read live, so it never settles"
+                ))
+            })
+    }
+
+    /// Where a table stage reports that it settled, when a followed view reads its table.
+    pub(crate) fn settler(&self, table: &str) -> Option<&watch::Sender<Option<u64>>> {
+        self.settled.get(table)
     }
 
     /// After `wait_done`: the version a table's stage in this job left, if one ran.
@@ -547,6 +567,17 @@ impl NodeRuntime {
         let plan = plan.clone();
         let index = GraphIndex::new(&plan.graph)?;
         let wiring = Wiring::new(&index, &plan)?;
+        let mut settled = HashMap::new();
+        for id in &plan.listed {
+            let node = index.node(id)?;
+            if let NodeKind::View { .. } = &node.kind {
+                for t in view::followed(&index, &plan, node)? {
+                    if plan.live_tables.contains(&t) {
+                        settled.insert(t, watch::channel(None).0);
+                    }
+                }
+            }
+        }
         let ctx = Arc::new(Ctx {
             job_id: plan.job_id.clone(),
             plan: plan.clone(),
@@ -564,6 +595,7 @@ impl NodeRuntime {
             batchers: Mutex::default(),
             done: Mutex::default(),
             finished_at: Mutex::default(),
+            settled,
             calls_done: Mutex::new(
                 plan.listed
                     .iter()
