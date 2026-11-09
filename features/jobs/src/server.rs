@@ -474,9 +474,10 @@ fn partitionable(plan: &JobPlan) -> bool {
 /// The per-row part of a job that splits by partition while its other listed steps (1→N
 /// ops among them) run on the home node, reading its rows as they come (design §7): its
 /// listed 1→1 columns, over tables no listed step produces or a listed source fills in
-/// this job (`Split::tailed`), and those tables. `None` when there is no such part or
-/// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
-fn split_part(plan: &JobPlan) -> Option<Split> {
+/// this job (`Split::tailed`, on its `first` lease only: run again, the source rewrites rows
+/// it wrote), and those tables. `None` when there is no such part or nothing else to run,
+/// or the job reads live inputs, loops, follows or has a `limit`.
+fn split_part(plan: &JobPlan, first: bool) -> Option<Split> {
     use fg_protocol::{NodeKind, Shape};
     if plan.follow || !plan.loops.is_empty() || !plan.live_tables.is_empty() || plan.limit.is_some()
     {
@@ -496,7 +497,8 @@ fn split_part(plan: &JobPlan) -> Option<Split> {
     // A source without `resume=` filling a table with no version yet appends its rows in
     // table order, which the leases read as they commit.
     let tails = |t: &str| {
-        plan.new_tables.contains(t)
+        first
+            && plan.new_tables.contains(t)
             && index.producer(t).is_some_and(|p| {
                 matches!(
                     p.kind,
@@ -2006,12 +2008,12 @@ impl Server {
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
-        let (project, mut plan) = {
+        let (project, mut plan, first) = {
             let jobs = self.jobs.lock().unwrap();
             let j = jobs
                 .get(job_id)
                 .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
-            (j.project.clone(), j.plan.clone())
+            (j.project.clone(), j.plan.clone(), j.generation == 0)
         };
         plan.split = None;
         let host = self.project(&project).await?;
@@ -2041,7 +2043,7 @@ impl Server {
                 .await;
         }
         if nodes.len() > 1
-            && let Some(split) = split_part(&plan)
+            && let Some(split) = split_part(&plan, first)
             && self
                 .lease_split(job_id, &project, &host, &plan, &nodes, split)
                 .await?

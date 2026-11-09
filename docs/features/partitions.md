@@ -208,7 +208,8 @@ side).
 - A listed 1→1 column of a table whose listed source runs in the same job splits when
   the source has no `resume=` and the table had no version when the job was planned
   (`JobPlan::new_tables`): its rows are then appends, in table order. Any other listed
-  producer keeps the job on one node.
+  producer keeps the job on one node, and so does leasing the job again (a coordinator
+  restart): the source run again rewrites rows it wrote.
 - The home node runs the source, which commits its rows through the node's commit log;
   no table stage reads them there. Once the source's last flush is built into Lance, the
   home node reports that version of the table to the coordinator (`produced`).
@@ -219,7 +220,9 @@ side).
 - Rows reach the leases once their log is built: a commit interval after the source
   wrote them, or at 64 MB.
 - A lease waiting for the source's commits writes no log, yet is not handed off: every
-  lease of the job ends with the source, so no node of the job is idle before then.
+  lease of the job ends with the source, so no node of the job is idle before then. A
+  lost lease node's range waits in the queue until another lease ends, then runs again
+  from the start of its range.
 
 ## Reads before commits
 

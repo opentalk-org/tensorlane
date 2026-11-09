@@ -519,6 +519,39 @@ def test_leases_tailing_a_source_read_each_row_once_across_compactions(
         c.close()
 
 
+def test_a_lease_node_lost_while_tailing_a_source_leaves_no_gaps(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="300")
+    try:
+        nodes = {h: c.node(h, ["cpu"], args=("--memory", "3GB")) for h in ("a", "b", "c")}
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path, slow=0.01)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500, pause=0.05))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out)
+        wait_for(
+            lambda: (
+                sum(e["op"] == "consume" for e in counter()) > 100
+                and sum(e["host"] == "b" for e in counter()) > 50
+            ),
+            90,
+            "rows from node b at the consumer",
+        )
+        nodes["b"].kill()
+        assert rows(p, "SELECT count(*) AS n FROM nums")[0]["n"] < 1500, "the source still writes"
+        assert job.wait(240).status == "succeeded", job._error
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 1500
+        consumed = [e["x"] for e in counter() if e["op"] == "consume"]
+        assert consumed == list(range(1500))
+    finally:
+        c.close()
+
+
 def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:
