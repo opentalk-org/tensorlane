@@ -237,6 +237,7 @@ impl Coordinator {
         // change, and with `limit=` as the roots it caps (design §3.4, §3.9).
         if req.follow || req.limit.is_some() {
             live_tables.extend(index.editable_reads(&listed));
+            live_tables.extend(self.reopened_editable_reads(&index, &listed).await?);
         }
         crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
         self.check_upstream(&index, &req, &listed, &live_tables)
@@ -923,6 +924,36 @@ impl Coordinator {
             Some(json) => serde_json::from_str(&json).map_err(Error::storage),
             None => Ok(BTreeMap::new()),
         }
+    }
+
+    /// The editable tables listed nodes read that the client sent as existing tables (a
+    /// stored recipe's arguments, a table's other sources): roots like any editable table.
+    async fn reopened_editable_reads(
+        &self,
+        index: &GraphIndex<'_>,
+        listed: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for id in listed {
+            for (t, _) in index.reads(index.node(id)?) {
+                if out.contains(t)
+                    || !index
+                        .table(t)
+                        .is_ok_and(|s| matches!(s.source, TableSource::Existing))
+                {
+                    continue;
+                }
+                if self
+                    .catalog
+                    .table(t)
+                    .await?
+                    .is_some_and(|r| r.kind == "editable")
+                {
+                    out.insert(t.to_string());
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Raise the `failed` of each op in `progress` to its failed rows and calls in

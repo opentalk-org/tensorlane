@@ -1228,6 +1228,40 @@ def test_a_new_script_runs_two_stored_columns_of_one_table(p, module):
     assert (progress(j)["shout"]["done"], progress(j)["double_len"]["done"]) == (1, 1)
 
 
+COUNT_LE = """
+def count_le(x: int, refs) -> int:
+    return sum(1 for r in refs if r["v"] <= x)
+"""
+
+
+def test_an_editable_table_a_reopened_definition_reads_is_an_editable_root(p, module):
+    """A table's source and a stored recipe's argument that another script defined are read
+    as the editable tables they are: live in a continuous job, as where they are defined."""
+    refs = p.table("refs", [{"id": str(i), "v": i} for i in range(3)])
+    t = p.table("t")
+    t.sources["a"] = refs
+    assert p.run(t).wait().status == "succeeded"
+    m = module(COUNT_LE)
+    nums = p.table("nums", [{"id": "a", "x": 10}])
+    nums["c"] = fg.op(m.count_le, stream=["refs"])(nums.x, refs)
+    assert p.run(nums.c).wait().status == "succeeded"
+    with pytest.raises(ValueError, match='op "count_le" waits for complete input'):
+        p.run(nums.c, follow=True)
+
+    q = fresh(p)
+    t2 = q.table("t")
+    job = q.run(t2, follow=True)
+    try:
+        q.table("refs").append([{"id": "3", "v": 5}])
+        wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 4}], what="a row appended to refs")
+    finally:
+        job.cancel()
+    job.wait(30)
+    # The stored recipe reads refs in full for each row, as it does where it is defined.
+    with pytest.raises(ValueError, match='op "count_le" waits for complete input'):
+        q.run(q.table("nums").c, follow=True)
+
+
 def test_a_script_in_another_process_and_directory_runs_a_stored_column(tmp_path):
     proj, other, store = tmp_path / "proj", tmp_path / "other", tmp_path / "store"
     proj.mkdir()

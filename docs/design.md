@@ -394,7 +394,9 @@ declared (`dict`, no annotation) fails with an error saying so.
   - tables the script reopens by name without defining them (`p.table(name)`): they are
     read as their current definitions left them (a sample in them still fails the run).
 - **Editable tables are roots**, read at their latest version: in a job, the version
-  committed when it starts; in a continuous job, live, as a listed one is.
+  committed when it starts; in a continuous job, live, as a listed one is. So is one the
+  script reopens by name, or that a reopened definition reads (a stored recipe's argument,
+  a table's source).
 - A node that is not stored (an unnamed op output, or a `store=False` view; section 4) has no
   committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. An unstored streaming call read
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
