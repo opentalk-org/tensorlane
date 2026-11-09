@@ -78,7 +78,10 @@ for a job in test mode.
   It holds a map entry per row rewritten. One merge rewrites at most 2^24 rows (an
   estimate of about 800 MB, not measured); larger chains are not merged.
 - The files are rewritten while commits go on. The compaction commits between this
-  process's commits, under the table's write lock. When a commit since then rewrote one of
+  process's commits, under the table's write lock. Index maintenance of this process
+  waits for it: a commit made while a compaction runs skips maintenance, and the
+  compaction maintains the indexes once it commits, so no index commit of this process
+  preempts it. When a commit since then rewrote one of
   its fragments or an index (another process's index fold), it plans again, up to 3 times.
 - A cell write prepared on a rewritten fragment is refused as stale and prepared again
   ([partitions.md](partitions.md)). A cell's read address in a rewritten fragment no longer

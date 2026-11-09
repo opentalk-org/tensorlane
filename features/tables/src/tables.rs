@@ -105,6 +105,9 @@ pub struct Tables {
     /// The other store roots this process opened, by URI.
     others: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per table, held by a compaction from its plan to its commit and by index maintenance:
+    /// an index commit in between would preempt the compaction.
+    maintaining: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
     /// The latest version of each table opened or committed so far, with the GC marker of a
     /// local store read before it was found (`latest`).
@@ -130,6 +133,7 @@ impl Tables {
             placed: Default::default(),
             others: Default::default(),
             locks: Mutex::new(HashMap::new()),
+            maintaining: Mutex::default(),
             changes: Default::default(),
             opened: Mutex::default(),
             index_columns: Mutex::default(),
@@ -443,6 +447,15 @@ impl Tables {
             Some(op) => fg_store::cache_uri(root, op),
             None => fg_store::table_uri(root, table),
         }
+    }
+
+    pub(crate) fn maintenance(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.maintaining
+            .lock()
+            .unwrap()
+            .entry(table.to_string())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -1045,6 +1058,8 @@ impl Tables {
         if let Compaction::Purge = how {
             options.materialize_deletions_threshold = 0.0;
         }
+        let maintenance = self.maintenance(table);
+        let _maintaining = maintenance.lock().await;
         let mut folded = false;
         for _ in 0..COMPACT_TRIES {
             let Some(mut ds) = self.latest(table).await? else {
@@ -1114,7 +1129,13 @@ impl Tables {
                 Err(e) => return Err(e),
                 Ok(_) => {
                     self.committed(table, &ds);
-                    return Ok(Some((read_version, ds.version().version)));
+                    let version = ds.version().version;
+                    // Maintenance skipped while this compaction ran.
+                    match Box::pin(self.maintain_indexes_now(table, ds)).await {
+                        Err(e) if !is_commit_conflict(&e) => return Err(e),
+                        _ => {}
+                    }
+                    return Ok(Some((read_version, version)));
                 }
             }
         }
