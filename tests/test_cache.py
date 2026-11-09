@@ -623,7 +623,8 @@ def test_switching_back_to_a_recipe_after_gc_never_reads_another_recipes_value(p
     )
 
 
-def test_reruns_do_not_store_copies(p):
+@pytest.mark.parametrize("n", [1000, 10_000])
+def test_reruns_do_not_store_copies(p, n):
     def size(under="tables"):
         return sum(
             f.stat().st_size for f in (pathlib.Path(p._runtime.store_uri) / under).rglob("*") if f.is_file()
@@ -632,24 +633,24 @@ def test_reruns_do_not_store_copies(p):
     def data():
         return size() + size("cache")
 
-    t = p.table("t", [{"id": f"r{i}", "x": i, "pad": "p" * 200} for i in range(5000)])
+    t = p.table("t", [{"id": f"r{i}", "x": i, "pad": "p" * 200} for i in range(n)])
     t["y"] = DOUBLE(t.x)
     p.run(t.y).wait()
     base, whole = size(), size(".")
     data0, system0 = data(), size("system")
     for _ in range(3):
         p.run(t.y).wait()
-    assert size() - base < 64 * 1024, "unchanged reruns add at most manifests"
-    assert data() - data0 < 0.01 * data0, "reruns add no copies of tables or cache entries"
-    # Run history: a rerun adds one call row per listed op (one small Lance commit), not one
-    # per batch.
-    assert size("system") - system0 <= 3 * 8192, size("system") - system0
+    # Each rerun keeps its job's record, whatever the table's size (requirement 3): a tag
+    # on each table version it read, one fg.calls commit, its catalog rows (an 8 KB SQLite
+    # page every few jobs) and, on a cluster, the commit log entry of that fg.calls row.
+    assert data() - data0 <= 3 * 1024, "reruns add no copies of tables or cache entries"
+    assert size("system") - system0 <= 3 * 8192, "one call row per listed op, not one per batch"
     calls = rows(p, "SELECT count(*) AS n FROM fg.calls WHERE rows_in = rows_cached")[0]["n"]
     assert calls == 3, "one hits-only call per rerun"
-    assert size(".") - whole < 0.02 * whole, "the catalog grows by job records, not by its log"
+    assert size(".") - whole <= 3 * 16 * 1024, "the store grows by job records, not by its rows"
     t.append([{"id": "new", "x": -1, "pad": "q"}])
     p.run(t.y).wait()
-    assert size() - base < base / 10, "a new row stores the row, not another copy of the table"
+    assert size() - base <= 16 * 1024, "a new row stores the row and one commit, not a copy of the table"
 
 
 def test_gc_shrinks_a_recomputed_columns_cache_back_to_one_recipe(p):
