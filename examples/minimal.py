@@ -89,5 +89,5 @@ print(p.get(run.result))                                   # explicit: bring the
 # p.run(batches, run) again: all hits, nothing runs (keys are known before the run).
 # Change the sentiment model, then p.run(batches, run): only `score` recomputes, and the
 #   trainer retrains because its input changed.
-# p.run(run) alone: trains on the committed `sentences` table; collate (unnamed, not stored) runs
-#   inside the trainer's read, the other steps of prepare do not run.
+# p.run(run) alone: collate (unnamed, not stored) runs inside the trainer's read, and as a step
+#   of prepare it runs the steps of prepare it reads: hits, unless `docs` or their code changed.

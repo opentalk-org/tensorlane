@@ -166,7 +166,7 @@ def split(text: str) -> Iterator[dict]:
             yield {"id": i, "text": s.strip()}
 
 
-def test_graph_runs_every_inner_node(p):
+def test_a_graph_output_runs_the_inner_steps_it_reads(p):
     count = fg.op(words)
     splitter = fg.op(split, key=None)
 
@@ -180,10 +180,131 @@ def test_graph_runs_every_inner_node(p):
     parts = prepare(docs)
     j = p.run(parts).wait()
     assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"split"}, "the table's rows do not read its column n"
+    assert rows(p, "SELECT text, n FROM parts ORDER BY _pos") == [
+        {"text": "One two", "n": None},
+        {"text": "Three", "n": None},
+    ]
+    j = p.run(parts.n).wait()
+    assert j.status == "succeeded", j._error
     assert rows(p, "SELECT text, n FROM parts ORDER BY _pos") == [
         {"text": "One two", "n": 2},
         {"text": "Three", "n": 1},
     ]
+
+
+def plus_one(x: int) -> int:
+    return x + 1
+
+
+def times_ten(x: int) -> int:
+    return x * 10
+
+
+def letters(text: str) -> Iterator[dict]:
+    for i, c in enumerate(text.replace(" ", "")):
+        yield {"id": i, "c": c}
+
+
+def test_listing_one_branch_of_a_graph_runs_only_that_branch(p):
+    @fg.graph
+    def branches(x):
+        return fg.op(plus_one)(x), fg.op(times_ten)(x)
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["l"], t["r"] = branches(t.x)
+    j = p.run(t.l).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"plus_one"}
+    assert rows(p, "SELECT l, r FROM t ORDER BY _pos") == [{"l": i + 1, "r": None} for i in range(3)]
+
+
+def test_a_graph_output_runs_its_chain_and_not_the_side_tables(p):
+    @fg.graph
+    def chain(docs):
+        parts = p.table("parts", fg.op(split, key=None)(docs.text))
+        parts["n"] = fg.op(words)(parts.text)
+        parts["n10"] = fg.op(times_ten)(parts.n)
+        side = p.table("side", fg.op(letters, key=None)(parts.text))
+        return parts.n10, side
+
+    docs = p.table("docs", [{"id": "a", "text": "One two. Three."}])
+    n10, side = chain(docs)
+    j = p.run(n10).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"split", "words", "times_ten"}
+    assert rows(p, "SELECT n10 FROM parts ORDER BY _pos") == [{"n10": 20}, {"n10": 10}]
+    assert rows(p, "SELECT count(*) AS n FROM side") == [{"n": 0}]
+    j = p.run(side).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"split", "letters"}
+    assert progress(j)["split"]["cached"] == 1
+    assert rows(p, "SELECT count(*) AS n FROM side") == [{"n": 11}]
+
+
+def test_listing_one_nested_graph_output_runs_only_that_inner_graph(p):
+    @fg.graph
+    def x_stage(x):
+        return fg.op(times_ten)(fg.op(plus_one)(x))
+
+    @fg.graph
+    def y_stage(y):
+        return fg.op(words)(y)
+
+    @fg.graph
+    def outer(t):
+        return x_stage(t.x), y_stage(t.y)
+
+    t = p.table("t", [{"id": "a", "x": 1, "y": "one two"}])
+    t["xs"], t["ys"] = outer(t)
+    j = p.run(t.xs).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"plus_one", "times_ten"}
+    assert rows(p, "SELECT xs, ys FROM t") == [{"xs": 20, "ys": None}]
+    j = p.run(t.ys).wait()
+    assert j.status == "succeeded", j._error
+    assert set(progress(j)) == {"words"}
+    assert rows(p, "SELECT xs, ys FROM t") == [{"xs": 20, "ys": 2}]
+
+
+def test_a_graph_output_recomputes_the_inner_steps_whose_inputs_changed(p):
+    @fg.graph
+    def scored():
+        labels = p.table("labels", [{"id": "a", "x": 1, "text": "a"}, {"id": "b", "x": 2, "text": "b"}])
+        labels["l"] = fg.op(plus_one)(labels.x)
+        labels["l10"] = fg.op(times_ten)(labels.l)
+        labels["side"] = fg.op(words)(labels.text)
+        return labels.l10, labels
+
+    l10, labels = scored()
+    assert p.run(l10).wait().status == "succeeded"
+    labels.update("b", x=5)
+    labels.append([{"id": "c", "x": 7, "text": "c"}])
+    j = p.run(l10).wait()
+    assert j.status == "succeeded", j._error
+    prog = progress(j)
+    assert set(prog) == {"plus_one", "times_ten"}, "the side step is not read"
+    assert (prog["plus_one"]["done"], prog["plus_one"]["cached"]) == (2, 1), (
+        "the stored inner column recomputes the changed rows, not its job-start version"
+    )
+    assert rows(p, "SELECT _id, l10, side FROM labels ORDER BY _id") == [
+        {"_id": "a", "l10": 20, "side": None},
+        {"_id": "b", "l10": 60, "side": None},
+        {"_id": "c", "l10": 80, "side": None},
+    ]
+
+
+def test_a_trainer_inside_a_graph_fills_its_named_yields_when_its_result_is_listed(p):
+    @fg.graph
+    def training(t):
+        run = fg.op(count_batches)(fg.op(batches_of)(t, size=2))
+        p.table("batch_counts", run.of(dict))
+        return run.result
+
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(5)])
+    j = p.run(training(t)).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT n FROM batch_counts") == [{"n": 3}]
 
 
 def test_unnamed_columns_compute_when_consumed(p):
@@ -280,7 +401,7 @@ def test_an_op_inside_a_graph_over_a_table_runs_once_per_row(p):
     assert sorted(CALLS) == [1, 2]
 
 
-def test_editable_tables_inside_a_listed_graph_are_listed(p):
+def test_editable_tables_inside_a_graph_that_a_listed_output_reads_are_read_live(p):
     @fg.graph
     def labelled(docs):
         labels = p.table("labels", [{"id": "a", "label": "good"}])
@@ -786,7 +907,7 @@ def test_fusion_is_placement_only(tmp_path):
         prepare, parts = run_prepare(p)
         if fused:
             p.worker("fused", ops=[prepare])
-        j = p.run(parts).wait()
+        j = p.run(parts.n).wait()
         assert j.status == "succeeded", j._error
         results.append(
             (

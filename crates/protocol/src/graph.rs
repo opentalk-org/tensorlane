@@ -190,14 +190,15 @@ pub enum NodeKind {
         #[serde(default)]
         schema: Option<String>,
     },
-    /// An `@fg.graph` call: one node in lineage; listing any output lists every inner node.
+    /// An `@fg.graph` call: one node in lineage; a listed inner node lists the inner nodes it
+    /// reads.
     Graph {
         name: String,
         key: Key,
         inner: Vec<String>,
         #[serde(default)]
         doc: Option<String>,
-        /// Editable tables created inside the graph: listed with it, so read live.
+        /// Editable tables created inside the graph: read live by the listed inner nodes.
         #[serde(default)]
         tables: Vec<String>,
     },

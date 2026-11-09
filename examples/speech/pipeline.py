@@ -4,8 +4,9 @@ tests/test_speech.py runs it in test mode with CPU stand-ins for the models.
 Every box of the speech pipeline graph is marked with a [box] comment carrying its exact
 name.
 Shapes come from signatures: return = column, yield = new rows, Iterable param = stream in.
-Stages are @fg.graph nodes. p.run runs exactly the stages/ops you list; listed ones stream
-into each other, unlisted ones are read as committed when the job starts.
+Stages are @fg.graph nodes. p.run runs exactly the stage outputs/ops you list and the steps
+of their stage they read; listed ones stream into each other, unlisted ones are read as
+committed when the job starts.
 """
 import dataclasses
 import sys
@@ -322,21 +323,25 @@ def base_call():
 
 
 # ── what to run: list the stages; everything unlisted is read as committed ─────
+# A stage output runs the steps of its stage that it reads. The columns named on `parts`
+# and on the ASR sets are read by nothing in their stage, so the runs list them.
 # In "all", style/voice prompts wait for the trained classifiers and TTS rows wait for the
 # final G2P model (init Values); drop classifiers or g2p_model from the list to use the
 # committed ones and stream immediately.
+processed = [parts.disagreement, parts.mos, parts.processed]
 RUNS = {
-    "all":        lambda: [recordings, classifiers["voice"], parts, g2p_model, tts["train"],
-                           tts_model, tts_ckpts.eval, asr_model, asr_ckpts.eval, best_asr,
-                           best_asr.export],
-    "classifiers": lambda: [classifiers["voice"]],     # stage 2 only (one graph: both trainers)
+    "all":        lambda: [recordings, *classifiers.values(), *processed, g2p_model,
+                           *tts.values(), tts_model, tts_ckpts.eval,
+                           *(s.features for s in asr_sets.values()), asr_model,
+                           asr_ckpts.eval, best_asr, best_asr.export],
+    "classifiers": lambda: [*classifiers.values()],   # stage 2 only
     # a) process only the new audio, then retrain on all of tts_train
-    "new-audio":  lambda: [recordings, parts, tts["train"], tts_model],
+    "new-audio":  lambda: [recordings, *processed, *tts.values(), tts_model],
     # b) and c) train on committed data only
     "train-tts":  lambda: [tts_model],
     "eval-tts":   lambda: [tts_ckpts.eval],                       # evaluate committed checkpoints
     # process new audio, then finetune the last model on the rows it never read
-    "finetune-new": lambda: [recordings, parts, tts["train"], *finetune_new(base_call())],
+    "finetune-new": lambda: [recordings, *processed, *tts.values(), *finetune_new(base_call())],
 }
 
 if __name__ == "__main__":

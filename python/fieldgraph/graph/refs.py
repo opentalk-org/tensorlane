@@ -77,7 +77,7 @@ class GraphNode(Node):
         super().__init__("graph")
         self.name = name
         self.inner = inner
-        # Editable tables created inside the graph: listed with it.
+        # Editable tables created inside the graph: read live by the listed inner nodes.
         self.tables = tables or []
         self.key = key
         self.doc = doc

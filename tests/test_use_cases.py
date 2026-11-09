@@ -246,7 +246,7 @@ def test_8_2_prepare_a_dataset_then_train(p, tmp_path):
     def go(revision="a1b2c3", seed=1, lr=1e-4, evaluate_version=1, only_eval=False):
         data, run, ckpts = prepare_project(p, lp, revision, seed, lr, evaluate_version)
         before = log.counts()
-        targets = (ckpts.eval,) if only_eval else (data["train"], run, ckpts.eval)
+        targets = (ckpts.eval,) if only_eval else (*data.values(), run, ckpts.eval)
         job = p.run(*targets).wait(60)
         assert job.status == "succeeded", job._error
         ran = log.since(before)

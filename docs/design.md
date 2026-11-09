@@ -310,9 +310,12 @@ declared (`dict`, no annotation) fails with an error saying so.
   call.
 - Listed nodes stream into each other.
 - A listed editable table is read live: rows appended, updated or deleted during the job
-  reach its readers. Listing a `@fg.graph` call (any of its outputs) lists every node inside
-  it and the editable tables created inside it, through nested graphs too: listing an
-  outer graph's output runs the inner graphs' nodes and reads their editable tables live.
+  reach its readers.
+- A listed node inside a `@fg.graph` call lists the nodes of the same outermost graph call
+  that it reads, stored or not, transitively, and reads the editable tables created inside
+  that call live. Nested graphs count as the outermost call: listing an inner graph's
+  output runs the steps of other inner graphs it reads. Steps of the graph that the
+  listed outputs do not read do not run (section 3.6).
 - Whatever listed nodes read from unlisted nodes or unlisted tables is read at the version
   committed when the job starts, and recorded in `fg.jobs.inputs`. Rows another job commits
   later are not seen.
@@ -439,8 +442,14 @@ One rule decides what a listed streaming call does:
 
 - **Calling.** A decorated function wiring nodes is called like an op. It returns a
   `Column`, `Table`, `Value`, or a dict/tuple of them.
-- **Stages.** Running any output of a graph call runs every node inside it, which makes a
-  graph the natural unit for pipeline stages.
+- **Stages.** Running an output of a graph call runs the steps inside it that the output
+  reads, directly or through other steps, stored or not (section 3.4). The graph is the
+  unit for pipeline stages: listing its outputs brings their upstream steps up to date.
+  - A step whose result no listed output reads does not run. Return it to run it with the
+    stage, or list it by name.
+  - A table's rows do not read the columns named on it: a graph returning a table runs
+    the columns named inside it only when they are returned or read.
+  - A listed op still fills its named yields (`t.of(T)` tables, a trainer's metrics).
 - **No hidden columns.** It may create and name its own tables and columns, but never adds
   columns to tables passed in; the caller names its outputs.
 - **Identity.** It is one named node in lineage. Its version is the hash of its inner keys.
@@ -851,7 +860,7 @@ resolved once per op when a job is planned, never per row:
   (section 3.5).
 - Otherwise not stored. An op used both named and unnamed is stored.
 - An unnamed per-row call inside a `@fg.graph` of the same op over the same arguments as a
-  named column of its table is that column: listing the graph lists it, and each cell
+  named column of its table is that column: a listed reader lists it, and each cell
   computes once.
 - A column of a `store=False` view is not stored: it is computed for the view's readers.
 - `p.table(name, store=False)` is an error: a named table is stored.
@@ -1408,7 +1417,7 @@ copies a move left behind.
 
 | Use case | How |
 | --- | --- |
-| a) New audio: process, then train | `p.run(recordings, parts, tts["train"], tts_model)`. Only new rows are processed; `tts_train` changed, so training is a new call on all data |
+| a) New audio: process, then train | `p.run(recordings, *processed, *tts.values(), tts_model)`, where `processed` lists the columns named on `parts`. Only new rows are processed; `tts_train` changed, so training is a new call on all data |
 | b) Changed TTS config | `p.run(tts_model)`. Only training runs, on committed data |
 | c) b, ignoring someone's new audio | `p.run(tts_model)` if their audio is not in `tts_train` yet. If it is, train on a view `tts_train FOR VERSION AS OF '<job>'` pinned to the version you want |
 | Evaluate checkpoints | `p.run(tts_ckpts.eval)` (section 3.4) |

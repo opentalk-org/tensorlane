@@ -76,8 +76,9 @@ def graph(fn: Callable) -> Callable:
 
     Refs in, refs out (a Column, Table, Value, or a dict/tuple of them). It may create and
     name its own tables and columns, but never adds columns to tables passed in; the caller
-    names results. Running any of its outputs runs every step inside. Served by one worker
-    = fused: same results and storage, steps hand data over in memory.
+    names results. Running one of its outputs runs the steps inside that it reads, stored
+    or not, and no others. Served by one worker = fused: same results and storage, steps
+    hand data over in memory.
     """
 
 

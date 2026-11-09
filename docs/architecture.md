@@ -396,13 +396,13 @@ run = train_asr(data["train"], data["validation"], initial_checkpoint=WHISPER,
                 learning_rate=1e-4, steps=50_000, seed=0)                        # [17]
 ckpts = p.table("asr_ckpts", run.of(Checkpoint))                                 # [18]
 ckpts["eval"] = evaluate(ckpts, examples=data["test"])                           # [19]
-p.run(data["train"], run, ckpts.eval)                                            # [20]
+p.run(*data.values(), run, ckpts.eval)                                           # [20]
 ```
 
 ```
- [20] lists one output of [16] (which runs the whole stage), the trainer and the eval column
+ [20] lists the three outputs of [16] (each runs the steps it reads), the trainer and the eval column
 
-╔═ [11] @fg.graph prepare: one stage, one node to run or skip ═════════════════════╗
+╔═ [11] @fg.graph prepare: one stage; an output runs the steps it reads ═══════════╗
 ║ ┌────────────────────────────────┐                                               ║
 ║ │ [12] table raw                 │  one call yields every HF row, downloaded in  ║
 ║ │ hf("org/speech", "a1b2c3")     │  streaming mode; [8] cpu ×16                  ║
@@ -567,7 +567,7 @@ print(p.sql("SELECT _id, error_type, message FROM fg.errors WHERE job = ?",
             [job.id]).to_pandas())                                                # [2]
 print(p.sql("SELECT _id, text, split FROM raw LIMIT 20").to_pandas())             # [3]
 print(job.progress().to_pandas())                                                 # [4]
-p.run(data["train"], run, ckpts.eval)                                             # [5]
+p.run(*data.values(), run, ckpts.eval)                                           # [20]
 ```
 
 ```

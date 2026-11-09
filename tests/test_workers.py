@@ -602,7 +602,7 @@ def test_fused_graph_runs_every_step_of_a_row_in_one_process(cluster, monkeypatc
     d, words = stage(t)
     t["d"] = d
     p.worker("fused", ops=[stage], count=4)
-    assert p.run(t.d, words).wait(180).status == "succeeded"
+    assert p.run(t.d, words.tag).wait(180).status == "succeeded"
     pid_of = {}
     for e in counter():
         root = {"double": lambda x: str(x), "split": lambda x: x.split()[0][1:], "tag": lambda x: x[1:]}[

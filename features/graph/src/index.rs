@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use fg_core::{Error, Result};
 use fg_protocol::{
@@ -77,8 +77,10 @@ pub struct GraphIndex<'a> {
     column_of: HashMap<&'a str, (&'a str, &'a str)>,
     /// node id → the table it produces.
     table_of: HashMap<&'a str, &'a str>,
-    /// node id → the graph nodes containing it.
-    graphs_of: HashMap<&'a str, Vec<&'a str>>,
+    /// node id → the outermost graph calls containing it.
+    stages_of: HashMap<&'a str, Vec<&'a NodeSpec>>,
+    /// outermost graph call id → its nodes, nested graphs' included.
+    members: HashMap<&'a str, HashSet<&'a str>>,
 }
 
 impl<'a> GraphIndex<'a> {
@@ -129,7 +131,7 @@ impl<'a> GraphIndex<'a> {
                 column_of.insert(c.node.as_str(), (t.name.as_str(), c.name.as_str()));
             }
         }
-        let mut graphs_of: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut nested = HashSet::new();
         for n in &spec.nodes {
             match &n.kind {
                 NodeKind::Call {
@@ -167,10 +169,22 @@ impl<'a> GraphIndex<'a> {
                 }
                 NodeKind::Graph { inner, .. } => {
                     for i in inner {
-                        graphs_of.entry(i.as_str()).or_default().push(n.id.as_str());
+                        nested.insert(i.as_str());
                     }
                 }
                 _ => {}
+            }
+        }
+        let mut stages_of: HashMap<&str, Vec<&NodeSpec>> = HashMap::new();
+        let mut members = HashMap::new();
+        for n in &spec.nodes {
+            if let NodeKind::Graph { inner, .. } = &n.kind
+                && !nested.contains(n.id.as_str())
+            {
+                for i in inner {
+                    stages_of.entry(i.as_str()).or_default().push(n);
+                }
+                members.insert(n.id.as_str(), inner.iter().map(String::as_str).collect());
             }
         }
         Ok(GraphIndex {
@@ -180,7 +194,8 @@ impl<'a> GraphIndex<'a> {
             ops,
             column_of,
             table_of,
-            graphs_of,
+            stages_of,
+            members,
         })
     }
 
@@ -341,9 +356,10 @@ impl<'a> GraphIndex<'a> {
         out
     }
 
-    /// The nodes whose outputs are the targets, expanded under the run rule: a graph output
-    /// lists every node of that graph; nodes that have no committed version (unnamed
-    /// columns, `store=False` ops) run inside the listed nodes that read them.
+    /// The nodes whose outputs are the targets, expanded under the run rule: a node inside a
+    /// graph call lists the nodes of its outermost call that it reads, transitively; nodes
+    /// that have no committed version (unnamed columns, `store=False` ops) run inside the
+    /// listed nodes that read them.
     pub fn listed(&self, targets: &[Target]) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
         let mut listed = BTreeSet::new();
         let mut live_tables = BTreeSet::new();
@@ -386,15 +402,32 @@ impl<'a> GraphIndex<'a> {
                 }
             }
             let node = self.node(&id)?;
-            let graphs = self.graphs_of.get(id.as_str()).into_iter().flatten();
-            for g in graphs.map(|g| self.node(g)).chain([Ok(node)]) {
-                // A graph lists its inner nodes and the editable tables it creates.
-                if let NodeKind::Graph { inner, tables, .. } = &g?.kind {
-                    live_tables.extend(tables.iter().cloned());
-                    for i in inner {
-                        if listed.insert(i.clone()) {
-                            frontier.push(i.clone());
+            // Inside a graph call, a node lists what it reads from the same outermost call,
+            // stored or not, and the editable tables created inside it.
+            let stages = self
+                .stages_of
+                .get(id.as_str())
+                .map_or(&[][..], Vec::as_slice);
+            if !stages.is_empty() {
+                let in_stage = |n: &str| {
+                    stages
+                        .iter()
+                        .any(|g| self.members[g.id.as_str()].contains(n))
+                };
+                for input in self.inputs(node) {
+                    for g in stages {
+                        if let NodeKind::Graph { tables, .. } = &g.kind
+                            && tables.contains(&input.table)
+                        {
+                            live_tables.insert(input.table.clone());
                         }
+                    }
+                }
+                let init = self.op_of(node).into_iter().flat_map(|o| &o.init_values);
+                let deps = self.deps(node);
+                for n in deps.into_iter().chain(init.map(|v| v.node.as_str())) {
+                    if in_stage(n) && listed.insert(n.to_string()) {
+                        frontier.push(n.to_string());
                     }
                 }
             }
@@ -529,6 +562,58 @@ mod tests {
             .unwrap();
         assert!(live.contains("docs"));
         assert_eq!(g.inputs(g.node("n1").unwrap())[0].columns, vec!["text"]);
+    }
+
+    #[test]
+    fn a_graph_output_lists_only_the_inner_nodes_it_reads() {
+        let op = |name: &str| {
+            serde_json::json!({"name": name, "op_key": "0".repeat(64), "code_hash": "", "packages": {}, "reaches": [], "init": "", "doc": null,
+                "is_class": false, "is_async": false, "is_generator": false, "params": [{"name": "x", "stream": false}],
+                "options": {"batch": null, "by": null, "key": "id", "store": true, "concurrency": 1, "retries": 3, "timeout": null, "resume": null}})
+        };
+        let call = |id: &str, op: &str, column: &str| {
+            serde_json::json!({"id": id, "kind": "call", "op": op, "shape": "row", "key_base": "1".repeat(64), "row_table": "docs",
+                "args": [{"param": "x", "arg": "column", "table": "docs", "column": column, "fields": []}]})
+        };
+        let s: GraphSpec = serde_json::from_value(serde_json::json!({
+            "ops": [op("a"), op("b"), op("c")],
+            "nodes": [
+                call("na", "a", "x"), call("nb", "b", "a"), call("nc", "c", "x"),
+                {"id": "v", "kind": "view", "sql": "SELECT * FROM docs JOIN other.events USING (_id)", "params": {}, "store": true, "inputs": ["docs", "other.events"]},
+                {"id": "inner", "kind": "graph", "name": "inner", "key": "2".repeat(64), "inner": ["na"]},
+                {"id": "g", "kind": "graph", "name": "stage", "key": "3".repeat(64), "inner": ["na", "inner", "nb", "nc", "v"], "tables": ["docs"]}
+            ],
+            "tables": [
+                {"name": "docs", "source": "editable", "named": true, "columns": [
+                    {"name": "a", "node": "na", "stored": true}, {"name": "b", "node": "nb", "stored": true},
+                    {"name": "c", "node": "nc", "stored": true}]},
+                {"name": "joined", "source": "node", "node": "v", "named": true, "columns": []}
+            ]
+        }))
+        .unwrap();
+        let g = GraphIndex::new(&s).unwrap();
+        let listed = |column: &str| {
+            let (listed, live) = g
+                .listed(&[Target::Column {
+                    table: "docs".into(),
+                    column: column.into(),
+                }])
+                .unwrap();
+            assert!(live.contains("docs"));
+            listed.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(listed("b"), vec!["na", "nb"]);
+        assert_eq!(listed("c"), vec!["nc"]);
+        let (listed, _) = g
+            .listed(&[Target::Table {
+                table: "joined".into(),
+            }])
+            .unwrap();
+        assert_eq!(
+            listed.into_iter().collect::<Vec<_>>(),
+            vec!["na", "nb", "nc", "v"],
+            "SQL reads every named column"
+        );
     }
 
     #[test]
