@@ -7,6 +7,19 @@ from examples.speech.benchmark.pipeline import BatchScore
 from examples.speech.benchmark.types import GeneratedAudio
 
 
+class InterruptedSynthesis:
+    calls = {}
+
+    def __call__(self, model, request):
+        from .test_api import synthesize
+
+        count = self.calls.get(request.seed, 0) + 1
+        self.calls[request.seed] = count
+        if count == 1:
+            raise RuntimeError("cudaMallocAsync failed: out of memory")
+        return synthesize(model, request)
+
+
 class InterruptedScore:
     calls = 0
     mode = "raised"
@@ -26,6 +39,24 @@ class InterruptedScore:
 
 
 class RetryTests(unittest.TestCase):
+    def test_generation_runtime_failure_retries_instead_of_becoming_audio_data(self):
+        from examples.speech.benchmark import Evaluation, run_benchmark
+
+        from .test_api import Tone
+
+        InterruptedSynthesis.calls = {}
+        with tempfile.TemporaryDirectory() as directory:
+            result = run_benchmark(
+                Tone(),
+                InterruptedSynthesis(),
+                lang="en",
+                categories=["two_words"],
+                output_dir=directory,
+                evaluation=Evaluation(groups=()),
+            )
+            self.assertEqual([sample["status"] for sample in result["samples"]], ["ok", "ok"])
+            self.assertEqual(InterruptedSynthesis.calls, {42: 2, 43: 2})
+
     def exercise(self, mode):
         InterruptedScore.calls, InterruptedScore.mode = 0, mode
         with tempfile.TemporaryDirectory() as directory:

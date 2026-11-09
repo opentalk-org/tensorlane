@@ -88,6 +88,8 @@ The PL/EN corpus contains independent call-center texts and paired translations.
 
 `Evaluation` selects the scoring device and worker. Local CPU is the default. `Evaluation(device="cuda")` requires local CUDA; a Fieldgraph cluster uses native workers with `worker_env` pointing to a locked uv environment. The benchmark never rents GPUs. Metric operations use separate `Acoustic`, `ASR`, `VoiceSimilarity`, `UTMOS`, and `PESQ` classes. PESQ is unavailable without a matching codec/aligned reference.
 
+Runtime and connection errors propagate to Fieldgraph's retries and are never cached as generated audio. Validation errors, `GenerationLimitError`, and callback `TimeoutError` are recorded as generation failures.
+
 For models using another runtime, set `generation_env` to its locked uv environment. Fieldgraph places synthesis and metrics in separate worker processes, each reserving half a GPU. Audio8 uses `examples/speech/models/audio8_env` for MLX generation and `examples/speech/benchmark/worker_env` for PyTorch scoring.
 
 Voice similarity uses WeSpeaker ResNet34-LM pinned to `f0c48c298fd835726c27956a5d617bad7115627e`. UTMOS and ASR revisions are pinned in the environment and `Evaluation`. A requested CUDA worker fails if its GPU provider is unavailable.

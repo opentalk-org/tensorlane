@@ -335,6 +335,9 @@ Rust serving the per-row op `double`.
 ## Failures
 
 - A dropped connection fails every request waiting on it.
+- After returning per-row errors, a Python process worker exits on an out-of-memory
+  error or a fatal CUDA context error. The node restarts it; failed rows retry in a
+  fresh process, while successful rows remain cached.
 - A TCP peer that stops answering (a power cut, a network partition) counts as dropped
   after 10 s: keepalive probes on idle connections, `TCP_USER_TIMEOUT` with data in
   flight, and a 10 s limit on dials (`features/transport/src/liveness.rs`). A stopped

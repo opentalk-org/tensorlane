@@ -210,6 +210,17 @@ def _errors(errors: list[tuple[int, int, str, str, str, bool]]) -> list[dict[str
     ]
 
 
+def _restart_required(errors: list[tuple[int, int, str, str, str, bool]]) -> bool:
+    return any(
+        oom
+        or any(
+            marker in message.lower()
+            for marker in ("illegal memory access", "device-side assert", "context is destroyed")
+        )
+        for _, _, _, message, _, oom in errors
+    )
+
+
 class _Calls:
     """Generator calls of this process, each in its own thread: a call blocked reading a
     stream another call of this process produces never stops that call."""
@@ -330,6 +341,8 @@ def main() -> None:
                     values, errors, logs, _, seconds = worker.call_rows(job, node, op, body, feed)
                     logs_out(job, op, logs)
                     result(seq, errors, values, seconds)
+                    if _restart_required(errors):
+                        os._exit(1)
                 elif mode == "expand":
                     rows, errors, logs = worker.call_expand(job, node, op, body, feed)
                     logs_out(job, op, logs)

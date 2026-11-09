@@ -8,7 +8,17 @@ from threading import RLock
 
 from .audio import waveform_metrics, write_audio
 from .scoring import METRICS
-from .types import AudioEvent, GeneratedAudio, Pause, ScoreRow, SynthesisRequest, Voice, Window, Word
+from .types import (
+    AudioEvent,
+    GeneratedAudio,
+    GenerationLimitError,
+    Pause,
+    ScoreRow,
+    SynthesisRequest,
+    Voice,
+    Window,
+    Word,
+)
 
 
 @cache
@@ -61,7 +71,7 @@ def synthesis_node(model, fn_synth):
             with _rng_lock():
                 sample_rate, num_samples = write_audio(fn_synth(model, request), output)
             result["metrics"].update(waveform_metrics(output))
-        except Exception as error:
+        except (GenerationLimitError, TimeoutError, ValueError) as error:
             output.write_bytes(b"")
             result.update(status="error", error=f"{type(error).__name__}: {error}")
         result["elapsed_s"] = time.monotonic() - started

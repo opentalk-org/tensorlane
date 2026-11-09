@@ -289,6 +289,34 @@ def test_killed_worker_restarts_and_rows_commit_once(cluster, monkeypatch, modul
     assert str(first["pid"]) not in {r["process"] for r in alive}
 
 
+@pytest.mark.parametrize(
+    "message",
+    ["CUDA error: an illegal memory access was encountered", "cudaMallocAsync failed: out of memory"],
+)
+def test_fatal_cuda_error_retries_in_a_fresh_process(cluster, monkeypatch, module, tmp_path, message):
+    cluster.node("h1")
+    marker = tmp_path / "poisoned-pid"
+    m = module(f"""
+        import os
+        from pathlib import Path
+        def recover(x: int) -> int:
+            marker = Path({str(marker)!r})
+            if not marker.exists():
+                marker.write_text(str(os.getpid()))
+            if marker.read_text() == str(os.getpid()):
+                raise RuntimeError({message!r})
+            return x + 1
+    """)
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "a", "x": 41}])
+    t["y"] = fg.op(m.recover)(t.x)
+    job = p.run(t.y).wait(60)
+    assert job.status == "succeeded", job._error
+    assert rows(p, "SELECT y FROM nums")[0]["y"] == 42
+    alive = rows(p, "SELECT process FROM fg.workers WHERE alive")
+    assert marker.read_text() not in {r["process"] for r in alive}
+
+
 def test_killed_node_is_replaced_without_duplicates(cluster, monkeypatch, module, counter, tmp_path):
     first = cluster.node("h1")
     gate = tmp_path / "gate"

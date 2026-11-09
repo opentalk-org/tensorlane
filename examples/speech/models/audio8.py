@@ -8,6 +8,9 @@ MODEL_REVISION = "e59b26ec0ad753ea5441a6439424e305ccc93800"
 
 @cache
 def load_audio8(model_id, revision):
+    import os
+
+    os.environ["MLX_USE_CUDA_GRAPHS"] = "0"
     import mlx.core as mx
     from huggingface_hub import snapshot_download
     from mlx_audio.tts.utils import load
