@@ -674,8 +674,8 @@ One rule decides what a listed streaming call does:
   - a run without `limit` that reads a step holding a limited run's sample fails when
     planned, naming the step and the run that completes it (section 3.4);
   - the cells the limited run computed are hits of that run;
-  - calls that read a whole input (N→1, N→M) have another key in a limited run, so the
-    full run computes them.
+  - calls that read a whole input (N→1, N→M), and the cells of a per-row op with a stream
+    parameter, have another key for each limit, so the full run computes them.
 - **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
   coordinator, node runtime and workers in-process (direct-call transport) with the same
   semantics, so pipelines are tested under pytest on the code path production uses.

@@ -625,7 +625,7 @@ p.run(*data.values(), run, ckpts.eval)                                          
 
 Development runs and production runs use the same code. `limit=` only cuts the roots the
 run reads: its sources and editable tables. The cells computed on the sample are hits of
-the full run; calls that read a whole input run again (design §3.9). A full run that would
+the full run; calls and cells that read a whole input run again (design §3.9). A full run that would
 read the sample of a step it does not list fails when planned and names the run to make.
 
 ## 9. An actor call (section 3.11)

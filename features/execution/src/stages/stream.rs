@@ -130,6 +130,9 @@ pub(crate) async fn row_feed(
         if let Some(c) = column {
             h.field(c.as_bytes()).field(fields.join(".").as_bytes());
         }
+        if let Some(cap) = ctx.plan.cap(table) {
+            h.field(b"limit").field(&cap.to_le_bytes());
+        }
         ids.push(h.finish());
         params.push(Param {
             name: a.param.clone(),
