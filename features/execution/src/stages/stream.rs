@@ -1303,17 +1303,20 @@ impl StreamStage {
                     let n = fails.entry(row.clone()).or_default();
                     *n += 1;
                     let tries = *n;
-                    report_errors(
-                        ctx,
-                        &self.op.name,
-                        Some(&call_id),
-                        std::slice::from_ref(&row),
-                        &[crate::worker::RowError {
-                            row: 0,
-                            attempt: tries,
-                            ..error.clone()
-                        }],
-                    );
+                    // `fg.errors` has the row (or call) once, when its attempts are spent.
+                    let report = || {
+                        report_errors(
+                            ctx,
+                            &self.op.name,
+                            Some(&call_id),
+                            std::slice::from_ref(&row),
+                            &[crate::worker::RowError {
+                                row: 0,
+                                attempt: tries,
+                                ..error.clone()
+                            }],
+                        )
+                    };
                     let slot = self.slot().await?;
                     ctx.control
                         .record_call(record(
@@ -1345,6 +1348,7 @@ impl StreamStage {
                     });
                     if error.out_of_memory && row.is_none() {
                         if oom_at.as_ref() == Some(&positions) {
+                            report();
                             ctx.system.flush().await?;
                             return Err(Error::Worker(format!(
                                 "{}: OutOfMemory: call {call_id} was killed by its memory limit \
@@ -1354,16 +1358,24 @@ impl StreamStage {
                         }
                         oom_at = Some(positions.clone());
                     }
-                    let give_up = match &row {
-                        // A row that keeps failing is skipped (design §3.5).
-                        Some(id) if tries >= retries => {
-                            skipped.insert(id.clone());
-                            false
-                        }
-                        Some(_) => false,
-                        None => tries >= retries,
-                    };
-                    if give_up || attempt > 64 {
+                    // A row that keeps failing is skipped (design §3.5); a call that keeps
+                    // failing fails the job.
+                    let spent = tries >= retries;
+                    if spent || attempt > 64 {
+                        report();
+                    }
+                    if let Some(id) = row.as_ref().filter(|_| spent) {
+                        skipped.insert(id.clone());
+                        ctx.control.progress(
+                            &ctx.job_id,
+                            &self.op.name,
+                            Progress {
+                                failed: 1,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    if (spent && row.is_none()) || attempt > 64 {
                         ctx.system.flush().await?;
                         return Err(Error::Worker(format!(
                             "{}: {}: {}",

@@ -257,11 +257,18 @@ depends on timing, batching or placement:
 - `UNION ALL` of independent sources is the one place where timing picks the order, and a
   table's sources that a job produces reach its readers in that job the same way. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
-- A row that fails all its attempts is recorded in `fg.errors`. Its output cells are NULL,
+- A row that fails all its attempts is one row of `fg.errors`, with its last error and its
+  number of `attempts`. Its output cells are NULL,
   and so are the cells computed from them, which `job.progress()` counts as failed for
   their ops; the row stays in its table and in views over it. A failed cell has no cache
-  entry, so the next run computes it again; the job still ends `succeeded`. A failed 1→N parent has no
-  children.
+  entry, so the next run computes it again. A failed 1→N parent has no children.
+- **Status.** A job that runs to its end with no failed row is `succeeded`. With failed
+  rows it is `partial`: every other row is committed, and the next run computes only the
+  failed ones. It is `failed` when an op had rows and every one of them failed (the
+  model of a column that cannot load); its error names those ops, and `fg.errors` holds
+  their rows. `job.wait()` on a `partial` or `failed` job with failed rows prints to
+  stderr, per op with failed rows, its rows computed, cached and failed, and the
+  `fg.errors` query that says why.
 - A failed row is sent again after a backoff (100 ms, doubling, and at least half as long
   as the failed attempt took) that holds no worker process, so the other rows pass the
   failing one between its attempts, with any `count`. Per-row readers wait at most one
@@ -405,14 +412,15 @@ finishing.
 **Waiting.** `p.run` returns the `Job` without waiting. `job.wait()` returns it once the job
 has ended; on a job that already ended it returns at once. `job.wait(timeout)` returns after
 at most `timeout` seconds, with the job still running if it has not ended; it never cancels
-the job. A failed job has a row in `fg.errors` with the error that ended it, under the op it
+the job. A job failed by an error has a row in `fg.errors` with that error, under the op it
 came from, or the table when no op produces it (`op` empty when neither caused it, as
-when its client's process exits).
+when its client's process exits); a job failed because every row of an op failed has the
+rows' errors (section 3.3).
 
 **Calls.** Each row of `fg.calls` is one call:
 - a per-row batch that computes: `rows_in` its rows, `rows_cached` its hits, `rows_out`
   the rows with a value. Its failed rows are sent again within the call, so its `attempt`
-  is 1; failed attempts are in `fg.errors`.
+  is 1; rows that failed every attempt are in `fg.errors`.
 - all of a job's batches of one op whose cells all hit, as one row with their counts
   summed. So an unchanged rerun adds one row per listed op, not one per batch: run history
   grows with the number of ops and reruns, never with the rows.
@@ -500,7 +508,8 @@ One rule decides what a listed streaming call does:
   | Finetune | An explicit second call from `base.result` (section 9) |
 - **Failure.** With `resume=`, the call continues from its last yield. Without it, the call
   restarts and its yields are replaced. A streaming call that fails at the same input row
-  `retries` times records that row in `fg.errors` and skips it.
+  `retries` times records that row in `fg.errors` and skips it; the row counts as failed
+  (section 3.3, Status). A call that fails `retries` times at no row fails the job.
 - **Parallel streaming.**
   - With `by=`, a worker with `count=N` runs N processes, each owning a disjoint set of keys.
   - Without `by=`, `count=N` makes one call with N ranks (a DDP group). Rows are dealt to
@@ -792,7 +801,7 @@ is the reply. A rank that dies restarts the whole group (section 3.5).
   logged with a NULL `reply` and the error in `fg.errors`, and the instance keeps its state.
   `retries=` is the attempts per call: an attempt ends when its process dies or the call
   exceeds `timeout=`, and the actor restarts. After `retries` attempts the call fails its
-  Future and catch-up skips it.
+  Future, `fg.errors` records it once, and catch-up skips it.
 - A client that dies leaves the node committing what ran. If the client and the node die
   together, the window is lost; rerunning the script replays the committed calls and
   computes the rest.

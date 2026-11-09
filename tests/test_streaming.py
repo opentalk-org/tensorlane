@@ -757,10 +757,24 @@ def test_a_row_failing_every_attempt_is_recorded_and_skipped(p):
     t = numbered(p, "t", 60)
     out = p.table("out", fg.op(strict)(t))
     job = p.run(out).wait()
-    assert job.status == "succeeded", job._error
-    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors")
-    assert [e["_id"] for e in errs] == ["r042"] * 3
+    assert job.status == "partial", job._error
+    errs = rows(p, "SELECT _id, attempts, error_type FROM fg.errors")
+    assert errs == [{"_id": "r042", "attempts": 3, "error_type": "ValueError"}]
     assert len(rows(p, "SELECT * FROM out")) == 59
+
+
+def test_a_streaming_call_failing_at_every_row_fails_its_job(p):
+    def broken(rows: Iterable[dict]) -> Iterator[dict]:
+        for r in rows:
+            raise ValueError(f"bad row {r['x']}")
+            yield r
+
+    t = numbered(p, "t", 3)
+    job = p.run(p.table("out", fg.op(broken, name="broken", retries=2)(t))).wait()
+    assert job.status == "failed"
+    assert "every row of broken (3 rows) failed" in job._error, job._error
+    errs = rows(p, "SELECT _id, attempts FROM fg.errors ORDER BY _id")
+    assert errs == [{"_id": f"r00{i}", "attempts": 2} for i in range(3)]
 
 
 def test_version_as_of_a_call_is_what_it_read(p):

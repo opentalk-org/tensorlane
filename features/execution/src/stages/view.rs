@@ -346,7 +346,7 @@ impl ViewStage {
                 op: self.name.clone(),
                 call: None,
                 row_id: None,
-                attempt: 1,
+                attempts: 1,
                 error_type: "SqlError".into(),
                 message: msg.clone(),
                 traceback: String::new(),

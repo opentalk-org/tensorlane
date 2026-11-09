@@ -815,7 +815,7 @@ async fn record_failure(host: &ProjectHost, job: &str, error_type: &str, message
         op: String::new(),
         call: None,
         row_id: None,
-        attempt: 1,
+        attempts: 1,
         error_type: error_type.to_string(),
         message: message.to_string(),
         traceback: String::new(),

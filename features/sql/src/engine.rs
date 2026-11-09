@@ -666,7 +666,7 @@ impl SqlEngine {
                                 "op",
                                 "call",
                                 "_id",
-                                "attempt",
+                                "attempts",
                                 "error_type",
                                 "message",
                                 "traceback",

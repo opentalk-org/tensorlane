@@ -69,6 +69,7 @@ class Job:
     def __init__(self, project: Project, job_id: str):
         self._project = project
         self.id = job_id
+        self._summarized = False
 
     @property
     def status(self) -> str:
@@ -79,8 +80,25 @@ class Job:
         return self._project._runtime.status(self.id)[1]
 
     def wait(self, timeout: float | None = None) -> Job:
-        self._project._runtime.wait(self.id, timeout)
+        status = self._project._runtime.wait(self.id, timeout)
+        if status in ("partial", "failed") and not self._summarized:
+            self._summarized = True
+            self._summarize_failures(status)
         return self
+
+    def _summarize_failures(self, status: str) -> None:
+        """Per op with failed rows: rows computed, cached and failed, on stderr."""
+        data = json.loads(self._project._runtime.progress(self.id) or "{}")
+        failed = {op: c for op, c in sorted(data.items()) if c["failed"]}
+        if not failed:
+            return
+        lines = [f"job {self.id} {status}: rows failed"]
+        for op, c in failed.items():
+            lines.append(f"  {op}: {c['done']} computed, {c['cached']} cached, {c['failed']} failed")
+        lines.append(
+            f"  why: SELECT op, message, count(*) FROM fg.errors WHERE job = '{self.id}' GROUP BY 1, 2"
+        )
+        print("\n".join(lines), file=sys.stderr)
 
     def cancel(self) -> None:
         self._project._runtime.cancel(self.id)

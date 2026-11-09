@@ -639,7 +639,8 @@ impl Catalog {
 
     /// The identities `table` at `lance_version` still has from the jobs that wrote it (by
     /// `col`, as in `record_identities`): the rows', when the last commit of rows came from a
-    /// succeeded job that recorded them, and each column's, when its last commit did.
+    /// succeeded or partial job that recorded them, and each column's, when its last commit
+    /// did. A failed row has no cache entry, so it is computed again either way.
     pub async fn identities(
         &self,
         table: &str,
@@ -648,7 +649,7 @@ impl Catalog {
         let (rows_job, last) = self.last_writers(table, lance_version).await?;
         let recorded = sqlx::query(
             "SELECT i.job, i.col, i.key FROM identities i JOIN jobs j ON j.project = i.project AND j.id = i.job \
-             WHERE i.project = $1 AND i.tbl = $2 AND j.status = 'succeeded'",
+             WHERE i.project = $1 AND i.tbl = $2 AND j.status IN ('succeeded', 'partial')",
         )
         .bind(&self.project)
         .bind(table)
@@ -926,7 +927,7 @@ impl Catalog {
         let now = now_micros();
         let (started, finished) = match status {
             "running" => (Some(now), None),
-            "succeeded" | "failed" | "cancelled" => (None, Some(now)),
+            "succeeded" | "partial" | "failed" | "cancelled" => (None, Some(now)),
             _ => (None, None),
         };
         sqlx::query("UPDATE jobs SET status = $3, started = COALESCE(started, $4), finished = COALESCE($5, finished), error = COALESCE($6, error) WHERE project = $1 AND id = $2")

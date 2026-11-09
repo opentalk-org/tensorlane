@@ -475,7 +475,7 @@ impl NodeRuntime {
                 op: f.op,
                 call: None,
                 row_id: None,
-                attempt: 1,
+                attempts: 1,
                 error_type: error_type(&f.error).into(),
                 message: f.error.to_string(),
                 traceback: String::new(),

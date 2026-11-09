@@ -535,18 +535,15 @@ def test_a_row_that_does_not_fit_alone_is_an_error(p):
     t = p.table("t", [{"id": str(i), "x": v} for i, v in enumerate([1, 2, 99, 4])])
     t["y"] = fg.op(alone_too_big, batch=fg.Batch(max_items=4), retries=2)(t.x)
     j = p.run(t.y).wait()
-    assert j.status == "succeeded", j._error
+    assert j.status == "partial", j._error
     assert rows(p, "SELECT _id, y FROM t ORDER BY _pos") == [
         {"_id": "0", "y": 1},
         {"_id": "1", "y": 2},
         {"_id": "2", "y": None},
         {"_id": "3", "y": 4},
     ]
-    errs = rows(p, "SELECT _id, attempt, error_type FROM fg.errors ORDER BY attempt")
-    assert errs == [
-        {"_id": "2", "attempt": 1, "error_type": "MemoryError"},
-        {"_id": "2", "attempt": 2, "error_type": "MemoryError"},
-    ]
+    errs = rows(p, "SELECT _id, attempts, error_type FROM fg.errors")
+    assert errs == [{"_id": "2", "attempts": 2, "error_type": "MemoryError"}]
 
 
 CALLS = []

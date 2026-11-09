@@ -287,9 +287,13 @@ class Op:
 
 class Job:
     id: str
-    status: str            # "queued" | "running" | "succeeded" | "failed" | "cancelled"
+    status: str            # "queued" | "running" | "succeeded" | "partial" | "failed" | "cancelled"
+                           # partial: some rows failed (fg.errors); failed: also when every row
+                           # of an op failed
 
-    def wait(self, timeout: float | None = None) -> "Job": ...
+    def wait(self, timeout: float | None = None) -> "Job":
+        """Return once the job ended (or after `timeout` seconds). A job that ended with
+        failed rows prints, per op, its rows computed, cached and failed to stderr."""
     def cancel(self) -> None: ...
     def progress(self) -> "Result":
         """Per op: rows done, cached, pending, failed; throughput; workers."""
@@ -355,7 +359,8 @@ class PermissionDenied(Exception):
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
 #              followed), init, args, defined_in_job, doc (from the docstring), current
 #              (the latest version of its name, and it still writes what it wrote)
-# fg.errors    job, op, call, _id, attempt, error_type, message, traceback, time
+# fg.errors    job, op, call, _id, attempts, error_type, message, traceback, time (one row
+#              per failed row or call, after its last attempt)
 # fg.logs      job, op, worker, process, time, stream ("stdout" | "stderr"), line
 # fg.workers   name, process, host, env, cpu, gpu, memory, ops, transport, started, alive,
 #              status ("starting" | "running" | "waiting" | "exited"),
@@ -407,7 +412,8 @@ class PermissionDenied(Exception):
 # fg diagram ... --json                  the same graph as JSON; with JOB its status, error
 #                                         and per-op counters
 # fg wait JOB [--timeout S]               wait until JOB ends; print its status as JSON;
-#                                         exit 0 succeeded, 1 failed or cancelled, 2 running
+#                                         exit 0 succeeded, 1 failed or cancelled, 2 running,
+#                                         3 partial
 # fg ui [--store DIR | --cluster URL] [--project P] [--port N]
 #                                         the same graph as a page on 127.0.0.1, with live
 #                                         counters, estimated rows/s and cache hits per op

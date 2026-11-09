@@ -142,7 +142,7 @@ SYSTEM_COLUMNS = {
     "calls": "id job op op_key call_key partition worker attempt started finished status rows_in rows_out "
     "rows_cached cursor gpu_seconds wait_s blob_s worker_s transfer_s bytes_in bytes_out",
     "ops": "name op_key code_hash packages reaches init args defined_in_job doc current",
-    "errors": "job op call _id attempt error_type message traceback time",
+    "errors": "job op call _id attempts error_type message traceback time",
     "logs": "job op worker process time stream line",
     "workers": "name process host env cpu gpu memory ops transport started alive status reason",
     "recipes": "table_name column op_key job defined current",
@@ -882,7 +882,7 @@ def test_views_over_system_tables_stream_in_continuous_jobs(p):
     job = p.run(errs, errs.sent, follow=True)
     t = p.table("t", [{"id": "a", "x": 1}])
     t["bad"] = fg.op(fail_always, retries=1)(t.x)
-    assert p.run(t.bad).wait().status == "succeeded"
+    assert p.run(t.bad).wait().status == "failed"
     wait_for(
         lambda: rows(p, "SELECT * FROM errs") == [{"_id": "a", "message": "bad 1", "sent": "ALERT bad 1"}],
         timeout=30,

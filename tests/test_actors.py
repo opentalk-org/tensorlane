@@ -696,8 +696,8 @@ def test_retries_are_attempts_per_call(cluster, monkeypatch, ec):
     assert len(ec_lines(ec, "die")) == 2
     assert t.add(1).result() == 2
     t.stop()
-    errs = rows(p, "SELECT attempt FROM fg.errors WHERE op = ? AND _id = '1' ORDER BY attempt", [op_name(ec)])
-    assert [e["attempt"] for e in errs] == [1, 2]
+    errs = rows(p, "SELECT attempts FROM fg.errors WHERE op = ? AND _id = '1'", [op_name(ec)])
+    assert errs == [{"attempts": 2}]
 
 
 def test_a_call_past_its_timeout_is_retried(cluster, monkeypatch, ec, tmp_path):

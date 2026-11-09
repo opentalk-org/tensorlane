@@ -48,7 +48,7 @@ def gen(x: int) -> Iterator[int]:
 def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
     jobs = shop.jobs
     names = {r["status"] for r in p.sql("SELECT status FROM fg.jobs").to_pylist()}
-    check("fg.jobs: every run, its status", "succeeded" in names and "cancelled" in names, names)
+    check("fg.jobs: every run, its status", {"succeeded", "partial", "cancelled"} <= names, names)
     [j1] = p.sql(
         "SELECT name, targets, inputs, git_commit FROM fg.jobs WHERE id = ?", [jobs[0].id]
     ).to_pylist()

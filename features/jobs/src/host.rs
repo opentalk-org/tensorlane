@@ -3,7 +3,7 @@
 //! and `fg server` both serve clients through this type, so the two modes share every
 //! code path except how the plan reaches a node runtime.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -12,7 +12,7 @@ use std::time::Duration;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, PartitionRange, Result};
-use fg_protocol::{ControlPlane, GraphSpec, JobPlan, NodeKind, RunRequest};
+use fg_protocol::{ControlPlane, GraphSpec, JobPlan, NodeKind, Progress, RunRequest};
 use fg_sql::{Params, SqlEngine};
 use fg_store::{Credentials, Store};
 use fg_system::{ErrorEvent, SystemWriter};
@@ -1031,7 +1031,7 @@ impl ProjectHost {
                 op: String::new(),
                 call: None,
                 row_id: None,
-                attempt: 1,
+                attempts: 1,
                 error_type: "ClientDied".into(),
                 message: WHY.into(),
                 traceback: String::new(),
@@ -1050,7 +1050,7 @@ impl ProjectHost {
             op: String::new(),
             call: None,
             row_id: None,
-            attempt: 1,
+            attempts: 1,
             error_type: error_type.into(),
             message: message.into(),
             traceback: String::new(),
@@ -1065,15 +1065,17 @@ impl ProjectHost {
     pub async fn finish(&self, job_id: &str, outcome: JobOutcome) -> Result<()> {
         let recorded = self.coordinator.record_outputs(job_id).await;
         let outcome = match (&recorded, outcome) {
-            (Err(e), JobOutcome::Succeeded | JobOutcome::Cancelled) => {
+            (Err(e), JobOutcome::Succeeded | JobOutcome::Partial | JobOutcome::Cancelled) => {
                 let why = format!("recording the job's outputs: {e}");
                 self.record_error(job_id, e.kind(), &why).await;
                 JobOutcome::Failed(why)
             }
+            (Ok(progress), JobOutcome::Succeeded) => rows_outcome(progress),
             (_, outcome) => outcome,
         };
         let status = match &outcome {
             JobOutcome::Succeeded => "succeeded",
+            JobOutcome::Partial => "partial",
             JobOutcome::Failed(_) => "failed",
             JobOutcome::Cancelled => "cancelled",
         };
@@ -1081,7 +1083,7 @@ impl ProjectHost {
             .coordinator
             .finish(job_id, &outcome)
             .await
-            .and(recorded);
+            .and(recorded.map(|_| ()));
         if self.owned.lock().unwrap().remove(job_id).is_some()
             && let Some(dir) = self.owners_dir()
         {
@@ -1453,6 +1455,32 @@ impl fg_tables::EditCommitter for ProjectHost {
         edit: fg_tables::Edit,
     ) -> futures::future::BoxFuture<'_, Result<fg_tables::Committed>> {
         Box::pin(self.commit_edit(edit))
+    }
+}
+
+/// How a job that ran to its end ended, from its ops' final counters: failed when an op had
+/// rows and every one of them failed, partial when some row failed (design §3.3).
+fn rows_outcome(progress: &BTreeMap<String, Progress>) -> JobOutcome {
+    let all_failed: Vec<String> = progress
+        .iter()
+        .filter(|(_, p)| p.failed > 0 && p.done + p.cached == 0)
+        .map(|(op, p)| {
+            format!(
+                "{op} ({} row{})",
+                p.failed,
+                if p.failed == 1 { "" } else { "s" }
+            )
+        })
+        .collect();
+    if !all_failed.is_empty() {
+        JobOutcome::Failed(format!(
+            "every row of {} failed: see fg.errors",
+            all_failed.join(", ")
+        ))
+    } else if progress.values().any(|p| p.failed > 0) {
+        JobOutcome::Partial
+    } else {
+        JobOutcome::Succeeded
     }
 }
 

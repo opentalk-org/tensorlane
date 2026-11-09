@@ -211,7 +211,7 @@ def test_listing_a_column_reads_its_unlisted_inputs_as_committed(p):
     t["d"] = fg.op(double)(t.x)
     t["e"] = fg.op(plus_one)(t.d)
     j = p.run(t.e).wait()
-    assert j.status == "succeeded"
+    assert j.status == "failed" and "every row of plus_one" in j._error, j._error
     assert rows(p, "SELECT d, e FROM t") == [{"d": None, "e": None}], "d is unlisted: NULL, so e has no input"
 
 
@@ -301,30 +301,82 @@ def test_retries_then_success(p, module, tmp_path):
 def test_each_attempt_of_a_streaming_call_is_in_fg_calls(p, module, tmp_path):
     m = module(FLAKY)
     t = p.table("t", [{"id": "a", "x": 7}])
-    j = p.run(p.table("out", fg.op(m.flaky_total, retries=1)(t, path=str(tmp_path / "calls")))).wait()
+    j = p.run(p.table("out", fg.op(m.flaky_total, retries=2)(t, path=str(tmp_path / "calls")))).wait()
     assert j.status == "succeeded", j._error
     calls = rows(p, "SELECT attempt, status FROM fg.calls WHERE job = ? ORDER BY attempt", [j.id])
     assert calls == [{"attempt": 1, "status": "failed"}, {"attempt": 2, "status": "succeeded"}]
 
 
-def test_failed_rows_are_recorded_and_absent_downstream(p):
+def test_failed_rows_are_recorded_once_and_absent_downstream(p):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
     t["y"] = fg.op(always_fails, retries=2)(t.x)
     j = p.run(t.y).wait()
-    assert j.status == "succeeded"
     errs = rows(
         p,
-        "SELECT _id, error_type, message, attempt, traceback FROM fg.errors WHERE job = ? ORDER BY _id, attempt",
+        "SELECT _id, error_type, message, attempts, traceback FROM fg.errors WHERE job = ? ORDER BY _id",
         [j.id],
     )
-    assert [(e["_id"], e["error_type"], e["attempt"]) for e in errs] == [
-        ("a", "ValueError", 1),
+    assert [(e["_id"], e["error_type"], e["attempts"]) for e in errs] == [
         ("a", "ValueError", 2),
-        ("b", "ValueError", 1),
         ("b", "ValueError", 2),
     ]
     assert "bad row 1" in errs[0]["message"] and "Traceback" in errs[0]["traceback"]
     assert progress(j)["always_fails"]["failed"] == 2
+
+
+def fails_on_odd(x: int) -> int:
+    if x % 2:
+        raise ValueError(f"odd {x}")
+    return x
+
+
+def test_a_job_with_failed_rows_is_partial_and_says_where(p, capfd):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(6)])
+    t["y"] = fg.op(fails_on_odd, retries=1)(t.x)
+    t["z"] = fg.op(double)(t.x)
+    j = p.run(t.y, t.z).wait()
+    assert j.status == "partial", j._error
+    assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j.id]) == [{"status": "partial"}]
+    assert rows(p, "SELECT count(*) AS n FROM fg.jobs WHERE id = ? AND finished IS NOT NULL", [j.id]) == [
+        {"n": 1}
+    ]
+    assert rows(p, "SELECT _id, y, z FROM t WHERE x < 2 ORDER BY _pos") == [
+        {"_id": "0", "y": 0, "z": 0},
+        {"_id": "1", "y": None, "z": 2},
+    ]
+    err = capfd.readouterr().err
+    assert f"job {j.id} partial" in err
+    assert "fails_on_odd: 3 computed, 0 cached, 3 failed" in err and "double:" not in err
+    assert "FROM fg.errors" in err
+    j.wait()
+    assert capfd.readouterr().err == "", "the summary prints once"
+    # A rerun computes only the failed rows again.
+    again = p.run(t.y).wait()
+    assert again.status == "partial", again._error
+    assert {k: progress(again)["fails_on_odd"][k] for k in ("done", "cached", "failed")} == {
+        "done": 0,
+        "cached": 3,
+        "failed": 3,
+    }
+
+
+class Unloadable:
+    def __init__(self, model: str):
+        raise ModuleNotFoundError(f"No module named 'transformers' ({model})")
+
+    def __call__(self, x: int) -> int:
+        return x
+
+
+def test_a_job_where_every_row_of_an_op_failed_has_failed(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = fg.op(Unloadable, init=dict(model="m"), retries=1)(t.x)
+    t["z"] = fg.op(double)(t.x)
+    j = p.run(t.y, t.z).wait()
+    assert j.status == "failed"
+    assert "every row of Unloadable (3 rows) failed" in j._error, j._error
+    assert rows(p, "SELECT count(*) AS n FROM fg.errors WHERE job = ?", [j.id]) == [{"n": 3}]
+    assert rows(p, "SELECT z FROM t ORDER BY _pos") == [{"z": 0}, {"z": 2}, {"z": 4}]
 
 
 def two_children(x: int | None) -> Iterator[dict]:
@@ -338,7 +390,7 @@ def test_a_failed_cell_drops_its_row_only_for_its_readers(p):
     of_x = p.table("of_x", fg.op(two_children)(t.x))
     of_f = p.table("of_f", fg.op(two_children, name="children_of_f")(t.f))
     j = p.run(t.f, of_x, of_f).wait()
-    assert j.status == "succeeded", j._error
+    assert j.status == "failed" and "every row of always_fails" in j._error, j._error
     assert rows(p, "SELECT _id, f FROM t ORDER BY _pos") == [{"_id": "a", "f": None}, {"_id": "b", "f": None}]
     assert [r["v"] for r in rows(p, "SELECT v FROM of_x ORDER BY _pos")] == [1, 1, 2, 2]
     assert rows(p, "SELECT count(*) AS n FROM of_f") == [{"n": 0}]
@@ -373,12 +425,9 @@ def test_a_hanging_row_holds_up_no_other_row(p, count):
     t["at"] = fg.op(stamp)(t.y)
     p.worker("w", ops=[hang], count=count)
     j = p.run(t.y, t.at).wait()
-    assert j.status == "succeeded", j._error
-    failed = max(
-        rows(p, "SELECT attempt, time FROM fg.errors WHERE job = ? AND _id = 'r05'", [j.id]),
-        key=lambda e: e["attempt"],
-    )
-    assert failed["attempt"] == 2
+    assert j.status == "partial", j._error
+    [failed] = rows(p, "SELECT attempts, time FROM fg.errors WHERE job = ? AND _id = 'r05'", [j.id])
+    assert failed["attempts"] == 2
     got = rows(p, "SELECT x, at FROM t WHERE at IS NOT NULL ORDER BY x")
     assert [r["x"] for r in got] == [1, 2, 3, 4, 6, 7, 8, 9, 10]
     late = [r["x"] for r in got if r["at"] >= failed["time"].timestamp()]
@@ -862,6 +911,10 @@ def test_fg_wait_waits_for_a_job_to_end_and_exits_with_its_outcome(p):
     ok = p.run(t.d)
     assert fg_wait(p, ok.id)[0] == 0
     assert ok.wait().status == "succeeded"
+    t2 = p.table("t2", [{"id": "a", "x": 1}, {"id": "b", "x": 2}])
+    t2["y"] = fg.op(fails_on_odd, retries=1)(t2.x)
+    code, v = fg_wait(p, p.run(t2.y).id)
+    assert (code, v["status"]) == (3, "partial"), v
 
 
 def slow(x: int) -> int:
@@ -945,7 +998,7 @@ def test_calls_errors_and_logs_show_while_nothing_commits(p, tmp_path):
             )
         assert j.status == "running"
         fcntl.flock(held, fcntl.LOCK_UN)
-    assert j.wait(60).status == "succeeded", j._error
+    assert j.wait(60).status == "failed", j._error
 
 
 def six_rows(rows: Iterable[dict]) -> Iterator[dict]:

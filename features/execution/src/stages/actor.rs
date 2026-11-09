@@ -733,8 +733,10 @@ impl Session<'_> {
                 }
                 Ran::Died(why) => {
                     died += 1;
-                    self.failed_attempt(log, k, died, &why).await?;
-                    if died < self.op().options.retries {
+                    let spent = died >= self.op().options.retries;
+                    self.failed_attempt(log, k, spent.then_some(died), &why)
+                        .await?;
+                    if !spent {
                         continue;
                     }
                     log.skipped.insert(k);
@@ -770,22 +772,31 @@ impl Session<'_> {
         }
     }
 
-    /// An attempt of call `k` died: `fg.errors` and `fg.calls` record it and the group goes.
-    async fn failed_attempt(&mut self, log: &Log, k: u64, attempt: u32, why: &str) -> Result<()> {
-        report_errors(
-            self.ctx,
-            &self.op().name,
-            Some(&self.call_id),
-            &[Some(k.to_string())],
-            &[RowError {
-                row: 0,
-                attempt,
-                error_type: "ProcessDied".into(),
-                message: why.to_string(),
-                traceback: String::new(),
-                out_of_memory: false,
-            }],
-        );
+    /// An attempt of call `k` died: `fg.calls` records it and the group goes; `fg.errors`
+    /// records the call once its attempts are `spent` (their number).
+    async fn failed_attempt(
+        &mut self,
+        log: &Log,
+        k: u64,
+        spent: Option<u32>,
+        why: &str,
+    ) -> Result<()> {
+        if let Some(attempts) = spent {
+            report_errors(
+                self.ctx,
+                &self.op().name,
+                Some(&self.call_id),
+                &[Some(k.to_string())],
+                &[RowError {
+                    row: 0,
+                    attempt: attempts,
+                    error_type: "ProcessDied".into(),
+                    message: why.to_string(),
+                    traceback: String::new(),
+                    out_of_memory: false,
+                }],
+            );
+        }
         let cursor = self.cursor(log).await?;
         self.event(log, "failed", cursor);
         self.attempt += 1;

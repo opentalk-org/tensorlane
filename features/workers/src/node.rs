@@ -1190,7 +1190,7 @@ impl NodeHost {
                     waiting: waiting.clone(),
                 };
                 let rt = runtime(Some(range), Some(lease), side, Some(end));
-                let (coord, control) = (self.coord.clone(), control.clone());
+                let (coord, control, flush) = (self.coord.clone(), control.clone(), flush.clone());
                 let split_tables = plan.split.as_ref().map(|s| s.tables.clone());
                 let (project, job_id) = (project.clone(), job_id.clone());
                 let mut task = AbortOnDrop(tokio::spawn(async move {
@@ -1204,6 +1204,8 @@ impl NodeHost {
                             }
                         }
                     }
+                    // Its counters arrive first: the last lease to end may end the job.
+                    flush.send().await;
                     let (status, error) = outcome(&r);
                     coord
                         .call(

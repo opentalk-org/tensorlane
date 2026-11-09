@@ -37,9 +37,10 @@ p = fg.project("<name>", store="<store>")
 print(p.job("<job>").progress().to_pylist())
 ```
 
-- A failed row is retried `retries=` times (default 3), then recorded in `fg.errors`. Its
-  output cells are NULL, it has no cache entry, and the other rows still commit. The job
-  still ends `succeeded`; the next run computes only the failed rows.
+- A failed row is retried `retries=` times (default 3), then recorded in `fg.errors` once,
+  with its `attempts`. Its output cells are NULL, it has no cache entry, and the other rows
+  still commit. The job ends `partial` (`failed` when every row of an op failed); the next
+  run computes only the failed rows.
 - Results that are wrong but were returned (an op caught an error and returned it) are
   cached. Make the op raise, then rerun with `p.run(target, refresh=[op])` to compute
   that op's cells again; `refresh=` ignores the cache for the ops it lists.

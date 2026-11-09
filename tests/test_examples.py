@@ -51,6 +51,28 @@ def test_minimal_runs_and_a_rerun_is_all_hits(tmp_path):
     assert all(n == 0 for n in done.values()), done
 
 
+def test_minimal_without_transformers_fails_naming_the_op(tmp_path):
+    missing = tmp_path / "stub" / "transformers"
+    missing.mkdir(parents=True)
+    (missing / "__init__.py").write_text("raise ModuleNotFoundError(\"No module named 'transformers'\")\n")
+    env = {"HOME": str(tmp_path / "home"), "PYTHONPATH": str(missing.parent), "PATH": "/usr/bin:/bin"}
+    subprocess.run(
+        [sys.executable, str(ROOT / "examples" / "minimal.py")],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=tmp_path,
+    )
+    p = fg.project("demo", store=str(tmp_path / "home" / ".fieldgraph" / "demo"))
+    [row] = p.sql("SELECT id FROM fg.jobs").to_pylist()
+    job = p.job(row["id"])
+    assert job.status == "failed", job._error
+    assert "every row of Sentiment (3 rows) failed" in job._error, job._error
+    [err] = p.sql("SELECT DISTINCT op, message FROM fg.errors").to_pylist()
+    assert err["op"] == "Sentiment" and "transformers" in err["message"], err
+
+
 def toy_helpers(np, Checkpoint, defined, root):
     """`defined` receives rl.py's own classes (Episode) once it has run; frames go to `root`."""
     from library.types import Model

@@ -16,6 +16,8 @@ use futures::future::{BoxFuture, try_join_all};
 #[derive(Clone, Debug)]
 pub enum JobOutcome {
     Succeeded,
+    /// Ended with some rows failed (in `fg.errors`), every op with a row that did not.
+    Partial,
     Failed(String),
     Cancelled,
 }
@@ -862,11 +864,13 @@ impl Coordinator {
     }
 
     /// Tag a job's outputs with the job id at their final version (`FOR VERSION AS OF
-    /// '<job>'`) and record its last progress. Its end is recorded by `finish`, whatever
-    /// this returns.
-    pub async fn record_outputs(&self, job_id: &str) -> Result<()> {
+    /// '<job>'`) and record its last progress, which it returns. Its end is recorded by
+    /// `finish`, whatever this returns.
+    pub async fn record_outputs(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
         let running = self.running.lock().unwrap().remove(job_id);
-        let Some(r) = running else { return Ok(()) };
+        let Some(r) = running else {
+            return Ok(BTreeMap::new());
+        };
         let outputs = r.outputs.lock().unwrap().clone();
         try_join_all(outputs.iter().map(|t| async move {
             match self.tables.latest_version(t).await? {
@@ -877,9 +881,10 @@ impl Coordinator {
         .await?;
         let mut saved = r.saved.lock().await;
         *saved = None;
-        let progress =
-            serde_json::to_string(&*r.progress.lock().unwrap()).map_err(Error::storage)?;
-        self.catalog.set_job_progress(job_id, &progress).await
+        let progress = r.progress.lock().unwrap().clone();
+        let json = serde_json::to_string(&progress).map_err(Error::storage)?;
+        self.catalog.set_job_progress(job_id, &json).await?;
+        Ok(progress)
     }
 
     /// Write a running job's counters to the catalog when they changed since the last
@@ -920,6 +925,7 @@ impl Coordinator {
     pub async fn finish(&self, job_id: &str, outcome: &JobOutcome) -> Result<()> {
         let (status, err) = match outcome {
             JobOutcome::Succeeded => ("succeeded", None),
+            JobOutcome::Partial => ("partial", None),
             JobOutcome::Failed(e) => ("failed", Some(e.as_str())),
             JobOutcome::Cancelled => ("cancelled", None),
         };

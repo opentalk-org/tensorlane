@@ -49,18 +49,19 @@ Orient with one query, act with one script, verify, stop.
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
 | Read a table of another project or organization, share one | [sql.md](references/sql.md) |
 
-3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"` and that
-   no row failed: `job.status` is `succeeded` even when some rows failed, so also check
-   `failed` in `job.progress()`, or `fg.errors` for the job
-   ([debug.md](references/debug.md)), before changing code. From another process:
+3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"`: no row
+   failed. `partial` means some rows failed and the rest committed; `failed` also means
+   every row of some op failed. Read why in `fg.errors` for the job
+   ([debug.md](references/debug.md)) before changing code. From another process:
    `fg wait <job> --timeout 600` exits 0 on success, 1 on failure or cancel, 2 while it
-   runs.
+   runs, 3 when partial.
 
 ## Errors
 
 | Message contains | Do |
 |---|---|
 | `changed since job … computed it` | A step upstream (or a stored column) has other code than the rows it holds. Run the `p.run(...)` the message names; for a stored column, define it in the script with the current function ([edit-op.md](references/edit-op.md)). |
+| `every row of … failed: see fg.errors` | An op failed on every row (a model that does not load, a missing package): `SELECT op, message, count(*) FROM fg.errors WHERE job = '<job>' GROUP BY 1, 2`, fix it, run again ([debug.md](references/debug.md)). |
 | `holds the sample of job … (limit=)` | A dev run left a sample. Run the `p.run(...)` the message names; its cells are hits. |
 | `is listed, but no step of this run reads it` | Listing an editable table runs nothing: list the readers it names. |
 | `stored no code` | The job predates stored code: define the column in the script once. |

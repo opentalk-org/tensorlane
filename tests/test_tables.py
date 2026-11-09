@@ -729,7 +729,7 @@ def test_ints_that_do_not_fit_their_column_are_clear_errors(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(10_000)])
     t["b"] = fg.op(beyond_int64)(t.x)
     j = p.run(t.b).wait()
-    assert j.status == "succeeded", j._error
+    assert j.status == "partial", j._error
     errors = rows(p, "SELECT _id, message FROM fg.errors WHERE op = 'beyond_int64' AND job = ?", [j.id])
     assert errors and all(e["_id"] == "5000" and "op 'beyond_int64'" in e["message"] for e in errors), errors
     assert "int64" in errors[0]["message"], errors

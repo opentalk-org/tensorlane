@@ -174,20 +174,20 @@ impl SourceStage {
             let Some(chunk) = chunk else { break };
             report_logs(ctx, &self.op.name, "default", &chunk.logs);
             if !chunk.errors.is_empty() {
-                let errors: Vec<_> = chunk
-                    .errors
-                    .iter()
-                    .map(|e| crate::worker::RowError {
-                        attempt,
-                        ..e.clone()
-                    })
-                    .collect();
-                report_errors(ctx, &self.op.name, Some(&call_id), &[None], &errors);
                 let e = &chunk.errors[0];
                 ctx.control
                     .record_call(record(CallStatus::Failed, produced, None))
                     .await?;
                 if attempt >= self.op.options.retries {
+                    let errors: Vec<_> = chunk
+                        .errors
+                        .iter()
+                        .map(|e| crate::worker::RowError {
+                            attempt,
+                            ..e.clone()
+                        })
+                        .collect();
+                    report_errors(ctx, &self.op.name, Some(&call_id), &[None], &errors);
                     return Err(Error::Worker(format!(
                         "{}: {}: {}",
                         self.op.name, e.error_type, e.message

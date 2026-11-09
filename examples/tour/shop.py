@@ -252,7 +252,7 @@ def done(job: fg.Job) -> dict:
 def run(p: fg.Project, check) -> SimpleNamespace:
     g = build(p)
     j1 = p.run(*g.targets, name="shop").wait()
-    assert j1.status == "succeeded", j1._error
+    assert j1.status == "partial", j1._error  # the bad coupons are failed rows
     first = done(j1)
     assert first["word_count"] == (40, 0), first
 
@@ -266,7 +266,7 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     )
     check(
         "1→1 with retries: bad coupons in fg.errors",
-        p.sql("SELECT n FROM errors WHERE _id = 'coupon'").to_pylist() == [{"n": 18}],
+        p.sql("SELECT n FROM errors WHERE _id = 'coupon'").to_pylist() == [{"n": 9}],
     )
     langs = p.sql("SELECT language, count(*) AS n FROM reviews GROUP BY 1 ORDER BY 1").to_pylist()
     check("async op with a secret", langs == [{"language": "en", "n": 36}, {"language": "pl", "n": 4}], langs)
@@ -314,7 +314,9 @@ def title_length(title: str) -> int:
 def sources(p: fg.Project, check) -> None:
     """One table of two shops' items: each source its own definition (design 3.3)."""
     catalog = p.table("catalog")
-    catalog.sources["shop"] = p.table("shop_items", [{"id": "p1", "title": "mug"}, {"id": "p2", "title": "bowl"}])
+    catalog.sources["shop"] = p.table(
+        "shop_items", [{"id": "p1", "title": "mug"}, {"id": "p2", "title": "bowl"}]
+    )
     catalog.sources["partner"] = p.table("partner_items", [{"id": "p1", "title": "teapot"}])
     catalog["length"] = fg.op(title_length)(catalog.title)
     job = p.run(catalog).wait()

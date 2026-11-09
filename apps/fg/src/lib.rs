@@ -96,7 +96,8 @@ enum Command {
     },
     /// Wait until JOB ends, then print `{"job", "status", "error"}` as JSON. Exits 0 when it
     /// succeeded, 1 when it failed or was cancelled, 2 when it still runs after `--timeout`
-    /// seconds. The store, cluster and project default as for `fg diagram`.
+    /// seconds, 3 when it ended partial (some rows failed: `fg.errors`). The store, cluster
+    /// and project default as for `fg diagram`.
     Wait {
         job: String,
         #[arg(long, conflicts_with = "cluster")]
@@ -714,6 +715,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             match v["status"].as_str() {
                 Some("succeeded") => {}
                 Some("queued" | "running") => std::process::exit(2),
+                Some("partial") => std::process::exit(3),
                 _ => std::process::exit(1),
             }
         }
