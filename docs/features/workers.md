@@ -368,7 +368,9 @@ Rust serving the per-row op `double`.
   reports only the jobs it runs whole as their home node: the restarted coordinator does
   not know the partition leases of a split or partitioned job, so it leases such a job
   again (a split job then runs whole on one node, `docs/features/partitions.md`). Jobs no
-  node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again.
+  node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again. A job a node reports
+  that ended meanwhile (cancelled while no node ran it) or was leased again elsewhere gets
+  a cancel: the node stops it at once, and its report of the end changes nothing.
 - A client whose coordinator connection drops dials it again at its next call, for up to
   60 s (`apps/py/src/client.rs`). A `wait`, `progress`, `cancel` or `pin` that was in
   flight is sent again; any other call fails with the dropped connection.

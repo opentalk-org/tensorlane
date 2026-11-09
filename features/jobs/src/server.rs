@@ -2812,6 +2812,11 @@ impl Server {
             "finished" => {
                 let job = arg_str(args, "job")?;
                 self.check_generation(project()?, job, args["generation"].as_u64().unwrap_or(0))?;
+                // A job whose entry is gone ended here (cancelled with no node running it, a
+                // store or node lost): the node stopping it changes nothing.
+                if !self.jobs.lock().unwrap().contains_key(job) {
+                    return Ok(Value::Null);
+                }
                 let host = self.project(project()?).await?;
                 let outcome = match arg_str(args, "status")? {
                     "succeeded" => JobOutcome::Succeeded,
