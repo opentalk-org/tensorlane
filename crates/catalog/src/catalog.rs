@@ -312,6 +312,33 @@ impl Catalog {
         Ok(seq)
     }
 
+    /// The job of each recorded commit of `table` with a Lance version in `after..=upto`
+    /// (`None`: an edit).
+    pub async fn version_jobs(
+        &self,
+        table: &str,
+        after: u64,
+        upto: u64,
+    ) -> Result<BTreeMap<u64, Option<String>>> {
+        let rows = sqlx::query(
+            "SELECT lance_version, job FROM table_versions WHERE project = $1 AND tbl = $2 \
+             AND lance_version > $3 AND lance_version <= $4",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(after as i64)
+        .bind(upto as i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                let v: i64 = r.try_get(0).map_err(err)?;
+                Ok((v as u64, r.try_get(1).map_err(err)?))
+            })
+            .collect()
+    }
+
     /// How many commits of `table`'s Lance version `lance_version` are recorded.
     pub async fn commits_of(&self, table: &str, lance_version: u64) -> Result<u64> {
         let row = sqlx::query(

@@ -870,7 +870,8 @@ impl TableStage {
 
     /// When a followed view reads this table and no edit came after `version`: commit the
     /// cells computed so far and report the version they leave, which holds every edit seen
-    /// with its cells. An edit seen while committing waits for the next round. Returns
+    /// with its cells. An edit seen while committing, or committed but not seen yet (a
+    /// node runtime hears of edits after they commit), waits for the next round. Returns
     /// whether it settled.
     async fn settle(&self, ctx: &Arc<Ctx>, version: u64) -> Result<bool> {
         let Some(tx) = ctx.settler(&self.table) else {
@@ -890,6 +891,16 @@ impl TableStage {
         let v = ctx.tables.latest_version(&self.table).await?.unwrap_or(0);
         if !caught_up() {
             return Ok(false);
+        }
+        if v > version {
+            let jobs = ctx
+                .sql
+                .catalog()
+                .version_jobs(&self.table, version, v)
+                .await?;
+            if !only_jobs_wrote(&ctx.tables, &self.table, version, v, &jobs).await? {
+                return Ok(false);
+            }
         }
         tx.send_if_modified(|s| s.replace(v) != Some(v));
         Ok(true)
@@ -1746,6 +1757,24 @@ impl ChunkRows {
     }
 }
 
+/// Whether jobs made every version of `table` after `after` up to `upto` that changed its
+/// data, given the job the catalog records for each (`None`: an edit): jobs write cells
+/// only, while an edit's rows have no cells until a table stage sees the edit. A version
+/// the catalog does not record yet counts as an edit.
+async fn only_jobs_wrote(
+    tables: &fg_tables::Tables,
+    table: &str,
+    after: u64,
+    upto: u64,
+    jobs: &std::collections::BTreeMap<u64, Option<String>>,
+) -> Result<bool> {
+    Ok(tables
+        .data_versions(table, after, upto)
+        .await?
+        .iter()
+        .all(|v| jobs.get(v).is_some_and(Option::is_some)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1769,6 +1798,62 @@ mod tests {
             slots.all().now_or_never().is_none(),
             "a delete waits for the drain"
         );
+    }
+
+    #[tokio::test]
+    async fn a_version_no_job_made_holds_rows_without_cells() {
+        use arrow::array::Int64Array;
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = fg_tables::Tables::new(store);
+        let rows = |ids: &[&str]| {
+            let user = RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef,
+            )])
+            .unwrap();
+            fg_tables::with_system_columns(
+                fg_tables::SystemColumns {
+                    ids: ids.iter().map(|s| s.to_string()).collect(),
+                    positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
+                    job: None,
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        let seen = t
+            .upsert_rows("t", vec![rows(&["a"])])
+            .await
+            .unwrap()
+            .unwrap();
+        t.set_index("t", &["x".to_string()], None).await.unwrap();
+        t.maintain_indexes("t").await.unwrap();
+        let indexed = t.latest_version("t").await.unwrap().unwrap();
+        // An edit committed that this node has not heard of yet, nor the catalog recorded.
+        let edit = t
+            .upsert_rows("t", vec![rows(&["b"])])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.data_versions("t", seen, edit).await.unwrap(), [edit]);
+        assert!(indexed > seen, "an index build");
+        assert_eq!(
+            t.data_versions("t", seen, indexed).await.unwrap(),
+            [] as [u64; 0]
+        );
+        let wrote = |job: Option<&str>| [(edit, job.map(str::to_string))].into_iter().collect();
+        let settles = |jobs| {
+            let t = &t;
+            async move { only_jobs_wrote(t, "t", seen, edit, &jobs).await.unwrap() }
+        };
+        assert!(!settles(Default::default()).await, "not recorded yet");
+        assert!(!settles(wrote(None)).await, "an edit");
+        assert!(settles(wrote(Some("job-1"))).await, "a job's cells");
     }
 
     #[tokio::test]

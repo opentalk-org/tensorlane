@@ -691,6 +691,33 @@ impl Tables {
             .await
     }
 
+    /// The versions of `table` after `after` up to `upto` whose commit changed its rows or
+    /// cells: all but compactions, index builds and configuration changes. A version whose
+    /// transaction is gone counts as a change.
+    pub async fn data_versions(&self, table: &str, after: u64, upto: u64) -> Result<Vec<u64>> {
+        use lance::dataset::transaction::Operation;
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for v in after + 1..=upto {
+            let tx = ds.read_transaction_by_version(v).await.ok().flatten();
+            let keeps = tx.is_some_and(|t| {
+                matches!(
+                    t.operation,
+                    Operation::Rewrite { .. }
+                        | Operation::CreateIndex { .. }
+                        | Operation::ReserveFragments { .. }
+                        | Operation::UpdateConfig { .. }
+                )
+            });
+            if !keeps {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
     /// The transaction properties of `table`'s versions, newest first, passed to `each`
     /// until it returns `false` or the versions end (the first, or one GC removed).
     pub async fn properties_back(

@@ -614,8 +614,9 @@ One rule decides what a listed streaming call does:
   a set-based view over them never has complete inputs. A stored one runs again each time
   they settle instead:
   - an editable table settles when its table stage has computed and committed the cells of
-    every edit it has seen; the view runs at those versions, so a new row never shows
-    with a cell of the job not yet computed;
+    every edit it has seen, and every version since the last one it has seen is a job's
+    (an edit committed that it has not seen yet waits for the next round); the view runs at
+    those versions, so a new row never shows with a cell of the job not yet computed;
   - versions that settle while the view runs are taken together by its next run;
   - each run commits a whole version of the view (rows that did not change keep their
     `_job` and `_pos`);

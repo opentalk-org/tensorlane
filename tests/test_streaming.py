@@ -1239,6 +1239,54 @@ def test_follow_job_keeps_a_join_with_live_fixes_up_to_date(p):
     job.wait(30)
 
 
+def test_follow_job_never_shows_a_row_appended_while_it_settles_without_its_cells(p):
+    """Rows appended from four threads while the view runs again at each settled version:
+    every version of the view holds each sample with its transcript."""
+    import threading
+
+    def upper(x: str) -> str:
+        return x.upper()
+
+    samples = p.table("samples", [{"id": "r0", "audio": "a0"}])
+    samples["transcript"] = fg.op(upper)(samples.audio)
+    p.table("fixes", [{"id": "zz", "text": "FIXED"}])
+    train = p.view(
+        "train",
+        "SELECT s._id, coalesce(f.text, s.transcript) AS text "
+        "FROM samples s LEFT JOIN fixes f ON s._id = f._id",
+    )
+    job = p.run(samples, train, follow=True)
+    bad, stop = [], threading.Event()
+
+    def poll():
+        while not stop.is_set():
+            [r] = rows(p, "SELECT count(*) AS n, count(text) AS t FROM train")
+            if r["n"] != r["t"]:
+                bad.append(r)
+
+    def add(k):
+        for i in range(25):
+            samples.append([{"id": f"r{k}-{i}", "audio": f"a{i}"}])
+
+    poller = threading.Thread(target=poll)
+    try:
+        wait_for(lambda: rows(p, "SELECT count(text) AS n FROM train") == [{"n": 1}])
+        poller.start()
+        adders = [threading.Thread(target=add, args=(k,)) for k in range(4)]
+        for a in adders:
+            a.start()
+        for a in adders:
+            a.join()
+        wait_for(lambda: rows(p, "SELECT count(text) AS n FROM train") == [{"n": 101}], timeout=60)
+    finally:
+        stop.set()
+        job.cancel()
+        if poller.is_alive():
+            poller.join()
+    job.wait(30)
+    assert not bad, bad[:3]
+
+
 def test_follow_job_keeps_a_group_by_over_an_unlisted_editable_table_up_to_date(p):
     t = p.table("t", [{"id": "a", "k": "u"}, {"id": "b", "k": "v"}])
     counts = p.view("counts", "SELECT k AS _id, count(*) AS n FROM t GROUP BY k")
