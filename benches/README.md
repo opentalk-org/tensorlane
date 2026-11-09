@@ -1713,3 +1713,52 @@ span every bucket, compacted every 64 commits; a full scan of every column:
 - A `by=` job in test mode writes about 2 000 rows/s (20 000 rows in 10.3–10.7 s on both
   sides); 60 000 rows did not finish within 600 s on either side, so the bench above
   builds the layout in Rust rather than through a job.
+
+## Cell commits wait for a running compaction
+
+`9d5f61b` against `a5672f2` (commits that change written fragments, such as cells, deletes,
+replaced rows and prepared non-append writes, wait for a running compaction of their
+table). Both sides are `--profile dist` builds (wheel and `fg`), Python 3.12 venvs
+(pyarrow 26.0.1, pylance 13.0.0), load 1.6–10.3 from other sessions. Runs alternate
+between the sides; each cell lists every run in order.
+
+`volume.py 1000000 first`, 3 node runtimes, in seconds:
+
+| | `9d5f61b` | `a5672f2` |
+|---|---|---|
+| source job | 13.5, 12.6, 13.1, 11.5, 12.3, 12.2, 13.2 (median 12.6) | 12.5, 11.3, 12.2, 13.9, 11.9, 13.0, 12.1 (median 12.2) |
+| first run | 21.8, 23.7, 20.7, 19.1, 18.4, 18.3, 21.7 (median 20.7) | 23.5, 23.5, 23.1, 21.7, 19.3, 20.4, 19.3 (median 21.7) |
+| source job, 50 ms commit interval | 10.6, 10.1, 9.4, 12.1 | 10.7, 10.3, 8.9, 9.5 |
+| first run, 50 ms commit interval | 23.3, 26.5, 23.1, 19.8 | 25.0, 22.7, 24.1, 21.1 |
+
+| Bench | `9d5f61b` | `a5672f2` |
+|---|---|---|
+| `rerun.py 1000000`, first run | 65.79 s | 65.74 s |
+| `rerun.py 1000000`, all-hit rerun | 0.229 s | 0.233 s |
+| `storage.py 200000` rerun, int | 29.6, 29.7, 29.4 ms | 30.7, 29.9, 28.4 ms |
+| `storage.py 200000` rerun, str | 28.8, 29.2, 31.4 ms | 57.2, 30.8, 29.1 ms |
+| `storage.py 200000` rerun, 1→N | 93.6, 92.7, 89.7 ms | 116.6, 92.5, 94.5 ms |
+| `storage.py 200000` rerun, blob | 18.7, 19.7, 19.5 ms | 26.9, 18.1, 19.2 ms |
+| `by_order.rs`, flat, in order | 39.8 Mrows/s | 37.2 Mrows/s |
+| `by_order.rs`, by, as written (62 chains) | 7.2 Mrows/s | 6.8 Mrows/s |
+| `by_order.rs`, 2 compactions | 1.3 s | 1.2 s |
+| `by_order.rs`, by, compacted (1 chain) | 38.6 Mrows/s | 43.1 Mrows/s |
+| `by_order.rs`, peak RSS | 640 MB | 638 MB |
+
+- Every volume run has every row (`y` 1 000 000, `parts` 2 000 000, `pos` 1 000 000,
+  `firsts` 64). At the default commit interval `events` reaches 15 versions and is never
+  compacted, so the wait does not fire. The 3 cell writes of `y` are in the source job; the
+  first run commits only appends (Lance transactions of every table, listed after one run
+  per side), so it never waits. Its median is 4.8 % higher at `a5672f2` (slower in 5 of 7
+  runs), inside the spread of either side (18.3–23.7 s): the last pair ran 19.3 s at
+  `a5672f2` against 21.7 s at `9d5f61b`.
+- With `FG_COMMIT_INTERVAL_MS` 50 (the variant of "Table order from fragments sorted by
+  their first `_pos`"), `events` reaches 106–188 versions and is compacted while the leases
+  write `y`: in the last run at `a5672f2` its transactions end `…DAiXRRiDiDDDDDiDDDD…`
+  (`D` a write of cells, `R` the compaction's rewrite and its index remap), so the cell
+  writes after it waited for it. The source job takes as long on both sides. In the last
+  three runs per side, `events` ended with 14, 15 and 14 fragments at `a5672f2`, and 16,
+  41 and 39 at `9d5f61b`.
+- The first `storage.py` run of `a5672f2` was slow in its str, 1→N and blob reruns, and
+  its str scan and point read, which commit nothing, took 17.2 and 3.1 ms against 11.4 and
+  1.8 ms; its two later runs match `9d5f61b`.
