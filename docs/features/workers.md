@@ -58,7 +58,9 @@ reaches a worker, and what the deployment modes do. The semantics are in
   transaction (`edit_commit`), records the commit and sends the edit to every node. It
   commits the next edit of the table only after that (`ProjectHost::commit_edit`): a
   node's journal of edits ignores one older than the latest it holds, so edits must reach
-  it in commit order. A transaction found stale is written again. The node then keeps the `_id` index up to
+  it in commit order. A node that stops reading its connection holds back the table's
+  next edits until the write to it fails (no timeout: a dropped message would lose the
+  edit on that node). A transaction found stale is written again. The node then keeps the `_id` index up to
   date. Rows that add or widen columns travel with the commit and the coordinator writes
   them.
 
