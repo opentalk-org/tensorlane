@@ -111,14 +111,29 @@ def run_benchmark(
     )
     targets = [*reference_targets, *targets]
     if evaluation.cluster:
+        separate_generation = evaluation.generation_env is not None
+        gpu_share = (0.5 if separate_generation else 1.0) if evaluation.device == "cuda" else 0
         p.worker(
-            "models",
-            ops=[*scores.values(), "synthesize", *(["acoustic_pronunciation"] if full_scoring else [])],
+            "metrics" if separate_generation else "models",
+            ops=[
+                *scores.values(),
+                *([] if separate_generation else ["synthesize"]),
+                *(["acoustic_pronunciation"] if full_scoring else []),
+            ],
             env=evaluation.worker_env,
-            gpu=1 if evaluation.device == "cuda" else 0,
+            gpu=gpu_share,
             cpu=evaluation.threads,
             memory="24GB",
         )
+        if separate_generation:
+            p.worker(
+                "generation",
+                ops=["synthesize"],
+                env=evaluation.generation_env,
+                gpu=gpu_share,
+                cpu=evaluation.threads,
+                memory="12GB",
+            )
         analysis_ops = (["generated_features"] if full_scoring else []) + (
             [
                 "reference_audio",

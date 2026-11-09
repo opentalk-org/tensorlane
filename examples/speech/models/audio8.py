@@ -13,6 +13,8 @@ def load_audio8(model_id, revision):
     from mlx_audio.tts.utils import load
 
     mx.set_default_device(mx.gpu)
+    mx.set_cache_limit(512 * 1024**2)
+    mx.set_memory_limit(8 * 1024**3)
     path = snapshot_download(model_id, revision=revision)
     return load(path)
 

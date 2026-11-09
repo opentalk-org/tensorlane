@@ -85,6 +85,7 @@ class Evaluation:
     espeak_library: str | None = None
     max_audio_s: float = 90
     worker_env: str | None = None
+    generation_env: str | None = None
 
 
 class Metrics(TypedDict):

@@ -9,8 +9,6 @@ dependencies = [
   "onnxruntime-gpu==1.31.1", "torchmetrics==1.8.2", "pesq==0.0.4",
   "pyarrow==26.0.1", "pandas==3.1.1", "cloudpickle==3.1.2", "blake3",
   "boto3", "safetensors", "einops", "sentencepiece", "huggingface-hub",
-  "mlx[cuda13]==0.32.4; sys_platform == 'linux'",
-  "mlx-audio==0.6.0",
   "accelerate==1.15.0", "jiwer==4.0.0", "nvidia-cublas-cu12==12.9.2.10",
   "utmosv2 @ git+https://github.com/sarulab-speech/UTMOSv2.git@cc2700db57bb83ee13dc31ebe1b868c254e15d09",
 ]
