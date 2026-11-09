@@ -24,9 +24,19 @@ pub enum JobOutcome {
     Cancelled,
 }
 
+/// Whether a running job's counters hold every row it ran.
+enum Counters {
+    /// Counted by this process since the job was planned.
+    Whole,
+    /// Taken back after a restart (`adopt`): rows that failed while no coordinator counted
+    /// them are in `fg.errors` only.
+    SinceAdopted,
+}
+
 struct Running {
     cancelled: AtomicBool,
     progress: Mutex<BTreeMap<String, Progress>>,
+    counters: Counters,
     /// `table.column` → recipe version, pinned at submit.
     recipes: BTreeMap<String, String>,
     outputs: Mutex<BTreeSet<String>>,
@@ -141,6 +151,19 @@ fn defined_recipes(
     Ok(recipes)
 }
 
+/// A progress row at zero for every listed op and view.
+fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Progress> {
+    listed
+        .iter()
+        .filter_map(|id| match &index.node(id).ok()?.kind {
+            NodeKind::Call { op, .. } => Some(op.clone()),
+            NodeKind::View { .. } => index.table_of(id).map(str::to_string),
+            _ => None,
+        })
+        .map(|name| (name, Progress::default()))
+        .collect()
+}
+
 /// The op key of a column's recipe, as `fg.ops` records it.
 fn recipe_op_key(
     index: &GraphIndex,
@@ -176,12 +199,14 @@ impl Coordinator {
         let recipes = defined_recipes(&index, &plan.graph)?;
         let outputs = self.catalog.tables_committed_by(&plan.job_id).await?;
         // A job leased again after a restart goes on from the counters its last commit saved.
-        let progress = self.saved_progress(&plan.job_id).await?;
+        let mut progress = counted(&index, &plan.listed);
+        progress.extend(self.saved_progress(&plan.job_id).await?);
         self.running.lock().unwrap().insert(
             plan.job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
                 progress: Mutex::new(progress.clone()),
+                counters: Counters::SinceAdopted,
                 recipes,
                 outputs: Mutex::new(outputs.into_iter().collect()),
                 saved: tokio::sync::Mutex::new(Some(progress)),
@@ -668,21 +693,13 @@ impl Coordinator {
         self.catalog
             .set_job_status(&job_id, "running", None)
             .await?;
-        // Every listed op and view has a progress row from the start, at zero.
-        let progress = listed
-            .iter()
-            .filter_map(|id| match &index.node(id).ok()?.kind {
-                NodeKind::Call { op, .. } => Some(op.clone()),
-                NodeKind::View { .. } => index.table_of(id).map(str::to_string),
-                _ => None,
-            })
-            .map(|name| (name, Progress::default()))
-            .collect();
+        let progress = counted(&index, &listed);
         self.running.lock().unwrap().insert(
             job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
                 progress: Mutex::new(progress),
+                counters: Counters::Whole,
                 recipes: recipes.clone(),
                 outputs: Mutex::default(),
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
@@ -892,7 +909,9 @@ impl Coordinator {
         let mut saved = r.saved.lock().await;
         *saved = None;
         let mut progress = r.progress.lock().unwrap().clone();
-        self.count_failed(job_id, &mut progress).await?;
+        if let Counters::SinceAdopted = r.counters {
+            self.count_failed(job_id, &mut progress).await?;
+        }
         let json = serde_json::to_string(&progress).map_err(Error::storage)?;
         self.catalog.set_job_progress(job_id, &json).await?;
         Ok(progress)
@@ -906,15 +925,16 @@ impl Coordinator {
         }
     }
 
-    /// Raise each op's `failed` to the rows of the job in `fg.errors`, which outlive the
-    /// counters of a coordinator that restarted while the job ran.
+    /// Raise the `failed` of each op in `progress` to its failed rows and calls in
+    /// `fg.errors`, which outlive the counters of a coordinator that restarted while the job
+    /// ran.
     async fn count_failed(
         &self,
         job_id: &str,
         progress: &mut BTreeMap<String, Progress>,
     ) -> Result<()> {
-        let query =
-            "SELECT op, count(*) AS n FROM fg.errors WHERE job = ? AND op <> '' GROUP BY op";
+        let query = "SELECT op, count(DISTINCT coalesce(_id, call)) AS n FROM fg.errors \
+                     WHERE job = ? AND op <> '' GROUP BY op";
         let params = fg_sql::Params::Positional(vec![job_id.into()]);
         let batches: Vec<_> = self
             .sql
@@ -932,8 +952,9 @@ impl Coordinator {
                 return Err(Error::Storage("fg.errors counts of a job".into()));
             };
             for (op, n) in ops.iter().zip(counts.iter()) {
-                if let (Some(op), Some(n)) = (op, n) {
-                    let e = progress.entry(op.to_string()).or_default();
+                if let (Some(op), Some(n)) = (op, n)
+                    && let Some(e) = progress.get_mut(op)
+                {
                     e.failed = e.failed.max(n as u64);
                 }
             }
