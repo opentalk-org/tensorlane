@@ -1662,3 +1662,54 @@ each timing cell lists both runs, each run the median of 5.
   each with the fragments out of id order after its compactions, 0 rows out of table order
   and every row (`y` 1 000 000, `parts` 2 000 000, `pos` 1 000 000). `5ffe6d5`, 3 runs: the
   same counts, with the fragments in id order.
+
+## Overlapping fragments read in table order
+
+`b14467c` (readers take the fragments in Lance's order when their `_pos` ranges overlap)
+against this section's commit (readers merge chains of fragments by `_pos`; compaction
+leaves at most 4 chains per index coverage). Both sides are `--profile dist` builds, Python
+3.13 venvs (pyarrow 26.0.1, pylance 13.0.0), test mode, load 1.8–4.0 (the machine was shared
+with another agent's builds), two alternating runs per side; each timing cell lists both
+runs, each run the median of 5.
+
+`benches/benches/by_order.rs`, 1 000 000 rows over 1 000 buckets in 250 commits that each
+span every bucket, compacted every 64 commits; a full scan of every column:
+
+| | `b14467c` | after |
+|---|---|---|
+| same rows written in `_pos` order (1 chain) | 34.6, 37.7 Mrows/s | 35.7, 33.6 Mrows/s |
+| as written: fragments, chains | 69, 69 | 71, 62 |
+| as written | 31.5, 34.8 Mrows/s, not in table order | 7.0, 6.3 Mrows/s |
+| compacting until the fragments stop changing | 0.3, 0.2 s | 1.4, 1.4 s |
+| compacted: fragments, chains | 15, 15 | 16, 1 |
+| compacted | 38.0, 39.1 Mrows/s, not in table order | 34.9, 27.4 Mrows/s |
+| peak RSS of the bench | 480, 476 MB | 604, 638 MB |
+
+| Bench | `b14467c` | after |
+|---|---|---|
+| `storage.py 200000` rerun, int | 31.8, 62.4 ms | 38.0, 41.8 ms |
+| `storage.py 200000` rerun, str | 50.4, 39.9 ms | 81.4, 43.1 ms |
+| `storage.py 200000` rerun, 1→N | 114.3, 107.6 ms | 107.9, 162.7 ms |
+| `storage.py 200000` rerun, blob | 20.5, 21.5 ms | 29.3, 21.0 ms |
+| `rerun.py 1000000`, first run | 66.15, 66.44 s | 67.00, 66.18 s |
+| `rerun.py 1000000`, all-hit rerun | 0.404, 0.319 s | 0.515, 0.264 s |
+| `sources.py 200000 4 sources`, first run | 3.12, 3.04 s | 3.11, 3.14 s |
+| `sources.py 200000 4 sources`, unchanged rerun | 0.093, 0.122 s | 0.110, 0.102 s |
+| `sources.py 200000 4 sources`, rerun +1 row | 0.115, 0.128 s | 0.138, 0.130 s |
+| `sources.py 200000 4 sources`, `SELECT *` | 13.5, 14.0 ms | 18.7, 17.1 ms |
+| `sources.py 200000 4 sources`, stream read | 0.249, 0.334 s | 0.322, 0.320 s |
+| `purge.py 2000000`, data bytes the purge wrote (table 58.7 MB) | 1.70, 1.70 MB | 1.70, 1.70 MB |
+| `purge.py 2000000`, `fg gc` wall time | 0.86, 0.82 s | 0.72, 0.72 s |
+
+- A read of overlapping fragments costs a Lance scan per chain plus the merge: at 62
+  chains, 6–7 Mrows/s, a fifth of a read in Lance's order. Draining the 63 chain scans
+  without merging them measured 14.5 Mrows/s. Between compactions (64 commits) a `by=`
+  output holds up to one chain per commit.
+- Compacted, a `by=` output is one chain and reads at the speed of rows written in order;
+  the compaction rewrites more rows (1.4 s against 0.2–0.3 s) and holds more memory.
+- The storage, rerun and purge rows move by as much between two runs of one side as
+  between the sides. `sources.py`'s `SELECT *` is slower in both runs (17–19 against
+  13.5–14 ms): its table's per-source fragments overlap, and the read merges them.
+- A `by=` job in test mode writes about 2 000 rows/s (20 000 rows in 10.3–10.7 s on both
+  sides); 60 000 rows did not finish within 600 s on either side, so the bench above
+  builds the layout in Rust rather than through a job.
