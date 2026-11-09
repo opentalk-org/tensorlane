@@ -120,6 +120,9 @@ pub struct ProjectHost {
     appends: Arc<crate::appends::Appends>,
     /// Held by a run of retention, so runs of one project never overlap.
     gc: tokio::sync::Mutex<()>,
+    /// Per table, held from an edit's commit until it is announced: a journal drops an
+    /// edit older than the latest it has, so edits reach every journal in commit order.
+    edit_order: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Test mode's fleet: its project, and this process as the one node runtime, holding every
@@ -248,6 +251,7 @@ impl ProjectHost {
             ends: Mutex::default(),
             owned: Mutex::default(),
             appends: Arc::default(),
+            edit_order: Mutex::default(),
             gc: tokio::sync::Mutex::default(),
         };
         host.recover_logs().await?;
@@ -961,9 +965,22 @@ impl ProjectHost {
         Ok(self.catalog.reserve_positions(table, n as i64).await? as u64)
     }
 
-    /// Commit an edit written by the process holding its rows, and record it.
-    pub async fn commit_edit(&self, edit: fg_tables::Edit) -> Result<fg_tables::Committed> {
+    /// Commit an edit written by the process holding its rows, record it, and `announce`
+    /// its version, before the next edit of its table commits.
+    pub async fn commit_edit(
+        &self,
+        edit: fg_tables::Edit,
+        announce: impl AsyncFnOnce(u64),
+    ) -> Result<fg_tables::Committed> {
         let (table, rows, positions) = (edit.table.clone(), edit.rows, edit.positions);
+        let order = self
+            .edit_order
+            .lock()
+            .unwrap()
+            .entry(table.clone())
+            .or_default()
+            .clone();
+        let _order = order.lock().await;
         let committed = self.tables.commit_edit(edit).await?;
         if let fg_tables::Committed::Version(v) = &committed {
             if let Some(n) = positions {
@@ -979,6 +996,7 @@ impl ProjectHost {
                     .record_commit(&table, *v, None, rows, None)
                     .await?;
                 self.tables.appended(&table);
+                announce(*v).await;
             }
         }
         Ok(committed)
@@ -1489,7 +1507,7 @@ impl fg_tables::EditCommitter for ProjectHost {
         &self,
         edit: fg_tables::Edit,
     ) -> futures::future::BoxFuture<'_, Result<fg_tables::Committed>> {
-        Box::pin(self.commit_edit(edit))
+        Box::pin(self.commit_edit(edit, async |_| {}))
     }
 }
 

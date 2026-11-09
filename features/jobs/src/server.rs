@@ -2658,14 +2658,10 @@ impl Server {
             "edit_commit" => {
                 let host = self.project(project()?).await?;
                 let edit = fg_tables::Edit::from_wire(&args["edit"], body)?;
-                let table = edit.table.clone();
-                Ok(match host.commit_edit(edit).await? {
-                    fg_tables::Committed::Version(v) => {
-                        if let Some(v) = v {
-                            self.edited(project()?, &host, &table, v).await;
-                        }
-                        json!({"version": v})
-                    }
+                let (project, table) = (project()?, edit.table.clone());
+                let announce = async |v| self.edited(project, &host, &table, v).await;
+                Ok(match host.commit_edit(edit, announce).await? {
+                    fg_tables::Committed::Version(v) => json!({"version": v}),
                     fg_tables::Committed::Stale => json!({"stale": true}),
                 })
             }
