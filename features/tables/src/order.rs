@@ -282,9 +282,18 @@ const REWRITE_ROWS: usize = 8192;
 /// compaction task of Lance's would; and the address each row had, in the order written.
 pub(crate) async fn rewrite(
     ds: &Dataset,
-    group: Vec<Fragment>,
+    mut group: Vec<Fragment>,
     params: &WriteParams,
 ) -> Result<(RewriteResult, Vec<u64>)> {
+    // In manifest order: Lance's commit indexes past the manifest's end when a group lists a
+    // later fragment before an earlier one (`handle_rewrite_fragments`).
+    let at: HashMap<u64, usize> = ds
+        .fragments()
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.id, i))
+        .collect();
+    group.sort_by_key(|f| at.get(&f.id).copied());
     let read = crate::tables::Read {
         addressed: true,
         ..crate::tables::Read::new(REWRITE_ROWS)

@@ -4129,6 +4129,36 @@ mod layout_tests {
     }
 
     #[tokio::test]
+    async fn a_merge_of_fragments_listed_out_of_manifest_order_commits() {
+        use lance::dataset::optimize::{CompactionOptions, commit_compaction};
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        for k in 0..5 {
+            t.upsert_rows("t", vec![bucket_rows(4, k * 10, 10)])
+                .await
+                .unwrap();
+        }
+        let mut ds = t.latest("t").await.unwrap().unwrap();
+        let want = xs(&t.scan(&ds, None, None, 4096).await.unwrap());
+        let f = ds.fragments().to_vec();
+        // The last fragment first, then two that are not next to it.
+        let group = vec![f[4].clone(), f[1].clone(), f[2].clone()];
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let (result, perm) = crate::order::rewrite(&ds, group, &params).await.unwrap();
+        let remap = Arc::new(crate::order::Permuted::new(vec![perm]));
+        commit_compaction(&mut ds, vec![result], remap, &CompactionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(xs(&t.scan(&ds, None, None, 4096).await.unwrap()), want);
+    }
+
+    #[tokio::test]
     async fn compaction_merges_overlapping_fragments_into_table_order() {
         let tmp = fg_testing::TempStore::new();
         let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
