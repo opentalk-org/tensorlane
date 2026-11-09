@@ -302,15 +302,22 @@ def test_limit_caps_the_streams_a_run_reads(p):
     assert p.get(twice) == 20
 
 
+def pairs_with(x: int, xs: Iterable[dict]) -> Iterator[dict]:
+    for r in xs:
+        yield {"a": x, "b": r["x"]}
+
+
 def test_a_cell_over_a_capped_stream_is_keyed_by_the_limit(p):
     t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
     s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
     t["y"] = fg.op(plus_count)(t.x, xs=s)
+    pairs = p.table("pairs", fg.op(pairs_with)(t.x, xs=s))
     for limit, done, plus in [(10, 3, 10), (20, 3, 20), (None, 3, 50), (10, 0, 10)]:
-        j = p.run(t.y, limit=limit).wait()
+        j = p.run(t.y, pairs, limit=limit).wait()
         assert j.status == "succeeded", j._error
         assert progress(j)["plus_count"]["done"] == done, limit
         assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [plus, plus + 1, plus + 2], limit
+        assert rows(p, "SELECT count(*) AS n FROM pairs") == [{"n": 3 * plus}], limit
 
 
 def test_a_view_over_a_capped_root_holds_the_sample_until_a_full_run(p):

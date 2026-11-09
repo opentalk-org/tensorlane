@@ -1001,6 +1001,7 @@ def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, mon
         t["s"] = fg.op(m.slow)(t.x)
         job = p.run(t.s)
         wait_for(lambda: counter(), what="the first call")
+        c.node("h2")  # serves queries while h1 is stopped
         # The node cannot rejoin while the coordinator restarts and the job is cancelled.
         os.kill(node.p.pid, signal.SIGSTOP)
         try:
@@ -1009,6 +1010,7 @@ def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, mon
             p2 = fg.project(p.name, cluster=c.address)
             p2.job(job.id).cancel()
             assert p2.job(job.id).wait(30).status == "cancelled"
+            ended = rows(p2, "SELECT status, finished FROM fg.jobs WHERE id = ?", [job.id])
         finally:
             os.kill(node.p.pid, signal.SIGCONT)
         wait_for(
@@ -1016,7 +1018,8 @@ def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, mon
             30,
             "the node to stop the job and its workers",
         )
-        assert p2.job(job.id).status == "cancelled"
+        # The node reported the end before stopping its workers: the job's record stays.
+        assert rows(p2, "SELECT status, finished FROM fg.jobs WHERE id = ?", [job.id]) == ended
         assert len(counter()) < 300
     finally:
         c.close()
