@@ -1485,3 +1485,7 @@ tr:last-child th {
     display: none;
   }
 }
+.audio-metrics b.problem-text {
+  color: var(--red);
+  font-weight: 600;
+}

@@ -200,7 +200,8 @@ const speakers = new Map((data.run.speakers || []).map((s) => [s.id, s])),
   fmt = (v) => (v == null ? "—" : Number(v).toFixed(3)),
   voiceName = (id) =>
     (speakers.get(id)?.name || id || "").replace(/ · [a-f0-9]{5}$/i, "");
-const modelPages = data.run.model_pages || [];
+const modelPages = data.run.model_pages || [],
+  currentModel = Object.keys(data.models || {})[0] ?? data.run.models[0];
 function selectedContext() {
   return { screen, voice, clip: sample() };
 }
@@ -407,17 +408,20 @@ function renderReferences() {
   referenceSignature = signature;
   $("references").innerHTML = referenceRecordings(voice);
 }
-function audioMetrics(metrics, reference = false) {
+function audioMetrics(metrics, criteria) {
   const fields = [
-    ["UTMOSv2", "utmosv2"],
-    ["WER", "wer"],
-    ["CER", "cer"],
+    ["UTMOSv2", "utmosv2", "bad_quality"],
+    ["WER", "wer", "skipped_words"],
+    ["CER", "cer", "skipped_words"],
     ["F0 (Hz)", "f0_mean_hz"],
-    ["Phonemes/s", "phonemes_per_second"],
+    ["Phonemes/s", "phonemes_per_second", "bad_speed"],
   ];
-  if (!reference) fields.push(["Voice sim", "voice_similarity"]);
+  if (criteria) fields.push(["Voice sim", "voice_similarity", "wrong_speaker"]);
   return fields
-    .map(([label, k]) => `<span>${label}<b>${fmt(metrics?.[k])}</b></span>`)
+    .map(
+      ([label, k, check]) =>
+        `<span>${label}<b class="${criteria?.[check]?.failed === true ? "problem-text" : ""}">${fmt(metrics?.[k])}</b></span>`,
+    )
     .join("");
 }
 function renderPronunciation(transcriptId, take, audioId) {
@@ -609,7 +613,7 @@ function referenceRecordings(voiceId) {
     .slice(0, 1)
     .map(
       (r) =>
-        `<div class="reference-recording"><audio id="reference-audio" controls preload="metadata" src="${esc(r.audio || "")}" aria-label="Reference recording"></audio><div class="reference-metrics">${audioMetrics(r.metrics, true)}</div></div>`,
+        `<div class="reference-recording"><audio id="reference-audio" controls preload="metadata" src="${esc(r.audio || "")}" aria-label="Reference recording"></audio><div class="reference-metrics">${audioMetrics(r.metrics)}</div></div>`,
     )
     .join("");
 }
@@ -679,7 +683,7 @@ function openSample() {
   renderReferences();
   const takes = entryTakes(s);
   $("text").textContent = s.text;
-  $("take-metrics").innerHTML = audioMetrics(s.metrics);
+  $("take-metrics").innerHTML = audioMetrics(s.metrics, s.criteria || {});
   $("asr-transcript").textContent = s.asr_transcript ?? "Unavailable";
   renderPronunciation("asr-transcript", s, "audio");
   if (s.asr_transcript === "")
@@ -695,7 +699,10 @@ function openSample() {
   $("other-audio").pause();
   const other = takes[1];
   $("other-audio").dataset.words = JSON.stringify(other?.asr_words || []);
-  $("other-take-metrics").innerHTML = audioMetrics(other?.metrics);
+  $("other-take-metrics").innerHTML = audioMetrics(
+    other?.metrics,
+    other?.criteria || {},
+  );
   renderPronunciation("other-asr-transcript", other, "other-audio");
   $("other-audio").hidden = !other?.audio;
   $("other-asr-transcript-block").hidden = !other;
@@ -1055,14 +1062,14 @@ $("voice").value = voice;
 $("model-switch").innerHTML = modelPages
   .map(
     (m) =>
-      `<option value="${esc(m.id)}" ${m.id === data.run.models[0] ? "selected" : ""} ${m.available === false ? "disabled" : ""}>${esc(m.label || m.id)}</option>`,
+      `<option value="${esc(m.id)}" ${m.id === currentModel ? "selected" : ""} ${m.available === false ? "disabled" : ""}>${esc(m.label || m.id)}</option>`,
   )
   .join("");
 $("model-switch").hidden = modelPages.length < 2;
 $("run-name").hidden = modelPages.length > 1;
 $("model-switch").onchange = () => {
   const target = modelPages.find((m) => m.id === $("model-switch").value);
-  if (target && target.id !== data.run.models[0])
+  if (target && target.id !== currentModel)
     location.assign(contextUrl(target.url));
 };
 show(
