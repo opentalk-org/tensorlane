@@ -1603,4 +1603,10 @@ tr:last-child th {
   grid-template-rows: 28px 48px 18px minmax(0, 1fr);
 }
 
-#results[data-mode="all"] { grid-template-rows: 28px 18px minmax(0, 1fr); }
+#results[data-mode="all"] {
+  grid-template-rows: 28px 18px minmax(0, 1fr);
+}
+
+#results[data-mode="all"] {
+  grid-template-rows: 18px minmax(0, 1fr);
+}

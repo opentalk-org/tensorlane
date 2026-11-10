@@ -234,7 +234,15 @@ function persist() {
     setSaveStatus("Save failed · Download review", "danger");
   }
 }
+let summaryAllVoices = false;
 function show(name) {
+  let allOption = $("voice").querySelector('option[value="__all__"]');
+  if (name === "results" && !allOption) {
+    allOption = new Option("All voices", "__all__");
+    $("voice").prepend(allOption);
+  }
+  if (name !== "results") allOption?.remove();
+  $("voice").value = name === "results" && summaryAllVoices ? "__all__" : voice;
   const previousScreen = screen;
   screen = name;
   document.body.dataset.screen = name;
@@ -299,7 +307,7 @@ function ranking() {
         previewAudio = preview || ref?.audio;
       const passed = r.passed || 0,
         total = passed + (r.failed || 0) + (r.pending || 0);
-      return `<article class="voice-card" data-select-voice="${esc(r.voice)}"><div class="voice-card-top"><h2 class="voice-name"><button data-review="${esc(r.voice)}">${esc(voiceName(r.voice))}</button></h2>${badge(r.language.toUpperCase())}</div><div class="voice-pass-count"><b>${total ? passed + "<span> / " + total + "</span>" : "—"}</b><span>Checks passed</span></div>${previewAudio ? `<audio controls preload="none" src="${esc(previewAudio)}" aria-label="Voice preview: ${esc(voiceName(r.voice))}"></audio>` : ""}<div class="voice-card-bottom"><span class="voice-open" aria-hidden="true">Review →</span></div></article>`;
+      return `<article class="voice-card" data-select-voice="${esc(r.voice)}"><div class="voice-card-top"><h2 class="voice-name"><button data-review="${esc(r.voice)}">${esc(voiceName(r.voice))}</button></h2>${badge(r.language.toUpperCase())}</div><div class="voice-pass-count"><b>${total ? passed + "<span> / " + total + "</span>" : "—"}</b><span>Checks passed</span></div>${previewAudio ? `<audio controls preload="none" src="${esc(previewAudio)}" aria-label="Voice preview: ${esc(voiceName(r.voice))}"></audio>` : ""}</article>`;
     })
     .join("");
   pager(
@@ -806,8 +814,10 @@ function renderModelComparison(rows) {
     `<div class="model-comparison"><table><thead><tr><th>Model</th>${titles.map((title) => `<th>${title}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.model)}</th>${[r.language.toUpperCase(), percent(r.wer), percent(r.cer), number(r.utmosv2), number(r.voice_similarity), number(r.phonemes_per_second, 2), `${r.passed}/${r.evaluated}`].map((value, i) => `<td data-label="${titles[i]}">${esc(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 function results() {
-  const entries = reviewSamples(voice),
-    rows = entries.flatMap(entryTakes),
+  const entries = summaryAllVoices
+    ? [...entryGroups.values()].map((rows) => rows[0])
+    : reviewSamples(voice);
+  const rows = entries.flatMap(entryTakes),
     cards = [];
   let passed = 0,
     applicable = 0;
@@ -855,14 +865,26 @@ function results() {
       : reviewPending
         ? `${reviewPending} unreviewed`
         : "Passed";
+    const links = summaryAllVoices
+      ? [...new Set(flagged.map((entry) => entry.speaker))]
+          .map(
+            (id) =>
+              `<button data-summary-voice="${esc(id)}">${esc(voiceName(id))} · ${flagged.filter((entry) => entry.speaker === id).length}</button>`,
+          )
+          .join("")
+      : flagged
+          .map(
+            (entry) =>
+              `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`,
+          )
+          .join("");
     cards.push(
-      `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span><div class="summary-entry-links">${flagged.length ? flagged.map((entry) => `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`).join("") : "—"}</div></div></article>`,
+      `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span><div class="summary-entry-links">${links || "—"}</div></div></article>`,
     );
   }
   $("result-checks").hidden = false;
   $("summary-columns").hidden = false;
   $("voice-control").hidden = false;
-  $("summary-title").textContent = "Summary";
   $("results").dataset.mode = "all";
   $("result-checks").style.gridTemplateRows =
     `repeat(${cards.length}, minmax(0, 1fr))`;
@@ -896,6 +918,13 @@ function exportData() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 document.addEventListener("click", (e) => {
+  const summaryVoice = e.target.closest("[data-summary-voice]");
+  if (summaryVoice) {
+    summaryAllVoices = false;
+    voice = summaryVoice.dataset.summaryVoice;
+    $("voice").value = voice;
+    results();
+  }
   const override = e.target.closest(".take-override");
   for (const menu of document.querySelectorAll(".take-override[open]"))
     if (menu !== override) menu.open = false;
@@ -1002,6 +1031,12 @@ $("text-next").onclick = () => {
 $("notes").oninput = () => reviewField("notes", $("notes").value);
 $("export").onclick = exportData;
 $("voice").onchange = () => {
+  if ($("voice").value === "__all__") {
+    summaryAllVoices = true;
+    results();
+    return;
+  }
+  summaryAllVoices = false;
   const currentCase = sample()?.case_id;
   voice = $("voice").value;
   index = Math.max(0, matchingEntry(samples(), currentCase));
