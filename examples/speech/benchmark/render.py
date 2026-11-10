@@ -37,6 +37,8 @@ def _comparison_rows(result, label, languages=None):
                 "model": label,
                 "language": language,
                 **metrics,
+                "generated": sum(s["status"] == "ok" for s in samples),
+                "takes": len(samples),
                 "passed": sum(c["failed"] is False for c in checks),
                 "evaluated": sum(c["failed"] is not None for c in checks),
             }

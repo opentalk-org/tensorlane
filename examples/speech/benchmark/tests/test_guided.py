@@ -12,6 +12,7 @@ from examples.speech.benchmark import Audio, load_voices, render_benchmark, run_
 from examples.speech.benchmark.cases import cases
 from examples.speech.benchmark.criteria import HARD_GATES, LABELS, Features, calibrate, decide, rank_voices
 from examples.speech.benchmark.metrics import MEASUREMENTS
+from examples.speech.benchmark.render import _comparison_rows
 
 
 def stricter_calibration(voice, refs):
@@ -345,6 +346,23 @@ class GuidedTests(unittest.TestCase):
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
                 self.assertEqual(len((root / "calls.jsonl").read_text().splitlines()), 6)
+
+    def test_model_comparison_counts_failed_takes(self):
+        check = {"failed": False, "applicability": "applicable"}
+        result = {
+            "voice_ranking": [{"voice": "v", "language": "en"}],
+            "samples": [
+                {
+                    "speaker": "v",
+                    "status": "ok",
+                    "metrics": {"wer": 0.5},
+                    "criteria": {"not_stopping": check},
+                },
+                {"speaker": "v", "status": "error", "metrics": {}, "criteria": {}},
+            ],
+        }
+        (row,) = _comparison_rows(result, "Model")
+        self.assertEqual((row["generated"], row["takes"], row["wer"]), (1, 2, 0.5))
 
     def test_missing_scores_and_failures_never_pass(self):
         refs = [
