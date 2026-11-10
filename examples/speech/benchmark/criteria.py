@@ -162,7 +162,7 @@ class Calibration:
 
 
 def speaking_rate_bounds(rate):
-    return (0.65 * rate, 1.25 * rate) if rate else (None, None)
+    return (0.65 * rate if rate else None, 18.0)
 
 
 def listening_calibration(checks):
@@ -184,11 +184,14 @@ def recalibrate_existing_criteria(
             check.lower, check.upper = speaking_rate_bounds(reference_rate)
             check.value = speech_rate
             check.failed = (
-                bool(speech_rate < check.lower or speech_rate > check.upper)
-                if speech_rate is not None and check.lower is not None and check.applicability == "applicable"
+                bool(
+                    (check.lower is not None and speech_rate < check.lower)
+                    or (check.upper is not None and speech_rate > check.upper)
+                )
+                if speech_rate is not None and check.applicability == "applicable"
                 else None
             )
-            check.basis = "Allowed speech rate: 0.65–1.25 times the reference"
+            check.basis = "Too fast above 18 phonemes/s; too slow below 65% of reference"
     return listening_calibration(revised)
 
 

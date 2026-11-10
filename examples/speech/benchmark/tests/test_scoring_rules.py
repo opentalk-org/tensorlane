@@ -171,9 +171,9 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(raw.minimum_similarity, 1.0)
         self.assertAlmostEqual(raw.intonation_rms, 6.0)
 
-    def test_speed_flags_above_one_and_a_quarter_of_reference(self):
-        self.assertFalse(self.decisions(phonemes_per_second=12.5)["bad_speed"].failed)
-        self.assertTrue(self.decisions(phonemes_per_second=12.51)["bad_speed"].failed)
+    def test_speed_flags_above_eighteen_phonemes_per_second(self):
+        self.assertFalse(self.decisions(phonemes_per_second=18.0)["bad_speed"].failed)
+        self.assertTrue(self.decisions(phonemes_per_second=18.01)["bad_speed"].failed)
         self.assertFalse(self.decisions(phonemes_per_second=6.5)["bad_speed"].failed)
         self.assertTrue(self.decisions(phonemes_per_second=6.49)["bad_speed"].failed)
 
@@ -186,7 +186,14 @@ class RuleTests(unittest.TestCase):
         revised = {c.name: c for c in recalibrate_existing_criteria(old, 13.0, 10.0)}
         for name in expected:
             self.assertEqual(revised[name].failed, expected[name].failed)
-        self.assertEqual(revised["bad_speed"].upper, 12.5)
+        self.assertEqual(revised["bad_speed"].upper, 18.0)
+
+    def test_fixed_fast_limit_does_not_require_a_reference_rate(self):
+        revised = {
+            c.name: c for c in recalibrate_existing_criteria(list(self.decisions().values()), 18.01, None)
+        }
+        self.assertTrue(revised["bad_speed"].failed)
+        self.assertIsNone(revised["bad_speed"].lower)
 
     def test_exclamation_failure_requires_both_alternative_cues(self):
         for pitch, energy, failed in [

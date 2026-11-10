@@ -74,7 +74,7 @@ The page starts with per-voice automatic ranks and editable manual ranks. Review
 
 Automatic criteria are **screening proxies**, not validated perceptual judgments. The WER/CER check fails when WER exceeds 0.08 or CER exceeds 0.04, excluding confirmed looping. Pronunciation uses acoustic phoneme evidence from the pinned multilingual XLSR checkpoint, independently of the Parakeet transcript. Pitch variation and marked-ending F0 range cannot establish appropriate emotion or question intonation. Human listening confirms these categories.
 
-Pace-change and repeat-consistency automatic verdicts remain pending listening calibration; their raw measurements are retained. The allowed speaking-rate interval is 0.65–1.25 times the reference rate.
+Pace-change and repeat-consistency automatic verdicts remain pending listening calibration; their raw measurements are retained. Speech above 18 phonemes/s is too fast; speech below 65% of the reference rate is too slow.
 
 `samples.pronunciation` and `references.pronunciation` are separate cached, batched Fieldgraph operations. Parakeet timestamps locate word windows; phonetic CTC paths find the expected sounds within those windows. English accepts eSpeak US and UK variants; Polish uses eSpeak Polish. Each word records its acoustic margin, detected and expected phones, confidence, timestamp, and overlap with a transcript substitution. Missing words, shared numeric timestamps, unsupported phones, and insufficient evidence remain unresolved. Words shorter than three phonemes are not evaluated.
 
