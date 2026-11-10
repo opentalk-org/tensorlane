@@ -34,6 +34,9 @@
   let sequence = 0;
   const requests = new Map();
 
+  const sourceUrl = (audio) =>
+    audio.dataset.source || audio.getAttribute("src");
+
   function analysisWorker() {
     function fft(real, imag) {
       const n = real.length;
@@ -211,9 +214,14 @@
         const response = await fetch(item.url);
         if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
         context ||= new (window.AudioContext || window.webkitAudioContext)();
-        const decoded = await context.decodeAudioData(
-          await response.arrayBuffer(),
+        const bytes = await response.arrayBuffer();
+        // A server without Range support leaves <audio> unseekable; a blob always seeks.
+        const blob = URL.createObjectURL(
+          new Blob([bytes], {
+            type: response.headers.get("content-type") || "audio/wav",
+          }),
         );
+        const decoded = await context.decodeAudioData(bytes);
         if (item.cancelled || ![...item.users].some((current) => current()))
           throw new DOMException("No longer visible", "AbortError");
         const samples = new Float32Array(decoded.length);
@@ -229,6 +237,7 @@
             samples.buffer,
           ]);
         });
+        result.blob = blob;
         item.ready = true;
         item.users.clear();
         item.resolve(result);
@@ -395,7 +404,7 @@
       );
     }
     async sync() {
-      const url = this.audio.getAttribute("src");
+      const url = sourceUrl(this.audio);
       this.root.hidden =
         this.audio.hidden || !url || activeSource !== this.audio.id;
       if (this.url === url) return;
@@ -425,6 +434,10 @@
             !this.audio.hidden,
         );
         if (this.token !== token) return;
+        if (this.audio.paused && !this.audio.currentTime) {
+          this.audio.dataset.source = url;
+          this.audio.src = result.blob;
+        }
         this.analysis = result;
         this.end = result.duration;
         const canvas = document.createElement("canvas");
@@ -711,8 +724,9 @@
       }
       link.href = audio.src;
       const extension =
-        new URL(audio.src).pathname.match(/\.(wav|mp3|flac|ogg|m4a)$/i)?.[1] ||
-        "wav";
+        new URL(sourceUrl(audio), location.href).pathname.match(
+          /\.(wav|mp3|flac|ogg|m4a)$/i,
+        )?.[1] || "wav";
       link.download =
         ({
           audio: "take-1",

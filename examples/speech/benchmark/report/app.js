@@ -679,6 +679,12 @@ function playAlignedWord(event) {
 }
 document.addEventListener("click", playAlignedWord);
 document.addEventListener("keydown", playAlignedWord);
+// The player swaps a loaded clip's src for a blob and keeps its URL in dataset.source.
+function setAudio(element, url) {
+  if ((element.dataset.source || element.getAttribute("src")) === url) return;
+  delete element.dataset.source;
+  element.src = url || "";
+}
 function referenceRecordings(voiceId) {
   return (speakers.get(voiceId)?.references || [])
     .slice(0, 1)
@@ -761,10 +767,7 @@ function openSample() {
     $("asr-transcript").textContent = "Empty transcript";
   $("audio").dataset.words = JSON.stringify(s.asr_words || []);
   $("audio").hidden = !s.audio;
-  if ($("audio").getAttribute("src") !== s.audio) {
-    $("audio").src = s.audio || "";
-    $("audio").load();
-  }
+  setAudio($("audio"), s.audio);
   $("failure-message").hidden = s.status === "ok";
   $("review-fields").disabled = takes.every((take) => take.status !== "ok");
   $("other-audio").pause();
@@ -786,8 +789,7 @@ function openSample() {
       ? "Take 2"
       : "Take 2 · Generation failed"
     : "Another take unavailable";
-  if (other && $("other-audio").getAttribute("src") !== other.audio)
-    $("other-audio").src = other.audio;
+  if (other) setAudio($("other-audio"), other.audio);
   const entryChanged = currentEntryId !== s.id;
   if (entryChanged) {
     currentEntryId = s.id;
