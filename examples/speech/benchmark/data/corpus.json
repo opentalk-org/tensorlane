@@ -1,5 +1,5 @@
 {
-  "version": "guided-call-center-spoken-v2",
+  "version": "guided-call-center-spoken-v3",
   "description": "Independent call-center scenarios; paired PL/EN translations; all numeric and symbolic content written in spoken form.",
   "cases": [
     {
@@ -42,15 +42,6 @@
       "category": "dates",
       "pl": "Wizytę technika zaplanowano na drugiego listopada dwa tysiące dwudziestego szóstego roku o ósmej zero pięć. Czy ten termin jest odpowiedni?",
       "en": "The technician visit is scheduled for November second, twenty twenty six, at eight oh five. Does that appointment work for you?",
-      "suites": [
-        "smoke",
-        "full"
-      ]
-    },
-    {
-      "category": "currency",
-      "pl": "Na rachunku pozostało sto dwadzieścia trzy euro i czterdzieści pięć centów. Opłata za przelew wynosi dwa euro i pięćdziesiąt centów.",
-      "en": "The account balance is one hundred twenty three euros and forty five cents. The transfer fee is two euros and fifty cents.",
       "suites": [
         "smoke",
         "full"
@@ -109,14 +100,6 @@
       ]
     },
     {
-      "category": "quotes",
-      "pl": "W polu tematu proszę wpisać „Zmiana taryfy”, a w opisie dodać zdanie: „Proszę o kontakt po południu”.",
-      "en": "Please enter “Plan change” in the subject field and add this sentence to the description: “Please contact me in the afternoon”.",
-      "suites": [
-        "full"
-      ]
-    },
-    {
       "category": "expressive_joy",
       "pl": "Świetna wiadomość! Udało się odzyskać wszystkie dokumenty. Bardzo się cieszę, że możemy zakończyć tę sprawę pomyślnie!",
       "en": "Wonderful news! We have recovered all the documents. I am so glad that we can bring this matter to a successful conclusion!",
@@ -141,15 +124,6 @@
       ]
     },
     {
-      "category": "one_sentence",
-      "pl": "Potwierdzenie otrzyma pani pocztą elektroniczną.",
-      "en": "Your confirmation will arrive by email.",
-      "suites": [
-        "full",
-        "smoke"
-      ]
-    },
-    {
       "category": "length_050",
       "pl": "Proszę zaczekać, sprawdzę status pańskiej reklamacji.",
       "en": "Please hold while I check your recent refund claim.",
@@ -161,39 +135,6 @@
       "text_family": "independent_50"
     },
     {
-      "category": "length_100",
-      "pl": "Nowa karta została już wysłana. Po jej otrzymaniu proszę zadzwonić, a pomogę w bezpiecznej aktywacji.",
-      "en": "Your replacement card has been sent. Call us when it arrives and I will help you activate it securely.",
-      "suites": [
-        "full",
-        "length"
-      ],
-      "length_target": 100,
-      "text_family": "independent_100"
-    },
-    {
-      "category": "length_150",
-      "pl": "Rozumiem, że termin wizyty jest dla pana niewygodny. Mogę zaproponować środę rano lub piątek po południu. Proszę wybrać dogodną porę, a zapiszę zmianę.",
-      "en": "I understand that the appointment time is inconvenient. I can offer Wednesday morning or Friday afternoon. Please choose a time and I will update your booking.",
-      "suites": [
-        "full",
-        "length"
-      ],
-      "length_target": 150,
-      "text_family": "independent_150"
-    },
-    {
-      "category": "length_200",
-      "pl": "Widzę zgłoszenie dotyczące podwójnej opłaty za dostawę. Przekażę je do działu rozliczeń i poproszę o zwrot nadpłaty. Potwierdzenie wyślę na zapisany adres poczty elektronicznej. Czy mam też wysłać wiadomość?",
-      "en": "I can see your report about being charged twice for delivery. I will ask our billing team to refund the extra payment. Confirmation will go to your saved email address. Would you also like a text message?",
-      "suites": [
-        "full",
-        "length"
-      ],
-      "length_target": 200,
-      "text_family": "independent_200"
-    },
-    {
       "category": "length_250",
       "pl": "Dziękuję za zdjęcia uszkodzonego opakowania. Nie musi pani odsyłać produktu na własny koszt. Zamówię kuriera, który odbierze paczkę spod wskazanego adresu. Proszę zachować oryginalny karton i zabezpieczyć zawartość przed transportem. Resztą się zajmę.",
       "en": "Thank you for sending photos of the damaged packaging. You do not need to pay for return shipping. I will arrange a courier to collect the parcel from your address. Please keep the original box and secure the contents for transport. I will handle the rest.",
@@ -203,28 +144,6 @@
       ],
       "length_target": 250,
       "text_family": "independent_250"
-    },
-    {
-      "category": "length_300",
-      "pl": "Sprawdziłem zmiany adresu i znalazłem przyczynę problemu. W systemie pozostał poprzedni numer mieszkania, dlatego kurier nie mógł doręczyć przesyłki. Poprawię dane i poproszę o ponowną próbę dostawy. Proszę potwierdzić nazwisko na domofonie oraz numer telefonu, pod którym będzie pani jutro dostępna.",
-      "en": "I checked the address update history and found the problem. Your old flat number was still in the system, so the courier could not deliver the parcel. I will correct the details and request another delivery attempt. Please confirm the name on your doorbell and the phone number we can reach you on tomorrow.",
-      "suites": [
-        "full",
-        "length"
-      ],
-      "length_target": 300,
-      "text_family": "independent_300"
-    },
-    {
-      "category": "length_400",
-      "pl": "Rozumiem, że chce pan zakończyć abonament po przeprowadzce. Sprawdzę, czy usługa działa pod nowym adresem, ponieważ może uda się ją przenieść bez dodatkowych opłat. Jeżeli wybierze pan rezygnację, podam dokładny termin zakończenia umowy i wyjaśnię sposób zwrotu urządzenia. Nie trzeba podejmować decyzji podczas tej rozmowy. Wszystkie warunki prześlę w wiadomości, aby mógł pan spokojnie je porównać.",
-      "en": "I understand that you want to cancel your subscription after moving. First, I will check whether the service is available at your new address, as we may be able to transfer it without an extra charge. If you choose to cancel, I will explain when your contract ends and how to return the device. You do not need to decide during this call. I will email all the terms so you can compare them at your own pace.",
-      "suites": [
-        "full",
-        "length"
-      ],
-      "length_target": 400,
-      "text_family": "independent_400"
     },
     {
       "category": "length_500",

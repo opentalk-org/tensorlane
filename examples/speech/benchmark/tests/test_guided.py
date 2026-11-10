@@ -308,7 +308,7 @@ class GuidedTests(unittest.TestCase):
                 self.assertEqual(len(by[category]["text"].split()), count)
             self.assertEqual(
                 {r["length_target"] for r in rows if "length_target" in r},
-                {50, 100, 150, 200, 250, 300, 400, 500},
+                {50, 250, 500},
             )
             for mark, prefix in [("?", "question_"), ("!", "exclamation_")]:
                 marked = [r for r in rows if r["category"].startswith(prefix)]
@@ -319,18 +319,16 @@ class GuidedTests(unittest.TestCase):
 
                     self.assertEqual(len(re.findall(r"[.!?]+(?:\s|$)", row["text"])), 2)
             for category in [
-                "one_sentence",
                 "two_sentences",
                 "three_sentences",
                 "numbers",
                 "dates",
-                "currency",
                 "ellipsis",
                 "comma",
-                "quotes",
                 "punctuation",
             ]:
                 self.assertIn(category, by)
+            self.assertEqual(len(rows), 17)
 
     def test_full_fieldgraph_flow_and_cache(self):
         import fieldgraph as fg

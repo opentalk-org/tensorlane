@@ -107,7 +107,7 @@ Thresholds use the supplied recordings with explicit operational margins and flo
 
 ## Corpus
 
-The PL/EN corpus contains independent call-center texts and paired translations. Numbers, dates, amounts, and symbols are written as words. It includes one/two/three words, one/two/three sentences, independent texts near fifty, one hundred, one hundred fifty, two hundred, two hundred fifty, three hundred, four hundred, and five hundred characters; two question and two exclamation scenarios; commas, periods, ellipsis, quotations, mixed punctuation, tongue twisters, uppercase words, and expressive scenarios.
+The PL/EN corpus contains 17 independent call-center texts with paired translations. Numbers, dates and symbols are written as words. It includes one, two and three words; two and three sentences; independent texts near fifty, two hundred fifty and five hundred characters; numbers and dates; commas, ellipsis and mixed punctuation; uppercase words; and three expressive scenarios (joy, sadness, anger).
 
 ## Measurements and workers
 
