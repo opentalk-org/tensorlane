@@ -270,6 +270,18 @@ class GuidedTests(unittest.TestCase):
                 )
                 self.assertEqual(len(result["samples"]), 4)
                 self.assertEqual(sum(s["status"] == "error" for s in result["samples"]), 1)
+                polish = [s for s in result["samples"] if s["language"] == "pl"]
+                expected = 0
+                for sample in polish:
+                    applicable = [
+                        c for c in sample["criteria"].values() if c["applicability"] != "not_applicable"
+                    ]
+                    decided = [c for c in applicable if c["failed"] is not None]
+                    expected += len(decided if sample["status"] == "ok" else applicable)
+                    if sample["status"] == "error":
+                        self.assertGreater(len(applicable), len(decided))
+                (compared,) = [r for r in result["run"]["model_comparison"] if r["language"] == "pl"]
+                self.assertEqual((compared["generated"], compared["evaluated"]), (1, expected))
                 batches = (root / "batches.txt").read_text().splitlines()
                 self.assertTrue(any(int(size) > 1 for size in batches), batches)
                 run_benchmark(

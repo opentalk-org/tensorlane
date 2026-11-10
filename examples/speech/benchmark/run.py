@@ -672,12 +672,14 @@ def _decision_graph(p):
                avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
                avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
                avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
-               sum(d.passed) AS passed,sum(d.evaluated) AS evaluated
+               sum(d.passed) AS passed,
+               sum(CASE WHEN s.generated.status='ok' THEN d.evaluated ELSE d.applicable END) AS evaluated
         FROM clips s JOIN (
             SELECT _id,
                    bool_or(c.name='not_stopping' AND c.failed=true) AS looping,
                    sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed=false THEN 1 ELSE 0 END) AS passed,
-                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated
+                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated,
+                   sum(CASE WHEN c.applicability<>'not_applicable' THEN 1 ELSE 0 END) AS applicable
             FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
             GROUP BY _id
         ) d ON s._id=d._id
