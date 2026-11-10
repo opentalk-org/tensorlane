@@ -1,0 +1,10 @@
+[project]
+name = "coqui-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "coqui-tts @ git+https://github.com/idiap/coqui-ai-TTS@eacbf8b60f9bbae6c1e18f2a2c9b739c6edde1f9",
+  "torch<2.9", "torchaudio<2.9", "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

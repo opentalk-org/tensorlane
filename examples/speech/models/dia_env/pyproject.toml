@@ -1,0 +1,10 @@
+[project]
+name = "dia-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "nari-tts @ git+https://github.com/nari-labs/dia@876125e461a03b157ec905b0fe8b57a0f8b9e7a0",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
