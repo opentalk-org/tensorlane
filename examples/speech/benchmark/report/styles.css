@@ -1541,23 +1541,6 @@ tr:last-child th {
   font-size: 11px;
   margin: 0;
 }
-#results[data-mode="all"] .flagged-clips {
-  display: none;
-  position: absolute;
-  top: 100%;
-  left: 10px;
-  right: 10px;
-  padding: 6px;
-  background: white;
-  border: 1px solid var(--line);
-  border-radius: 5px;
-  z-index: 5;
-  box-shadow: 0 3px 12px #0002;
-}
-#results[data-mode="all"] .result-card:hover .flagged-clips,
-#results[data-mode="all"] .result-card:focus-within .flagged-clips {
-  display: flex;
-}
 #results[data-mode="all"] .model-comparison table {
   font-size: 11px;
 }

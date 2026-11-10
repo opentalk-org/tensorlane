@@ -835,13 +835,6 @@ function results() {
       if (!confirmed || answer == null) reviewPending++;
       else if (answer === true) reviewFailures++;
     }
-    const flagged = entries.filter((entry) =>
-      entryTakes(entry).some(
-        (take) =>
-          take.criteria?.[k]?.failed === true ||
-          (clipComplete(take) && saved.reviews[take.id]?.[k] === true),
-      ),
-    );
     const auto = automaticFailures
       ? `${automaticFailures} failed`
       : automaticPending
@@ -855,7 +848,7 @@ function results() {
         ? `${reviewPending} unreviewed`
         : "Passed";
     cards.push(
-      `<article class="result-card" tabindex="0" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span></div>${flagged.length ? `<div class="flagged-clips" aria-label="Entries: ${esc(label)}">${flagged.map((entry) => `<button data-open-entry="${esc(entry.id)}" title="${esc(entry.text)}" aria-label="Review entry ${entries.indexOf(entry) + 1}">${entries.indexOf(entry) + 1}</button>`).join("")}</div>` : ""}</article>`,
+      `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span></div></article>`,
     );
   }
   const failures = entries.filter(
