@@ -34,6 +34,9 @@ pub struct Defined {
     /// The latest job defining it.
     pub job: String,
     pub defined: i64,
+    /// What the latest definition of its rows (`None`) and of each column reads: a later
+    /// definition replaces the earlier one's reads.
+    parts: BTreeMap<Option<String>, BTreeSet<String>>,
 }
 
 pub struct Definitions {
@@ -170,7 +173,8 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                         for c in &t.columns {
                             if let Some(o) = op_of(&graph, &c.node) {
                                 writers.insert(o.name.clone());
-                                d.reads.extend(reads_of(&graph, &c.node));
+                                let reads = reads_of(&graph, &c.node).into_iter().collect();
+                                d.parts.insert(Some(c.name.clone()), reads);
                                 d.columns.insert(c.name.clone(), o);
                             }
                         }
@@ -197,6 +201,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                 reads: BTreeSet::new(),
                 job: String::new(),
                 defined: 0,
+                parts: BTreeMap::new(),
             });
             (d.kind, d.op) = (kind, op);
             if t.doc.is_some() {
@@ -204,11 +209,14 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             }
             d.job.clone_from(&job);
             d.defined = submitted.get(&job).copied().unwrap_or_default();
-            if let TableSource::Node { node } = &t.source {
-                d.reads.extend(reads_of(&graph, node));
-            }
+            let rows = match &t.source {
+                TableSource::Node { node } => reads_of(&graph, node).into_iter().collect(),
+                _ => BTreeSet::new(),
+            };
+            d.parts.insert(None, rows);
             for c in &t.columns {
-                d.reads.extend(reads_of(&graph, &c.node));
+                let reads = reads_of(&graph, &c.node).into_iter().collect();
+                d.parts.insert(Some(c.name.clone()), reads);
                 if let Some(o) = op_of(&graph, &c.node) {
                     writers.insert(o.name.clone());
                     d.columns.insert(c.name.clone(), o);
@@ -220,6 +228,10 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
     for (name, d) in &mut tables {
         d.columns
             .retain(|c, _| !removed.contains(&(name.as_str(), c.as_str())));
+        let columns = &d.columns;
+        d.parts
+            .retain(|c, _| c.as_ref().is_none_or(|c| columns.contains_key(c)));
+        d.reads = d.parts.values().flatten().cloned().collect();
         d.reads.remove(name);
     }
     let writing: BTreeSet<&String> = tables
