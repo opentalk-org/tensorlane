@@ -1148,6 +1148,20 @@ impl Catalog {
     /// Remove the history of `jobs` (retention): their rows in `jobs` and in every table that
     /// records something per job. `collected` keeps them, so reading a version of one is
     /// `VersionGone`, naming the job.
+    /// Each table's latest commit time (µs).
+    pub async fn latest_commits(&self) -> Result<BTreeMap<String, i64>> {
+        let rows = sqlx::query(
+            "SELECT tbl, max(time) FROM table_versions WHERE project = $1 GROUP BY tbl",
+        )
+        .bind(&self.project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .collect()
+    }
+
     /// The other projects of the catalog whose store is `store`.
     pub async fn others_in_store(&self, store: &str) -> Result<Vec<String>> {
         let rows = sqlx::query("SELECT name FROM projects WHERE name <> $1 AND store = $2")

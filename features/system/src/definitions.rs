@@ -231,6 +231,30 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             }
         }
     }
+    // Editable tables uploaded with no job since: their latest commit defines them.
+    let latest = catalog.latest_commits().await?;
+    for t in catalog.tables().await? {
+        if t.kind != "editable" || t.name.starts_with('_') || tables.contains_key(&t.name) {
+            continue;
+        }
+        let Some(&at) = latest.get(&t.name) else {
+            continue;
+        };
+        tables.insert(
+            t.name,
+            Defined {
+                kind: "editable",
+                doc: None,
+                op: None,
+                columns: BTreeMap::new(),
+                reads: BTreeSet::new(),
+                job: String::new(),
+                defined: at,
+                parts: BTreeMap::new(),
+                doc_job: None,
+            },
+        );
+    }
     tables.retain(|name, d| drops.get(name).is_none_or(|t| *t < d.defined));
     for (name, d) in &mut tables {
         d.columns
@@ -262,6 +286,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             .map(|(_, j)| j)
             .chain(&d.doc_job)
             .chain([&d.job])
+            .filter(|j| !j.is_empty())
         {
             jobs.entry(job.clone()).or_insert_with(|| name.clone());
         }
@@ -350,7 +375,7 @@ pub async fn tables_table(catalog: &Catalog, tables: &Tables) -> Result<RecordBa
         ),
         Field::new("rows", DataType::UInt64, true),
         Field::new("bytes", DataType::UInt64, true),
-        Field::new("defined_in_job", DataType::Utf8, false),
+        Field::new("defined_in_job", DataType::Utf8, true),
         Field::new("defined", crate::catalog_tables::ts(), true),
         Field::new("project", DataType::Utf8, false),
         Field::new("org", DataType::Utf8, false),
@@ -390,7 +415,11 @@ pub async fn tables_table(catalog: &Catalog, tables: &Tables) -> Result<RecordBa
         Arc::new(columns.finish()),
         Arc::new(UInt64Array::from(rows)),
         Arc::new(UInt64Array::from(bytes)),
-        strings(ds.values().map(|d| Some(d.job.clone())).collect()),
+        strings(
+            ds.values()
+                .map(|d| (!d.job.is_empty()).then(|| d.job.clone()))
+                .collect(),
+        ),
         times(ds.values().map(|d| Some(d.defined)).collect()),
         strings(ds.keys().map(|_| Some(project.to_string())).collect()),
         strings(ds.keys().map(|_| Some(org.to_string())).collect()),

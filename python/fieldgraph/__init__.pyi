@@ -374,9 +374,10 @@ class PermissionDenied(Exception):
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
 # fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
-#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job, defined,
-#              project, org, shared (organizations it is shared with; "public": every one):
-#              each named table and view of the current definitions
+#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (NULL for
+#              an editable table no job named yet), defined, project, org, shared
+#              (organizations it is shared with; "public": every one): each named table and
+#              view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
 #              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the

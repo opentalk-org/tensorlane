@@ -245,6 +245,16 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
 
 
+def test_fg_tables_lists_an_uploaded_table_before_any_job(p):
+    p.table("plain", [{"id": "a", "x": 1}])
+    [t] = rows(p, "SELECT name, kind, defined_in_job, rows FROM fg.tables")
+    assert t == {"name": "plain", "kind": "editable", "defined_in_job": None, "rows": 1}
+    p.drop("plain")
+    assert rows(p, "SELECT name FROM fg.tables") == []
+    p.table("plain", [{"id": "b", "x": 2}])
+    assert [r["name"] for r in rows(p, "SELECT name FROM fg.tables")] == ["plain"]
+
+
 def test_a_table_a_redefined_view_no_longer_reads_can_be_dropped(p):
     old = p.table("old", [{"id": "a", "x": 1}])
     new = p.table("new", [{"id": "a", "x": 2}])

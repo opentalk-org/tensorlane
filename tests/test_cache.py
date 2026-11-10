@@ -614,6 +614,20 @@ def blocked(x: int, gate: str) -> int:
     return x
 
 
+def test_a_run_from_a_directory_too_big_for_a_project_fails_naming_it(p, tmp_path, monkeypatch):
+    from fieldgraph.workers import bundle
+
+    monkeypatch.setattr(bundle, "MAX_ENTRIES", 10)
+    for i in range(20):
+        (tmp_path / f"f{i}.txt").write_text("")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [""])
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    with pytest.raises(ValueError, match="pyproject.toml"):
+        p.run(t.y)
+
+
 def test_a_bundle_uploaded_for_a_refused_run_is_uploaded_again(p, tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
     (tmp_path / "settings.py").write_text("LR = 1\n")
