@@ -865,19 +865,12 @@ function results() {
       : reviewPending
         ? `${reviewPending} unreviewed`
         : "Passed";
-    const links = summaryAllVoices
-      ? [...new Set(flagged.map((entry) => entry.speaker))]
-          .map(
-            (id) =>
-              `<button data-summary-voice="${esc(id)}">${esc(voiceName(id))} · ${flagged.filter((entry) => entry.speaker === id).length}</button>`,
-          )
-          .join("")
-      : flagged
-          .map(
-            (entry) =>
-              `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`,
-          )
-          .join("");
+    const links = flagged
+      .map(
+        (entry) =>
+          `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`,
+      )
+      .join("");
     cards.push(
       `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span><div class="summary-entry-links">${links || "—"}</div></div></article>`,
     );
@@ -918,13 +911,6 @@ function exportData() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 document.addEventListener("click", (e) => {
-  const summaryVoice = e.target.closest("[data-summary-voice]");
-  if (summaryVoice) {
-    summaryAllVoices = false;
-    voice = summaryVoice.dataset.summaryVoice;
-    $("voice").value = voice;
-    results();
-  }
   const override = e.target.closest(".take-override");
   for (const menu of document.querySelectorAll(".take-override[open]"))
     if (menu !== override) menu.open = false;
