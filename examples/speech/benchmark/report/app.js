@@ -521,60 +521,22 @@ function renderTextPages() {
   renderAlignedWords("other-asr-transcript", takes[1], "other-audio");
   pager("text", textPage, count, `Text ${textPage + 1} / ${count}`);
 }
-const normalizeWord = (word) =>
-    word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, ""),
-  wordParts = (text) => text.toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
-// Word edit script from the expected text to the transcript: for each heard word
-// the expected word it replaces (null when it matches, "" when it is extra), and
-// the expected words missing before each heard word (last entry: at the end).
-function transcriptErrors(expected, heard) {
-  const rows = expected.length + 1,
-    columns = heard.length + 1,
-    cost = new Uint16Array(rows * columns);
-  for (let i = 0; i < rows; i++) cost[i * columns] = i;
-  for (let j = 0; j < columns; j++) cost[j] = j;
-  for (let i = 1; i < rows; i++)
-    for (let j = 1; j < columns; j++)
-      cost[i * columns + j] = Math.min(
-        cost[(i - 1) * columns + j - 1] + (expected[i - 1] !== heard[j - 1]),
-        cost[(i - 1) * columns + j] + 1,
-        cost[i * columns + j - 1] + 1,
-      );
-  const replaced = new Array(heard.length).fill(null),
-    missing = Array.from({ length: columns }, () => []);
-  let i = expected.length,
-    j = heard.length;
-  while (i || j) {
-    const here = cost[i * columns + j];
-    if (
-      i &&
-      j &&
-      here ===
-        cost[(i - 1) * columns + j - 1] + (expected[i - 1] !== heard[j - 1])
-    ) {
-      if (expected[i - 1] !== heard[j - 1]) replaced[j - 1] = expected[i - 1];
-      i--;
-      j--;
-    } else if (j && here === cost[i * columns + j - 1] + 1) replaced[--j] = "";
-    else missing[j].unshift(expected[--i]);
-  }
-  return { distance: cost[rows * columns - 1], replaced, missing };
-}
 const alignedPages = new Map();
 function renderAlignedWords(id, take, audioId) {
   if (!take?.asr_transcript) return;
   const words = take.asr_words || [];
   const element = $(id),
     chunks = textPagination.get(id) || [element.textContent];
-  const normalize = normalizeWord;
+  const normalize = (word) =>
+    word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
   let cursor = 0,
     heard = 0;
   const pages = chunks.map((chunk) =>
     (chunk.match(/\S+|\s+/gu) || []).map((token) => {
-      const normalized = normalize(token);
-      if (!normalized) return { token };
-      const item = { token, heard, parts: wordParts(token).length };
-      heard += item.parts;
+      if (!token.trim()) return { token };
+      const item = { token, heard: heard++ },
+        normalized = normalize(token);
+      if (!normalized) return item;
       const match = words.findIndex(
         (word, index) => index >= cursor && normalize(word.word) === normalized,
       );
@@ -583,12 +545,7 @@ function renderAlignedWords(id, take, audioId) {
       return { ...item, index: match };
     }),
   );
-  const said = pages.flat().flatMap((item) => wordParts(item.token));
-  const errors = (
-    take.asr_references?.length ? take.asr_references : [take.text]
-  )
-    .map((text) => transcriptErrors(wordParts(text), said))
-    .reduce((best, next) => (next.distance < best.distance ? next : best));
+  const marks = take.asr_marks || [];
   const missingMark = (missing) => {
     const mark = document.createElement("span");
     mark.className = "missing-words";
@@ -604,10 +561,9 @@ function renderAlignedWords(id, take, audioId) {
       element.append(document.createTextNode(item.token));
       continue;
     }
-    const range = [item.heard, item.heard + item.parts],
-      missing = errors.missing.slice(...range).flat(),
-      replaced = errors.replaced.slice(...range).find((word) => word != null);
-    if (missing.length) element.append(missingMark(missing));
+    const mark = marks[item.heard],
+      replaced = mark?.expected;
+    if (mark?.missing.length) element.append(missingMark(mark.missing));
     const span = document.createElement("span");
     span.textContent = item.token;
     if (replaced != null) {
@@ -636,8 +592,8 @@ function renderAlignedWords(id, take, audioId) {
     }
     element.append(span);
   }
-  if (visible === pages.at(-1) && errors.missing[said.length].length)
-    element.append(missingMark(errors.missing[said.length]));
+  if (visible === pages.at(-1) && marks[heard]?.missing.length)
+    element.append(missingMark(marks[heard].missing));
 }
 window.updateTranscriptPlayback = (audioId, time, playing) => {
   const pages = alignedPages.get(audioId);

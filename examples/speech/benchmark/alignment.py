@@ -132,6 +132,38 @@ def normalize_words(words, reference, language):
     return output
 
 
+def transcript_marks(hypothesis, normalization_reference, reference, language):
+    """Word errors per whitespace token of `hypothesis`, as the scorer counts them.
+
+    Returns one entry per token plus a last one for the end of the transcript, each
+    `dict(expected=..., missing=[...])`: `expected` is None for a correct token, the
+    expected words it replaces, or "" for a token that is not in the reference;
+    `missing` lists the reference words absent before the token.
+    """
+    raw = [
+        dict(word=m.group().strip('.,!?;:…“”"'), start=i, end=i + 1)
+        for i, m in enumerate(re.finditer(r"\S+", hypothesis))
+    ]
+    heard = normalize_words(raw, normalization_reference, language)
+    expected = tokens(reference)
+    matched = match_words(expected, [w["word"] for w in heard])
+    marks = [dict(expected=None, missing=[]) for _ in range(len(raw) + 1)]
+    anchors = sorted(matched.items()) + [(len(expected), len(heard))]
+    i = j = 0
+    for stop_i, stop_j in anchors:
+        absent, extra = expected[i:stop_i], heard[j:stop_j]
+        for n, word in enumerate(extra):
+            replaced = absent[n] if n < len(absent) else ""
+            for token in range(word["start"], word["end"]):
+                previous = marks[token]["expected"]
+                marks[token]["expected"] = " ".join(v for v in (previous, replaced) if v)
+        if len(absent) > len(extra):
+            token = heard[stop_j]["start"] if stop_j < len(heard) else len(raw)
+            marks[token]["missing"] += absent[len(extra) :]
+        i, j = stop_i + 1, stop_j + 1
+    return marks
+
+
 def interval_union(intervals):
     merged = []
     for start, end in sorted(intervals):

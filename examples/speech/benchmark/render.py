@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from .alignment import transcript_marks
 from .criteria import HARD_GATES, LABELS, rank_voices
 from .pronunciation import pronunciation_findings
 from .types import BenchmarkResult
@@ -44,6 +45,19 @@ def _comparison_rows(result, label, languages=None):
             }
         )
     return rows
+
+
+def _transcript_marks(sample):
+    details = sample.get("measurements", {}).get("asr", {}).get("details", {})
+    if not details.get("hypothesis") or not details.get("reference"):
+        return None
+    marks = transcript_marks(
+        details["hypothesis"],
+        (details.get("accepted_references") or [details["reference"]])[0],
+        details["reference"],
+        sample["language"],
+    )
+    return marks if any(m["expected"] is not None or m["missing"] for m in marks) else None
 
 
 def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = None) -> Path:
@@ -126,10 +140,7 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
                 .get("asr", {})
                 .get("details", {})
                 .get("words", []),
-                "asr_references": sample.get("measurements", {})
-                .get("asr", {})
-                .get("details", {})
-                .get("accepted_references", []),
+                "asr_marks": _transcript_marks(sample),
                 "pronunciation": {
                     "findings": findings,
                     "scored": scored,
