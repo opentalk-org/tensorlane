@@ -1,0 +1,12 @@
+[project]
+name = "styletts2-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.10,<3.11"
+# torch<2.6 and nltk<3.9: styletts2 0.1.6 loads its checkpoints with torch.load's old default and
+# downloads only the `punkt` tokenizer.
+dependencies = [
+  "styletts2==0.1.6", "torch<2.6", "torchaudio<2.6", "nltk<3.9",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
