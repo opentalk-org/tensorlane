@@ -3,6 +3,7 @@
 //! retention (`fg gc`).
 
 mod gc;
+mod history;
 mod keys;
 mod keyset;
 mod probe;

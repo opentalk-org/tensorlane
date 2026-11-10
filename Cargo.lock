@@ -2574,6 +2574,7 @@ dependencies = [
  "fg-catalog",
  "fg-core",
  "fg-store",
+ "fg-system",
  "fg-tables",
  "fg-testing",
  "futures",

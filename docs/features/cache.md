@@ -49,6 +49,12 @@ queued or running, a compaction leaves its tags where they are: the version it h
 keeps its files. What this does not cover is listed in [design.md](../design.md) section
 8, "Beside running jobs".
 
-**Records.** Job, call, error and log records are never removed. Each collected job is
-recorded in the catalog. Reading one of its removed versions raises `VersionGone`, naming
-the job: in `p.sql`, and when a view names that version at `p.run`.
+**Records.** Each collected job is recorded in the catalog. Its history goes with its
+versions (`features/cache/src/history.rs`): its rows in `fg.jobs`, `fg.calls`, `fg.logs`,
+`fg.errors` and `fg.edges`, its graph, code, leases, codes and identities, and the op and
+recipe versions only it recorded that are not current. A collected job keeps its history
+while a current definition comes from its graph (`Definitions::jobs`), a tag of a version
+GC left names it or one of its calls, or a kept job's call continues from one of its calls.
+Its code bundle then goes with the blobs nothing names. Reading one of its removed versions
+raises `VersionGone`, naming the job: in `p.sql`, and when a view names that version at
+`p.run`.

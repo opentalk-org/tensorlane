@@ -974,7 +974,7 @@ so their draws can depend on each other.
 | Keep a table on the machines that read it | `disk_cache=True` on `p.table` or `p.view`: its data files and the blobs it names stay in the node disk cache (section 7), for an editable table and an op's output alike; kept in the catalog, so a later `p.table(name)` keeps it; placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
-| Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go |
+| Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go, and the history of the jobs they belonged to |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
 **Which ops store.** Ops take no storage option. Whether an op's outputs are stored is
@@ -1074,7 +1074,7 @@ Workers on other machines fetch both by hash like any blob. In test mode and on 
 client's own machine, workers import from the working directory. Every worker, test
 mode's included, calls the ops it unpickles from the call sites, so code that cannot
 travel to a worker fails in test mode as it would on a cluster. `fg gc` never erases a
-blob a job names.
+blob a job in `fg.jobs` names.
 
 **Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
 its local disk cache, then the peer that announced it, then the object store. A worker on
@@ -1520,9 +1520,11 @@ versions pinned jobs read or wrote, and the input versions that kept versions of
 views point into (compacting the input frees its old files only once no kept view version
 refers to them). GC compacts each table, rewriting fragments that hold deleted rows; job
 names of the latest version move to the compacted one. With retention 0, no version but
-the latest and the pinned ones stays, so a deleted row's data files are removed. Reading a
-version GC removed is an error naming the job (`VersionGone`), never silently another
-version. GC prunes the blobs of every store root against what the versions it leaves in
+the latest and the pinned ones stays, so a deleted row's data files are removed. A job GC
+collected loses its history too (its rows in `fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`,
+`fg.edges`, its graph and code bundle), unless a current definition, a version GC kept or a
+kept call still needs it; `job.pin()` keeps a job and its history. Reading a version GC
+removed is an error naming the job (`VersionGone`), never silently another version. GC prunes the blobs of every store root against what the versions it leaves in
 that root name (the latest, those inside the window, the tagged ones), and deletes the
 copies a move left behind.
 - **When.** The coordinator (`fg server`) and test mode apply retention to every project

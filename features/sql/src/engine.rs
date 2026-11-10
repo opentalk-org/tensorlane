@@ -715,11 +715,15 @@ impl SqlEngine {
     ) -> Result<(Dataset, Option<u64>)> {
         match version {
             VersionRef::Id(id) if id.starts_with("job-") => {
-                let job = self
-                    .catalog
-                    .job(id)
-                    .await?
-                    .ok_or_else(|| Error::NotFound(format!("job {id}")))?;
+                let Some(job) = self.catalog.job(id).await? else {
+                    // Retention removed its history with its versions.
+                    if self.catalog.is_collected(id).await? {
+                        return Err(Error::VersionGone(format!(
+                            "{table} as of job {id} was removed by garbage collection (pin a job to keep its versions)"
+                        )));
+                    }
+                    return Err(Error::NotFound(format!("job {id}")));
+                };
                 if matches!(job.status.as_str(), "queued" | "running") {
                     return Err(Error::Sql(format!(
                         "job {id} is still {}; FOR VERSION AS OF needs a finished job",

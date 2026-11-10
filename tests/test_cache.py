@@ -457,7 +457,41 @@ def test_gc_keeps_latest_and_pinned_versions(p):
     v = p.view("old", f"SELECT _id FROM t FOR VERSION AS OF '{j2.id}'")
     with pytest.raises(fg.VersionGone, match=j2.id):
         p.run(v)
-    assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j2.id]) == [{"status": "succeeded"}]
+    assert rows(p, "SELECT id FROM fg.jobs WHERE id = ?", [j2.id]) == [], "its history went with it"
+
+
+def test_gc_removes_the_history_of_jobs_nothing_kept_needs(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    defines = p.run(t.y).wait()
+    u = p.table("u", [{"id": "a", "x": 1}])
+    u["y"] = DOUBLE(u.x)
+    pinned = p.run(u.y).wait()
+    pinned.pin()
+    t.append([{"id": "b", "x": 2}])
+    old = p.run(t.y).wait()
+    t.append([{"id": "c", "x": 3}])
+    latest = p.run(t.y).wait()
+    for j in (defines, pinned, old, latest):
+        assert j.status == "succeeded", j._error
+
+    def history(table):
+        return {r["job"] for r in rows(p, f"SELECT DISTINCT job FROM {table}")}
+
+    assert old.id in history("fg.calls")
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "with their history" in out
+    jobs = {r["id"] for r in rows(p, "SELECT id FROM fg.jobs")}
+    assert old.id not in jobs, "neither a definition nor a kept version needs it"
+    assert {pinned.id, latest.id} <= jobs, "pinned, and the latest version's job"
+    assert old.id not in history("fg.calls") | history("fg.logs") | history("fg.errors")
+    assert old.id not in {r["job"] for r in rows(p, "SELECT job FROM fg.edges")}
+    with pytest.raises(fg.VersionGone, match=old.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{old.id}'")
+    assert rows(p, "SELECT name, current FROM fg.ops") == [{"name": "double", "current": True}]
+    assert len(rows(p, "SELECT _id, y FROM t")) == 3
+    again = p.run(t.y).wait()
+    assert progress(again)["double"]["cached"] == 3, "the cache of the latest version stays"
 
 
 def test_fg_gc_on_a_cluster_applies_retention_on_the_coordinator(shared_cluster, monkeypatch):

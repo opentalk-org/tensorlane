@@ -5,9 +5,9 @@
 //! (their Lance tags), and the input versions that kept versions of reference views name.
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
 //! cache entries and blobs nothing kept refers to, in every store root, and the copies a
-//! move to another root left behind. Job, call, error and log records, and the code
-//! bundles and pickled call sites of jobs, are never removed; reading a removed version is
-//! `VersionGone`.
+//! move to another root left behind. The history of a collected job goes too, unless a
+//! current definition, a kept version or a kept call needs it (`history`); reading a removed
+//! version is `VersionGone`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +41,9 @@ const DELETE_CHUNK: usize = 8192;
 #[derive(Debug, Default)]
 pub struct GcReport {
     pub jobs_collected: Vec<String>,
+    /// Jobs whose history (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`, `fg.edges`, their
+    /// graphs and code) retention removed.
+    pub jobs_forgotten: Vec<String>,
     pub versions_removed: u64,
     pub bytes_removed: u64,
     pub columns_dropped: Vec<String>,
@@ -55,6 +58,7 @@ impl GcReport {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "jobs_collected": self.jobs_collected.len(),
+            "jobs_forgotten": self.jobs_forgotten.len(),
             "versions_removed": self.versions_removed,
             "bytes_removed": self.bytes_removed,
             "columns_dropped": self.columns_dropped,
@@ -99,7 +103,7 @@ pub fn retention(value: Option<&str>) -> Result<Duration> {
     value.map_or(Ok(DEFAULT_RETENTION), parse_retention)
 }
 
-fn lerr(e: lance::Error) -> Error {
+pub(crate) fn lerr(e: lance::Error) -> Error {
     Error::storage(e)
 }
 
@@ -140,7 +144,7 @@ async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
 }
 
 /// The job a tag belongs to: a job id, or the job of a call id.
-async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<String>> {
+pub(crate) async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<String>> {
     if tag.starts_with("job-") {
         return Ok(Some(tag.to_string()));
     }
@@ -348,6 +352,13 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     for job in &jobs.dropped {
         catalog.mark_collected(job).await?;
     }
+    let ended = jobs
+        .dropped
+        .iter()
+        .chain(&jobs.collected)
+        .cloned()
+        .collect();
+    report.jobs_forgotten = crate::history::forget(tables, catalog, &names, ended).await?;
     report.jobs_collected = jobs.dropped.into_iter().collect();
     report.jobs_collected.sort();
     Ok(report)

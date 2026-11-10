@@ -34,15 +34,20 @@ pub struct Defined {
     /// The latest job defining it.
     pub job: String,
     pub defined: i64,
-    /// What the latest definition of its rows (`None`) and of each column reads: a later
-    /// definition replaces the earlier one's reads.
-    parts: BTreeMap<Option<String>, BTreeSet<String>>,
+    /// What the latest definition of its rows (`None`) and of each column reads, and the
+    /// job that defined it: a later definition replaces the earlier one's.
+    parts: BTreeMap<Option<String>, (BTreeSet<String>, String)>,
+    /// The job that set `doc`.
+    doc_job: Option<String>,
 }
 
 pub struct Definitions {
     pub tables: BTreeMap<String, Defined>,
     /// Names of ops that wrote a table, a column or a view once and no longer do.
     pub replaced: BTreeSet<String>,
+    /// The jobs whose graphs hold a part of a current definition: without them the
+    /// definitions would change.
+    pub jobs: BTreeSet<String>,
 }
 
 impl Definitions {
@@ -174,7 +179,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                             if let Some(o) = op_of(&graph, &c.node) {
                                 writers.insert(o.name.clone());
                                 let reads = reads_of(&graph, &c.node).into_iter().collect();
-                                d.parts.insert(Some(c.name.clone()), reads);
+                                d.parts.insert(Some(c.name.clone()), (reads, job.clone()));
                                 d.columns.insert(c.name.clone(), o);
                             }
                         }
@@ -202,10 +207,12 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                 job: String::new(),
                 defined: 0,
                 parts: BTreeMap::new(),
+                doc_job: None,
             });
             (d.kind, d.op) = (kind, op);
             if t.doc.is_some() {
                 d.doc.clone_from(&t.doc);
+                d.doc_job = Some(job.clone());
             }
             d.job.clone_from(&job);
             d.defined = submitted.get(&job).copied().unwrap_or_default();
@@ -213,10 +220,10 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                 TableSource::Node { node } => reads_of(&graph, node).into_iter().collect(),
                 _ => BTreeSet::new(),
             };
-            d.parts.insert(None, rows);
+            d.parts.insert(None, (rows, job.clone()));
             for c in &t.columns {
                 let reads = reads_of(&graph, &c.node).into_iter().collect();
-                d.parts.insert(Some(c.name.clone()), reads);
+                d.parts.insert(Some(c.name.clone()), (reads, job.clone()));
                 if let Some(o) = op_of(&graph, &c.node) {
                     writers.insert(o.name.clone());
                     d.columns.insert(c.name.clone(), o);
@@ -231,7 +238,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         let columns = &d.columns;
         d.parts
             .retain(|c, _| c.as_ref().is_none_or(|c| columns.contains_key(c)));
-        d.reads = d.parts.values().flatten().cloned().collect();
+        d.reads = d.parts.values().flat_map(|(r, _)| r).cloned().collect();
         d.reads.remove(name);
     }
     let writing: BTreeSet<&String> = tables
@@ -247,7 +254,22 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         .filter(|w| !writing.contains(w))
         .cloned()
         .collect();
-    Ok(Definitions { tables, replaced })
+    let jobs = tables
+        .values()
+        .flat_map(|d| {
+            d.parts
+                .values()
+                .map(|(_, j)| j)
+                .chain(&d.doc_job)
+                .chain([&d.job])
+                .cloned()
+        })
+        .collect();
+    Ok(Definitions {
+        tables,
+        replaced,
+        jobs,
+    })
 }
 
 fn column_fields() -> Fields {

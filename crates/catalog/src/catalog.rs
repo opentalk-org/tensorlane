@@ -1145,6 +1145,62 @@ impl Catalog {
         Ok(())
     }
 
+    /// Remove the history of `jobs` (retention): their rows in `jobs` and in every table that
+    /// records something per job. `collected` keeps them, so reading a version of one is
+    /// `VersionGone`, naming the job.
+    pub async fn forget_jobs(&self, jobs: &[String]) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for job in jobs {
+            for sql in [
+                "DELETE FROM calls WHERE project = $1 AND job = $2",
+                "DELETE FROM leases WHERE project = $1 AND job = $2",
+                "DELETE FROM codes WHERE project = $1 AND job = $2",
+                "DELETE FROM identities WHERE project = $1 AND job = $2",
+                "DELETE FROM limited WHERE project = $1 AND job = $2",
+                "DELETE FROM job_graphs WHERE project = $1 AND job = $2",
+                "DELETE FROM job_code WHERE project = $1 AND job = $2",
+                "DELETE FROM jobs WHERE project = $1 AND id = $2",
+            ] {
+                sqlx::query(sql)
+                    .bind(&self.project)
+                    .bind(job)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(err)?;
+            }
+        }
+        tx.commit().await.map_err(err)
+    }
+
+    /// Remove recorded op versions (`name`, `op_key`).
+    pub async fn forget_ops(&self, ops: &[(String, String)]) -> Result<()> {
+        for (name, key) in ops {
+            sqlx::query("DELETE FROM ops WHERE project = $1 AND name = $2 AND op_key = $3")
+                .bind(&self.project)
+                .bind(name)
+                .bind(key)
+                .execute(&self.pool)
+                .await
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Remove recipe versions (`table`, `column`, `version`).
+    pub async fn forget_recipes(&self, recipes: &[(String, String, String)]) -> Result<()> {
+        for (table, column, version) in recipes {
+            sqlx::query("DELETE FROM recipes WHERE project = $1 AND table_name = $2 AND column_name = $3 AND version = $4")
+                .bind(&self.project)
+                .bind(table)
+                .bind(column)
+                .bind(version)
+                .execute(&self.pool)
+                .await
+                .map_err(err)?;
+        }
+        Ok(())
+    }
+
     pub async fn pin_job(&self, id: &str) -> Result<()> {
         let done = sqlx::query("UPDATE jobs SET pinned = 1 WHERE project = $1 AND id = $2")
             .bind(&self.project)

@@ -737,8 +737,9 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             };
             println!(
-                "collected {} jobs, {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies",
+                "collected {} jobs ({} with their history), {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies",
                 r["jobs_collected"],
+                r["jobs_forgotten"],
                 r["versions_removed"],
                 r["bytes_removed"],
                 r["cache_entries_removed"],
