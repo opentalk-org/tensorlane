@@ -1,0 +1,165 @@
+# Speech models
+
+This directory holds one synthesis adapter per TTS model for the speech benchmark
+(`examples/speech/benchmark`). The models are those with fewer than 4.5B parameters listed at
+<https://5uck1ess.github.io/tts-bench/listen.html> (read on 2026-11-10; parameter counts are
+that page's unless a row says otherwise).
+
+**Status of every adapter in the table: written from the published API, not run against
+weights.** No adapter here has produced audio. Each one follows the model's published
+inference code, and its unit test replaces the model with a fake. The status column lists
+what else is known to be open for that adapter.
+
+## Structure of an adapter
+
+`<name>.py` follows `audio8.py`:
+
+- `MODEL_ID`, `MODEL_REVISION`: the published weights, pinned to one commit.
+- `load_<name>(model_id, revision, checkpoint)`: cached; imports its libraries inside.
+- `batch_<name>(spec, requests)`: per request an `Audio` or the exception that take failed with
+  (`GenerationLimitError` at the model's cap, `RuntimeError` for no audio). Each take uses its
+  own `request.seed`.
+- `synthesize_<name>(spec, request)`: a batch of one; `synthesize_<name>.batch = batch_<name>`.
+- `test_<name>.py`: the adapter's own logic against a fake model.
+- `<name>_env/`: the uv environment (`pyproject.toml`, `uv.lock`). Every lock file was written
+  by `uv lock`; no environment was installed.
+
+Shared code: `takes.py` (one take's audio or failure, the loop for models without batched
+inference, seeding), `checkpoints.py` (below), `sources.py` (the checkout of a model whose
+inference code is a source tree, not a package).
+
+## Weights from the checkpoints table
+
+`spec["checkpoint"]` names one row of `mv_checkpoints`, the table metrics-viewer shows
+checkpoints from:
+
+```python
+spec = {"model_id": MODEL_ID, "revision": MODEL_REVISION,
+        "checkpoint": {"project": "tts", "store": "/data/store", "id": "run-a-step-1000"}}
+```
+
+`checkpoint_file(spec)` reads the row's `blob` and returns its local file. The loader loads
+that file in place of the model's weights file. Without `checkpoint`, the loader loads the
+published revision. Open points of this contract:
+
+- A row holds one file. The table does not say how a model of several files is stored. Each
+  adapter replaces its main generative model and takes every other file (codec, vocoder,
+  tokenizer, configuration) from the published revision.
+- The table does not say the file's format. Each adapter expects the format of the file it
+  replaces: a state dict (safetensors or `torch.save`), the model's own checkpoint layout, or
+  the ONNX, GGUF or TFLite file itself. Models published as several shards (Breeze TTS 2,
+  Maya1, Sesame CSM, VibeVoice 1.5B, Fish Speech S2-Pro, Orpheus) expect one file with the
+  whole state dict.
+- F5-TTS, WavTTS and NeuTTS Nano choose the format from the file's name; a blob's local name
+  may not carry that suffix.
+
+## Adapters
+
+Batching: `real` sends the takes to the model together; `loop` runs one take per call,
+because the published code has no batched call or draws every row from one random stream.
+
+| Model | File | Parameters | Languages | Voice cloning | Batching | Environment | Status |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Audio8 TTS 0.6B (compiled) | `audio8_fast.py` | 601M | 11; Polish: yes | audio + text | loop | `audio8_fast_env/` | not run; CUDA only; the Preview 0.6B modeling code was not read |
+| Audio8 TTS Preview 0.1B | `audio8_01b.py` | 170M | 8 on the model card (page: 11); Polish: no | audio + text | real | `audio8_fast_env/` | not run |
+| Audio8 TTS Realistic 0.6B | `audio8_realistic.py` | 601M | 23; Polish: yes | audio + text | real | `audio8_fast_env/` | not run; one failing row fails its whole batch |
+| AuK | `auk.py` | 1.53B | zh, en; Polish: no | audio | loop | `auk_env/` | not run |
+| AuK-Flash | `auk_flash.py` | 1.53B | zh, en; Polish: no | audio | loop | `auk_env/` | not run |
+| AuroraTTS-100K | `auroratts.py` | 95.6K | en; Polish: no | no, one voice | loop | `auroratts_env/` | not run; fetches NLTK data at first use |
+| Breeze TTS 2 | `breeze_tts2.py` | 3.47B | en, zh; Polish: no | audio + text | loop | `breeze_tts2_env/` | not run; CUDA only; code is a source tree fetched at load |
+| Chatterbox | `chatterbox.py` | 1.2B | 23 (multilingual T3); Polish: yes | audio | loop | `chatterbox_env/` | not run; cap derived from audio length |
+| Chatterbox Turbo | `chatterbox_turbo.py` | 744M | en; Polish: no | audio | loop | `chatterbox_env/` | not run; cap derived from audio length |
+| Coqui XTTS-v2 | `coqui.py` | 750M | 17; Polish: yes | audio | loop | `coqui_env/` | not run; cap derived from audio length |
+| CosyVoice 3 0.5B | `cosyvoice.py` | 0.5B | zh, en, ja, ko, de, es, fr, it, ru; Polish: no | audio + text | loop | `cosyvoice_env/` | not run; cap not observable; code fetched at load |
+| Dia 1.6B-0626 | `dia.py` | 1.6B | en; Polish: no | audio + text | loop | `dia_env/` | not run; DAC codec unpinned |
+| dots.tts (soar) | `dots_tts.py` | 2B | 24; Polish: yes | audio + text | loop | `dots_tts_env/` | not run |
+| DramaBox | `dramabox.py` | 3.3B | en; Polish: no | audio | loop | `dramabox_env/` | not run; needs CUDA; code fetched at load |
+| Echo-TTS | `echo.py` | 2.8B | en; Polish: no | audio | loop | `echo_env/` | not run; code fetched at load |
+| F5-TTS v1 | `f5tts.py` | 330M | zh, en; Polish: no | audio + text | loop | `f5tts_env/` | not run |
+| FireRedTTS3 | `firered3.py` | 2.12B | 24; Polish: yes | audio + text | loop | `firered3_env/` | not run; CUDA only; cap not observable; flash-attn builds at install |
+| Fish Speech 1.5 | `fish_15.py` | ~500M | 13; Polish: yes | audio + text | loop | `fish_15_env/` | not run |
+| Fish Speech S2-Pro | `fish_s2.py` | 4B (safetensors: 4.56B) | 80+; Polish: yes | audio + text | loop | `fish_s2_env/` | not run |
+| Higgs Audio v3 TTS | `higgs_v3.py` | 4B (safetensors: 4.65B) | 100; Polish: yes | audio + text | loop | `higgs_v3_env/` | not run; uses the mlx-audio port on MLX CUDA, because Boson publishes a server only |
+| Hojo-TTS-Light 40M | `hojo_40m.py` | 84.5M | zh, en; Polish: no | no, fixed voices | loop | `hojo_40m_env/` | not run; runs upstream's `onnx_model.py`, fetched at a pinned commit at load |
+| Hojo-TTS-Light 80M | `hojo_80m.py` | 167M | zh, en; Polish: no | audio + text | loop | `hojo_40m_env/` | not run; as Hojo 40M |
+| IndexTTS-2 | `indextts.py` | 1.5B | zh, en; Polish: no | audio | loop | `indextts_env/` | not run; auxiliary models unpinned |
+| IndexTTS-2.5 | `indextts25.py` | 0.97B | zh, en, ja, es, ar; Polish: no | audio | loop | `indextts25_env/` | not run; auxiliary models unpinned |
+| Inflect-Micro v2 | `inflect_micro.py` | 9.36M | en; Polish: no | no, one voice | loop | `inflect_micro_env/` | not run; cap not observable |
+| Inflect-Nano v2 | `inflect_nano.py` | 3.96M | en; Polish: no | no, one voice | loop | `inflect_micro_env/` | not run; cap not observable |
+| KittenTTS Nano 0.1 | `kittentts.py` | 15M (model card; page: <100M) | en; Polish: no | no, fixed voices | loop | `kittentts_env/` | not run; the ONNX graph takes no seed |
+| KittenTTS Nano 0.8 | `kittentts08.py` | 15M | en; Polish: no | no, fixed voices | loop | `kittentts08_env/` | not run; the ONNX graph takes no seed |
+| KittenTTS 2 | `kittentts2.py` | 1.7B | 16; Polish: yes | audio + text, or built-in voices | loop | `kittentts2_env/` | not run; cap not observable; its decoder downloads unpinned |
+| Kokoro | `kokoro.py` | 82M | en, es, fr, hi, it, ja, pt, zh; Polish: no | no, fixed voices | loop | `kokoro_env/` | not run |
+| LFM2.5-Audio 1.5B | `lfm2_audio.py` | 1.5B | en; Polish: no | no, fixed voices | loop | `lfm2_audio_env/` | not run; the package decodes on CUDA only |
+| LFM3-Audio 2B | `lfm3_audio.py` | 2.0B | 18; Polish: yes | no, female or male | loop | `lfm3_audio_env/` | not run; default cap is 256 tokens (about 20 s) |
+| LinnetTTS | `linnet.py` | 41.4M | en; Polish: no | no, fixed voices | loop | `linnet_env/` | not run; CPU only; the native runtime was not read |
+| LongCat-AudioDiT 1B | `longcat_1b.py` | 1.42B | zh, en; Polish: no | audio + text | loop | `longcat_1b_env/` | not run; code fetched at load |
+| LongCat-AudioDiT 3.5B | `longcat_3p5b.py` | 3.83B | zh, en; Polish: no | audio + text | loop | `longcat_1b_env/` | not run; code fetched at load |
+| LuxTTS | `luxtts.py` | 123M | en; Polish: no | audio | loop | `luxtts_env/` | not run; revision and checkpoint apply on CUDA only |
+| Magpie-TTS | `magpie.py` | 357M (model card: 364M) | 12 on the model card; Polish: no | no, fixed voices | loop | `magpie_env/` | not run; cap not observable |
+| Mars5-TTS | `mars5.py` | 1.2B | en; Polish: no | audio + text | loop | `mars5_env/` | not run; cap not observable; Vocos and Encodec unpinned |
+| Maya1 | `maya1.py` | 3B (model card: 3.30B) | en; Polish: no | no, voice from a text description | loop | `maya1_env/` | not run |
+| MeloTTS | `melotts.py` | ~52M | en (this checkpoint); Polish: no | no, fixed voices | loop | `melotts_env/` | not run; needs `python -m unidic download` after install |
+| MetaVoice-1B | `metavoice.py` | 1.2B | en; Polish: no | audio (30 s or more) | loop | `metavoice_env/` | not run; CUDA only; cap not observable |
+| MioTTS 0.1B | `miotts_01b.py` | 0.1B | en, ja; Polish: no | audio | loop | `miotts_01b_env/` | not run; upstream publishes a server, the adapter generates with transformers |
+| MioTTS 0.6B | `miotts_06b.py` | 0.6B | en, ja; Polish: no | audio | loop | `miotts_01b_env/` | not run; as MioTTS 0.1B |
+| MiraTTS | `miratts.py` | 0.5B | en; Polish: no | audio | real | `miratts_env/` | not run; CUDA only; model card licence is CC-BY-NC-SA 4.0 (page: MIT) |
+| MOSS-TTS-Nano | `moss_tts_nano.py` | 100M | 20 on the model card; Polish: yes | audio | loop | `moss_tts_nano_env/` | not run |
+| NeuTTS Air | `neutts_air.py` | 748M | en; Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository; cap not observable |
+| NeuTTS Nano | `neutts_nano.py` | 229M | en (this repository); Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository |
+| OmniVoice | `omnivoice.py` | ~1B | 600+; Polish: yes | audio + text | loop | `omnivoice_env/` | not run |
+| OpenVoice v2 | `openvoice.py` | ~100M | en base speaker; Polish: no | audio | loop | `openvoice_env/` | not run; the lock overrides OpenVoice's dependency metadata |
+| Orpheus-TTS 3B | `orpheus.py` | 3.3B | en; Polish: no | no, fixed voices | real | `orpheus_env/` | not run; CUDA only (vLLM); gated repository |
+| OuteTTS 1.0 1B | `outetts.py` | 1B | 23; Polish: yes | audio (Whisper transcribes it) | loop | `outetts_env/` | not run; cap not observable |
+| Parler-TTS Mini v1 | `parler.py` | 878M | en; Polish: no | no, voice from a text description | loop | `parler_env/` | not run; cap derived from audio length |
+| Phonon 31m | `phonon_31m.py` | 41.1M | en; Polish: no | no, fixed voices | loop | `phonon_31m_env/` | not run; cap not observable |
+| Phonon 40m | `phonon_40m.py` | 50.5M | en (this repository); Polish: no | no, fixed voices | loop | `phonon_31m_env/` | not run; gated repository |
+| Piper | `piper.py` | not published (page: ~25 MB files) | 35; Polish: yes | no, fixed voices | loop | `piper_env/` | not run; the API takes no seed |
+| Qwen3-TTS 0.6B CustomVoice | `qwentts_06b.py` | 0.6B | 10; Polish: no | no, fixed voices | loop | `qwentts_06b_env/` | not run |
+| Qwen3-TTS 1.7B | `qwentts_17b.py` | 1.7B | 10; Polish: no | audio + text | loop | `qwentts_06b_env/` | not run; official package, not the page's CUDA-graph runtime |
+| ribt | `ribt.py` | 54M | en; Polish: no | audio | loop | `ribt_env/` | not run; needs the `ribt-tts` binary built with cargo, one process per take |
+| sanoTTS Amy | `sanotts_amy.py` | 1.46M | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run; the model draws no noise, so the seed is unused |
+| sanoTTS Heart-Nano | `sanotts_heart_nano.py` | 294K | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run |
+| Scylla's Band | `scyllasband.py` | ~131M | en, es, it, fr, de, vi; Polish: no | no, fixed voices | loop | `scyllasband_env/` | not run; CPU only |
+| Sesame CSM-1B | `sesame.py` | 1B (safetensors: 1.55B) | en; Polish: no | audio + text | loop | `sesame_env/` | not run; gated repository, generation defaults not read |
+| Soprano 1.1 80M | `soprano.py` | 80M | en; Polish: no | no, one voice | loop | `soprano_env/` | not run |
+| Sopro V2 Turbo | `sopro.py` | 120M | en, pt, fr, de; Polish: no | audio | loop | `sopro_env/` | not run; cap seen on one-segment texts only |
+| SteerTTS | `steertts.py` | 40.8M | en; Polish: no | audio, or fixed voices | loop | `steertts_env/` | not run; gated repository; Vocos and WavLM unpinned |
+| Step-Audio-EditX | `step_editx.py` | 3B | zh, en, ja, ko; Polish: no | audio + text | loop | `step_editx_env/` | not run; CUDA only; needs upstream's source checkout on `PYTHONPATH` |
+| StyleTTS 2 | `styletts2.py` | ~148M | en; Polish: no | audio | loop | `styletts2_env/` | not run; auxiliary models unpinned |
+| Supertonic 3 | `supertonic.py` | 99M | 31; Polish: yes | no, fixed voices | loop | `supertonic_env/` | not run; CPU only |
+| SupraTTS 0.1 Beta | `supratts.py` | 43.5M | en; Polish: no | no, one voice | loop | `supratts_env/` | not run; needs `espeak-ng` |
+| Underdog Woof | `woof.py` | 38.2M | en; Polish: no | no, fixed voices | loop | `woof_env/` | not run; cap not observable |
+| Vaniq-Edge | `vaniq.py` | 8.91M (model card: 8.5M) | en; Polish: no | no, one voice | loop | `vaniq_env/` | not run |
+| VibeVoice 1.5B | `vibevoice_15b.py` | 1.5B | en, zh; Polish: no | audio | loop | `vibevoice_15b_env/` | not run |
+| VibeVoice Realtime 0.5B | `vibevoice_realtime.py` | 0.5B | en; Polish: no | no, fixed voices | loop | `vibevoice_15b_env/` | not run; voice presets are pickled `.pt` files from the code repository |
+| VoxCPM2 2B | `voxcpm.py` | 2B | 30; Polish: yes | audio + text | loop | `voxcpm_env/` | not run; cap derived from audio length |
+| Voxtral 4B TTS | `voxtral.py` | 4B | en, fr, es, pt, it, nl, de, ar, hi; Polish: no | no, fixed voices (the open checkpoint has no audio encoder) | loop | `voxtral_env/` | not run; the flow noise is not seeded by the request |
+| WavTTS 0.67B | `wavtts.py` | 0.67B | zh, en; Polish: no | audio + text | loop | `wavtts_env/` | not run |
+| ZipVoice 123M | `zipvoice.py` | 123M | zh, en; Polish: no | audio + text | loop | `zipvoice_env/` | not run; code fetched at load |
+| Zonos v0.1 | `zonos.py` | 1.6B | multilingual; Polish: yes | audio | loop | `zonos_env/` | not run; DAC and speaker model unpinned |
+| ZONOS3-Mini (ggml Q4) | `zonos3_mini.py` | 800M (about 100M active) | en, fr, de, es, it, pt, ja, zh, ko; Polish: no | audio, or default voices | real | `zonos3_mini_env/` | not run; needs the `zonos3-server` binary built with CMake |
+
+## Listed models without an adapter here
+
+| Model | Parameters | Reason |
+| --- | --- | --- |
+| Audio8 TTS Preview 0.6B | 601M | `audio8.py` |
+| Ming-3.0-TTS 0.5B | 1.48B | `ming.py`, a checkpoint implementation with its own structure |
+| Pocket-TTS v4 | 100M | `pocket.py`, a checkpoint implementation with its own structure |
+| KittenTTS 2 (C++ CPU) | 1.7B | the weights of `kittentts2.py` in another runtime |
+| Sopro V2 Turbo (streaming) | 120M | the weights of `sopro.py` in streaming mode |
+| SteerTTS (no refiner) | 23.1M | `steertts.py` with `inference: {"flow": false}` |
+| Fish Audio Drama 3 (ComfyUI port) | 35.9B | 4.5B parameters or more |
+| Ming-3.0-TTS tiny | 8.98B | 4.5B parameters or more |
+| Miso TTS 8B | 8.2B | 4.5B parameters or more |
+| MOSS-TTS v1.0 | 8B | 4.5B parameters or more |
+| MOSS-TTS v1.5 | 8B | 4.5B parameters or more |
+| VibeVoice 7B | 7B | 4.5B parameters or more |
+| Zonos2 | 8B | 4.5B parameters or more |
+
+## Tests
+
+```sh
+PYTHONPATH=python:. examples/speech/benchmark/.venv/bin/python -m unittest discover -s examples/speech/models -t . -p "test_*.py"
+```
