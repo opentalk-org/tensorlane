@@ -61,3 +61,20 @@ def write_audio(value, output: Path) -> tuple[int, int]:
         raise ValueError("Sample rate must be a positive integer")
     sf.write(output, samples, rate, subtype="PCM_16")
     return rate, len(samples)
+
+
+def load_audio(path, rate=None):
+    import math
+
+    import numpy as np
+    import soundfile as sf
+    from scipy.signal import resample_poly
+
+    audio, original_rate = sf.read(path, dtype="float32", always_2d=True)
+    audio = audio.mean(axis=1)
+    if not len(audio) or not np.isfinite(audio).all():
+        raise ValueError("Audio is empty or contains nonfinite samples")
+    if rate is not None and rate != original_rate:
+        factor = math.gcd(rate, original_rate)
+        audio = resample_poly(audio, rate // factor, original_rate // factor).astype(np.float32)
+    return audio, rate or original_rate

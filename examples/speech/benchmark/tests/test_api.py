@@ -86,7 +86,7 @@ class APITests(unittest.TestCase):
             calls = p.sql("SELECT op, rows_cached FROM fg.calls ORDER BY _pos").to_pylist()
             self.assertEqual(calls[-2]["op"], "synthesize")
             self.assertEqual(calls[-2]["rows_cached"], 2)
-            self.assertTrue(calls[-1]["op"].startswith("score_pesq_"))
+            self.assertEqual(calls[-1]["op"], "pesq")
             self.assertEqual(calls[-1]["rows_cached"], 2)
 
 
@@ -95,24 +95,22 @@ def changed_number_forms(raw, language, currency=None):
 
 
 class ScorerCacheTests(unittest.TestCase):
-    def test_asr_helper_changes_only_invalidate_asr(self):
+    def test_a_changed_rule_invalidates_its_metrics_and_no_model(self):
         from unittest.mock import patch
 
         import fieldgraph as fg
-        from examples.speech.benchmark.metrics import ASR, VoiceSimilarity
-        from examples.speech.benchmark.pipeline import BatchScore
+        from examples.speech.benchmark.metrics import transcript_metrics, voice_similarity
+        from examples.speech.benchmark.models import Transcribe
 
-        before = fg.op(BatchScore, name="asr-before", init=dict(measurement=ASR, config={}))._op_key
-        voice = fg.op(
-            BatchScore, name="voice-cache-test", init=dict(measurement=VoiceSimilarity, config={})
-        )._op_key
+        def keys():
+            return [
+                fg.op(transcript_metrics, name="asr-rule-test")._op_key,
+                fg.op(voice_similarity, name="voice-rule-test")._op_key,
+                fg.op(Transcribe, name="transcribe-rule-test", init=dict(config={}))._op_key,
+            ]
+
+        metrics, voice, model = keys()
         with patch("examples.speech.benchmark.alignment._number_forms", changed_number_forms):
-            self.assertNotEqual(
-                before, fg.op(BatchScore, name="asr-after", init=dict(measurement=ASR, config={}))._op_key
-            )
-            self.assertEqual(
-                voice,
-                fg.op(
-                    BatchScore, name="voice-cache-test", init=dict(measurement=VoiceSimilarity, config={})
-                )._op_key,
-            )
+            changed = keys()
+        self.assertNotEqual(changed[0], metrics)
+        self.assertEqual(changed[1:], [voice, model])

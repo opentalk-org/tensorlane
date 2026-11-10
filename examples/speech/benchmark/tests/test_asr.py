@@ -1,24 +1,49 @@
 import unittest
+from pathlib import Path
 
-from examples.speech.benchmark.alignment import normalize_words, transcript_marks
-from examples.speech.benchmark.metrics import error_rates, pause_metrics, timestamp_words
+from examples.speech.benchmark.alignment import tokens
+from examples.speech.benchmark.metrics import (
+    edit_distance,
+    normalize,
+    pause_metrics,
+    timestamp_words,
+    transcript_metrics,
+)
+from examples.speech.benchmark.types import (
+    GeneratedAudio,
+    Interval,
+    Phonemes,
+    SignalTrack,
+    Token,
+    Transcript,
+    WordPhones,
+)
+
+
+def score(hypothesis, reference):
+    """The transcript metrics of a model output that heard `hypothesis`."""
+    heard = [Token(" " * bool(i) + w, i * 0.1, i * 0.1 + 0.06) for i, w in enumerate(hypothesis.split())]
+    (row,) = transcript_metrics(
+        ["en"],
+        [[reference]],
+        [GeneratedAudio(Path("clip.wav"), "ok", None, 0.0, duration_s=10.0)],
+        [Transcript("ok", hypothesis, heard)],
+        [SignalTrack("ok", 0.01, [], [], [Interval(0.0, 10.0)])],
+        [Phonemes("", [WordPhones(word, ["a"]) for word in sorted(set(tokens(reference)))])],
+    )
+    return row
 
 
 class TranscriptMarkTests(unittest.TestCase):
     def marks(self, hypothesis, reference):
-        return {
-            i: (m["expected"], m["missing"])
-            for i, m in enumerate(transcript_marks(hypothesis, reference, reference, "en"))
-            if m["expected"] is not None or m["missing"]
-        }
+        return {m.word: (m.expected, m.missing) for m in score(hypothesis, reference).word_marks or []}
 
     def test_digits_matching_the_spoken_reference_are_not_marked(self):
         reference = (
             "The balance is one hundred twenty three euros and forty five cents. The fee is two euros."
         )
-        self.assertEqual(
-            self.marks("The balance is 123 euros and forty-five cents. The fee is 2 euros.", reference), {}
-        )
+        row = score("The balance is 123 euros and forty-five cents. The fee is 2 euros.", reference)
+        self.assertEqual((row.wer, row.word_marks), (0.0, None))
 
     def test_extra_replaced_and_missing_words_are_marked(self):
         self.assertEqual(self.marks("Thanks. Thanks.", "Thanks!"), {0: ("", [])})
@@ -28,19 +53,17 @@ class TranscriptMarkTests(unittest.TestCase):
         )
         self.assertEqual(self.marks("The fee", "The fee is two"), {2: (None, ["is", "two"])})
 
-    def test_marks_count_the_errors_the_scorer_counts(self):
+    def test_marked_errors_are_the_minimum_edit_distance(self):
         reference = "Your order number is eight thousand four hundred sixty two. Pay 5 euros."
         for hypothesis in [
             "Your order number is 8462. Pay five euros.",
             "Your order order is eight thousand four sixty-two.",
             "Number eight thousand hundred sixty two pay pay 6 euros now",
         ]:
-            tokens = [dict(token=" " + t, start=i, end=i + 1) for i, t in enumerate(hypothesis.split())]
-            words = normalize_words(timestamp_words(tokens), reference, "en")
-            _, counts = error_rates(reference, " ".join(w["word"] for w in words))
-            marks = transcript_marks(hypothesis, reference, reference, "en")
-            marked = any(m["expected"] is not None or m["missing"] for m in marks)
-            self.assertEqual(marked, counts["word_errors"] > 0, hypothesis)
+            row = score(hypothesis, reference)
+            distance = edit_distance(normalize(reference).split(), row.normalized_hypothesis.split())
+            self.assertEqual(row.word_errors, distance, hypothesis)
+            self.assertEqual(bool(row.word_marks), distance > 0, hypothesis)
 
 
 class TimestampTests(unittest.TestCase):

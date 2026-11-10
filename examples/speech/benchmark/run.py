@@ -7,8 +7,8 @@ import json
 import shutil
 import tempfile
 import time
-from collections.abc import Sequence
-from dataclasses import asdict
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
 
@@ -22,9 +22,17 @@ from .criteria import (
     batch_repeat_similarity,
     rank_voices,
 )
-from .metrics import MEASUREMENTS, measurement_config
-from .pipeline import BatchScore, batch_synthesis_node, reference_audio, synthesis_node
-from .pronunciation import calibrate_pronunciation, pronunciation_config, pronunciation_graph
+from .metrics import (
+    acoustic_metrics,
+    artifacts,
+    pesq_score,
+    transcript_metrics,
+    vocalizations,
+    voice_similarity,
+)
+from .models import MODELS, model_config, model_name
+from .pipeline import batch_synthesis_node, reference_audio, synthesis_node
+from .pronunciation import calibrate_pronunciation, score_pronunciation
 from .scoring import GATES, GROUPS, METRICS, build_result
 from .types import BenchmarkResult, Evaluation, ModelT, Review, Suite, SynthFn, Voice
 
@@ -93,33 +101,20 @@ def run_benchmark(
         if evaluation.cluster
         else fg.project("tts-benchmark", store=str(output / "store"))
     )
-    scores = {}
-    for group in evaluation.groups:
-        group_config = measurement_config(group, config)
-        score_key = hashlib.sha256(json.dumps(group_config, sort_keys=True).encode()).hexdigest()[:10]
-        scores[group] = fg.op(
-            BatchScore,
-            batch=fg.Batch(max_items=16, max_wait_ms=100),
-            name="score_" + group + "_" + score_key,
-            init=dict(measurement=MEASUREMENTS[group], config=group_config),
-        )
     full_scoring = {"acoustic", "asr", "voice", "utmos", "events", "artifacts"} <= set(evaluation.groups)
     referenced = full_scoring and any(v["references"] for v in speaker_rows)
-    reference_targets = _reference_graph(p, speaker_rows, scores, evaluation)[2] if referenced else []
-    rows, targets = _sample_graph(
-        p, tasks, model, fn_synth, scores, full_scoring, referenced, pronunciation_config(config)
-    )
-    targets = [*reference_targets, *targets]
+    nodes = _nodes(config, evaluation.groups, full_scoring)
+    targets = _reference_graph(p, speaker_rows, nodes, evaluation) if referenced else []
+    rows = _sample_graph(p, tasks, model, fn_synth, nodes)
+    targets.append(rows)
+    if referenced:
+        targets.extend(_decision_graph(p))
     if evaluation.cluster:
         separate_generation = evaluation.generation_env is not None
         gpu_share = (0.5 if separate_generation else 1.0) if evaluation.device == "cuda" else 0
         p.worker(
             "metrics" if separate_generation else "models",
-            ops=[
-                *scores.values(),
-                *([] if separate_generation else ["synthesize"]),
-                *(["acoustic_pronunciation"] if full_scoring else []),
-            ],
+            ops=[*nodes.models, *([] if separate_generation else ["synthesize"])],
             env=evaluation.worker_env,
             gpu=gpu_share,
             cpu=evaluation.threads,
@@ -134,26 +129,37 @@ def run_benchmark(
                 cpu=evaluation.threads,
                 memory="12GB",
             )
-        analysis_ops = (["generated_features"] if full_scoring else []) + (
-            [
-                "reference_audio",
-                "reference_features",
-                "calibrate_reference",
-                "calibrate_pronunciation",
-                "repeat_identity",
-                "criteria",
-                "aggregate_voice",
-            ]
-            if referenced
-            else []
-        )
+        analysis_ops = [
+            *nodes.logic,
+            *(
+                [
+                    "reference_audio",
+                    "calibrate_reference",
+                    "calibrate_pronunciation",
+                    "repeat_identity",
+                    "criteria",
+                    "aggregate_voice",
+                ]
+                if referenced
+                else []
+            ),
+        ]
         if analysis_ops:
-            p.worker("analysis", ops=analysis_ops, env=evaluation.worker_env, cpu=2, memory="4GB")
+            p.worker(
+                "analysis", ops=analysis_ops, env=evaluation.worker_env, cpu=evaluation.threads, memory="8GB"
+            )
     job = p.run(*targets).wait()
     if job.status != "succeeded":
-        raise RuntimeError(f"Fieldgraph job {job.id}: {job.status}: {job._error}")
+        errors = p.sql("SELECT op,message FROM fg.errors WHERE job = ? LIMIT 3", [job.id]).to_pylist()
+        raise RuntimeError(f"Fieldgraph job {job.id}: {job.status}: {job._error}: {errors}")
     calibrations, reference_metrics = _reference_results(p, evaluation) if referenced else ({}, {})
-    stored = p.sql("SELECT * FROM samples ORDER BY _pos").to_pylist()
+    columns = [
+        *(k for k in tasks[0] if k != "id"),
+        "generated",
+        *evaluation.groups,
+        *(["pronunciation"] if full_scoring else []),
+    ]
+    stored = p.sql(f"SELECT _id,{','.join(columns)} FROM samples ORDER BY _pos").to_pylist()
     missing = [
         row["_id"]
         for row in stored
@@ -416,7 +422,84 @@ def _tasks(speaker_rows, corpus, name, revision, repeats, seed):
     return tasks
 
 
-def _sample_graph(p, tasks, model, fn_synth, scores, full_scoring, calibrated, pronunciation_settings):
+# What each node reads; a node not named here reads the generated audio alone.
+INPUTS = {
+    "phonemes": lambda t: (t.text, t.language, t.spoken_references),
+    "speaker_embeddings": lambda t: (t.generated, t.reference_audio),
+    "utmos": lambda t: (t.generated, t.seed),
+    "acoustic": lambda t: (t.signal, t.phonemes),
+    "asr": lambda t: (t.language, t.spoken_references, t.generated, t.transcript, t.signal, t.phonemes),
+    "voice": lambda t: (t.speaker_embeddings,),
+    "pesq": lambda t: (t.text, t.case_id, t.paired_audio, t.generated),
+    "events": lambda t: (t.event_scores,),
+    "artifacts": lambda t: (t.generated, t.nisqa),
+    "features": lambda t: (t.text, t.generated, t.acoustic, t.asr),
+    "pronunciation": lambda t: (t.text, t.generated, t.asr, t.phoneme_posteriors, t.phonemes),
+}
+
+
+@dataclass
+class Nodes:
+    """The benchmark's ops, applied to the samples and to the reference recordings.
+    `models` run a model or an external tool and return its output; `logic` computes the
+    metrics from those outputs."""
+
+    measure: Callable
+    models: list
+    logic: list
+
+
+def _nodes(config, groups, full):
+    import fieldgraph as fg
+
+    def model(name, **options):
+        settings = model_config(name, config)
+        return fg.op(MODELS[name], name=model_name(name, settings), init=dict(config=settings), **options)
+
+    def logic(fn, name, items=32):
+        return fg.op(fn, name=name, batch=fg.Batch(max_items=items))
+
+    uses = {
+        "phonemes": full or {"acoustic", "asr"} & set(groups),
+        "signal": full or {"acoustic", "asr"} & set(groups),
+        "transcript": "asr" in groups,
+        "speaker_embeddings": "voice" in groups,
+        "utmos": "utmos" in groups,
+        "event_scores": "events" in groups,
+        "nisqa": "artifacts" in groups,
+        "phoneme_posteriors": full,
+    }
+    batches = {
+        "phonemes": fg.Batch(max_items=64),
+        "signal": fg.Batch(max_items=16),
+        "phoneme_posteriors": fg.Batch(max_items=8),
+    }
+    models = {
+        name: model(name, batch=batches.get(name, fg.Batch(max_items=16, max_wait_ms=100)))
+        for name, used in uses.items()
+        if used
+    }
+    metrics = {
+        "acoustic": logic(acoustic_metrics, "acoustic_metrics"),
+        "asr": logic(transcript_metrics, "transcript_metrics"),
+        "voice": logic(voice_similarity, "voice_similarity"),
+        "pesq": logic(pesq_score, "pesq"),
+        "events": logic(vocalizations, "vocalizations"),
+        "artifacts": logic(artifacts, "artifacts"),
+    }
+    metrics = {name: op for name, op in metrics.items() if name in groups}
+    if full:
+        metrics["features"] = logic(BatchFeatures, "features")
+        metrics["pronunciation"] = logic(score_pronunciation, "pronunciation", 8)
+
+    def measure(t):
+        for name, op in {**models, **metrics}.items():
+            t[name] = op(*INPUTS.get(name, lambda t: (t.generated,))(t))
+
+    return Nodes(measure, list(models.values()), list(metrics.values()))
+
+
+def _sample_graph(p, tasks, model, fn_synth, nodes):
     import fieldgraph as fg
 
     rows = p.table("samples", tasks)
@@ -446,25 +529,13 @@ def _sample_graph(p, tasks, model, fn_synth, scores, full_scoring, calibrated, p
         rows.parameters,
         rows.paired_audio,
     )
-    for group, score in scores.items():
-        rows[group] = score(*_score_inputs(rows))
-    if full_scoring:
-        rows["features"] = fg.op(BatchFeatures, name="generated_features", batch=fg.Batch(max_items=32))(
-            rows.text, rows.generated, rows.acoustic, rows.asr
-        )
-    targets = [rows, rows.generated, *(rows[group] for group in scores)]
-    if full_scoring:
-        targets.append(rows.features)
-        targets.append(pronunciation_graph(rows, pronunciation_settings))
-    if full_scoring and calibrated:
-        targets.extend(_decision_graph(p))
-    return rows, targets
+    nodes.measure(rows)
+    return rows
 
 
 def _decision_graph(p):
     import fieldgraph as fg
 
-    targets = []
     pronunciation_controls = p.view(
         "pronunciation_calibration",
         "SELECT language AS _id,language,array_agg(pronunciation ORDER BY id) AS scores FROM references GROUP BY language",
@@ -472,7 +543,6 @@ def _decision_graph(p):
     pronunciation_controls["thresholds"] = fg.op(calibrate_pronunciation, name="calibrate_pronunciation")(
         pronunciation_controls.scores
     )
-    targets.extend([pronunciation_controls, pronunciation_controls.thresholds])
     repeats_table = p.view(
         "repeats",
         "SELECT concat(speaker, ':', case_id) AS _id, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings, array_agg(asr.phonemes_per_second ORDER BY _id) AS rates, array_agg(features.intonation_profile ORDER BY _id) AS profiles, array_agg(features.word_durations ORDER BY _id) AS durations FROM samples GROUP BY speaker,case_id",
@@ -530,20 +600,10 @@ def _decision_graph(p):
         aggregates.similarity,
         aggregates.rate,
     )
-    targets.extend(
-        [
-            repeats_table,
-            repeats_table.consistency,
-            decisions,
-            decisions.criteria,
-            aggregates,
-            aggregates.summary,
-        ]
-    )
-    return targets
+    return [pronunciation_controls, repeats_table, decisions, aggregates]
 
 
-def _reference_graph(p, speaker_rows, scores, evaluation):
+def _reference_graph(p, speaker_rows, nodes, evaluation):
     import fieldgraph as fg
 
     reference_tasks = []
@@ -568,12 +628,7 @@ def _reference_graph(p, speaker_rows, scores, evaluation):
             )
     refs = p.table("references", reference_tasks)
     refs["generated"] = fg.op(reference_audio, name="reference_audio")(refs.audio, refs.sha256)
-    for group, score in scores.items():
-        refs[group] = score(*_score_inputs(refs))
-    refs["features"] = fg.op(BatchFeatures, name="reference_features", batch=fg.Batch(max_items=32))(
-        refs.text, refs.generated, refs.acoustic, refs.asr
-    )
-    pronunciation_graph(refs, pronunciation_config(asdict(evaluation)))
+    nodes.measure(refs)
     groups = ",".join(
         f"array_agg({column} ORDER BY primary_reference DESC,id) AS "
         + ("identity" if column == "voice" else column)
@@ -594,27 +649,4 @@ def _reference_graph(p, speaker_rows, scores, evaluation):
         controls.events,
         controls.artifacts,
     )
-    targets = [
-        refs,
-        refs.generated,
-        *(refs[g] for g in scores),
-        refs.features,
-        refs.pronunciation,
-        controls,
-        controls.thresholds,
-    ]
-    return refs, controls, targets
-
-
-def _score_inputs(rows):
-    return (
-        rows.text,
-        rows.language,
-        rows.seed,
-        rows.case_id,
-        rows.reference_audio,
-        rows.reference_sha256,
-        rows.spoken_references,
-        rows.paired_audio,
-        rows.generated,
-    )
+    return [refs, controls]

@@ -8,7 +8,8 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .metrics import load_audio, normalize
+from .audio import load_audio
+from .metrics import normalize
 from .pronunciation import PronunciationCalibration, PronunciationScore
 from .prosody import MarkedEnding, aligned_prosody, local_tempo_ratio
 from .types import GeneratedAudio, ScoreRow

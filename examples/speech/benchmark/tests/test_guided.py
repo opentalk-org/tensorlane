@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from unittest.mock import patch
@@ -9,10 +10,26 @@ import numpy as np
 import soundfile as sf
 
 from examples.speech.benchmark import Audio, load_voices, render_benchmark, run_benchmark
+from examples.speech.benchmark.alignment import tokens
 from examples.speech.benchmark.cases import cases
 from examples.speech.benchmark.criteria import HARD_GATES, LABELS, Features, calibrate, decide, rank_voices
-from examples.speech.benchmark.metrics import MEASUREMENTS
+from examples.speech.benchmark.models import MODELS
 from examples.speech.benchmark.render import _comparison_rows
+from examples.speech.benchmark.run import INPUTS
+from examples.speech.benchmark.types import (
+    AudioEvent,
+    EventScores,
+    Interval,
+    NisqaScores,
+    PhonemePosteriors,
+    Phonemes,
+    ScoreRow,
+    SignalTrack,
+    SpeakerEmbeddings,
+    Token,
+    Transcript,
+    WordPhones,
+)
 
 
 def stricter_calibration(voice, refs):
@@ -21,6 +38,10 @@ def stricter_calibration(voice, refs):
         if limit.name == "bad_quality":
             limit.lower = 4.5
     return result
+
+
+def heard_nothing(words, reference, language):
+    return []
 
 
 @dataclass(frozen=True)
@@ -49,42 +70,6 @@ def fixture_failure(model, request):
     raise ValueError("Model failed to generate")
 
 
-class FixtureAcoustic:
-    def __init__(self, config):
-        pass
-
-    def __call__(self, item):
-        return dict(
-            status="ok",
-            metrics=dict(phonemes_per_second=12.0, f0_mean_hz=200.0, f0_std_hz=20.0, voiced_fraction=0.8),
-            details=dict(phoneme_count=48, f0_hop_s=0.01, f0_hz=[180.0, 200.0, 220.0, 200.0] * 100),
-        )
-
-
-class FixtureASR:
-    def __init__(self, config):
-        pass
-
-    def __call__(self, item):
-        text = item["request"]["text"]
-        return dict(
-            status="ok",
-            metrics=dict(
-                wer=0.0,
-                cer=0.0,
-                phonemes_per_second=12.0,
-                dot_duration_mean_s=0.3,
-                comma_duration_mean_s=0.15,
-            ),
-            details=dict(
-                hypothesis=text,
-                normalized_hypothesis=text,
-                phoneme_count=48,
-                words=[dict(word=w, start=i * 0.1, end=i * 0.1 + 0.06) for i, w in enumerate(text.split())],
-            ),
-        )
-
-
 @dataclass(frozen=True)
 class FixtureBatchSynth:
     batch_log: str
@@ -103,46 +88,141 @@ class FixtureBatchSynth:
         ]
 
 
-class FixtureVoice:
+class FixturePhonemes:
     def __init__(self, config):
         pass
 
-    def __call__(self, item):
-        return dict(status="ok", metrics=dict(voice_similarity=0.9), details=dict(embedding=[1.0, 0.0]))
+    def __call__(self, text, language, spoken_references):
+        return [
+            Phonemes(
+                sentence=" | ".join("a b c" for _ in tokens(value)),
+                words=[WordPhones(word, ["a b c"]) for word in sorted(set(tokens(value)))],
+            )
+            for value in text
+        ]
 
 
-class FixtureUTMOS:
+class FixtureSignal:
     def __init__(self, config):
         pass
 
-    def __call__(self, item):
-        return dict(status="ok", metrics=dict(utmosv2=4.0), details={})
+    def __call__(self, generated):
+        return [
+            SignalTrack("ok", 0.01, [180.0, 200.0, 220.0, 200.0] * 100, [-20.0] * 400, [Interval(0.0, 4.0)])
+            if audio.status == "ok"
+            else SignalTrack("skipped")
+            for audio in generated
+        ]
+
+
+class FixtureTranscribe:
+    """Hears the expected text: the test passes it the text column too."""
+
+    def __init__(self, config):
+        pass
+
+    def __call__(self, generated, text):
+        return [
+            Transcript(
+                "ok",
+                value,
+                [
+                    Token(" " * bool(i) + word, i * 0.1, i * 0.1 + 0.06)
+                    for i, word in enumerate(value.split())
+                ],
+            )
+            if audio.status == "ok"
+            else Transcript("skipped")
+            for audio, value in zip(generated, text, strict=True)
+        ]
+
+
+class FixtureEmbed:
+    def __init__(self, config):
+        pass
+
+    def __call__(self, generated, reference_audio):
+        return [
+            SpeakerEmbeddings("ok", [1.0, 0.0], [], [0.9, 0.19**0.5], "fixture")
+            if audio.status == "ok"
+            else SpeakerEmbeddings("skipped")
+            for audio in generated
+        ]
+
+
+class FixtureMos:
+    def __init__(self, config):
+        pass
+
+    def __call__(self, generated, seed):
+        return [
+            ScoreRow(status="ok", utmosv2=4.0)
+            if audio.status == "ok"
+            else ScoreRow(status="skipped", reason="Generation failed")
+            for audio in generated
+        ]
 
 
 class FixtureEvents:
     def __init__(self, config):
         pass
 
-    def __call__(self, item):
-        return dict(
-            status="ok",
-            metrics={},
-            details=dict(audio_events=[dict(label="Laughter", start_s=0.0, end_s=0.2, score=0.01)]),
-        )
+    def __call__(self, generated):
+        return [
+            EventScores("ok", [AudioEvent("Laughter", 0.0, 0.2, 0.01)])
+            if audio.status == "ok"
+            else EventScores("skipped")
+            for audio in generated
+        ]
 
 
-class FixtureArtifacts:
+class FixtureNisqa:
     def __init__(self, config):
         pass
 
-    def __call__(self, item):
-        return dict(
-            status="ok",
-            metrics={},
-            details=dict(
-                nisqa_noisiness=4.0, nisqa_discontinuity=4.0, nisqa_coloration=4.0, click_prominence=0.0
+    def __call__(self, generated):
+        return [
+            NisqaScores("ok", 4.0, 4.0, 4.0, 4.0, 4.0) if audio.status == "ok" else NisqaScores("skipped")
+            for audio in generated
+        ]
+
+
+class FixturePosteriors:
+    def __init__(self, config):
+        pass
+
+    def __call__(self, generated):
+        output = []
+        for audio in generated:
+            if audio.status != "ok":
+                output.append(PhonemePosteriors("skipped"))
+                continue
+            path = Path(tempfile.mkdtemp()) / "posteriors.npy"
+            np.save(path, np.full((10, 4), np.log(0.25), dtype=np.float16))
+            output.append(PhonemePosteriors("ok", path, 0, ["<pad>", "a", "b", "c"], "fixture", "0"))
+        return output
+
+
+def fixture_models():
+    """Every model replaced by a fixture; the metrics computed from them are the real ones."""
+    stack = ExitStack()
+    stack.enter_context(
+        patch.dict(
+            MODELS,
+            dict(
+                phonemes=FixturePhonemes,
+                signal=FixtureSignal,
+                transcript=FixtureTranscribe,
+                speaker_embeddings=FixtureEmbed,
+                utmos=FixtureMos,
+                event_scores=FixtureEvents,
+                nisqa=FixtureNisqa,
+                phoneme_posteriors=FixturePosteriors,
             ),
         )
+    )
+    stack.enter_context(patch.dict(INPUTS, dict(transcript=lambda t: (t.generated, t.text))))
+    return stack
 
 
 def fixture_voices(directory):
@@ -168,23 +248,23 @@ def fixture_voices(directory):
 
 
 class GuidedTests(unittest.TestCase):
+    def model_rows_cached(self, p):
+        """Cached rows of each model's last call over the samples: a changed rule reruns no model."""
+        calls = p.sql("SELECT op,rows_cached FROM fg.calls ORDER BY _pos").to_pylist()
+        return {
+            name: call["rows_cached"]
+            for call in calls
+            for name in [call["op"].rsplit("_", 1)[0]]
+            if name in MODELS
+        }
+
     def test_native_synthesis_batches_keep_rows_failures_and_cache_separate(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             synth = FixtureBatchSynth(str(root / "batches.txt"))
             model = FixtureModel(str(root / "calls.jsonl"))
             voices = fixture_voices(root)
-            with patch.dict(
-                MEASUREMENTS,
-                dict(
-                    acoustic=FixtureAcoustic,
-                    asr=FixtureASR,
-                    voice=FixtureVoice,
-                    utmos=FixtureUTMOS,
-                    events=FixtureEvents,
-                    artifacts=FixtureArtifacts,
-                ),
-            ):
+            with fixture_models():
                 result = run_benchmark(
                     model, synth, voices=voices, categories=["three_words"], output_dir=root / "run"
                 )
@@ -202,17 +282,7 @@ class GuidedTests(unittest.TestCase):
             root = Path(temp)
             voices = fixture_voices(root)
             model = FixtureModel(str(root / "calls.jsonl"))
-            with patch.dict(
-                MEASUREMENTS,
-                dict(
-                    acoustic=FixtureAcoustic,
-                    asr=FixtureASR,
-                    voice=FixtureVoice,
-                    utmos=FixtureUTMOS,
-                    events=FixtureEvents,
-                    artifacts=FixtureArtifacts,
-                ),
-            ):
+            with fixture_models():
                 failed = run_benchmark(
                     model,
                     fixture_failure,
@@ -269,15 +339,7 @@ class GuidedTests(unittest.TestCase):
             root = Path(temp)
             voices = fixture_voices(root)
             model = FixtureModel(str(root / "calls.jsonl"))
-            measurements = dict(
-                acoustic=FixtureAcoustic,
-                asr=FixtureASR,
-                voice=FixtureVoice,
-                utmos=FixtureUTMOS,
-                events=FixtureEvents,
-                artifacts=FixtureArtifacts,
-            )
-            with patch.dict(MEASUREMENTS, measurements):
+            with fixture_models():
                 result = run_benchmark(
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
@@ -333,10 +395,17 @@ class GuidedTests(unittest.TestCase):
                     )
                 self.assertEqual(len((root / "calls.jsonl").read_text().splitlines()), 4)
                 self.assertTrue(all(r["criteria"]["bad_quality"]["failed"] for r in changed["samples"]))
-                calls = p.sql(
-                    "SELECT op,rows_cached FROM fg.calls WHERE op LIKE 'score_asr_%' ORDER BY _pos"
-                ).to_pylist()
-                self.assertEqual(calls[-1]["rows_cached"], 4)
+                self.assertEqual(self.model_rows_cached(p), dict.fromkeys(MODELS, 4))
+                with patch("examples.speech.benchmark.metrics.normalize_words", heard_nothing):
+                    deaf = run_benchmark(
+                        model,
+                        fixture_synth,
+                        voices=voices,
+                        categories=["two_sentences"],
+                        output_dir=root / "run",
+                    )
+                self.assertTrue(all(r["metrics"]["wer"] == 1.0 for r in deaf["samples"]))
+                self.assertEqual(self.model_rows_cached(p), dict.fromkeys(MODELS, 4))
                 sf.write(
                     voices[0].references[0].audio,
                     0.1 * np.sin(2 * np.pi * 310 * np.arange(3200) / 16000),

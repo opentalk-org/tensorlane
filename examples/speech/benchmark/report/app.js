@@ -555,7 +555,7 @@ function renderAlignedWords(id, take, audioId) {
       return { ...item, index: match };
     }),
   );
-  const marks = take.asr_marks || [];
+  const marks = new Map((take.asr_marks || []).map((m) => [m.word, m]));
   const missingMark = (missing) => {
     const mark = document.createElement("span");
     mark.className = "missing-words";
@@ -571,7 +571,7 @@ function renderAlignedWords(id, take, audioId) {
       element.append(document.createTextNode(item.token));
       continue;
     }
-    const mark = marks[item.heard],
+    const mark = marks.get(item.heard),
       replaced = mark?.expected;
     if (mark?.missing.length) element.append(missingMark(mark.missing));
     const span = document.createElement("span");
@@ -602,8 +602,8 @@ function renderAlignedWords(id, take, audioId) {
     }
     element.append(span);
   }
-  if (visible === pages.at(-1) && marks[heard]?.missing.length)
-    element.append(missingMark(marks[heard].missing));
+  if (visible === pages.at(-1) && marks.get(heard)?.missing.length)
+    element.append(missingMark(marks.get(heard).missing));
 }
 window.updateTranscriptPlayback = (audioId, time, playing) => {
   const pages = alignedPages.get(audioId);

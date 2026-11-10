@@ -48,17 +48,34 @@ Each voice needs at least two distinct recordings with transcripts. Relative pat
 
 Requests use literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, and conditioning fields). Operators receive those columns directly; no request JSON column is stored or parsed.
 
+Two kinds of nodes run on the samples and on the reference recordings:
+
+- **Model nodes** (`models.py`) run one model or external tool and store its raw output. They compare and threshold nothing.
+
+  | Column | Model or tool | Stored output |
+  | --- | --- | --- |
+  | `phonemes` | eSpeak | the sentence's phones and each word's phones per accent |
+  | `signal` | pYIN, RMS, silence split | pitch and energy per 10 ms, non-silent intervals |
+  | `transcript` | Parakeet TDT | text and tokens with timestamps |
+  | `speaker_embeddings` | WeSpeaker | embeddings of the clip, of its 3 s windows and of the reference |
+  | `utmos` | UTMOSv2 | the predicted MOS |
+  | `event_scores` | AST AudioSet | each vocal label's score per 4 s window |
+  | `nisqa` | NISQA | the five quality dimensions |
+  | `phoneme_posteriors` | wav2vec2 CTC | log-probabilities per frame, as a blob |
+
+- **Logic nodes** (`metrics.py`, `pronunciation.py`, `criteria.py`) compute every metric and decision from those outputs: `acoustic`, `asr` (normalization, WER, CER, word marks, pauses, speaking rate), `voice`, `events`, `artifacts`, `pesq`, `features`, `pronunciation`, and the calibration and criteria below.
+
+A changed rule recomputes its logic node and what reads it. No model runs again: the per-cell cache returns every stored output.
+
 - `references.generated` imports reference audio as typed blobs.
-- `references.acoustic`, `asr`, `voice`, `utmos`, `pesq` score reference recordings separately.
 - `references.features` derives local tempo, aligned text errors, marked-ending pitch range, and spectral balance.
 - `voice_calibration` groups reference measurements by voice; `thresholds` stores typed reference baselines and criterion ranges.
 - `samples.generated` calls the caller's synthesis function once per uncached request.
-- `samples.acoustic`, `asr`, `voice`, `utmos`, `pesq`, `features` are independent cached columns.
 - `repeats.consistency` measures minimum identity similarity across references and seeds for the same voice and text.
 - `decisions.criteria` joins sample measurements, reference thresholds, and repeat similarity. Each criterion stores its value, allowed range, failure decision, applicability, and provenance.
 - `voice_results.summary` aggregates criteria and core metrics per voice through a separate cached operation.
 
-Changing a threshold does not rerun synthesis or measurement. Changing the speaker encoder does not invalidate ASR or UTMOS. Scores and decisions are native Fieldgraph structs; exported JSON and HTML read those rows.
+Changing the speaker encoder does not invalidate the transcript or UTMOS. Scores and decisions are native Fieldgraph structs; exported JSON and HTML read those rows.
 
 ```python
 import fieldgraph as fg
@@ -90,7 +107,7 @@ The PL/EN corpus contains independent call-center texts and paired translations.
 
 ## Measurements and workers
 
-`Evaluation` selects the scoring device and worker. Local CPU is the default. `Evaluation(device="cuda")` requires local CUDA; a Fieldgraph cluster uses native workers with `worker_env` pointing to a locked uv environment. The benchmark never rents GPUs. Metric operations use separate `Acoustic`, `ASR`, `VoiceSimilarity`, `UTMOS`, and `PESQ` classes. PESQ is unavailable without a matching codec/aligned reference.
+`Evaluation` selects the scoring device and worker. Local CPU is the default. `Evaluation(device="cuda")` requires local CUDA; a Fieldgraph cluster uses native workers with `worker_env` pointing to a locked uv environment. The benchmark never rents GPUs. On a cluster the model nodes run on the GPU worker and the logic nodes on a CPU `analysis` worker. PESQ is unavailable without a matching codec/aligned reference.
 
 Runtime and connection errors propagate to Fieldgraph's retries and are never cached as generated audio. Validation errors, `GenerationLimitError`, and callback `TimeoutError` are recorded as generation failures.
 
@@ -98,7 +115,7 @@ For models using another runtime, set `generation_env` to its locked uv environm
 
 Voice similarity uses WeSpeaker ResNet34-LM pinned to `f0c48c298fd835726c27956a5d617bad7115627e`. UTMOS and ASR revisions are pinned in the environment and `Evaluation`. A requested CUDA worker fails if its GPU provider is unavailable.
 
-The callable API and graph wiring are in `run.py`, measurements in `metrics.py`, calibrated decisions in `criteria.py`, voice loading in `voices.py`, and guided HTML export in `render.py` and `report/`. Checkpoint implementations live in [models](../models/). Fieldgraph owns worker processes, transport, environments, and retries.
+The callable API and graph wiring are in `run.py`, model nodes in `models.py`, metrics in `metrics.py` and `pronunciation.py`, calibrated decisions in `criteria.py`, voice loading in `voices.py`, and guided HTML export in `render.py` and `report/`. Checkpoint implementations live in [models](../models/). Fieldgraph owns worker processes, transport, environments, and retries.
 
 ## Validation
 

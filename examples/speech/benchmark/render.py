@@ -7,7 +7,6 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from .alignment import transcript_marks
 from .criteria import HARD_GATES, LABELS, rank_voices
 from .pronunciation import pronunciation_findings
 from .types import BenchmarkResult
@@ -45,19 +44,6 @@ def _comparison_rows(result, label, languages=None):
             }
         )
     return rows
-
-
-def _transcript_marks(sample):
-    details = sample.get("measurements", {}).get("asr", {}).get("details", {})
-    if not details.get("hypothesis") or not details.get("reference"):
-        return None
-    marks = transcript_marks(
-        details["hypothesis"],
-        (details.get("accepted_references") or [details["reference"]])[0],
-        details["reference"],
-        sample["language"],
-    )
-    return marks if any(m["expected"] is not None or m["missing"] for m in marks) else None
 
 
 def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = None) -> Path:
@@ -119,10 +105,6 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
         reference = source_references.get(
             (sample.get("speaker"), sample.get("reference_id", "reference")), (None, None)
         )
-        if not reference[0]:
-            path = sample.get("measurements", {}).get("voice", {}).get("details", {}).get("reference_audio")
-            url = audio_url(path)
-            reference = (url, reference_metrics.get(Path(url).stem) if url else None)
         samples.append(
             {
                 **{k: v for k, v in sample.items() if k != "measurements"},
@@ -140,7 +122,10 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
                 .get("asr", {})
                 .get("details", {})
                 .get("words", []),
-                "asr_marks": _transcript_marks(sample),
+                "asr_marks": sample.get("measurements", {})
+                .get("asr", {})
+                .get("details", {})
+                .get("word_marks"),
                 "pronunciation": {
                     "findings": findings,
                     "scored": scored,

@@ -3,8 +3,7 @@ import unittest
 from pathlib import Path
 
 import fieldgraph as fg
-from examples.speech.benchmark.pipeline import BatchScore
-from examples.speech.benchmark.types import GeneratedAudio
+from examples.speech.benchmark.types import GeneratedAudio, Transcript
 
 
 class InterruptedSynthesis:
@@ -20,22 +19,18 @@ class InterruptedSynthesis:
         return synthesize(model, request)
 
 
-class InterruptedScore:
+class InterruptedModel:
     calls = 0
-    mode = "raised"
+    permanent = False
 
-    def __init__(self, *args):
+    def __init__(self, config):
         pass
 
-    def batch(self, items):
-        InterruptedScore.calls += 1
-        if InterruptedScore.mode == "permanent":
+    def __call__(self, generated: list[GeneratedAudio]) -> list[Transcript]:
+        InterruptedModel.calls += 1
+        if InterruptedModel.permanent or InterruptedModel.calls == 1:
             raise BrokenPipeError("worker disconnected")
-        if InterruptedScore.calls == 1:
-            if InterruptedScore.mode == "reported":
-                return [dict(error="worker disconnected") for _ in items]
-            raise BrokenPipeError("worker disconnected")
-        return [dict(status="ok", metrics=dict(wer=0.0), details={}) for _ in items]
+        return [Transcript("ok", "Hello", []) for _ in generated]
 
 
 class RetryTests(unittest.TestCase):
@@ -57,8 +52,8 @@ class RetryTests(unittest.TestCase):
             self.assertEqual([sample["status"] for sample in result["samples"]], ["ok", "ok"])
             self.assertEqual(InterruptedSynthesis.calls, {42: 2, 43: 2})
 
-    def exercise(self, mode):
-        InterruptedScore.calls, InterruptedScore.mode = 0, mode
+    def exercise(self, permanent):
+        InterruptedModel.calls, InterruptedModel.permanent = 0, permanent
         with tempfile.TemporaryDirectory() as directory:
             audio = Path(directory) / "clip.wav"
             audio.write_bytes(b"fixture")
@@ -68,14 +63,6 @@ class RetryTests(unittest.TestCase):
                 [
                     dict(
                         id="a",
-                        text="Hello",
-                        language="en",
-                        seed=42,
-                        case_id="hello",
-                        reference_audio=None,
-                        reference_sha256=None,
-                        spoken_references=["Hello"],
-                        paired_audio=None,
                         generated=GeneratedAudio(
                             audio=audio,
                             status="ok",
@@ -88,42 +75,26 @@ class RetryTests(unittest.TestCase):
                     )
                 ],
             )
-            rows["score"] = fg.op(
-                BatchScore,
-                name="retry-score",
-                init=dict(measurement=InterruptedScore, config={}),
-                batch=fg.Batch(max_items=16),
-            )(
-                rows.text,
-                rows.language,
-                rows.seed,
-                rows.case_id,
-                rows.reference_audio,
-                rows.reference_sha256,
-                rows.spoken_references,
-                rows.paired_audio,
-                rows.generated,
-            )
-            p.run(rows, rows.score).wait()
-            first_calls = InterruptedScore.calls
-            score = p.sql("SELECT score FROM clips").to_pylist()[0]["score"]
-            if mode == "permanent":
-                self.assertIsNone(score)
+            rows["transcript"] = fg.op(
+                InterruptedModel, name="retry-model", init=dict(config={}), batch=fg.Batch(max_items=16)
+            )(rows.generated)
+            p.run(rows).wait()
+            first_calls = InterruptedModel.calls
+            transcript = p.sql("SELECT transcript FROM clips").to_pylist()[0]["transcript"]
+            if permanent:
+                self.assertIsNone(transcript)
                 self.assertGreaterEqual(first_calls, 3)
             else:
-                self.assertEqual(score["status"], "ok")
+                self.assertEqual(transcript["status"], "ok")
                 self.assertEqual(first_calls, 2)
-            p.run(rows, rows.score).wait()
-            if mode == "permanent":
-                self.assertGreater(InterruptedScore.calls, first_calls)
+            p.run(rows).wait()
+            if permanent:
+                self.assertGreater(InterruptedModel.calls, first_calls)
             else:
-                self.assertEqual(InterruptedScore.calls, first_calls)
+                self.assertEqual(InterruptedModel.calls, first_calls)
 
-    def test_connection_failure_retries_and_then_caches_success(self):
-        self.exercise("raised")
-
-    def test_reported_failure_retries_instead_of_becoming_score_data(self):
-        self.exercise("reported")
+    def test_model_failure_retries_and_then_caches_success(self):
+        self.exercise(False)
 
     def test_exhausted_retries_are_not_cached(self):
-        self.exercise("permanent")
+        self.exercise(True)

@@ -127,41 +127,41 @@ def normalize_words(words, reference, language):
             chosen = min(matches, key=lambda item: item[:2])[2] if matches else variants[0]
         else:
             chosen = tokens(raw)
-        output.extend(dict(word=v, start=w["start"], end=end) for v in chosen)
+        output.extend(dict(word=v, start=w["start"], end=end, source=i, span=consume) for v in chosen)
         i += consume
     return output
 
 
-def transcript_marks(hypothesis, normalization_reference, reference, language):
-    """Word errors per whitespace token of `hypothesis`, as the scorer counts them.
-
-    Returns one entry per token plus a last one for the end of the transcript, each
-    `dict(expected=..., missing=[...])`: `expected` is None for a correct token, the
-    expected words it replaces, or "" for a token that is not in the reference;
-    `missing` lists the reference words absent before the token.
-    """
-    raw = [
-        dict(word=m.group().strip('.,!?;:…“”"'), start=i, end=i + 1)
-        for i, m in enumerate(re.finditer(r"\S+", hypothesis))
-    ]
-    heard = normalize_words(raw, normalization_reference, language)
-    expected = tokens(reference)
-    matched = match_words(expected, [w["word"] for w in heard])
-    marks = [dict(expected=None, missing=[]) for _ in range(len(raw) + 1)]
-    anchors = sorted(matched.items()) + [(len(expected), len(heard))]
-    i = j = 0
-    for stop_i, stop_j in anchors:
-        absent, extra = expected[i:stop_i], heard[j:stop_j]
-        for n, word in enumerate(extra):
-            replaced = absent[n] if n < len(absent) else ""
-            for token in range(word["start"], word["end"]):
-                previous = marks[token]["expected"]
-                marks[token]["expected"] = " ".join(v for v in (previous, replaced) if v)
-        if len(absent) > len(extra):
-            token = heard[stop_j]["start"] if stop_j < len(heard) else len(raw)
-            marks[token]["missing"] += absent[len(extra) :]
+def word_errors(expected, heard):
+    """The errors of a minimum-edit alignment of two word lists, as
+    `(heard index, expected word, before)`: a heard word that replaces `expected` (None:
+    the reference lacks it), or, with no heard index, a reference word missing before the
+    heard word `before`."""
+    matched = match_words(expected, heard)
+    errors, i, j = [], 0, 0
+    for stop_i, stop_j in [*sorted(matched.items()), (len(expected), len(heard))]:
+        absent = expected[i:stop_i]
+        for n, index in enumerate(range(j, stop_j)):
+            errors.append((index, absent[n] if n < len(absent) else None, None))
+        errors.extend((None, word, stop_j) for word in absent[stop_j - j :])
         i, j = stop_i + 1, stop_j + 1
-    return marks
+    return errors
+
+
+def word_marks(errors, words, count):
+    """`word_errors` over normalized `words`, placed on the transcript's `count` words
+    (`types.WordMark` fields)."""
+    marks = {}
+    for heard, expected, before in errors:
+        if heard is None:
+            at = words[before]["source"] if before < len(words) else count
+            marks.setdefault(at, dict(word=at, expected=None, missing=[]))["missing"].append(expected)
+            continue
+        source = words[heard]
+        for at in range(source["source"], source["source"] + source["span"]):
+            mark = marks.setdefault(at, dict(word=at, expected=None, missing=[]))
+            mark["expected"] = " ".join(v for v in (mark["expected"], expected) if v)
+    return [marks[at] for at in sorted(marks)]
 
 
 def interval_union(intervals):
@@ -176,12 +176,7 @@ def interval_union(intervals):
     return merged
 
 
-def aligned_speech_duration(audio, rate, words):
-    import librosa
-    import numpy as np
-
-    if not len(audio) or np.max(np.abs(audio)) < 1e-5:
-        return 0.0
-    speech = librosa.effects.split(audio, top_db=35, frame_length=1024, hop_length=160) / rate
-    aligned = interval_union((max(0.0, w["start"]), min(len(audio) / rate, w["end"])) for w in words)
+def aligned_speech_duration(speech, duration, words):
+    """Seconds of the non-silent intervals `speech` that the words cover."""
+    aligned = interval_union((max(0.0, w["start"]), min(duration, w["end"])) for w in words)
     return float(sum(max(0.0, min(b, d) - max(a, c)) for a, b in aligned for c, d in speech))

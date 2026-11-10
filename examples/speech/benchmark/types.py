@@ -249,10 +249,124 @@ class GeneratedAudio:
 
 @dataclass
 class Word:
+    """A normalized transcript word. `source` is the index of the transcript's first
+    whitespace-separated word it comes from, `span` how many of them it covers."""
+
     word: str
     start: float
     end: float
     probability: float | None = None
+    source: int | None = None
+    span: int = 1
+
+
+@dataclass
+class WordMark:
+    """A word error at one whitespace-separated word of the transcript (or, with `word`
+    equal to their count, at its end). `expected` is None for a correct word, the
+    reference words it replaces, or "" for a word the reference lacks; `missing` holds
+    the reference words absent before it."""
+
+    word: int
+    expected: str | None
+    missing: list[str]
+
+
+@dataclass
+class Token:
+    token: str
+    start: float
+    end: float
+
+
+@dataclass
+class Transcript:
+    status: str
+    text: str | None = None
+    tokens: list[Token] | None = None
+
+
+@dataclass
+class Interval:
+    start_s: float
+    end_s: float
+
+
+@dataclass
+class SignalTrack:
+    """pYIN pitch (None: unvoiced) and RMS energy per hop, and the non-silent intervals."""
+
+    status: str
+    hop_s: float | None = None
+    f0_hz: list[float | None] | None = None
+    energy_db: list[float] | None = None
+    speech: list[Interval] | None = None
+
+
+@dataclass
+class WindowEmbedding:
+    start_s: float
+    embedding: list[float]
+
+
+@dataclass
+class SpeakerEmbeddings:
+    status: str
+    embedding: list[float] | None = None
+    windows: list[WindowEmbedding] | None = None
+    reference: list[float] | None = None
+    provider: str | None = None
+
+
+@dataclass
+class AudioEvent:
+    label: str
+    start_s: float
+    end_s: float
+    score: float
+
+
+@dataclass
+class EventScores:
+    status: str
+    events: list[AudioEvent] | None = None
+
+
+@dataclass
+class NisqaScores:
+    status: str
+    mos: float | None = None
+    noisiness: float | None = None
+    discontinuity: float | None = None
+    coloration: float | None = None
+    loudness: float | None = None
+    checkpoint_sha256: str | None = None
+
+
+@dataclass
+class PhonemePosteriors:
+    """CTC log-probabilities, frames x vocabulary, as a float16 .npy file."""
+
+    status: str
+    log_probs: Path | None = None
+    blank: int | None = None
+    vocabulary: list[str] | None = None
+    model: str | None = None
+    revision: str | None = None
+
+
+@dataclass
+class WordPhones:
+    """A word's phones per accent, space-separated; the first accent is the primary one."""
+
+    word: str
+    variants: list[str]
+
+
+@dataclass
+class Phonemes:
+    sentence: str
+    words: list[WordPhones]
 
 
 @dataclass
@@ -266,14 +380,6 @@ class Pause:
     kind: str
     after: str
     duration_s: float
-
-
-@dataclass
-class AudioEvent:
-    label: str
-    start_s: float
-    end_s: float
-    score: float
 
 
 @dataclass
@@ -332,8 +438,8 @@ class ScoreRow:
     char_errors: int | None = None
     reference_words: int | None = None
     reference_chars: int | None = None
-    reference_audio: str | None = None
     embedding: list[float] | None = None
     words: list[Word] | None = None
+    word_marks: list[WordMark] | None = None
     windows: list[Window] | None = None
     punctuation_events: list[Pause] | None = None

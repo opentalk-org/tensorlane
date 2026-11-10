@@ -1,16 +1,12 @@
-"""Acoustic phoneme screening, independent of Parakeet's spelling decisions."""
+"""Acoustic phoneme screening from stored CTC posteriors, independent of Parakeet's spelling decisions."""
 
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from functools import lru_cache
 
 import numpy as np
 
 from .alignment import tokens
-from .types import GeneratedAudio, ScoreRow
-
-MODEL = "facebook/wav2vec2-xlsr-53-espeak-cv-ft"
-REVISION = "2c733782da5604684829819a5eb744c193fe9398"
+from .types import GeneratedAudio, PhonemePosteriors, Phonemes, ScoreRow
 
 
 @dataclass
@@ -31,8 +27,8 @@ class PronunciationWord:
 class PronunciationScore:
     status: str
     words: list[PronunciationWord] = field(default_factory=list)
-    model: str = MODEL
-    revision: str = REVISION
+    model: str | None = None
+    revision: str | None = None
 
 
 @dataclass
@@ -132,165 +128,102 @@ def pronunciation_findings(score, calibration):
     return findings, scored, unresolved
 
 
-class PronunciationModel:
-    def __init__(self, config):
-        import torch
-        from phonemizer.backend import EspeakBackend
-        from phonemizer.backend.espeak.wrapper import EspeakWrapper
-        from transformers import AutoModelForCTC, AutoProcessor
-
-        self.torch, self.device = torch, config.get("device", "cpu")
-        torch.set_num_threads(config.get("threads", 4))
-        if config.get("espeak_library"):
-            EspeakWrapper.set_library(config["espeak_library"])
-        self.backends = {lang: EspeakBackend(lang, with_stress=False) for lang in ("en-us", "en-gb", "pl")}
-        self.processor = AutoProcessor.from_pretrained(MODEL, revision=REVISION)
-        self.model = AutoModelForCTC.from_pretrained(MODEL, revision=REVISION).to(self.device).eval()
-        self.blank = self.model.config.pad_token_id
-        self.vocab = self.processor.tokenizer.get_vocab()
-        self.inverse = {v: k for k, v in self.vocab.items()}
-        self.variants = lru_cache(maxsize=16384)(self._variants)
-
-    def _variants(self, word, language):
-        from phonemizer.separator import Separator
-
-        variants = []
-        for lang in ("en-us", "en-gb") if language == "en" else ("pl",):
-            phones = (
-                self.backends[lang]
-                .phonemize([word], separator=Separator(phone=" ", word="|"), strip=True)[0]
-                .replace("|", " ")
-                .split()
-            )
-            if phones and all(p in self.vocab for p in phones):
-                ids = tuple(self.vocab[p] for p in phones)
-                if ids not in variants:
-                    variants.append(ids)
-        return variants
-
-    def word_score(self, log_probs, variants):
-        values = log_probs.numpy()
-        candidates = []
-        for variant in variants:
-            if len(variant) >= 3:
-                margin = acoustic_margin(values, variant, self.blank)
-                if margin is not None:
-                    candidates.append((margin, variant))
-        if not candidates:
-            return None
-        (score, start, end), expected = max(candidates, key=lambda item: item[0][0])
-        log_probs = log_probs[start:end]
-        ids = log_probs.argmax(-1).tolist()
-        decoded, confidence = [], []
-        for i, token in enumerate(ids):
-            if token != self.blank and (i == 0 or token != ids[i - 1]):
-                decoded.append(token)
-                end = i + 1
-                while end < len(ids) and ids[end] == token:
-                    end += 1
-                confidence.append(float(log_probs[i:end, token].max().exp()))
-        if not decoded:
-            return None
-
-        return dict(
-            score=score,
-            expected=" ".join(self.inverse[i] for i in expected),
-            detected=" ".join(self.inverse[i] for i in decoded),
-            confidence=float(np.mean(confidence)),
-        )
-
-    def batch(self, items):
-        from .metrics import load_audio
-
-        torch = self.torch
-        audio = [load_audio(item["audio"], 16000)[0] for item in items]
-        inputs = self.processor(
-            audio, sampling_rate=16000, return_tensors="pt", padding=True, return_attention_mask=True
-        ).to(self.device)
-        with torch.inference_mode():
-            logits = self.model(**inputs).logits.float().log_softmax(-1).cpu()
-        results = []
-        for item, signal, frames in zip(items, audio, logits, strict=True):
-            expected, actual = tokens(item["text"]), item["words"]
-            pairs = word_pairs(expected, [w["word"] for w in actual])
-            spans = Counter((w["start"], w["end"]) for w in actual)
-            length = int(self.model._get_feat_extract_output_lengths(len(signal)))
-            frames, duration = frames[:length], len(signal) / 16000
-            words = []
-            for i, word in enumerate(expected):
-                result = PronunciationWord(i, word)
-                j = pairs.get(i)
-                if j is None:
-                    result.transcript_error, result.reason = True, "Missing word; no acoustic segment"
-                else:
-                    actual_word = actual[j]
-                    result.transcript_error = word != actual_word["word"]
-                    result.start, result.end = actual_word["start"], actual_word["end"]
-                    variants = self.variants(word, item["language"])
-                    start, end = (
-                        max(0, int((result.start - 0.16) / duration * length)),
-                        min(length, int((result.end + 0.16) / duration * length) + 1),
-                    )
-                    if spans[result.start, result.end] > 1:
-                        result.reason = "Shared normalized-number timestamp"
-                    elif not variants:
-                        result.reason = "Expected phoneme outside model vocabulary"
-                    elif end <= start:
-                        result.reason = "Missing acoustic segment"
-                    else:
-                        value = self.word_score(frames[start:end], variants)
-                        if value:
-                            for key, v in value.items():
-                                setattr(result, key, v)
-                        else:
-                            result.reason = "Insufficient phoneme evidence"
-                words.append(asdict(result))
-            results.append(dict(status="ok", words=words, model=MODEL, revision=REVISION))
-        return results
+def word_score(log_probs, variants, blank, vocabulary):
+    candidates = []
+    for variant in variants:
+        if len(variant) >= 3:
+            margin = acoustic_margin(log_probs, list(variant), blank)
+            if margin is not None:
+                candidates.append((margin, variant))
+    if not candidates:
+        return None
+    (score, start, end), expected = max(candidates, key=lambda item: item[0][0])
+    log_probs = log_probs[start:end]
+    ids = log_probs.argmax(-1).tolist()
+    decoded, confidence = [], []
+    for i, token in enumerate(ids):
+        if token != blank and (i == 0 or token != ids[i - 1]):
+            decoded.append(token)
+            end = i + 1
+            while end < len(ids) and ids[end] == token:
+                end += 1
+            confidence.append(float(np.exp(log_probs[i:end, token].max())))
+    if not decoded:
+        return None
+    return dict(
+        score=score,
+        expected=" ".join(vocabulary[i] for i in expected),
+        detected=" ".join(vocabulary[i] for i in decoded),
+        confidence=float(np.mean(confidence)),
+    )
 
 
-class BatchPronunciation:
-    def __init__(self, config: dict):
-        self.config, self.model = config, None
+def _row(value):
+    return value if isinstance(value, dict) else asdict(value)
 
-    def __call__(
-        self, text: list[str], language: list[str], generated: list[GeneratedAudio], asr: list[ScoreRow]
-    ) -> list[PronunciationScore]:
-        output = [PronunciationScore("not_applicable") for _ in text]
-        items, positions = [], []
-        for i, (t, lang, gen, transcript) in enumerate(zip(text, language, generated, asr, strict=True)):
-            gen = gen if isinstance(gen, dict) else asdict(gen)
-            transcript = transcript if isinstance(transcript, dict) else asdict(transcript)
-            if gen["status"] != "ok" or transcript["status"] != "ok":
-                continue
-            items.append(
-                dict(text=t, language=lang, audio=str(gen["audio"]), words=transcript.get("words") or [])
-            )
-            positions.append(i)
-        if items:
-            if self.model is None:
-                self.model = PronunciationModel(self.config)
-            values = self.model.batch(items)
-            if len(values) != len(items):
-                raise ValueError("Pronunciation batch returned the wrong number of rows")
-            for i, value in zip(positions, values, strict=True):
-                output[i] = PronunciationScore(
-                    value["status"], [PronunciationWord(**w) for w in value["words"]]
+
+def score_pronunciation(
+    text: list[str],
+    generated: list[GeneratedAudio],
+    asr: list[ScoreRow],
+    phoneme_posteriors: list[PhonemePosteriors],
+    phonemes: list[Phonemes],
+) -> list[PronunciationScore]:
+    output = []
+    for sentence, audio, transcript, posteriors, phones in zip(
+        text, generated, asr, phoneme_posteriors, phonemes, strict=True
+    ):
+        audio, transcript, posteriors = _row(audio), _row(transcript), _row(posteriors)
+        if transcript["status"] != "ok" or posteriors["status"] != "ok":
+            output.append(PronunciationScore("not_applicable"))
+            continue
+        frames = np.load(posteriors["log_probs"]).astype(np.float32)
+        index = {token: i for i, token in enumerate(posteriors["vocabulary"])}
+        variants = {}
+        for word in _row(phones)["words"]:
+            ids = []
+            for accent in word["variants"]:
+                phones_ = accent.split()
+                if (
+                    phones_
+                    and all(p in index for p in phones_)
+                    and tuple(index[p] for p in phones_) not in ids
+                ):
+                    ids.append(tuple(index[p] for p in phones_))
+            variants[word["word"]] = ids
+        expected, actual = tokens(sentence), transcript.get("words") or []
+        pairs = word_pairs(expected, [w["word"] for w in actual])
+        spans = Counter((w["start"], w["end"]) for w in actual)
+        length, duration = len(frames), audio["duration_s"]
+        words = []
+        for i, word in enumerate(expected):
+            result = PronunciationWord(i, word)
+            j = pairs.get(i)
+            if j is None:
+                result.transcript_error, result.reason = True, "Missing word; no acoustic segment"
+            else:
+                heard = actual[j]
+                result.transcript_error = word != heard["word"]
+                result.start, result.end = heard["start"], heard["end"]
+                start, end = (
+                    max(0, int((result.start - 0.16) / duration * length)),
+                    min(length, int((result.end + 0.16) / duration * length) + 1),
                 )
-        return output
-
-
-def pronunciation_config(config):
-    return {k: config[k] for k in ("device", "threads", "espeak_library") if k in config}
-
-
-def pronunciation_graph(table, config):
-    import fieldgraph as fg
-
-    table["pronunciation"] = fg.op(
-        BatchPronunciation,
-        name="acoustic_pronunciation",
-        batch=fg.Batch(max_items=8),
-        init=dict(config=config),
-    )(table.text, table.language, table.generated, table.asr)
-    return table.pronunciation
+                if spans[result.start, result.end] > 1:
+                    result.reason = "Shared normalized-number timestamp"
+                elif not variants[word]:
+                    result.reason = "Expected phoneme outside model vocabulary"
+                elif end <= start:
+                    result.reason = "Missing acoustic segment"
+                else:
+                    value = word_score(
+                        frames[start:end], variants[word], posteriors["blank"], posteriors["vocabulary"]
+                    )
+                    if value:
+                        for key, v in value.items():
+                            setattr(result, key, v)
+                    else:
+                        result.reason = "Insufficient phoneme evidence"
+            words.append(result)
+        output.append(PronunciationScore("ok", words, posteriors["model"], posteriors["revision"]))
+    return output
