@@ -1,7 +1,7 @@
 import unittest
 
-from examples.speech.benchmark.alignment import transcript_marks
-from examples.speech.benchmark.metrics import pause_metrics, timestamp_words
+from examples.speech.benchmark.alignment import normalize_words, transcript_marks
+from examples.speech.benchmark.metrics import error_rates, pause_metrics, timestamp_words
 
 
 class TranscriptMarkTests(unittest.TestCase):
@@ -27,6 +27,20 @@ class TranscriptMarkTests(unittest.TestCase):
             {3: ("two euros", []), 4: ("two euros", []), 6: (None, ["fifty"])},
         )
         self.assertEqual(self.marks("The fee", "The fee is two"), {2: (None, ["is", "two"])})
+
+    def test_marks_count_the_errors_the_scorer_counts(self):
+        reference = "Your order number is eight thousand four hundred sixty two. Pay 5 euros."
+        for hypothesis in [
+            "Your order number is 8462. Pay five euros.",
+            "Your order order is eight thousand four sixty-two.",
+            "Number eight thousand hundred sixty two pay pay 6 euros now",
+        ]:
+            tokens = [dict(token=" " + t, start=i, end=i + 1) for i, t in enumerate(hypothesis.split())]
+            words = normalize_words(timestamp_words(tokens), reference, "en")
+            _, counts = error_rates(reference, " ".join(w["word"] for w in words))
+            marks = transcript_marks(hypothesis, reference, reference, "en")
+            marked = any(m["expected"] is not None or m["missing"] for m in marks)
+            self.assertEqual(marked, counts["word_errors"] > 0, hypothesis)
 
 
 class TimestampTests(unittest.TestCase):
