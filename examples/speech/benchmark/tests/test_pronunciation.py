@@ -89,11 +89,11 @@ class IndependentDecisionTests(unittest.TestCase):
     def test_cer_alone_is_not_pronunciation(self):
         checks = self.decision(wer=0, cer=0.1)
         self.assertTrue(checks["skipped_words"].failed)
-        self.assertIsNone(checks["mispronunciation"].failed)
+        self.assertFalse(checks["mispronunciation"].failed)
 
     def test_one_missing_transcript_measure_does_not_hide_known_failure(self):
         self.assertTrue(self.decision(wer=0.2, cer=None)["skipped_words"].failed)
-        self.assertIsNone(self.decision(wer=0, cer=None)["skipped_words"].failed)
+        self.assertFalse(self.decision(wer=0, cer=None)["skipped_words"].failed)
 
 
 if __name__ == "__main__":

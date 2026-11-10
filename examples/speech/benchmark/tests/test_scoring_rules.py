@@ -7,7 +7,6 @@ from examples.speech.benchmark.criteria import (
     RepeatScore,
     calibrate,
     decide,
-    recalibrate_existing_criteria,
     repeat_similarity,
 )
 from examples.speech.benchmark.prosody import MarkedEnding, local_tempo_ratio
@@ -88,21 +87,21 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(self.decisions(wer=0.081)["skipped_words"].failed)
         self.assertFalse(self.decisions(wer=0.08)["skipped_words"].failed)
         self.assertTrue(self.decisions(cer=0.041)["skipped_words"].failed)
-        self.assertIsNone(self.decisions(cer=0.041)["mispronunciation"].failed)
+        self.assertFalse(self.decisions(cer=0.041)["mispronunciation"].failed)
         self.generated["duration_s"] = 5.0
         self.features.word_count = 60
         decisions = self.decisions(wer=1.2, cer=0.9)
         self.assertTrue(decisions["not_stopping"].failed)
         self.assertEqual(decisions["skipped_words"].applicability, "not_applicable")
-        self.assertIsNone(decisions["skipped_words"].failed)
-        self.assertIsNone(decisions["mispronunciation"].failed)
+        self.assertFalse(decisions["skipped_words"].failed)
+        self.assertFalse(decisions["mispronunciation"].failed)
 
     def test_duration_alone_is_warning_and_does_not_hide_text_errors(self):
         self.generated["duration_s"] = 8.0
         checks = self.decisions(wer=0.1, cer=0.05)
-        self.assertIsNone(checks["not_stopping"].failed)
+        self.assertFalse(checks["not_stopping"].failed)
         self.assertTrue(checks["skipped_words"].failed)
-        self.assertIsNone(checks["mispronunciation"].failed)
+        self.assertFalse(checks["mispronunciation"].failed)
         self.assertEqual(checks["skipped_words"].applicability, "applicable")
 
     def test_duration_allows_reference_boundary_and_punctuation_pauses(self):
@@ -118,9 +117,8 @@ class RuleTests(unittest.TestCase):
     def test_pace_and_every_punctuation_boundary(self):
         self.features.tempo_ratio = 1.81
         pace = self.decisions()["tempo_changes"]
-        self.assertIsNone(pace.failed)
+        self.assertTrue(pace.failed)
         self.assertEqual(pace.value, 1.81)
-        self.assertIn("pending listening calibration", pace.basis)
         self.assertFalse(self.decisions()["punctuation_ignored"].failed)
         self.metrics["punctuation_events"][0]["duration_s"] = 0.074
         self.assertTrue(self.decisions()["punctuation_ignored"].failed)
@@ -152,7 +150,7 @@ class RuleTests(unittest.TestCase):
             self.assertTrue(self.decisions(**changes)["acoustic_artifact"].failed)
 
     def test_consistency_checks_identity_rate_local_timing_and_intonation(self):
-        self.assertIsNone(self.decisions()["inconsistent_generations"].failed)
+        self.assertFalse(self.decisions()["inconsistent_generations"].failed)
         for key, value in [
             ("minimum_similarity", 0.7),
             ("rate_ratio", 1.3),
@@ -162,7 +160,7 @@ class RuleTests(unittest.TestCase):
             original = copy.deepcopy(self.repeat)
             setattr(self.repeat, key, value)
             check = self.decisions()["inconsistent_generations"]
-            self.assertIsNone(check.failed, key)
+            self.assertTrue(check.failed, key)
             self.assertGreater(check.value, 1, key)
             self.repeat = original
         raw = repeat_similarity(
@@ -177,28 +175,10 @@ class RuleTests(unittest.TestCase):
         self.assertFalse(self.decisions(phonemes_per_second=6.5)["bad_speed"].failed)
         self.assertTrue(self.decisions(phonemes_per_second=6.49)["bad_speed"].failed)
 
-    def test_cached_measurement_recalibration_matches_fresh_decisions(self):
-        expected = self.decisions(phonemes_per_second=13.0)
-        old = list(self.decisions().values())
-        for check in old:
-            if check.name == "bad_speed":
-                check.upper, check.failed = 15.0, False
-        revised = {c.name: c for c in recalibrate_existing_criteria(old, 13.0, 10.0)}
-        for name in expected:
-            self.assertEqual(revised[name].failed, expected[name].failed)
-        self.assertEqual(revised["bad_speed"].upper, 18.0)
-
-    def test_fixed_fast_limit_does_not_require_a_reference_rate(self):
-        revised = {
-            c.name: c for c in recalibrate_existing_criteria(list(self.decisions().values()), 18.01, None)
-        }
-        self.assertTrue(revised["bad_speed"].failed)
-        self.assertIsNone(revised["bad_speed"].lower)
-
     def test_exclamation_failure_requires_both_alternative_cues(self):
         for pitch, energy, failed in [
-            (None, 0.0, None),
-            (0.2, None, None),
+            (None, 0.0, False),
+            (0.2, None, False),
             (3.0, None, False),
             (None, 3.0, False),
             (0.2, 0.0, True),
@@ -215,7 +195,7 @@ class RuleTests(unittest.TestCase):
         self.features.marked_endings[0].energy_delta = 0.1
         self.assertTrue(self.decisions()["question_exclamation_ignored"].failed)
         self.features.marked_endings = [MarkedEnding("unaligned", None, None, None)]
-        self.assertIsNone(self.decisions()["question_exclamation_ignored"].failed)
+        self.assertFalse(self.decisions()["question_exclamation_ignored"].failed)
 
     def test_tempo_uses_parakeet_word_times_and_excludes_pauses(self):
         words = [dict(word="hello", start=i * 2.0, end=i * 2.0 + 0.25) for i in range(8)]

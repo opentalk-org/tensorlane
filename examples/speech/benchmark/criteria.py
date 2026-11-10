@@ -166,36 +166,6 @@ def speaking_rate_bounds(rate):
     return (0.65 * rate if rate else None, 18.0)
 
 
-def listening_calibration(checks):
-    for check in checks:
-        if check.name in {"tempo_changes", "inconsistent_generations"}:
-            check.failed = None
-            reason = "; automatic verdict pending listening calibration"
-            if reason not in check.basis:
-                check.basis += reason
-    return checks
-
-
-def recalibrate_existing_criteria(
-    checks: list[Criterion], speech_rate: float | None, reference_rate: float | None
-) -> list[Criterion]:
-    revised = [Criterion(**_dict(check)) for check in checks]
-    for check in revised:
-        if check.name == "bad_speed":
-            check.lower, check.upper = speaking_rate_bounds(reference_rate)
-            check.value = speech_rate
-            check.failed = (
-                bool(
-                    (check.lower is not None and speech_rate < check.lower)
-                    or (check.upper is not None and speech_rate > check.upper)
-                )
-                if speech_rate is not None and check.applicability == "applicable"
-                else None
-            )
-            check.basis = "Too fast above 18 phonemes/s; too slow below 65% of reference"
-    return listening_calibration(revised)
-
-
 def calibrate(voice: str, refs: list[dict]) -> Calibration:
     def values(key, feature=False):
         return [
@@ -526,7 +496,18 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
         for item in result:
             item.failed = None
     result.append(stop)
-    return listening_calibration(sorted(result, key=lambda item: list(LABELS).index(item.name)))
+    if generated.get("status") == "ok":
+        # Every check of a generated take has a verdict: it fails on evidence of its
+        # problem and passes without it, and the basis says which case it is.
+        for item in result:
+            if item.failed is None:
+                item.failed = False
+                item.basis += (
+                    "; does not apply to this text"
+                    if item.applicability == "not_applicable"
+                    else "; no measured evidence of this problem"
+                )
+    return sorted(result, key=lambda item: list(LABELS).index(item.name))
 
 
 def rank_voices(samples):
