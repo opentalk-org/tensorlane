@@ -1548,3 +1548,37 @@ tr:last-child th {
 #results[data-mode="all"] .model-comparison td {
   padding: 4px 8px;
 }
+
+#results[data-mode="all"] .summary-columns,
+#results[data-mode="all"] .result-row {
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.55fr) minmax(
+      0,
+      0.55fr
+    ) minmax(0, 1.7fr);
+  gap: 10px;
+}
+.summary-entry-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 1px 3px;
+  min-width: 0;
+  color: var(--muted);
+}
+.summary-entry-links button {
+  border: 0;
+  background: transparent;
+  color: #2563eb;
+  font-size: 11px;
+  line-height: 18px;
+  min-height: 18px;
+  min-width: 14px;
+  padding: 0 1px;
+  border-radius: 3px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.summary-entry-links button:hover,
+.summary-entry-links button:focus-visible {
+  background: #dbeafe;
+}
