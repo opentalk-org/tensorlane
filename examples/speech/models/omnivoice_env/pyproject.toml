@@ -1,0 +1,10 @@
+[project]
+name = "omnivoice-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "omnivoice==0.2.1", "safetensors",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
