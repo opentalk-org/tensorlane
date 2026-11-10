@@ -197,7 +197,7 @@ def acoustic_metrics(signal: list[SignalTrack], phonemes: list[Phonemes]) -> lis
                 speech_duration_s=speech_s,
                 f0_hop_s=track["hop_s"],
                 f0_hz=track["f0_hz"] if voiced.any() else None,
-                method="pYIN F0; eSpeak phones; speaking time = librosa split top_db=35",
+                method="JDC F0 (StyleTTS2); eSpeak phones; speaking time = librosa split top_db=35",
             )
         )
     return output

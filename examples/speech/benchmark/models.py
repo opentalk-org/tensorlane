@@ -7,7 +7,6 @@ reuses every stored prediction.
 
 import hashlib
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -95,40 +94,43 @@ class Phonemize:
 
 class TrackSignal:
     def __init__(self, config: dict):
-        self.config = config
-
-    def track(self, audio):
-        import librosa
-
-        rate, hop, frame = 16000, 160, 1024
-        f0, _, _ = librosa.pyin(
-            audio,
-            fmin=50,
-            fmax=650,
-            sr=rate,
-            frame_length=frame,
-            hop_length=hop,
-            resolution=0.2,
-            n_thresholds=20,
-            fill_na=np.nan,
-        )
-        rms = librosa.feature.rms(y=audio, frame_length=frame, hop_length=hop)[0]
-        silent = not len(audio) or np.max(np.abs(audio)) < 1e-5
-        speech = [] if silent else librosa.effects.split(audio, top_db=35, frame_length=frame, hop_length=hop)
-        return SignalTrack(
-            status="ok",
-            hop_s=hop / rate,
-            f0_hz=[float(v) if np.isfinite(v) else None for v in f0],
-            energy_db=[float(v) for v in 20 * np.log10(np.maximum(rms, 1e-6))],
-            speech=[Interval(float(start / rate), float(end / rate)) for start, end in speech],
-        )
+        self.config, self.model = config, None
 
     def __call__(self, generated: list[GeneratedAudio]) -> list[SignalTrack]:
+        import librosa
+        import torch
+
+        from . import jdc
+
         output = [SignalTrack("skipped") for _ in generated]
-        rows = generated_audio(generated, self.config)
-        with ThreadPoolExecutor(max_workers=self.config.get("threads", 4)) as pool:
-            for (i, _), track in zip(rows, pool.map(self.track, [audio for _, audio in rows]), strict=True):
-                output[i] = track
+        rows = generated_audio(generated, self.config, jdc.SAMPLE_RATE)
+        if not rows:
+            return output
+        device = self.config.get("device", "cpu")
+        if self.model is None:
+            self.model = jdc.load(device)
+        for i, samples in rows:
+            audio = torch.from_numpy(samples).to(device)
+            with torch.inference_mode():
+                f0 = self.model(jdc.log_mel(audio)[None, None])[0].cpu().numpy()
+                frames = torch.nn.functional.pad(
+                    audio[None], (jdc.WINDOW // 2, jdc.WINDOW // 2), mode="reflect"
+                )[0].unfold(0, jdc.WINDOW, jdc.HOP)
+                rms = frames.pow(2).mean(-1).sqrt().cpu().numpy()
+            silent = np.max(np.abs(samples)) < 1e-5
+            speech = (
+                [] if silent else librosa.effects.split(samples, top_db=35, frame_length=1536, hop_length=240)
+            )
+            output[i] = SignalTrack(
+                status="ok",
+                hop_s=jdc.HOP / jdc.SAMPLE_RATE,
+                f0_hz=[float(v) if v > jdc.F0_MIN else None for v in f0],
+                energy_db=[float(v) for v in 20 * np.log10(np.maximum(rms[: len(f0)], 1e-6))],
+                speech=[
+                    Interval(float(start / jdc.SAMPLE_RATE), float(end / jdc.SAMPLE_RATE))
+                    for start, end in speech
+                ],
+            )
         return output
 
 
@@ -257,7 +259,7 @@ class PredictMos:
                     scores = self.model.predict(
                         input_dir=directory,
                         device=self.device,
-                        batch_size=min(2, len(group)),
+                        batch_size=min(16, len(group)),
                         num_workers=min(self.config.get("threads", 4), (len(group) + 1) // 2),
                         num_repetitions=self.config.get("utmos_repetitions", 2),
                         verbose=False,
@@ -439,7 +441,7 @@ MODELS = {
 }
 CONFIG = {
     "phonemes": ("espeak_library",),
-    "signal": ("threads",),
+    "signal": ("device",),
     "transcript": ("device", "asr_model", "asr_revision"),
     "speaker_embeddings": ("device", "threads", "speaker_model", "speaker_revision"),
     "utmos": ("device", "threads", "utmos_checkpoint", "utmos_repetitions"),

@@ -294,7 +294,7 @@ class Interval:
 
 @dataclass
 class SignalTrack:
-    """pYIN pitch (None: unvoiced) and RMS energy per hop, and the non-silent intervals."""
+    """JDC pitch (None: unvoiced) and RMS energy per hop, and the non-silent intervals."""
 
     status: str
     hop_s: float | None = None

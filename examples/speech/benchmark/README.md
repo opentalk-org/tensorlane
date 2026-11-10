@@ -57,7 +57,7 @@ Two kinds of nodes run on `clips`:
   | Column | Model or tool | Stored output |
   | --- | --- | --- |
   | `phonemes` | eSpeak | the sentence's phones and each word's phones per accent |
-  | `signal` | pYIN, RMS, silence split | pitch and energy per 10 ms, non-silent intervals |
+  | `signal` | JDC (StyleTTS2), RMS, silence split | pitch and energy per 12.5 ms, non-silent intervals |
   | `transcript` | Parakeet TDT | text and tokens with timestamps |
   | `speaker_embeddings` | WeSpeaker | embeddings of the clip, of its 3 s windows and of the reference |
   | `utmos` | UTMOSv2 | the predicted MOS |

@@ -115,15 +115,28 @@ def run_benchmark(
     targets = [clips, *(_decision_graph(p) if referenced else [])]
     if evaluation.cluster:
         separate_generation = evaluation.generation_env is not None
-        gpu_share = (0.5 if separate_generation else 1.0) if evaluation.device == "cuda" else 0
+        # UTMOS takes seconds per take; alone in its process it does not hold up the other models.
+        models = dict(nodes.models)
+        mos = models.pop("utmos", None)
+        workers = 1 + separate_generation + (mos is not None)
+        gpu_share = 1 / workers if evaluation.device == "cuda" else 0
         p.worker(
             "metrics" if separate_generation else "models",
-            ops=[*nodes.models, *([] if separate_generation else ["synthesize"])],
+            ops=[*models.values(), *([] if separate_generation else ["synthesize"])],
             env=evaluation.worker_env,
             gpu=gpu_share,
             cpu=evaluation.threads,
-            memory="24GB",
+            memory="16GB",
         )
+        if mos is not None:
+            p.worker(
+                "mos",
+                ops=[mos],
+                env=evaluation.worker_env,
+                gpu=gpu_share,
+                cpu=evaluation.threads,
+                memory="8GB",
+            )
         if separate_generation:
             p.worker(
                 "generation",
@@ -469,7 +482,7 @@ class Nodes:
     metrics from those outputs."""
 
     measure: Callable
-    models: list
+    models: dict
     logic: list
 
 
@@ -520,7 +533,7 @@ def _nodes(config, groups, full):
         for name, op in {**models, **metrics}.items():
             t[name] = op(*INPUTS.get(name, lambda t: (t.generated,))(t))
 
-    return Nodes(measure, list(models.values()), list(metrics.values()))
+    return Nodes(measure, models, list(metrics.values()))
 
 
 def _takes(p, name, tasks, model, fn_synth):
