@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -101,6 +102,103 @@ def test_a_run_reading_a_step_whose_code_changed_fails_before_it_starts(p):
         p.run(w)
 
 
+SLOW_ADD = """
+import time
+
+def add(x: int, k: int, delay: float) -> int:
+    time.sleep(delay)
+    return x + k
+"""
+
+
+def test_a_step_a_cancelled_job_with_new_code_partly_rewrote_is_code_behind(p, module):
+    m = module(SLOW_ADD)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(400)])
+    t["d"] = fg.op(m.add)(t.x, k=1, delay=0)
+    w = p.view("w", "SELECT _id, d FROM t")
+    assert p.run(t.d).wait().status == "succeeded"
+
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0.05)
+    job = p.run(t.d)
+    wait_for(lambda: rows(p, "SELECT count(*) AS n FROM t WHERE d = x + 10")[0]["n"] > 0, what="new cells")
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+    assert rows(p, "SELECT count(*) AS n FROM t WHERE d = x + 10")[0]["n"] < 400
+    with pytest.raises(
+        ValueError,
+        match=r"t\.d: job \S+, which did not complete, computed part of it with other code than job",
+    ):
+        p.run(w)
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0)
+    assert p.run(t.d, w).wait().status == "succeeded"
+    assert rows(p, "SELECT count(*) AS n FROM w WHERE d = CAST(_id AS BIGINT) + 10")[0]["n"] == 400
+
+
+def test_a_step_the_script_does_not_define_is_checked_against_its_current_recipe(p, module):
+    m = module(SLOW_ADD)
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(400)])
+    t["d"] = fg.op(m.add)(t.x, k=1, delay=0)
+    assert p.run(t.d).wait().status == "succeeded"
+    t["d"] = fg.op(m.add)(t.x, k=10, delay=0.05)
+    job = p.run(t.d)
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+
+    q = fresh(p)
+    w = q.view("w", "SELECT _id, d FROM t")
+    with pytest.raises(
+        ValueError,
+        match=r"t\.d: its current definition changed since job \S+ computed it.*this script does not define it",
+    ):
+        q.run(w)
+    v = q.view("v", "SELECT _id, x FROM t")
+    assert q.run(v).wait().status == "succeeded", "a view not reading t.d does not check it"
+
+
+def test_a_step_with_no_recorded_code_is_checked_against_the_graph_its_job_ran(tmp_path):
+    """A store from before code keys were recorded: the code of a step is derived from the
+    graph its job ran; with no graph either, the step counts as behind. Each script runs in
+    a process of its own, as it would on such a store."""
+    import sqlite3
+
+    (tmp_path / "lib.py").write_text(SLOW_ADD)
+    (tmp_path / "s.py").write_text(
+        "import sys\nimport fieldgraph as fg\nfrom lib import add\n"
+        "p = fg.project('old', store=sys.argv[1])\n"
+        "t = p.table('t', [{'id': 'a', 'x': 1}, {'id': 'b', 'x': 2}])\n"
+        "t['d'] = fg.op(add)(t.x, k=int(sys.argv[2]), delay=0)\n"
+        "w = p.view('w', 'SELECT _id, d FROM t')\n"
+        "try:\n"
+        "    print(p.run(t.d if sys.argv[3] == 'd' else w).wait().status)\n"
+        "except ValueError as e:\n"
+        "    print(e)\n"
+    )
+    store = tmp_path / "store"
+
+    def run(k, target):
+        r = subprocess.run(
+            [sys.executable, "s.py", str(store), str(k), target],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert r.returncode == 0, r.stderr
+        return r.stdout
+
+    def catalog(sql):
+        [db] = store.rglob("_catalog.sqlite")
+        with sqlite3.connect(db) as con:
+            con.execute(sql)
+
+    assert run(1, "d").strip() == "succeeded"
+    catalog("DELETE FROM codes")
+    assert run(1, "w").strip() == "succeeded", "the code its job ran is the code here"
+    assert re.search(r"t\.d: op 'add' changed since job \S+ computed it", run(10, "w"))
+    catalog("DELETE FROM job_graphs")
+    assert re.search(r"t\.d: job \S+ recorded no code for it", run(1, "w"))
+
+
 def test_a_step_whose_rows_are_behind_is_read_as_stored(p):
     t = p.table("t", [{"id": "a", "x": 1}])
     t["d"] = fg.op(add)(t.x, k=1)
@@ -182,6 +280,124 @@ def test_limit_caps_the_editable_tables_a_run_reads(p):
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT count(*) AS n, count(n) AS c FROM v") == [{"n": 6, "c": 6}]
     assert (progress(j)["double_len"]["cached"], progress(j)["double_len"]["done"]) == (2, 4)
+
+
+def plus_count(x: int, xs: Iterable[dict]) -> int:
+    return x + len(list(xs))
+
+
+def read_twice(xs: Iterable[dict]) -> int:
+    return len(list(xs)) + len(list(xs))
+
+
+def test_limit_caps_the_streams_a_run_reads(p):
+    # A per-row op's stream and every pass of a call's stream read the capped root.
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
+    t["y"] = fg.op(plus_count)(t.x, xs=s)
+    twice = fg.op(read_twice)(s)
+    j = p.run(t.y, twice, limit=10).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [10, 11, 12]
+    assert p.get(twice) == 20
+
+
+def pairs_with(x: int, xs: Iterable[dict]) -> Iterator[dict]:
+    for r in xs:
+        yield {"a": x, "b": r["x"]}
+
+
+def test_a_cell_over_a_capped_stream_is_keyed_by_the_limit(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
+    t["y"] = fg.op(plus_count)(t.x, xs=s)
+    pairs = p.table("pairs", fg.op(pairs_with)(t.x, xs=s))
+    for limit, done, plus in [(10, 3, 10), (20, 3, 20), (None, 3, 50), (10, 0, 10)]:
+        j = p.run(t.y, pairs, limit=limit).wait()
+        assert j.status == "succeeded", j._error
+        assert progress(j)["plus_count"]["done"] == done, limit
+        assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY _pos")] == [plus, plus + 1, plus + 2], limit
+        assert rows(p, "SELECT count(*) AS n FROM pairs") == [{"n": 3 * plus}], limit
+
+
+def test_a_view_over_a_capped_root_holds_the_sample_until_a_full_run(p):
+    s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
+    rowwise = p.view("rowwise", "SELECT _id, x FROM s WHERE x >= 0")
+    counted = p.view("counted", "SELECT 'all' AS _id, count(*) AS n FROM s")
+    both = p.table("both")
+    both.sources["s"] = s
+    for limit, n in [(10, 10), (None, 50), (20, 20), (None, 50)]:
+        j = p.run(rowwise, counted, both, limit=limit).wait()
+        assert j.status == "succeeded", j._error
+        assert rows(p, "SELECT count(*) AS n FROM rowwise") == [{"n": n}], limit
+        assert rows(p, "SELECT n FROM counted") == [{"n": n}], limit
+        assert rows(p, "SELECT count(*) AS n FROM both") == [{"n": n}], limit
+
+
+def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
+    for r in rows:
+        if r["x"] % 25 == 0:
+            time.sleep(0.003)
+        yield {"id": r["id"], "x": r["x"]}
+
+
+def xs_read(rows: Iterable[dict]) -> Iterator[dict]:
+    yield {"id": "all", "xs": json.dumps(sorted(r["x"] for r in rows))}
+
+
+def unordered_fragments(p, table) -> int:
+    """How many of `table`'s fragments, in the order Lance scans them, start at or before
+    the end of the one before in `_pos`."""
+    import lance
+
+    ds = lance.dataset(f"{p._runtime.store_uri}/tables/{table}.lance")
+    spans = [
+        (pos[0], pos[-1])
+        for f in ds.get_fragments()
+        if (pos := f.to_table(columns=["_pos"]).column("_pos").to_pylist())
+    ]
+    return sum(1 for a, b in zip(spans, spans[1:], strict=False) if b[0] <= a[1])
+
+
+def test_limit_takes_the_same_rows_in_a_stage_a_stream_and_sql(tmp_path, monkeypatch):
+    # Every reader takes a capped root's first N rows in `_pos` order, also when Lance scans
+    # its fragments in another order (a compaction that ran beside appends lists the
+    # fragment it wrote after later ones). A `by=` output, whose fragments overlap in
+    # `_pos`, is no root: every reader takes all of it.
+    import lance
+
+    monkeypatch.setenv("FG_COMMIT_INTERVAL_MS", "10")
+    p = fg.project("capped", store=str(tmp_path / "store"))
+    events = p.table("events", [{"id": f"r{i:05d}", "x": i, "key": f"k{i % 50}"} for i in range(3000)])
+    run = fg.op(tag_slowly, by="key", name="tag")(events)
+    tagged = p.table("tagged", run.of(dict))
+    assert p.run(run, tagged).wait().status == "succeeded"
+    assert unordered_fragments(p, "tagged") > 0
+    edited = p.table("edited", [{"id": "a0000", "x": 0}])
+    for k in range(1, 400):
+        edited.append([{"id": f"a{k * 10 + i:04d}", "x": k * 10 + i} for i in range(10)])
+        if k % 70 == 0 and unordered_fragments(p, "edited"):
+            break
+    assert unordered_fragments(p, "edited") > 0
+    scanned = lance.dataset(f"{p._runtime.store_uri}/tables/edited.lance").to_table(columns=["_id"])
+    scanned = scanned.column("_id").to_pylist()
+    ordered = [r["_id"] for r in rows(p, "SELECT _id FROM edited ORDER BY _pos")]
+    cap = next(n for n in range(1, len(ordered)) if set(scanned[:n]) != set(ordered[:n]))
+    for t, limit, n in [(edited, cap, cap), (tagged, 700, 3000)]:
+        first = rows(p, f"SELECT _id, x FROM {t.name} ORDER BY _pos LIMIT {n}")
+        want = [r["_id"] for r in first]
+        t["d"] = fg.op(double, name=f"d_{t.name}")(t.x)
+        read = fg.op(xs_read, name=f"read_{t.name}")(t)
+        out = p.table(f"out_{t.name}", read.of(dict))
+        view = p.view(f"ordered_{t.name}", f"SELECT _id, x FROM {t.name} ORDER BY x")
+        j = p.run(t.d, read, out, view, limit=limit).wait()
+        assert j.status == "succeeded", j._error
+        computed = rows(p, f"SELECT _id FROM {t.name} WHERE d IS NOT NULL ORDER BY _pos")
+        assert [r["_id"] for r in computed] == want, t.name
+        streamed = json.loads(rows(p, f"SELECT xs FROM out_{t.name}")[0]["xs"])
+        assert streamed == sorted(r["x"] for r in first), t.name
+        queried = rows(p, f"SELECT _id FROM ordered_{t.name}")
+        assert sorted(r["_id"] for r in queried) == sorted(want), t.name
 
 
 def bundled(p, job_id: str, name: str) -> str:
@@ -1226,6 +1442,45 @@ def test_a_new_script_runs_two_stored_columns_of_one_table(p, module):
         {"_id": "b", "loud": "YO!!", "n": 6},
     ]
     assert (progress(j)["shout"]["done"], progress(j)["double_len"]["done"]) == (1, 1)
+
+
+COUNT_LE = """
+def count_le(x: int, refs) -> int:
+    return sum(1 for r in refs if r["v"] <= x)
+"""
+
+
+def test_an_editable_table_a_reopened_definition_reads_is_an_editable_root(p, module):
+    """A table's source and a stored recipe's argument that another script defined are read
+    as the editable tables they are: capped by limit= and live in a continuous job, as where
+    they are defined."""
+    refs = p.table("refs", [{"id": str(i), "v": i} for i in range(3)])
+    t = p.table("t")
+    t.sources["a"] = refs
+    assert p.run(t).wait().status == "succeeded"
+    m = module(COUNT_LE)
+    nums = p.table("nums", [{"id": "a", "x": 10}])
+    nums["c"] = fg.op(m.count_le, stream=["refs"])(nums.x, refs)
+    assert p.run(nums.c).wait().status == "succeeded"
+    with pytest.raises(ValueError, match='op "count_le" waits for complete input'):
+        p.run(nums.c, follow=True)
+
+    q = fresh(p)
+    t2 = q.table("t")
+    q.table("refs").append([{"id": "3", "v": 5}])
+    assert q.run(t2, limit=1).wait().status == "succeeded"
+    assert rows(q, "SELECT count(*) AS n FROM t") == [{"n": 1}], "limit=1 takes the first row of refs only"
+    job = q.run(t2, follow=True)
+    try:
+        wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 4}], what="every row of refs")
+        q.table("refs").append([{"id": "4", "v": 6}])
+        wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 5}], what="a row appended to refs")
+    finally:
+        job.cancel()
+    job.wait(30)
+    # The stored recipe reads refs in full for each row, as it does where it is defined.
+    with pytest.raises(ValueError, match='op "count_le" waits for complete input'):
+        q.run(q.table("nums").c, follow=True)
 
 
 def test_a_script_in_another_process_and_directory_runs_a_stored_column(tmp_path):

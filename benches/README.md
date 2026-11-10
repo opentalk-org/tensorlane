@@ -29,6 +29,7 @@ cargo bench -p fg-benches --bench views     # FG_BENCH_ROWS=1000000
 cargo bench -p fg-benches --bench handoff   # FG_BENCH_MB=512 per run
 cargo bench -p fg-benches --bench blobs     # FG_BENCH_PHASES=durable,small,big,read,packs
 cargo bench -p fg-benches --bench system    # FG_BENCH_ROWS=1000000,10000000
+cargo bench -p fg-benches --bench by_order  # FG_BENCH_ROWS=1000000
 uv run --project python python benches/worker_overhead.py 100000
 uv run --project python python benches/row_cost.py 50000           # per-row split, test mode
 uv run --project python python benches/row_cost_cluster.py 200000  # per-row split, local cluster
@@ -44,6 +45,7 @@ uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
 uv run --project python python benches/sources.py 200000 4 sources  # a table of 4 sources vs one table (single, view)
+uv run --project python python benches/purge.py 2000000             # bytes a purge of one row near the start rewrites
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
@@ -1435,7 +1437,7 @@ the machine above with other sessions using about 3 of its 6 cores. Medians of 5
 |---|---|---|
 | `worker_overhead.py 100000`, unbatched | 3.89 µs CPU/row | 3.85 µs CPU/row |
 | `worker_overhead.py 100000`, batch=256 | 3.89 µs CPU/row | 3.76 µs CPU/row |
-| `rerun.py 1000000 test`, first run / all-hit rerun | 69.3 s / 0.557 s | 69.3 s / 0.623 s |
+| `rerun.py 1000000`, first run / all-hit rerun | 69.3 s / 0.557 s | 69.3 s / 0.623 s |
 | `rerun.py 200000 cluster`, first run / all-hit rerun | 15.9 s / 0.272 s | 15.9 s / 0.268 s |
 | `first_row.py 10000 test` | 0.063 s | 0.055 s |
 | `first_row.py 10000 cluster` | 0.434 s | 0.464 s |
@@ -1503,7 +1505,7 @@ after a reboot, `21efabf` with load 0.3–0.8. Each session has its own v0.3.0 r
 | `first_row.py 10000 test` | 0.036–0.042 s (5 runs) | 0.043–0.050 s (5 runs) | 0.032–0.035 s | 0.034–0.037 s |
 | `first_row.py 10000 cluster` | 0.399, 0.369 s | 0.379, 0.404 s | 0.359, 0.336 s | 0.368, 0.361 s |
 | `by_rerun.py 3000 1000` | 0.562, 0.565 s | 0.555, 0.563 s | 0.508, 0.485 s | 0.497, 0.503 s |
-| `rerun.py 1000000 test`, all-hit rerun | 0.242, 0.260 s | 0.281, 0.278 s | 0.250, 0.254 s | 0.255, 0.227 s |
+| `rerun.py 1000000`, all-hit rerun | 0.242, 0.260 s | 0.281, 0.278 s | 0.250, 0.254 s | 0.255, 0.227 s |
 | `rerun.py 200000 cluster`, all-hit rerun | 0.203, 0.207 s | 0.211, 0.211 s | 0.197, 0.194 s | 0.192, 0.192 s |
 | `append.py 400000 cluster`, per append | 0.185, 0.180 s | 0.203, 0.182 s | 0.142, 0.142 s | 0.150, 0.146 s |
 | `storage.py 200000` rerun, int | 32.3, 29.6 ms | 30.8, 29.3 ms | 30.2, 32.9 ms | 29.7, 31.0 ms |
@@ -1546,12 +1548,27 @@ over the 3 nodes. Source job + first run, in seconds:
 | v0.3.0, source job `p.run(t, t.y)` | 35.1, 41.9, 36.4 | 21.0, 21.3, 10.9 (partial) | 56.1, 63.2 |
 | `df18531` | 36.0, 34.4, 41.3, 36.7 | 10.0 (partial), 21.5, failed, 21.6 | 55.9, 58.3 |
 | `b54701d` | 34.6, 38.0 | 11.6 (partial), 29.3 | 67.3 |
+| `5ffe6d5` | 33.4, 34.1 | 18.0, 18.9 | 51.4, 53.0 |
+| `437287c` (one `_id` index per log) | 30.7, 28.9 | 19.6, 19.3 | 50.3, 48.2 |
+| the commit that added these rows (tailing leases) | 14.3, 14.1 | 19.3, 18.7 | 33.6, 32.8 |
 
 - "partial": the first run reports `succeeded`, but `split` reads 526 400–597 568 of the
   1 000 000 rows of `events`. Then `parts` and `pos` hold 53–60 % of their rows. It happens in
   1 of 3 runs at v0.3.0 when the source job lists `t.y`, and in 2 of 6 runs at the later
   commits. Right after the source job, all 1 000 000 rows of `y` are readable. It did not
   happen in 3 runs of 300 000 rows.
+- The last three rows are a third session (load 1.5–4.2, no v0.3.0 runs), every run
+  with all rows (no "partial").
+- Up to `437287c`, `y` streams on node a. Node a takes 22–23 CPU s at `5ffe6d5`: a commit
+  log folded each write of cells into the log's rows by hashing the `_id`s of every
+  earlier write again; `437287c` indexes them once. At `437287c` the source job alone
+  (1M rows, 3 nodes) makes 3168 `inc` calls of 316 rows on average (the source's
+  batches), node a takes 17.8 CPU s against 1.3 for the source without `y`, and `inc`
+  waits 27 s for a free lane.
+- With tailing leases ([partitions.md](../docs/features/partitions.md), "Tailing a
+  source") `y` runs in leases on nodes b and c over the source's commits: 1954 calls,
+  1.9 CPU s on each node. The first `inc` call starts 2.8 s after the source does, before
+  it ends (5.0 s).
 - "failed": the first run failed with `protocol: peer closed`. One run at 300 000 rows
   failed with a `dedup` WorkerDied. Both happened while other sessions used 15 of the 21 GB.
 
@@ -1610,3 +1627,138 @@ over the 3 nodes. Source job + first run, in seconds:
   two GCs, commit cost grows with the packs added (`packs` phase above).
 - **Stored views as references** are kept only when their rows form runs of 4096+ input
   rows on average (`views` bench above); every other stored view is materialized.
+
+## Table order from fragments sorted by their first `_pos`
+
+`5ffe6d5` (compaction rewrites every fragment after the first one it rewrites) against this
+section's commit (Lance's plan cut into runs in table order; readers sort fragments by their
+first `_pos`). Both sides are `maturin build --profile dist` wheels in their own Python 3.12
+venvs (pyarrow 26.0.1, pylance 13.0.0), test mode, load 0.6–3.6, two alternating runs per side;
+each timing cell lists both runs, each run the median of 5.
+
+| Bench | `5ffe6d5` | after |
+|---|---|---|
+| `purge.py 2000000`, data bytes the purge wrote (table 58.8 MB) | 58.82, 58.77 MB | 1.70, 1.70 MB |
+| `purge.py 2000000`, `fg gc` wall time | 1.59, 1.58 s | 0.68, 0.68 s |
+| `storage.py 200000` rerun, int | 27.6, 26.1 ms | 26.8, 27.6 ms |
+| `storage.py 200000` rerun, str | 28.2, 27.8 ms | 27.6, 27.4 ms |
+| `storage.py 200000` rerun, 1→N | 98.3, 95.9 ms | 92.6, 90.7 ms |
+| `storage.py 200000` rerun, blob | 15.0, 17.3 ms | 15.5, 16.7 ms |
+| `sources.py 200000 4 sources`, first run | 2.94, 2.93 s | 2.95, 2.96 s |
+| `sources.py 200000 4 sources`, unchanged rerun | 0.087, 0.087 s | 0.088, 0.086 s |
+| `sources.py 200000 4 sources`, rerun +1 row | 0.106, 0.104 s | 0.107, 0.104 s |
+| `sources.py 200000 4 sources`, `SELECT *` | 11.5, 12.0 ms | 12.8, 12.2 ms |
+| `sources.py 200000 4 sources`, stream read | 0.236, 0.233 s | 0.241, 0.237 s |
+| `rerun.py 1000000`, first run | 65.65, 65.65 s | 65.65, 65.55 s |
+| `rerun.py 1000000`, all-hit rerun | 0.243, 0.242 s | 0.247, 0.247 s |
+
+- The purge drops one row of the first of 31 full fragments. Before, every fragment after
+  it was rewritten too; after, only that fragment, whose rewrite then has the highest id.
+- Bytes per stored row (`storage.py`) are equal on both sides; `sources.py`'s table is
+  118.3 against 117.5 B/row (each source's rows of a commit are their own fragment).
+- `volume.py 1000000 first`, with `c.base.pop("FG_COMMIT_INTERVAL_MS")` replaced by
+  `c.base["FG_COMMIT_INTERVAL_MS"] = "50"` (about 320 versions of `events`, so the coordinator
+  compacts it during the job) and a check of `events` added after each job: 10 runs after,
+  each with the fragments out of id order after its compactions, 0 rows out of table order
+  and every row (`y` 1 000 000, `parts` 2 000 000, `pos` 1 000 000). `5ffe6d5`, 3 runs: the
+  same counts, with the fragments in id order.
+
+## Overlapping fragments read in table order
+
+`b14467c` (readers take the fragments in Lance's order when their `_pos` ranges overlap)
+against this section's commit (readers merge chains of fragments by `_pos`; compaction
+leaves at most 4 chains per index coverage). Both sides are `--profile dist` builds, Python
+3.13 venvs (pyarrow 26.0.1, pylance 13.0.0), test mode, load 1.8–4.0 (the machine was shared
+with another agent's builds), two alternating runs per side; each timing cell lists both
+runs, each run the median of 5.
+
+`benches/benches/by_order.rs`, 1 000 000 rows over 1 000 buckets in 250 commits that each
+span every bucket, compacted every 64 commits; a full scan of every column:
+
+| | `b14467c` | after |
+|---|---|---|
+| same rows written in `_pos` order (1 chain) | 34.6, 37.7 Mrows/s | 35.7, 33.6 Mrows/s |
+| as written: fragments, chains | 69, 69 | 71, 62 |
+| as written | 31.5, 34.8 Mrows/s, not in table order | 7.0, 6.3 Mrows/s |
+| compacting until the fragments stop changing | 0.3, 0.2 s | 1.4, 1.4 s |
+| compacted: fragments, chains | 15, 15 | 16, 1 |
+| compacted | 38.0, 39.1 Mrows/s, not in table order | 34.9, 27.4 Mrows/s |
+| peak RSS of the bench | 480, 476 MB | 604, 638 MB |
+
+| Bench | `b14467c` | after |
+|---|---|---|
+| `storage.py 200000` rerun, int | 31.8, 62.4 ms | 38.0, 41.8 ms |
+| `storage.py 200000` rerun, str | 50.4, 39.9 ms | 81.4, 43.1 ms |
+| `storage.py 200000` rerun, 1→N | 114.3, 107.6 ms | 107.9, 162.7 ms |
+| `storage.py 200000` rerun, blob | 20.5, 21.5 ms | 29.3, 21.0 ms |
+| `rerun.py 1000000`, first run | 66.15, 66.44 s | 67.00, 66.18 s |
+| `rerun.py 1000000`, all-hit rerun | 0.404, 0.319 s | 0.515, 0.264 s |
+| `sources.py 200000 4 sources`, first run | 3.12, 3.04 s | 3.11, 3.14 s |
+| `sources.py 200000 4 sources`, unchanged rerun | 0.093, 0.122 s | 0.110, 0.102 s |
+| `sources.py 200000 4 sources`, rerun +1 row | 0.115, 0.128 s | 0.138, 0.130 s |
+| `sources.py 200000 4 sources`, `SELECT *` | 13.5, 14.0 ms | 18.7, 17.1 ms |
+| `sources.py 200000 4 sources`, stream read | 0.249, 0.334 s | 0.322, 0.320 s |
+| `purge.py 2000000`, data bytes the purge wrote (table 58.7 MB) | 1.70, 1.70 MB | 1.70, 1.70 MB |
+| `purge.py 2000000`, `fg gc` wall time | 0.86, 0.82 s | 0.72, 0.72 s |
+
+- A read of overlapping fragments costs a Lance scan per chain plus the merge: at 62
+  chains, 6–7 Mrows/s, a fifth of a read in Lance's order. Draining the 63 chain scans
+  without merging them measured 14.5 Mrows/s. Between compactions (64 commits) a `by=`
+  output holds up to one chain per commit.
+- Compacted, a `by=` output is one chain and reads at the speed of rows written in order;
+  the compaction rewrites more rows (1.4 s against 0.2–0.3 s) and holds more memory.
+- The storage, rerun and purge rows move by as much between two runs of one side as
+  between the sides. `sources.py`'s `SELECT *` is slower in both runs (17–19 against
+  13.5–14 ms): its table's per-source fragments overlap, and the read merges them.
+- A `by=` job in test mode writes about 2 000 rows/s (20 000 rows in 10.3–10.7 s on both
+  sides); 60 000 rows did not finish within 600 s on either side, so the bench above
+  builds the layout in Rust rather than through a job.
+
+## Cell commits wait for a running compaction
+
+`9d5f61b` against `a5672f2` (commits that change written fragments, such as cells, deletes,
+replaced rows and prepared non-append writes, wait for a running compaction of their
+table). Both sides are `--profile dist` builds (wheel and `fg`), Python 3.12 venvs
+(pyarrow 26.0.1, pylance 13.0.0), load 1.6–10.3 from other sessions. Runs alternate
+between the sides; each cell lists every run in order.
+
+`volume.py 1000000 first`, 3 node runtimes, in seconds:
+
+| | `9d5f61b` | `a5672f2` |
+|---|---|---|
+| source job | 13.5, 12.6, 13.1, 11.5, 12.3, 12.2, 13.2 (median 12.6) | 12.5, 11.3, 12.2, 13.9, 11.9, 13.0, 12.1 (median 12.2) |
+| first run | 21.8, 23.7, 20.7, 19.1, 18.4, 18.3, 21.7 (median 20.7) | 23.5, 23.5, 23.1, 21.7, 19.3, 20.4, 19.3 (median 21.7) |
+| source job, 50 ms commit interval | 10.6, 10.1, 9.4, 12.1 | 10.7, 10.3, 8.9, 9.5 |
+| first run, 50 ms commit interval | 23.3, 26.5, 23.1, 19.8 | 25.0, 22.7, 24.1, 21.1 |
+
+| Bench | `9d5f61b` | `a5672f2` |
+|---|---|---|
+| `rerun.py 1000000`, first run | 65.79 s | 65.74 s |
+| `rerun.py 1000000`, all-hit rerun | 0.229 s | 0.233 s |
+| `storage.py 200000` rerun, int | 29.6, 29.7, 29.4 ms | 30.7, 29.9, 28.4 ms |
+| `storage.py 200000` rerun, str | 28.8, 29.2, 31.4 ms | 57.2, 30.8, 29.1 ms |
+| `storage.py 200000` rerun, 1→N | 93.6, 92.7, 89.7 ms | 116.6, 92.5, 94.5 ms |
+| `storage.py 200000` rerun, blob | 18.7, 19.7, 19.5 ms | 26.9, 18.1, 19.2 ms |
+| `by_order.rs`, flat, in order | 39.8 Mrows/s | 37.2 Mrows/s |
+| `by_order.rs`, by, as written (62 chains) | 7.2 Mrows/s | 6.8 Mrows/s |
+| `by_order.rs`, 2 compactions | 1.3 s | 1.2 s |
+| `by_order.rs`, by, compacted (1 chain) | 38.6 Mrows/s | 43.1 Mrows/s |
+| `by_order.rs`, peak RSS | 640 MB | 638 MB |
+
+- Every volume run has every row (`y` 1 000 000, `parts` 2 000 000, `pos` 1 000 000,
+  `firsts` 64). At the default commit interval `events` reaches 15 versions and is never
+  compacted, so the wait does not fire. The 3 cell writes of `y` are in the source job; the
+  first run commits only appends (Lance transactions of every table, listed after one run
+  per side), so it never waits. Its median is 4.8 % higher at `a5672f2` (slower in 5 of 7
+  runs), inside the spread of either side (18.3–23.7 s): the last pair ran 19.3 s at
+  `a5672f2` against 21.7 s at `9d5f61b`.
+- With `FG_COMMIT_INTERVAL_MS` 50 (the variant of "Table order from fragments sorted by
+  their first `_pos`"), `events` reaches 106–188 versions and is compacted while the leases
+  write `y`: in the last run at `a5672f2` its transactions end `…DAiXRRiDiDDDDDiDDDD…`
+  (`D` a write of cells, `R` the compaction's rewrite and its index remap), so the cell
+  writes after it waited for it. The source job takes as long on both sides. In the last
+  three runs per side, `events` ended with 14, 15 and 14 fragments at `a5672f2`, and 16,
+  41 and 39 at `9d5f61b`.
+- The first `storage.py` run of `a5672f2` was slow in its str, 1→N and blob reruns, and
+  its str scan and point read, which commit nothing, took 17.2 and 3.1 ms against 11.4 and
+  1.8 ms; its two later runs match `9d5f61b`.

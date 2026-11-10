@@ -109,6 +109,12 @@ pub trait ControlPlane: Send + Sync {
     /// probes it and after it wrote entries. The coordinator does it, as it commits every
     /// other write of the cache.
     fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>>;
+    /// The home node of a split job reports the version of `table` holding every row its
+    /// source wrote (`SplitPlan::tailed`).
+    fn report_produced(&self, table: &str, version: u64) -> BoxFuture<'_, Result<()>>;
+    /// The version `report_produced` reported for `table`, asked by a partition lease;
+    /// `None` until the home node reported it.
+    fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>>;
 }
 
 /// Where the processes of one worker definition run in a job: `count` processes on node

@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, now_micros};
+use arrow_array::cast::AsArray;
+use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, WriterCode, now_micros};
 use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
@@ -10,6 +11,7 @@ use fg_protocol::{
     RunRequest, Shape, TableSource, Target,
 };
 use fg_tables::Tables;
+use futures::TryStreamExt;
 use futures::future::{BoxFuture, try_join_all};
 
 /// How a job ended.
@@ -22,9 +24,19 @@ pub enum JobOutcome {
     Cancelled,
 }
 
+/// Whether a running job's counters hold every row it ran.
+enum Counters {
+    /// Counted by this process since the job was planned.
+    Whole,
+    /// Taken back after a restart (`adopt`): rows that failed while no coordinator counted
+    /// them are in `fg.errors` only.
+    SinceAdopted,
+}
+
 struct Running {
     cancelled: AtomicBool,
     progress: Mutex<BTreeMap<String, Progress>>,
+    counters: Counters,
     /// `table.column` → recipe version, pinned at submit.
     recipes: BTreeMap<String, String>,
     outputs: Mutex<BTreeSet<String>>,
@@ -139,6 +151,44 @@ fn defined_recipes(
     Ok(recipes)
 }
 
+/// The code a part's stored cells were computed with.
+enum Stored {
+    /// One code key since the last job that completed it, the newest job's.
+    Current(String, String),
+    /// The newest job, which did not complete, computed some rows with other code than an
+    /// older job left in the others.
+    Mixed { newest: String, older: String },
+    /// A job wrote it whose code is not recorded and cannot be derived.
+    Unknown(String),
+    /// Computed by a step exempt from the code check (a source, a loop, an actor), or by
+    /// no job.
+    Exempt,
+}
+
+/// A part's code key derived from an earlier job's graph.
+enum Derived {
+    Code(String),
+    /// The step is exempt from the code check.
+    Exempt,
+    /// The graph does not define the part: the job did not compute it.
+    NotDefined,
+    /// No graph is recorded.
+    NoGraph,
+}
+
+/// A progress row at zero for every listed op and view.
+fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Progress> {
+    listed
+        .iter()
+        .filter_map(|id| match &index.node(id).ok()?.kind {
+            NodeKind::Call { op, .. } => Some(op.clone()),
+            NodeKind::View { .. } => index.table_of(id).map(str::to_string),
+            _ => None,
+        })
+        .map(|name| (name, Progress::default()))
+        .collect()
+}
+
 /// The op key of a column's recipe, as `fg.ops` records it.
 fn recipe_op_key(
     index: &GraphIndex,
@@ -173,14 +223,18 @@ impl Coordinator {
         let index = GraphIndex::new(&plan.graph)?;
         let recipes = defined_recipes(&index, &plan.graph)?;
         let outputs = self.catalog.tables_committed_by(&plan.job_id).await?;
+        // A job leased again after a restart goes on from the counters its last commit saved.
+        let mut progress = counted(&index, &plan.listed);
+        progress.extend(self.saved_progress(&plan.job_id).await?);
         self.running.lock().unwrap().insert(
             plan.job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
-                progress: Mutex::default(),
+                progress: Mutex::new(progress.clone()),
+                counters: Counters::SinceAdopted,
                 recipes,
                 outputs: Mutex::new(outputs.into_iter().collect()),
-                saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
+                saved: tokio::sync::Mutex::new(Some(progress)),
             }),
         );
         Ok(())
@@ -208,6 +262,7 @@ impl Coordinator {
         // change, and with `limit=` as the roots it caps (design §3.4, §3.9).
         if req.follow || req.limit.is_some() {
             live_tables.extend(index.editable_reads(&listed));
+            live_tables.extend(self.reopened_editable_reads(&index, &listed).await?);
         }
         crate::streaming::check(&index, &listed, &live_tables, req.follow)?;
         self.check_upstream(&index, &req, &listed, &live_tables)
@@ -658,27 +713,26 @@ impl Coordinator {
             })
             .collect();
         self.catalog.record_identities(&job_id, &identities).await?;
+        let mut codes: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for i in &identities {
+            codes
+                .entry(i.table.clone())
+                .or_default()
+                .insert(i.part.clone(), i.code.clone());
+        }
         self.catalog
             .set_job_inputs(&job_id, &serde_json::Value::Array(inputs).to_string())
             .await?;
         self.catalog
             .set_job_status(&job_id, "running", None)
             .await?;
-        // Every listed op and view has a progress row from the start, at zero.
-        let progress = listed
-            .iter()
-            .filter_map(|id| match &index.node(id).ok()?.kind {
-                NodeKind::Call { op, .. } => Some(op.clone()),
-                NodeKind::View { .. } => index.table_of(id).map(str::to_string),
-                _ => None,
-            })
-            .map(|name| (name, Progress::default()))
-            .collect();
+        let progress = counted(&index, &listed);
         self.running.lock().unwrap().insert(
             job_id.clone(),
             Arc::new(Running {
                 cancelled: AtomicBool::new(false),
                 progress: Mutex::new(progress),
+                counters: Counters::Whole,
                 recipes: recipes.clone(),
                 outputs: Mutex::default(),
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
@@ -700,6 +754,7 @@ impl Coordinator {
             recipes: pinned,
             refresh: req.refresh.into_iter().collect(),
             limit: req.limit,
+            codes,
             follow: req.follow,
             calls: streaming.calls,
             loops: streaming.loops,
@@ -716,9 +771,10 @@ impl Coordinator {
     /// planning fails when such a step, upstream through any chain, holds rows its definition
     /// here no longer computes, or a sample of a run with `limit=` (unless this run has a
     /// limit too). The error names each step, the rows it reads (an upper bound of the rows
-    /// to redo) and the run that brings them and the steps between up to date. Exempt: reads
+    /// to redo) and the run that brings them and the steps between up to date. A step the
+    /// script does not define is checked against its current definition. Exempt: reads
     /// pinned with `FOR VERSION AS OF`, steps reading no table (sources), feedback loops and
-    /// actors, and tables this script does not define (read as their definitions left them).
+    /// actors.
     async fn check_upstream(
         &self,
         index: &GraphIndex<'_>,
@@ -727,6 +783,16 @@ impl Coordinator {
         live_tables: &BTreeSet<String>,
     ) -> Result<()> {
         let in_loops: BTreeSet<String> = index.loops().into_iter().flatten().collect();
+        // The current recipe of each column: table → column → recipe version.
+        let mut current: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for r in self.catalog.current_recipes().await? {
+            current
+                .entry(r.table_name)
+                .or_default()
+                .insert(r.column, r.version);
+        }
+        // The graphs of earlier jobs whose code keys are derived from what they ran.
+        let mut graphs: HashMap<String, Option<fg_protocol::GraphSpec>> = HashMap::new();
         // A step's name → the names of the unlisted steps that read it.
         let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // A step's name → why it is not current, and its node when the script defines it.
@@ -748,13 +814,25 @@ impl Coordinator {
                 if !live_tables.contains(table) {
                     parts.push(("", index.producer(table)));
                 }
-                for c in index.table(table).map_or(&[][..], |s| s.columns.as_slice()) {
-                    if !c.name.starts_with('~')
-                        && columns
-                            .as_ref()
-                            .is_none_or(|cs| cs.contains(&c.name.as_str()))
-                    {
+                let reads = |c: &str| {
+                    !c.starts_with('~') && columns.as_ref().is_none_or(|cs| cs.contains(&c))
+                };
+                let spec = index.table(table).ok();
+                for c in spec.map_or(&[][..], |s| s.columns.as_slice()) {
+                    if reads(&c.name) {
                         parts.push((c.name.as_str(), Some(index.node(&c.node)?)));
+                    }
+                }
+                // A table the script reopens or only names in SQL: its current columns the
+                // script does not define.
+                if spec.is_none_or(|s| matches!(s.source, TableSource::Existing)) {
+                    for c in current.get(table).into_iter().flat_map(|cs| cs.keys()) {
+                        if !c.starts_with('~')
+                            && index.reads_column(node, table, c)
+                            && !spec.is_some_and(|s| s.columns.iter().any(|d| d.name == *c))
+                        {
+                            parts.push((c.as_str(), None));
+                        }
                     }
                 }
                 let mut unseen = Vec::new();
@@ -786,30 +864,61 @@ impl Coordinator {
                 let wanted: Vec<&str> = unseen.iter().map(|(p, _, _)| *p).collect();
                 let writers = self.catalog.writers(table, &wanted).await?;
                 for (part, n, name) in unseen {
-                    let Some(w) = writers.get(part) else { continue };
-                    if w.limited && req.limit.is_none() {
-                        let mut why = format!("holds the sample of job {} (limit=)", w.job);
+                    let Some(list) = writers.get(part) else {
+                        continue;
+                    };
+                    if list[0].limited && req.limit.is_none() {
+                        let mut why = format!("holds the sample of job {} (limit=)", list[0].job);
                         if n.is_none() {
                             why.push_str("; this script does not define it: define it here");
                         }
                         behind.insert(name, (why, None));
                         continue;
                     }
-                    let Some(n) = n else { continue };
-                    let exempt = in_loops.contains(&n.id)
-                        || (index.reads(n).is_empty() && index.deps(n).is_empty())
-                        || matches!(
-                            &n.kind,
-                            NodeKind::Call {
-                                shape: Shape::Actor,
-                                ..
+                    let stored = self.stored_code(list, table, part, &mut graphs).await?;
+                    let (current, what) = match n {
+                        Some(n) => {
+                            let exempt = in_loops.contains(&n.id)
+                                || (index.reads(n).is_empty() && index.deps(n).is_empty())
+                                || matches!(
+                                    &n.kind,
+                                    NodeKind::Call {
+                                        shape: Shape::Actor,
+                                        ..
+                                    }
+                                );
+                            if exempt {
+                                continue;
                             }
+                            (crate::streaming::code_key(index, n).to_hex(), kind_of(n))
+                        }
+                        None => match self.current_code(table, part, &current).await? {
+                            Some(c) => (c, "its current definition".to_string()),
+                            None => continue,
+                        },
+                    };
+                    let mut why = match stored {
+                        Stored::Exempt => continue,
+                        Stored::Current(c, _) if c == current => continue,
+                        Stored::Current(_, job) => {
+                            format!("{what} changed since job {job} computed it")
+                        }
+                        Stored::Mixed { newest, older } => format!(
+                            "job {newest}, which did not complete, computed part of it with other code \
+                             than job {older}"
+                        ),
+                        Stored::Unknown(job) => format!(
+                            "job {job} recorded no code for it (a store from before 0.4.0, or a \
+                             catalog rebuilt from commit logs without it): run it again"
+                        ),
+                    };
+                    if n.is_none() {
+                        why.push_str(
+                            "; this script does not define it: list it to run its current \
+                             definition, or define it here",
                         );
-                    let code = crate::streaming::code_key(index, n).to_hex();
-                    if !exempt && w.code.as_ref().is_some_and(|c| *c != code) {
-                        let why = format!("{} changed since job {} computed it", kind_of(n), w.job);
-                        behind.insert(name, (why, Some(n)));
                     }
+                    behind.insert(name, (why, n));
                 }
             }
         }
@@ -873,7 +982,9 @@ impl Coordinator {
     pub async fn record_outputs(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
         let running = self.running.lock().unwrap().remove(job_id);
         let Some(r) = running else {
-            return Ok(BTreeMap::new());
+            let mut progress = self.saved_progress(job_id).await?;
+            self.count_failed(job_id, &mut progress).await?;
+            return Ok(progress);
         };
         let outputs = r.outputs.lock().unwrap().clone();
         try_join_all(outputs.iter().map(|t| async move {
@@ -885,10 +996,198 @@ impl Coordinator {
         .await?;
         let mut saved = r.saved.lock().await;
         *saved = None;
-        let progress = r.progress.lock().unwrap().clone();
+        let mut progress = r.progress.lock().unwrap().clone();
+        if let Counters::SinceAdopted = r.counters {
+            self.count_failed(job_id, &mut progress).await?;
+        }
         let json = serde_json::to_string(&progress).map_err(Error::storage)?;
         self.catalog.set_job_progress(job_id, &json).await?;
         Ok(progress)
+    }
+
+    /// The counters a job's last commit wrote to the catalog.
+    async fn saved_progress(&self, job_id: &str) -> Result<BTreeMap<String, Progress>> {
+        match self.catalog.job_progress(job_id).await? {
+            Some(json) => serde_json::from_str(&json).map_err(Error::storage),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// The code a part's stored cells were computed with, from the jobs that committed it
+    /// (`Catalog::writers`, newest first).
+    async fn stored_code(
+        &self,
+        writers: &[fg_catalog::Writer],
+        table: &str,
+        part: &str,
+        graphs: &mut HashMap<String, Option<fg_protocol::GraphSpec>>,
+    ) -> Result<Stored> {
+        let mut codes: Vec<(&str, String)> = Vec::new();
+        for w in writers {
+            let code = match &w.code {
+                WriterCode::Recorded(c) => c.clone(),
+                WriterCode::NotComputed => continue,
+                WriterCode::Unrecorded => {
+                    match self.derived_code(&w.job, table, part, graphs).await? {
+                        Derived::Code(c) => c,
+                        Derived::Exempt => return Ok(Stored::Exempt),
+                        Derived::NotDefined => continue,
+                        Derived::NoGraph => return Ok(Stored::Unknown(w.job.clone())),
+                    }
+                }
+            };
+            codes.push((&w.job, code));
+        }
+        let Some((newest, code)) = codes.first().cloned() else {
+            return Ok(Stored::Exempt);
+        };
+        match codes.iter().find(|(_, c)| *c != code) {
+            Some((older, _)) => Ok(Stored::Mixed {
+                newest: newest.to_string(),
+                older: older.to_string(),
+            }),
+            None => Ok(Stored::Current(code, newest.to_string())),
+        }
+    }
+
+    /// The code key of `part` of `table` in the graph job `job` was submitted with, for a
+    /// job that recorded none (it ran before code keys were recorded).
+    async fn derived_code(
+        &self,
+        job: &str,
+        table: &str,
+        part: &str,
+        graphs: &mut HashMap<String, Option<fg_protocol::GraphSpec>>,
+    ) -> Result<Derived> {
+        if !graphs.contains_key(job) {
+            let graph = self
+                .catalog
+                .job_graph(job)
+                .await?
+                .and_then(|g| serde_json::from_str(&g).ok());
+            graphs.insert(job.to_string(), graph);
+        }
+        let Some(graph) = &graphs[job] else {
+            return Ok(Derived::NoGraph);
+        };
+        let index = GraphIndex::new(graph)?;
+        let node = match part {
+            "" => index.producer(table),
+            c => index.column_node(table, c),
+        };
+        let Some(n) = node.filter(|n| index.stores(n)) else {
+            return Ok(Derived::NotDefined);
+        };
+        let code = crate::streaming::code_key(&index, n).to_hex();
+        let exempt = index.reads(n).is_empty() && index.deps(n).is_empty()
+            || index.loops().into_iter().flatten().any(|id| id == n.id)
+            || matches!(
+                &n.kind,
+                NodeKind::Call {
+                    shape: Shape::Actor,
+                    ..
+                }
+            );
+        Ok(match exempt {
+            true => Derived::Exempt,
+            false => Derived::Code(code),
+        })
+    }
+
+    /// The code key of the current definition of a part the script does not define: a
+    /// column's current recipe, a stored view's SQL, or what the latest job planning an op
+    /// output's rows recorded. `None` when the catalog has none.
+    async fn current_code(
+        &self,
+        table: &str,
+        part: &str,
+        recipes: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<Option<String>> {
+        if !part.is_empty() {
+            let base = recipes
+                .get(table)
+                .and_then(|cs| cs.get(part))
+                .and_then(|v| Key::from_hex(v));
+            return Ok(base.map(|k| {
+                let mut h = Hasher::new("fg-code");
+                h.raw(&k.0);
+                h.finish().to_hex()
+            }));
+        }
+        if let Some(v) = self.catalog.view(table).await?.filter(|v| v.stored) {
+            let mut h = Hasher::new("fg-code");
+            h.field(fg_sql::normalized_sql(&v.sql).as_bytes());
+            h.field(v.params.as_bytes());
+            return Ok(Some(h.finish().to_hex()));
+        }
+        Ok(self.catalog.latest_code(table, "").await?.map(|(_, c)| c))
+    }
+
+    /// The editable tables listed nodes read that the client sent as existing tables (a
+    /// stored recipe's arguments, a table's other sources): roots like any editable table.
+    async fn reopened_editable_reads(
+        &self,
+        index: &GraphIndex<'_>,
+        listed: &BTreeSet<String>,
+    ) -> Result<BTreeSet<String>> {
+        let mut out = BTreeSet::new();
+        for id in listed {
+            for (t, _) in index.reads(index.node(id)?) {
+                if out.contains(t)
+                    || !index
+                        .table(t)
+                        .is_ok_and(|s| matches!(s.source, TableSource::Existing))
+                {
+                    continue;
+                }
+                if self
+                    .catalog
+                    .table(t)
+                    .await?
+                    .is_some_and(|r| r.kind == "editable")
+                {
+                    out.insert(t.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Raise the `failed` of each op in `progress` to its failed rows and calls in
+    /// `fg.errors`, which outlive the counters of a coordinator that restarted while the job
+    /// ran.
+    async fn count_failed(
+        &self,
+        job_id: &str,
+        progress: &mut BTreeMap<String, Progress>,
+    ) -> Result<()> {
+        let query = "SELECT op, count(DISTINCT coalesce(_id, call)) AS n FROM fg.errors \
+                     WHERE job = ? AND op <> '' GROUP BY op";
+        let params = fg_sql::Params::Positional(vec![job_id.into()]);
+        let batches: Vec<_> = self
+            .sql
+            .query(query, &params, &fg_sql::Snapshot::default())
+            .await?
+            .try_collect()
+            .await
+            .map_err(Error::storage)?;
+        for b in &batches {
+            let ops = b.column(0).as_string_opt::<i32>();
+            let counts = b
+                .column(1)
+                .as_primitive_opt::<arrow_array::types::Int64Type>();
+            let (Some(ops), Some(counts)) = (ops, counts) else {
+                return Err(Error::Storage("fg.errors counts of a job".into()));
+            };
+            for (op, n) in ops.iter().zip(counts.iter()) {
+                if let (Some(op), Some(n)) = (op, n)
+                    && let Some(e) = progress.get_mut(op)
+                {
+                    e.failed = e.failed.max(n as u64);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Write a running job's counters to the catalog when they changed since the last
@@ -949,10 +1248,7 @@ impl Coordinator {
         if let Some(r) = self.running.lock().unwrap().get(job_id) {
             return Ok(r.progress.lock().unwrap().clone());
         }
-        match self.catalog.job_progress(job_id).await? {
-            Some(json) => serde_json::from_str(&json).map_err(Error::storage),
-            None => Ok(BTreeMap::new()),
-        }
+        self.saved_progress(job_id).await
     }
 
     /// Per-op counters of every job this coordinator runs.
@@ -1081,5 +1377,21 @@ impl ControlPlane for Coordinator {
     fn index_cache(&self, op: &str) -> BoxFuture<'_, Result<()>> {
         let table = format!("cache:{op}");
         Box::pin(async move { fg_cache::index_cache(&self.tables, &table).await })
+    }
+
+    fn report_produced(&self, _table: &str, _version: u64) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async {
+            Err(Error::Planning(
+                "only a split job on a cluster tails a table".into(),
+            ))
+        })
+    }
+
+    fn produced(&self, _table: &str) -> BoxFuture<'_, Result<Option<u64>>> {
+        Box::pin(async {
+            Err(Error::Planning(
+                "only a split job on a cluster tails a table".into(),
+            ))
+        })
     }
 }

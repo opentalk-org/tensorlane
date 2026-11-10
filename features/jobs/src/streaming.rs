@@ -151,6 +151,14 @@ impl Identities<'_, '_> {
                 h.field(kind)
                     .field(table.as_bytes())
                     .field(&v.to_le_bytes());
+                // A root `limit=` caps is its first rows only.
+                if let Some(l) = self
+                    .inputs
+                    .limit
+                    .filter(|_| self.inputs.live_tables.contains(table))
+                {
+                    h.field(b"limit").field(&l.to_le_bytes());
+                }
             }
         }
         if let Ok(spec) = self.index.table(table) {

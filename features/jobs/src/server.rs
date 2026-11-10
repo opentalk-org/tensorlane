@@ -321,6 +321,14 @@ struct JobEntry {
     /// Nodes other than the home node that run its workers (not partition leases).
     #[serde(skip)]
     placed: Vec<String>,
+    /// Per table a split job's leases read as it commits (`SplitPlan::tailed`), the version
+    /// holding every row its source wrote, once the home node reported it.
+    #[serde(default)]
+    produced: BTreeMap<String, u64>,
+    /// A client cancelled it: kept across coordinator and node restarts, so a lease handed
+    /// out again ends it instead of running it.
+    #[serde(default)]
+    cancelled: bool,
 }
 
 /// The partition leases of a job: handed to node runtimes as they ask, moved off slow nodes
@@ -469,9 +477,11 @@ fn partitionable(plan: &JobPlan) -> bool {
 
 /// The per-row part of a job that splits by partition while its other listed steps (1→N
 /// ops among them) run on the home node, reading its rows as they come (design §7): its
-/// listed 1→1 columns, over tables no listed step produces, and those tables. `None` when there is no such part or
-/// nothing else to run, or the job reads live inputs, loops, follows or has a `limit`.
-fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+/// listed 1→1 columns, over tables no listed step produces or a listed source fills in
+/// this job (`Split::tailed`, on its `first` lease only: run again, the source rewrites rows
+/// it wrote), and those tables. `None` when there is no such part or nothing else to run,
+/// or the job reads live inputs, loops, follows or has a `limit`.
+fn split_part(plan: &JobPlan, first: bool) -> Option<Split> {
     use fg_protocol::{NodeKind, Shape};
     if plan.follow || !plan.loops.is_empty() || !plan.live_tables.is_empty() || plan.limit.is_some()
     {
@@ -488,8 +498,23 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
             _ => None,
         }
     };
-    let (mut producers, mut tables, mut home_columns) =
-        (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    // A source without `resume=` filling a table with no version yet appends its rows in
+    // table order, which the leases read as they commit.
+    let tails = |t: &str| {
+        first
+            && plan.new_tables.contains(t)
+            && index.producer(t).is_some_and(|p| {
+                matches!(
+                    p.kind,
+                    NodeKind::Call {
+                        shape: Shape::Source,
+                        ..
+                    }
+                ) && index.op_of(p).is_none_or(|o| o.options.resume.is_none())
+            })
+    };
+    let mut split = Split::default();
+    let mut home_columns = BTreeSet::new();
     for id in &plan.listed {
         match &index.node(id).ok()?.kind {
             NodeKind::Call {
@@ -500,10 +525,13 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
                     .producer(&t)
                     .is_some_and(|p| plan.listed.contains(&p.id))
                 {
-                    return None;
+                    if !tails(&t) {
+                        return None;
+                    }
+                    split.tailed.insert(t.clone());
                 }
-                producers.insert(id.clone());
-                tables.insert(t);
+                split.producers.insert(id.clone());
+                split.tables.insert(t);
             }
             NodeKind::Call {
                 shape: Shape::RowStream,
@@ -515,9 +543,17 @@ fn split_part(plan: &JobPlan) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
             _ => {}
         }
     }
-    let rest = plan.listed.len() - producers.len();
-    (rest > 0 && !producers.is_empty() && tables.is_disjoint(&home_columns))
-        .then_some((producers, tables))
+    let rest = plan.listed.len() - split.producers.len();
+    (rest > 0 && !split.producers.is_empty() && split.tables.is_disjoint(&home_columns))
+        .then_some(split)
+}
+
+/// What `split_part` gives a split job's leases.
+#[derive(Default)]
+struct Split {
+    producers: BTreeSet<String>,
+    tables: BTreeSet<String>,
+    tailed: BTreeSet<String>,
 }
 
 /// What survives a coordinator restart: the jobs not finished yet and the lease generation
@@ -1322,18 +1358,32 @@ impl Server {
             let running: Vec<(String, u64)> =
                 serde_json::from_value(args["jobs"].clone()).unwrap_or_default();
             let mut adopted = Vec::new();
+            let mut cancelled = Vec::new();
+            let mut ended = Vec::new();
             {
                 let mut jobs = self.jobs.lock().unwrap();
                 for (job, generation) in running {
-                    if let Some(e) = jobs.get_mut(&job)
-                        && e.generation == generation
-                        && e.home.is_none()
-                    {
-                        tracing::info!(%job, node = %id, generation, "adopted after rejoin");
-                        e.home = Some(id.clone());
-                        adopted.push((e.project.clone(), e.plan.clone()));
+                    let Some(e) = jobs
+                        .get_mut(&job)
+                        .filter(|e| e.generation == generation && e.home.is_none())
+                    else {
+                        // Ended meanwhile, or leased again elsewhere: the node stops it.
+                        ended.push(job);
+                        continue;
+                    };
+                    if e.cancelled {
+                        cancelled.push((job.clone(), e.project.clone(), e.plan.clone()));
+                        jobs.remove(&job);
+                        continue;
                     }
+                    tracing::info!(%job, node = %id, generation, "adopted after rejoin");
+                    e.home = Some(id.clone());
+                    adopted.push((e.project.clone(), e.plan.clone()));
                 }
+            }
+            for job in ended {
+                tracing::info!(%job, node = %id, "ended while its node was away");
+                let _ = peer.send_message(Message::Cancel { job }).await;
             }
             for (project, plan) in adopted {
                 self.project(&project)
@@ -1341,6 +1391,19 @@ impl Server {
                     .coordinator
                     .adopt(&plan)
                     .await?;
+            }
+            // A cancel the node may have missed while it was away: it ends the job now.
+            if !cancelled.is_empty() {
+                self.save()?;
+            }
+            for (job, project, plan) in cancelled {
+                let _ = peer
+                    .send_message(Message::Cancel { job: job.clone() })
+                    .await;
+                let host = self.project(&project).await?;
+                host.coordinator.adopt(&plan).await?;
+                host.finish(&job, JobOutcome::Cancelled).await?;
+                self.job_done(&job).await;
             }
         }
         let identity = self.authority.issue(
@@ -1976,15 +2039,28 @@ impl Server {
     }
 
     async fn lease(&self, job_id: &str) -> Result<()> {
-        let (project, mut plan) = {
+        let (project, mut plan, first, cancelled) = {
             let jobs = self.jobs.lock().unwrap();
             let j = jobs
                 .get(job_id)
                 .ok_or_else(|| Error::NotFound(format!("job {job_id}")))?;
-            (j.project.clone(), j.plan.clone())
+            (
+                j.project.clone(),
+                j.plan.clone(),
+                j.generation == 0,
+                j.cancelled,
+            )
         };
         plan.split = None;
         let host = self.project(&project).await?;
+        if cancelled {
+            self.jobs.lock().unwrap().remove(job_id);
+            self.save()?;
+            host.coordinator.adopt(&plan).await?;
+            host.finish(job_id, JobOutcome::Cancelled).await?;
+            self.job_done(job_id).await;
+            return Ok(());
+        }
         host.coordinator.adopt(&plan).await?;
         self.ensure_seen(&project, &plan.stores).await;
         let nodes = self.working_nodes(&project);
@@ -2011,9 +2087,9 @@ impl Server {
                 .await;
         }
         if nodes.len() > 1
-            && let Some((producers, tables)) = split_part(&plan)
+            && let Some(split) = split_part(&plan, first)
             && self
-                .lease_split(job_id, &project, &host, &plan, &nodes, producers, tables)
+                .lease_split(job_id, &project, &host, &plan, &nodes, split)
                 .await?
         {
             return Ok(());
@@ -2164,7 +2240,6 @@ impl Server {
     /// the nodes that can host that part's workers, which push their rows to the home node
     /// running the other steps. `false`: no node but the home node could run a lease, so
     /// the job runs whole on one node.
-    #[allow(clippy::too_many_arguments)]
     async fn lease_split(
         &self,
         job_id: &str,
@@ -2172,9 +2247,13 @@ impl Server {
         host: &ProjectHost,
         plan: &JobPlan,
         nodes: &[Arc<NodeEntry>],
-        producers: BTreeSet<String>,
-        tables: BTreeSet<String>,
+        split: Split,
     ) -> Result<bool> {
+        let Split {
+            producers,
+            tables,
+            tailed,
+        } = split;
         let (home, home_placement) = self.plan_placement(project, plan, nodes.to_vec())?;
         // The leases place only the workers of the per-row part.
         let index = fg_graph::GraphIndex::new(&plan.graph)?;
@@ -2219,6 +2298,7 @@ impl Server {
             home_addr,
             producers,
             tables,
+            tailed,
             ranges: ranges.clone(),
         });
         let generation = self.generation.fetch_add(1, Ordering::SeqCst);
@@ -2586,14 +2666,10 @@ impl Server {
             "edit_commit" => {
                 let host = self.project(project()?).await?;
                 let edit = fg_tables::Edit::from_wire(&args["edit"], body)?;
-                let table = edit.table.clone();
-                Ok(match host.commit_edit(edit).await? {
-                    fg_tables::Committed::Version(v) => {
-                        if let Some(v) = v {
-                            self.edited(project()?, &host, &table, v).await;
-                        }
-                        json!({"version": v})
-                    }
+                let (project, table) = (project()?, edit.table.clone());
+                let announce = async |v| self.edited(project, &host, &table, v).await;
+                Ok(match host.commit_edit(edit, announce).await? {
+                    fg_tables::Committed::Version(v) => json!({"version": v}),
                     fg_tables::Committed::Stale => json!({"stale": true}),
                 })
             }
@@ -2669,6 +2745,28 @@ impl Server {
                     None => Value::Null,
                 })
             }
+            "produced" => {
+                let (job, table) = (arg_str(args, "job")?, arg_str(args, "table")?);
+                let jobs = self.jobs.lock().unwrap();
+                Ok(jobs
+                    .get(job)
+                    .and_then(|j| j.produced.get(table))
+                    .map_or(Value::Null, |v| json!(v)))
+            }
+            "report_produced" => {
+                let (job, table) = (arg_str(args, "job")?, arg_str(args, "table")?);
+                let v = args["version"]
+                    .as_u64()
+                    .ok_or_else(|| Error::Protocol("report_produced needs a version".into()))?;
+                let mut jobs = self.jobs.lock().unwrap();
+                let Some(j) = jobs.get_mut(job) else {
+                    return Ok(Value::Null);
+                };
+                j.produced.insert(table.to_string(), v);
+                drop(jobs);
+                self.save()?;
+                Ok(Value::Null)
+            }
             "chunk_done" => {
                 self.chunk_done(
                     arg_str(args, "job")?,
@@ -2714,6 +2812,11 @@ impl Server {
             "finished" => {
                 let job = arg_str(args, "job")?;
                 self.check_generation(project()?, job, args["generation"].as_u64().unwrap_or(0))?;
+                // A job whose entry is gone ended here (cancelled with no node running it, a
+                // store or node lost): the node stopping it changes nothing.
+                if !self.jobs.lock().unwrap().contains_key(job) {
+                    return Ok(Value::Null);
+                }
                 let host = self.project(project()?).await?;
                 let outcome = match arg_str(args, "status")? {
                     "succeeded" => JobOutcome::Succeeded,
@@ -2914,12 +3017,18 @@ impl Server {
                 let job = arg_str(&args, "job")?;
                 host.own_job(job).await?;
                 host.cancel(job);
-                // A partitioned job with no lease running ends now; else when they stop.
-                let idle = self.jobs.lock().unwrap().get_mut(job).and_then(|j| {
-                    let c = j.chunks.as_mut()?;
-                    c.cancel();
-                    Some(c.running.is_empty() && !matches!(c.home, HomePart::Running))
+                // A job no node runs ends now; else when its nodes stop it.
+                let idle = self.jobs.lock().unwrap().get_mut(job).map(|j| {
+                    j.cancelled = true;
+                    match j.chunks.as_mut() {
+                        Some(c) => {
+                            c.cancel();
+                            c.running.is_empty() && !matches!(c.home, HomePart::Running)
+                        }
+                        None => j.home.is_none(),
+                    }
                 });
+                self.save()?;
                 if idle == Some(true) {
                     self.jobs.lock().unwrap().remove(job);
                     self.save()?;
@@ -3151,6 +3260,7 @@ impl Server {
             recipes: Default::default(),
             refresh: Default::default(),
             limit: None,
+            codes: Default::default(),
             follow: false,
             calls: Default::default(),
             loops: Default::default(),
@@ -3177,6 +3287,8 @@ impl Server {
                 redone: false,
                 chunks: None,
                 placed: Vec::new(),
+                produced: BTreeMap::new(),
+                cancelled: false,
             },
         );
         if let Err(e) = self.lease(&id).await {

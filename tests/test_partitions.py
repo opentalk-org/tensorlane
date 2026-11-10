@@ -14,7 +14,7 @@ import time
 import pytest
 
 import fieldgraph as fg
-from conftest import Cluster, progress, rows, wait_for
+from conftest import Cluster, fg_cli, progress, rows, wait_for
 from fieldgraph import _native
 
 
@@ -198,6 +198,30 @@ def test_scale_out_gives_what_one_node_gives(tmp_path, monkeypatch, module, coun
         finally:
             c.close()
     assert results[0] == results[1]
+
+
+def test_a_partitioned_job_is_leased_again_after_a_coordinator_restart(
+    tmp_path, monkeypatch, module, counter
+):
+    """A restarted coordinator does not know the partition leases it handed out: nodes do
+    not report them when they rejoin, and the job is leased again after the rejoin grace."""
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h)
+        m = ops(module, counter.path, slow_host="a", delay=0.02)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(600)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d)
+        wait_for(lambda: len(counter()) > 100, what="rows computed")
+        c.kill_server()
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert p2.job(job.id).wait(180).status == "succeeded", p2.job(job.id)._error
+        assert rows(p2, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 600
+    finally:
+        c.close()
 
 
 def test_partition_count_is_fixed_per_project(tmp_path, monkeypatch):
@@ -403,6 +427,35 @@ def streaming_ops(module, ec, slow=0.0):
             note(op="split", x=d)
             yield {{"part": 0, "v": d}}
             yield {{"part": 1, "v": -d}}
+
+        def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
+            for r in rows:
+                if r["x"] % 10 == 0:
+                    time.sleep(0.02)
+                yield {{"id": r["id"], "x": r["x"]}}
+
+        def numbers(n: int, pause: float = 0.0) -> Iterator[dict]:
+            for i in range(n):
+                if i % 20 == 0:
+                    time.sleep(pause)
+                yield {{"id": f"r{{i}}", "x": i}}
+
+        def numbers_in_commits(n: int, k: int, table: str) -> Iterator[dict]:
+            import lance
+
+            def rows():
+                try:
+                    return lance.dataset(table).count_rows()
+                except (OSError, ValueError):
+                    return 0
+
+            for i in range(n):
+                yield {{"id": f"r{{i}}", "x": i}}
+                if (i + 1) % k == 0:
+                    deadline = time.monotonic() + 120
+                    while rows() <= i:
+                        assert time.monotonic() < deadline, f"rows to {{i}} not committed"
+                        time.sleep(0.01)
         """
     )
 
@@ -449,6 +502,139 @@ def test_per_row_rows_stream_from_every_node_into_a_consumer_in_order(tmp_path, 
         c.close()
 
 
+def test_a_source_and_its_1_to_1_column_in_one_job_split_by_partition(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out).wait(180)
+        assert job.status == "succeeded", job._error
+        leases = catalog(
+            c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+        )
+        assert len(leases) == 3 and sum(hi - lo for lo, hi in leases) == 1024, leases
+        ec = counter()
+        doubled = [e for e in ec if e["op"] == "double"]
+        assert sorted(e["x"] for e in doubled) == list(range(1500)), "each row computed once"
+        assert {e["host"] for e in doubled} == {"a", "b", "c"}
+        consumed = [e for e in ec if e["op"] == "consume"]
+        assert [e["x"] for e in consumed] == list(range(1500)), "the consumer reads rows in table order"
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 1500
+    finally:
+        c.close()
+
+
+def test_leases_tailing_a_source_read_each_row_once_across_compactions(
+    tmp_path, monkeypatch, module, counter
+):
+    import lance
+
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="50")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers_in_commits), fg.op(m.double), fg.op(m.consume)
+        # Each 40 rows wait for their commit: 100 commits of rows, past the 64 that
+        # start a compaction, however slow the host.
+        n = 4000
+        path = str(pathlib.Path(c.store) / "local" / p.name / "tables" / "nums.lance")
+        t = p.table("nums", source(n=n, k=40, table=path))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out).wait(300)
+        assert job.status == "succeeded", job._error
+        assert sorted(e["x"] for e in counter() if e["op"] == "double") == list(range(n))
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(n)]
+        ds = lance.dataset(path)
+        versions = [ds.checkout_version(v["version"]) for v in ds.versions()]
+        ids = [{f.fragment_id for f in v.get_fragments()} for v in versions]
+        rewrote = next(i for i in range(1, len(ids)) if ids[i - 1] - ids[i])
+        assert versions[rewrote].count_rows() < n, "a compaction ran while the source still wrote"
+    finally:
+        c.close()
+
+
+def test_a_lease_node_lost_while_tailing_a_source_leaves_no_gaps(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="300")
+    try:
+        nodes = {h: c.node(h, ["cpu"], args=("--memory", "3GB")) for h in ("a", "b", "c")}
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path, slow=0.01)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500, pause=0.05))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out)
+        wait_for(
+            lambda: (
+                sum(e["op"] == "consume" for e in counter()) > 100
+                and sum(e["host"] == "b" for e in counter()) > 50
+            ),
+            90,
+            "rows from node b at the consumer",
+        )
+        nodes["b"].kill()
+        assert rows(p, "SELECT count(*) AS n FROM nums")[0]["n"] < 1500, "the source still writes"
+        assert job.wait(240).status == "succeeded", job._error
+        assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 1500
+        consumed = [e["x"] for e in counter() if e["op"] == "consume"]
+        assert consumed == list(range(1500))
+    finally:
+        c.close()
+
+
+def test_a_split_job_leased_again_while_its_source_writes_runs_whole(tmp_path, monkeypatch, module, counter):
+    """A job leased again runs its source again, which rewrites the rows it wrote: leases
+    tailing the table would read those rows out of table order. It runs on one node."""
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="300", FG_REJOIN_GRACE_MS="2000")
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        home = c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path, slow=0.01)
+        p = c.project(monkeypatch)
+        source, double, consume = fg.op(m.numbers), fg.op(m.double), fg.op(m.consume)
+        t = p.table("nums", source(n=1500, pause=0.2))
+        t["d"] = double(t.x)
+        out = p.table("out", consume(t))
+        p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+        p.worker("trainer", ops=[source, consume], hosts="trainer")
+        job = p.run(t, out)
+        wait_for(lambda: sum(e["op"] == "consume" for e in counter()) > 100, 90, "rows at the consumer")
+        c.kill_server()
+        home.kill()
+        c.start_server()
+        c.node("t2", ["trainer"])
+        p2 = fg.project(p.name, cluster=c.address)
+        assert rows(p2, "SELECT count(*) AS n FROM nums")[0]["n"] < 1500, "the source still writes"
+        assert p2.job(job.id).wait(240).status == "succeeded", p2.job(job.id)._error
+        assert rows(p2, "SELECT x, d FROM nums ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        assert rows(p2, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(1500)]
+        after = [e for e in counter() if e["op"] == "double" and e["host"] in ("a", "b", "c")]
+        assert after, "the per-row op ran on the cpu nodes"
+    finally:
+        c.close()
+
+
 def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:
@@ -477,6 +663,103 @@ def test_a_split_job_runs_its_1_to_n_ops_and_views_on_the_home_node(tmp_path, mo
         assert got == sorted([2 * i for i in range(600)] + [-2 * i for i in range(600)])
         assert sorted(r["v"] for r in rows(p, "SELECT v FROM pos")) == [2 * i for i in range(600)]
         assert rows(p, "SELECT x, d FROM out ORDER BY _pos") == [{"x": i, "d": 2 * i} for i in range(600)]
+    finally:
+        c.close()
+
+
+def split_consumer(c, p, m, t, counter):
+    """Run `consume` over `t` with `double` split across nodes; the `x`s it read, in order."""
+    double, consume = fg.op(m.double), fg.op(m.consume)
+    t["d"] = double(t.x)
+    out = p.table("out", consume(t))
+    p.worker("cpu", ops=[double], count=3, hosts="cpu", memory="1GB")
+    p.worker("trainer", ops=[consume], hosts="trainer")
+    job = p.run(t.d, out).wait(180)
+    assert job.status == "succeeded", job._error
+    leases = catalog(
+        c, p, "SELECT lo, hi FROM leases WHERE project = ? AND job = ? AND status = 'done'", [job.id]
+    )
+    assert len(leases) == 3, leases
+    return [e["x"] for e in counter() if e["op"] == "consume"]
+
+
+def test_a_split_job_reads_a_source_that_grew_after_a_later_one_in_table_order(
+    tmp_path, monkeypatch, module, counter
+):
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        a = p.table("a_in", [{"id": f"a{i}", "x": i} for i in range(60)])
+        b = p.table("b_in", [{"id": f"b{i}", "x": 1000 + i} for i in range(60)])
+        t = p.table("nums")
+        t.sources["a"] = a
+        t.sources["b"] = b
+        assert p.run(t).wait(180).status == "succeeded"
+        a.append([{"id": f"a{i}", "x": i} for i in range(60, 80)])
+        assert p.run(t).wait(180).status == "succeeded"
+        assert split_consumer(c, p, m, t, counter) == [*range(80), *range(1000, 1060)]
+    finally:
+        c.close()
+
+
+def test_a_split_job_reads_in_table_order_after_a_compaction_out_of_id_order(
+    tmp_path, monkeypatch, module, counter
+):
+    import lance
+
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        # Eight fragments have the `_id` index and the ninth not yet: the purge rewrites the
+        # eight into a fragment whose id follows the ninth's.
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(10)])
+        for k in range(1, 9):
+            t.append([{"id": f"r{i}", "x": i} for i in range(10 * k, 10 * k + 10)])
+        t.delete("r3")
+        fg_cli(p, "gc", FG_RETENTION="0")
+        ds = lance.dataset(f"{p._runtime.store_uri}/tables/nums.lance")
+        firsts = [f.to_table(columns=["_pos"]).column("_pos")[0].as_py() for f in ds.get_fragments()]
+        assert firsts != sorted(firsts), "the compaction put the fragments out of id order"
+        assert split_consumer(c, p, m, t, counter) == [x for x in range(90) if x != 3]
+    finally:
+        c.close()
+
+
+def test_a_split_job_reads_a_by_output_in_table_order(tmp_path, monkeypatch, module, counter):
+    import lance
+
+    c = Cluster(tmp_path)
+    try:
+        for h in ("a", "b", "c"):
+            c.node(h, ["cpu"], args=("--memory", "3GB"))
+        c.node("t", ["trainer"])
+        m = streaming_ops(module, counter.path)
+        p = c.project(monkeypatch)
+        events = p.table("events", [{"id": f"r{i:04d}", "x": i, "key": f"k{i % 20}"} for i in range(600)])
+        tag = fg.op(m.tag_slowly, by="key")
+        run = tag(events)
+        t = p.table("tagged", run.of(dict))
+        p.worker("tagger", ops=[tag], hosts="trainer")
+        job = p.run(run, t).wait(180)
+        assert job.status == "succeeded", job._error
+        want = [r["x"] for r in rows(p, "SELECT x FROM tagged ORDER BY _pos")]
+        assert want != sorted(want)
+        ds = lance.dataset(f"{p._runtime.store_uri}/tables/tagged.lance")
+        spans = sorted(
+            (pos[0], pos[-1])
+            for f in ds.get_fragments()
+            if (pos := f.to_table(columns=["_pos"]).column("_pos").to_pylist())
+        )
+        assert any(b[0] <= a[1] for a, b in zip(spans, spans[1:], strict=False)), "no fragments overlap"
+        assert split_consumer(c, p, m, t, counter) == want
     finally:
         c.close()
 
@@ -792,6 +1075,42 @@ def test_an_empty_catalog_is_rebuilt_from_the_commit_logs(tmp_path, monkeypatch,
         assert progress(p2.run(t2.d).wait(120))["double"]["done"] == 1, "only the late row"
         [(logs,)] = catalog(c, p2, "SELECT count(*) FROM logs WHERE project = ?")
         assert logs == len(list((c.tmp / "store" / "local" / p.name / "logs").rglob("*.fglog")))
+    finally:
+        c.close()
+
+
+def test_a_rebuilt_catalog_keeps_the_code_and_limit_of_each_step(tmp_path, monkeypatch, module):
+    """The commit logs carry the code key of each step a job computed and whether it ran
+    with limit=: a catalog rebuilt from them tells a step whose code changed, or that holds
+    a sample, as the lost catalog did."""
+    m = module("def add(x: int) -> int:\n    return x + 1\n")
+    c = Cluster(tmp_path)
+    try:
+        c.node("a")
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(20)])
+        t["d"] = fg.op(m.add)(t.x)
+        assert p.run(t.d).wait(120).status == "succeeded"
+        s = p.table("s", [{"id": f"r{i}", "x": i} for i in range(20)])
+        s["d"] = fg.op(m.add)(s.x)
+        assert p.run(s.d, limit=5).wait(120).status == "succeeded"
+        c.kill_server()
+        drop_catalog(c, p)
+        c.start_server()
+
+        p2 = fg.project(p.name, cluster=c.address)
+        t2, s2 = p2.table("nums"), p2.table("s")
+        t2["d"] = fg.op(m.add)(t2.x)
+        s2["d"] = fg.op(m.add)(s2.x)
+        v = p2.view("v", "SELECT _id, d FROM nums")
+        assert p2.run(v).wait(120).status == "succeeded", "the same code is current"
+        w = p2.view("w", "SELECT _id, d FROM s")
+        with pytest.raises(ValueError, match=r"s\.d: holds the sample of job \S+ \(limit=\)"):
+            p2.run(w)
+        m = module("def add(x: int) -> int:\n    return x + 2\n")
+        t2["d"] = fg.op(m.add)(t2.x)
+        with pytest.raises(ValueError, match=r"nums\.d: op 'add' changed since job \S+ computed it"):
+            p2.run(v)
     finally:
         c.close()
 

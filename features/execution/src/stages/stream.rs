@@ -130,6 +130,9 @@ pub(crate) async fn row_feed(
         if let Some(c) = column {
             h.field(c.as_bytes()).field(fields.join(".").as_bytes());
         }
+        if let Some(cap) = ctx.plan.cap(table) {
+            h.field(b"limit").field(&cap.to_le_bytes());
+        }
         ids.push(h.finish());
         params.push(Param {
             name: a.param.clone(),
@@ -960,6 +963,12 @@ impl StreamStage {
             let Some(now) = current.iter().find(|c| c.name == read.param) else {
                 return fresh;
             };
+            // Offsets into rows as they arrived name other rows of the table: start over.
+            if read.passes[0].order == fg_streaming::ReadOrder::Arrival {
+                limits.push((read.param.clone(), 0));
+                same = false;
+                continue;
+            }
             if skipped.is_empty()
                 && let Some(version) = self.same_bucket_rows(ctx, p, read, now).await
             {
@@ -1167,6 +1176,10 @@ impl StreamStage {
                 let readers = out.as_ref().filter(|_| replaced);
                 self.drop_after(ctx, p, keep_until, &run_calls, readers)
                     .await?;
+                // Readers in this job get the yields a resumed call keeps, then its own.
+                if keep_until.is_some() && !replaced {
+                    self.replay(ctx, &[p], out.as_ref()).await?;
+                }
             }
             let record = |status, rows_out, result_blob: Option<String>, cursor: Option<String>| {
                 CallRecord {

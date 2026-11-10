@@ -933,6 +933,126 @@ def test_continuous_job_survives_a_coordinator_restart(tmp_path, monkeypatch, mo
         c.close()
 
 
+def test_rows_failed_before_a_coordinator_restart_make_the_job_partial(tmp_path, monkeypatch, module):
+    gate = tmp_path / "gate"
+    m = module(
+        f"""
+        import os, time
+
+        def check(x: int) -> int:
+            if x < 0:
+                raise ValueError("negative")
+            return x
+
+        def held(x: int) -> int:
+            deadline = time.monotonic() + 120
+            while not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="6000")
+    try:
+        c.node("h1")
+        p = c.project(monkeypatch)
+        a = p.table("a", [{"id": "0", "x": 1}, {"id": "1", "x": -1}])
+        a["c"] = fg.op(m.check)(a.x)
+        b = p.table("b", [{"id": "0", "x": 1}])
+        held = fg.op(m.held)
+        b["h"] = held(b.x)
+        p.worker("holder", ops=[held])
+        job = p.run(a.c, b.h)
+        wait_for(lambda: progress(job).get("check", {}).get("failed"), what="the failed row")
+        c.kill_server()
+        c.start_server()
+        gate.touch()
+        p2 = fg.project(p.name, cluster=c.address)
+        assert p2.job(job.id).wait(120).status == "partial"
+    finally:
+        c.close()
+
+
+def test_a_cancelled_job_never_runs_again_when_its_node_comes_back(tmp_path, monkeypatch, module, counter):
+    m = module(
+        f"""
+        import json, time
+
+        def slow(x: int) -> int:
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"op": "slow", "x": x}}) + "\\n")
+            time.sleep(0.2)
+            return x
+
+        def same(x: int) -> int:
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
+    try:
+        first = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(200)])
+        t["s"] = fg.op(m.slow)(t.x)
+        job = p.run(t.s)
+        wait_for(lambda: counter(), what="the first call")
+        first.kill()
+        job.cancel()
+        assert job.wait(30).status == "cancelled"
+        seen = len(counter())
+        c.node("h2")
+        u = p.table("u", [{"id": "0", "x": 1}])
+        u["s"] = fg.op(m.same)(u.x)
+        assert p.run(u.s).wait(60).status == "succeeded"
+        assert job.status == "cancelled"
+        assert len(counter()) == seen, "the cancelled job ran again on h2"
+    finally:
+        c.close()
+
+
+def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, monkeypatch, module, counter):
+    m = module(
+        f"""
+        import json, time
+
+        def slow(x: int) -> int:
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"op": "slow", "x": x}}) + "\\n")
+            time.sleep(0.2)
+            return x
+        """
+    )
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="600000")
+    try:
+        node = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
+        t["s"] = fg.op(m.slow)(t.x)
+        job = p.run(t.s)
+        wait_for(lambda: counter(), what="the first call")
+        c.node("h2")  # serves queries while h1 is stopped
+        # The node cannot rejoin while the coordinator restarts and the job is cancelled.
+        os.kill(node.p.pid, signal.SIGSTOP)
+        try:
+            c.kill_server()
+            c.start_server()
+            p2 = fg.project(p.name, cluster=c.address)
+            p2.job(job.id).cancel()
+            assert p2.job(job.id).wait(30).status == "cancelled"
+            ended = rows(p2, "SELECT status, finished FROM fg.jobs WHERE id = ?", [job.id])
+        finally:
+            os.kill(node.p.pid, signal.SIGCONT)
+        wait_for(
+            lambda: rows(p2, "SELECT count(*) AS n FROM fg.workers WHERE alive") == [{"n": 0}],
+            30,
+            "the node to stop the job and its workers",
+        )
+        # The node reported the end before stopping its workers: the job's record stays.
+        assert rows(p2, "SELECT status, finished FROM fg.jobs WHERE id = ?", [job.id]) == ended
+        assert len(counter()) < 300
+    finally:
+        c.close()
+
+
 def test_work_goes_only_to_nodes_on_the_cluster_version(tmp_path, monkeypatch, module, counter):
     """`fg update` sets the version the cluster runs; a node on another one gets no work until
     it updates. These tests' `fg` is built by Cargo, which cannot install a version: the

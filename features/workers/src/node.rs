@@ -142,6 +142,14 @@ pub(crate) struct JobState {
     pub project: String,
     pub plan: JobPlan,
     pub generation: AtomicU64,
+    /// It runs on this node whole (its home node, not split, no partition leases): the job
+    /// a rejoin after a coordinator restart reports. A restarted coordinator does not know
+    /// the leases of split and partitioned jobs and leases those again.
+    whole: AtomicBool,
+    /// This node asks the coordinator for partition leases of it. The loop ends when the
+    /// coordinator has none left for it, or when a restarted coordinator no longer knows
+    /// them; a lease of the job after that starts the loop again.
+    leasing: AtomicBool,
     /// Where its workers run; the coordinator sends a new one when a machine holding some
     /// is lost.
     placement: Mutex<Vec<Placement>>,
@@ -751,6 +759,7 @@ impl NodeHost {
                 .lock()
                 .unwrap()
                 .iter()
+                .filter(|(_, j)| j.whole.load(Ordering::SeqCst))
                 .map(|(id, j)| (id.clone(), j.generation.load(Ordering::SeqCst)))
                 .collect();
             match join_coordinator(&self.opts, Some(&self.id), jobs).await {
@@ -830,7 +839,9 @@ impl NodeHost {
                     chunked,
                 } => {
                     // Registered in frame order, so a `Cancel` sent after the lease finds it.
-                    let registered = node.register(&project, &plan, placement, generation);
+                    let whole = home == node.id && !chunked && plan.split.is_none();
+                    let registered =
+                        node.register(&project, &plan, placement, generation, whole, chunked);
                     let me = node.clone();
                     tokio::spawn(async move {
                         let (p, job) = (project.clone(), plan.job_id.clone());
@@ -1006,12 +1017,18 @@ impl NodeHost {
         plan: &JobPlan,
         placement: Vec<Placement>,
         generation: u64,
+        whole: bool,
+        chunked: bool,
     ) -> Result<Registered> {
         let job_id = &plan.job_id;
         let mut jobs = self.jobs.lock().unwrap();
         if let Some(j) = jobs.get(job_id) {
             j.generation.store(generation, Ordering::SeqCst);
+            j.whole.store(whole, Ordering::SeqCst);
             *j.placement.lock().unwrap() = placement;
+            if chunked && !j.leasing.swap(true, Ordering::SeqCst) {
+                return Ok(Registered::Leasing(j.clone()));
+            }
             return Ok(Registered::Running(j.clone()));
         }
         let specs = worker_specs(plan);
@@ -1031,6 +1048,8 @@ impl NodeHost {
             project: project.to_string(),
             plan: plan.clone(),
             generation: AtomicU64::new(generation),
+            whole: AtomicBool::new(whole),
+            leasing: AtomicBool::new(chunked),
             placement: Mutex::new(placement),
             specs,
             cancelled: AtomicBool::new(false),
@@ -1068,7 +1087,7 @@ impl NodeHost {
                 let pn = self.project(&project, store, &catalog).await?;
                 return self.start_share(&j, &pn).await;
             }
-            Registered::New(j) => j,
+            Registered::New(j) | Registered::Leasing(j) => j,
         };
         let pn = self.project(&project, store, &catalog).await?;
         // Where the coordinator placed the plan's datasets as it planned the job.
@@ -1138,6 +1157,7 @@ impl NodeHost {
             if !chunked {
                 return Ok::<_, Error>(());
             }
+            let _done = Leasing(&job);
             // A split job's leases run its per-row part and push its rows to the home node.
             let part = plan.producer_part().unwrap_or_else(|| plan.clone());
             // Partition leases until the coordinator has none left for us. A lease's last
@@ -1148,6 +1168,7 @@ impl NodeHost {
             let mut ending: std::collections::VecDeque<AbortOnDrop<Result<()>>> =
                 Default::default();
             loop {
+                let asked = job.generation.load(Ordering::SeqCst);
                 let next = self
                     .coord
                     .call(
@@ -1155,7 +1176,17 @@ impl NodeHost {
                         json!({"project": project, "job": job_id, "node": self.id}),
                     )
                     .await?;
-                let over = next.is_null() || job.cancelled.load(Ordering::SeqCst);
+                // Under the lock `register` takes: a lease of the job after this either
+                // finds the loop running or starts it again.
+                let over = job.cancelled.load(Ordering::SeqCst)
+                    || (next.is_null() && {
+                        let _jobs = self.jobs.lock().unwrap();
+                        let ended = job.generation.load(Ordering::SeqCst) == asked;
+                        if ended {
+                            job.leasing.store(false, Ordering::SeqCst);
+                        }
+                        ended
+                    });
                 let wait = next["wait"].as_bool() == Some(true);
                 if over || wait {
                     end_now(&more, &pn.log, &mut ending).await?;
@@ -3077,10 +3108,22 @@ pub(crate) fn kill(pid: u32) {
 
 /// A job's lease as the coordinator sent it.
 /// A leased job as `NodeHost::register` took it.
+/// Clears `JobState::leasing` when a node's loop of partition leases ends.
+struct Leasing<'a>(&'a JobState);
+
+impl Drop for Leasing<'_> {
+    fn drop(&mut self) {
+        self.0.leasing.store(false, Ordering::SeqCst);
+    }
+}
+
 enum Registered {
     New(Arc<JobState>),
     /// A re-lease of a job this node runs: its workers start again where they are missing.
     Running(Arc<JobState>),
+    /// A re-lease of a job whose partition leases this node no longer asks for: it asks
+    /// again.
+    Leasing(Arc<JobState>),
 }
 
 struct Leased {
@@ -3328,6 +3371,35 @@ impl ControlPlane for RemoteControl {
                 .call("index_cache", json!({"project": self.project, "op": op}))
                 .await?;
             Ok(())
+        })
+    }
+
+    fn report_produced(&self, table: &str, version: u64) -> BoxFuture<'_, Result<()>> {
+        let table = table.to_string();
+        Box::pin(async move {
+            self.node
+                .coord
+                .call(
+                    "report_produced",
+                    json!({"job": self.job.plan.job_id, "table": table, "version": version}),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn produced(&self, table: &str) -> BoxFuture<'_, Result<Option<u64>>> {
+        let table = table.to_string();
+        Box::pin(async move {
+            let v = self
+                .node
+                .coord
+                .call(
+                    "produced",
+                    json!({"job": self.job.plan.job_id, "table": table}),
+                )
+                .await?;
+            Ok(v.as_u64())
         })
     }
 }

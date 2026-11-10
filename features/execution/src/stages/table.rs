@@ -528,6 +528,16 @@ impl TableStage {
                 this.drive(&ctx, msgs, &outs).await?;
             }
             None if this.table.starts_with("fg.") => this.follow_system(&ctx, &outs).await?,
+            None if ctx.plan.partition.is_some()
+                && ctx
+                    .plan
+                    .split
+                    .as_ref()
+                    .is_some_and(|s| s.tailed.contains(&this.table)) =>
+            {
+                let msgs = this.clone().tail(ctx.clone());
+                this.drive(&ctx, msgs, &outs).await?;
+            }
             None => {
                 let version = ctx.plan.fixed.get(&this.table).copied();
                 let ds = match version {
@@ -537,15 +547,10 @@ impl TableStage {
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
                 if let Some(ds) = ds {
-                    // `limit=` counts rows read from the source.
-                    let left = if ctx.plan.live_tables.contains(&this.table) {
-                        ctx.plan.limit.map(|l| l as usize)
-                    } else {
-                        None
-                    };
+                    let left = ctx.plan.cap(&this.table).map(|l| l as usize);
                     let scan = ctx
                         .tables
-                        .scan_addressed(&ds, ctx.config.batch_rows)
+                        .scan_addressed(&ds, None, ctx.config.batch_rows)
                         .await?;
                     let msgs = futures::stream::try_unfold(
                         (scan, left, this.clone(), ctx.clone()),
@@ -712,6 +717,75 @@ impl TableStage {
         ChunkRows::new(min, if timed { min } else { batch_rows }, lanes)
     }
 
+    /// A partition lease's rows of a table its source fills on the home node of a split job
+    /// (`SplitPlan::tailed`), as they commit: the fragments of each version not read yet,
+    /// less the rows at or before the last one read (a compaction rewrites fragments read
+    /// before), until it read a version holding every row the source wrote.
+    fn tail(self: Arc<Self>, ctx: Arc<Ctx>) -> futures::stream::BoxStream<'static, Result<Msg>> {
+        struct Tail {
+            read: std::collections::HashSet<u64>,
+            last: Option<Vec<u64>>,
+            end: Option<u64>,
+            scan: Option<futures::stream::BoxStream<'static, Result<RecordBatch>>>,
+            done: bool,
+        }
+        let start = Tail {
+            read: Default::default(),
+            last: None,
+            end: None,
+            scan: None,
+            done: false,
+        };
+        futures::stream::try_unfold((start, self, ctx), |(mut t, this, ctx)| async move {
+            loop {
+                if let Some(scan) = t.scan.as_mut() {
+                    let Some(b) = scan.try_next().await? else {
+                        t.scan = None;
+                        continue;
+                    };
+                    let b = in_partitions(&b, ctx.plan.partition.unwrap())?;
+                    let b = after_pos(&b, t.last.as_deref())?;
+                    if b.num_rows() == 0 {
+                        continue;
+                    }
+                    t.last = last_pos(&b)?;
+                    let m = Msg::rows(this.mask_stale(&ctx, b)?, false);
+                    return Ok(Some((m, (t, this, ctx))));
+                }
+                if t.done {
+                    return Ok(None);
+                }
+                ctx.check_cancelled()?;
+                if t.end.is_none() {
+                    t.end = ctx.control.produced(&this.table).await?;
+                }
+                let ds = ctx.tables.latest(&this.table).await?;
+                let version = ds.as_ref().map_or(0, |d| d.version().version);
+                t.done = t.end.is_some_and(|v| version >= v);
+                if let Some(ds) = ds {
+                    let fresh: Vec<_> = ds
+                        .get_fragments()
+                        .iter()
+                        .filter(|f| t.read.insert(f.id() as u64))
+                        .map(|f| f.metadata().clone())
+                        .collect();
+                    if !fresh.is_empty() {
+                        let scan = ctx
+                            .tables
+                            .scan_addressed(&ds, Some(fresh), ctx.config.batch_rows)
+                            .await?;
+                        t.scan = Some(scan.boxed());
+                        continue;
+                    }
+                }
+                if !t.done {
+                    tokio::time::sleep(TAIL_POLL).await;
+                }
+            }
+        })
+        .boxed()
+    }
+
     /// A listed editable table is read live (design §3.4): edits after the version read at
     /// job start flow through the columns to the readers. An updated row is sent as a delete
     /// then the new row; a deleted row as a delete. Edits not known by `_id` (too many, or
@@ -791,7 +865,8 @@ impl TableStage {
 
     /// When a followed view reads this table and no edit came after `version`: commit the
     /// cells computed so far and report the version they leave, which holds every edit seen
-    /// with its cells. An edit seen while committing waits for the next round. Returns
+    /// with its cells. An edit seen while committing, or committed but not seen yet (a
+    /// node runtime hears of edits after they commit), waits for the next round. Returns
     /// whether it settled.
     async fn settle(&self, ctx: &Arc<Ctx>, version: u64) -> Result<bool> {
         let Some(tx) = ctx.settler(&self.table) else {
@@ -811,6 +886,16 @@ impl TableStage {
         let v = ctx.tables.latest_version(&self.table).await?.unwrap_or(0);
         if !caught_up() {
             return Ok(false);
+        }
+        if v > version {
+            let jobs = ctx
+                .sql
+                .catalog()
+                .version_jobs(&self.table, version, v)
+                .await?;
+            if !only_jobs_wrote(&ctx.tables, &self.table, version, v, &jobs).await? {
+                return Ok(false);
+            }
         }
         tx.send_if_modified(|s| s.replace(v) != Some(v));
         Ok(true)
@@ -1492,10 +1577,27 @@ async fn reread(
     };
     let read = ds.version().version;
     let rows = tables
-        .scan_addressed(&ds, batch_rows)
+        .scan_addressed(&ds, None, batch_rows)
         .await?
         .map(|b| b.map(|b| Msg::rows(b, true)));
     Ok((read, gone.chain(rows).boxed()))
+}
+
+/// How often a partition lease looks for new commits of a table it tails.
+const TAIL_POLL: Duration = Duration::from_millis(200);
+
+/// The rows of `b` after position `last`.
+fn after_pos(b: &RecordBatch, last: Option<&[u64]>) -> Result<RecordBatch> {
+    let Some(last) = last else {
+        return Ok(b.clone());
+    };
+    let pos = crate::split::positions(b)?;
+    let keep: BooleanArray = pos.iter().map(|p| Some(p.as_slice() > last)).collect();
+    arrow::compute::filter_record_batch(b, &keep).map_err(Error::storage)
+}
+
+fn last_pos(b: &RecordBatch) -> Result<Option<Vec<u64>>> {
+    Ok(crate::split::positions(&b.slice(b.num_rows().saturating_sub(1), 1))?.pop())
 }
 
 fn in_partitions(b: &RecordBatch, r: fg_core::PartitionRange) -> Result<RecordBatch> {
@@ -1650,6 +1752,24 @@ impl ChunkRows {
     }
 }
 
+/// Whether jobs made every version of `table` after `after` up to `upto` that changed its
+/// data, given the job the catalog records for each (`None`: an edit): jobs write cells
+/// only, while an edit's rows have no cells until a table stage sees the edit. A version
+/// the catalog does not record yet counts as an edit.
+async fn only_jobs_wrote(
+    tables: &fg_tables::Tables,
+    table: &str,
+    after: u64,
+    upto: u64,
+    jobs: &std::collections::BTreeMap<u64, Option<String>>,
+) -> Result<bool> {
+    Ok(tables
+        .data_versions(table, after, upto)
+        .await?
+        .iter()
+        .all(|v| jobs.get(v).is_some_and(Option::is_some)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1673,6 +1793,62 @@ mod tests {
             slots.all().now_or_never().is_none(),
             "a delete waits for the drain"
         );
+    }
+
+    #[tokio::test]
+    async fn a_version_no_job_made_holds_rows_without_cells() {
+        use arrow::array::Int64Array;
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = fg_tables::Tables::new(store);
+        let rows = |ids: &[&str]| {
+            let user = RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int64Array::from(vec![1; ids.len()])) as ArrayRef,
+            )])
+            .unwrap();
+            fg_tables::with_system_columns(
+                fg_tables::SystemColumns {
+                    ids: ids.iter().map(|s| s.to_string()).collect(),
+                    positions: (0..ids.len() as u64).map(|i| vec![i]).collect(),
+                    job: None,
+                    parents: None,
+                    call: None,
+                },
+                &user,
+            )
+            .unwrap()
+        };
+        let seen = t
+            .upsert_rows("t", vec![rows(&["a"])])
+            .await
+            .unwrap()
+            .unwrap();
+        t.set_index("t", &["x".to_string()], None).await.unwrap();
+        t.maintain_indexes("t").await.unwrap();
+        let indexed = t.latest_version("t").await.unwrap().unwrap();
+        // An edit committed that this node has not heard of yet, nor the catalog recorded.
+        let edit = t
+            .upsert_rows("t", vec![rows(&["b"])])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(t.data_versions("t", seen, edit).await.unwrap(), [edit]);
+        assert!(indexed > seen, "an index build");
+        assert_eq!(
+            t.data_versions("t", seen, indexed).await.unwrap(),
+            [] as [u64; 0]
+        );
+        let wrote = |job: Option<&str>| [(edit, job.map(str::to_string))].into_iter().collect();
+        let settles = |jobs| {
+            let t = &t;
+            async move { only_jobs_wrote(t, "t", seen, edit, &jobs).await.unwrap() }
+        };
+        assert!(!settles(Default::default()).await, "not recorded yet");
+        assert!(!settles(wrote(None)).await, "an edit");
+        assert!(settles(wrote(Some("job-1"))).await, "a job's cells");
     }
 
     #[tokio::test]

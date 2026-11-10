@@ -9,6 +9,30 @@ use fg_protocol::{ArgValue, NodeKind, NodeSpec, TableSource};
 use crate::index::GraphIndex;
 
 impl<'a> GraphIndex<'a> {
+    /// Whether `node` reads `column` of `table`, a column this graph need not define (a
+    /// table reopened by name has the columns of its current recipes).
+    pub fn reads_column(&self, node: &NodeSpec, table: &str, column: &str) -> bool {
+        match &node.kind {
+            NodeKind::Call { args, .. } => args.iter().any(|a| match &a.value {
+                ArgValue::Column {
+                    table: t,
+                    column: c,
+                    ..
+                } => t == table && c == column,
+                ArgValue::Stream {
+                    table: t,
+                    column: c,
+                    ..
+                } => t == table && c.as_ref().is_none_or(|c| c == column),
+                _ => false,
+            }),
+            NodeKind::View { inputs, sql, .. } => {
+                inputs.iter().any(|t| t == table) && (selects_all(sql) || names(sql, column))
+            }
+            NodeKind::Of { .. } | NodeKind::Graph { .. } => false,
+        }
+    }
+
     /// The tables `node` reads, each with the computed columns it reads (`None`: every
     /// one; a stream or SQL read takes every column, a row passed as a record none).
     pub fn reads(&self, node: &'a NodeSpec) -> Vec<(&'a str, Option<Vec<&'a str>>)> {

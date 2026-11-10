@@ -53,6 +53,8 @@ pub struct Snapshot {
     pub memory: HashMap<String, Vec<RecordBatch>>,
     /// Relations restricted to these `_id`s (maintaining a view from a version diff).
     pub only: HashMap<String, Vec<String>>,
+    /// Relations cut to their first rows in `_pos` order (the roots `limit=` caps).
+    pub caps: HashMap<String, u64>,
     /// The relation whose `_pos` the result carries as `__fg_pos` (positions of row-local
     /// views are inherited, design §3.3).
     pub driving: Option<String>,
@@ -414,7 +416,9 @@ impl SqlEngine {
                 if let Some(view) = owner.catalog.view(local).await?
                     && (!view.stored || ds.is_none())
                 {
-                    // A view that stores no rows is computed when read.
+                    // A view that stores no rows is computed when read. A stored one before
+                    // its first commit has no rows yet, only the columns of its SQL: its
+                    // inputs may lack cells its first run computes.
                     let params: serde_json::Map<String, serde_json::Value> =
                         serde_json::from_str(&view.params).unwrap_or_default();
                     let inner = bind(&view.sql, &Params::Named(params))?;
@@ -425,9 +429,12 @@ impl SqlEngine {
                         },
                         false => Snapshot::default(),
                     };
-                    let df = owner
+                    let mut df = owner
                         .frame(&inner, &nested, runtime.clone(), depth + 1)
                         .await?;
+                    if view.stored {
+                        df = df.limit(0, Some(0)).map_err(derr)?;
+                    }
                     ctx.register_table(reference(name), df.into_view())
                         .map_err(derr)?;
                     fg_tables.insert(name.clone());
@@ -444,7 +451,7 @@ impl SqlEngine {
                         Some((local, recipes)),
                         carry,
                         only,
-                        None,
+                        snapshot.caps.get(name).copied(),
                     )?,
                     None if owner.catalog.table(local).await?.is_some() => {
                         let empty =

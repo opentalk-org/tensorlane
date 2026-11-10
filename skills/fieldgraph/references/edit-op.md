@@ -38,6 +38,8 @@ SELECT cur._id, cur.text, old.text AS before FROM clips cur JOIN (SELECT _id, te
   holds the old definition reads NULL for the edited column; open the project again.
 - Keep the op's name. A new name makes a second op, and both look current to the next
   agent.
+- Try an edit on a few rows first: `p.run(clips.text, limit=20)`. The full
+  `p.run(clips.text)` after it takes those 20 cells from the cache.
 - Changes that cannot change results keep the cache: batch size, workers, placement,
   unrelated code and packages.
 - Remove what is abandoned: `del clips["text"]` removes a column's recipe and

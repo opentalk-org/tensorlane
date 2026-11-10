@@ -328,10 +328,10 @@ fn interleave(streams: &[Stream], picks: &[(usize, usize)]) -> Result<RecordBatc
     arrow::compute::interleave_record_batch(&refs, &indices).map_err(Error::storage)
 }
 
-fn positions(b: &RecordBatch) -> Result<Vec<Vec<u64>>> {
+pub(crate) fn positions(b: &RecordBatch) -> Result<Vec<Vec<u64>>> {
     let c = b
         .column_by_name("_pos")
-        .ok_or_else(|| Error::Storage("a pushed batch has no _pos".into()))?;
+        .ok_or_else(|| Error::Storage("a batch of table rows has no _pos".into()))?;
     let l = c.as_list::<i32>();
     Ok((0..l.len())
         .map(|i| fg_tables::pos_values(l.value(i).as_ref()))

@@ -76,7 +76,11 @@ edges (`edge.rs`):
   only, waits until its inputs are committed and runs once. In a continuous job, a stored
   set-based view over editable tables runs again at each version they settle at: their
   table stage, once caught up with the edits it has seen, flushes its sink and sends the
-  version it left (`TableStage::settle`, `Ctx::settled`). Details in [sql.md](sql.md).
+  version it left (`TableStage::settle`, `Ctx::settled`). A node runtime hears of an edit
+  after it commits, so the stage settles only when the catalog records a job for every
+  version since the edit it saw last that changed data (`only_jobs_wrote`; compactions and
+  index builds change none); else it tries again in the next round. Details in
+  [sql.md](sql.md).
 - **Of** (`stages/of.rs`): filters yields by `type`.
 - **Stream feeds** (`stages/feed.rs`): a call's stream parameters (`Read` / `Rows`). A feed
   that serves a worker (`CallFeed::fetching_blobs`) fetches the blobs of the rows it hands

@@ -321,7 +321,8 @@ depends on timing, batching or placement:
   and readers see one ordered Lance dataset (section 8).
 - In a job that produces a source, its rows stream on as they commit, like a `UNION ALL` of
   live inputs: readers get them in arrival order, and the table's order holds once
-  committed.
+  committed. A streaming call that read them in arrival order starts over in the next run
+  instead of continuing (3.5): its read positions name rows of that order only.
 - `del t.sources["s"]` deletes the source and its rows at once. An unknown name is an
   error, and so is a source that a queued or running job writes (the error names the job).
 - A table with sources can be a source of another table: `_id` nests (`"outer:inner:id"`).
@@ -374,11 +375,19 @@ declared (`dict`, no annotation) fails with an error saying so.
   `fg.jobs.inputs`. Rows another job commits later are not seen. A step whose input has rows
   it has not processed yet (its data is behind) is read as it is.
 - **Nothing stale is read silently.** A step upstream of the listed nodes, through any
-  chain of unlisted steps, whose definition in the script differs from the one that
-  computed its stored rows (its code is behind: an edited op, other constant arguments,
-  other SQL) fails the run when it is planned, before anything runs. So does a step holding
-  the sample of a run with `limit=` (section 3.9), unless this run has a `limit=` too. The
-  error is the planning error, and it names:
+  chain of unlisted steps, whose code is behind fails the run when it is planned, before
+  anything runs. Its code is behind when:
+  - its definition differs from the one that computed its stored rows (an edited op, other
+    constant arguments, other SQL): its definition in the script, or, for a step the script
+    does not define (a table it reopens by name or only names in SQL), its current
+    definition (section 3.1);
+  - a job that did not complete (failed, cancelled or still running) computed part of it
+    with other code than the job before it: its rows hold both;
+  - the code that computed it is not known: it is recorded per job and step, derived from
+    the graph the job ran when no record exists, and missing only when neither exists.
+
+  So does a step holding the sample of a run with `limit=` (section 3.9), unless this run
+  has a `limit=` too. The error is the planning error, and it names:
   - each such step (`table` for its rows, `table.column` for a column) and what changed,
     with the job that computed what it holds;
   - an upper bound of the rows to redo: the rows of the tables the step reads;
@@ -389,11 +398,11 @@ declared (`dict`, no annotation) fails with an error saying so.
   - roots: steps that read no table (crawls, downloads, literal sources). A source runs
     only when it is listed (its table a target, or a step a listed stage output reads), so a
     code change in it never pulls new rows unasked;
-  - feedback loops and actors, which keep their own rules (sections 3.10, 3.11);
-  - tables the script reopens by name without defining them (`p.table(name)`): they are
-    read as their current definitions left them (a sample in them still fails the run).
+  - feedback loops and actors, which keep their own rules (sections 3.10, 3.11).
 - **Editable tables are roots**, read at their latest version: in a job, the version
-  committed when it starts; in a continuous job, live, as a listed one is.
+  committed when it starts; in a continuous job, live, as a listed one is. So is one the
+  script reopens by name, or that a reopened definition reads (a stored recipe's argument,
+  a table's source).
 - A node that is not stored (an unnamed op output, or a `store=False` view; section 4) has no
   committed version, so it runs as part of whichever node reads it, directly or through `t.of(T)` over its yields. An unstored streaming call read
   only through `t.of(T)` tables is a hit while those tables hold the yields of the last call
@@ -497,6 +506,7 @@ One rule decides what a listed streaming call does:
 | Same call key, finished before | Hit: nothing runs (for an unstored call, only through its `t.of(T)` tables, section 3.4) |
 | Same op key and args, `resume=` set, the previous call read each stream once to its end, and its inputs only grew since | **Continue** from its last yield, reading only the new rows |
 | As above, but a row it already read was updated or deleted | **Rewind** to its last yield whose cursor is before that row, then continue |
+| As above, but it read rows in arrival order (live inputs interleaved, section 3.3) | **Rewind** to its start |
 | Anything else | A new call |
 
 - **Call key** = hash(op key, plain args, identity of each input). A listed input's
@@ -512,6 +522,8 @@ One rule decides what a listed streaming call does:
   | Reads its stream once and never ends, with `resume=` (dedup, quotas, pollers, online learning) | **Continues** over the new rows |
   | Reads several passes or stops at `steps` (epoch trainers) | **New call**: retrains on all data, so the model depends on the data, not on when it arrived |
   | Finetune | An explicit second call from `base.result` (section 9) |
+- Readers in the same job of a call that continues or rewinds get the yields it keeps,
+  then its new ones.
 - **Failure.** With `resume=`, the call continues from its last yield. Without it, the call
   restarts and its yields are replaced. A streaming call that fails at the same input row
   `retries` times records that row in `fg.errors` and skips it; the row counts as failed
@@ -562,7 +574,8 @@ One rule decides what a listed streaming call does:
 - **Any SQL** in the DataFusion dialect is allowed in `p.view`, plus `FOR VERSION AS OF`
   and DataFusion's built-in functions (no user-defined SQL functions, section 10). A view
   is a node like any op: stored, cached and versioned. With `store=False`, it is
-  recomputed when read.
+  recomputed when read. A stored view reads empty until its first commit: half-computed
+  rows never show.
 - **Inputs.** Project tables; the system tables (`fg.jobs`, `fg.calls`, `fg.errors`,
   `fg.logs`, …), of which `fg.calls`, `fg.errors` and `fg.logs` stream in continuous jobs
   like any table (the others are read once); and external Iceberg,
@@ -601,8 +614,9 @@ One rule decides what a listed streaming call does:
   a set-based view over them never has complete inputs. A stored one runs again each time
   they settle instead:
   - an editable table settles when its table stage has computed and committed the cells of
-    every edit it has seen; the view runs at those versions, so a new row never shows
-    with a cell of the job not yet computed;
+    every edit it has seen, and every version since the last one it has seen is a job's
+    (an edit committed that it has not seen yet waits for the next round); the view runs at
+    those versions, so a new row never shows with a cell of the job not yet computed;
   - versions that settle while the view runs are taken together by its next run;
   - each run commits a whole version of the view (rows that did not change keep their
     `_job` and `_pos`);
@@ -655,12 +669,14 @@ One rule decides what a listed streaming call does:
   `Future.result` brings back that call's reply (section 3.11).
 - `limit=N` caps the rows a run takes from each root it reads, whatever the targets, for
   dev runs: the first N rows of each listed source call, and of each editable table a
-  listed node reads. Its sample is never what a run without `limit` reads:
+  listed node reads (in `_pos` order; every stream over it, each pass of a stream and every
+  view over it reads the same N rows). Its sample is never what a run without `limit` reads:
   - a run without `limit` that reads a step holding a limited run's sample fails when
     planned, naming the step and the run that completes it (section 3.4);
   - the cells the limited run computed are hits of that run;
-  - calls that read a whole input (N→1, N→M) have another key in a limited run, so the
-    full run computes them.
+  - calls that read a whole input (N→1, N→M), the cells of a per-row op with a stream
+    parameter, and views over a capped table have another key for each limit, so the full
+    run computes them.
 - **Test mode.** `fg.project(name, store=<local dir>)` without `cluster` runs the
   coordinator, node runtime and workers in-process (direct-call transport) with the same
   semantics, so pipelines are tested under pytest on the code path production uses.
@@ -1306,8 +1322,10 @@ changes only how v1 is laid out across machines, never what a user sees.
   store already holds is skipped.
 - **Same-machine reads** of not-yet-committed rows, to cut latency between steps.
 - **Streaming across machines.** When a job's 1→1 ops run in partition leases and its
-  other listed steps (1→N ops, streaming calls, views) on the home node, each lease pushes its rows
-  to the home node over node-to-node TCP as they are computed, and commits behind them.
+  other listed steps (1→N ops, streaming calls, views, the source of a table they compute
+  columns of) on the home node, each lease pushes its rows to the home node over
+  node-to-node TCP as they are computed, and commits behind them. Leases over a table a
+  source fills in the same job read its rows as they commit.
   The home node merges the leases' streams by `_pos`; a lease run again under a newer
   generation replaces the older one's rows, and rows already passed on are dropped, so its
   steps read each row once, in table order.
@@ -1383,6 +1401,10 @@ cell's current recipe (section 3.3) beside it. Numbers are in `benches/README.md
 frozen and versioned like the API:
 - Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
   files in the same fragments.
+- Lance scans a dataset's fragments in id order, which is not table order once a
+  compaction rewrote some, a source grew after a later one, an upsert replaced rows or a
+  `by=` output committed (their fragments overlap in `_pos`). `ORDER BY _pos` gives table
+  order to every reader.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
 - System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<int64>` (not

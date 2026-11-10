@@ -643,6 +643,7 @@ impl Session<'_> {
                     version,
                     rows: log.len,
                     complete: false,
+                    order: fg_streaming::ReadOrder::Table,
                 }],
             }],
             skipped: log.skipped.iter().map(u64::to_string).collect(),

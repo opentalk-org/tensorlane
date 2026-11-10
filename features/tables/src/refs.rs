@@ -204,6 +204,12 @@ impl Tables {
             mode,
             ..self.create_params(table).await?
         };
+        let batches = match schema.field_with_name("_pos") {
+            Ok(_) => vec![crate::order::sort_by_pos(
+                arrow::compute::concat_batches(&schema, &batches).map_err(Error::storage)?,
+            )?],
+            Err(_) => batches,
+        };
         let reader =
             arrow::record_batch::RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
         let ds = Dataset::write(reader, self.uri(table).as_str(), Some(params))
@@ -380,7 +386,7 @@ mod tests {
         let keep = |x: i64| (2_000..9_000).contains(&x) || (15_000..25_000).contains(&x);
         let mut runs = RunBuilder::new(base.clone());
         let mut want = Vec::new();
-        let mut scan = t.scan_addressed(&base, 4096).await.unwrap();
+        let mut scan = t.scan_addressed(&base, None, 4096).await.unwrap();
         while let Some(b) = scan.try_next().await.unwrap() {
             let a = b
                 .column_by_name(ROWADDR_COLUMN)

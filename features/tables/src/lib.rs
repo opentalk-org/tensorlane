@@ -7,6 +7,7 @@ mod columns;
 mod diff;
 mod editable;
 mod indexes;
+mod order;
 mod refs;
 mod schema;
 mod sizes;
@@ -21,6 +22,7 @@ pub use diff::{DIFF_ROWS, Diff, VersionDiff, diff_versions};
 pub use editable::{Committed, Edit, EditCommitter, EditRequest};
 
 pub use indexes::{check_index_columns, is_scalar};
+pub use order::sort_by_pos;
 pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 
 pub use schema::{NO_VALUES, cast_unified, type_conflict, unify};

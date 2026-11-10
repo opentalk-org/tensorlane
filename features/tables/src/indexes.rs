@@ -98,7 +98,7 @@ fn wanted(schema: &Schema, btrees: &[String]) -> Vec<Wanted> {
         .collect()
 }
 
-fn ours(name: &str) -> bool {
+pub(crate) fn ours(name: &str) -> bool {
     name == ID_INDEX || name.starts_with(BTREE_PREFIX) || name.starts_with(ZONE_PREFIX)
 }
 
@@ -182,6 +182,11 @@ impl Tables {
     /// [`Tables::maintain_indexes`] on `ds`, a version of `table` just committed.
     pub(crate) async fn maintain_indexes_at(&self, table: &str, ds: Dataset) -> Result<()> {
         self.committed(table, &ds);
+        // A compaction runs: it maintains the indexes once it commits.
+        let maintenance = self.maintenance(table);
+        let Ok(_maintaining) = maintenance.try_lock() else {
+            return Ok(());
+        };
         match self.maintain_indexes_now(table, ds).await {
             // Another process maintained them first.
             Err(e) if is_commit_conflict(&e) => Ok(()),
@@ -189,7 +194,31 @@ impl Tables {
         }
     }
 
-    async fn maintain_indexes_now(&self, table: &str, mut ds: Dataset) -> Result<()> {
+    /// Fold each of `ds`'s indexes into one segment that covers every fragment of `table`.
+    pub(crate) async fn fold_indexes(&self, table: &str, mut ds: Dataset) -> Result<()> {
+        let indices = ds.load_indices().await.map_err(lerr)?;
+        let mut segments: HashMap<&str, usize> = HashMap::new();
+        for i in indices.iter().filter(|i| ours(&i.name)) {
+            *segments.entry(i.name.as_str()).or_default() += 1;
+        }
+        let mut fold: HashMap<usize, Vec<String>> = HashMap::new();
+        for (name, n) in segments {
+            fold.entry(n).or_default().push(name.to_string());
+        }
+        for (merged, names) in fold {
+            let options = OptimizeOptions::new()
+                .num_indices_to_merge(Some(merged))
+                .index_names(names);
+            match ds.optimize_indices(&options).await.map_err(lerr) {
+                Err(e) if is_commit_conflict(&e) => return Ok(()),
+                r => r?,
+            }
+        }
+        self.committed(table, &ds);
+        Ok(())
+    }
+
+    pub(crate) async fn maintain_indexes_now(&self, table: &str, mut ds: Dataset) -> Result<()> {
         // An op cache is probed by key (`fg_cache::OpCache`), never by a column; a view kept
         // as references holds runs, not rows: its rows are its input's.
         if table.starts_with("cache:") || RefTarget::of(&ds).is_some() {

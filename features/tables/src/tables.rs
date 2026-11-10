@@ -9,6 +9,7 @@ use arrow::compute::concat_batches;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use fg_core::{Error, Result};
 use fg_store::{BlobStore, Store};
+use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use lance::dataset::NewColumnTransform;
@@ -104,6 +105,10 @@ pub struct Tables {
     /// The other store roots this process opened, by URI.
     others: tokio::sync::Mutex<HashMap<String, Arc<Store>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per table, held by a compaction from its plan to its commit and by index maintenance:
+    /// an index commit in between would preempt the compaction. Commits that change
+    /// fragments already written wait for it (`after_compaction`).
+    maintaining: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) changes: crate::changes::ChangeLog,
     /// The latest version of each table opened or committed so far, with the GC marker of a
     /// local store read before it was found (`latest`).
@@ -129,6 +134,7 @@ impl Tables {
             placed: Default::default(),
             others: Default::default(),
             locks: Mutex::new(HashMap::new()),
+            maintaining: Mutex::default(),
             changes: Default::default(),
             opened: Mutex::default(),
             index_columns: Mutex::default(),
@@ -355,7 +361,7 @@ impl Tables {
                     continue;
                 }
                 let mut stream = self.scan_stream(v, Some(&cols), None, 8192).await?;
-                while let Some(b) = stream.try_next().await.map_err(lerr)? {
+                while let Some(b) = stream.try_next().await? {
                     let mut named = Vec::new();
                     fg_store::batch_blobs(&b, &mut named);
                     let hashes: Vec<String> = named.iter().map(fg_core::Key::to_hex).collect();
@@ -442,6 +448,22 @@ impl Tables {
             Some(op) => fg_store::cache_uri(root, op),
             None => fg_store::table_uri(root, table),
         }
+    }
+
+    pub(crate) fn maintenance(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.maintaining
+            .lock()
+            .unwrap()
+            .entry(table.to_string())
+            .or_default()
+            .clone()
+    }
+
+    /// Wait for a running compaction of `table` to commit. A commit that changes fragments it
+    /// rewrites (cells, deletes, replaced rows) would preempt it, and a table whose cells a
+    /// job writes all along would keep every small fragment. Appends need not wait.
+    async fn after_compaction(&self, table: &str) {
+        drop(self.maintenance(table).lock().await);
     }
 
     pub(crate) fn lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -691,6 +713,33 @@ impl Tables {
             .await
     }
 
+    /// The versions of `table` after `after` up to `upto` whose commit changed its rows or
+    /// cells: all but compactions, index builds and configuration changes. A version whose
+    /// transaction is gone counts as a change.
+    pub async fn data_versions(&self, table: &str, after: u64, upto: u64) -> Result<Vec<u64>> {
+        use lance::dataset::transaction::Operation;
+        let Some(ds) = self.latest(table).await? else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for v in after + 1..=upto {
+            let tx = ds.read_transaction_by_version(v).await.ok().flatten();
+            let keeps = tx.is_some_and(|t| {
+                matches!(
+                    t.operation,
+                    Operation::Rewrite { .. }
+                        | Operation::CreateIndex { .. }
+                        | Operation::ReserveFragments { .. }
+                        | Operation::UpdateConfig { .. }
+                )
+            });
+            if !keeps {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
     /// The transaction properties of `table`'s versions, newest first, passed to `each`
     /// until it returns `false` or the versions end (the first, or one GC removed).
     pub async fn properties_back(
@@ -727,6 +776,9 @@ impl Tables {
         if batches.is_empty() {
             return Ok(None);
         }
+        if rows == Rows::Merge {
+            self.after_compaction(table).await;
+        }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         match self.latest(table).await? {
@@ -736,14 +788,15 @@ impl Tables {
                     .map(|b| drop_null_columns(b).schema())
                     .collect();
                 let schema = unify_schemas(&schemas)?;
-                let mut aligned = batches
+                let aligned = batches
                     .iter()
                     .map(|b| align_to_schema(&drop_null_columns(b), &schema))
                     .collect::<Result<Vec<_>>>()?;
+                let mut all = concat_batches(&schema, &aligned).map_err(Error::storage)?;
                 if rows != Rows::Append {
-                    let all = concat_batches(&schema, &aligned).map_err(Error::storage)?;
-                    aligned = vec![dedupe_rows(table, &all)?];
+                    all = dedupe_rows(table, &all)?;
                 }
+                let aligned = vec![crate::order::sort_by_pos(all)?];
                 let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
                 let params = WriteParams {
                     mode: WriteMode::Create,
@@ -770,6 +823,7 @@ impl Tables {
                     batch = dedupe_rows(table, &batch)?;
                     check_duplicates(table, &batch, &existing_rows(&ds, &batch).await?)?;
                 }
+                let batch = crate::order::sort_by_pos(batch)?;
                 let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
                 let params = WriteParams {
                     transaction_properties: properties,
@@ -837,7 +891,8 @@ impl Tables {
             .iter()
             .map(|b| align_to_schema(b, &schema))
             .collect::<Result<Vec<_>>>()?;
-        let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
+        let batch =
+            crate::order::sort_by_pos(concat_batches(&schema, &aligned).map_err(Error::storage)?)?;
         let rows = batch.num_rows() as u64;
         let params = WriteParams {
             mode: WriteMode::Append,
@@ -866,8 +921,7 @@ impl Tables {
         table: &str,
         batch: &RecordBatch,
     ) -> Result<Option<Prepared>> {
-        use lance::dataset::transaction::{Operation, TransactionBuilder, UpdateMode};
-        let batch = dedupe_rows(table, &drop_null_columns(batch))?;
+        let batch = crate::order::sort_by_pos(dedupe_rows(table, &drop_null_columns(batch))?)?;
         let rows = batch.num_rows() as u64;
         let Some(ds) = self.latest(table).await? else {
             let params = WriteParams {
@@ -897,42 +951,15 @@ impl Tables {
         if existing.is_empty() {
             return Ok(Some(append));
         }
-        let list = existing
-            .keys()
-            .map(|id| format!("'{}'", id.replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
-        let version = ds.version().version;
-        let delete = lance::dataset::DeleteBuilder::new(Arc::new(ds), format!("_id IN ({list})"))
-            .execute_uncommitted()
-            .await
-            .map_err(lerr)?;
-        let (
-            Operation::Delete {
-                updated_fragments,
-                deleted_fragment_ids,
-                ..
-            },
-            Operation::Append { fragments },
-        ) = (delete.transaction.operation, append.tx.operation)
+        let lance::dataset::transaction::Operation::Append { fragments } = append.tx.operation
         else {
             return Err(Error::Storage(
-                "an upsert prepared as other operations".into(),
+                "an append prepared as another operation".into(),
             ));
         };
-        let operation = Operation::Update {
-            removed_fragment_ids: deleted_fragment_ids,
-            updated_fragments,
-            new_fragments: fragments,
-            fields_modified: vec![],
-            compacted_sstables: vec![],
-            fields_for_preserving_frag_bitmap: vec![],
-            update_mode: Some(UpdateMode::RewriteRows),
-            inserted_rows_filter: None,
-            updated_fragment_offsets: None,
-        };
+        let ids: Vec<&str> = existing.keys().map(String::as_str).collect();
         Ok(Some(Prepared {
-            tx: TransactionBuilder::new(version, operation).build(),
+            tx: replacing(&ds, fragments, &ids).await?,
             rows,
             cells: None,
         }))
@@ -960,6 +987,9 @@ impl Tables {
     /// Its indexes are the committing side's to maintain (`maintain_indexes`).
     pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
         use lance::dataset::transaction::Operation;
+        if !matches!(prepared.tx.operation, Operation::Append { .. }) {
+            self.after_compaction(table).await;
+        }
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. })
@@ -1015,6 +1045,7 @@ impl Tables {
                 .join(",");
             ds.delete(&format!("_id IN ({list})")).await.map_err(lerr)?;
         }
+        let batch = crate::order::sort_by_pos(batch)?;
         let schema = batch.schema();
         ds.append(
             RecordBatchIterator::new([Ok(batch)], schema),
@@ -1033,34 +1064,7 @@ impl Tables {
     /// refused as stale (`is_stale`) and prepared again. Returns the version it compacted and
     /// the version it made, if it committed.
     pub async fn compact(&self, table: &str, how: Compaction) -> Result<Option<(u64, u64)>> {
-        for _ in 0..COMPACT_TRIES {
-            let Some(ds) = self.latest(table).await? else {
-                return Ok(None);
-            };
-            if let Some(done) = self.compact_from(table, how, ds).await? {
-                return Ok(Some(done));
-            }
-        }
-        Ok(None)
-    }
-
-    /// One compaction planned on `ds`; `None` after a commit conflict.
-    ///
-    /// Lance gives rewritten fragments new ids above every other and keeps a manifest's
-    /// fragments in id order, so rewritten rows move after every fragment the rewrite leaves
-    /// alone. To keep the table order, every fragment after the first one rewritten is
-    /// rewritten too: the plan's, the ones Lance skips (a lone fragment the `_id` index does
-    /// not cover, a full one), and the ones committed since `ds`.
-    async fn compact_from(
-        &self,
-        table: &str,
-        how: Compaction,
-        mut ds: Dataset,
-    ) -> Result<Option<(u64, u64)>> {
-        use lance::dataset::index::DatasetIndexRemapperOptions;
-        use lance::dataset::optimize::{
-            CompactionOptions, CompactionTask, TaskData, commit_compaction, plan_compaction,
-        };
+        use lance::dataset::optimize::{CompactionOptions, commit_compaction, plan_compaction};
         let mut options = CompactionOptions {
             target_rows_per_fragment: FRAGMENT_ROWS,
             ..CompactionOptions::default()
@@ -1068,51 +1072,88 @@ impl Tables {
         if let Compaction::Purge = how {
             options.materialize_deletions_threshold = 0.0;
         }
-        let read_version = ds.version().version;
-        let mut plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
-        plan.tasks = to_the_end(std::mem::take(&mut plan.tasks), ds.fragments());
-        let read = &ds;
-        let mut rewritten: Vec<_> = futures::future::try_join_all(
-            plan.compaction_tasks()
-                .map(|t| async move { t.execute(read).await }),
-        )
-        .await
-        .map_err(lerr)?;
-        let lock = self.lock(table);
-        let _guard = lock.lock().await;
-        if !rewritten.is_empty()
-            && let Some(latest) = self.latest(table).await?
-            && latest.version().version != read_version
-        {
-            let planned: HashSet<u64> = ds.fragments().iter().map(|f| f.id).collect();
-            for f in latest
-                .fragments()
-                .iter()
-                .filter(|f| !planned.contains(&f.id))
-            {
-                let task = CompactionTask {
-                    task: TaskData {
-                        fragments: vec![f.clone()],
-                    },
-                    read_version: latest.version().version,
-                    options: plan.options.clone(),
-                };
-                rewritten.push(task.execute(&latest).await.map_err(lerr)?);
+        let maintenance = self.maintenance(table);
+        let _maintaining = maintenance.lock().await;
+        let mut folded = false;
+        for _ in 0..COMPACT_TRIES {
+            let Some(mut ds) = self.latest(table).await? else {
+                return Ok(None);
+            };
+            let read_version = ds.version().version;
+            let spans = crate::order::spans(&ds, ds.fragments()).await?;
+            let merges = match &spans {
+                Some(spans) => {
+                    let indices = ds.load_indices().await.map_err(lerr)?;
+                    let covering: Vec<_> = indices
+                        .iter()
+                        .filter(|i| crate::indexes::ours(&i.name))
+                        .collect();
+                    let merges = crate::order::merges(spans.clone(), |f| {
+                        (0..covering.len())
+                            .filter(|i| {
+                                covering[*i]
+                                    .fragment_bitmap
+                                    .as_ref()
+                                    .is_some_and(|b| b.contains(f.id as u32))
+                            })
+                            .collect()
+                    });
+                    // Overlapping fragments that index segments split apart are merged once
+                    // one segment covers them all.
+                    if merges.classes > 1 && merges.chains > crate::order::MAX_CHAINS && !folded {
+                        folded = true;
+                        self.fold_indexes(table, ds).await?;
+                        continue;
+                    }
+                    merges.groups
+                }
+                None => Vec::new(),
+            };
+            let mut plan = plan_compaction(&ds, &options).await.map_err(lerr)?;
+            if let Some(spans) = &spans {
+                let merged: HashSet<u64> = merges.iter().flatten().map(|f| f.id).collect();
+                plan.tasks = in_order_runs(std::mem::take(&mut plan.tasks), spans, &merged);
             }
-            ds = latest;
-        }
-        let remap = Arc::new(DatasetIndexRemapperOptions::default());
-        match commit_compaction(&mut ds, rewritten, remap, &options)
+            let read = &ds;
+            let mut rewritten: Vec<_> = futures::future::try_join_all(
+                plan.compaction_tasks()
+                    .map(|t| async move { t.execute(read).await }),
+            )
             .await
-            .map_err(lerr)
-        {
-            Err(e) if is_commit_conflict(&e) => Ok(None),
-            Err(e) => Err(e),
-            Ok(_) => {
-                self.committed(table, &ds);
-                Ok(Some((read_version, ds.version().version)))
+            .map_err(lerr)?;
+            let params = WriteParams {
+                mode: WriteMode::Append,
+                session: Some(ds.session()),
+                ..self.create_params(table).await?
+            };
+            let mut perms = Vec::with_capacity(merges.len());
+            for group in merges {
+                let (result, perm) = crate::order::rewrite(&ds, group, &params).await?;
+                rewritten.push(result);
+                perms.push(perm);
+            }
+            let lock = self.lock(table);
+            let _guard = lock.lock().await;
+            let remap = Arc::new(crate::order::Permuted::new(perms));
+            match commit_compaction(&mut ds, rewritten, remap, &options)
+                .await
+                .map_err(lerr)
+            {
+                Err(e) if is_commit_conflict(&e) => continue,
+                Err(e) => return Err(e),
+                Ok(_) => {
+                    self.committed(table, &ds);
+                    let version = ds.version().version;
+                    // Maintenance skipped while this compaction ran.
+                    match Box::pin(self.maintain_indexes_now(table, ds)).await {
+                        Err(e) if !is_commit_conflict(&e) => return Err(e),
+                        _ => {}
+                    }
+                    return Ok(Some((read_version, version)));
+                }
             }
         }
+        Ok(None)
     }
 
     /// Note a commit of rows to `table`: every `COMPACT_AFTER` of them, `table` is compacted
@@ -1181,6 +1222,7 @@ impl Tables {
         if writes.is_empty() {
             return Ok(None);
         }
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let mut ds = self
@@ -1356,8 +1398,8 @@ impl Tables {
         Ok(Some(ds))
     }
 
-    /// The rows of `staged` as the whole contents of `table`, written as files and
-    /// uncommitted: rows whose `__fg_hash` the table holds stay as they are (they keep
+    /// The rows of `staged`, in `_pos` order, as the whole contents of `table`, written as
+    /// files and uncommitted: rows whose `__fg_hash` the table holds stay as they are (they keep
     /// their `_job` and `_pos`), other rows replace or add, and the table's other rows are
     /// deleted. A table that does not exist, holds references or lacks a column of the
     /// rows (or holds it with another type) is overwritten.
@@ -1444,7 +1486,13 @@ impl Tables {
             return Ok(None);
         }
         match self.latest(table).await? {
-            None => return self.append_rows(table, batches).await,
+            None => {
+                let schemas: Vec<SchemaRef> = batches
+                    .iter()
+                    .map(|b| drop_null_columns(b).schema())
+                    .collect();
+                self.create_empty(table, unify_schemas(&schemas)?).await?;
+            }
             // Rows replacing a view's references: a new version with the rows' schema.
             Some(ds) if crate::RefTarget::of(&ds).is_some() => {
                 let schema = batches[0].schema();
@@ -1452,6 +1500,7 @@ impl Tables {
             }
             Some(_) => {}
         }
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let mut ds = self.latest(table).await?.unwrap();
@@ -1463,24 +1512,60 @@ impl Tables {
             .iter()
             .map(|b| align_to_schema(&drop_null_columns(b), &schema))
             .collect::<Result<Vec<_>>>()?;
-        let before = ds.version().version;
-        let mut builder =
-            MergeInsertBuilder::try_new(Arc::new(ds), vec!["_id".to_string()]).map_err(lerr)?;
-        builder
-            .when_matched(WhenMatched::UpdateIf(format!(
-                "source.{0} != target.{0}",
-                crate::HASH_COLUMN
-            )))
-            .when_not_matched(WhenNotMatched::InsertAll);
-        let job = builder.try_build().map_err(lerr)?;
-        let reader = RecordBatchIterator::new(aligned.into_iter().map(Ok), schema);
-        let (ds, stats) = job.execute_reader(reader).await.map_err(lerr)?;
-        let changed = stats.num_inserted_rows + stats.num_updated_rows + stats.num_deleted_rows > 0;
-        if !changed || ds.version().version == before {
+        let batch = concat_batches(&schema, &aligned).map_err(Error::storage)?;
+        let ids = batch
+            .column_by_name("_id")
+            .unwrap()
+            .as_string::<i32>()
+            .clone();
+        let wanted: Vec<&str> = ids.iter().flatten().collect();
+        let held = self
+            .lookup_ids(
+                &ds,
+                &wanted,
+                &["_id".to_string(), crate::HASH_COLUMN.to_string()],
+            )
+            .await?;
+        let (rows, replaced) = changed_rows(batch, held.as_ref())?;
+        let replaced: Vec<&str> = replaced.iter().map(String::as_str).collect();
+        if rows.num_rows() == 0 {
             return Ok(None);
         }
+        // A table with sources keeps each source's rows of a commit in a fragment of their
+        // own: a source that grows after a later one then adds a fragment that sorts
+        // between theirs, instead of one spanning both.
+        let rows = crate::order::sort_by_pos(rows)?;
+        let parts = match schema.field_with_name("_source") {
+            Ok(_) => per_rank(&rows),
+            Err(_) => vec![rows],
+        };
+        let mut fragments = Vec::new();
+        for part in parts {
+            let tx = lance::dataset::InsertBuilder::new(Arc::new(ds.clone()))
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    session: Some(ds.session()),
+                    ..write_params()
+                })
+                .execute_uncommitted(vec![part])
+                .await
+                .map_err(lerr)?;
+            let lance::dataset::transaction::Operation::Append { fragments: f } = tx.operation
+            else {
+                return Err(Error::Storage(
+                    "an append prepared as another operation".into(),
+                ));
+            };
+            fragments.extend(f);
+        }
+        let tx = replacing(&ds, fragments, &replaced).await?;
+        let ds = lance::dataset::CommitBuilder::new(Arc::new(ds))
+            .execute(tx)
+            .await
+            .map_err(lerr)?;
+        self.committed(table, &ds);
         let version = ds.version().version;
-        Box::pin(self.maintain_indexes_at(table, (*ds).clone())).await?;
+        Box::pin(self.maintain_indexes_at(table, ds)).await?;
         Ok(Some(version))
     }
 
@@ -1493,7 +1578,7 @@ impl Tables {
             .scan_stream(&ds, Some(&["_id".to_string()]), None, 65_536)
             .await?;
         let mut out = Vec::new();
-        while let Some(b) = stream.try_next().await.map_err(lerr)? {
+        while let Some(b) = stream.try_next().await? {
             let ids = b.column(0).as_string::<i32>();
             out.extend(
                 (0..ids.len())
@@ -1523,6 +1608,7 @@ impl Tables {
 
     /// Delete rows matching a Lance SQL predicate. Returns the new version if any row went.
     pub async fn delete(&self, table: &str, predicate: &str) -> Result<Option<u64>> {
+        self.after_compaction(table).await;
         let lock = self.lock(table);
         let _guard = lock.lock().await;
         let Some(mut ds) = self.latest(table).await? else {
@@ -1569,7 +1655,7 @@ impl Tables {
         ))
     }
 
-    /// Read a version (or the latest) with optional projection and filter.
+    /// Read a version with optional projection and filter, in table order.
     pub async fn scan(
         &self,
         ds: &Dataset,
@@ -1577,40 +1663,30 @@ impl Tables {
         filter: Option<&str>,
         batch_rows: usize,
     ) -> Result<Vec<RecordBatch>> {
-        let mut sc = ds.scan();
-        if let Some(cols) = columns {
-            let cols: Vec<&String> = cols
-                .iter()
-                .filter(|c| ds.schema().field(c).is_some())
-                .collect();
-            sc.project(&cols).map_err(lerr)?;
-        }
-        if let Some(f) = filter {
-            sc.filter(f).map_err(lerr)?;
-            // Lance's default mixes early and late columns, which loses nested field
-            // metadata of added columns and fails the scan.
-            sc.materialization_style(MaterializationStyle::AllLate);
-        }
-        sc.batch_size(batch_rows);
-        let stream = sc.try_into_stream().await.map_err(lerr)?;
-        stream.try_collect().await.map_err(lerr)
+        let read = Read {
+            columns,
+            filter,
+            ..Read::new(batch_rows)
+        };
+        read.stream(ds, None).await?.try_collect().await
     }
 
-    /// A streaming scan, for readers that must not hold a whole table.
-    /// Scan every column in position order, each row with its address in
+    /// Scan every column in table order, each row with its address in
     /// [`ROWADDR_COLUMN`]: cells computed for these rows are then written without looking
-    /// their rows up (see [`Tables::write_cells`]).
+    /// their rows up (see [`Tables::write_cells`]). `fragments`: only those.
     pub async fn scan_addressed(
         &self,
         ds: &Dataset,
+        fragments: Option<Vec<lance::table::format::Fragment>>,
         batch_rows: usize,
     ) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
-        let mut sc = ds.scan();
-        sc.with_row_address();
-        sc.batch_size(batch_rows);
-        let stream = sc.try_into_stream().await.map_err(lerr)?;
+        let read = Read {
+            addressed: true,
+            ..Read::new(batch_rows)
+        };
+        let stream = read.stream(ds, fragments.as_deref()).await?;
         Ok(stream.map(|b| {
-            let b = b.map_err(lerr)?;
+            let b = b?;
             let schema = b.schema();
             let fields: Vec<Field> = schema
                 .fields()
@@ -1628,57 +1704,262 @@ impl Tables {
         }))
     }
 
+    /// [`Tables::scan`] as a stream, for readers that must not hold a whole table.
     pub async fn scan_stream(
         &self,
         ds: &Dataset,
         columns: Option<&[String]>,
         filter: Option<&str>,
         batch_rows: usize,
-    ) -> Result<lance::dataset::scanner::DatasetRecordBatchStream> {
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let read = Read {
+            columns,
+            filter,
+            ..Read::new(batch_rows)
+        };
+        read.stream(ds, None).await
+    }
+}
+
+/// A read of a version in table order (`crate::order`).
+pub(crate) struct Read<'a> {
+    pub columns: Option<&'a [String]>,
+    pub filter: Option<&'a str>,
+    pub addressed: bool,
+    pub batch_rows: usize,
+}
+
+impl<'a> Read<'a> {
+    pub fn new(batch_rows: usize) -> Read<'a> {
+        Read {
+            columns: None,
+            filter: None,
+            addressed: false,
+            batch_rows,
+        }
+    }
+
+    /// The rows of `fragments` of `ds` (`None`: all of them). Fragments whose `_pos` ranges
+    /// overlap are merged by `_pos`, as is a filtered read of fragments out of the
+    /// manifest's order: Lance gives a filtered read in its own order.
+    pub async fn stream(
+        &self,
+        ds: &Dataset,
+        fragments: Option<&[lance::table::format::Fragment]>,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
+        let chains = match crate::order::layout(ds, fragments).await? {
+            crate::order::Layout::AsGiven => {
+                return self.scanner(ds, fragments.map(<[_]>::to_vec), false).await;
+            }
+            crate::order::Layout::Chains(chains) => chains,
+        };
+        if let [chain] = &chains[..]
+            && self.filter.is_none()
+        {
+            return self.scanner(ds, Some(chain.clone()), false).await;
+        }
+        let added = self.columns.is_some_and(|c| !c.iter().any(|c| c == "_pos"));
+        let mut streams = Vec::with_capacity(chains.len());
+        for chain in chains {
+            streams.push(self.scanner(ds, Some(chain), added).await?);
+        }
+        let merged = crate::order::merge(streams, self.batch_rows);
+        if !added {
+            return Ok(merged);
+        }
+        Ok(merged
+            .map(|b| {
+                let b = b?;
+                let keep: Vec<usize> = (0..b.num_columns())
+                    .filter(|i| b.schema().field(*i).name() != "_pos")
+                    .collect();
+                b.project(&keep).map_err(Error::storage)
+            })
+            .boxed())
+    }
+
+    async fn scanner(
+        &self,
+        ds: &Dataset,
+        fragments: Option<Vec<lance::table::format::Fragment>>,
+        with_pos: bool,
+    ) -> Result<BoxStream<'static, Result<RecordBatch>>> {
         let mut sc = ds.scan();
-        if let Some(cols) = columns {
-            let cols: Vec<&String> = cols
+        if let Some(cols) = self.columns {
+            let mut cols: Vec<&str> = cols
                 .iter()
+                .map(String::as_str)
                 .filter(|c| ds.schema().field(c).is_some())
                 .collect();
+            if with_pos {
+                cols.push("_pos");
+            }
             sc.project(&cols).map_err(lerr)?;
         }
-        if let Some(f) = filter {
+        if let Some(f) = self.filter {
             sc.filter(f).map_err(lerr)?;
             // Lance's default mixes early and late columns, which loses nested field
             // metadata of added columns and fails the scan.
             sc.materialization_style(MaterializationStyle::AllLate);
         }
-        sc.batch_size(batch_rows);
-        sc.try_into_stream().await.map_err(lerr)
+        if let Some(f) = fragments {
+            sc.with_fragments(f);
+        }
+        if self.addressed {
+            sc.with_row_address();
+        }
+        sc.batch_size(self.batch_rows);
+        let stream = sc.try_into_stream().await.map_err(lerr)?;
+        Ok(stream.map_err(lerr).boxed())
     }
 }
 
-/// Compaction tasks covering every fragment from the first one `tasks` rewrite to the last,
-/// in fragment order: a fragment no task holds is rewritten alone.
-fn to_the_end(
-    tasks: Vec<lance::dataset::optimize::TaskData>,
-    fragments: &[lance::table::format::Fragment],
-) -> Vec<lance::dataset::optimize::TaskData> {
-    use lance::dataset::optimize::TaskData;
-    let task_of: HashMap<u64, usize> = tasks
+/// The transaction adding `fragments` to `ds` and deleting the rows with the `_id`s
+/// `replaced` (found through the `_id` index), in one commit.
+async fn replacing(
+    ds: &Dataset,
+    fragments: Vec<lance::table::format::Fragment>,
+    replaced: &[&str],
+) -> Result<lance::dataset::transaction::Transaction> {
+    use lance::dataset::transaction::{Operation, TransactionBuilder, UpdateMode};
+    let version = ds.version().version;
+    if replaced.is_empty() {
+        return Ok(TransactionBuilder::new(version, Operation::Append { fragments }).build());
+    }
+    let list = replaced
         .iter()
-        .enumerate()
-        .flat_map(|(i, t)| t.fragments.iter().map(move |f| (f.id, i)))
-        .collect();
-    let Some(first) = fragments.iter().position(|f| task_of.contains_key(&f.id)) else {
-        return tasks;
+        .map(|id| format!("'{}'", id.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",");
+    let delete =
+        lance::dataset::DeleteBuilder::new(Arc::new(ds.clone()), format!("_id IN ({list})"))
+            .execute_uncommitted()
+            .await
+            .map_err(lerr)?;
+    let Operation::Delete {
+        updated_fragments,
+        deleted_fragment_ids,
+        ..
+    } = delete.transaction.operation
+    else {
+        return Err(Error::Storage(
+            "a delete prepared as another operation".into(),
+        ));
     };
-    let mut tasks: Vec<Option<TaskData>> = tasks.into_iter().map(Some).collect();
+    let operation = Operation::Update {
+        removed_fragment_ids: deleted_fragment_ids,
+        updated_fragments,
+        new_fragments: fragments,
+        fields_modified: vec![],
+        compacted_sstables: vec![],
+        fields_for_preserving_frag_bitmap: vec![],
+        update_mode: Some(UpdateMode::RewriteRows),
+        inserted_rows_filter: None,
+        updated_fragment_offsets: None,
+    };
+    Ok(TransactionBuilder::new(version, operation).build())
+}
+
+/// The rows of `batch` that `ds` lacks or holds with another `__fg_hash`, and the `_id`s
+/// of the held ones. A row whose hash is NULL on either side stays as it is.
+fn changed_rows(
+    batch: RecordBatch,
+    held: Option<&RecordBatch>,
+) -> Result<(RecordBatch, Vec<String>)> {
+    let Some(held) = held else {
+        return Ok((batch, Vec::new()));
+    };
+    let hash_of = |b: &RecordBatch| -> Result<Vec<Option<Vec<u8>>>> {
+        let c = b.column_by_name(crate::HASH_COLUMN).ok_or_else(|| {
+            Error::Storage(format!("rows to sync have no {}", crate::HASH_COLUMN))
+        })?;
+        let c = arrow::compute::cast(c, &DataType::Binary).map_err(Error::storage)?;
+        Ok(c.as_binary::<i32>()
+            .iter()
+            .map(|h| h.map(<[u8]>::to_vec))
+            .collect())
+    };
+    let held_ids = held.column_by_name("_id").unwrap().as_string::<i32>();
+    let held: HashMap<&str, Option<Vec<u8>>> =
+        held_ids.iter().flatten().zip(hash_of(held)?).collect();
+    let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
+    let hashes = hash_of(&batch)?;
+    let mut replaced = Vec::new();
+    let keep: arrow::array::BooleanArray = (0..batch.num_rows())
+        .map(|i| {
+            let Some(old) = held.get(ids.value(i)) else {
+                return Some(true);
+            };
+            let differs = matches!((old, &hashes[i]), (Some(a), Some(b)) if a != b);
+            if differs {
+                replaced.push(ids.value(i).to_string());
+            }
+            Some(differs)
+        })
+        .collect();
+    let rows = arrow::compute::filter_record_batch(&batch, &keep).map_err(Error::storage)?;
+    Ok((rows, replaced))
+}
+
+/// Sorted rows split where the first element of `_pos` (a source's rank) changes.
+fn per_rank(rows: &RecordBatch) -> Vec<RecordBatch> {
+    let l = rows.column_by_name("_pos").unwrap().as_list::<i32>();
+    let values = l.values().as_primitive::<arrow::datatypes::Int64Type>();
+    let rank = |i: usize| values.values()[l.value_offsets()[i] as usize];
     let mut out = Vec::new();
-    for f in &fragments[first..] {
-        match task_of.get(&f.id) {
-            Some(i) => out.extend(tasks[*i].take()),
-            None => out.push(TaskData {
-                fragments: vec![f.clone()],
-            }),
+    let mut start = 0;
+    for i in 1..=rows.num_rows() {
+        if i == rows.num_rows() || rank(i) != rank(start) {
+            out.push(rows.slice(start, i - start));
+            start = i;
         }
     }
+    out
+}
+
+/// `tasks` cut where their fragments stop following each other in table order (`spans`)
+/// and leave out the fragments of `merged`: a rewritten fragment takes the place of a run of
+/// fragments next to each other in id and table order that do not overlap, so it holds
+/// its rows in table order and sorts where they were. A run of one fragment is kept only to
+/// drop its deleted rows.
+fn in_order_runs(
+    tasks: Vec<lance::dataset::optimize::TaskData>,
+    spans: &[(lance::table::format::Fragment, crate::order::Span)],
+    merged: &HashSet<u64>,
+) -> Vec<lance::dataset::optimize::TaskData> {
+    use lance::dataset::optimize::TaskData;
+    let mut sorted: Vec<_> = spans.iter().collect();
+    sorted.sort_by(|a, b| a.1.first.cmp(&b.1.first).then(a.0.id.cmp(&b.0.id)));
+    let order: HashMap<u64, (usize, &crate::order::Span)> = sorted
+        .iter()
+        .enumerate()
+        .map(|(i, (f, s))| (f.id, (i, s)))
+        .collect();
+    let mut out = Vec::new();
+    for t in tasks {
+        let mut run: Vec<lance::table::format::Fragment> = Vec::new();
+        for f in t.fragments {
+            let follows = !merged.contains(&f.id)
+                && run.last().is_some_and(|p| {
+                    matches!((order.get(&p.id), order.get(&f.id)),
+                        (Some((i, a)), Some((j, b))) if p.id < f.id && *j == i + 1 && a.last < b.first)
+                });
+            if !follows && !run.is_empty() {
+                out.push(TaskData {
+                    fragments: std::mem::take(&mut run),
+                });
+            }
+            if !merged.contains(&f.id) {
+                run.push(f);
+            }
+        }
+        out.push(TaskData { fragments: run });
+    }
+    out.retain(|t| match &t.fragments[..] {
+        [] => false,
+        [f] => f.deletion_file.is_some(),
+        _ => true,
+    });
     out
 }
 
@@ -2954,6 +3235,196 @@ mod replace_tests {
         .unwrap()
     }
 
+    /// Rows of sources: `(rank, index)` pairs, with `_source`.
+    fn sourced(rows_of: &[(u64, u64)]) -> RecordBatch {
+        let user = RecordBatch::try_from_iter([
+            (
+                "_source",
+                Arc::new(StringArray::from(
+                    rows_of
+                        .iter()
+                        .map(|(r, _)| format!("s{r}"))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+            (
+                crate::HASH_COLUMN,
+                Arc::new(StringArray::from(
+                    rows_of
+                        .iter()
+                        .map(|(r, i)| format!("{r}:{i}"))
+                        .collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: rows_of.iter().map(|(r, i)| format!("s{r}:{i}")).collect(),
+                positions: rows_of.iter().map(|(r, i)| vec![*r, *i]).collect(),
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_source_that_grows_after_a_later_one_is_read_in_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.sync_rows("s", vec![sourced(&[(2, 0), (1, 0), (2, 1), (1, 1)])])
+            .await
+            .unwrap();
+        t.sync_rows("s", vec![sourced(&[(1, 0), (1, 1), (2, 1)])])
+            .await
+            .unwrap();
+        let v = t
+            .sync_rows("s", vec![sourced(&[(2, 2), (1, 2), (1, 3)])])
+            .await
+            .unwrap();
+        assert!(v.is_some());
+        let ds = t.latest("s").await.unwrap().unwrap();
+        // One fragment per source and commit: the first commit's two, then the second's.
+        assert_eq!(ds.fragments().len(), 4);
+        let read: Vec<RecordBatch> = t
+            .scan_addressed(&ds, None, 100)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let ids: Vec<String> = read
+            .iter()
+            .flat_map(|b| {
+                let c = b.column_by_name("_id").unwrap().as_string::<i32>().clone();
+                (0..c.len()).map(move |i| c.value(i).to_string())
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            ["s1:0", "s1:1", "s1:2", "s1:3", "s2:0", "s2:1", "s2:2"]
+        );
+    }
+
+    /// Rows `r<i>` at `_pos` `[i]` for each `i` of `at`, with `x` and a hash of `x + v`.
+    fn placed(at: &[u64], v: i64) -> RecordBatch {
+        let xs: Vec<i64> = at.iter().map(|i| *i as i64).collect();
+        let user = RecordBatch::try_from_iter([
+            ("x", Arc::new(Int64Array::from(xs.clone())) as ArrayRef),
+            (
+                crate::HASH_COLUMN,
+                Arc::new(StringArray::from(
+                    xs.iter().map(|x| (x + v).to_string()).collect::<Vec<_>>(),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids: at.iter().map(|i| format!("r{i}")).collect(),
+                positions: at.iter().map(|i| vec![*i]).collect(),
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn replaced_rows_are_read_in_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let staging = tmp.store().join("staging");
+        // Below and above the rows from which `_id` is indexed: Lance's merge joins
+        // differently.
+        for n in [3000, crate::indexes::ID_INDEX_MIN_ROWS + 10_000] {
+            let table = format!("v{n}");
+            let replace = async |name: &str, b: RecordBatch| {
+                let uri = staging.join(format!("{table}-{name}"));
+                let staged = Tables::stage(
+                    uri.to_string_lossy().into_owned(),
+                    futures::stream::iter([b]),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let p = t.prepare_replace(&table, &staged).await.unwrap();
+                t.commit_prepared(&table, p).await.unwrap();
+                t.maintain_indexes(&table).await.unwrap();
+            };
+            // A view stages its rows in `_pos` order (`Stager`).
+            let at: Vec<u64> = (0..n).collect();
+            replace("1", placed(&at, 0)).await;
+            // Every third row changes, and rows are added after them.
+            let at: Vec<u64> = (0..n).chain(n + 2000..n + 2100).collect();
+            let mut b = placed(&at, 0);
+            let changed: Vec<String> = at
+                .iter()
+                .map(|i| {
+                    if i % 3 == 0 {
+                        format!("{}", *i as i64 + 7)
+                    } else {
+                        format!("{i}")
+                    }
+                })
+                .collect();
+            let h = b.schema().index_of(crate::HASH_COLUMN).unwrap();
+            let mut columns = b.columns().to_vec();
+            columns[h] = Arc::new(StringArray::from(changed));
+            b = RecordBatch::try_new(b.schema(), columns).unwrap();
+            replace("2", b).await;
+            let ds = t.latest(&table).await.unwrap().unwrap();
+            if n > crate::indexes::ID_INDEX_MIN_ROWS {
+                let indexes = ds.load_indices().await.unwrap();
+                assert!(indexes.iter().any(|i| i.name == crate::indexes::ID_INDEX));
+            }
+            for f in ds.get_fragments() {
+                let mut sc = ds.scan();
+                sc.with_fragments(vec![f.metadata().clone()]);
+                sc.project(&["_pos"]).unwrap();
+                let b: Vec<RecordBatch> = sc
+                    .try_into_stream()
+                    .await
+                    .unwrap()
+                    .try_collect()
+                    .await
+                    .unwrap();
+                for b in &b {
+                    assert!(
+                        crate::order::sorted_by_pos(b),
+                        "{table}: fragment {} out of order",
+                        f.id()
+                    );
+                }
+            }
+            let read = t.scan(&ds, Some(&["x".into()]), None, 512).await.unwrap();
+            let xs: Vec<i64> = read
+                .iter()
+                .flat_map(|b| {
+                    b.column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .to_vec()
+                })
+                .collect();
+            let want: Vec<i64> = (0..n as i64)
+                .chain(n as i64 + 2000..n as i64 + 2100)
+                .collect();
+            assert_eq!(xs, want);
+        }
+    }
+
     #[tokio::test]
     async fn replace_and_sync_rows() {
         let tmp = fg_testing::TempStore::new();
@@ -3272,7 +3743,7 @@ mod layout_tests {
             .0;
         // r3's cell carries the address it was read at.
         let read: Vec<RecordBatch> = t
-            .scan_addressed(&before, 100)
+            .scan_addressed(&before, None, 100)
             .await
             .unwrap()
             .try_collect()
@@ -3319,7 +3790,7 @@ mod layout_tests {
     async fn positions(t: &Tables) -> Vec<u64> {
         let ds = t.latest("t").await.unwrap().unwrap();
         let read: Vec<RecordBatch> = t
-            .scan_addressed(&ds, 100)
+            .scan_addressed(&ds, None, 100)
             .await
             .unwrap()
             .try_collect()
@@ -3334,35 +3805,94 @@ mod layout_tests {
     }
 
     #[tokio::test]
-    async fn a_compaction_keeps_the_rows_in_table_order() {
+    async fn a_compaction_never_changes_read_order() {
         let tmp = fg_testing::TempStore::new();
         let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
             .unwrap();
         let t = Tables::new(store);
-        // Eight fragments get the `_id` index; the ninth, appended after, has none, so the
-        // compaction rewrites the first eight apart from it.
+        // Eight fragments get the `_id` index; the ninth, appended after, has none, so
+        // Lance's plan rewrites the first eight into one fragment with an id above it.
         for i in 0..9 {
             t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
                 .await
                 .unwrap();
         }
+        let before = layout(&t.latest("t").await.unwrap().unwrap());
         t.compact("t", Compaction::Merge).await.unwrap();
+        let after = layout(&t.latest("t").await.unwrap().unwrap());
+        assert_eq!(after.len(), 2);
+        assert_eq!(
+            after[0], before[8],
+            "the fragment the plan left is not rewritten"
+        );
         assert_eq!(positions(&t).await, (0..18).collect::<Vec<_>>());
 
-        // Rows committed while a compaction rewrites files stay after the rows it rewrote.
+        // Lance's next plan joins every fragment in id order: the one holding rows 16..18
+        // first. It is cut where table order breaks, so no fragment holds rows out of order.
         for i in 9..12 {
             t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
                 .await
                 .unwrap();
         }
-        let planned = t.latest("t").await.unwrap().unwrap();
-        t.append_rows("t", vec![rows(24..26)]).await.unwrap();
-        t.compact_from("t", Compaction::Merge, planned)
+        t.compact("t", Compaction::Merge).await.unwrap();
+        assert_eq!(positions(&t).await, (0..24).collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compaction_commits_while_cells_are_written_all_along() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
             .await
-            .unwrap()
             .unwrap();
-        assert_eq!(positions(&t).await, (0..26).collect::<Vec<_>>());
+        let t = Arc::new(Tables::new(store));
+        for i in 0..40 {
+            t.append_rows("t", vec![rows(i * 4..i * 4 + 4)])
+                .await
+                .unwrap();
+        }
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let (stop, written) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let writer = tokio::spawn({
+            let (t, stop, written) = (t.clone(), stop.clone(), written.clone());
+            async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let id = format!("r{}", written.load(Ordering::Relaxed) % 160);
+                    t.write_cells("t", vec![cells(&[&id])]).await.unwrap();
+                    written.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        while written.load(Ordering::Relaxed) < 2 {
+            tokio::task::yield_now().await;
+        }
+        let compacted = t.compact("t", Compaction::Merge).await.unwrap();
+        stop.store(true, Ordering::Relaxed);
+        writer.await.unwrap();
+        assert!(compacted.is_some(), "preempted by the cells' commits");
+        assert_eq!(positions(&t).await, (0..160).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn rows_written_out_of_order_are_stored_in_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let take = |b: &RecordBatch, idx: Vec<u32>| {
+            arrow::compute::take_record_batch(b, &UInt32Array::from(idx)).unwrap()
+        };
+        t.append_rows("t", vec![take(&rows(0..4), vec![2, 0, 3, 1])])
+            .await
+            .unwrap();
+        t.upsert_rows("t", vec![take(&rows(4..8), vec![3, 1, 2, 0])])
+            .await
+            .unwrap();
+        assert_eq!(positions(&t).await, (0..8).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -3502,6 +4032,290 @@ mod layout_tests {
             2,
             "the rows' file and one file for the column"
         );
+    }
+
+    /// Rows of a `by=` output's commit: `per` rows of each of `buckets` buckets from index
+    /// `from` on, positions `[bucket, index]`, `x` = bucket * 100 000 + index.
+    fn bucket_rows(buckets: u64, from: u64, per: u64) -> RecordBatch {
+        let mut ids = Vec::new();
+        let mut positions = Vec::new();
+        let mut xs = Vec::new();
+        for b in 0..buckets {
+            for i in from..from + per {
+                ids.push(format!("b{b}-{i}"));
+                positions.push(vec![b, i]);
+                xs.push((b * 100_000 + i) as i64);
+            }
+        }
+        let user = RecordBatch::try_from_iter([(
+            "x",
+            Arc::new(Int64Array::from(xs)) as arrow::array::ArrayRef,
+        )])
+        .unwrap();
+        with_system_columns(
+            SystemColumns {
+                ids,
+                positions,
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &user,
+        )
+        .unwrap()
+    }
+
+    fn xs(batches: &[RecordBatch]) -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("x")
+                    .unwrap()
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+                    .values()
+                    .to_vec()
+            })
+            .collect()
+    }
+
+    /// Each fragment's rows are in `_pos` order, and how many chains the version has.
+    async fn chains_of(ds: &Dataset) -> usize {
+        let spans = crate::order::spans(ds, ds.fragments())
+            .await
+            .unwrap()
+            .unwrap();
+        for f in ds.get_fragments() {
+            let mut sc = ds.scan();
+            sc.with_fragments(vec![f.metadata().clone()]);
+            sc.project(&["_pos"]).unwrap();
+            let b: Vec<RecordBatch> = sc
+                .try_into_stream()
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let b = concat_batches(&b[0].schema(), &b).unwrap();
+            assert!(
+                crate::order::sorted_by_pos(&b),
+                "fragment {} is out of order",
+                f.id()
+            );
+        }
+        crate::order::chains(spans).len()
+    }
+
+    #[tokio::test]
+    async fn overlapping_fragments_read_in_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        // Six commits of a `by=` output: each spans every bucket.
+        for k in 0..6 {
+            t.upsert_rows("t", vec![bucket_rows(10, k * 3, 3)])
+                .await
+                .unwrap();
+        }
+        // Rows an upsert replaces keep their `_pos` in a fragment of their own.
+        let mut replaced = bucket_rows(10, 4, 1);
+        let x: ArrayRef = Arc::new(Int64Array::from(
+            (0..10).map(|b| -(b as i64) - 1).collect::<Vec<_>>(),
+        ));
+        replaced = set_test_column(&replaced, "x", x);
+        t.upsert_rows("t", vec![replaced]).await.unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert_eq!(chains_of(&ds).await, 7);
+        let mut want = Vec::new();
+        for b in 0..10i64 {
+            for i in 0..18 {
+                want.push(if i == 4 { -b - 1 } else { b * 100_000 + i });
+            }
+        }
+        assert_eq!(xs(&t.scan(&ds, None, None, 7).await.unwrap()), want);
+        let cols = ["x".to_string()];
+        let projected = t.scan(&ds, Some(&cols), None, 7).await.unwrap();
+        assert_eq!(xs(&projected), want);
+        assert!(projected.iter().all(|b| b.num_columns() == 1));
+        let streamed: Vec<RecordBatch> = t
+            .scan_stream(&ds, Some(&cols), None, 5)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(streamed.iter().all(|b| b.num_rows() <= 5));
+        assert_eq!(xs(&streamed), want);
+        let addressed: Vec<RecordBatch> = t
+            .scan_addressed(&ds, None, 64)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(xs(&addressed), want);
+        let filtered = t.scan(&ds, None, Some("x % 2 = 0"), 64).await.unwrap();
+        let even: Vec<i64> = want.iter().copied().filter(|x| x % 2 == 0).collect();
+        assert_eq!(xs(&filtered), even);
+        // A scan of some of the fragments reads only those.
+        let first = ds.fragments()[..2].to_vec();
+        let some: Vec<RecordBatch> = t
+            .scan_addressed(&ds, Some(first), 64)
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut two: Vec<i64> = (0..10)
+            .flat_map(|b| (0..6).map(move |i| b * 100_000 + i))
+            .filter(|x| x % 100_000 != 4)
+            .collect();
+        two.sort();
+        assert_eq!(xs(&some), two);
+    }
+
+    fn set_test_column(b: &RecordBatch, name: &str, a: ArrayRef) -> RecordBatch {
+        let i = b.schema().index_of(name).unwrap();
+        let mut columns = b.columns().to_vec();
+        columns[i] = a;
+        RecordBatch::try_new(b.schema(), columns).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_merge_of_fragments_listed_out_of_manifest_order_commits() {
+        use lance::dataset::optimize::{CompactionOptions, commit_compaction};
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        for k in 0..5 {
+            t.upsert_rows("t", vec![bucket_rows(4, k * 10, 10)])
+                .await
+                .unwrap();
+        }
+        let mut ds = t.latest("t").await.unwrap().unwrap();
+        let want = xs(&t.scan(&ds, None, None, 4096).await.unwrap());
+        let f = ds.fragments().to_vec();
+        // The last fragment first, then two that are not next to it.
+        let group = vec![f[4].clone(), f[1].clone(), f[2].clone()];
+        let params = WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        };
+        let (result, perm) = crate::order::rewrite(&ds, group, &params).await.unwrap();
+        let remap = Arc::new(crate::order::Permuted::new(vec![perm]));
+        commit_compaction(&mut ds, vec![result], remap, &CompactionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(xs(&t.scan(&ds, None, None, 4096).await.unwrap()), want);
+    }
+
+    #[tokio::test]
+    async fn compaction_merges_overlapping_fragments_into_table_order() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        // Enough rows for the `_id` index, which the compaction remaps.
+        for k in 0..6 {
+            t.upsert_rows("t", vec![bucket_rows(40, k * 250, 250)])
+                .await
+                .unwrap();
+        }
+        t.maintain_indexes("t").await.unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert!(
+            ds.load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .any(|i| i.name == ID_INDEX)
+        );
+        assert_eq!(chains_of(&ds).await, 6);
+        let want = xs(&t.scan(&ds, None, None, 4096).await.unwrap());
+        assert!(want.windows(2).all(|w| w[0] < w[1]));
+        // The index covers the first five commits; the sixth is merged once it does too.
+        t.compact("t", Compaction::Merge).await.unwrap().unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert_eq!(chains_of(&ds).await, 2);
+        assert_eq!(xs(&t.scan(&ds, None, None, 4096).await.unwrap()), want);
+        // The `_id` index names each row's new address.
+        let ids = ["b0-0", "b17-999", "b39-1499", "b20-250"];
+        let found = t
+            .lookup_ids(&ds, &ids, &["_id".to_string(), "x".to_string()])
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got: Vec<(String, i64)> = (0..found.num_rows())
+            .map(|i| {
+                (
+                    found.column(0).as_string::<i32>().value(i).to_string(),
+                    found
+                        .column(1)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .value(i),
+                )
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("b0-0".to_string(), 0),
+                ("b17-999".to_string(), 1_700_999),
+                ("b20-250".to_string(), 2_000_250),
+                ("b39-1499".to_string(), 3_901_499),
+            ]
+        );
+        let indexed = ds
+            .load_indices()
+            .await
+            .unwrap()
+            .iter()
+            .find(|i| i.name == ID_INDEX)
+            .and_then(|i| i.fragment_bitmap.clone())
+            .unwrap();
+        assert_eq!(
+            ds.fragments()
+                .iter()
+                .filter(|f| !indexed.contains(f.id as u32))
+                .count(),
+            1
+        );
+        // Ten more commits, which the index does not cover: chains past `MAX_CHAINS` are
+        // merged once one segment covers them all.
+        for k in 6..16 {
+            t.upsert_rows("t", vec![bucket_rows(40, k * 250, 250)])
+                .await
+                .unwrap();
+        }
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert_eq!(chains_of(&ds).await, 12);
+        let want = xs(&t.scan(&ds, None, None, 4096).await.unwrap());
+        assert!(want.windows(2).all(|w| w[0] < w[1]));
+        t.compact("t", Compaction::Merge).await.unwrap().unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        assert!(chains_of(&ds).await <= crate::order::MAX_CHAINS);
+        assert_eq!(xs(&t.scan(&ds, None, None, 4096).await.unwrap()), want);
+        let found = t
+            .lookup_ids(
+                &ds,
+                &["b3-3999", "b39-0"],
+                &["_id".to_string(), "x".to_string()],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let mut got: Vec<i64> = found
+            .column(1)
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values()
+            .to_vec();
+        got.sort();
+        assert_eq!(got, vec![303_999, 3_900_000]);
     }
 }
 

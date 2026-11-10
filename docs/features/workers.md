@@ -55,8 +55,12 @@ reaches a worker, and what the deployment modes do. The semantics are in
   node in two phases, as a job's commits do. The node writes the rows as files (an
   uncommitted Lance transaction; an upsert also deletes the rows it replaces in the same
   commit). The coordinator reserves their positions (`edit_reserve`), commits the
-  transaction (`edit_commit`), records the commit and sends the edit to every node. A
-  transaction found stale is written again. The node then keeps the `_id` index up to
+  transaction (`edit_commit`), records the commit and sends the edit to every node. It
+  commits the next edit of the table only after that (`ProjectHost::commit_edit`): a
+  node's journal of edits ignores one older than the latest it holds, so edits must reach
+  it in commit order. A node that stops reading its connection holds back the table's
+  next edits until the write to it fails (no timeout: a dropped message would lose the
+  edit on that node). A transaction found stale is written again. The node then keeps the `_id` index up to
   date. Rows that add or widen columns travel with the commit and the coordinator writes
   them.
 
@@ -363,8 +367,13 @@ Rust serving the per-row op `double`.
 - When the coordinator goes away, node runtimes keep running their jobs (calls to it wait)
   and dial it again. `fg server` keeps unfinished jobs and the lease generation in
   `<FG_STATE_DIR>/jobs.json`; a node that rejoins under its id keeps the jobs it reports,
-  under their generation, and catches up edits of live tables from the store. Jobs no
-  node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again.
+  under their generation, and catches up edits of live tables from the store. A node
+  reports only the jobs it runs whole as their home node: the restarted coordinator does
+  not know the partition leases of a split or partitioned job, so it leases such a job
+  again (a split job then runs whole on one node, `docs/features/partitions.md`). Jobs no
+  node claims within `FG_REJOIN_GRACE_MS` (10 s) are leased again. A job a node reports
+  that ended meanwhile (cancelled while no node ran it) or was leased again elsewhere gets
+  a cancel: the node stops it at once, and its report of the end changes nothing.
 - A client whose coordinator connection drops dials it again at its next call, for up to
   60 s (`apps/py/src/client.rs`). A `wait`, `progress`, `cancel` or `pin` that was in
   flight is sent again; any other call fails with the dropped connection.
@@ -372,7 +381,12 @@ Rust serving the per-row op `double`.
   and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
   yielding is detected only with the op's `timeout=`.
 - `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
-  and its node runtime starts it again.
+  and its node runtime starts it again. `jobs.json` keeps the cancel: a job whose node is
+  gone ends `cancelled` at once, and a job leased again after a node or coordinator
+  restart ends `cancelled` instead of running.
+- A job's status counts its failed rows from its `fg.errors` rows, and a job leased again
+  goes on from the counters its last commit saved: rows that failed before a coordinator
+  restart still make it `partial`.
 - A streaming call whose worker process dies fails that attempt; it resumes like any failed
   attempt (`resume=`). A `by=` bucket's next attempt runs on the next process. A call
   OOM-killed twice at the same read positions fails with `OutOfMemory`, naming the call.

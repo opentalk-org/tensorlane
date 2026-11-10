@@ -401,6 +401,10 @@ pub struct JobPlan {
     pub recipes: BTreeMap<String, String>,
     pub refresh: BTreeSet<String>,
     pub limit: Option<u64>,
+    /// The code key (hex) of each part its listed nodes write, by table then part ("" its
+    /// rows, else a column): commit logs carry them for a catalog rebuilt from the logs.
+    #[serde(default)]
+    pub codes: BTreeMap<String, BTreeMap<String, String>>,
     pub follow: bool,
     /// Calls that read whole streams or Values (N→M, N→1, value calls, and per-row calls
     /// with a stream parameter), keyed by node id: their keys are known before the run.
@@ -454,6 +458,10 @@ pub struct SplitPlan {
     pub producers: BTreeSet<String>,
     /// The tables whose listed columns the partition leases compute.
     pub tables: BTreeSet<String>,
+    /// Those of `tables` whose source runs on the home node in this job: the leases read
+    /// their rows as they commit, until the home node reports the source's last version.
+    #[serde(default)]
+    pub tailed: BTreeSet<String>,
     /// The partition leases, each one ordered stream of rows into the home node.
     pub ranges: Vec<fg_core::PartitionRange>,
 }
@@ -537,5 +545,10 @@ impl JobPlan {
         self.recipes
             .get(&format!("{table}.{column}"))
             .map(String::as_str)
+    }
+    /// The rows this job reads of `table`, when `limit=` caps it: a root it reads (design
+    /// §3.9), whose first rows in `_pos` order every reader sees.
+    pub fn cap(&self, table: &str) -> Option<u64> {
+        self.limit.filter(|_| self.live_tables.contains(table))
     }
 }

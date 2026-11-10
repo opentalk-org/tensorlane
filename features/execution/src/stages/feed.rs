@@ -13,7 +13,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use fg_cache::hash_row_values;
 use fg_core::{Error, Result};
 use fg_sql::{Params, Snapshot};
-use fg_streaming::{LiveLog, PassRead, StreamRead};
+use fg_streaming::{LiveLog, PassRead, ReadOrder, StreamRead};
 use futures::StreamExt;
 use futures::future::BoxFuture;
 
@@ -227,10 +227,15 @@ impl CallFeed {
                     .find(|c| c.param == p.name && c.pass == *k)
                     .map(|c| c.offset)
                     .unwrap_or(*selected);
+                let order = match &p.source {
+                    Source::Live { log, .. } if *k == 0 => log.order(),
+                    _ => ReadOrder::Table,
+                };
                 reads.push(PassRead {
                     version,
                     rows,
                     complete: *complete && rows >= *selected,
+                    order,
                 });
             }
             out.push(StreamRead {
@@ -356,7 +361,10 @@ impl CallFeed {
         };
         let raw_limit = match (self.select, version) {
             (Select::Rank { ranks, .. }, Some(v)) => {
-                let n = self.count(p.source.table(), v).await?;
+                let mut n = self.count(p.source.table(), v).await?;
+                if let Some(cap) = self.ctx.plan.cap(p.source.table()) {
+                    n = n.min(cap);
+                }
                 Some(n / ranks as u64 * ranks as u64)
             }
             _ => None,
@@ -381,6 +389,9 @@ impl CallFeed {
         }
         let mut snap = Snapshot::default();
         snap.versions.insert(table.to_string(), version);
+        if let Some(cap) = self.ctx.plan.cap(table) {
+            snap.caps.insert(table.to_string(), cap);
+        }
         snap.recipes = Some(
             self.ctx
                 .plan

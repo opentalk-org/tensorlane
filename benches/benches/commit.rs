@@ -131,7 +131,7 @@ fn main() {
         let addrs: Vec<u64> = rt.block_on(async {
             let ds = tables.latest("u").await.unwrap().unwrap();
             let mut out = Vec::new();
-            let mut stream = tables.scan_addressed(&ds, 65_536).await.unwrap();
+            let mut stream = tables.scan_addressed(&ds, None, 65_536).await.unwrap();
             while let Some(b) = stream.next().await {
                 let b = b.unwrap();
                 let a = b

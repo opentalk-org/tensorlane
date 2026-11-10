@@ -606,6 +606,41 @@ def test_set_based_views_recompute_with_early_cutoff(p):
     assert COUNT.get("n", 0) == 0, "the groups' values did not change: downstream hits"
 
 
+def test_a_stored_view_before_its_first_commit_reads_empty(p, module, tmp_path):
+    """Read while its job still computes the cells it selects, a stored view shows no rows,
+    never rows with those cells NULL."""
+    gate = tmp_path / "gate"
+    m = module(
+        f"""
+        import os, time
+
+        def up(x: str) -> str:
+            deadline = time.monotonic() + 60
+            while not os.path.exists({str(gate)!r}) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            return x.upper()
+        """
+    )
+    samples = p.table("samples", [{"id": f"r{i}", "audio": f"a{i}"} for i in range(3)])
+    samples["transcript"] = fg.op(m.up)(samples.audio)
+    p.table("fixes", [{"id": "r0", "text": "FIXED"}])
+    train = p.view(
+        "train",
+        "SELECT s._id, coalesce(f.text, s.transcript) AS text FROM samples s LEFT JOIN fixes f ON s._id = f._id",
+    )
+    job = p.run(samples, train)
+    try:
+        assert rows(p, "SELECT _id, text FROM train") == []
+    finally:
+        gate.touch()
+    assert job.wait(60).status == "succeeded", job._error
+    assert rows(p, "SELECT _id, text FROM train ORDER BY _id") == [
+        {"_id": "r0", "text": "FIXED"},
+        {"_id": "r1", "text": "A1"},
+        {"_id": "r2", "text": "A2"},
+    ]
+
+
 def test_edits_to_a_listed_editable_table_reach_a_stored_view(p):
     t = p.table("t", [{"id": "a", "x": 1}, {"id": "b", "x": 2}, {"id": "c", "x": 3}])
     v = p.view("v", "SELECT _id, x FROM t WHERE x > 0")

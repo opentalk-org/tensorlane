@@ -22,6 +22,25 @@ pub struct PassRead {
     pub rows: u64,
     /// The pass reached the end of its input.
     pub complete: bool,
+    pub order: ReadOrder,
+}
+
+/// The order a pass read its rows in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReadOrder {
+    /// `_pos` order: its offsets name the same rows in the version it read.
+    #[default]
+    Table,
+    /// The order rows of a `UNION ALL` of live inputs arrived in: its offsets name rows of
+    /// that read only.
+    Arrival,
+}
+
+impl ReadOrder {
+    fn is_table(&self) -> bool {
+        *self == ReadOrder::Table
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +70,8 @@ struct Entry {
     pass: u64,
     offset: u64,
     complete: bool,
+    #[serde(default, skip_serializing_if = "ReadOrder::is_table")]
+    order: ReadOrder,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     skipped: Vec<String>,
 }
@@ -68,6 +89,7 @@ impl CallCursor {
                     pass: k as u64,
                     offset: p.rows,
                     complete: p.complete,
+                    order: p.order,
                     skipped: if i == 0 && k == 0 {
                         self.skipped.clone()
                     } else {
@@ -99,6 +121,7 @@ impl CallCursor {
                 version: e.version,
                 rows: e.offset,
                 complete: e.complete,
+                order: e.order,
             });
         }
         Some(out)
@@ -181,11 +204,16 @@ mod tests {
                     version: 3,
                     rows: 10,
                     complete: true,
+                    order: ReadOrder::Table,
                 }],
             }],
             skipped: vec!["r1".into()],
         };
         assert_eq!(CallCursor::from_json(&c.to_json()).unwrap(), c);
+        assert!(!c.to_json().contains("order"));
+        c.streams[0].passes[0].order = ReadOrder::Arrival;
+        assert_eq!(CallCursor::from_json(&c.to_json()).unwrap(), c);
+        c.streams[0].passes[0].order = ReadOrder::Table;
         assert!(c.read_each_stream_once());
         let again = c.streams[0].passes[0].clone();
         c.streams[0].passes.push(again);

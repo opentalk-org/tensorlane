@@ -159,12 +159,27 @@ pub struct Identity {
     pub code: String,
 }
 
-/// The job that last wrote a part of a table (`Catalog::writers`).
+/// A job that committed a part of a table (`Catalog::writers`).
 #[derive(Clone, Debug)]
 pub struct Writer {
     pub job: String,
-    /// The code key the job recorded for it, if it recorded one.
-    pub code: Option<String>,
+    /// "succeeded" or "partial": every row it read got the part's cells from its code.
+    pub complete: bool,
+    /// What the job recorded of its code for the part.
+    pub code: WriterCode,
     /// The job ran with `limit=`: the part holds a sample.
     pub limited: bool,
+}
+
+/// The code a job recorded for a part it committed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriterCode {
+    /// Its listed node's code key, hex.
+    Recorded(String),
+    /// The job recorded code keys, none for this part: it committed rows whose cells of the
+    /// part it did not compute.
+    NotComputed,
+    /// The job recorded no code keys at all (a store from before 0.4.0, or a catalog rebuilt
+    /// without them).
+    Unrecorded,
 }

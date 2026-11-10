@@ -34,9 +34,10 @@ side).
 - A job splits by partition when every listed node is a per-row op (1→1, 1→N) over
   committed tables: no streaming, source or value calls, views, loops, live tables,
   `follow=True` or `limit=`. It needs two or more ready node runtimes.
-- A job whose listed 1→1 ops are over committed tables, next to other listed steps
-  (1→N ops, streaming calls, N→1 and value calls, views), splits too: its 1→1 ops run in
-  partition leases, the rest on its home node, which reads their rows as they come
+- A job whose listed 1→1 ops are over committed tables, or over a table its listed
+  source fills in this job ("Tailing a source" below), next to other listed steps (1→N
+  ops, streaming calls, N→1 and value calls, views, that source), splits too: its 1→1 ops
+  run in partition leases, the rest on its home node, which reads their rows as they come
   ("Streaming into the home node" below). Its leases go to the nodes other than the home
   node that can host the per-row ops' workers (the home node runs every other step and
   the merge), and each such node runs them on its own share of those workers' processes
@@ -49,7 +50,9 @@ side).
   ready node a lease marked `chunked`. Each node asks `next_chunk`, runs the plan with
   `JobPlan.partition` set (its table scans keep only rows of the range), reports
   `chunk_done`, and asks again. "Wait" means leases still run elsewhere and one may come
-  back; nothing means the job is over for that node.
+  back; nothing means the job is over for that node. A lease of the job that comes after
+  the node stopped asking (a restarted coordinator leases its partitioned jobs again)
+  makes it ask again.
 - **Locality.** A node asking `next_chunk` gets first a queued range overlapping one it
   last finished in that project, whose data its disk cache likely holds (design §7);
   else the front of the queue. The coordinator remembers one holder per range, in memory.
@@ -184,11 +187,44 @@ side).
   later pushes are dropped. The merge drops a row at or before the last position it passed
   on from that row's range, so a lease run again from the start of its range (a lost node,
   a hand-off) adds no row twice and misses none.
-- A lease's rows that come out of table order (`_pos`) fail the job: the merge could pass
-  them on only out of order, or not at all.
+- A lease scans the job's version of the table in table order ([tables.md](tables.md),
+  "Table order"), whatever the fragments' ids after a compaction or a source that grew, and
+  merged where their `_pos` ranges overlap (rows an upsert replaced, `by=` outputs). A
+  lease's rows that still come out of table order fail the job: the merge could pass them
+  on only out of order, or not at all.
 - The job ends when every lease is done and the home node's steps finished. A failed lease
   cancels the home node's steps; a failed or cancelled home node cancels the leases. A lost
   home node fails the job (not re-leased).
+
+## Tailing a source
+
+```
+┌───────────────────────┐ commit logs ┌─────────────┐ new fragments ┌──────────────────┐
+│ home node: source     ├────────────>│ coordinator ├──────────────>│ lease: 1→1 ops   │
+│ writes `events` rows  │             │ builds them │ (Lance)       │ over its range   │
+│                       │  reports v  │ into Lance  │  asks for v   │ push to the home │
+│ last flush ───────────┼────────────>│ table: v    │<──────────────┤ node, end at v   │
+└───────────────────────┘             └─────────────┘               └──────────────────┘
+```
+
+- A listed 1→1 column of a table whose listed source runs in the same job splits when
+  the source has no `resume=` and the table had no version when the job was planned
+  (`JobPlan::new_tables`): its rows are then appends, in table order. Any other listed
+  producer keeps the job on one node, and so does leasing the job again (a coordinator
+  restart): the source run again rewrites rows it wrote.
+- The home node runs the source, which commits its rows through the node's commit log;
+  no table stage reads them there. Once the source's last flush is built into Lance, the
+  home node reports that version of the table to the coordinator (`report_produced`).
+- Each lease reads the table as it commits: every 200 ms it opens the latest version and
+  scans the fragments it has not read, keeping its partitions' rows after the last
+  position it read (a compaction rewrites fragments it read before). It asks the
+  coordinator for the reported version (`produced`) and ends once it read a version at or past it.
+- Rows reach the leases once their log is built: a commit interval after the source
+  wrote them, or at 64 MB.
+- A lease waiting for the source's commits writes no log, yet is not handed off: every
+  lease of the job ends with the source, so no node of the job is idle before then. A
+  lost lease node's range waits in the queue until another lease ends, then runs again
+  from the start of its range.
 
 ## Reads before commits
 
@@ -211,9 +247,12 @@ never applied, so no row computed after a lease moved appears in any version.
 
 `fg server` opening a project whose catalog has no tables while its store holds commit
 logs rebuilds the records from the store (the logs' footers and the Lance datasets): one table per dataset (an op output when a log
-wrote it, else editable), each Lance version as a commit (with the job whose tag is on
-it), one job per job id in the logs (`succeeded` when it tagged an output, else
-`failed`), and the log index. The rows a log carried (cache entries, system records) are in
+wrote it, else editable), each Lance version as a commit (with the job and computed
+columns of the log entries that made it, else the job whose tag is on it), one job per job
+id in the logs (`succeeded` when it tagged an output, else `failed`), the code key of each
+step a job computed and whether it ran with `limit=` (each log entry carries those of its
+job and table, `LogEntry::codes` and `LogEntry::limited`), and the log index. The run rule
+then tells steps whose code is behind, or that hold a sample, as before (design §3.4). The rows a log carried (cache entries, system records) are in
 Lance from the moment it was built, before it was replaced by its footer.
 `FOR VERSION AS OF '<job>'` then reads what it read before. Not rebuilt: view definitions,
 recipes, ops, calls and job inputs, which only the coordinator records, and tables kept in
