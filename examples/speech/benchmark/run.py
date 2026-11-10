@@ -534,7 +534,7 @@ def _takes(p, name, tasks, model, fn_synth):
         node,
         name="synthesize",
         **(
-            dict(batch=fg.Batch(max_items=8, max_cost=1600, cost="text_length", max_wait_ms=100))
+            dict(batch=fg.Batch(max_items=16, max_cost=8000, cost="text_length", max_wait_ms=100))
             if batched
             else {}
         ),
