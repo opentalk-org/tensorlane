@@ -859,30 +859,9 @@ function results() {
       `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span><div class="summary-entry-links">${flagged.length ? flagged.map((entry) => `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`).join("") : "—"}</div></div></article>`,
     );
   }
-  const failures = entries.filter(
-    (entry) =>
-      complete(entry) &&
-      entryTakes(entry).some((take) =>
-        Object.keys(labels).some((k) => saved.reviews[take.id]?.[k] === true),
-      ),
-  ).length;
-  $("result-summary").innerHTML = [
-    ["Checks passed", `${passed} / ${applicable}`],
-    [
-      "Entries reviewed",
-      `${entries.filter(complete).length} / ${entries.length}`,
-    ],
-    ["Your failed entries", failures],
-  ]
-    .map(
-      ([label, value]) =>
-        `<div class="value"><span>${label}</span><b>${esc(value)}</b></div>`,
-    )
-    .join("");
   $("result-checks").hidden = false;
   $("summary-columns").hidden = false;
   $("voice-control").hidden = false;
-  $("result-summary").hidden = false;
   $("summary-title").textContent = "Summary";
   $("results").dataset.mode = "all";
   $("result-checks").style.gridTemplateRows =
