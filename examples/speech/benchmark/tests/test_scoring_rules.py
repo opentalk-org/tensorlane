@@ -2,7 +2,14 @@ import copy
 import unittest
 
 from examples.speech.benchmark.alignment import normalize_words, tokens
-from examples.speech.benchmark.criteria import Features, RepeatScore, calibrate, decide, repeat_similarity
+from examples.speech.benchmark.criteria import (
+    Features,
+    RepeatScore,
+    calibrate,
+    decide,
+    recalibrate_existing_criteria,
+    repeat_similarity,
+)
 from examples.speech.benchmark.prosody import MarkedEnding, local_tempo_ratio
 
 
@@ -110,7 +117,10 @@ class RuleTests(unittest.TestCase):
 
     def test_pace_and_every_punctuation_boundary(self):
         self.features.tempo_ratio = 1.81
-        self.assertTrue(self.decisions()["tempo_changes"].failed)
+        pace = self.decisions()["tempo_changes"]
+        self.assertIsNone(pace.failed)
+        self.assertEqual(pace.value, 1.81)
+        self.assertIn("pending listening calibration", pace.basis)
         self.assertFalse(self.decisions()["punctuation_ignored"].failed)
         self.metrics["punctuation_events"][0]["duration_s"] = 0.074
         self.assertTrue(self.decisions()["punctuation_ignored"].failed)
@@ -142,7 +152,7 @@ class RuleTests(unittest.TestCase):
             self.assertTrue(self.decisions(**changes)["acoustic_artifact"].failed)
 
     def test_consistency_checks_identity_rate_local_timing_and_intonation(self):
-        self.assertFalse(self.decisions()["inconsistent_generations"].failed)
+        self.assertIsNone(self.decisions()["inconsistent_generations"].failed)
         for key, value in [
             ("minimum_similarity", 0.7),
             ("rate_ratio", 1.3),
@@ -151,13 +161,32 @@ class RuleTests(unittest.TestCase):
         ]:
             original = copy.deepcopy(self.repeat)
             setattr(self.repeat, key, value)
-            self.assertTrue(self.decisions()["inconsistent_generations"].failed, key)
+            check = self.decisions()["inconsistent_generations"]
+            self.assertIsNone(check.failed, key)
+            self.assertGreater(check.value, 1, key)
             self.repeat = original
         raw = repeat_similarity(
             [[1.0, 0.0], [1.0, 0.0]], [10, 10], [[-3, 3], [3, -3]], [[0.2] * 8, [0.2] * 8]
         )
         self.assertEqual(raw.minimum_similarity, 1.0)
         self.assertAlmostEqual(raw.intonation_rms, 6.0)
+
+    def test_speed_flags_above_one_and_a_quarter_of_reference(self):
+        self.assertFalse(self.decisions(phonemes_per_second=12.5)["bad_speed"].failed)
+        self.assertTrue(self.decisions(phonemes_per_second=12.51)["bad_speed"].failed)
+        self.assertFalse(self.decisions(phonemes_per_second=6.5)["bad_speed"].failed)
+        self.assertTrue(self.decisions(phonemes_per_second=6.49)["bad_speed"].failed)
+
+    def test_cached_measurement_recalibration_matches_fresh_decisions(self):
+        expected = self.decisions(phonemes_per_second=13.0)
+        old = list(self.decisions().values())
+        for check in old:
+            if check.name == "bad_speed":
+                check.upper, check.failed = 15.0, False
+        revised = {c.name: c for c in recalibrate_existing_criteria(old, 13.0, 10.0)}
+        for name in expected:
+            self.assertEqual(revised[name].failed, expected[name].failed)
+        self.assertEqual(revised["bad_speed"].upper, 12.5)
 
     def test_exclamation_failure_requires_both_alternative_cues(self):
         for pitch, energy, failed in [

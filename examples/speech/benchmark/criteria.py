@@ -161,6 +161,37 @@ class Calibration:
     event_limits: list[EventLimit] | None = None
 
 
+def speaking_rate_bounds(rate):
+    return (0.65 * rate, 1.25 * rate) if rate else (None, None)
+
+
+def listening_calibration(checks):
+    for check in checks:
+        if check.name in {"tempo_changes", "inconsistent_generations"}:
+            check.failed = None
+            reason = "; automatic verdict pending listening calibration"
+            if reason not in check.basis:
+                check.basis += reason
+    return checks
+
+
+def recalibrate_existing_criteria(
+    checks: list[Criterion], speech_rate: float | None, reference_rate: float | None
+) -> list[Criterion]:
+    revised = [Criterion(**_dict(check)) for check in checks]
+    for check in revised:
+        if check.name == "bad_speed":
+            check.lower, check.upper = speaking_rate_bounds(reference_rate)
+            check.value = speech_rate
+            check.failed = (
+                bool(speech_rate < check.lower or speech_rate > check.upper)
+                if speech_rate is not None and check.lower is not None and check.applicability == "applicable"
+                else None
+            )
+            check.basis = "Allowed speech rate: 0.65–1.25 times the reference"
+    return listening_calibration(revised)
+
+
 def calibrate(voice: str, refs: list[dict]) -> Calibration:
     def values(key, feature=False):
         return [
@@ -188,7 +219,7 @@ def calibrate(voice: str, refs: list[dict]) -> Calibration:
         "skipped_words": [None, 1.0],
         "hallucinated_vocalizations": [None, upper("insertion_rate", 0.08, 0.05, True)],
         "mispronunciation": [None, 0.0],
-        "bad_speed": [0.65 * rate if rate else None, 1.5 * rate if rate else None],
+        "bad_speed": list(speaking_rate_bounds(rate)),
         "intonation_ignored": [0.25 * pitch if pitch else None, None],
         "bad_quality": [max(1.0, mos - 0.4) if mos else None, None],
         "acoustic_artifact": [None, upper("clipping_ratio", 0.002, 0.001)],
@@ -491,7 +522,7 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
         for item in result:
             item.failed = None
     result.append(stop)
-    return sorted(result, key=lambda item: list(LABELS).index(item.name))
+    return listening_calibration(sorted(result, key=lambda item: list(LABELS).index(item.name)))
 
 
 def rank_voices(samples):
