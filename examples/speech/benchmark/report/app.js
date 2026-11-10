@@ -114,21 +114,30 @@ try {
 }
 saved.reviews ||= {};
 saved.reviewed ||= {};
-if (saved.answerDefaultsVersion !== 1) {
-  for (const take of data.samples) {
-    const previous = saved.reviews[take.id];
+// saved.reviews holds only what the reviewer chose (null: cleared); every other
+// answer is the automatic verdict. Version 1 stored "problem" for every
+// unanswered check; before it, a fully answered take counted as confirmed.
+if (saved.answerDefaultsVersion == null)
+  for (const take of data.samples)
     if (
-      previous &&
-      Object.keys(data.labels).every((k) => typeof previous[k] === "boolean")
+      Object.keys(data.labels).every(
+        (k) => typeof saved.reviews[take.id]?.[k] === "boolean",
+      )
     )
       saved.reviewed[take.id] = true;
-    if (take.status !== "ok") continue;
-    saved.reviews[take.id] ||= {};
-    for (const k of Object.keys(data.labels))
-      if (typeof saved.reviews[take.id][k] !== "boolean")
-        saved.reviews[take.id][k] = true;
-  }
-  saved.answerDefaultsVersion = 1;
+if (saved.answerDefaultsVersion === 1)
+  for (const take of data.samples)
+    if (!saved.reviewed[take.id])
+      for (const k of Object.keys(data.labels))
+        if (saved.reviews[take.id]?.[k] === true)
+          delete saved.reviews[take.id][k];
+saved.answerDefaultsVersion = 2;
+const takesById = new Map(data.samples.map((take) => [take.id, take]));
+function answerOf(take, k) {
+  const review = saved.reviews[take.id],
+    automatic = take.criteria?.[k]?.failed;
+  if (review && k in review) return review[k] ?? undefined;
+  return typeof automatic === "boolean" ? automatic : undefined;
 }
 let voicesPage = 0,
   checksPage = 0,
@@ -166,13 +175,13 @@ function matchingEntry(rows, caseId) {
   );
 }
 function takeButtons(k, take, i) {
-  const answer = saved.reviews[take.id]?.[k];
+  const answer = answerOf(take, k);
   return `<div class="take-answer"><span>Take ${i + 1}</span><div class="answer-buttons">${[false, true].map((v) => `<button data-take-check="${esc(k)}" data-sample-id="${esc(take.id)}" data-value="${v}" aria-label="Take ${i + 1}: ${v ? "No" : "Yes"}, ${esc(labels[k])}" aria-pressed="${answer === v}" class="${answer === v ? "active" : ""}" ${take.status !== "ok" ? "disabled" : ""}>${v ? "No" : "Yes"}</button>`).join("")}</div></div>`;
 }
 function entryAnswer(k, takes) {
   const values = takes
     .filter((s) => s.status === "ok")
-    .map((s) => saved.reviews[s.id]?.[k]);
+    .map((s) => answerOf(s, k));
   if (k === "inconsistent_generations" && values.some((v) => v === true))
     return true;
   if (values.length && values.every((v) => v === true)) return true;
@@ -182,8 +191,7 @@ function entryAnswer(k, takes) {
 function answerControl(k, takes) {
   const value = entryAnswer(k, takes);
   const mixed =
-    value == null &&
-    takes.every((s) => typeof saved.reviews[s.id]?.[k] === "boolean");
+    value == null && takes.every((s) => typeof answerOf(s, k) === "boolean");
   const disabled = takes.every((s) => s.status !== "ok") ? "disabled" : "";
   return `<div class="entry-answer-control"><div class="answer-buttons">${[false, true].map((v) => `<button data-entry-check="${esc(k)}" data-entry-id="${esc(takes[0].id)}" data-value="${v}" aria-label="${v ? "No" : "Yes"}: ${esc(labels[k])}" aria-pressed="${value === v}" class="${value === v ? "active" : ""}" ${disabled}>${v ? "No" : "Yes"}</button>`).join("")}</div><span class="mixed-answer" ${mixed ? "" : "hidden"}>Mixed</span>${k !== "inconsistent_generations" ? `<details class="take-override"><summary aria-label="Per-take review: ${esc(labels[k])}" title="Per-take review">⋯</summary><div class="take-override-panel">${takes.map((take, i) => takeButtons(k, take, i)).join("")}</div></details>` : ""}</div>`;
 }
@@ -356,7 +364,7 @@ function refreshAnswers() {
   for (const row of document.querySelectorAll("#checks .check")) {
     const values = entryTakes(s)
       .filter((take) => take.status === "ok")
-      .map((take) => saved.reviews[take.id]?.[row.dataset.checkId]);
+      .map((take) => answerOf(take, row.dataset.checkId));
     const shared = entryAnswer(row.dataset.checkId, entryTakes(s));
     row.querySelector(".mixed-answer").hidden = !(
       shared == null &&
@@ -372,8 +380,10 @@ function refreshAnswers() {
     else if (values.every((v) => v === false)) row.dataset.answer = "yes";
     else delete row.dataset.answer;
     for (const button of row.querySelectorAll("[data-take-check]")) {
-      const value =
-        saved.reviews[button.dataset.sampleId]?.[button.dataset.takeCheck];
+      const value = answerOf(
+        takesById.get(button.dataset.sampleId),
+        button.dataset.takeCheck,
+      );
       const active = value === (button.dataset.value === "true");
       button.classList.toggle("active", active);
       button.setAttribute("aria-pressed", String(active));
@@ -654,9 +664,7 @@ function clipComplete(s) {
   if (s.status !== "ok") return saved.reviews[s.id]?.unavailable === true;
   return (
     saved.reviewed[s.id] === true &&
-    Object.keys(labels).every(
-      (k) => typeof saved.reviews[s.id]?.[k] === "boolean",
-    )
+    Object.keys(labels).every((k) => typeof answerOf(s, k) === "boolean")
   );
 }
 function complete(s) {
@@ -668,9 +676,9 @@ function humanVoiceResults() {
     const failures = rows.reduce(
       (sum, s) =>
         sum +
-        Object.entries(clipComplete(s) ? saved.reviews[s.id] || {} : {}).filter(
-          ([k, value]) => hard.has(k) && value === true,
-        ).length,
+        (clipComplete(s)
+          ? [...hard].filter((k) => answerOf(s, k) === true).length
+          : 0),
       0,
     );
     const reviewed = rows.filter(
@@ -781,9 +789,7 @@ function advance() {
     for (const row of entryTakes(take)) {
       if (
         row.status === "ok" &&
-        Object.keys(labels).every(
-          (k) => typeof saved.reviews[row.id]?.[k] === "boolean",
-        )
+        Object.keys(labels).every((k) => typeof answerOf(row, k) === "boolean")
       )
         saved.reviewed[row.id] = true;
     }
@@ -864,9 +870,7 @@ function results() {
             if (check?.failed === true) automaticFailures++;
             else if (check?.failed !== false) automaticPending++;
           }
-          const answer = perEntry
-            ? entryAnswer(k, takes)
-            : saved.reviews[take.id]?.[k];
+          const answer = perEntry ? entryAnswer(k, takes) : answerOf(take, k);
           if (
             !(perEntry ? complete(take) : clipComplete(take)) ||
             answer == null
@@ -878,7 +882,7 @@ function results() {
           !takes.some(
             (take) =>
               take.criteria?.[k]?.failed === true ||
-              (clipComplete(take) && saved.reviews[take.id]?.[k] === true),
+              (clipComplete(take) && answerOf(take, k) === true),
           )
         )
           return;
@@ -912,13 +916,45 @@ function exportData() {
   const confirmed = new Set(
     data.samples.filter(clipComplete).map((take) => take.id),
   );
+  const answers = (keep) =>
+    Object.fromEntries(
+      data.samples
+        .filter(
+          (take) =>
+            keep(take.id) && (take.status === "ok" || saved.reviews[take.id]),
+        )
+        .map((take) => [
+          take.id,
+          {
+            ...saved.reviews[take.id],
+            ...Object.fromEntries(
+              Object.keys(labels)
+                .map((k) => [k, answerOf(take, k)])
+                .filter(([, value]) => value !== undefined),
+            ),
+          },
+        ]),
+    );
   const result = {
     ...data,
-    human_reviews: Object.fromEntries(
-      Object.entries(saved.reviews).filter(([id]) => confirmed.has(id)),
-    ),
-    draft_reviews: Object.fromEntries(
-      Object.entries(saved.reviews).filter(([id]) => !confirmed.has(id)),
+    human_reviews: answers((id) => confirmed.has(id)),
+    draft_reviews: answers((id) => !confirmed.has(id)),
+    review_answer_sources: Object.fromEntries(
+      data.samples
+        .filter((take) => take.status === "ok")
+        .map((take) => [
+          take.id,
+          Object.fromEntries(
+            Object.keys(labels)
+              .filter((k) => answerOf(take, k) !== undefined)
+              .map((k) => [
+                k,
+                typeof saved.reviews[take.id]?.[k] === "boolean"
+                  ? "reviewer"
+                  : "automatic",
+              ]),
+          ),
+        ]),
     ),
     human_reviewed: Object.fromEntries([...confirmed].map((id) => [id, true])),
     review_answer_convention: "true = problem; false = passes",
@@ -944,9 +980,10 @@ document.addEventListener("click", (e) => {
     saved.reviews[id] ||= {};
     delete saved.reviewed[id];
     const value = takeButton.dataset.value === "true";
-    if (saved.reviews[id][takeButton.dataset.takeCheck] === value)
-      delete saved.reviews[id][takeButton.dataset.takeCheck];
-    else saved.reviews[id][takeButton.dataset.takeCheck] = value;
+    saved.reviews[id][takeButton.dataset.takeCheck] =
+      answerOf(takesById.get(id), takeButton.dataset.takeCheck) === value
+        ? null
+        : value;
     persist();
     refreshAnswers();
   }
@@ -959,8 +996,7 @@ document.addEventListener("click", (e) => {
     for (const take of entryTakes(first).filter((s) => s.status === "ok")) {
       saved.reviews[take.id] ||= {};
       delete saved.reviewed[take.id];
-      if (clear) delete saved.reviews[take.id][bulk.dataset.entryCheck];
-      else saved.reviews[take.id][bulk.dataset.entryCheck] = value;
+      saved.reviews[take.id][bulk.dataset.entryCheck] = clear ? null : value;
     }
     persist();
     refreshAnswers();

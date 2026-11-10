@@ -435,7 +435,21 @@ async function playerChecks(page) {
       '[data-entry-check="bad_speed"][data-value="true"]',
     );
     assert.equal(await no.textContent(), "No");
-    assert.equal(await no.getAttribute("aria-pressed"), "true");
+    const automatic = await page.evaluate(() =>
+      entryTakes(sample())
+        .filter((take) => take.status === "ok")
+        .every((take) => take.criteria.bad_speed.failed === true),
+    );
+    assert.equal(await no.getAttribute("aria-pressed"), String(automatic));
+    assert.ok(
+      await page.evaluate(() =>
+        Object.values(saved.reviews).every(
+          (review) => !Object.keys(review).length,
+        ),
+      ),
+      "Automatic answers must not be stored as the reviewer's",
+    );
+    if (!automatic) await no.click();
     const red = await no.evaluate((el) =>
       getComputedStyle(el)
         .backgroundColor.match(/\d+/g)
