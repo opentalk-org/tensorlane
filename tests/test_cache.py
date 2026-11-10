@@ -457,7 +457,117 @@ def test_gc_keeps_latest_and_pinned_versions(p):
     v = p.view("old", f"SELECT _id FROM t FOR VERSION AS OF '{j2.id}'")
     with pytest.raises(fg.VersionGone, match=j2.id):
         p.run(v)
-    assert rows(p, "SELECT status FROM fg.jobs WHERE id = ?", [j2.id]) == [{"status": "succeeded"}]
+    assert rows(p, "SELECT id FROM fg.jobs WHERE id = ?", [j2.id]) == [], "its history went with it"
+
+
+def test_gc_removes_the_history_of_jobs_nothing_kept_needs(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    defines = p.run(t.y).wait()
+    u = p.table("u", [{"id": "a", "x": 1}])
+    u["y"] = DOUBLE(u.x)
+    pinned = p.run(u.y).wait()
+    pinned.pin()
+    t.append([{"id": "b", "x": 2}])
+    old = p.run(t.y).wait()
+    t.append([{"id": "c", "x": 3}])
+    latest = p.run(t.y).wait()
+    for j in (defines, pinned, old, latest):
+        assert j.status == "succeeded", j._error
+
+    def history(table):
+        return {r["job"] for r in rows(p, f"SELECT DISTINCT job FROM {table}")}
+
+    assert old.id in history("fg.calls")
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "with their history" in out
+    jobs = {r["id"] for r in rows(p, "SELECT id FROM fg.jobs")}
+    assert old.id not in jobs, "neither a definition nor a kept version needs it"
+    assert {pinned.id, latest.id} <= jobs, "pinned, and the latest version's job"
+    assert old.id not in history("fg.calls") | history("fg.logs") | history("fg.errors")
+    assert old.id not in {r["job"] for r in rows(p, "SELECT job FROM fg.edges")}
+    with pytest.raises(fg.VersionGone, match=old.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{old.id}'")
+    assert rows(p, "SELECT name, current FROM fg.ops") == [{"name": "double", "current": True}]
+    assert len(rows(p, "SELECT _id, y FROM t")) == 3
+    again = p.run(t.y).wait()
+    assert progress(again)["double"]["cached"] == 3, "the cache of the latest version stays"
+
+
+def test_drop_a_job_removes_its_history_and_gc_of_it_its_versions(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    first = p.run(t.y).wait()
+    t.append([{"id": "b", "x": 2}])
+    t["y"] = fg.op(triple)(t.x)
+    latest = p.run(t.y).wait()
+    with pytest.raises(ValueError, match="current definition of t comes from it"):
+        p.drop(latest.id)
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{first.id}'")) == 1
+    p.drop(first.id)
+    assert rows(p, "SELECT id FROM fg.jobs WHERE id = ?", [first.id]) == []
+    assert first.id not in {r["job"] for r in rows(p, "SELECT job FROM fg.calls")}
+    with pytest.raises(fg.VersionGone, match=first.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{first.id}'")
+    with pytest.raises(KeyError, match="no job"):
+        p.drop("job-000000000000")
+    assert [r["y"] for r in rows(p, "SELECT y FROM t ORDER BY x")] == [3, 6]
+    t["y"] = DOUBLE(t.x)
+    p.run(t.y).wait()
+    out = fg_cli(p, "gc", latest.id).stdout
+    assert out.startswith("collected"), out
+    assert rows(p, "SELECT id FROM fg.jobs WHERE id = ?", [latest.id]) == []
+
+
+def test_gc_of_a_table_removes_its_old_versions_now(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    kept = p.run(t.y).wait()
+    kept.pin()
+    t.append([{"id": "b", "x": 2}])
+    old = p.run(t.y).wait()
+    t.append([{"id": "c", "x": 3}])
+    p.run(t.y).wait()
+    fg_cli(p, "gc", "t")
+    with pytest.raises(fg.VersionGone, match=old.id):
+        rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{old.id}'")
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{kept.id}'")) == 1, "pinned"
+    assert len(rows(p, "SELECT _id FROM t")) == 3
+    assert rows(p, "SELECT id FROM fg.jobs WHERE id = ?", [old.id]) == [{"id": old.id}], (
+        "inside the window its history stays"
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        fg_cli(p, "gc", "nothing")
+
+
+def test_drop_an_op_cache_makes_its_next_reader_compute(p):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["y"] = DOUBLE(t.x)
+    p.run(t.y).wait()
+    u = p.table("u", [{"id": str(i), "x": i} for i in range(3)])
+    u["y"] = DOUBLE(u.x)
+    assert progress(p.run(u.y).wait())["double"]["cached"] == 3, "the cache is shared"
+    p.drop("cache:double")
+    v = p.table("v", [{"id": str(i), "x": i} for i in range(3)])
+    v["y"] = DOUBLE(v.x)
+    assert progress(p.run(v.y).wait())["double"]["done"] == 3
+    with pytest.raises(KeyError, match="no op"):
+        p.drop("cache:nothing")
+
+
+def test_project_rm_removes_a_local_project(tmp_path):
+    store = tmp_path / "proj"
+    p = fg.project("proj", store=str(store))
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    p.run(t.y).wait()
+    env = {**os.environ, "FG_STORE": str(store)}
+    other = subprocess.run([str(FG), "project", "rm", "other"], env=env, capture_output=True, text=True)
+    assert other.returncode != 0 and "store of proj" in other.stderr, other.stderr
+    assert len(rows(p, "SELECT _id FROM t")) == 1
+    assert [r["name"] for r in rows(p, "SELECT name FROM fg.projects")] == ["proj"]
+    subprocess.run([str(FG), "project", "rm", "proj"], env=env, check=True, capture_output=True)
+    assert not store.exists()
 
 
 def test_fg_gc_on_a_cluster_applies_retention_on_the_coordinator(shared_cluster, monkeypatch):

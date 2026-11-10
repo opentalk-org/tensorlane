@@ -1009,6 +1009,43 @@ def test_a_cancelled_job_never_runs_again_when_its_node_comes_back(tmp_path, mon
         c.close()
 
 
+def test_cancel_ends_a_job_the_coordinator_state_lost(tmp_path, monkeypatch, module, counter):
+    m = module(
+        f"""
+        import json, time
+
+        def slow(x: int) -> int:
+            with open({counter.path!r}, "a") as f:
+                f.write(json.dumps({{"op": "slow", "x": x}}) + "\\n")
+            time.sleep(0.2)
+            return x
+        """
+    )
+    c = Cluster(tmp_path)
+    try:
+        node = c.node("h1")
+        p = c.project(monkeypatch)
+        t = p.table("t", [{"id": str(i), "x": i} for i in range(300)])
+        t["s"] = fg.op(m.slow)(t.x)
+        job = p.run(t.s)
+        wait_for(lambda: counter(), what="the first call")
+        node.kill()
+        c.kill_server()
+        state = tmp_path / "state" / "jobs.json"
+        durable = json.loads(state.read_text())
+        assert job.id in durable["jobs"]
+        durable["jobs"] = {}
+        state.write_text(json.dumps(durable))
+        c.start_server()
+        p2 = fg.project(p.name, cluster=c.address)
+        lost = p2.job(job.id)
+        assert lost.status == "running"
+        lost.cancel()
+        assert lost.wait(30).status == "cancelled"
+    finally:
+        c.close()
+
+
 def test_a_node_rejoining_with_a_job_that_ended_meanwhile_stops_it(tmp_path, monkeypatch, module, counter):
     m = module(
         f"""

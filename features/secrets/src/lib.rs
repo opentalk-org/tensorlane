@@ -35,6 +35,14 @@ impl SecretStore {
             .await
     }
 
+    /// `fg secret rm`: calls that name it fail from then on as if it was never set.
+    pub async fn remove(&self, name: &str) -> Result<()> {
+        if !self.catalog.remove_secret(name).await? {
+            return Err(Error::NotFound(format!("secret {name:?}")));
+        }
+        Ok(())
+    }
+
     /// The value of a secret, None if it was never set.
     pub async fn get(&self, name: &str) -> Result<Option<String>> {
         let Some(sealed) = self.catalog.secret(name).await? else {

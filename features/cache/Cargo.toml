@@ -11,6 +11,7 @@ doctest = false
 fg-core.workspace = true
 fg-tables.workspace = true
 fg-catalog.workspace = true
+fg-system.workspace = true
 arrow-ipc.workspace = true
 chrono.workspace = true
 datafusion.workspace = true

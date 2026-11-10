@@ -26,6 +26,7 @@ use crate::{JobOutcome, ProjectHost};
 
 mod actors;
 mod fleet;
+pub use fleet::known_stores;
 mod version;
 
 /// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
@@ -2054,10 +2055,17 @@ impl Server {
         plan.split = None;
         let host = self.project(&project).await?;
         if cancelled {
-            self.jobs.lock().unwrap().remove(job_id);
-            self.save()?;
             host.coordinator.adopt(&plan).await?;
             host.finish(job_id, JobOutcome::Cancelled).await?;
+            self.jobs.lock().unwrap().remove(job_id);
+            self.save()?;
+            self.job_done(job_id).await;
+            return Ok(());
+        }
+        // Its end is recorded, and the coordinator stopped before forgetting it.
+        if !matches!(host.status(job_id).await?.0.as_str(), "queued" | "running") {
+            self.jobs.lock().unwrap().remove(job_id);
+            self.save()?;
             self.job_done(job_id).await;
             return Ok(());
         }
@@ -2858,9 +2866,9 @@ impl Server {
                     }
                     Some((Some(o), _)) => o,
                 };
+                host.finish(job, outcome).await?;
                 self.jobs.lock().unwrap().remove(job);
                 self.save()?;
-                host.finish(job, outcome).await?;
                 self.job_done(job).await;
                 Ok(Value::Null)
             }
@@ -2964,6 +2972,20 @@ impl Server {
                 .await?;
             return Ok(Value::Null);
         }
+        if method == "remove_project" {
+            let opened = self
+                .known
+                .lock()
+                .unwrap()
+                .get(project)
+                .is_some_and(|k| k.store.is_some());
+            if !opened {
+                self.forget_project_record(project);
+                return Err(Error::NotFound(format!(
+                    "fg project rm: the cluster has no project {project:?}"
+                )));
+            }
+        }
         let host = self.project(project).await?;
         let v: Value = match method {
             "declare" => json!(
@@ -3029,10 +3051,14 @@ impl Server {
                     }
                 });
                 self.save()?;
-                if idle == Some(true) {
+                // A job the catalog shows running that this coordinator does not hold (its
+                // state lost it) has nothing left to stop.
+                let lost = idle.is_none()
+                    && matches!(host.status(job).await?.0.as_str(), "queued" | "running");
+                if idle == Some(true) || lost {
+                    host.finish(job, JobOutcome::Cancelled).await?;
                     self.jobs.lock().unwrap().remove(job);
                     self.save()?;
-                    host.finish(job, JobOutcome::Cancelled).await?;
                     self.job_done(job).await;
                 }
                 for n in self.project_nodes(project) {
@@ -3110,6 +3136,21 @@ impl Server {
                     .await?;
                 Value::Null
             }
+            "remove_project" => {
+                host.remove_project().await?;
+                self.projects.lock().await.remove(project);
+                self.forget_project_record(project);
+                let cache = self.opts.cache_dir.join(project);
+                match std::fs::remove_dir_all(&cache) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
+                    _ => {}
+                }
+                Value::Null
+            }
+            "remove_secret" => {
+                host.remove_secret(arg_str(&args, "name")?).await?;
+                Value::Null
+            }
             "job_graph" => json!(host.job_graph(arg_str(&args, "job")?).await?),
             "job_code" => {
                 let job = arg_str(&args, "job")?;
@@ -3135,7 +3176,9 @@ impl Server {
             "store_uri" => json!(host.store.uri()),
             "gc" => {
                 let retention = fg_cache::retention(args["retention"].as_str())?;
-                host.collect(retention).await?.to_json()
+                host.collect_now(retention, args["target"].as_str())
+                    .await?
+                    .to_json()
             }
             "stop_worker" => json!(self.stop_worker(project, arg_str(&args, "worker")?).await?),
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),
@@ -3292,9 +3335,9 @@ impl Server {
             },
         );
         if let Err(e) = self.lease(&id).await {
+            host.finish(&id, JobOutcome::Failed(e.to_string())).await?;
             self.jobs.lock().unwrap().remove(&id);
             self.save()?;
-            host.finish(&id, JobOutcome::Failed(e.to_string())).await?;
             return Err(e);
         }
         Ok(id)

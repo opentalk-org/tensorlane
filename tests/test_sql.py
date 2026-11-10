@@ -245,6 +245,19 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
 
 
+def test_a_table_a_redefined_view_no_longer_reads_can_be_dropped(p):
+    old = p.table("old", [{"id": "a", "x": 1}])
+    new = p.table("new", [{"id": "a", "x": 2}])
+    v = p.view("v", "SELECT _id, x FROM old")
+    assert p.run(old, new, v).wait().status == "succeeded"
+    with pytest.raises(ValueError, match="v read it"):
+        p.drop("old")
+    v = p.view("v", "SELECT _id, x FROM new")
+    assert p.run(v).wait().status == "succeeded"
+    p.drop("old")
+    assert rows(p, "SELECT _id, x FROM v") == [{"_id": "a", "x": 2}]
+
+
 def test_doc_enters_no_key(p):
     t = p.table("t", [{"id": "a", "x": 1}], doc="first")
     t["y"] = fg.op(double)(t.x)
@@ -1155,6 +1168,9 @@ def test_gc_and_compaction_keep_the_version_references_point_into(p):
     assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
     versions = {v["version"] for v in lance.dataset(path).versions()}
     assert len(versions) <= 4, f"only referenced and latest versions stay: {sorted(versions)}"
+    fg_cli(p, "gc", "t")
+    assert rows(p, "SELECT _id, x FROM head ORDER BY _id") == second, "gc of the input alone"
+    assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
 
 
 def test_a_set_based_view_sees_columns_computed_in_the_same_job(p):

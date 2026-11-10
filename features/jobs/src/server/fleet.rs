@@ -28,6 +28,14 @@ pub(super) struct Known {
 /// The node runtimes that left, kept for `fg.nodes` until one joins on the same host.
 pub(super) type Departed = BTreeMap<String, (NodeRow, Access)>;
 
+/// Every project the coordinator of `state_dir` opened, with its store.
+pub fn known_stores(state_dir: &std::path::Path) -> Result<BTreeMap<String, String>> {
+    Ok(load_known(&state_dir.join("projects.json"))?
+        .into_iter()
+        .filter_map(|(name, k)| Some((name, k.store?)))
+        .collect())
+}
+
 pub(super) fn load_known(path: &std::path::Path) -> Result<BTreeMap<String, Known>> {
     match std::fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map_err(Error::protocol),
@@ -118,9 +126,19 @@ impl Server {
             created: now_micros(),
             ..Known::default()
         }));
+        self.write_known(&known);
+    }
+
+    pub(super) fn forget_project_record(&self, project: &str) {
+        let mut known = self.known.lock().unwrap();
+        known.remove(project);
+        self.write_known(&known);
+    }
+
+    fn write_known(&self, known: &BTreeMap<String, Known>) {
         let path = self.opts.state_dir.join("projects.json");
         let tmp = path.with_extension("json.tmp");
-        let written = serde_json::to_vec(&*known)
+        let written = serde_json::to_vec(known)
             .map_err(Error::protocol)
             .and_then(|b| Ok(std::fs::write(&tmp, b)?))
             .and_then(|()| Ok(std::fs::rename(&tmp, &path)?));

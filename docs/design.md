@@ -108,7 +108,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`), `fg store set`, `fg share` (`--to`, `--revoke`), `fg update` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -197,6 +197,9 @@ stay readable. The current ones are what the next script builds on:
 - `p.drop(name)` removes a table or view from the current definitions. An empty version
   becomes its latest, so the name starts clean; earlier versions stay readable until
   retention. It fails while a current definition or a running job reads the table.
+- `p.drop(job_id)` removes a job's history now, as retention would (below), pinned or not.
+  It fails while the job is queued or running, or while a current definition or a table's
+  latest version comes from it. `p.drop("cache:<op>")` empties the op's cache.
 
 **Running a stored recipe.** A script that lists a column it does not define, such as
 `p.run(p.table("clips").text)`, or a table with such a column, runs the column's current
@@ -974,7 +977,7 @@ so their draws can depend on each other.
 | Keep a table on the machines that read it | `disk_cache=True` on `p.table` or `p.view`: its data files and the blobs it names stay in the node disk cache (section 7), for an editable table and an op's output alike; kept in the catalog, so a later `p.table(name)` keeps it; placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
-| Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go |
+| Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go, and the history of the jobs they belonged to |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 
 **Which ops store.** Ops take no storage option. Whether an op's outputs are stored is
@@ -1074,7 +1077,7 @@ Workers on other machines fetch both by hash like any blob. In test mode and on 
 client's own machine, workers import from the working directory. Every worker, test
 mode's included, calls the ops it unpickles from the call sites, so code that cannot
 travel to a worker fails in test mode as it would on a cluster. `fg gc` never erases a
-blob a job names.
+blob a job in `fg.jobs` names.
 
 **Blobs move by reference.** Batches carry content hashes. The receiver resolves a hash from
 its local disk cache, then the peer that announced it, then the object store. A worker on
@@ -1101,6 +1104,8 @@ it.
   organization with host labels; an operator node token (`--node` without `--org`) serves
   every organization within its host policy; the owner token is a client of every
   organization. Clients read theirs from `FG_TOKEN` or `~/.fieldgraph/credentials`.
+  `fg token revoke ID` refuses the token and the node certificates issued to it on every
+  new connection.
 - **TLS** on every TCP connection; nodes use mutual TLS bound to their token.
 - **The organization is the boundary.** A project groups tables, ops and jobs inside one
   organization.
@@ -1520,14 +1525,22 @@ versions pinned jobs read or wrote, and the input versions that kept versions of
 views point into (compacting the input frees its old files only once no kept view version
 refers to them). GC compacts each table, rewriting fragments that hold deleted rows; job
 names of the latest version move to the compacted one. With retention 0, no version but
-the latest and the pinned ones stays, so a deleted row's data files are removed. Reading a
-version GC removed is an error naming the job (`VersionGone`), never silently another
-version. GC prunes the blobs of every store root against what the versions it leaves in
+the latest and the pinned ones stays, so a deleted row's data files are removed. A job GC
+collected loses its history too (its rows in `fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`,
+`fg.edges`, its graph and code bundle), unless a current definition, a version GC kept or a
+kept call still needs it; `job.pin()` keeps a job and its history. Reading a version GC
+removed is an error naming the job (`VersionGone`), never silently another version. GC prunes the blobs of every store root against what the versions it leaves in
 that root name (the latest, those inside the window, the tagged ones), and deletes the
 copies a move left behind.
 - **When.** The coordinator (`fg server`) and test mode apply retention to every project
   they have open once an hour, from an hour after opening it; `fg gc` applies it now
-  (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
+  (with `FG_CLUSTER`, on the coordinator). `fg gc TARGET` also applies retention 0 to one
+  table, view or `cache:<op>`; for a job, it drops the job first and applies it to every
+  table the job wrote. Lance removes a table's versions by age, so all of their versions
+  but the latest and those of pinned or running jobs go, not only the job's. Blobs are
+  pruned as with `FG_RETENTION=0`, in every store root: those no version left names go.
+- **Workers.** Retention removes the `fg.workers` rows of exited processes started before
+  the window. A project nothing opened since the coordinator
   started is collected once a client or job opens it. Runs on one open project never
   overlap.
 - **Beside running jobs.** GC runs while jobs commit. For each queued or running job it

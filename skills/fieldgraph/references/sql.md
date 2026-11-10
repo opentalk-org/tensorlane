@@ -37,6 +37,16 @@ SELECT bundle, git_commit, git_dirty_hash, client_host FROM fg.jobs WHERE id = '
 - `reaches[1]` is `module.qualname=hash` of the op's function or class; the rest of
   `reaches` lists every project function it calls.
 - `t FOR VERSION AS OF '<job>'` reads table `t` as that job left it.
+- Retention (hourly, or `FG_RETENTION=0 fg gc` now) removes old versions and the history
+  of the jobs nothing kept needs (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`).
+  `p.job(id).pin()` keeps a job and its history.
+- To remove one thing now:
+  - `p.drop(job_id)`: the job's history (pinned or not); its versions raise `VersionGone`.
+  - `p.drop("cache:<op>")`: the op's cache; its next run computes again.
+  - `fg gc NAME`: every old version of table NAME but those of pinned or running jobs;
+    `fg gc job-…` drops the job and does this for every table it wrote.
+  - `fg secret rm NAME`, `fg project rm P` (refused while a job of P runs).
+  - On a cluster, the owner runs `fg token revoke ID` and `fg store unset ORG`.
 - A query without `ORDER BY` returns rows in any order; `ORDER BY _pos` gives table order.
 - `fg diagram` draws the current tables, views and ops as boxes; `fg diagram --json`
   prints the same as JSON.

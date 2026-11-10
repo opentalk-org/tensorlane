@@ -203,7 +203,12 @@ class Project:
         """Remove a table or view from the definitions: it leaves fg.tables, its recipes and
         the ops writing it stop being current, and an empty version becomes its latest, so the
         name starts clean. Earlier versions stay readable (FOR VERSION AS OF) until retention
-        and `fg gc`. Fails while a current table or view, or a running job, reads it."""
+        and `fg gc`. Fails while a current table or view, or a running job, reads it.
+        name a job id: its history goes (fg.jobs, fg.calls, fg.logs, fg.errors, fg.edges,
+        its graph and code), and its versions are VersionGone, pinned or not; fails while it
+        is queued or running, or while a current definition or a table's latest version
+        comes from it.
+        name "cache:<op>": the op's cache entries go; its next readers compute again."""
 
     def sql(self, query: str, params: Sequence[Any] | Mapping[str, Any] | None = None) -> "Result":
         """Read-only query over committed data, streamed back (time travel: FOR VERSION AS OF).
@@ -405,8 +410,15 @@ class PermissionDenied(Exception):
 #                                         start one worker process by hand
 # fg worker stop NAME                     stop worker NAME's processes on every node now
 # fg secret set NAME                      store a secret for fg.secret(NAME)
+# fg secret rm NAME                       remove it; calls that name it fail as if never set
+# fg project rm P                         remove project P: its tables, caches, blobs, secrets
+#                                         and system table rows; fails while a job of it runs
+#                                         (node disk caches age out on their own)
 # fg sql "SELECT ..."                     query from a shell
-# fg gc                                   apply retention now
+# fg gc [TARGET]                          apply retention now; TARGET (a table or view,
+#                                         cache:<op>, or a job, dropped first) with no window:
+#                                         every version of it but the latest and those of
+#                                         pinned or running jobs goes now
 # fg diagram [--store DIR | --cluster URL] [--project P] [JOB] [--rows N]
 #                                         the pipeline as a box diagram (markdown); with JOB,
 #                                         what that job ran, with done/cached counts per op
@@ -423,9 +435,12 @@ class PermissionDenied(Exception):
 #                                         project of O; a node for O, or for every organization;
 #                                         --owner: a client of every organization that sees the
 #                                         whole cluster
+# fg token revoke ID                      the token (fgt_ID_…) and its node certificates stop
+#                                         working for new connections
 # fg node --policy FILE                   ops and envs this host accepts
 # fg node --memory SIZE|PERCENT          the node's memory budget (buffers and workers)
 # fg store set ORG --role ARN             use a client-owned bucket as the organization's store
+# fg store unset ORG                      use the cluster's store again; the bucket keeps its data
 # fg share P.T --to ORG|public [--revoke] let organization ORG (public: every one) read table T
 #                                         of project P in SQL as <org>.P.T; --revoke takes it back
 # fg update VERSION|latest                the cluster runs fieldgraph VERSION (owner token): the

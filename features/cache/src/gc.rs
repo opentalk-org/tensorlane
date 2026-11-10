@@ -5,9 +5,9 @@
 //! (their Lance tags), and the input versions that kept versions of reference views name.
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
 //! cache entries and blobs nothing kept refers to, in every store root, and the copies a
-//! move to another root left behind. Job, call, error and log records, and the code
-//! bundles and pickled call sites of jobs, are never removed; reading a removed version is
-//! `VersionGone`.
+//! move to another root left behind. The history of a collected job goes too, unless a
+//! current definition, a kept version or a kept call needs it (`history`); reading a removed
+//! version is `VersionGone`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -41,6 +41,9 @@ const DELETE_CHUNK: usize = 8192;
 #[derive(Debug, Default)]
 pub struct GcReport {
     pub jobs_collected: Vec<String>,
+    /// Jobs whose history (`fg.jobs`, `fg.calls`, `fg.logs`, `fg.errors`, `fg.edges`, their
+    /// graphs and code) retention removed.
+    pub jobs_forgotten: Vec<String>,
     pub versions_removed: u64,
     pub bytes_removed: u64,
     pub columns_dropped: Vec<String>,
@@ -48,6 +51,8 @@ pub struct GcReport {
     pub blobs_removed: u64,
     /// Copies of tables and caches left in a store root they moved away from.
     pub copies_removed: u64,
+    /// Rows of `fg.workers` of exited processes started before the window.
+    pub workers_removed: u64,
 }
 
 impl GcReport {
@@ -55,11 +60,13 @@ impl GcReport {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "jobs_collected": self.jobs_collected.len(),
+            "jobs_forgotten": self.jobs_forgotten.len(),
             "versions_removed": self.versions_removed,
             "bytes_removed": self.bytes_removed,
             "columns_dropped": self.columns_dropped,
             "cache_entries_removed": self.cache_entries_removed,
             "blobs_removed": self.blobs_removed,
+            "workers_removed": self.workers_removed,
             "copies_removed": self.copies_removed,
         })
     }
@@ -99,32 +106,41 @@ pub fn retention(value: Option<&str>) -> Result<Duration> {
     value.map_or(Ok(DEFAULT_RETENTION), parse_retention)
 }
 
-fn lerr(e: lance::Error) -> Error {
+pub(crate) fn lerr(e: lance::Error) -> Error {
     Error::storage(e)
 }
 
 struct Jobs {
     /// Queued or running: their tags stay on the versions they read.
     active: HashSet<String>,
+    pinned: HashSet<String>,
     dropped: HashSet<String>,
     /// Collected by an earlier run.
     collected: HashSet<String>,
     /// Blobs written after this time (µs) may belong to a job still committing.
     blob_cutoff: i64,
+    /// The submission of the oldest queued or running job (µs), or `i64::MAX`.
+    active_since: i64,
 }
 
 async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
     let mut jobs = Jobs {
         active: HashSet::new(),
+        pinned: HashSet::new(),
         dropped: HashSet::new(),
         collected: HashSet::new(),
         blob_cutoff: cutoff,
+        active_since: i64::MAX,
     };
     for j in catalog.jobs().await? {
         let active = matches!(j.status.as_str(), "queued" | "running");
         if active {
             jobs.blob_cutoff = jobs.blob_cutoff.min(j.submitted);
+            jobs.active_since = jobs.active_since.min(j.submitted);
             jobs.active.insert(j.id.clone());
+        }
+        if j.pinned {
+            jobs.pinned.insert(j.id.clone());
         }
         let ended = j.finished.unwrap_or(j.submitted);
         if active || j.pinned || ended >= cutoff {
@@ -140,7 +156,7 @@ async fn classify_jobs(catalog: &Catalog, cutoff: i64) -> Result<Jobs> {
 }
 
 /// The job a tag belongs to: a job id, or the job of a call id.
-async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<String>> {
+pub(crate) async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<String>> {
     if tag.starts_with("job-") {
         return Ok(Some(tag.to_string()));
     }
@@ -150,21 +166,8 @@ async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Apply retention now.
-pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) -> Result<GcReport> {
-    let now = now_micros();
-    let cutoff = now - retention.as_micros() as i64;
-    let jobs = classify_jobs(catalog, cutoff).await?;
-    let mut report = GcReport::default();
-
-    let deleted_recipes: Vec<(String, String)> = catalog
-        .current_recipes()
-        .await?
-        .into_iter()
-        .filter(|r| r.version.starts_with("deleted-"))
-        .map(|r| (r.table_name, r.column))
-        .collect();
-
+/// The datasets of the project: its tables and views, and an op cache per op name.
+pub(crate) async fn dataset_names(catalog: &Catalog) -> Result<Vec<String>> {
     let mut names: Vec<String> = catalog
         .tables()
         .await?
@@ -179,6 +182,50 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .map(|o| format!("cache:{}", o.name))
             .collect::<BTreeSet<_>>(),
     );
+    Ok(names)
+}
+
+/// What `fg gc TARGET` applies retention 0 to: a table or view, `cache:<op>`, or a job,
+/// which is dropped first (`p.drop(job)`) and stands for the datasets it named versions of.
+pub async fn targets(tables: &Tables, catalog: &Catalog, target: &str) -> Result<BTreeSet<String>> {
+    if target.starts_with("job-") {
+        return Ok(crate::history::drop_job(tables, catalog, target)
+            .await?
+            .into_iter()
+            .collect());
+    }
+    if dataset_names(catalog).await?.iter().any(|n| n == target) {
+        return Ok(BTreeSet::from([target.to_string()]));
+    }
+    Err(Error::NotFound(format!(
+        "fg gc {target}: no table, view, op cache (cache:<op>) or job of that name"
+    )))
+}
+
+/// Apply retention now; to the datasets of `now` (`targets`) with no window.
+pub async fn collect(
+    tables: &Tables,
+    catalog: &Catalog,
+    retention: Duration,
+    now_for: &BTreeSet<String>,
+) -> Result<GcReport> {
+    let now = now_micros();
+    let window = now - retention.as_micros() as i64;
+    let mut jobs = classify_jobs(catalog, window).await?;
+    if !now_for.is_empty() {
+        jobs.blob_cutoff = now.min(jobs.active_since);
+    }
+    let mut report = GcReport::default();
+
+    let deleted_recipes: Vec<(String, String)> = catalog
+        .current_recipes()
+        .await?
+        .into_iter()
+        .filter(|r| r.version.starts_with("deleted-"))
+        .map(|r| (r.table_name, r.column))
+        .collect();
+
+    let names = dataset_names(catalog).await?;
     // Views kept as position references go first: the input versions their kept versions
     // name stay (their `fgref.` tags).
     let mut refs_first = Vec::new();
@@ -201,6 +248,7 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
         let Some(mut ds) = tables.latest(name).await? else {
             continue;
         };
+        let cutoff = if now_for.contains(name) { now } else { window };
         // Before compaction: it makes a version newer than the cutoff, and the deleted
         // entries leave the store with it. Caches come after every table they refer to.
         let mut pruned = 0;
@@ -237,9 +285,14 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
                 continue;
             }
             match tag_job(catalog, &tag).await? {
-                // The latest version stays, and so does every job's name for it.
+                // The latest version stays, and so does every job's name for it. A target
+                // keeps the versions of pinned and running jobs only.
                 Some(job)
-                    if (jobs.dropped.contains(&job) || jobs.collected.contains(&job))
+                    if (jobs.dropped.contains(&job)
+                        || jobs.collected.contains(&job)
+                        || (now_for.contains(name)
+                            && !jobs.active.contains(&job)
+                            && !jobs.pinned.contains(&job)))
                         && contents.version != latest =>
                 {
                     ds.tags().delete(&tag).await.map_err(lerr)?;
@@ -278,7 +331,7 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
             .await?
             .ok_or_else(|| Error::Storage(format!("{name} vanished during gc")))?;
         // With no retention window, the versions this run made before its last one go too.
-        let until = match retention.is_zero() {
+        let until = match cutoff == now {
             true => chrono::Utc::now(),
             false => chrono::DateTime::from_timestamp_micros(cutoff.min(now))
                 .unwrap_or_else(chrono::Utc::now),
@@ -348,6 +401,14 @@ pub async fn collect(tables: &Tables, catalog: &Catalog, retention: Duration) ->
     for job in &jobs.dropped {
         catalog.mark_collected(job).await?;
     }
+    let ended = jobs
+        .dropped
+        .iter()
+        .chain(&jobs.collected)
+        .cloned()
+        .collect();
+    report.jobs_forgotten = crate::history::forget(tables, catalog, &names, ended).await?;
+    report.workers_removed = catalog.forget_workers(window).await?;
     report.jobs_collected = jobs.dropped.into_iter().collect();
     report.jobs_collected.sort();
     Ok(report)
