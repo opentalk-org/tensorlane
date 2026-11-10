@@ -1,6 +1,5 @@
-import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -29,13 +28,11 @@ class MingTests(unittest.TestCase):
             config=dict(inference=dict(max_frames=500, seed=17), vae=dict(hop=2, sample_rate=24000)),
             device=torch.device("cpu"),
             model=None,
+            generate=generate,
             vae=SimpleNamespace(decoder=lambda latent: torch.full((1, latent.shape[1] * 8 + 5), 0.1)),
         )
-        train = ModuleType("traintts.train_ming")
-        train.generate = generate
         requests = [SynthesisRequest("Text.", "en", voice, 43 + i, "test") for i, voice in enumerate(voices)]
         with (
-            patch.dict(sys.modules, {"traintts": ModuleType("traintts"), "traintts.train_ming": train}),
             patch.object(ming, "load_ming", return_value=loaded) as load,
             patch.object(ming, "_clone_prefix", side_effect=clone),
             patch.object(ming, "_native_prefix", return_value=(["native"], torch.zeros(1, 4))),

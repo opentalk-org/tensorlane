@@ -5,7 +5,7 @@ voice described by `voice.parameters["ming"]`. The training repository holds its
 
 from functools import cache
 
-from examples.speech.models.pocket import load_weights
+from examples.speech.models.pocket import checkout, load_weights
 
 LOADED = ("source", "training_config", "tokenizer", "checkpoint", "vae", "campplus", "device", "threads")
 
@@ -21,17 +21,18 @@ def loaded(spec):
 def load_ming(serialized):
     import hashlib
     import json
-    import sys
     from pathlib import Path
     from types import SimpleNamespace
 
     import torch
 
     spec = json.loads(serialized)
-    sys.path.insert(0, spec["source"])
+    checkout(spec["source"])
     from tokenizers import Tokenizer
+    from traintts.data import decode_wav
     from traintts.modules.campplus import CAMPPlus
     from traintts.modules.ming import VAE, MingTTS
+    from traintts.train_ming import encode, generate, make_ming_batch, prefixes_of
 
     torch.set_num_threads(spec["threads"])
     device = torch.device(spec.get("device", "cpu"))
@@ -64,6 +65,11 @@ def load_ming(serialized):
         control_tokenizer=None,
         campplus=CAMPPlus(spec["campplus"], spec["threads"]),
         prompts={},
+        generate=generate,
+        decode_wav=decode_wav,
+        encode=encode,
+        make_batch=make_ming_batch,
+        prefixes_of=prefixes_of,
     )
 
 
@@ -108,8 +114,6 @@ def batch_ming(spec, requests):
     from examples.speech.benchmark.types import Audio, GenerationLimitError
 
     ming = load_ming(loaded(spec))
-    from traintts.train_ming import generate
-
     overrides = spec.get("inference", {})
     if set(overrides) - set(ming.config["inference"]):
         raise ValueError("Unknown Ming inference settings")
@@ -134,7 +138,7 @@ def batch_ming(spec, requests):
             return outputs
         generators = [torch.Generator(device=ming.device).manual_seed(requests[i].seed) for i in indices]
         with _autocast(ming):
-            latents = generate(
+            latents = ming.generate(
                 ming.model, prefixes, torch.cat(histories), dict(settings, generators=generators)
             )
             for i, latent in zip(indices, latents, strict=True):
@@ -164,15 +168,13 @@ def _clone_prefix(ming, request):
     from pathlib import Path
 
     import torch
-    from traintts.data import decode_wav
-    from traintts.train_ming import encode, make_ming_batch, prefixes_of
 
     voice = request.voice
     if not voice.reference_text:
         raise ValueError("Ming reference conditioning needs the active recording transcript")
     reference = str(voice.reference_audio)
     if reference not in ming.prompts:
-        ming.prompts[reference] = dict(waveform=decode_wav(Path(reference).read_bytes()))
+        ming.prompts[reference] = dict(waveform=ming.decode_wav(Path(reference).read_bytes()))
     prompt = ming.prompts[reference]
     row = dict(
         id=request.case_id,
@@ -188,11 +190,11 @@ def _clone_prefix(ming, request):
             ming.config["data"].get("max_voice_prompt_sec", 0), len(prompt["waveform"]) / 24000
         ),
     }
-    batch = make_ming_batch([row], ming.tokenizer, data, torch.zeros(1, dtype=torch.bool))
+    batch = ming.make_batch([row], ming.tokenizer, data, torch.zeros(1, dtype=torch.bool))
     if "latents" not in prompt:
         with torch.random.fork_rng(devices=[ming.device.index or 0] if ming.device.type == "cuda" else []):
             torch.manual_seed(ming.config["inference"]["seed"])
-            latents, mask = encode(
+            latents, mask = ming.encode(
                 ming.vae, batch["voice_audio"], batch["num_voice_prompt_frames"], ming.device
             )
         prompt["latents"] = latents[0][mask[0]]
@@ -209,7 +211,7 @@ def _clone_prefix(ming, request):
         batch["prompt_ids"] = [torch.tensor(ids[:latent], dtype=torch.long)]
         batch["slots"] = positions
     with _autocast(ming):
-        return prefixes_of(ming.model, batch, [prompt["latents"]], prompt["speaker"], range(1))
+        return ming.prefixes_of(ming.model, batch, [prompt["latents"]], prompt["speaker"], range(1))
 
 
 def _native_prefix(ming, request):

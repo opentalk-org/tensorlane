@@ -1,6 +1,5 @@
-import sys
 import unittest
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -10,12 +9,6 @@ from examples.speech.models import pocket
 from examples.speech.models.pocket import batch_pocket, synthesize_pocket
 
 SPEC = {"source": "/source", "inference": {"max_frames": 20}}
-
-
-def module(name, **members):
-    made = ModuleType(name)
-    vars(made).update(members)
-    return made
 
 
 class PocketTests(unittest.TestCase):
@@ -52,17 +45,12 @@ class PocketTests(unittest.TestCase):
             model=None,
             mimi=mimi,
             ratio=2,
+            generate=generate,
+            init_states=lambda *a: None,
         )
-        modules = {
-            "traintts": module("traintts"),
-            "traintts.modules": module("traintts.modules"),
-            "traintts.modules.flow_lm": module("traintts.modules.flow_lm", init_states=lambda *a: None),
-            "traintts.train_pocket": module("traintts.train_pocket", generate=generate),
-        }
         voice = Voice(reference_audio="/ref.wav", reference_text="Original.")
         requests = [SynthesisRequest(text, "en", voice, 43 + i, "test") for i, text in enumerate(texts)]
         with (
-            patch.dict(sys.modules, modules),
             patch.object(pocket, "load_pocket", return_value=loaded) as load,
             patch.object(pocket, "_prepare", side_effect=prepare),
         ):
