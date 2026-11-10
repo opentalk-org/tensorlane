@@ -307,6 +307,7 @@ async function playerChecks(page) {
   );
   const loop = player.locator(".player-loop");
   await loop.click();
+  await player.getByRole("button", { name: "Play", exact: true }).click();
   assert.equal(await loop.getAttribute("aria-pressed"), "true");
   await page.waitForFunction(() => !document.getElementById("audio").paused);
   await page.locator("#audio").evaluate((audio, end) => {
@@ -319,6 +320,7 @@ async function playerChecks(page) {
   );
   await loop.click();
   assert.equal(await loop.getAttribute("aria-pressed"), "false");
+  await player.getByRole("button", { name: "Pause", exact: true }).click();
   assert.equal(
     await page.locator("#audio").evaluate((audio) => audio.paused),
     true,

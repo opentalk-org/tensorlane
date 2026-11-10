@@ -591,6 +591,7 @@ function openSample() {
   renderPronunciation("asr-transcript", s, "audio");
   if (s.asr_transcript === "")
     $("asr-transcript").textContent = "Empty transcript";
+  $("audio").dataset.words = JSON.stringify(s.asr_words || []);
   $("audio").hidden = !s.audio;
   if ($("audio").getAttribute("src") !== s.audio) {
     $("audio").src = s.audio || "";
@@ -600,6 +601,7 @@ function openSample() {
   $("review-fields").disabled = takes.every((take) => take.status !== "ok");
   $("other-audio").pause();
   const other = takes[1];
+  $("other-audio").dataset.words = JSON.stringify(other?.asr_words || []);
   $("other-take-metrics").innerHTML = audioMetrics(other?.metrics);
   renderPronunciation("other-asr-transcript", other, "other-audio");
   $("other-audio").hidden = !other?.audio;
@@ -615,10 +617,13 @@ function openSample() {
     : "Another take unavailable";
   if (other && $("other-audio").getAttribute("src") !== other.audio)
     $("other-audio").src = other.audio;
-  if (currentEntryId !== s.id) {
+  const entryChanged = currentEntryId !== s.id;
+  if (entryChanged) {
     currentEntryId = s.id;
     checksPage = textPage = 0;
   }
+  window.initializeBenchmarkPlayers?.();
+  if (entryChanged) window.selectBenchmarkAudio?.("audio");
   renderChecks();
   $("notes").value = review.notes || "";
   $("previous").disabled = index === 0;
@@ -628,7 +633,7 @@ function openSample() {
   refreshAnswers();
   requestAnimationFrame(renderTextPages);
   setSaveStatus(
-    complete(s) ? "✓ Saved" : "Not reviewed",
+    complete(s) ? "✓ Saved" : "",
     complete(s) ? "success" : "neutral",
   );
   rememberContext();
