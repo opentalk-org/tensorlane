@@ -228,7 +228,7 @@ class PredictMos:
         import utmosv2
 
         self.device = self.config.get("device", "cpu")
-        torch.set_num_threads(self.config.get("threads", 4))
+        torch.set_num_threads(1)
         self.model = utmosv2.create_model(
             pretrained=True, device=self.device, checkpoint_path=self.config.get("utmos_checkpoint")
         )
@@ -259,9 +259,11 @@ class PredictMos:
                     scores = self.model.predict(
                         input_dir=directory,
                         device=self.device,
-                        batch_size=min(16, len(group)),
-                        # The cost is each clip's spectrograms, computed in the loader processes.
-                        num_workers=min(16, len(group)),
+                        # The cost is each clip's spectrograms, computed in the loader
+                        # processes, one batch per process: 16 clips take 27 s with no
+                        # loader, 10.5 s with 4 and 7.9 s with 8 (RTX 5090, 128 cores).
+                        batch_size=2,
+                        num_workers=min(8, (len(group) + 1) // 2),
                         num_repetitions=self.config.get("utmos_repetitions", 2),
                         verbose=False,
                     )
