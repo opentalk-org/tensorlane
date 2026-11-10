@@ -1,5 +1,8 @@
 (() => {
   const players = new WeakMap();
+  const instances = new Set();
+  const AXIS = 24;
+  let activeSource = "audio";
   const cache = new Map();
   const queue = [];
   let context;
@@ -239,9 +242,10 @@
       this.root = document.createElement("div");
       this.root.className = "benchmark-player";
       if (audio.id) this.root.dataset.audioId = audio.id;
-      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play">Play</button><button type="button" class="player-stop" aria-label="Stop">Stop</button><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false">Loop</button><button type="button" class="player-reset" aria-label="Reset selection" hidden>Reset</button><span class="player-time">0:00.0</span><span class="player-range" title="Selected segment"></span></div>`;
+      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play"></button><span class="player-time">0:00.0 / 0:00.0</span><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h13l-3-3m6 11H7l3 3M20 8v4M4 16v-4"/></svg></button></div><div class="player-selection-info" hidden><span class="player-range"></span><button type="button" class="player-clear" aria-label="Clear selection" title="Clear selection">×</button></div>`;
       audio.classList.add("benchmark-native-audio");
-      audio.after(this.root);
+      document.getElementById("player-workspace").append(this.root);
+      instances.add(this);
       this.plots = this.root.querySelector(".player-plots");
       this.mel = this.root.querySelector(".player-mel");
       this.wave = this.root.querySelector(".player-wave");
@@ -258,12 +262,6 @@
         }
         this.update();
       };
-      this.root.querySelector(".player-stop").onclick = () => {
-        this.loop = false;
-        audio.pause();
-        if (this.end) audio.currentTime = this.start;
-        this.update();
-      };
       this.loopButton.onclick = () => {
         this.loop = !this.loop;
         if (this.loop) {
@@ -272,13 +270,9 @@
         } else audio.pause();
         this.update();
       };
-      this.root.querySelector(".player-reset").onclick = () => {
-        this.loop = false;
-        audio.pause();
-        this.setSegment(0, this.duration());
-        audio.currentTime = 0;
-        this.update();
-      };
+      this.root.querySelector(".player-clear").onclick = () =>
+        this.clearSelection();
+      this.plots.addEventListener("dblclick", () => this.clearSelection());
       audio.addEventListener("loadedmetadata", () => {
         if (Number.isFinite(audio.duration)) {
           this.end = audio.duration;
@@ -286,6 +280,7 @@
         }
       });
       audio.addEventListener("play", () => {
+        activatePlayer(audio.id);
         if (
           this.loop &&
           (audio.currentTime < this.start - 0.03 ||
@@ -344,6 +339,12 @@
       this.resize.observe(this.root);
       this.sync();
     }
+    clearSelection() {
+      this.loop = false;
+      this.audio.pause();
+      this.setSegment(0, this.duration());
+      this.update();
+    }
     duration() {
       return (
         this.analysis?.duration ||
@@ -352,7 +353,8 @@
     }
     async sync() {
       const url = this.audio.getAttribute("src");
-      this.root.hidden = this.audio.hidden || !url;
+      this.root.hidden =
+        this.audio.hidden || !url || activeSource !== this.audio.id;
       if (this.url === url) return;
       this.url = url;
       const token = ++this.token;
@@ -365,6 +367,7 @@
       this.root.dataset.ready = "loading";
       this.draw();
       this.update();
+      updateSourceControls();
       if (!url) return;
       try {
         const result = await analyze(
@@ -427,9 +430,9 @@
       if (!this.duration() || event.button !== 0) return;
       event.preventDefault();
       const rect = this.plots.getBoundingClientRect(),
-        width = Math.max(1, rect.width - 16);
+        width = Math.max(1, rect.width - AXIS);
       const position = (e) =>
-        Math.max(0, Math.min(1, (e.clientX - rect.left - 16) / width)) *
+        Math.max(0, Math.min(1, (e.clientX - rect.left - AXIS) / width)) *
         this.duration();
       const anchor = position(event);
       const mode = event.target.classList.contains("segment-start")
@@ -492,29 +495,30 @@
     }
     update() {
       const duration = this.duration();
-      this.playButton.textContent = this.audio.paused ? "Play" : "Pause";
-      this.loopButton.textContent = this.loop ? "Stop loop" : "Loop";
+      this.playButton.innerHTML = this.audio.paused
+        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>'
+        : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>';
       this.loopButton.setAttribute(
         "aria-label",
         this.loop ? "Stop loop" : "Loop selected segment",
       );
       this.loopButton.setAttribute("aria-pressed", String(this.loop));
-      this.root.querySelector(".player-reset").hidden =
+      this.loopButton.title = this.loop ? "Stop loop" : "Loop selected segment";
+      this.root.querySelector(".player-selection-info").hidden =
         !duration || (this.start < 0.01 && this.end >= duration - 0.01);
       this.playButton.setAttribute(
         "aria-label",
         this.audio.paused ? "Play" : "Pause",
       );
-      this.root.querySelector(".player-time").textContent = time(
-        this.audio.currentTime,
-      );
+      this.root.querySelector(".player-time").textContent =
+        `${time(this.audio.currentTime)} / ${time(duration)}`;
       this.root.querySelector(".player-range").textContent = duration
         ? `${time(this.start)}–${time(this.end)}`
         : "—";
-      const plotWidth = Math.max(0, this.plots.clientWidth - 16);
-      this.segment.style.left = `${16 + plotWidth * (duration ? this.start / duration : 0)}px`;
+      const plotWidth = Math.max(0, this.plots.clientWidth - AXIS);
+      this.segment.style.left = `${AXIS + plotWidth * (duration ? this.start / duration : 0)}px`;
       this.segment.style.width = `${plotWidth * (duration ? (this.end - this.start) / duration : 1)}px`;
-      this.cursor.style.left = `${16 + Math.min(Math.max(0, plotWidth - 1), plotWidth * (duration ? this.audio.currentTime / duration : 0))}px`;
+      this.cursor.style.left = `${AXIS + Math.min(Math.max(0, plotWidth - 1), plotWidth * (duration ? this.audio.currentTime / duration : 0))}px`;
       this.root.dataset.segmentStart = this.start.toFixed(5);
       this.root.dataset.segmentEnd = this.end.toFixed(5);
       this.root.dataset.loop = String(this.loop);
@@ -539,9 +543,11 @@
       }
     }
     draw() {
+      if (this.root.hidden) return;
       for (const canvas of [this.mel, this.wave]) {
         const bounds = canvas.getBoundingClientRect(),
           scale = devicePixelRatio || 1;
+        if (!bounds.width || !bounds.height) continue;
         canvas.width = Math.max(1, Math.round(bounds.width * scale));
         canvas.height = Math.max(1, Math.round(bounds.height * scale));
         const ctx = canvas.getContext("2d");
@@ -552,13 +558,13 @@
         ctx.fillRect(0, 0, width, height);
         if (!this.analysis) {
           ctx.fillStyle = "#71717a";
-          ctx.font = "9px system-ui";
+          ctx.font = "11px system-ui";
           if (canvas === this.mel)
             ctx.fillText(
               this.root.dataset.ready === "error"
                 ? "Visualization unavailable"
                 : "Loading…",
-              19,
+              AXIS + 6,
               Math.max(10, height / 2),
             );
           continue;
@@ -567,65 +573,174 @@
           ctx.imageSmoothingEnabled = false;
           ctx.drawImage(
             this.spectrogram,
-            16,
+            AXIS,
             0,
-            Math.max(1, width - 16),
+            Math.max(1, width - AXIS),
             height,
           );
           ctx.fillStyle = "#71717a";
-          ctx.font = "8px system-ui";
-          ctx.fillText(`${Math.round(this.analysis.maximum / 1000)}k`, 1, 8);
-          ctx.fillText("0", 6, height - 2);
+          ctx.font = "10px system-ui";
+          const mel = (hz) => 2595 * Math.log10(1 + hz / 700);
+          for (const frequency of [this.analysis.maximum, 4000, 1000, 0]) {
+            if (
+              frequency > this.analysis.maximum ||
+              (height < 55 && frequency === 1000)
+            )
+              continue;
+            const y =
+              (1 - mel(frequency) / mel(this.analysis.maximum)) * height;
+            ctx.fillText(
+              frequency ? `${frequency / 1000}k` : "0",
+              2,
+              Math.max(10, Math.min(height - 2, y + 3)),
+            );
+          }
         } else {
           ctx.strokeStyle = "#52525b";
           ctx.lineWidth = 1;
           ctx.beginPath();
           const buckets = this.analysis.wave.length / 2;
-          for (let i = 0; i < Math.max(1, width - 16); i++) {
+          for (let i = 0; i < Math.max(1, width - AXIS); i++) {
             const b = Math.min(
               buckets - 1,
-              Math.floor((i * buckets) / Math.max(1, width - 16)),
+              Math.floor((i * buckets) / Math.max(1, width - AXIS)),
             );
-            const multiplier =
-              (height - 4) / (2 * Math.max(0.01, this.analysis.peak));
-            ctx.moveTo(
-              i + 16,
-              height / 2 - this.analysis.wave[b * 2] * multiplier,
-            );
-            ctx.lineTo(
-              i + 16,
-              height / 2 - this.analysis.wave[b * 2 + 1] * multiplier,
-            );
+            const multiplier = (height - 8) / 2;
+            const center = height / 2;
+            const top = center - this.analysis.wave[b * 2 + 1] * multiplier;
+            const bottom = center - this.analysis.wave[b * 2] * multiplier;
+            ctx.moveTo(i + AXIS, top);
+            ctx.lineTo(i + AXIS, Math.max(top + 1, bottom));
           }
           ctx.stroke();
+          ctx.fillStyle = "#71717a";
+          ctx.font = "10px system-ui";
+          ctx.fillText("+1", 2, 10);
+          ctx.fillText("0", 8, height / 2 + 3);
+          ctx.fillText("−1", 2, height - 2);
         }
       }
     }
   }
+
+  function updateSourceControls() {
+    for (const button of document.querySelectorAll("[data-player-source]")) {
+      const audio = document.getElementById(button.dataset.playerSource);
+      const available =
+        audio instanceof HTMLAudioElement &&
+        audio.getAttribute("src") &&
+        !audio.hidden;
+      button.disabled = !available;
+      const selected = available && audio.id === activeSource;
+      button.setAttribute("aria-pressed", String(Boolean(selected)));
+      button.classList.toggle("active", Boolean(selected));
+    }
+    for (const link of document.querySelectorAll("[data-download-audio]")) {
+      const audio = document.getElementById(link.dataset.downloadAudio);
+      const url = audio?.getAttribute("src");
+      const available =
+        audio instanceof HTMLAudioElement && url && !audio.hidden;
+      link.hidden = !available;
+      if (!available) {
+        link.removeAttribute("href");
+        continue;
+      }
+      link.href = audio.src;
+      const extension =
+        new URL(audio.src).pathname.match(/\.(wav|mp3|flac|ogg|m4a)$/i)?.[1] ||
+        "wav";
+      link.download =
+        ({
+          audio: "take-1",
+          "other-audio": "take-2",
+          "reference-audio": "reference",
+        }[audio.id] || "audio") +
+        "." +
+        extension;
+    }
+  }
+  function activatePlayer(id) {
+    const audio = document.getElementById(id);
+    if (
+      !(audio instanceof HTMLAudioElement) ||
+      !audio.getAttribute("src") ||
+      audio.hidden
+    )
+      return;
+    activeSource = id;
+    for (const player of instances) {
+      const selected = player.audio === audio;
+      player.root.hidden =
+        !selected || player.audio.hidden || !player.audio.getAttribute("src");
+      if (!selected) player.audio.pause();
+      else {
+        player.draw();
+        player.update();
+      }
+    }
+    const host = document.getElementById("player-workspace");
+    if (host) host.dataset.audioId = id;
+    updateSourceControls();
+  }
   function initializeBenchmarkPlayers() {
+    const host = document.getElementById("player-workspace");
+    if (!host) return;
+    for (const player of instances)
+      if (!player.audio.isConnected) {
+        ++player.token;
+        cancelAnimationFrame(player.frame);
+        player.resize.disconnect();
+        player.root.remove();
+        instances.delete(player);
+      }
     for (const audio of document.querySelectorAll("#review audio")) {
+      if (!audio.id && audio.closest("#references"))
+        audio.id = "reference-audio";
       if (!players.has(audio)) players.set(audio, new Player(audio));
       else players.get(audio).sync();
     }
+    const current = document.getElementById(activeSource);
+    const candidate =
+      current instanceof HTMLAudioElement &&
+      current.getAttribute("src") &&
+      !current.hidden
+        ? current
+        : [...document.querySelectorAll("#review audio")].find(
+            (audio) => audio.getAttribute("src") && !audio.hidden,
+          );
+    if (candidate) activatePlayer(candidate.id);
+    else updateSourceControls();
   }
   window.initializeBenchmarkPlayers = initializeBenchmarkPlayers;
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-player-source]");
+    if (button) activatePlayer(button.dataset.playerSource);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (
+      event.key === "Escape" &&
+      !event.target.closest("input,textarea,select")
+    )
+      players.get(document.getElementById(activeSource))?.clearSelection();
+  });
   initializeBenchmarkPlayers();
   new MutationObserver((mutations) => {
-    if (
-      mutations.some(
-        (m) =>
-          m.type === "childList" &&
-          [...m.addedNodes].some(
-            (n) =>
-              n.nodeType === 1 &&
-              (n.matches?.("audio") || n.querySelector?.("audio")),
-          ),
-      )
-    )
-      initializeBenchmarkPlayers();
-    for (const mutation of mutations)
-      if (mutation.target instanceof HTMLAudioElement)
-        players.get(mutation.target)?.sync();
+    const changed = mutations.some(
+      (mutation) =>
+        mutation.target instanceof HTMLAudioElement ||
+        (mutation.type === "childList" &&
+          [...mutation.addedNodes, ...mutation.removedNodes].some(
+            (node) =>
+              node.nodeType === 1 &&
+              (node.matches?.(
+                "audio,[data-player-source],[data-download-audio]",
+              ) ||
+                node.querySelector?.(
+                  "audio,[data-player-source],[data-download-audio]",
+                )),
+          )),
+    );
+    if (changed) initializeBenchmarkPlayers();
   }).observe(document.getElementById("review"), {
     subtree: true,
     childList: true,

@@ -163,9 +163,6 @@ function reviewSamples(id) {
     .filter((rows) => rows[0].speaker === id)
     .map((rows) => rows[0]);
 }
-function allEntries() {
-  return data.voice_ranking.flatMap((v) => reviewSamples(v.voice));
-}
 function matchingEntry(rows, caseId) {
   const exact = rows.findIndex((s) => s.case_id === caseId);
   if (exact >= 0) return exact;
@@ -293,8 +290,7 @@ function ranking() {
   for (const audio of grid.querySelectorAll("audio")) audio.pause();
   grid.innerHTML = shown
     .map((r) => {
-      const rows = reviewSamples(r.voice),
-        reviewed = rows.filter(complete).length;
+      const rows = reviewSamples(r.voice);
       const preview =
         rows.find((s) => s.audio && s.category === "two_sentences")?.audio ||
         rows.find((s) => s.audio)?.audio;
@@ -302,11 +298,9 @@ function ranking() {
         previewAudio = preview || ref?.audio;
       const passed = r.passed || 0,
         total = passed + (r.failed || 0) + (r.pending || 0);
-      return `<article class="voice-card" data-select-voice="${esc(r.voice)}"><div class="voice-card-top"><h2 class="voice-name"><button data-review="${esc(r.voice)}">${esc(voiceName(r.voice))}</button></h2>${badge(r.language.toUpperCase())}</div><div class="voice-pass-count"><b>${total ? passed + "<span> / " + total + "</span>" : "—"}</b><span>Checks passed</span></div>${previewAudio ? `<audio controls preload="none" src="${esc(previewAudio)}" aria-label="Voice preview: ${esc(voiceName(r.voice))}"></audio>` : ""}<div class="voice-card-bottom"><span class="reviewed-count">${reviewed}/${rows.length} reviewed</span><span class="voice-open" aria-hidden="true">Review →</span></div></article>`;
+      return `<article class="voice-card" data-select-voice="${esc(r.voice)}"><div class="voice-card-top"><h2 class="voice-name"><button data-review="${esc(r.voice)}">${esc(voiceName(r.voice))}</button></h2>${badge(r.language.toUpperCase())}</div><div class="voice-pass-count"><b>${total ? passed + "<span> / " + total + "</span>" : "—"}</b><span>Checks passed</span></div>${previewAudio ? `<audio controls preload="none" src="${esc(previewAudio)}" aria-label="Voice preview: ${esc(voiceName(r.voice))}"></audio>` : ""}<div class="voice-card-bottom"><span class="voice-open" aria-hidden="true">Review →</span></div></article>`;
     })
     .join("");
-  $("overall-progress").textContent =
-    `${allEntries().filter(complete).length} / ${allEntries().length} reviewed`;
   pager(
     "voices",
     voicesPage,
@@ -351,14 +345,6 @@ function renderChecks() {
 function refreshAnswers() {
   const s = sample();
   if (!s) return;
-  const validTakes = entryTakes(s).filter((take) => take.status === "ok");
-  const answered = validTakes.length
-    ? Object.keys(labels).filter((k) =>
-        validTakes.every(
-          (take) => typeof saved.reviews[take.id]?.[k] === "boolean",
-        ),
-      ).length
-    : 0;
   for (const row of document.querySelectorAll("#checks .check")) {
     const values = entryTakes(s)
       .filter((take) => take.status === "ok")
@@ -386,8 +372,6 @@ function refreshAnswers() {
     }
   }
   renderTimeline();
-  $("answer-progress").textContent =
-    `${answered} / ${Object.keys(labels).length} answered`;
 }
 function renderTimeline() {
   const rows = samples(),
@@ -529,7 +513,7 @@ function referenceRecordings(voiceId) {
     .slice(0, 1)
     .map(
       (r) =>
-        `<div class="reference-recording"><audio controls preload="metadata" src="${esc(r.audio || "")}" aria-label="Reference recording"></audio><div class="reference-metrics">${audioMetrics(r.metrics, true)}</div></div>`,
+        `<div class="reference-recording"><audio id="reference-audio" controls preload="metadata" src="${esc(r.audio || "")}" aria-label="Reference recording"></audio><div class="reference-metrics">${audioMetrics(r.metrics, true)}</div></div>`,
     )
     .join("");
 }
@@ -727,8 +711,6 @@ function results() {
   const entries = reviewSamples(voice),
     rows = entries.flatMap(entryTakes),
     cards = [];
-  $("results-progress").textContent =
-    `${entries.filter(complete).length} / ${entries.length} entries reviewed`;
   let passed = 0,
     applicable = 0;
   for (const [k, label] of Object.entries(labels)) {
@@ -832,7 +814,6 @@ function results() {
   $("summary-title").textContent = models ? "Model comparison" : "Summary";
   $("results").dataset.mode = models ? "models" : "checks";
   $("result-summary").hidden = models;
-  $("results-progress").hidden = models;
   if (models) {
     const modelPage = summaryPage - checkPages;
     renderModelComparison(
@@ -1021,8 +1002,6 @@ const options = (data.voice_ranking || [])
   .join("");
 $("voice").innerHTML = options;
 $("run-name").textContent = data.run.models.join(" · ");
-$("run-counts").textContent =
-  `${speakers.size} voices · ${allEntries().length} entries · ${data.samples.length} takes`;
 $("voice").value = voice;
 const incoming = new URLSearchParams(location.search);
 if (data.voice_ranking.some((r) => r.voice === incoming.get("voice")))

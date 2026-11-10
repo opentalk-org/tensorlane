@@ -20,47 +20,48 @@
   <main>
     <section id="ranking">
       <div class="section-heading">
-        <div><h1>Voices</h1><span id="run-counts" class="muted"></span></div>
+        <div><h1>Voices</h1></div>
         <div class="segmented" role="group" aria-label="Language">
           <button data-language="all" class="active">All</button><button data-language="en">English</button><button data-language="pl">Polish</button>
         </div>
       </div>
       <div id="ranks" class="voice-grid"></div>
-      <div class="view-footer"><span id="overall-progress" class="muted"></span><div class="pager"><button id="voices-prev" aria-label="Previous voices">←</button><span id="voices-page"></span><button id="voices-next" aria-label="Next voices">→</button></div></div>
+      <div class="view-footer"><span></span><div class="pager"><button id="voices-prev" aria-label="Previous voices">←</button><span id="voices-page"></span><button id="voices-next" aria-label="Next voices">→</button></div></div>
     </section>
     <section id="review" hidden>
       <div id="sample-timeline" class="sample-timeline" role="group" aria-label="Entries"></div>
       <div class="review-layout" id="review-layout">
         <div class="listening-column" id="sample-panel">
+          <div id="player-workspace" class="panel player-workspace" aria-label="Audio player"></div>
           <article class="panel take-panel">
-            <div class="panel-heading"><h2>Take 1</h2></div>
+            <div class="panel-heading"><h2><button class="track-select" data-player-source="audio">Take 1</button></h2><a class="audio-download" data-download-audio="audio" download aria-label="Download Take 1" title="Download Take 1"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div>
             <div class="panel-body">
               <audio id="audio" controls preload="metadata" aria-label="Take 1"></audio>
               <div id="take-metrics" class="audio-metrics"></div>
-              <div id="asr-transcript-block" class="transcript-block"><span class="transcript-label">ASR</span><p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
+              <div id="asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
               <div id="failure-message" class="failure-message" hidden>Generation failed</div>
             </div>
           </article>
           <article class="panel take-panel">
-            <div class="panel-heading"><h2 id="other-label">Take 2</h2></div>
+            <div class="panel-heading"><h2><button id="other-label" class="track-select" data-player-source="other-audio">Take 2</button></h2><a class="audio-download" data-download-audio="other-audio" download aria-label="Download Take 2" title="Download Take 2"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div>
             <div class="panel-body">
               <audio id="other-audio" controls preload="metadata" aria-label="Take 2"></audio>
               <div id="other-take-metrics" class="audio-metrics"></div>
-              <div id="other-asr-transcript-block" class="transcript-block"><span class="transcript-label">ASR</span><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
+              <div id="other-asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
             </div>
           </article>
           <article class="panel expected-panel">
             <div class="panel-heading"><h2>Expected text</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
             <div class="panel-body">
               <p id="text"></p>
-              <aside id="original-panel" class="review-reference"><h2>Reference</h2><div id="references" class="reference-grid"></div></aside>
+              <aside id="original-panel" class="review-reference"><div class="reference-heading"><h2><button class="track-select" data-player-source="reference-audio">Reference</button></h2><a class="audio-download" data-download-audio="reference-audio" download aria-label="Download reference" title="Download reference"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div><div id="references" class="reference-grid"></div></aside>
             </div>
           </article>
         </div>
         <div class="questions-column">
           <fieldset id="review-fields" class="panel">
             <legend class="sr-only">Quality checks</legend>
-            <div class="panel-heading"><h2>Checks</h2><span id="answer-progress" class="muted"></span></div>
+            <div class="panel-heading"><h2>Checks</h2></div>
             <div id="checks" class="check-grid"></div>
             <div id="checks-pager" class="pager checks-pager" hidden><button id="checks-prev" aria-label="Previous checks">←</button><span id="checks-page"></span><button id="checks-next" aria-label="Next checks">→</button></div>
           </fieldset>
@@ -73,7 +74,7 @@
       </div>
     </section>
     <section id="results" hidden>
-      <div class="section-heading"><div><h1 id="summary-title">Summary</h1><span id="results-progress" class="muted"></span></div></div>
+      <div class="section-heading"><div><h1 id="summary-title">Summary</h1></div></div>
       <div id="result-summary" class="values"></div>
       <div class="summary-columns" id="summary-columns"><span>Criterion</span><span>Automatic</span><span>Your review</span></div>
       <div id="result-checks" class="result-grid"></div>

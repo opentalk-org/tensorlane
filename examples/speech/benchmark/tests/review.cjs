@@ -191,9 +191,44 @@ async function stackedTakes(page, label) {
     boxes[1].y >= boxes[0].y + boxes[0].height - 1,
     `${label}: Take2 is not below Take1`,
   );
+  const asrRows = await page
+    .locator("#sample-panel > .take-panel")
+    .evaluateAll((panels) =>
+      panels.map((panel) => {
+        const metrics = panel
+            .querySelector(".audio-metrics")
+            .getBoundingClientRect(),
+          label = panel.querySelector(".asr-label").getBoundingClientRect(),
+          text = panel.querySelector(".asr-transcript").getBoundingClientRect(),
+          body = panel.querySelector(".panel-body").getBoundingClientRect();
+        return {
+          metricsBottom: metrics.bottom,
+          labelTop: label.top,
+          labelBottom: label.bottom,
+          textTop: text.top,
+          textWidth: text.width,
+          bodyWidth: body.width,
+        };
+      }),
+    );
+  for (const row of asrRows) {
+    assert.ok(
+      row.labelTop >= row.metricsBottom - 1 &&
+        row.textTop >= row.labelBottom - 1,
+      `${label}: ASR label/transcript not below metrics ${JSON.stringify(row)}`,
+    );
+    assert.ok(
+      row.textWidth >= row.bodyWidth - 24,
+      `${label}: ASR not fullwidth ${JSON.stringify(row)}`,
+    );
+  }
 }
 async function playerChecks(page) {
-  const player = page.locator('.benchmark-player[data-audio-id="audio"]');
+  const workspace = page.locator("#player-workspace");
+  await workspace.waitFor();
+  const player = workspace.locator(
+    '.benchmark-player[data-audio-id="audio"]:visible',
+  );
   await player.waitFor();
   await page.waitForFunction(
     () =>
@@ -202,11 +237,41 @@ async function playerChecks(page) {
     null,
     { timeout: 30000 },
   );
+  assert.equal(await workspace.locator(".benchmark-player:visible").count(), 1);
+  assert.equal(await workspace.locator(".player-play:visible").count(), 1);
+  const playShape = await workspace
+    .locator(".player-play:visible")
+    .evaluate((button) => {
+      const b = button.getBoundingClientRect();
+      return {
+        width: b.width,
+        height: b.height,
+        radius: getComputedStyle(button).borderRadius,
+      };
+    });
+  assert.ok(
+    Math.abs(playShape.width - playShape.height) < 2 &&
+      parseFloat(playShape.radius) >= playShape.width / 2,
+    `Play/Pause is not circular: ${JSON.stringify(playShape)}`,
+  );
+
+  assert.equal(
+    await workspace.locator(".player-stop,.player-reset").count(),
+    0,
+  );
+  assert.equal(
+    await workspace.getByRole("button", { name: "Stop", exact: true }).count(),
+    0,
+  );
   const mel = await player.locator(".player-mel").boundingBox(),
     wave = await player.locator(".player-wave").boundingBox();
   assert.ok(
     mel && wave && mel.y + mel.height <= wave.y + 2,
     "Mel must be above waveform",
+  );
+  assert.ok(
+    mel.height >= 60 && wave.height >= 40,
+    `Shared visualization is too small: ${JSON.stringify({ mel, wave })}`,
   );
   assert.ok(
     await player.locator(".player-mel").evaluate((canvas) => {
@@ -254,17 +319,6 @@ async function playerChecks(page) {
     await page.locator("#audio").evaluate((audio) => audio.paused),
     true,
   );
-  await loop.click();
-  await page.waitForFunction(() => !document.getElementById("audio").paused);
-  await player.locator(".player-stop").click();
-  const stopped = await page
-    .locator("#audio")
-    .evaluate((audio) => ({ paused: audio.paused, time: audio.currentTime }));
-  assert.ok(
-    stopped.paused && Math.abs(stopped.time - segment.start) < 0.06,
-    JSON.stringify(stopped),
-  );
-  assert.equal(await loop.getAttribute("aria-pressed"), "false");
   await page.mouse.click(wave.x + wave.width * 0.1, wave.y + wave.height / 2);
   const sought = await player.evaluate((el) => ({
     start: Number(el.dataset.segmentStart),
@@ -284,6 +338,45 @@ async function playerChecks(page) {
     await page.locator("#audio").evaluate((audio) => audio.paused),
     true,
   );
+  await player.getByRole("button", { name: "Play", exact: true }).click();
+  let previousSource = "audio";
+  for (const id of ["other-audio", "reference-audio", "audio"]) {
+    await page.locator(`[data-player-source="${id}"]`).click();
+    await page.waitForFunction((id) => {
+      const selected = [
+        ...document.querySelectorAll("#player-workspace .benchmark-player"),
+      ].filter((el) => !el.hidden && getComputedStyle(el).display !== "none");
+      return selected.length === 1 && selected[0].dataset.audioId === id;
+    }, id);
+    assert.equal(
+      await workspace.locator(".benchmark-player:visible").count(),
+      1,
+    );
+    assert.equal(
+      await page
+        .locator(`#${previousSource}`)
+        .evaluate((audio) => audio.paused),
+      true,
+      "Switching source must pause the previous recording",
+    );
+    previousSource = id;
+
+    const source = await page
+      .locator(`#${id}`)
+      .evaluate((audio) => audio.currentSrc || audio.src);
+    const link = page.locator(`a[data-download-audio="${id}"]`);
+    assert.equal(
+      await link
+        .getAttribute("href")
+        .then((value) => new URL(value, page.url()).href),
+      source,
+    );
+    const downloadPromise = page.waitForEvent("download");
+    await link.click();
+    const download = await downloadPromise;
+    const contents = await fs.readFile(await download.path());
+    assert.ok(contents.length > 44, `Empty audio download: ${id}`);
+  }
 }
 
 (async () => {
@@ -312,6 +405,14 @@ async function playerChecks(page) {
       0,
     );
     assert.equal(await page.locator("#quality,[data-rating]").count(), 0);
+    assert.equal(
+      await page
+        .locator(
+          "#run-counts,#overall-progress,#answer-progress,#results-progress",
+        )
+        .count(),
+      0,
+    );
     assert.equal(
       await page.locator("#review-title,#review-progress,#progress").count(),
       0,
