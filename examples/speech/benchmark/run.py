@@ -667,8 +667,8 @@ def _decision_graph(p):
         SELECT concat(s._source, ':', s.language) AS _id,s._source AS model,s.language,
                count(*) AS takes,
                sum(CASE WHEN s.generated.status='ok' THEN 1 ELSE 0 END) AS generated,
-               avg(CASE WHEN d.looping THEN NULL ELSE CAST(s.asr.wer AS DOUBLE) END) AS wer,
-               avg(CASE WHEN d.looping THEN NULL ELSE CAST(s.asr.cer AS DOUBLE) END) AS cer,
+               avg(CASE WHEN s.generated.status='ok' THEN least(CAST(s.asr.wer AS DOUBLE),1.0) ELSE 1.0 END) AS wer,
+               avg(CASE WHEN s.generated.status='ok' THEN least(CAST(s.asr.cer AS DOUBLE),1.0) ELSE 1.0 END) AS cer,
                avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
                avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
                avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
@@ -676,7 +676,6 @@ def _decision_graph(p):
                sum(CASE WHEN s.generated.status='ok' THEN d.evaluated ELSE d.applicable END) AS evaluated
         FROM clips s JOIN (
             SELECT _id,
-                   bool_or(c.name='not_stopping' AND c.failed=true) AS looping,
                    sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed=false THEN 1 ELSE 0 END) AS passed,
                    sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated,
                    sum(CASE WHEN c.applicability<>'not_applicable' THEN 1 ELSE 0 END) AS applicable

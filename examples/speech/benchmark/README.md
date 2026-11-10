@@ -75,7 +75,7 @@ A changed rule recomputes its logic node and what reads it. No model runs again:
 - `repeats.consistency` measures minimum identity similarity across references and seeds for the same model, voice and text.
 - `decisions.criteria` joins each take's measurements with the reference thresholds and repeat similarity. Each criterion stores its value, allowed range, failure decision, applicability, and provenance.
 - `voice_results.summary` aggregates criteria and core metrics per model and voice.
-- `model_comparison` is a SQL view: per model and language, the takes generated, mean WER, CER, UTMOS, similarity and speaking rate, and the checks passed. A take whose generation failed counts every applicable check as not passed; one that reached the model's generation limit also fails the not-stopping check. The page's comparison table and model switch read it.
+- `model_comparison` is a SQL view: per model and language, the takes generated, mean WER, CER, UTMOS, similarity and speaking rate, and the checks passed. WER and CER average every take: one take counts at most 1.0, and a take whose generation failed counts 1.0. UTMOS, similarity and speaking rate average the takes with audio. A take whose generation failed counts every applicable check as not passed; one that reached the model's generation limit also fails the not-stopping check. The page's comparison table and model switch read it.
 
 `python -m examples.speech.benchmark.render one/results.json two/results.json --output site` renders one page per model under `site/<model>/`, each with the current comparison.
 

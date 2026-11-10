@@ -282,6 +282,9 @@ class GuidedTests(unittest.TestCase):
                         self.assertGreater(len(applicable), len(decided))
                 (compared,) = [r for r in result["run"]["model_comparison"] if r["language"] == "pl"]
                 self.assertEqual((compared["generated"], compared["evaluated"]), (1, expected))
+                heard = [s["metrics"]["wer"] for s in polish if s["status"] == "ok"]
+                self.assertAlmostEqual(compared["wer"], (sum(heard) + 1.0) / 2)
+                self.assertEqual(compared["cer"], compared["wer"])
                 batches = (root / "batches.txt").read_text().splitlines()
                 self.assertTrue(any(int(size) > 1 for size in batches), batches)
                 run_benchmark(
