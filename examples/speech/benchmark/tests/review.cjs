@@ -42,6 +42,42 @@ async function noScroll(page, label) {
           overflow: [style.overflowX, style.overflowY],
         });
     }
+    for (const element of document.querySelectorAll(
+      "#text,#asr-transcript,#other-asr-transcript",
+    )) {
+      const box = element.getBoundingClientRect(),
+        style = getComputedStyle(element);
+      if (element.closest("section[hidden]") || !element.textContent.trim())
+        continue;
+      if (element.clientHeight + 1 < parseFloat(style.lineHeight))
+        found.push({
+          element: element.id,
+          problem: "Text has no complete visible line",
+          height: element.clientHeight,
+          lineHeight: style.lineHeight,
+        });
+    }
+    for (const element of document.querySelectorAll(
+      ".take-panel .audio-metrics b,.reference-metrics b,.benchmark-player",
+    )) {
+      const box = element.getBoundingClientRect();
+      if (box.width < 2 || box.height < 2 || element.closest("section[hidden]"))
+        continue;
+      const panel = element.closest(".panel");
+      if (!panel) continue;
+      const boundary = panel.getBoundingClientRect();
+      if (
+        box.bottom > boundary.bottom + 2 ||
+        box.right > boundary.right + 2 ||
+        box.left < boundary.left - 2
+      )
+        found.push({
+          element: element.id || element.className || element.tagName,
+          problem: "Content escapes its panel",
+          bounds: [box.x, box.y, box.right, box.bottom],
+          panel: [boundary.x, boundary.y, boundary.right, boundary.bottom],
+        });
+    }
     return found;
   });
   assert.deepEqual(
@@ -131,6 +167,31 @@ async function textPages(page) {
     );
   }
 }
+async function stackedTakes(page, label) {
+  const boxes = await page
+    .locator("#sample-panel > .take-panel")
+    .evaluateAll((panels) =>
+      panels.map((panel) => {
+        const b = panel.getBoundingClientRect();
+        return { x: b.x, y: b.y, width: b.width, height: b.height };
+      }),
+    );
+  const column = await page.locator("#sample-panel").boundingBox();
+  assert.equal(boxes.length, 2);
+  assert.ok(
+    Math.abs(boxes[0].x - boxes[1].x) < 2 &&
+      Math.abs(boxes[0].width - boxes[1].width) < 2,
+    `${label}: take rows differ ${JSON.stringify(boxes)}`,
+  );
+  assert.ok(
+    boxes[0].width >= column.width - 2,
+    `${label}: takes do not span listening column`,
+  );
+  assert.ok(
+    boxes[1].y >= boxes[0].y + boxes[0].height - 1,
+    `${label}: Take2 is not below Take1`,
+  );
+}
 async function playerChecks(page) {
   const player = page.locator('.benchmark-player[data-audio-id="audio"]');
   await player.waitFor();
@@ -175,13 +236,9 @@ async function playerChecks(page) {
     segment.start > 0 && segment.end > segment.start && segment.end < duration,
     JSON.stringify({ segment, duration }),
   );
-  const loop = player.getByRole("button", {
-    name: "Loop selected segment",
-    exact: true,
-  });
+  const loop = player.locator(".player-loop");
   await loop.click();
   assert.equal(await loop.getAttribute("aria-pressed"), "true");
-  await player.getByRole("button", { name: "Play", exact: true }).click();
   await page.waitForFunction(() => !document.getElementById("audio").paused);
   await page.locator("#audio").evaluate((audio, end) => {
     audio.currentTime = end - 0.01;
@@ -191,13 +248,41 @@ async function playerChecks(page) {
     segment.start,
     { timeout: 5000 },
   );
-  await player.getByRole("button", { name: "Stop", exact: true }).click();
+  await loop.click();
+  assert.equal(await loop.getAttribute("aria-pressed"), "false");
+  assert.equal(
+    await page.locator("#audio").evaluate((audio) => audio.paused),
+    true,
+  );
+  await loop.click();
+  await page.waitForFunction(() => !document.getElementById("audio").paused);
+  await player.locator(".player-stop").click();
   const stopped = await page
     .locator("#audio")
     .evaluate((audio) => ({ paused: audio.paused, time: audio.currentTime }));
   assert.ok(
     stopped.paused && Math.abs(stopped.time - segment.start) < 0.06,
     JSON.stringify(stopped),
+  );
+  assert.equal(await loop.getAttribute("aria-pressed"), "false");
+  await page.mouse.click(wave.x + wave.width * 0.1, wave.y + wave.height / 2);
+  const sought = await player.evaluate((el) => ({
+    start: Number(el.dataset.segmentStart),
+    end: Number(el.dataset.segmentEnd),
+    time: document.getElementById("audio").currentTime,
+  }));
+  assert.equal(sought.start, segment.start);
+  assert.equal(sought.end, segment.end);
+  assert.ok(
+    sought.time < segment.start,
+    "A waveform click should seek without replacing the selection",
+  );
+  await player.getByRole("button", { name: "Play", exact: true }).click();
+  await player.getByRole("button", { name: "Pause", exact: true }).waitFor();
+  await player.getByRole("button", { name: "Pause", exact: true }).click();
+  assert.equal(
+    await page.locator("#audio").evaluate((audio) => audio.paused),
+    true,
   );
 }
 
@@ -226,6 +311,7 @@ async function playerChecks(page) {
       await page.locator("[data-rank],.rank-label,#no-remaining").count(),
       0,
     );
+    assert.equal(await page.locator("#quality,[data-rating]").count(), 0);
     assert.equal(
       await page.locator("#review-title,#review-progress,#progress").count(),
       0,
@@ -284,6 +370,7 @@ async function playerChecks(page) {
         takes,
       ),
     );
+    await stackedTakes(page, "Initial review");
     await playerChecks(page);
     await page.locator("#next").click();
     assert.ok(
@@ -333,6 +420,7 @@ async function playerChecks(page) {
       { width: 1280, height: 800 },
       { width: 1280, height: 650 },
       { width: 390, height: 844 },
+      { width: 390, height: 650 },
     ]) {
       await page.setViewportSize(viewport);
       const size = `${viewport.width}x${viewport.height}`;
@@ -400,6 +488,8 @@ async function playerChecks(page) {
         for (const [k, v] of Object.entries(long)) url.searchParams.set(k, v);
         await page.goto(url.toString());
       } else await page.locator('[data-screen="review"]').click();
+      await settled(page);
+      await stackedTakes(page, size);
       const visibleQuestions = new Set();
       await pages(page, "checks", async () => {
         for (const id of await page

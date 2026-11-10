@@ -463,11 +463,7 @@ function splitText(text, element) {
   textMeasure.font = style.font || `${style.fontSize} ${style.fontFamily}`;
   const lineHeight =
     parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.4;
-  const width = Math.max(
-    20,
-    element.clientWidth -
-      (element.classList.contains("asr-transcript") ? 32 : 2),
-  );
+  const width = Math.max(20, element.clientWidth - 2);
   const lineLimit = Math.max(1, Math.floor(element.clientHeight / lineHeight));
   const lines = [],
     words = String(text).match(/\S+/gu) || [];
@@ -637,7 +633,6 @@ function openSample() {
     checksPage = textPage = 0;
   }
   renderChecks();
-  refreshRating();
   $("notes").value = review.notes || "";
   $("previous").disabled = index === 0;
   $("next").hidden = index === rows.length - 1;
@@ -653,14 +648,6 @@ function openSample() {
   moveIn($("sample-panel"));
   moveIn($("review-fields"));
 }
-function refreshRating() {
-  const value = saved.reviews[sample()?.id]?.quality;
-  for (const button of $("quality").querySelectorAll("[data-rating]")) {
-    const active = value === Number(button.dataset.rating);
-    button.classList.toggle("active", active);
-    button.setAttribute("aria-pressed", String(active));
-  }
-}
 function reviewField(k, value) {
   const s = sample();
   if (!s) return;
@@ -670,7 +657,6 @@ function reviewField(k, value) {
   }
   persist();
   refreshAnswers();
-  refreshRating();
 }
 function advance() {
   const take = sample();
@@ -907,14 +893,6 @@ function exportData() {
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 document.addEventListener("click", (e) => {
-  const rating = e.target.closest("[data-rating]");
-  if (rating) {
-    const value = Number(rating.dataset.rating);
-    reviewField(
-      "quality",
-      saved.reviews[sample().id]?.quality === value ? null : value,
-    );
-  }
   const override = e.target.closest(".take-override");
   for (const menu of document.querySelectorAll(".take-override[open]"))
     if (menu !== override) menu.open = false;

@@ -227,8 +227,6 @@
   }
   const time = (value) =>
     `${Math.floor((value || 0) / 60)}:${((value || 0) % 60).toFixed(1).padStart(4, "0")}`;
-  const icon = (name) =>
-    ({ play: "▶", pause: "Ⅱ", stop: "■", loop: "↻" })[name];
 
   class Player {
     constructor(audio) {
@@ -241,7 +239,7 @@
       this.root = document.createElement("div");
       this.root.className = "benchmark-player";
       if (audio.id) this.root.dataset.audioId = audio.id;
-      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play">${icon("play")}</button><button type="button" class="player-stop" aria-label="Stop">${icon("stop")}</button><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false">${icon("loop")}</button><span class="player-time">0:00.0</span><span class="player-range" title="Selected segment"></span></div>`;
+      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play">Play</button><button type="button" class="player-stop" aria-label="Stop">Stop</button><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false">Loop</button><button type="button" class="player-reset" aria-label="Reset selection" hidden>Reset</button><span class="player-time">0:00.0</span><span class="player-range" title="Selected segment"></span></div>`;
       audio.classList.add("benchmark-native-audio");
       audio.after(this.root);
       this.plots = this.root.querySelector(".player-plots");
@@ -254,27 +252,31 @@
       this.playButton.onclick = () => {
         if (!audio.paused) audio.pause();
         else {
-          if (
-            audio.currentTime < this.start ||
-            audio.currentTime >= this.end - 0.01
-          )
+          if (audio.currentTime >= this.duration() - 0.01)
             audio.currentTime = this.start;
           audio.play().catch((error) => this.showError(error));
         }
+        this.update();
       };
       this.root.querySelector(".player-stop").onclick = () => {
+        this.loop = false;
         audio.pause();
         if (this.end) audio.currentTime = this.start;
         this.update();
       };
       this.loopButton.onclick = () => {
         this.loop = !this.loop;
-        this.loopButton.setAttribute("aria-pressed", String(this.loop));
-        if (
-          this.loop &&
-          (audio.currentTime < this.start || audio.currentTime >= this.end)
-        )
+        if (this.loop) {
           audio.currentTime = this.start;
+          audio.play().catch((error) => this.showError(error));
+        } else audio.pause();
+        this.update();
+      };
+      this.root.querySelector(".player-reset").onclick = () => {
+        this.loop = false;
+        audio.pause();
+        this.setSegment(0, this.duration());
+        audio.currentTime = 0;
         this.update();
       };
       audio.addEventListener("loadedmetadata", () => {
@@ -285,10 +287,11 @@
       });
       audio.addEventListener("play", () => {
         if (
-          audio.currentTime < this.start - 0.03 ||
-          audio.currentTime > this.end + 0.03
+          this.loop &&
+          (audio.currentTime < this.start - 0.03 ||
+            audio.currentTime > this.end + 0.03)
         )
-          this.setSegment(0, audio.duration);
+          this.loop = false;
         this.tick();
       });
       audio.addEventListener("pause", () => {
@@ -412,6 +415,12 @@
       if (!duration) return;
       this.start = Math.max(0, Math.min(start, duration - 0.02));
       this.end = Math.max(this.start + 0.02, Math.min(end, duration));
+      if (
+        this.loop &&
+        (this.audio.currentTime < this.start ||
+          this.audio.currentTime >= this.end)
+      )
+        this.audio.currentTime = this.start;
       this.update();
     }
     drag(event) {
@@ -430,8 +439,12 @@
           : "new";
       const originalStart = this.start,
         originalEnd = this.end;
+      let moved = false;
       this.plots.setPointerCapture(event.pointerId);
       const move = (e) => {
+        if (mode === "new" && !moved && Math.abs(e.clientX - event.clientX) < 4)
+          return;
+        moved = true;
         const current = position(e);
         if (mode === "start")
           this.setSegment(Math.min(current, originalEnd - 0.02), originalEnd);
@@ -447,8 +460,15 @@
           );
       };
       const up = (e) => {
-        move(e);
-        this.audio.currentTime = this.start;
+        if (e.type !== "pointercancel") {
+          move(e);
+          if (mode === "new" && !moved) {
+            const target = position(e);
+            if (target < this.start || target >= this.end) this.loop = false;
+            this.audio.currentTime = target;
+          } else this.audio.currentTime = this.start;
+          this.update();
+        }
         this.plots.removeEventListener("pointermove", move);
         this.plots.removeEventListener("pointerup", up);
         this.plots.removeEventListener("pointercancel", up);
@@ -461,22 +481,26 @@
       cancelAnimationFrame(this.frame);
       if (
         !this.audio.paused &&
+        this.loop &&
         this.end &&
         this.audio.currentTime >= this.end - 0.012
-      ) {
-        if (this.loop) this.audio.currentTime = this.start;
-        else {
-          this.audio.pause();
-          this.audio.currentTime = this.end;
-        }
-      }
+      )
+        this.audio.currentTime = this.start;
       this.update();
       if (!this.audio.paused)
         this.frame = requestAnimationFrame(() => this.tick());
     }
     update() {
       const duration = this.duration();
-      this.playButton.textContent = icon(this.audio.paused ? "play" : "pause");
+      this.playButton.textContent = this.audio.paused ? "Play" : "Pause";
+      this.loopButton.textContent = this.loop ? "Stop loop" : "Loop";
+      this.loopButton.setAttribute(
+        "aria-label",
+        this.loop ? "Stop loop" : "Loop selected segment",
+      );
+      this.loopButton.setAttribute("aria-pressed", String(this.loop));
+      this.root.querySelector(".player-reset").hidden =
+        !duration || (this.start < 0.01 && this.end >= duration - 0.01);
       this.playButton.setAttribute(
         "aria-label",
         this.audio.paused ? "Play" : "Pause",

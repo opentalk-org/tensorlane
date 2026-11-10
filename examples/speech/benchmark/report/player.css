@@ -2,6 +2,7 @@
   display: none !important;
 }
 .benchmark-player {
+  position: relative;
   min-width: 0;
   width: 100%;
   flex-shrink: 0;
@@ -38,7 +39,7 @@
 .segment-start,
 .segment-end {
   position: absolute;
-  width: 9px;
+  width: 14px;
   top: 0;
   bottom: 0;
   cursor: ew-resize;
@@ -80,24 +81,21 @@
   pointer-events: none;
 }
 .player-controls {
-  height: var(--player-controls-height, 26px);
+  height: var(--player-controls-height, 32px);
   display: flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
 }
 .player-controls button {
-  width: 23px;
-  min-width: 23px;
-  height: 23px;
-  min-height: 23px;
-  padding: 0;
+  width: auto;
+  min-width: 36px;
+  height: calc(var(--player-controls-height, 32px) - 2px);
+  min-height: calc(var(--player-controls-height, 32px) - 2px);
+  padding: 0 7px;
   font-size: 11px;
   border-color: #e4e4e7;
   line-height: 1;
-}
-.player-controls .player-loop {
-  font-size: 15px;
 }
 .player-loop[aria-pressed="true"] {
   color: #2563eb;
@@ -107,32 +105,36 @@
 .player-time,
 .player-range {
   white-space: nowrap;
-  font-size: 9px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   line-height: 1;
 }
 .player-time {
-  margin-left: 2px;
+  margin-left: auto;
 }
 .player-range {
-  margin-left: auto;
-  color: #71717a;
-  font-size: 8px;
+  position: absolute;
+  top: 2px;
+  right: 3px;
+  padding: 2px 3px;
+  border-radius: 3px;
+  background: #ffffffde;
+  color: #52525b;
+  font-size: 11px;
+  pointer-events: none;
 }
 @media (max-width: 740px) {
   .player-controls {
-    gap: 2px;
+    gap: 3px;
   }
   .player-controls button {
-    width: 21px;
-    min-width: 21px;
-    height: 21px;
-    min-height: 21px;
+    min-width: 34px;
+    padding: 0 6px;
   }
   .player-time {
-    font-size: 8px;
+    font-size: 10px;
   }
   .player-range {
-    font-size: 7px;
+    font-size: 10px;
   }
 }

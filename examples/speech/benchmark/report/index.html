@@ -37,7 +37,7 @@
             <div class="panel-body">
               <audio id="audio" controls preload="metadata" aria-label="Take 1"></audio>
               <div id="take-metrics" class="audio-metrics"></div>
-              <p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p>
+              <div id="asr-transcript-block" class="transcript-block"><span class="transcript-label">ASR</span><p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
               <div id="failure-message" class="failure-message" hidden>Generation failed</div>
             </div>
           </article>
@@ -46,7 +46,7 @@
             <div class="panel-body">
               <audio id="other-audio" controls preload="metadata" aria-label="Take 2"></audio>
               <div id="other-take-metrics" class="audio-metrics"></div>
-              <div id="other-asr-transcript-block"><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
+              <div id="other-asr-transcript-block" class="transcript-block"><span class="transcript-label">ASR</span><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
             </div>
           </article>
           <article class="panel expected-panel">
@@ -61,11 +61,6 @@
           <fieldset id="review-fields" class="panel">
             <legend class="sr-only">Quality checks</legend>
             <div class="panel-heading"><h2>Checks</h2><span id="answer-progress" class="muted"></span></div>
-            <div class="review-tools">
-              <div class="rating-control"><span>Rating</span><div id="quality" class="rating-buttons" role="group" aria-label="Overall rating">
-                <button data-rating="1" aria-label="Rating 1" aria-pressed="false">1</button><button data-rating="2" aria-label="Rating 2" aria-pressed="false">2</button><button data-rating="3" aria-label="Rating 3" aria-pressed="false">3</button><button data-rating="4" aria-label="Rating 4" aria-pressed="false">4</button><button data-rating="5" aria-label="Rating 5" aria-pressed="false">5</button>
-              </div></div>
-            </div>
             <div id="checks" class="check-grid"></div>
             <div id="checks-pager" class="pager checks-pager" hidden><button id="checks-prev" aria-label="Previous checks">←</button><span id="checks-page"></span><button id="checks-next" aria-label="Next checks">→</button></div>
           </fieldset>
