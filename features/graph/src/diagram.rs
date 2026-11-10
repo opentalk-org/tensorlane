@@ -232,7 +232,7 @@ impl<'a> Builder<'a> {
     fn table_name(&self, t: &str) -> String {
         match self.ix.table(t) {
             Ok(spec) if spec.named => t.to_string(),
-            _ => match self.ix.producer(t).map(|n| &n.kind) {
+            _ => match self.ix.producers(t).first().map(|n| &n.kind) {
                 Some(NodeKind::Call { op, .. }) => format!("{op}(…)"),
                 Some(NodeKind::Of { type_name, .. }) => format!(".of({})", short_type(type_name)),
                 _ => t.to_string(),
@@ -292,14 +292,23 @@ impl<'a> Builder<'a> {
 
     fn tables(&mut self) {
         for t in &self.spec.tables {
-            let producer = self.ix.producer(&t.name).map(|n| &n.kind);
+            let producer = match &t.source {
+                TableSource::Node { .. } => self.ix.producers(&t.name).first().map(|n| &n.kind),
+                _ => None,
+            };
             let computed: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
             let rows = Sample::Rows {
                 table: t.name.clone(),
-                yields: false,
+                yields: !t.source.nodes().is_empty() && producer.is_none(),
                 computed: computed.clone(),
             };
             let mut marks: Vec<String> = vec![];
+            if let TableSource::Writers { writers } = &t.source
+                && writers.len() > 1
+            {
+                let names: Vec<&str> = writers.iter().map(|w| w.name.as_str()).collect();
+                marks.push(format!("writers {}", names.join(", ")));
+            }
             let (title, sample) = match (&t.source, producer) {
                 (TableSource::Editable, _) => (format!("editable table `{}`", t.name), rows),
                 (TableSource::Existing, _) => (format!("table `{}`", t.name), rows),
@@ -311,7 +320,7 @@ impl<'a> Builder<'a> {
                 ) => {
                     let live: BTreeSet<String> = inputs
                         .iter()
-                        .filter(|i| self.ix.producer(i).is_some())
+                        .filter(|i| self.ix.produced(i))
                         .cloned()
                         .collect();
                     marks.push(

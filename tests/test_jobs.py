@@ -324,8 +324,7 @@ def test_a_view_over_a_capped_root_holds_the_sample_until_a_full_run(p):
     s = p.table("s", [{"id": str(i), "x": i} for i in range(50)])
     rowwise = p.view("rowwise", "SELECT _id, x FROM s WHERE x >= 0")
     counted = p.view("counted", "SELECT 'all' AS _id, count(*) AS n FROM s")
-    both = p.table("both")
-    both.sources["s"] = s
+    both = p.table("both", s)
     for limit, n in [(10, 10), (None, 50), (20, 20), (None, 50)]:
         j = p.run(rowwise, counted, both, limit=limit).wait()
         assert j.status == "succeeded", j._error
@@ -1451,13 +1450,9 @@ def count_le(x: int, refs) -> int:
 
 
 def test_an_editable_table_a_reopened_definition_reads_is_an_editable_root(p, module):
-    """A table's source and a stored recipe's argument that another script defined are read
-    as the editable tables they are: capped by limit= and live in a continuous job, as where
-    they are defined."""
+    """A stored recipe's argument that another script defined is read as the editable table
+    it is: in full for each row, as where it is defined."""
     refs = p.table("refs", [{"id": str(i), "v": i} for i in range(3)])
-    t = p.table("t")
-    t.sources["a"] = refs
-    assert p.run(t).wait().status == "succeeded"
     m = module(COUNT_LE)
     nums = p.table("nums", [{"id": "a", "x": 10}])
     nums["c"] = fg.op(m.count_le, stream=["refs"])(nums.x, refs)
@@ -1466,19 +1461,6 @@ def test_an_editable_table_a_reopened_definition_reads_is_an_editable_root(p, mo
         p.run(nums.c, follow=True)
 
     q = fresh(p)
-    t2 = q.table("t")
-    q.table("refs").append([{"id": "3", "v": 5}])
-    assert q.run(t2, limit=1).wait().status == "succeeded"
-    assert rows(q, "SELECT count(*) AS n FROM t") == [{"n": 1}], "limit=1 takes the first row of refs only"
-    job = q.run(t2, follow=True)
-    try:
-        wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 4}], what="every row of refs")
-        q.table("refs").append([{"id": "4", "v": 6}])
-        wait_for(lambda: rows(q, "SELECT count(*) AS n FROM t") == [{"n": 5}], what="a row appended to refs")
-    finally:
-        job.cancel()
-    job.wait(30)
-    # The stored recipe reads refs in full for each row, as it does where it is defined.
     with pytest.raises(ValueError, match='op "count_le" waits for complete input'):
         q.run(q.table("nums").c, follow=True)
 

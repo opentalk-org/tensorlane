@@ -9,7 +9,7 @@ use arrow::array::{ArrayRef, ListBuilder, RecordBatch, StringBuilder, StructBuil
 use arrow::datatypes::{DataType, Field, Fields, Schema};
 use fg_catalog::{Catalog, OpRow, RecipeRow};
 use fg_core::{Error, Result};
-use fg_protocol::{GraphSpec, NodeKind, TableSource};
+use fg_protocol::{GraphSpec, NodeKind, TableSource, WriterRows};
 use fg_tables::Tables;
 
 use crate::catalog_tables::{strings, times};
@@ -34,11 +34,38 @@ pub struct Defined {
     /// The latest job defining it.
     pub job: String,
     pub defined: i64,
-    /// What the latest definition of its rows (`None`) and of each column reads, and the
-    /// job that defined it: a later definition replaces the earlier one's.
-    parts: BTreeMap<Option<String>, (BTreeSet<String>, String)>,
+    /// What the latest definition of each part reads, and the job that defined it: a later
+    /// definition replaces the earlier one's.
+    parts: BTreeMap<Part, (BTreeSet<String>, String)>,
     /// The job that set `doc`.
     doc_job: Option<String>,
+}
+
+/// A part of a table's definition.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    /// Its rows, from one node.
+    Rows,
+    /// The rows of one writer (`p.table(name, X)`), by the writer's name.
+    Writer(String),
+    Column(String),
+}
+
+impl Defined {
+    /// The names of its current writers.
+    pub fn writers(&self) -> impl Iterator<Item = &str> {
+        self.parts.keys().filter_map(|p| match p {
+            Part::Writer(w) => Some(w.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Whether it reads `table` other than through a writer named after it.
+    pub fn reads_besides_writer(&self, table: &str) -> bool {
+        self.parts
+            .iter()
+            .any(|(p, (r, _))| *p != Part::Writer(table.to_string()) && r.contains(table))
+    }
 }
 
 pub struct Definitions {
@@ -109,7 +136,15 @@ pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String
         }
         found = None;
         let mut name = table.to_string();
-        while let Some(TableSource::Node { node }) = graph.table(&name).map(|t| &t.source) {
+        while let Some(node) = graph.table(&name).and_then(|t| match &t.source {
+            TableSource::Node { node } => Some(node),
+            // A table with writers: the op of its last writer that yields.
+            TableSource::Writers { writers } => writers.iter().rev().find_map(|w| match &w.rows {
+                WriterRows::Node { node } => Some(node),
+                WriterRows::Table { .. } => None,
+            }),
+            _ => None,
+        }) {
             match graph.node(node).map(|n| &n.kind) {
                 Some(NodeKind::Of { table, .. }) => name.clone_from(table),
                 Some(NodeKind::Call { op, .. }) => {
@@ -179,7 +214,8 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                             if let Some(o) = op_of(&graph, &c.node) {
                                 writers.insert(o.name.clone());
                                 let reads = reads_of(&graph, &c.node).into_iter().collect();
-                                d.parts.insert(Some(c.name.clone()), (reads, job.clone()));
+                                d.parts
+                                    .insert(Part::Column(c.name.clone()), (reads, job.clone()));
                                 d.columns.insert(c.name.clone(), o);
                             }
                         }
@@ -187,8 +223,13 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
                     continue;
                 }
                 TableSource::Editable => ("editable", None),
-                // Job graphs hold sources resolved into views.
-                TableSource::Sources { .. } => ("view", None),
+                TableSource::Writers { writers: ws } => {
+                    let op = ws.iter().rev().find_map(|w| match &w.rows {
+                        WriterRows::Node { node } => op_of(&graph, node),
+                        WriterRows::Table { .. } => None,
+                    });
+                    ("op", op)
+                }
                 TableSource::Node { node } => match graph.node(node).map(|n| &n.kind) {
                     Some(NodeKind::View { .. }) => {
                         writers.insert(t.name.clone());
@@ -216,14 +257,42 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
             }
             d.job.clone_from(&job);
             d.defined = submitted.get(&job).copied().unwrap_or_default();
-            let rows = match &t.source {
-                TableSource::Node { node } => reads_of(&graph, node).into_iter().collect(),
-                _ => BTreeSet::new(),
-            };
-            d.parts.insert(None, (rows, job.clone()));
+            match &t.source {
+                TableSource::Writers { writers: ws } => {
+                    d.parts.remove(&Part::Rows);
+                    for w in ws {
+                        let reads = match &w.rows {
+                            // The copying writers share one node: each reads its own arm.
+                            WriterRows::Node { node } => match graph.node(node).map(|n| &n.kind) {
+                                Some(NodeKind::View { sources, .. }) if !sources.is_empty() => {
+                                    sources
+                                        .iter()
+                                        .filter(|a| a.name == w.name)
+                                        .map(|a| a.table.clone())
+                                        .collect()
+                                }
+                                _ => reads_of(&graph, node),
+                            },
+                            WriterRows::Table { table, .. } => vec![table.clone()],
+                        };
+                        let reads = reads.into_iter().filter(|r| *r != t.name).collect();
+                        d.parts
+                            .insert(Part::Writer(w.name.clone()), (reads, job.clone()));
+                    }
+                }
+                source => {
+                    d.parts.retain(|p, _| !matches!(p, Part::Writer(_)));
+                    let rows = match source {
+                        TableSource::Node { node } => reads_of(&graph, node).into_iter().collect(),
+                        _ => BTreeSet::new(),
+                    };
+                    d.parts.insert(Part::Rows, (rows, job.clone()));
+                }
+            }
             for c in &t.columns {
                 let reads = reads_of(&graph, &c.node).into_iter().collect();
-                d.parts.insert(Some(c.name.clone()), (reads, job.clone()));
+                d.parts
+                    .insert(Part::Column(c.name.clone()), (reads, job.clone()));
                 if let Some(o) = op_of(&graph, &c.node) {
                     writers.insert(o.name.clone());
                     d.columns.insert(c.name.clone(), o);
@@ -256,12 +325,28 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         );
     }
     tables.retain(|name, d| drops.get(name).is_none_or(|t| *t < d.defined));
+    let mut sources: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for name in tables.keys() {
+        let current: BTreeSet<String> = catalog
+            .sources(name)
+            .await?
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        if !current.is_empty() {
+            sources.insert(name.clone(), current);
+        }
+    }
     for (name, d) in &mut tables {
         d.columns
             .retain(|c, _| !removed.contains(&(name.as_str(), c.as_str())));
         let columns = &d.columns;
-        d.parts
-            .retain(|c, _| c.as_ref().is_none_or(|c| columns.contains_key(c)));
+        let current = sources.get(name);
+        d.parts.retain(|p, _| match p {
+            Part::Rows => true,
+            Part::Writer(w) => current.is_some_and(|c| c.contains(w)),
+            Part::Column(c) => columns.contains_key(c),
+        });
         d.reads = d.parts.values().flat_map(|(r, _)| r).cloned().collect();
         d.reads.remove(name);
     }

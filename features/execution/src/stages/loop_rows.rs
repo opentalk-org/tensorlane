@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use super::call_args;
 use super::feed::{CallFeed, Kept, Param, Select, Source};
 use super::stream::{CURSOR, StreamArg, cursor_rows, resolve_values, stream_args};
-use super::yields::{INDEX, Owner, rows_from_entries};
+use super::yields::{INDEX, Owner, Scope, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
@@ -28,6 +28,7 @@ use crate::util::{cast_to, common_type, positions, set_column, strings, take_row
 use crate::worker::{LogLine, RowError, RowsResponse, StreamRequest};
 
 pub struct LoopRowsStage {
+    scope: Option<Scope>,
     node: NodeSpec,
     op: OpSpec,
     table: String,
@@ -207,6 +208,7 @@ impl LoopRowsStage {
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("{} has no output table", node.id)))?;
         Ok(LoopRowsStage {
+            scope: Scope::of(index, &node.id),
             op: index.op(op)?.clone(),
             table: table.to_string(),
             computed: index
@@ -430,7 +432,14 @@ impl LoopRowsStage {
                 is_parent: true,
             })
             .collect();
-        let batch = rows_from_entries(&rows, &owners, &self.table, &ctx.job_id, Some(call_id))?;
+        let batch = rows_from_entries(
+            &rows,
+            &owners,
+            &self.table,
+            &ctx.job_id,
+            Some(call_id),
+            self.scope.as_ref(),
+        )?;
         let keep: Vec<usize> = (0..batch.num_columns())
             .filter(|i| batch.schema().field(*i).name() != KEY_COLUMN)
             .collect();

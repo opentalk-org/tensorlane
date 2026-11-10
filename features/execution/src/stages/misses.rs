@@ -102,6 +102,7 @@ async fn attempt(
                 node: c.node.clone(),
                 op: c.op.name.clone(),
                 input,
+                root_skip: crate::worker::root_skip(&ctx.plan.graph, &c.node),
             })
             .await?;
         report_logs(ctx, &c.op.name, &resp.worker, &resp.logs);
@@ -262,8 +263,9 @@ pub(crate) async fn check_cost(ctx: &Ctx, index: &GraphIndex<'_>, node: &NodeSpe
         .any(|n| index.column_of(n) == Some((table.as_str(), name.as_str())));
     let live = plan.live_tables.contains(table)
         || index
-            .producer(table)
-            .is_some_and(|p| plan.listed.contains(&p.id));
+            .producers(table)
+            .iter()
+            .any(|p| plan.listed.contains(&p.id));
     if args.iter().any(|a| &a.param == name) || computed || live {
         return Ok(());
     }
@@ -332,6 +334,7 @@ async fn costs(
                     node: c.node.clone(),
                     op: c.op.name.clone(),
                     input: input.clone(),
+                    root_skip: crate::worker::root_skip(&ctx.plan.graph, &c.node),
                 })
                 .await;
         }
@@ -410,6 +413,7 @@ fn batcher(
                     .call_rows(RowsRequest {
                         streams: None,
                         job_id: ctx.job_id.clone(),
+                        root_skip: crate::worker::root_skip(&ctx.plan.graph, &node),
                         node,
                         op: op.clone(),
                         input,

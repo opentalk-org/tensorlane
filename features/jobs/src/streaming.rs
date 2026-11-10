@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use fg_core::{Error, Hasher, Key, Result};
 use fg_graph::{GraphIndex, InputKind};
-use fg_protocol::{ArgValue, CallPlan, LoopPlan, NodeKind, NodeSpec, Shape};
+use fg_protocol::{ArgValue, CallPlan, LoopPlan, NodeKind, NodeSpec, Shape, TableSource};
 
 pub(crate) struct StreamingPlan {
     pub calls: BTreeMap<String, CallPlan>,
@@ -23,6 +23,8 @@ pub(crate) struct Inputs<'p> {
     /// Identities of unlisted inputs that earlier jobs' listed nodes wrote and nothing
     /// changed since, as `identities` of those jobs' plans recorded them.
     pub recorded: &'p BTreeMap<String, BTreeMap<String, Key>>,
+    /// Tables with writers that other scripts defined.
+    pub foreign: &'p BTreeSet<String>,
     /// `limit=`: what each listed node computes from a sample is another identity.
     pub limit: Option<u64>,
 }
@@ -121,6 +123,22 @@ impl Identities<'_, '_> {
         h.finish()
     }
 
+    /// Identity of the rows of a table with writers when this job runs every one of them:
+    /// their identities in rank order.
+    fn writers_key(&mut self, table: &str) -> Option<Key> {
+        let mut producers = self.index.producers(table);
+        producers.sort_by_key(|p| self.index.writer_of(&p.id).map(|(_, r)| r));
+        if producers.is_empty() || !producers.iter().all(|p| self.inputs.listed.contains(&p.id)) {
+            return None;
+        }
+        let mut h = Hasher::new("fg-writers");
+        for p in producers {
+            let id = self.node(&p.id.clone());
+            h.raw(&id.0);
+        }
+        Some(h.finish())
+    }
+
     /// Identity of a table as read by a listed node: a table computed in this job by its
     /// producer's identity and those of its listed columns; an unlisted one the same way
     /// when its rows and columns are still what a succeeded run of those nodes wrote
@@ -129,19 +147,42 @@ impl Identities<'_, '_> {
     fn table(&mut self, table: &str, columns: Option<&[String]>) -> Key {
         let mut h = Hasher::new("fg-table");
         let recorded = self.inputs.recorded.get(table);
-        let listed_producer = self
-            .index
-            .producer(table)
-            .filter(|p| self.inputs.listed.contains(&p.id));
+        let producers = self.index.producers(table);
+        let listed_producer = match producers.as_slice() {
+            [p] if self.inputs.listed.contains(&p.id) => Some(*p),
+            _ => None,
+        };
+        // A table with writers is read as its writers' rows, like one producer's, when this
+        // graph defines all of them; one that holds rows of other scripts' writers too is
+        // read by its version, with the identities of the writers this job runs.
+        let writers = matches!(
+            self.index.table(table).map(|s| &s.source),
+            Ok(TableSource::Writers { .. })
+        );
+        let foreign = self.inputs.foreign.contains(table);
+        if writers && foreign {
+            for p in producers
+                .iter()
+                .filter(|p| self.inputs.listed.contains(&p.id))
+            {
+                let id = self.node(&p.id.clone());
+                h.field(b"writer").raw(&id.0);
+            }
+        }
+        let all_listed = writers && !foreign && self.writers_key(table).is_some();
         match (listed_producer, recorded.and_then(|r| r.get(""))) {
-            (Some(p), _) => {
+            _ if all_listed => {
+                let id = self.writers_key(table).expect("every writer listed");
+                h.field(b"node").raw(&id.0);
+            }
+            (Some(p), _) if !writers => {
                 let id = self.node(&p.id.clone());
                 h.field(b"node").raw(&id.0);
             }
-            (None, Some(id)) => {
+            (_, Some(id)) if !writers || !foreign => {
                 h.field(b"node").raw(&id.0);
             }
-            (None, None) => {
+            _ => {
                 let v = self.inputs.versions.get(table).copied().unwrap_or(0);
                 let kind: &[u8] = if self.inputs.live_tables.contains(table) {
                     b"live"
@@ -249,11 +290,9 @@ impl Identities<'_, '_> {
                 outside.insert(format!("node:{d}"), k);
             }
             for t in self.index.inputs(node) {
-                let internal = self
-                    .index
-                    .producer(&t.table)
-                    .is_some_and(|p| nodes.contains(&p.id));
-                if !internal && self.index.producer(&t.table).is_none() {
+                let producers = self.index.producers(&t.table);
+                let internal = producers.iter().any(|p| nodes.contains(&p.id));
+                if !internal && producers.is_empty() {
                     let k = self.table(&t.table, Some(&[]));
                     outside.insert(format!("table:{}", t.table), k);
                 }
@@ -416,9 +455,10 @@ fn reads_live(
     };
     index.inputs(node).iter().any(|i| {
         i.table == table
-            || index.producer(&i.table).is_some_and(|p| {
-                listed.contains(&p.id) && reads_live(index, listed, &p.id, table, seen)
-            })
+            || index
+                .producers(&i.table)
+                .iter()
+                .any(|p| listed.contains(&p.id) && reads_live(index, listed, &p.id, table, seen))
     })
 }
 
@@ -477,13 +517,13 @@ pub(crate) fn check(
     let produced_live = |t: &str| {
         live_tables.contains(t)
             || (follow && fg_system::APPENDED_TABLES.contains(&t))
-            || index.producer(t).is_some_and(|p| listed.contains(&p.id))
+            || index.producers(t).iter().any(|p| listed.contains(&p.id))
     };
     let live = |name: &str| listed.contains(name) || produced_live(name);
 
     for l in &loops_nodes {
         let in_loop = |name: &str| {
-            l.contains(name) || index.producer(name).is_some_and(|p| l.contains(&p.id))
+            l.contains(name) || index.producers(name).iter().any(|p| l.contains(&p.id))
         };
         for id in l {
             let node = index.node(id)?;
@@ -523,7 +563,7 @@ pub(crate) fn check(
         let loop_of = loops_nodes.iter().find(|l| l.contains(id));
         let outside_live = |name: &str| {
             let in_same_loop = loop_of.is_some_and(|l| {
-                l.contains(name) || index.producer(name).is_some_and(|p| l.contains(&p.id))
+                l.contains(name) || index.producers(name).iter().any(|p| l.contains(&p.id))
             });
             !in_same_loop && live(name)
         };
@@ -645,9 +685,22 @@ pub(crate) fn plan(index: &GraphIndex<'_>, inputs: &Inputs<'_>) -> Result<Stream
     }
     let mut identities = Vec::new();
     for t in &index.spec.tables {
-        if let Some(p) = index.producer(&t.name).filter(|p| listed.contains(&p.id)) {
+        if let TableSource::Node { node } = &t.source
+            && listed.contains(node)
+        {
+            let p = index.node(node)?;
             let code = code_key(index, p);
             identities.push((t.name.clone(), String::new(), ids.node(&p.id), code));
+        }
+        if let TableSource::Writers { .. } = &t.source
+            && !inputs.foreign.contains(&t.name)
+            && let Some(key) = ids.writers_key(&t.name)
+        {
+            let mut code = Hasher::new("fg-writers-code");
+            for p in index.producers(&t.name) {
+                code.raw(&code_key(index, p).0);
+            }
+            identities.push((t.name.clone(), String::new(), key, code.finish()));
         }
         for c in &t.columns {
             if listed.contains(&c.node) && !c.name.starts_with('~') {

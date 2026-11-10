@@ -257,19 +257,27 @@ fn quote_external(toks: Vec<Token>) -> Vec<Token> {
     out
 }
 
-/// The SQL of a table with sources (design §3.3): one arm per source, `(name, table, rank)`,
-/// in rank order. Each arm namespaces `_id` as `name:<_id>`, names the source in `_source`,
-/// and gives its rows the positions `[rank] ++ _pos`; columns match by name.
-pub fn sources_sql<'a>(arms: impl IntoIterator<Item = (&'a str, &'a str, u64)>) -> String {
+/// The SQL of the writers of a table that copy other tables' rows (design §3.3): one arm per
+/// writer, `(name, table, column, rank)`, in rank order. Each arm namespaces `_id` as
+/// `name:<_id>`, names the writer in `_source`, gives its rows the positions
+/// `[rank] ++ _pos`, and a column writer's column becomes `value`; columns match by name.
+pub fn sources_sql<'a>(
+    arms: impl IntoIterator<Item = (&'a str, &'a str, Option<&'a str>, u64)>,
+) -> String {
+    let ident = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let arms: Vec<String> = arms
         .into_iter()
-        .map(|(name, table, rank)| {
+        .map(|(name, table, column, rank)| {
             let lit = name.replace('\'', "''");
+            let (value, exclude) = match column {
+                Some(c) => (format!("{} AS value, ", ident(c)), format!("_id, {}", ident(c))),
+                None => (String::new(), "_id".to_string()),
+            };
             format!(
-                "SELECT '{lit}:' || _id AS _id, '{lit}' AS _source, \
-                 array_prepend(CAST({rank} AS BIGINT), _pos) AS __fg_pos, * EXCLUDE (_id) \
-                 FROM \"{}\"",
-                table.replace('"', "\"\"")
+                "SELECT '{lit}:' || _id AS _id, _id AS _parent, '{lit}' AS _source, \
+                 array_prepend(CAST({rank} AS BIGINT), _pos) AS __fg_pos, {value}* EXCLUDE ({exclude}) \
+                 FROM {}",
+                ident(table)
             )
         })
         .collect();

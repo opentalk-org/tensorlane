@@ -553,15 +553,6 @@ impl Client {
         Ok(())
     }
 
-    fn sources(&self, py: Python<'_>, table: String) -> PyResult<Vec<(String, String)>> {
-        de(self.call(py, "sources", json!({"table": table}))?)
-    }
-
-    fn delete_source(&self, py: Python<'_>, table: String, name: String) -> PyResult<()> {
-        self.call(py, "delete_source", json!({"table": table, "name": name}))?;
-        Ok(())
-    }
-
     fn table_uri(&self, py: Python<'_>, table: String) -> PyResult<String> {
         de(self.call(py, "table_uri", json!({"table": table}))?)
     }

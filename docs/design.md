@@ -251,14 +251,14 @@ depends on timing, batching or placement:
 | Output of a 1→N op | Its parent's position, then index |
 | SQL with `ORDER BY` | That order |
 | Row-local SQL without `ORDER BY` | Inherits input positions; `UNION ALL` interleaves its inputs in commit order |
-| A table with sources | The order sources were first added, then each source's own order |
+| A table with writers | The order writers were first added, then each writer's own order |
 | Set-based SQL without `ORDER BY` | Unspecified; add `ORDER BY` when order matters |
 
 - Readers of a stream get rows in this order. Reading the same version again gives the same
   order, so order-dependent functions (first-come quotas, collators) are deterministic for
   that version.
-- `UNION ALL` of independent sources is the one place where timing picks the order, and a
-  table's sources that a job produces reach its readers in that job the same way. Add
+- `UNION ALL` of independent inputs is the one place where timing picks the order, and a
+  table's writers that a job runs reach its readers in that job the same way. Add
   `ORDER BY` if, say, which duplicate dedup keeps must not depend on it.
 - A row that fails all its attempts is one row of `fg.errors`, with its last error and its
   number of `attempts`. Its output cells are NULL,
@@ -301,35 +301,43 @@ depends on timing, batching or placement:
 - Computed tables are never edited directly. Keep corrections in an editable table and
   join them in SQL.
 
-**Sources.** A table named by `p.table(name)` with no rows takes its rows from sources:
-`samples.sources["spotify"] = download(queries.query)` (a table, a view or an op's output).
-- Each source is its own definition, keyed by (table, name). Assigning a name again
-  replaces only that source; two scripts adding different sources never conflict. A source
-  defined by another script is read as committed, like a reopened table.
-- A row of source `s` has `_id` `"s:<its _id>"` and `_source` `s`. `_source` exists only on
-  tables with sources and, like every system column, is not in `*`.
-- `_pos` is `[rank] ++` the source row's `_pos`. A source gets the next rank when first
-  added, so a new source never moves existing rows; one added again after `del` gets a new
-  rank.
-- Columns match by name; a column a source lacks is NULL. Types that do not unify fail
-  before any op runs, naming both sources: from declared row types at definition, else
-  from the sources as committed when the job is planned, else at the commit.
-- `t["mos"] = mos(t.audio)` computes for the rows of every source, present and future.
-  A source's own column of that name is left out: the table's recipe defines it.
-  `p.run(t)` runs every source that has something to run and every column.
-- The coordinator composes the sources from the catalog when it plans a job. Each source is
-  maintained from its own input's version diff: a job never rewrites the rows of sources it
-  did not change. The rows are copied into the table (`blobs.lance` hashes are shared, so
-  files are not), as a stored `UNION ALL` view's are: computed columns then sit beside them
-  and readers see one ordered Lance dataset (section 8).
-- In a job that produces a source, its rows stream on as they commit, like a `UNION ALL` of
-  live inputs: readers get them in arrival order, and the table's order holds once
-  committed. A streaming call that read them in arrival order starts over in the next run
-  instead of continuing (3.5): its read positions name rows of that order only.
-- `del t.sources["s"]` deletes the source and its rows at once. An unknown name is an
-  error, and so is a source that a queued or running job writes (the error names the job).
-- A table with sources can be a source of another table: `_id` nests (`"outer:inner:id"`).
-  Editable tables with rows do not take sources; make their rows a source of their own.
+**Writers.** `p.table(name, X)` adds `X` as a writer of the table `name`: an op's output,
+a table or view, or a column. Calling it again adds another writer; the table holds the
+rows of all of them.
+- A writer is named by the table it reads: an op's output by the table of its first
+  table or column argument (an op reading no table by the op's name), a table or view by
+  its own name, a column by its table's name. A writer of the same name replaces the
+  earlier one, so defining a writer again (another op over `lj`) replaces only `lj`'s rows.
+  Two scripts adding writers of other names never conflict: rows of a writer this script
+  does not define stay as committed.
+- A row of writer `w` has `_id` `"w:<its id>"` and `_source` `w`, with one writer too, so
+  adding a writer never changes ids. `_source` exists only on tables with writers and, like
+  every system column, is not in `*`. `WHERE _source = 'lj'` selects one writer's rows.
+- A column writer `p.table("clips", synth(v.text))` writes the rows of `v` with the op's
+  result as `value`. Over a `store=False` view, only `clips` and the op's cache are stored.
+- A row a writer copies (from a table, view or column) has `_parent` = the `_id` of the
+  row it copies, as a 1→N child has its parent's; so `c._parent = v._id` joins it back.
+- `_pos` is `[rank] ++` the writer row's `_pos`. A writer gets the next rank when first
+  added, so a new writer never moves existing rows; one added again after `p.drop` gets a
+  new rank.
+- Columns match by name; a column a writer lacks is NULL. Types that do not unify fail
+  before any op runs, naming both writers: from declared row types at definition, else
+  from the tables' stored types.
+- `t["mos"] = mos(t.audio)` computes for the rows of every writer, present and future. A
+  writer's own column of that name is left out: the table's recipe defines it.
+  `p.run(t)` runs every writer this script defines and every column.
+- One copy per row: an op writer commits its rows into the table itself. A writer that is
+  a table, a view or a column copies that table's rows (`blobs.lance` hashes are shared,
+  so files are not), maintained from its input's version diff like a stored view's.
+- In a job, the table's readers get the rows of the writers it does not run as committed,
+  then those of the writers it runs as they commit: in rank order when a reader reads in
+  order, else in arrival order. A streaming call that read them in arrival order starts
+  over in the next run instead of continuing (3.5).
+- `p.drop("lj")` drops `lj` and the rows of writer `lj` from every table it writes into.
+  A queued or running job writing them refuses it, naming the job.
+- A table with writers can be a writer of another table: `_id` nests (`"outer:inner:id"`).
+  An editable table with rows takes no writers; give its rows a table of their own and add
+  that.
 
 **Yield tables.** `t.of(T)` rows are the yields whose type is exactly `T` (not its
 subclasses), with `T`'s fields as columns (`dict` yields: their keys). The raw call table
@@ -1407,15 +1415,15 @@ frozen and versioned like the API:
 - Each table is the Lance dataset `store/tables/<table>.lance`; computed columns are data
   files in the same fragments.
 - Lance scans a dataset's fragments in id order, which is not table order once a
-  compaction rewrote some, a source grew after a later one, an upsert replaced rows or a
+  compaction rewrote some, a writer grew after a later one, an upsert replaced rows or a
   `by=` output committed (their fragments overlap in `_pos`). `ORDER BY _pos` gives table
   order to every reader.
 - Each commit is a Lance version; job and call ids are Lance tags, so
   `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
 - System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<int64>` (not
   null; one element for rows of a source op or an editable table, the parent's `_pos` plus
-  the yield index for 1→N children, the source's rank plus the source row's `_pos` in a
-  table with sources, so `ORDER BY _pos` is table order), `_job`, `_parent`, `_call` and
+  the yield index for 1→N children, the writer's rank plus the writer row's `_pos` in a
+  table with writers, so `ORDER BY _pos` is table order), `_job`, `_parent`, `_call` and
   `_source` `utf8`, `_cursor`
   `list<struct<param: utf8, table: utf8, version: int64, pass: int64, offset: int64>>`:
   the call's read positions, each in its stream parameter's table. A position in an

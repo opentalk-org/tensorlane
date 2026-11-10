@@ -135,7 +135,7 @@ fn roots_of<'a>(
         }
     }
     for t in &plan.graph.tables {
-        let writes = matches!(&t.source, fg_protocol::TableSource::Node { node } if calls.contains(node.as_str()))
+        let writes = t.source.nodes().iter().any(|n| calls.contains(n))
             || t.columns.iter().any(|c| calls.contains(c.node.as_str()));
         if writes {
             touched.insert(t.name.clone());
@@ -504,7 +504,7 @@ fn split_part(plan: &JobPlan, first: bool) -> Option<Split> {
     let tails = |t: &str| {
         first
             && plan.new_tables.contains(t)
-            && index.producer(t).is_some_and(|p| {
+            && matches!(index.producers(t).as_slice(), [p] if {
                 matches!(
                     p.kind,
                     NodeKind::Call {
@@ -523,8 +523,9 @@ fn split_part(plan: &JobPlan, first: bool) -> Option<Split> {
             } => {
                 let t = table_of(id)?;
                 if index
-                    .producer(&t)
-                    .is_some_and(|p| plan.listed.contains(&p.id))
+                    .producers(&t)
+                    .iter()
+                    .any(|p| plan.listed.contains(&p.id))
                 {
                     if !tails(&t) {
                         return None;
@@ -3166,12 +3167,6 @@ impl Server {
                     .await?;
                 Value::Null
             }
-            "sources" => json!(host.sources(arg_str(&args, "table")?).await?),
-            "delete_source" => {
-                host.delete_source(arg_str(&args, "table")?, arg_str(&args, "name")?)
-                    .await?;
-                Value::Null
-            }
             "table_uri" => json!(host.table_uri(arg_str(&args, "table")?)),
             "store_uri" => json!(host.store.uri()),
             "gc" => {
@@ -3292,7 +3287,7 @@ impl Server {
         host: &Arc<ProjectHost>,
         mut req: RunRequest,
     ) -> Result<String> {
-        crate::sources::resolve(&host.catalog, &mut req.graph).await?;
+        crate::writers::resolve(&host.catalog, &mut req.graph).await?;
         // Workers must fit the cluster before anything is recorded.
         let probe = JobPlan {
             job_id: String::new(),

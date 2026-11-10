@@ -1242,7 +1242,7 @@ def test_a_poller_yields_new_files_and_resumes_after_a_node_kill(tmp_path, monke
         c.node("h2")
         wait_for(lambda: rows(p, "SELECT count(*) AS n FROM files")[0]["n"] == 5, what="files after the kill")
         assert [r["_id"] for r in rows(p, "SELECT _id FROM files ORDER BY _pos")] == [
-            f"f{i}" for i in range(5)
+            f"poll:f{i}" for i in range(5)
         ]
         starts = [e["start"] for e in counter()]
         assert starts[0] == [] and starts[-1] == ["f0", "f1", "f2"], "resumed with the names it had seen"
@@ -1881,7 +1881,8 @@ def test_outputs_without_disk_cache_leave_the_node_once_uploaded(tmp_path, monke
         t = p.table("clips", [{"id": str(i), "x": i} for i in range(10)])
         once, kept = fg.op(m.dump, name="once"), fg.op(m.dump, name="kept")
         t["a"] = once(t.x, tag=1)
-        k = p.table("kept", kept(t.x, tag=2), disk_cache=True)
+        src = p.table("src", [{"id": str(i), "x": i} for i in range(10)])
+        k = p.table("kept", kept(src.x, tag=2), disk_cache=True)
         p.worker("w", ops=[once, kept])
         job = p.run(t.a, k).wait(120)
         assert job.status == "succeeded", job._error

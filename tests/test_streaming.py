@@ -68,7 +68,7 @@ def test_n_to_m_gives_a_table(p):
     assert [len(r["value"]) for r in got] == [32, 32, 6]
     call = got[0]["_call"]
     assert call.startswith("call-")
-    assert [r["_id"] for r in got] == [f"{call}:0", f"{call}:1", f"{call}:2"]
+    assert [r["_id"] for r in got] == [f"t:{call}:0", f"t:{call}:1", f"t:{call}:2"]
     assert len(rows(p, "SELECT id FROM fg.calls WHERE op = 'collate'")) == 1
 
 
@@ -571,16 +571,15 @@ def ids_read(rows: Iterator[dict], seen: Seen = None) -> Iterator:
     yield {"id": "all", "ids": ",".join(ids)}
 
 
-def test_a_stream_over_sources_produced_in_its_job_continues_over_every_row_once(p):
-    # The first run reads the two sources' rows as they arrive, interleaved; the next one
+def test_a_stream_over_writers_produced_in_its_job_continues_over_every_row_once(p):
+    # The first run reads the two writers' rows as they arrive, interleaved; the next one
     # cannot continue at an offset into that order, so it reads the table again.
     a = p.table("a_in", [{"id": str(i), "x": i} for i in range(40)])
     b = p.table("b_in", [{"id": str(i), "x": i} for i in range(40)])
     mark_a = fg.op(mark, name="mark_a", resume="read")(a, tag="a")
     mark_b = fg.op(mark, name="mark_b", resume="read")(b, tag="b")
-    s = p.table("samples")
-    s.sources["a"] = p.table("a_rows", mark_a.of(dict))
-    s.sources["b"] = p.table("b_rows", mark_b.of(dict))
+    p.table("samples", p.table("a_rows", mark_a.of(dict)))
+    s = p.table("samples", p.table("b_rows", mark_b.of(dict)))
     run = fg.op(ids_read, name="ids_read", resume="seen")(s)
     out = p.table("out", run.of(dict))
     for n in (40, 45):
@@ -588,7 +587,7 @@ def test_a_stream_over_sources_produced_in_its_job_continues_over_every_row_once
             b.append([{"id": str(i), "x": i} for i in range(40, n)])
         job = p.run(mark_a, mark_b, s, run, out).wait()
         assert job.status == "succeeded", job._error
-        ids = rows(p, "SELECT ids FROM out WHERE _id = 'all'")[0]["ids"].split(",")
+        ids = rows(p, "SELECT ids FROM out WHERE _id = 'samples:all'")[0]["ids"].split(",")
         assert sorted(ids) == sorted([f"a{i}" for i in range(40)] + [f"b{i}" for i in range(n)])
 
 
@@ -710,12 +709,11 @@ def test_a_stored_view_over_a_by_output_reads_in_table_order(tmp_path, monkeypat
     assert xs_of(p, "out_v") == want
 
 
-def test_rows_a_source_replaced_read_in_table_order(p):
+def test_rows_a_writer_replaced_read_in_table_order(p):
     a = p.table("a_rows", [{"id": f"a{i}", "x": i} for i in range(40)])
     b = p.table("b_rows", [{"id": f"b{i}", "x": 100 + i} for i in range(40)])
-    s = p.table("samples")
-    s.sources["a"] = a
-    s.sources["b"] = b
+    p.table("samples", a)
+    s = p.table("samples", b)
     assert p.run(s).wait().status == "succeeded"
     # The changed row is written again at its `_pos`, in a fragment of its own.
     a.update("a5", x=5000)
@@ -1103,7 +1101,7 @@ def test_a_delete_rewinds_only_its_bucket_and_the_others_read_nothing_again(p, m
     job = p.run(run, totals).wait(120)
     assert job.status == "succeeded", job._error
     got = sorted((r["_id"], r["n"]) for r in rows(p, "SELECT _id, n FROM totals"))
-    assert got == [("k0", 99), ("k1", 100), ("k2", 100), ("k3", 100)]
+    assert got == [("events:k0", 99), ("events:k1", 100), ("events:k2", 100), ("events:k3", 100)]
     reads = [json.loads(line) for line in log.read_text().splitlines()]
     assert reads == [{"key": "k0", "read": 99}], "the other buckets keep their output and read nothing"
 
@@ -1635,10 +1633,10 @@ def test_a_follow_job_rewinds_when_a_row_it_read_is_edited(p, tmp_path):
     job = p.run(t, run, unique, by_x, follow=True)
     try:
         wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
-        assert rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 24}]
+        assert rows(p, "SELECT x FROM unique WHERE _id = 'events:k12'") == [{"x": 24}]
         log.unlink()
         t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
-        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'events:k12'") == [{"x": 25}])
         assert reads(log)[0] == 20, "rows from the last state before row 24 are read again"
         # The view derives its `_id` from the replaced yields: their rows go too.
         wait_for(lambda: rows(p, "SELECT _id FROM by_x WHERE x IN (24, 25) ORDER BY _id") == [{"_id": "x25"}])
@@ -1696,7 +1694,7 @@ def test_a_rewind_leaves_other_calls_in_the_worker_process_running(p, tmp_path):
     try:
         wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 20 and len(reads(tally_log)) == 5)
         t.delete("r024")
-        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'events:k12'") == [{"x": 25}])
         other.append([{"id": "o05", "x": 5}])
         wait_for(lambda: len(rows(p, "SELECT x FROM counted")) == 6)
         assert reads(tally_log) == [0, 1, 2, 3, 4, 5], "tally was not restarted"
@@ -1730,7 +1728,7 @@ def test_a_rewind_does_not_wait_for_a_generator_computing_after_its_input_ends(p
     try:
         wait_for(lambda: len(rows(p, "SELECT _id FROM unique")) == 20)
         t.delete("r024")
-        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'events:k12'") == [{"x": 25}])
         assert not gate.exists()
         assert job.status == "running", job._error
     finally:
@@ -1866,7 +1864,7 @@ def test_a_follow_job_rewinds_only_the_bucket_whose_row_was_edited(p, tmp_path):
         wait_for(lambda: len(reads(log)) == 40 and len(rows(p, "SELECT _id FROM unique")) == 20)
         log.unlink()
         t.delete("r024")  # k12 was admitted with row 24; row 25 has the same key
-        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'k12'") == [{"x": 25}])
+        wait_for(lambda: rows(p, "SELECT x FROM unique WHERE _id = 'events:k12'") == [{"x": 25}])
         again = reads(log)
         assert 25 in again and len(again) < 39, "only the edited row's bucket reads again"
         t.append([{"id": "r040", "x": 40, "key": "k20"}])

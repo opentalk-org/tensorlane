@@ -10,7 +10,7 @@ use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat_batches;
 use arrow::datatypes::Int64Type;
 use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
-use fg_core::{Error, Key, Result, StoredKey, new_call_id};
+use fg_core::{Error, Key, Result, SOURCE_COLUMN, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
 use fg_sql::{Params, Snapshot};
@@ -22,7 +22,7 @@ use futures::{StreamExt, TryStreamExt};
 use std::time::Instant;
 
 use super::Waited;
-use super::yields::{INDEX, Owner, ROW, rows_from_entries};
+use super::yields::{INDEX, Owner, ROW, Scope, rows_from_entries};
 use super::{
     ResolvedValue, call_args, fg_catalog_now, report_errors, report_logs, resolve_value_args,
     with_retries,
@@ -61,6 +61,7 @@ pub struct ExpandStage {
     had_rows: bool,
     /// The project's partition count: a parent's call is in its row's partition.
     partitions: u32,
+    scope: Option<Scope>,
     /// Parents whose children came from the cache.
     hits: super::Hits,
     /// `fg.calls.args`, set when the stage starts.
@@ -96,6 +97,7 @@ impl ExpandStage {
             values: Vec::new(),
             had_rows: false,
             partitions: 1,
+            scope: Scope::of(index, &node.id),
             hits: Default::default(),
             call_args: Arc::default(),
         })
@@ -129,7 +131,7 @@ impl ExpandStage {
             ctx.sink(&self.table).flush().await?;
         }
         let mut in_place = match self.had_rows && !ctx.refresh(&self.op.name) {
-            true => InPlace::open(&ctx, &self.table, out.is_some()).await?,
+            true => InPlace::open(&ctx, &self.table, self.scope.as_ref(), out.is_some()).await?,
             false => None,
         };
         loop {
@@ -193,7 +195,10 @@ impl ExpandStage {
         if list.is_empty() {
             return Ok(Vec::new());
         }
-        let filter = format!("_parent IN ({})", list.join(","));
+        let filter = Scope::filter(
+            self.scope.as_ref(),
+            &format!("_parent IN ({})", list.join(",")),
+        );
         let gone = ctx
             .tables
             .scan(&ds, None, Some(&filter), ctx.config.batch_rows)
@@ -224,7 +229,7 @@ impl ExpandStage {
         if let Some(v) = ctx.plan.fixed.get(&self.parent) {
             if *v == 0 {
                 ctx.sink(&self.table)
-                    .write(Write::Delete("true".into()))
+                    .write(Write::Delete(Scope::filter(self.scope.as_ref(), "true")))
                     .await?;
                 return Ok(());
             }
@@ -234,8 +239,15 @@ impl ExpandStage {
             return Ok(());
         }
         let sql = format!(
-            "SELECT _id FROM \"{}\" WHERE _parent IS NULL OR _parent NOT IN (SELECT _id FROM \"{}\")",
-            self.table, self.parent
+            "SELECT _id FROM \"{}\" WHERE {}",
+            self.table,
+            Scope::filter(
+                self.scope.as_ref(),
+                &format!(
+                    "_parent IS NULL OR _parent NOT IN (SELECT _id FROM \"{}\")",
+                    self.parent
+                )
+            )
         );
         let orphans = ctx
             .sql
@@ -269,9 +281,16 @@ impl ExpandStage {
         let pos = positions(&batch);
 
         // Probe 1: the parent's children in the output table, in place under its key.
-        let found = match in_place {
-            Some(s) => s.blocks(&pos, &pids, &keys).await?,
-            None => Found {
+        let found = match (in_place, &self.scope) {
+            (Some(s), None) => s.blocks(&pos, &pids, &keys).await?,
+            (Some(s), Some(w)) => {
+                let at: Vec<Vec<u64>> = pos
+                    .iter()
+                    .map(|p| std::iter::once(w.rank).chain(p.iter().copied()).collect())
+                    .collect();
+                s.blocks(&at, &pids, &keys).await?
+            }
+            (None, _) => Found {
                 runs: Vec::new(),
                 rows: vec![None; n],
             },
@@ -348,6 +367,7 @@ impl ExpandStage {
                         node: self.node.clone(),
                         op: self.op.name.clone(),
                         input,
+                        root_skip: crate::worker::root_skip(&ctx.plan.graph, &self.node),
                     })
                 },
             )
@@ -482,6 +502,7 @@ impl ExpandStage {
                 &self.table,
                 &ctx.job_id,
                 None,
+                self.scope.as_ref(),
             )?)
         };
 
@@ -572,7 +593,10 @@ impl ExpandStage {
                 .collect();
             for chunk in gone.chunks(1000) {
                 ctx.sink(&self.table)
-                    .write(Write::Delete(format!("_parent IN ({})", chunk.join(","))))
+                    .write(Write::Delete(Scope::filter(
+                        self.scope.as_ref(),
+                        &format!("_parent IN ({})", chunk.join(",")),
+                    )))
                     .await?;
             }
         }
@@ -738,19 +762,26 @@ struct Found {
 }
 
 impl InPlace {
-    async fn open(ctx: &Ctx, table: &str, rows: bool) -> Result<Option<InPlace>> {
+    async fn open(
+        ctx: &Ctx,
+        table: &str,
+        scope: Option<&Scope>,
+        rows: bool,
+    ) -> Result<Option<InPlace>> {
         let Some(ds) = ctx.tables.latest(table).await? else {
             return Ok(None);
         };
-        if ds.schema().field(KEY_COLUMN).is_none() || ds.schema().field("_parent").is_none() {
+        let has = |c: &str| ds.schema().field(c).is_some();
+        if !has(KEY_COLUMN) || !has("_parent") || (scope.is_some() && !has(SOURCE_COLUMN)) {
             return Ok(None);
         }
+        let only = scope.map(Scope::only);
         let columns = ["_pos", "_parent", KEY_COLUMN].map(String::from);
         let columns = (!rows).then_some(&columns[..]);
         let batch_rows = ctx.config.batch_rows;
         let scan = ctx
             .tables
-            .scan_stream(&ds, columns, None, batch_rows)
+            .scan_stream(&ds, columns, only.as_deref(), batch_rows)
             .await?;
         Ok(Some(InPlace::new(scan, rows, batch_rows)))
     }

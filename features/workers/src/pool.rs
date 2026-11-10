@@ -616,8 +616,9 @@ impl Inner {
     }
 
     /// Send a batch: whole, or for a fused worker with several processes, split so each
-    /// row goes to the process its root `_id` hashes to (the part before the first `:`,
-    /// which children without a `key` inherit), so every step of a row runs there.
+    /// row goes to the process its root `_id` hashes to (the part before the first `:` after
+    /// its writers' names, which children without a `key` inherit), so every step of a row
+    /// runs there.
     async fn dispatch(&self, req: RowsRequest, mode: BatchMode) -> Result<Vec<Part>> {
         let n = req.input.num_rows() as u32;
         let target = if req.streams.is_some() {
@@ -643,7 +644,7 @@ impl Inner {
         let mut groups: Vec<Vec<u32>> = vec![vec![]; slots as usize];
         for i in 0..n {
             let id = ids.value(i as usize);
-            let root = id.split(':').next().unwrap_or(id);
+            let root = id.split(':').nth(req.root_skip).unwrap_or(id);
             let h = u64::from_le_bytes(
                 blake3::hash(root.as_bytes()).as_bytes()[..8]
                     .try_into()

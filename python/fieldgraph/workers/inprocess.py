@@ -1053,7 +1053,7 @@ class _Stream:
         ref = next((v for name, v in node.args if name == param), None)
         self.column = _own(ref, "_fg_column", type(ref).__name__ == "Column")
         # A generator's own output table: its rows are the yielded values.
-        producer = getattr(ref, "_node", None)
+        producer = bundle.producer_of(ref)
         self.yields = _own(
             ref,
             "_fg_yields",

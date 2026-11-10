@@ -20,6 +20,9 @@ signature.
 6. Let failures raise. Never catch an exception in an op to return it as a value (an
    error row, a score of -1, `None`): a returned value is a result and is cached. A
    raised error is retried, kept out of the cache and computed again by the next run.
+7. Name a table, column or view only when something reads it by that name. A name stores
+   and caches; a filter or step nothing else reads stays unnamed or `store=False`. Rows of
+   several ops or tables go into one table with `p.table("<table>", X)` per writer.
 
 ## Loop
 

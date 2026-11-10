@@ -141,6 +141,7 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop) -> None:
         if o["id"] != "o020":
             expected.setdefault(o["customer"], o["id"])
     got = {r["_id"]: r["order"] for r in p.sql('SELECT _id, "order" FROM first_orders').to_pylist()}
+    expected = {f"order_log:{c}": o for c, o in expected.items()}
     check(
         "rewind: an edit re-reads from the last state before it",
         reread[0] == "o021" and got == expected,

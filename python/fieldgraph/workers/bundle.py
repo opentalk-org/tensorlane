@@ -189,7 +189,7 @@ class _Ref:
 
         self._fg_rows = isinstance(ref, Table | Column)
         self._fg_column = isinstance(ref, Column)
-        producer = _attr(ref, "_node")
+        producer = producer_of(ref)
         self._fg_yields = (
             getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
         )
@@ -203,10 +203,18 @@ def yield_type(ref: Any) -> Any:
     rows as `T`."""
     from fieldgraph.graph.ops import _yielded_type
 
-    op = getattr(_attr(ref, "_node"), "op", None)
+    op = getattr(producer_of(ref), "op", None)
     if not getattr(op, "_is_generator", False):
         return None
     return _yielded_type(op._hints.get("return"))
+
+
+def producer_of(ref: Any) -> Any:
+    """The node yielding a table's rows: its own, or the call of its one writer."""
+    writers = _attr(ref, "_writers")
+    if writers is not None:
+        return next(iter(writers.values())).call() if len(writers) == 1 else None
+    return _attr(ref, "_node")
 
 
 def _attr(ref: Any, name: str) -> Any:

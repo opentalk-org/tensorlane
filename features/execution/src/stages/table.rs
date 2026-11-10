@@ -78,6 +78,20 @@ struct LazyCells {
 
 type Lazy = HashMap<String, LazyCells>;
 
+/// Where a table stage's rows come from.
+pub enum Input {
+    /// The version read at job start (or the leases' commits, or a system table).
+    Stored,
+    /// The one listed node producing them.
+    Producer(Receiver),
+    /// The listed writers named `writers`, each through its edge in rank order, after the
+    /// committed rows of the table's other writers.
+    Writers {
+        writers: Vec<String>,
+        inputs: Vec<Receiver>,
+    },
+}
+
 /// A reader of a table stage's rows and what of them it reads. A row whose cell failed
 /// reaches only the readers that do not read that cell.
 pub struct Reader {
@@ -509,36 +523,46 @@ impl TableStage {
         )
     }
 
-    pub async fn run(
-        mut self,
-        ctx: Arc<Ctx>,
-        input: Option<Receiver>,
-        outs: Vec<Reader>,
-    ) -> Result<()> {
+    pub async fn run(mut self, ctx: Arc<Ctx>, input: Input, outs: Vec<Reader>) -> Result<()> {
         self.resolve_init_values(&ctx).await?;
         self.plan_lazy(&ctx, &outs);
         let this = Arc::new(self);
+        let batch_rows = ctx.config.batch_rows;
+        let received = move |rx: Receiver| {
+            futures::stream::try_unfold(rx, move |mut rx| async move {
+                Ok(rx.recv_batch(batch_rows).await?.map(|m| (m, rx)))
+            })
+            .boxed()
+        };
         match input {
-            Some(rx) => {
-                let batch_rows = ctx.config.batch_rows;
-                let msgs = futures::stream::try_unfold(rx, move |mut rx| async move {
-                    Ok(rx.recv_batch(batch_rows).await?.map(|m| (m, rx)))
-                })
-                .boxed();
-                this.drive(&ctx, msgs, &outs).await?;
+            Input::Producer(rx) => this.drive(&ctx, received(rx), &outs).await?,
+            Input::Writers { writers, inputs } => {
+                // Rows of the writers this job does not run, as committed, then the rows
+                // of those it runs: in rank order when a reader reads in order.
+                let others = this.clone().other_writers(ctx.clone(), writers).await?;
+                let ordered = outs.iter().any(|r| r.out.is_ordered());
+                let mine = inputs.into_iter().map(received);
+                let mine = match ordered {
+                    true => futures::stream::iter(mine).flatten().boxed(),
+                    false => futures::stream::select_all(mine).boxed(),
+                };
+                this.drive(&ctx, others.chain(mine).boxed(), &outs).await?;
             }
-            None if this.table.starts_with("fg.") => this.follow_system(&ctx, &outs).await?,
-            None if ctx.plan.partition.is_some()
-                && ctx
-                    .plan
-                    .split
-                    .as_ref()
-                    .is_some_and(|s| s.tailed.contains(&this.table)) =>
+            Input::Stored if this.table.starts_with("fg.") => {
+                this.follow_system(&ctx, &outs).await?
+            }
+            Input::Stored
+                if ctx.plan.partition.is_some()
+                    && ctx
+                        .plan
+                        .split
+                        .as_ref()
+                        .is_some_and(|s| s.tailed.contains(&this.table)) =>
             {
                 let msgs = this.clone().tail(ctx.clone());
                 this.drive(&ctx, msgs, &outs).await?;
             }
-            None => {
+            Input::Stored => {
                 let version = ctx.plan.fixed.get(&this.table).copied();
                 let ds = match version {
                     Some(0) => None,
@@ -595,6 +619,39 @@ impl TableStage {
                 .record(&ctx, &c.op.name, c.op_key, Some(c.call_args.clone()));
         }
         Ok(())
+    }
+
+    /// The committed rows of a table with writers that writers other than `writers` wrote.
+    async fn other_writers(
+        self: Arc<Self>,
+        ctx: Arc<Ctx>,
+        writers: Vec<String>,
+    ) -> Result<futures::stream::BoxStream<'static, Result<Msg>>> {
+        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+            return Ok(futures::stream::empty().boxed());
+        };
+        let scan = ctx
+            .tables
+            .scan_addressed(&ds, None, ctx.config.batch_rows)
+            .await?;
+        Ok(scan
+            .map_err(Error::storage)
+            .try_filter_map(move |b| {
+                let (this, ctx, writers) = (self.clone(), ctx.clone(), writers.clone());
+                async move {
+                    let keep: BooleanArray = strings(&b, fg_core::SOURCE_COLUMN)
+                        .iter()
+                        .map(|w| Some(w.as_ref().is_none_or(|w| !writers.contains(w))))
+                        .collect();
+                    let b =
+                        arrow::compute::filter_record_batch(&b, &keep).map_err(Error::storage)?;
+                    if b.num_rows() == 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some(Msg::rows(this.mask_stale(&ctx, b)?, false)))
+                }
+            })
+            .boxed())
     }
 
     /// Run chunks of batches, as many as hold `inflight_batches` batches of rows and as

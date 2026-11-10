@@ -78,7 +78,9 @@ def test_duplicate_ids_are_errors(p):
     job = p.run(s).wait()
     assert job.status == "failed"
     [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
-    assert (err["op"], err["error_type"]) == ("same_twice", "DuplicateId") and '"same"' in err["message"]
+    assert (err["op"], err["error_type"]) == ("same_twice", "DuplicateId") and '"same_twice:same"' in err[
+        "message"
+    ]
 
 
 def numbered(text: str) -> Iterator[dict]:
@@ -92,7 +94,7 @@ def test_a_duplicate_id_across_parents_fails_the_job_with_a_reason(p):
     assert job.status == "failed"
     [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
     assert (err["op"], err["error_type"]) == ("numbered", "DuplicateId")
-    assert 'duplicate _id "0" in words' in err["message"]
+    assert 'duplicate _id "docs:0" in words' in err["message"]
 
 
 def test_a_new_parent_yielding_an_existing_id_fails_the_job(p):
@@ -107,7 +109,7 @@ def test_a_new_parent_yielding_an_existing_id_fails_the_job(p):
     assert job.status == "failed"
     [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
     assert (err["op"], err["error_type"]) == ("numbered", "DuplicateId")
-    assert 'duplicate _id "0" in words' in err["message"]
+    assert 'duplicate _id "docs:0" in words' in err["message"]
     assert [r["word"] for r in rows(p, "SELECT word FROM words ORDER BY _pos")] == ["ala", "ma", "kota"]
 
 
@@ -120,7 +122,7 @@ def test_a_deleted_parents_ids_are_free_for_a_new_parent(p, listed):
     docs.append([{"id": "b", "text": "kot"}])
     job = (p.run(docs, words) if listed else p.run(words)).wait()
     assert job.status == "succeeded", job._error
-    assert [(r["_id"], r["_parent"]) for r in rows(p, "SELECT _id, _parent FROM words")] == [("0", "b")]
+    assert [(r["_id"], r["_parent"]) for r in rows(p, "SELECT _id, _parent FROM words")] == [("docs:0", "b")]
 
 
 def last_is_zero(n: int) -> Iterator[dict]:
@@ -133,7 +135,7 @@ def test_a_duplicate_id_across_commits_of_one_job_fails_it_with_a_reason(p):
     assert job.status == "failed"
     [err] = rows(p, "SELECT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
     assert (err["op"], err["error_type"]) == ("last_is_zero", "DuplicateId")
-    assert 'duplicate _id "0" in out' in err["message"]
+    assert 'duplicate _id "ns:0" in out' in err["message"]
 
 
 def test_star_is_id_plus_user_columns(p):
@@ -156,9 +158,9 @@ def test_one_to_many_ids_parents_and_order(p):
     assert j.status == "succeeded", j._error
     got = rows(p, "SELECT _id, _parent, _pos, text FROM by_index ORDER BY _pos")
     assert got == [
-        {"_id": "a:0", "_parent": "a", "_pos": [0, 0], "text": "One"},
-        {"_id": "a:1", "_parent": "a", "_pos": [0, 1], "text": "Two"},
-        {"_id": "b:0", "_parent": "b", "_pos": [1, 0], "text": "Three"},
+        {"_id": "docs:a:0", "_parent": "a", "_pos": [1, 0, 0], "text": "One"},
+        {"_id": "docs:a:1", "_parent": "a", "_pos": [1, 0, 1], "text": "Two"},
+        {"_id": "docs:b:0", "_parent": "b", "_pos": [1, 1, 0], "text": "Three"},
     ]
 
 
@@ -166,7 +168,7 @@ def test_key_field_gives_the_id(p):
     docs = p.table("docs", [{"id": "a", "text": "One. Two."}])
     keyed = p.table("keyed", fg.op(sentences, name="keyed_sentences")(docs.text))
     p.run(keyed).wait()
-    assert [r["_id"] for r in rows(p, "SELECT _id FROM keyed ORDER BY _pos")] == ["s0", "s1"]
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM keyed ORDER BY _pos")] == ["docs:s0", "docs:s1"]
 
 
 def test_deleting_a_parent_removes_its_children(p):
@@ -175,7 +177,7 @@ def test_deleting_a_parent_removes_its_children(p):
     p.run(out).wait()
     docs.delete("a")
     p.run(out).wait()
-    assert [r["_id"] for r in rows(p, "SELECT _id FROM out")] == ["b:0"]
+    assert [r["_id"] for r in rows(p, "SELECT _id FROM out")] == ["docs:b:0"]
 
 
 @dataclasses.dataclass
@@ -302,8 +304,8 @@ def test_fields_none_in_every_row_keep_their_declared_columns(p):
     j = p.run(t).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT _id, label, score, meta FROM labeled ORDER BY _pos") == [
-        {"_id": "x0", "label": None, "score": None, "meta": None},
-        {"_id": "x1", "label": None, "score": None, "meta": None},
+        {"_id": "labeled:x0", "label": None, "score": None, "meta": None},
+        {"_id": "labeled:x1", "label": None, "score": None, "meta": None},
     ]
     import lance
     import pyarrow as pa
@@ -1215,24 +1217,127 @@ def another_script(p):
     return fg.project(p.name, store=p._runtime.store_uri)
 
 
-def test_sources_from_two_scripts_keep_each_other_and_their_order(p):
+def pieces(audio: str) -> Iterator[dict]:
+    for k, part in enumerate(audio.split()):
+        yield {"id": str(k), "audio": part}
+
+
+def pieces_upper(audio: str) -> Iterator[dict]:
+    for k, part in enumerate(audio.split()):
+        yield {"id": str(k), "audio": part.upper()}
+
+
+def length(audio: str) -> int:
+    return len(audio)
+
+
+def test_a_table_takes_rows_from_every_table_its_writers_read(p):
+    yt = p.table("yt", [{"id": "a", "audio": "x yy"}])
+    lj = p.table("lj", [{"id": "a", "audio": "zzz"}])
+    clips = p.table("clips", fg.op(pieces)(yt.audio))
+    clips["n"] = fg.op(length)(clips.audio)
+    assert p.run(clips).wait().status == "succeeded"
+    p.table("clips", fg.op(pieces)(lj.audio))
+    job = p.run(clips).wait()
+    assert job.status == "succeeded"
+    assert rows(p, "SELECT _id, _source, audio, n FROM clips ORDER BY _id") == [
+        {"_id": "lj:0", "_source": "lj", "audio": "zzz", "n": 3},
+        {"_id": "yt:0", "_source": "yt", "audio": "x", "n": 1},
+        {"_id": "yt:1", "_source": "yt", "audio": "yy", "n": 2},
+    ]
+    assert progress(job)["length"]["done"] == 1, "only the new writer's rows compute"
+    assert rows(p, "SELECT count(*) AS n FROM clips WHERE _source = 'yt'") == [{"n": 2}]
+
+
+def test_writers_added_by_two_scripts_keep_each_other(p):
+    yt = p.table("yt", [{"id": "a", "audio": "x"}])
+    lj = p.table("lj", [{"id": "a", "audio": "y"}])
+    clips = p.table("clips", fg.op(pieces)(yt.audio))
+    assert p.run(clips).wait().status == "succeeded"
+    q = another_script(p)
+    q.table("clips", fg.op(pieces)(q.table("lj").audio))
+    assert q.run(q.table("clips")).wait().status == "succeeded"
+    again = p.table("clips", fg.op(pieces)(yt.audio))
+    job = p.run(again).wait()
+    assert job.status == "succeeded"
+    assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM clips")) == ["lj:0", "yt:0"]
+    assert progress(job)["pieces"]["cached"] >= 1, "running the same script again computes nothing"
+    del lj
+
+
+def test_a_writer_defined_again_replaces_only_its_rows(p):
+    yt = p.table("yt", [{"id": "a", "audio": "x"}])
+    lj = p.table("lj", [{"id": "a", "audio": "y z"}])
+    p.table("clips", fg.op(pieces)(yt.audio))
+    clips = p.table("clips", fg.op(pieces)(lj.audio))
+    assert p.run(clips).wait().status == "succeeded"
+    clips = p.table("clips", fg.op(pieces_upper)(lj.audio))
+    assert p.run(clips).wait().status == "succeeded"
+    assert rows(p, "SELECT _id, audio FROM clips ORDER BY _id") == [
+        {"_id": "lj:0", "audio": "Y"},
+        {"_id": "lj:1", "audio": "Z"},
+        {"_id": "yt:0", "audio": "x"},
+    ]
+
+
+def test_dropping_a_table_a_writer_reads_removes_its_rows_from_the_table(p):
+    yt = p.table("yt", [{"id": "a", "audio": "x"}])
+    lj = p.table("lj", [{"id": "a", "audio": "y"}])
+    p.table("clips", fg.op(pieces)(yt.audio))
+    clips = p.table("clips", fg.op(pieces)(lj.audio))
+    assert p.run(clips).wait().status == "succeeded"
+    p.drop("lj")
+    assert rows(p, "SELECT _id FROM clips") == [{"_id": "yt:0"}]
+    assert sorted(r["name"] for r in rows(p, "SELECT name FROM fg.tables")) == ["clips", "yt"]
+    assert p.run(p.table("clips")).wait().status == "succeeded"
+    assert rows(p, "SELECT _id FROM clips") == [{"_id": "yt:0"}]
+
+
+def synth_a(text: str) -> str:
+    return "a-" + text
+
+
+def synth_b(text: str) -> str:
+    return "b-" + text
+
+
+def test_per_row_writers_over_unstored_views_store_only_the_table_they_fill(p):
+    requests = p.table(
+        "requests",
+        [{"id": "1", "model": "a", "text": "hi"}, {"id": "2", "model": "b", "text": "yo"}],
+    )
+    a = p.view("a_rows", "SELECT _id, text FROM requests WHERE model = 'a'", store=False)
+    b = p.view("b_rows", "SELECT _id, text FROM requests WHERE model = 'b'", store=False)
+    p.table("clips", fg.op(synth_a)(a.text))
+    clips = p.table("clips", fg.op(synth_b)(b.text))
+    assert p.run(clips).wait().status == "succeeded"
+    assert rows(p, "SELECT _id, _source, text, value FROM clips ORDER BY _id") == [
+        {"_id": "a_rows:1", "_source": "a_rows", "text": "hi", "value": "a-hi"},
+        {"_id": "b_rows:2", "_source": "b_rows", "text": "yo", "value": "b-yo"},
+    ]
+    if p._cluster is None:
+        stored = sorted(d.name for d in (pathlib.Path(p._runtime.store_uri) / "tables").iterdir())
+        assert stored == ["clips.lance", "requests.lance"], stored
+    again = p.run(clips).wait()
+    assert progress(again)["synth_a"]["cached"] == 1 and progress(again)["synth_b"]["cached"] == 1
+    del requests
+
+
+def test_writers_from_two_scripts_keep_each_other_and_their_order(p):
     def mos(audio: str) -> float:
         return float(len(audio))
 
-    a = p.table("spotify_rows", [{"id": "1", "audio": "aa"}, {"id": "2", "audio": "aaa"}])
-    samples = p.table("samples")
-    samples.sources["spotify"] = a
+    a = p.table("spotify", [{"id": "1", "audio": "aa"}, {"id": "2", "audio": "aaa"}])
+    samples = p.table("samples", a)
     samples["mos"] = fg.op(mos, name="mos")(samples.audio)
     assert p.run(samples).wait().status == "succeeded"
 
     q = another_script(p)
-    hf = q.table("hf_rows", [{"id": "1", "audio": "h"}])  # the same id as a row of spotify
-    s2 = q.table("samples")
-    s2.sources["hf"] = hf
+    hf = q.table("hf", [{"id": "1", "audio": "h"}])  # the same id as a row of spotify
+    s2 = q.table("samples", hf)
     s2["mos"] = fg.op(mos, name="mos")(s2.audio)
     j = q.run(s2).wait()
     assert j.status == "succeeded", j._error
-    assert sorted(s2.sources) == ["hf", "spotify"]
     assert rows(q, "SELECT _id, _source, _pos, mos FROM samples ORDER BY _pos") == [
         {"_id": "spotify:1", "_source": "spotify", "_pos": [1, 0], "mos": 2.0},
         {"_id": "spotify:2", "_source": "spotify", "_pos": [1, 1], "mos": 3.0},
@@ -1265,37 +1370,16 @@ def test_sources_from_two_scripts_keep_each_other_and_their_order(p):
     ]
 
 
-def test_a_source_assigned_again_replaces_only_itself_and_del_removes_it(p):
-    samples = p.table("samples")
-    samples.sources["a"] = p.table("a_rows", [{"id": "1", "x": 1}])
-    samples.sources["b"] = p.table("b_rows", [{"id": "1", "x": 10}])
-    assert p.run(samples).wait().status == "succeeded"
-    samples.sources["a"] = p.table("a2_rows", [{"id": "9", "x": 9}])
-    assert p.run(samples).wait().status == "succeeded"
-    assert rows(p, "SELECT _id, _pos, x FROM samples ORDER BY _pos") == [
-        {"_id": "a:9", "_pos": [1, 0], "x": 9},
-        {"_id": "b:1", "_pos": [2, 0], "x": 10},
-    ]
-    del samples.sources["a"]
-    assert rows(p, "SELECT _id FROM samples") == [{"_id": "b:1"}]
-    assert list(another_script(p).table("samples").sources) == ["b"]
-    with pytest.raises(KeyError, match="no source 'nope'"):
-        del samples.sources["nope"]
-    with pytest.raises(Exception, match="no source"):
-        del another_script(p).table("samples").sources["a"]
-
-
-def test_an_op_output_source_streams_into_a_follow_job(p):
+def test_an_op_writer_streams_into_a_follow_job(p):
     queries = p.table("queries", [{"id": "q", "query": "q"}])
 
     def download(query: str) -> Iterator[dict]:
         for k in range(2):
             yield {"id": f"{query}{k}", "audio": f"{query}-{k}"}
 
-    samples = p.table("samples")
-    samples.sources["web"] = fg.op(download)(queries.query)
-    local = p.table("local_rows", [{"id": "l", "audio": "local"}])
-    samples.sources["local"] = local
+    p.table("samples", fg.op(download)(queries.query))
+    local = p.table("local", [{"id": "l", "audio": "local"}])
+    samples = p.table("samples", local)
     samples["n"] = fg.op(lambda audio: len(audio), name="length")(samples.audio)
     job = p.run(samples, follow=True)
 
@@ -1313,22 +1397,22 @@ def test_an_op_output_source_streams_into_a_follow_job(p):
         local.append([{"id": "m", "audio": "more"}])
         wait_for(lambda: computed() == 6)
         with pytest.raises(Exception, match=f"job {job.id} uses it"):
-            del samples.sources["web"]
+            p.drop("queries")
         assert job.status == "running", job._error
     finally:
         job.cancel()
     assert job.wait(30).status == "cancelled"
     assert [r["_id"] for r in rows(p, "SELECT _id FROM samples ORDER BY _pos")] == [
-        "web:q0",
-        "web:q1",
-        "web:rrr0",
-        "web:rrr1",
+        "queries:q0",
+        "queries:q1",
+        "queries:rrr0",
+        "queries:rrr1",
         "local:l",
         "local:m",
     ]
 
 
-def test_sources_whose_columns_have_other_types_fail_naming_both(p):
+def test_writers_whose_columns_have_other_types_fail_naming_both(p):
     @dataclasses.dataclass
     class A:
         v: int
@@ -1343,47 +1427,73 @@ def test_sources_whose_columns_have_other_types_fail_naming_both(p):
     def make_b(x: int) -> Iterator[B]:
         yield B(str(x))
 
-    t = p.table("t", [{"id": "1", "x": 1}])
-    samples = p.table("samples")
-    samples.sources["a"] = fg.op(make_a)(t.x)
-    with pytest.raises(TypeError, match=r"samples: column v is .* in source 'a' and .* in source 'b'"):
-        samples.sources["b"] = fg.op(make_b)(t.x)
+    a = p.table("a", [{"id": "1", "x": 1}])
+    b = p.table("b", [{"id": "1", "x": 1}])
+    p.table("samples", fg.op(make_a)(a.x))
+    with pytest.raises(TypeError, match=r"samples: column v is .* in writer 'a' and .* in writer 'b'"):
+        p.table("samples", fg.op(make_b)(b.x))
 
-    # Undeclared types fail at the commit, naming both sources.
-    other = p.table("other")
-    other.sources["a"] = p.table("ints", [{"id": "1", "v": 1}])
+    # Undeclared types fail before any op runs, naming both writers.
+    other = p.table("other", p.table("ints", [{"id": "1", "v": 1}]))
     assert p.run(other).wait().status == "succeeded"
-    other.sources["b"] = p.table("strs", [{"id": "1", "v": "one"}])
+    other = p.table("other", p.table("strs", [{"id": "1", "v": "one"}]))
     j = p.run(other).wait()
     assert j.status == "failed"
-    assert re.search(r"other: column v is Int64 in source \"a\" and Utf8 in source \"b\"", j._error), j._error
+    assert re.search(r"other: column v is Int64 in writer \"ints\" and Utf8 in writer \"strs\"", j._error), (
+        j._error
+    )
 
 
-def test_a_table_with_sources_is_a_source_of_another(p):
-    inner = p.table("inner")
-    inner.sources["x"] = p.table("x_rows", [{"id": "1", "v": 1}])
-    outer = p.table("outer")
-    outer.sources["inner"] = inner
-    outer.sources["y"] = p.table("y_rows", [{"id": "1", "v": 2}])
-    j = p.run(outer).wait()
+def test_a_copied_writer_row_joins_back_to_its_source_by_parent(p):
+    def size(text: str) -> int:
+        return len(text)
+
+    docs = p.table("docs", [{"id": "a", "text": "abc"}, {"id": "b", "text": "de"}])
+    sizes = p.table("sizes", fg.op(size)(docs.text))
+    copies = p.table("copies", docs)
+    assert p.run(sizes, copies).wait().status == "succeeded"
+    assert rows(
+        p,
+        "SELECT s._id, s._parent, s.value, d.text FROM sizes s JOIN docs d ON s._parent = d._id ORDER BY s._pos",
+    ) == [
+        {"_id": "docs:a", "_parent": "a", "value": 3, "text": "abc"},
+        {"_id": "docs:b", "_parent": "b", "value": 2, "text": "de"},
+    ]
+    assert rows(p, "SELECT _id, _parent FROM copies ORDER BY _pos") == [
+        {"_id": "docs:a", "_parent": "a"},
+        {"_id": "docs:b", "_parent": "b"},
+    ]
+
+
+def test_dropping_the_table_of_one_of_two_copied_writers_removes_its_rows(p):
+    shop = p.table("shop", [{"id": "p1", "title": "mug"}])
+    partner = p.table("partner", [{"id": "p1", "title": "teapot"}])
+    p.table("catalog", shop)
+    assert p.run(p.table("catalog", partner)).wait().status == "succeeded"
+    p.drop("partner")
+    assert rows(p, "SELECT _id FROM catalog") == [{"_id": "shop:p1"}]
+
+
+def test_a_table_with_writers_is_a_writer_of_another(p):
+    inner = p.table("inner", p.table("x", [{"id": "1", "v": 1}]))
+    p.table("outer", inner)
+    outer = p.table("outer", p.table("y", [{"id": "1", "v": 2}]))
+    j = p.run(inner, outer).wait()
     assert j.status == "succeeded", j._error
     assert rows(p, "SELECT _id, _source, v FROM outer ORDER BY _pos") == [
         {"_id": "inner:x:1", "_source": "inner", "v": 1},
         {"_id": "y:1", "_source": "y", "v": 2},
     ]
-    with pytest.raises(ValueError, match="among its sources"):
-        inner.sources["back"] = outer
+    with pytest.raises(ValueError, match="reads inner itself"):
+        p.table("inner", outer)
     with pytest.raises(ValueError, match="editable table with rows"):
-        p.table("x_rows").sources["z"] = p.table("z_rows", [{"id": "1", "v": 3}])
-    with pytest.raises(TypeError, match="takes sources"):
-        p.view("v", "SELECT * FROM x_rows").sources  # noqa: B018
+        p.table("x", p.table("z", [{"id": "1", "v": 3}]))
 
 
-def test_a_column_the_table_computes_takes_the_place_of_a_sources_column(p):
+def test_a_column_the_table_computes_takes_the_place_of_a_writers_column(p):
     clips = p.table("clips", [{"id": "a", "audio": "hello"}])
     clips["text"] = fg.op(lambda audio: audio.upper(), name="upper")(clips.audio)
-    samples = p.table("samples")
-    samples.sources["clips"] = clips
+    samples = p.table("samples", clips)
     samples["text"] = fg.op(lambda audio: len(audio), name="length")(samples.audio)
     j = p.run(clips.text, samples).wait()
     assert j.status == "succeeded", j._error
@@ -1395,8 +1505,8 @@ class Count:
     n: int
 
 
-def test_a_row_added_to_an_earlier_source_rewinds_a_resumed_reader_to_it(p, tmp_path):
-    # Design 3.3 and 3.5: the new row sits before the later sources' rows, so a reader that
+def test_a_row_added_to_an_earlier_writer_rewinds_a_resumed_reader_to_it(p, tmp_path):
+    # Design 3.3 and 3.5: the new row sits before the later writers' rows, so a reader that
     # resumes reads it there, as a fresh run would, not after them.
     log = tmp_path / "reads.txt"
 
@@ -1410,9 +1520,8 @@ def test_a_row_added_to_an_earlier_source_rewinds_a_resumed_reader_to_it(p, tmp_
             yield Count(n)
 
     a = p.table("a", [{"id": str(i), "x": i} for i in range(3)])
-    samples = p.table("samples")
-    samples.sources["a"] = a
-    samples.sources["b"] = p.table("b", [{"id": str(i), "x": 10 + i} for i in range(3)])
+    p.table("samples", a)
+    samples = p.table("samples", p.table("b", [{"id": str(i), "x": 10 + i} for i in range(3)]))
     run = fg.op(number, name="number", resume="seen")(samples)
     out = p.table("out", run.of(dict))
     assert p.run(samples, run, out).wait().status == "succeeded"
@@ -1422,5 +1531,5 @@ def test_a_row_added_to_an_earlier_source_rewinds_a_resumed_reader_to_it(p, tmp_
     assert j.status == "succeeded", j._error
     assert [int(x) for x in log.read_text().split()] == [9, 10, 11, 12], "from the new row on"
     assert rows(p, "SELECT _id, n FROM out ORDER BY _pos") == [
-        {"_id": f"x{x}", "n": i + 1} for i, x in enumerate([0, 1, 2, 9, 10, 11, 12])
+        {"_id": f"samples:x{x}", "n": i + 1} for i, x in enumerate([0, 1, 2, 9, 10, 11, 12])
     ]

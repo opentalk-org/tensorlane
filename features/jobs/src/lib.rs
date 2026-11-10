@@ -9,9 +9,9 @@ mod coordinator;
 mod diagram;
 mod host;
 mod server;
-mod sources;
 mod streaming;
 pub mod update;
+mod writers;
 
 pub use coordinator::{Coordinator, JobOutcome};
 pub use diagram::{diagram, draw, draw_json, graph};
