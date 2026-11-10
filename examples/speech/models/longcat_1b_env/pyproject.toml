@@ -1,0 +1,10 @@
+[project]
+name = "longcat-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "transformers==5.3.0", "torch==2.8.0", "torchaudio==2.8.0", "safetensors", "librosa", "soundfile", "numpy", "einops",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

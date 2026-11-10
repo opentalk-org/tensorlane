@@ -1,0 +1,13 @@
+[project]
+name = "metavoice-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+  "fam @ git+https://github.com/metavoiceio/metavoice-src@de3fa211ac4621e03a5f990651aeecc64da418f5",
+  "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+# The code calls `torch._inductor.config.fx_graph_cache` (torch 2.2) where audiocraft pins torch 2.1.0;
+# av 12.0.0 is the pin of the repository's requirements.txt (audiocraft's 11.0.0 has no wheel).
+override-dependencies = ["torch==2.2.1", "torchaudio==2.2.1", "xformers==0.0.25", "numpy<2", "av==12.0.0"]

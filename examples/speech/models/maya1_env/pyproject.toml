@@ -1,0 +1,10 @@
+[project]
+name = "maya1-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "transformers==4.57.1", "snac==1.2.1", "torch==2.8.0", "accelerate", "safetensors",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
