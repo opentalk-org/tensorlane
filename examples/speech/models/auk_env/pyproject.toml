@@ -1,0 +1,10 @@
+[project]
+name = "auk-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "auk @ git+https://github.com/Tencent-Hunyuan/AuK@871bf3d4635c5ca0ecb6b85f3c4e29c4682a88c7",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

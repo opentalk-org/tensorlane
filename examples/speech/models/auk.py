@@ -1,0 +1,84 @@
+"""AuK: Tencent's 1.53B flow-matching model for speech generation and editing, instructed
+through a frozen Qwen2.5-Omni-3B encoder, 24 kHz. Its cards name Chinese and English only:
+no Polish. MIT code and weights, Qwen Research (non-commercial) encoder. It clones the
+voice of a reference recording; the transcript only sets the length of the take.
+
+Status: written from the published API, not run against weights.
+"""
+
+from functools import cache
+
+from examples.speech.models.checkpoints import checkpoint_file
+from examples.speech.models.takes import each, seed_torch, take
+
+MODEL_ID = "tencent/AuK"
+MODEL_REVISION = "790742b71a4430120daf2b2099192abae449eb9f"
+WEIGHTS = "auk_base.safetensors"
+TEXT_ENCODER_ID = "Qwen/Qwen2.5-Omni-3B"
+TEXT_ENCODER_REVISION = "f75b40e3da2003cdd6e1829b1f420ca70797c34e"
+
+
+@cache
+def load_auk(model_id, revision, checkpoint):
+    from pathlib import Path
+
+    import torch
+    from auk.infer.infer_auk import AukInfer
+    from huggingface_hub import snapshot_download
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    path = Path(
+        snapshot_download(model_id, revision=revision, allow_patterns=["config.yaml", "*.safetensors"])
+    )
+    (weights,) = path.glob("auk_*.safetensors")
+    engine = AukInfer(
+        str(path / "config.yaml"),
+        str(weights),
+        device=device,
+        qwen_path=snapshot_download(TEXT_ENCODER_ID, revision=TEXT_ENCODER_REVISION),
+    )
+    if checkpoint is not None:
+        from safetensors.torch import load_file
+
+        # Like the published file, a checkpoint holds no text encoder weights.
+        engine.model.load_state_dict(load_file(checkpoint), strict=False)
+    return engine
+
+
+def batch_auk(spec, requests):
+    """One audio per request, or the exception that take failed with. AuK generates one
+    utterance per call, so the takes run in a loop. The caller gives the length (the
+    reference's seconds per byte of transcript, times the text): there is no cap to reach."""
+    from auk.infer.infer_auk import get_gen_duration
+
+    engine = load_auk(spec["model_id"], spec["revision"], checkpoint_file(spec))
+    settings = dict(nfe=32, cfg_strength=2.0, sway_sampling_coef=-1.0)
+    settings.update(spec.get("inference", {}))
+
+    def generate(request):
+        # `seed=` fixes the flow's noise only; the reference's latent is drawn from the global stream.
+        seed_torch(request.seed)
+        reference = str(request.voice.reference_audio)
+        content = [
+            {"type": "text", "text": f"Say the following with the same voice: '{request.text}'"},
+            {"type": "audio", "audio": reference},
+        ]
+        seconds = get_gen_duration(
+            audio=reference, ref_text=request.voice.reference_text, gen_text=request.text
+        )
+        audio, sample_rate = engine.generate(
+            [{"role": "user", "content": content}], gen_seconds=seconds, seed=request.seed, **settings
+        )
+        return take("AuK", audio.numpy(), sample_rate)
+
+    return each(requests, generate)
+
+
+def synthesize_auk(spec, request):
+    (audio,) = batch_auk(spec, [request])
+    if isinstance(audio, Exception):
+        raise audio
+    return audio
+
+
+synthesize_auk.batch = batch_auk
