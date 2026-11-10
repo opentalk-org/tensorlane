@@ -83,10 +83,6 @@ function moveIn(element) {
 }
 let languageFilter = "all",
   referenceSignature = "";
-function setSaveStatus(text, tone = "neutral") {
-  $("save-status").textContent = text;
-  $("save-status").dataset.tone = tone;
-}
 function reviewKey(value) {
   let hash = 14695981039346656037n;
   for (const char of value)
@@ -135,11 +131,9 @@ if (saved.answerDefaultsVersion !== 1) {
   saved.answerDefaultsVersion = 1;
 }
 let voicesPage = 0,
-  summaryPage = 0,
   checksPage = 0,
   textPage = 0;
-let currentEntryId = null,
-  summarySizing = { signature: "", height: 0 };
+let currentEntryId = null;
 const textPagination = new Map();
 let voice =
     (data.voice_ranking?.some((r) => r.voice === saved.voice)
@@ -227,12 +221,13 @@ function rememberContext() {
 }
 function persist() {
   saved.voice = voice;
+  let failed = false;
   try {
     localStorage.setItem(key, JSON.stringify(saved));
-    setSaveStatus("✓ Saved", "success");
   } catch {
-    setSaveStatus("Save failed · Download review", "danger");
+    failed = true;
   }
+  $("save-status").hidden = !failed;
 }
 let summaryAllVoices = false;
 function show(name) {
@@ -730,10 +725,6 @@ function openSample() {
   persist();
   refreshAnswers();
   requestAnimationFrame(renderTextPages);
-  setSaveStatus(
-    complete(s) ? "✓ Saved" : "",
-    complete(s) ? "success" : "neutral",
-  );
   rememberContext();
   moveIn($("sample-panel"));
   moveIn($("review-fields"));
@@ -814,75 +805,71 @@ function renderModelComparison(rows) {
     `<div class="model-comparison"><table><thead><tr><th>Model</th>${titles.map((title) => `<th>${title}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.model)}</th>${[r.language.toUpperCase(), percent(r.wer), percent(r.cer), number(r.utmosv2), number(r.voice_similarity), number(r.phonemes_per_second, 2), `${r.passed}/${r.evaluated}`].map((value, i) => `<td data-label="${titles[i]}">${esc(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 function results() {
-  const entries = summaryAllVoices
-    ? [...entryGroups.values()].map((rows) => rows[0])
-    : reviewSamples(voice);
-  const rows = entries.flatMap(entryTakes),
-    cards = [];
-  let passed = 0,
-    applicable = 0;
-  for (const [k, label] of Object.entries(labels)) {
-    const selected = k === "inconsistent_generations" ? entries : rows;
+  const voices = summaryAllVoices
+    ? data.voice_ranking.map((v) => v.voice)
+    : [voice];
+  const rows = Object.entries(labels).map(([k, label]) => {
+    const perEntry = k === "inconsistent_generations";
     let automaticFailures = 0,
       automaticPending = 0,
       automaticApplicable = 0,
       reviewFailures = 0,
-      reviewPending = 0;
-    for (const take of selected) {
-      const check = take.criteria?.[k];
-      if (check?.applicability !== "not_applicable") {
-        applicable++;
-        automaticApplicable++;
-        if (check?.failed === false) passed++;
-        else if (check?.failed === true) automaticFailures++;
-        else automaticPending++;
-      }
-      const confirmed =
-        k === "inconsistent_generations" ? complete(take) : clipComplete(take);
-      const answer =
-        k === "inconsistent_generations"
-          ? entryAnswer(k, entryTakes(take))
-          : saved.reviews[take.id]?.[k];
-      if (!confirmed || answer == null) reviewPending++;
-      else if (answer === true) reviewFailures++;
+      reviewPending = 0,
+      links = "";
+    for (const id of voices) {
+      let flagged = 0;
+      reviewSamples(id).forEach((entry, i) => {
+        const takes = entryTakes(entry);
+        for (const take of perEntry ? [entry] : takes) {
+          const check = take.criteria?.[k];
+          if (check?.applicability !== "not_applicable") {
+            automaticApplicable++;
+            if (check?.failed === true) automaticFailures++;
+            else if (check?.failed !== false) automaticPending++;
+          }
+          const answer = perEntry
+            ? entryAnswer(k, takes)
+            : saved.reviews[take.id]?.[k];
+          if (
+            !(perEntry ? complete(take) : clipComplete(take)) ||
+            answer == null
+          )
+            reviewPending++;
+          else if (answer === true) reviewFailures++;
+        }
+        if (
+          !takes.some(
+            (take) =>
+              take.criteria?.[k]?.failed === true ||
+              (clipComplete(take) && saved.reviews[take.id]?.[k] === true),
+          )
+        )
+          return;
+        flagged++;
+        if (!summaryAllVoices)
+          links += `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${i + 1}: ${esc(label)}">${i + 1}</button>`;
+      });
+      if (summaryAllVoices && flagged)
+        links += `<button data-open-voice="${esc(id)}" aria-label="${esc(voiceName(id))}: ${flagged} flagged, ${esc(label)}">${esc(voiceName(id))}<b>${flagged}</b></button>`;
     }
-    const flagged = entries.filter((entry) =>
-      entryTakes(entry).some(
-        (take) =>
-          take.criteria?.[k]?.failed === true ||
-          (clipComplete(take) && saved.reviews[take.id]?.[k] === true),
-      ),
-    );
-    const auto = automaticFailures
-      ? `${automaticFailures} failed`
+    const automatic = automaticFailures
+      ? `<span class="problem-text">${automaticFailures} failed</span>`
       : automaticPending
-        ? "Pending"
+        ? `<span class="summary-muted">Pending</span>`
         : automaticApplicable
-          ? "Passed"
-          : "N/A";
+          ? `<span>Passed</span>`
+          : `<span class="summary-muted">N/A</span>`;
     const manual = reviewFailures
-      ? `${reviewFailures} failed`
+      ? `<span class="problem-text">${reviewFailures} failed</span>`
       : reviewPending
-        ? "—"
-        : "Passed";
-    const links = flagged
-      .map(
-        (entry) =>
-          `<button data-open-entry="${esc(entry.id)}" aria-label="Entry ${entries.indexOf(entry) + 1}: ${esc(label)}">${entries.indexOf(entry) + 1}</button>`,
-      )
-      .join("");
-    cards.push(
-      `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span><div class="summary-entry-links">${links || "—"}</div></div></article>`,
-    );
-  }
-  $("result-checks").hidden = false;
-  $("summary-columns").hidden = false;
-  $("voice-control").hidden = false;
-  $("results").dataset.mode = "all";
-  $("result-checks").style.gridTemplateRows =
-    `repeat(${cards.length}, minmax(0, 1fr))`;
-  $("result-checks").innerHTML = cards.join("");
-  if (screen === "results") rememberContext();
+        ? `<span class="summary-muted">—</span>`
+        : `<span>Passed</span>`;
+    return `<div class="summary-row" data-check-id="${k}"><span>${esc(label)}</span>${automatic}${manual}<div class="summary-links">${links}</div></div>`;
+  });
+  $("summary-links-title").textContent = summaryAllVoices
+    ? "Flagged entries per voice"
+    : "Flagged entries";
+  $("result-checks").innerHTML = rows.join("");
 }
 function exportData() {
   const confirmed = new Set(
@@ -962,6 +949,13 @@ document.addEventListener("click", (e) => {
       b.classList.toggle("active", b === languageButton);
     voicesPage = 0;
     ranking();
+  }
+  const resultVoice = e.target.closest("[data-open-voice]");
+  if (resultVoice) {
+    summaryAllVoices = false;
+    voice = resultVoice.dataset.openVoice;
+    persist();
+    show("results");
   }
   const resultClip = e.target.closest("[data-open-entry]");
   if (resultClip) {
@@ -1134,8 +1128,7 @@ function scheduleLayout() {
   layoutFrame = requestAnimationFrame(() => {
     layoutFrame = null;
     if (screen === "ranking") ranking();
-    else if (screen === "results") results();
-    else {
+    else if (screen === "review") {
       renderTimeline();
       renderChecks();
       renderTextPages();

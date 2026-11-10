@@ -555,29 +555,52 @@ async function playerChecks(page) {
           .count(),
         0,
       );
-      const seenChecks = new Set(),
-        seenComparisons = new Set();
-      await pages(page, "summary", async () => {
-        for (const id of await page
-          .locator("#results .result-card:visible")
-          .evaluateAll((cards) => cards.map((c) => c.dataset.checkId)))
-          seenChecks.add(id);
-        for (const row of await page
-          .locator("#summary-models tbody tr:visible")
-          .allTextContents())
-          seenComparisons.add(row.replace(/\s+/g, " ").trim());
-        await noScroll(page, `Summary ${size}`);
-      });
-      assert.deepEqual(
-        [...seenChecks].sort(),
-        [...data.labels].sort(),
-        `Unreachable criteria ${size}`,
-      );
-      assert.equal(
-        seenComparisons.size,
-        data.comparisons,
-        `Unreachable model comparisons ${size}`,
-      );
+      for (const selection of [null, "__all__"]) {
+        if (selection) await page.selectOption("#voice", selection);
+        const rows = await page
+          .locator("#results .summary-row[data-check-id]")
+          .evaluateAll((rows) =>
+            rows.map((row) => {
+              const box = row.getBoundingClientRect(),
+                inner = [...row.querySelectorAll("span, button")].map((e) =>
+                  e.getBoundingClientRect(),
+                );
+              return {
+                id: row.dataset.checkId,
+                top: box.top,
+                bottom: box.bottom,
+                contained: inner.every(
+                  (e) =>
+                    e.top >= box.top - 1 &&
+                    e.bottom <= box.bottom + 1 &&
+                    e.left >= box.left - 1 &&
+                    e.right <= box.right + 1,
+                ),
+              };
+            }),
+          );
+        assert.deepEqual(
+          rows.map((row) => row.id).sort(),
+          [...data.labels].sort(),
+          `Missing criteria ${size}`,
+        );
+        for (const [i, row] of rows.entries()) {
+          assert.ok(row.contained, `Summary ${size}: ${row.id} overflows`);
+          if (i)
+            assert.ok(
+              row.top >= rows[i - 1].bottom - 1,
+              `Summary ${size}: ${row.id} overlaps`,
+            );
+        }
+        assert.ok(
+          await page.evaluate(
+            () => document.documentElement.scrollWidth <= innerWidth + 2,
+          ),
+          `Summary ${size}: horizontal scroll`,
+        );
+      }
+      await page.locator("[data-open-voice]").first().click();
+      assert.notEqual(await page.locator("#voice").inputValue(), "__all__");
       await screenshot(page, process.argv[3], `-summary-${size}`);
       const long = await page.evaluate(() => {
         const clip = data.samples.find(

@@ -70,14 +70,15 @@
       </div>
       <div class="review-footer">
         <button id="previous">← Previous</button>
-        <div class="footer-workspace"><input id="notes" type="text" aria-label="Review notes" placeholder="Notes" /><span id="save-status" role="status" aria-live="polite"></span></div>
+        <div class="footer-workspace"><input id="notes" type="text" aria-label="Review notes" placeholder="Notes" /><span id="save-status" role="alert" hidden>Save failed · Download review</span></div>
         <div class="review-navigation"><button id="next" class="primary">Confirm & next →</button><button id="finish" class="primary" hidden>Confirm & summary →</button></div>
       </div>
     </section>
     <section id="results" hidden>
-      <div class="summary-columns" id="summary-columns"><span>Criterion</span><span>Automatic</span><span>Your review</span><span>Entries</span></div>
-      <div id="result-checks" class="result-grid"></div>
-
+      <div class="summary-table">
+        <div class="summary-row summary-head"><span>Criterion</span><span>Automatic</span><span>Your review</span><span id="summary-links-title"></span></div>
+        <div id="result-checks"></div>
+      </div>
     </section>
   </main>
   <script id="benchmark-data" type="application/json">__DATA__</script>
