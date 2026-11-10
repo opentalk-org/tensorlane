@@ -3787,6 +3787,39 @@ mod layout_tests {
         assert_eq!(ys(&t).await, vec![y(0), y(1), None, y(3), None, None]);
     }
 
+    #[tokio::test]
+    async fn a_new_column_prepared_before_a_compaction_is_prepared_again() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        for i in 0..3 {
+            t.append_rows("t", vec![rows(i * 2..i * 2 + 2)])
+                .await
+                .unwrap();
+        }
+        let z = RecordBatch::try_from_iter([
+            ("_id", Arc::new(StringArray::from(vec!["r1"])) as ArrayRef),
+            ("z", Arc::new(StringArray::from(vec!["Zr1"])) as ArrayRef),
+        ])
+        .unwrap();
+        let prepared = t.prepare_cells("t", &z).await.unwrap().unwrap().0;
+        t.compact("t", Compaction::Merge).await.unwrap();
+        let stale = t.commit_prepared("t", prepared).await;
+        assert!(stale.as_ref().is_err_and(is_stale), "{stale:?}");
+        let prepared = t.prepare_cells("t", &z).await.unwrap().unwrap().0;
+        t.commit_prepared("t", prepared).await.unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let out = t.scan(&ds, Some(&["z".into()]), None, 100).await.unwrap();
+        let b = concat_batches(&out[0].schema(), &out).unwrap();
+        let zs = b.column(0).as_string::<i32>();
+        assert_eq!(
+            (0..6).map(|i| zs.is_valid(i)).collect::<Vec<_>>(),
+            [false, true, false, false, false, false]
+        );
+    }
+
     async fn positions(t: &Tables) -> Vec<u64> {
         let ds = t.latest("t").await.unwrap().unwrap();
         let read: Vec<RecordBatch> = t
@@ -4682,13 +4715,15 @@ pub fn is_commit_conflict(e: &Error) -> bool {
 
 /// Whether committing a prepared write failed because the table changed since it was
 /// prepared: a conflicting commit, columns another commit added first under the field ids
-/// it gave its own new columns, or new columns for fewer fragments than the table has now
-/// (rows appended since). Prepared again on the latest version, it commits.
+/// it gave its own new columns, or new columns for other fragments than the table has now
+/// (rows appended, or fragments compacted, since). Prepared again on the latest version, it
+/// commits.
 pub fn is_stale(e: &Error) -> bool {
     is_commit_conflict(e)
         || [
             "Merge must preserve the dataset's field ids",
             "Merge operation reduced fragment count",
+            "Merge operation is missing original fragments",
         ]
         .iter()
         .any(|m| e.to_string().contains(m))
