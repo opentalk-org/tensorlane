@@ -1,0 +1,10 @@
+[project]
+name = "vibevoice-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "vibevoice @ git+https://github.com/vibevoice-community/VibeVoice@952326ddb264062466a888cf32a5b2f4e803e16e",
+  "safetensors", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

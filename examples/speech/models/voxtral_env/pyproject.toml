@@ -1,0 +1,10 @@
+[project]
+name = "voxtral-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "vllm-omni==0.32.0", "vllm==0.32.0", "mistral-common[audio]",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

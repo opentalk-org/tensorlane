@@ -1,0 +1,10 @@
+[project]
+name = "zonos-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "zonos @ git+https://github.com/Zyphra/Zonos@bc40d98e1e1ab54fc65c483be127a90e3c7c0645",
+  "torch<2.9", "torchaudio<2.9", "espeakng-loader", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

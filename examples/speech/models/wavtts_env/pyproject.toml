@@ -1,0 +1,10 @@
+[project]
+name = "wavtts-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "wavtts @ git+https://github.com/cwx-worst-one/WavTTS@35b222301d7f441e206392da066427a747011d54",
+  "torch==2.6.0", "torchaudio==2.6.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
