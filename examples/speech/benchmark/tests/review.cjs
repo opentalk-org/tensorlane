@@ -320,10 +320,20 @@ async function playerChecks(page) {
   );
   await loop.click();
   assert.equal(await loop.getAttribute("aria-pressed"), "false");
-  await player.getByRole("button", { name: "Pause", exact: true }).click();
+  // A press held across animation frames, as a hand does it.
+  await player.getByRole("button", { name: "Pause", exact: true }).hover();
+  await page.mouse.down();
+  await page.evaluate(
+    () =>
+      new Promise((done) =>
+        requestAnimationFrame(() => requestAnimationFrame(done)),
+      ),
+  );
+  await page.mouse.up();
   assert.equal(
     await page.locator("#audio").evaluate((audio) => audio.paused),
     true,
+    "Pause pressed during playback must stop it",
   );
   await page.mouse.click(wave.x + wave.width * 0.1, wave.y + wave.height / 2);
   const sought = await player.evaluate((el) => ({

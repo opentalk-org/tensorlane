@@ -557,9 +557,15 @@
         !this.audio.paused,
       );
       const duration = this.duration();
-      this.playButton.innerHTML = this.audio.paused
-        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>'
-        : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>';
+      // update() runs every frame while playing. Replacing the icon between a press and
+      // its release removes the pressed element, and the browser then drops the click.
+      const label = this.audio.paused ? "Play" : "Pause";
+      if (this.playButton.getAttribute("aria-label") !== label) {
+        this.playButton.setAttribute("aria-label", label);
+        this.playButton.innerHTML = this.audio.paused
+          ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>'
+          : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h4v14H7zm6 0h4v14h-4z"/></svg>';
+      }
       this.loopButton.setAttribute(
         "aria-label",
         this.loop ? "Stop loop" : "Loop selected segment",
@@ -568,10 +574,6 @@
       this.loopButton.title = this.loop ? "Stop loop" : "Loop selected segment";
       this.root.querySelector(".player-selection-info").hidden =
         !duration || (this.start < 0.01 && this.end >= duration - 0.01);
-      this.playButton.setAttribute(
-        "aria-label",
-        this.audio.paused ? "Play" : "Pause",
-      );
       this.root.querySelector(".player-time").textContent = time(
         this.audio.currentTime,
       ).split(".")[0];
