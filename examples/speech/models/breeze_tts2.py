@@ -9,34 +9,13 @@ Status: written from the published API, not run against weights.
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
+from examples.speech.models.sources import checkout
 from examples.speech.models.takes import each, seed_torch, take
 
 MODEL_ID = "BreezeBlue/Breeze-TTS-2"
 MODEL_REVISION = "3e28c5151381a722f1d8661b4118c298caa77aa4"
 CODE_ID = "breezeblue-ai/breeze-tts"
 CODE_REVISION = "ca632ce6c4d05f7985da4eab29b1a5d445b43f7b"
-
-
-def _source():
-    """The inference code is a source tree, not a package: its pinned archive, unpacked once."""
-    import io
-    import tarfile
-    import tempfile
-    import urllib.request
-    from pathlib import Path
-
-    cache_dir = Path.home() / ".cache" / "breeze-tts"
-    root = cache_dir / f"breeze-tts-{CODE_REVISION}"
-    if not root.exists():
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        archive = f"https://codeload.github.com/{CODE_ID}/tar.gz/{CODE_REVISION}"
-        with (
-            urllib.request.urlopen(archive) as response,
-            tempfile.TemporaryDirectory(dir=cache_dir) as partial,
-        ):
-            tarfile.open(fileobj=io.BytesIO(response.read())).extractall(partial, filter="data")
-            Path(partial, root.name).rename(root)
-    return root
 
 
 @cache
@@ -47,7 +26,7 @@ def load_breeze_tts2(model_id, revision, checkpoint):
     import torch
     from huggingface_hub import snapshot_download
 
-    sys.path.insert(0, str(_source()))
+    sys.path.insert(0, checkout(CODE_ID, CODE_REVISION))
     from breeze_infer.runtime import update_generation_config_for_breeze
     from qwen_tts import Qwen3TTSTokenizer
     from transformers import AutoTokenizer

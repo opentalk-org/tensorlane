@@ -1,6 +1,3 @@
-import io
-import tarfile
-import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -10,7 +7,7 @@ import torch
 
 from examples.speech.benchmark.types import GenerationLimitError, SynthesisRequest, Voice
 from examples.speech.models import cosyvoice
-from examples.speech.models.cosyvoice import batch_cosyvoice, checkout, synthesize_cosyvoice
+from examples.speech.models.cosyvoice import batch_cosyvoice, synthesize_cosyvoice
 
 SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"speed": 1.2}}
 
@@ -70,23 +67,6 @@ class CosyVoiceTests(unittest.TestCase):
             batch_cosyvoice(SPEC, [])
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/weights"))
         fetch.assert_called_once_with(SPEC)
-
-    def test_a_repository_is_unpacked_once_at_its_commit(self):
-        archive = io.BytesIO()
-        with tarfile.open(fileobj=archive, mode="w:gz") as tar:
-            member = tarfile.TarInfo("Code-abc/module.py")
-            member.size = 5
-            tar.addfile(member, io.BytesIO(b"x = 1"))
-        archive.seek(0)
-        with (
-            tempfile.TemporaryDirectory() as home,
-            patch("huggingface_hub.constants.HF_HOME", home),
-            patch("urllib.request.urlopen", return_value=archive) as fetch,
-        ):
-            paths = [checkout("owner/Code", "abc"), checkout("owner/Code", "abc")]
-            self.assertEqual(Path(paths[0], "module.py").read_text(), "x = 1")
-        self.assertEqual(paths, [f"{home}/code/Code-abc"] * 2)
-        fetch.assert_called_once_with("https://github.com/owner/Code/archive/abc.tar.gz")
 
     def test_one_take_is_a_batch_of_one(self):
         with (

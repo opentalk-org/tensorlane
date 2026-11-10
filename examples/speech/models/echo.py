@@ -8,7 +8,7 @@ Status: written from the published API, not run against weights.
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
-from examples.speech.models.cosyvoice import checkout
+from examples.speech.models.sources import checkout
 from examples.speech.models.takes import each, take
 
 MODEL_ID = "jordand/echo-tts-base"

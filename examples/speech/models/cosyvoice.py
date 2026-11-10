@@ -9,6 +9,7 @@ Status: written from the published API, not run against weights.
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
+from examples.speech.models.sources import checkout
 from examples.speech.models.takes import each, seed_torch, take
 
 MODEL_ID = "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
@@ -26,21 +27,6 @@ FILES = [
 CODE = ("FunAudioLLM/CosyVoice", "074ca6dc9e80a2f424f1f74b48bdd7d3fea531cc")
 MATCHA = ("shivammehta25/Matcha-TTS", "dd9105b34bf2be2230f4aa1e4769fb586a3c824e")
 SYSTEM = "You are a helpful assistant.<|endofprompt|>"
-
-
-def checkout(repository, commit):
-    """The directory of a code repository that ships no package, unpacked once at one commit."""
-    import tarfile
-    import urllib.request
-    from pathlib import Path
-
-    from huggingface_hub import constants
-
-    target = Path(constants.HF_HOME, "code", f"{repository.split('/')[1]}-{commit}")
-    if not target.exists():
-        with urllib.request.urlopen(f"https://github.com/{repository}/archive/{commit}.tar.gz") as archive:
-            tarfile.open(fileobj=archive, mode="r|gz").extractall(target.parent, filter="data")
-    return str(target)
 
 
 @cache

@@ -8,6 +8,7 @@ Status: written from the published API, not run against weights.
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
+from examples.speech.models.sources import checkout
 from examples.speech.models.takes import each, seed_torch, take
 
 MODEL_ID = "meituan-longcat/LongCat-AudioDiT-1B"
@@ -23,18 +24,12 @@ def load_longcat_1b(model_id, revision, checkpoint):
     """The model, its tokenizer and the repository's `utils` module. The inference code is
     a directory of scripts, not a package: it is fetched at its commit."""
     import sys
-    import tarfile
-    import tempfile
-    import urllib.request
 
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoTokenizer
 
-    code = tempfile.mkdtemp()
-    with urllib.request.urlopen(f"https://codeload.github.com/{CODE_ID}/tar.gz/{CODE_REVISION}") as archive:
-        tarfile.open(fileobj=archive, mode="r|gz").extractall(code, filter="data")
-    sys.path.insert(0, f"{code}/{CODE_ID.split('/')[1]}-{CODE_REVISION}")
+    sys.path.insert(0, checkout(CODE_ID, CODE_REVISION))
     import utils
     from audiodit import AudioDiTModel
 

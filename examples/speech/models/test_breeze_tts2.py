@@ -1,7 +1,4 @@
-import io
 import sys
-import tarfile
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -119,7 +116,7 @@ class BreezeTTS2Tests(unittest.TestCase):
         with (
             patch.dict(sys.modules, modules),
             patch.object(sys, "path", list(sys.path)),
-            patch.object(breeze_tts2, "_source", return_value=Path("/source")),
+            patch.object(breeze_tts2, "checkout", return_value="/source"),
         ):
             _, model, _ = breeze_tts2.load_breeze_tts2("exact", "pinned", "/row.safetensors")
             self.assertEqual(sys.path[0], "/source")
@@ -136,27 +133,6 @@ class BreezeTTS2Tests(unittest.TestCase):
         model.load_state_dict.assert_called_once_with(safetensors.load_file.return_value)
         self.assertEqual(
             codec.Qwen3TTSTokenizer.from_pretrained.call_args.args, ("/snapshot/audio_tokenizer",)
-        )
-
-    def test_source_is_the_pinned_archive_unpacked_once(self):
-        name = f"breeze-tts-{breeze_tts2.CODE_REVISION}/infer.py"
-        packed = io.BytesIO()
-        with tarfile.open(fileobj=packed, mode="w:gz") as archive:
-            member = tarfile.TarInfo(name)
-            member.size = 4
-            archive.addfile(member, io.BytesIO(b"pass"))
-        response = MagicMock()
-        response.__enter__.return_value.read.return_value = packed.getvalue()
-        with (
-            tempfile.TemporaryDirectory() as home,
-            patch("pathlib.Path.home", return_value=Path(home)),
-            patch("urllib.request.urlopen", return_value=response) as urlopen,
-        ):
-            root = breeze_tts2._source()
-            self.assertEqual((root / "infer.py").read_text(), "pass")
-            self.assertEqual(breeze_tts2._source(), root)
-        urlopen.assert_called_once_with(
-            f"https://codeload.github.com/breezeblue-ai/breeze-tts/tar.gz/{breeze_tts2.CODE_REVISION}"
         )
 
     def test_one_take_is_a_batch_of_one(self):
