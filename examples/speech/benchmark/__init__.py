@@ -5,6 +5,7 @@ from .run import run_benchmark
 from .types import (
     Audio,
     BenchmarkResult,
+    Checkpoint,
     Evaluation,
     GenerationLimitError,
     Reference,
@@ -16,6 +17,7 @@ from .voices import load_voices
 __all__ = [
     "Audio",
     "BenchmarkResult",
+    "Checkpoint",
     "Evaluation",
     "GenerationLimitError",
     "Reference",

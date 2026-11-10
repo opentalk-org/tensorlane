@@ -143,10 +143,31 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
     return output / "index.html"
 
 
+def split_models(result: BenchmarkResult) -> list[BenchmarkResult]:
+    """One result per model of a run that held several checkpoints of a model."""
+    if len(result["models"]) == 1:
+        return [result]
+    parts = []
+    for model, summary in result["models"].items():
+        samples = [s for s in result["samples"] if s["model"] == model]
+        parts.append(
+            {
+                **result,
+                "models": {model: summary},
+                "samples": samples,
+                "generation_stability": [r for r in result["generation_stability"] if r["model"] == model],
+                "voice_ranking": [r for r in result["voice_ranking"] if r.get("model") == model],
+                "run": {**result["run"], "models": [model], "samples": len(samples)},
+            }
+        )
+    return parts
+
+
 def render_models(results: list[BenchmarkResult], output_dir: str | Path) -> Path:
     """One page per model under `output_dir/<model>/`, all with the comparison of the run
     that saw the most models, and an index that opens the first."""
     output = Path(output_dir)
+    results = [part for result in results for part in split_models(result)]
     latest = max(results, key=lambda r: len(r["run"].get("model_pages", [])))["run"]
     for result in results:
         result["run"].update(

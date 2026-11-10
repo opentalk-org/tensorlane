@@ -30,17 +30,19 @@ inference code is a source tree, not a package).
 
 ## Weights from the checkpoints table
 
-`spec["checkpoint"]` names one row of `mv_checkpoints`, the table metrics-viewer shows
-checkpoints from:
+A checkpoint is one row of `mv_checkpoints`, the table metrics-viewer shows checkpoints
+from. The benchmark takes the rows to run by id:
 
 ```python
-spec = {"model_id": MODEL_ID, "revision": MODEL_REVISION,
-        "checkpoint": {"project": "tts", "store": "/data/store", "id": "run-a-step-1000"}}
+run_benchmark(spec, synthesize_ming, name="ming",
+              checkpoints={"ming-base": Checkpoint(lang="en"), "ming-current": Checkpoint()})
 ```
 
-`checkpoint_file(spec)` reads the row's `blob` and returns its local file. The loader loads
-that file in place of the model's weights file. Without `checkpoint`, the loader loads the
-published revision. Open points of this contract:
+The takes of every checkpoint are rows of one table (`ming`), which joins each request to
+its `mv_checkpoints` row. One `synthesize` op fills it and reads the row's `blob` as a file;
+the adapter gets that file's path as `spec["checkpoint"]` and loads it in place of the
+model's weights file. Without `checkpoints`, the loader loads the published revision. Open
+points of this contract:
 
 - A row holds one file. The table does not say how a model of several files is stored. Each
   adapter replaces its main generative model and takes every other file (codec, vocoder,

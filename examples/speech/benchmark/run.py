@@ -8,7 +8,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import cast
@@ -35,7 +35,7 @@ from .models import MODELS, model_config, model_name
 from .pipeline import batch_synthesis_node, reference_audio, synthesis_node
 from .pronunciation import calibrate_pronunciation, score_pronunciation
 from .scoring import GATES, GROUPS, METRICS, build_result
-from .types import BenchmarkResult, Evaluation, ModelT, Review, Suite, SynthFn, Voice
+from .types import BenchmarkResult, Checkpoint, Evaluation, ModelT, Review, Suite, SynthFn, Voice
 
 
 def run_benchmark(
@@ -44,6 +44,7 @@ def run_benchmark(
     *,
     name: str | None = None,
     revision: str | None = None,
+    checkpoints: Mapping[str, Checkpoint] | None = None,
     voices: Sequence[Voice] | None = None,
     lang: str = "both",
     suite: Suite = "full",
@@ -72,16 +73,29 @@ def run_benchmark(
     evaluation = evaluation or Evaluation()
     if set(evaluation.groups) - set(GROUPS) or len(set(evaluation.groups)) != len(evaluation.groups):
         raise ValueError("Choose distinct supported measurement groups")
-    corpus = cases(suite, lang)
-    if categories is not None:
-        if not categories or set(categories) - {c["category"] for c in corpus}:
-            raise ValueError("Unknown or empty case categories")
-        corpus = [c for c in corpus if c["category"] in categories]
+    if name == "references" or not re.fullmatch(r"[\w.-]+", name):
+        raise ValueError("A model name is letters, digits, '.', '-' and '_', and not 'references'")
+    weighted = checkpoints is not None
+    if not weighted:
+        checkpoints = {name: Checkpoint(revision, lang)}
+    elif not checkpoints or not isinstance(model, dict):
+        raise ValueError("Checkpoints need a model spec that is a dict, and at least one checkpoint")
     speaker_rows = _speaker_rows(voices)
-    corpus = [c for c in corpus if any(c["language"] in v["languages"] for v in speaker_rows)]
-    if not corpus:
-        raise ValueError("No cases match the configured voice languages")
-    tasks = _tasks(speaker_rows, corpus, name, revision, repeats, seed)
+    tasks, corpus = [], {}
+    for entry, checkpoint in checkpoints.items():
+        if entry == "references" or not re.fullmatch(r"[\w.-]+", entry):
+            raise ValueError("A checkpoint name is letters, digits, '.', '-' and '_', and not 'references'")
+        chosen = cases(suite, checkpoint.lang)
+        if categories is not None:
+            if not categories or set(categories) - {c["category"] for c in chosen}:
+                raise ValueError("Unknown or empty case categories")
+            chosen = [c for c in chosen if c["category"] in categories]
+        chosen = [c for c in chosen if any(c["language"] in v["languages"] for v in speaker_rows)]
+        if not chosen:
+            raise ValueError("No cases match the configured voice languages")
+        corpus.update({c["case_id"]: c for c in chosen})
+        tasks += _tasks(speaker_rows, chosen, entry, checkpoint.revision, weighted, repeats, seed)
+    corpus = list(corpus.values())
     for task in tasks:
         if task["reference_audio"]:
             task["reference_audio"] = Path(task["reference_audio"])
@@ -105,12 +119,10 @@ def run_benchmark(
     full_scoring = {"acoustic", "asr", "voice", "utmos", "events", "artifacts"} <= set(evaluation.groups)
     referenced = full_scoring and any(v["references"] for v in speaker_rows)
     nodes = _nodes(config, evaluation.groups, full_scoring)
-    if name == "references" or not re.fullmatch(r"[\w.-]+", name):
-        raise ValueError("A model name is letters, digits, '.', '-' and '_', and not 'references'")
     clips = p.table("clips")
     if referenced:
         clips.sources["references"] = _recordings(p, speaker_rows, evaluation)
-    clips.sources[name] = _takes(p, name, tasks, model, fn_synth)
+    clips.sources[name] = _takes(p, name, tasks, model, fn_synth, weighted)
     nodes.measure(clips)
     targets = [clips, *(_decision_graph(p) if referenced else [])]
     if evaluation.cluster:
@@ -188,7 +200,10 @@ def run_benchmark(
         errors = p.sql("SELECT op,message FROM fg.errors WHERE job = ? LIMIT 3", [job.id]).to_pylist()
         raise RuntimeError(f"Fieldgraph job {job.id} left {len(missing)} sample rows incomplete: {errors}")
     if full_scoring and calibrations:
-        decided = p.sql("SELECT _id,criteria FROM decisions WHERE model = ?", [name]).to_pylist()
+        marks = ",".join("?" * len(checkpoints))
+        decided = p.sql(
+            f"SELECT _id,criteria FROM decisions WHERE model IN ({marks})", list(checkpoints)
+        ).to_pylist()
         by_id = {r["_id"]: r["criteria"] for r in decided}
         if any(by_id.get(row["_id"]) is None for row in stored):
             raise RuntimeError(f"Fieldgraph job {job.id} left criterion decisions incomplete")
@@ -275,30 +290,34 @@ def run_benchmark(
         samples.append(row)
     result = build_result(samples, reviews)
     if full_scoring and calibrations:
-        ranked = [
-            r["summary"]
-            for r in p.sql("SELECT summary FROM voice_results WHERE model = ?", [name]).to_pylist()
-        ]
-        ranked.sort(
-            key=lambda r: (
-                r["hard_failures"] > 0,
-                -r["pass_fraction"],
-                r["hard_failures"],
-                r["failed"],
-                r["voice"],
+        ranked = []
+        for entry in checkpoints:
+            summaries = [
+                dict(r["summary"], model=entry)
+                for r in p.sql("SELECT summary FROM voice_results WHERE model = ?", [entry]).to_pylist()
+            ]
+            summaries.sort(
+                key=lambda r: (
+                    r["hard_failures"] > 0,
+                    -r["pass_fraction"],
+                    r["hard_failures"],
+                    r["failed"],
+                    r["voice"],
+                )
             )
-        )
-        for rank, summary in enumerate(ranked, 1):
-            summary["rank"] = rank
+            for rank, summary in enumerate(summaries, 1):
+                summary["rank"] = rank
+            ranked += summaries
     else:
         ranked = rank_voices(samples)
     result.update(calibration=calibrations, reference_metrics=reference_metrics, voice_ranking=ranked)
-    for summary in result["models"].values():
+    for entry, summary in result["models"].items():
+        voices_ranked = [r for r in ranked if r.get("model", entry) == entry]
         summary["automatic_status"] = (
             "disqualified"
-            if any(r["hard_failures"] for r in ranked)
+            if any(r["hard_failures"] for r in voices_ranked)
             else "pending"
-            if not ranked or any(r["pending"] for r in ranked)
+            if not voices_ranked or any(r["pending"] for r in voices_ranked)
             else "pass"
         )
     result["run"] = dict(
@@ -309,8 +328,11 @@ def run_benchmark(
         **({"cluster": evaluation.cluster} if evaluation.cluster else {"store": str(output / "store")}),
         suite=suite,
         languages=sorted({c["language"] for c in corpus}),
-        models=[name],
-        model_specs={name: dict(revision=revision, device=str(getattr(model, "device", "")) or None)},
+        models=list(checkpoints),
+        model_specs={
+            entry: dict(revision=checkpoint.revision, device=str(getattr(model, "device", "")) or None)
+            for entry, checkpoint in checkpoints.items()
+        },
         speakers=speaker_rows,
         repeats=repeats,
         seed=seed,
@@ -409,7 +431,8 @@ def _reference_results(p, evaluation):
     return calibrations, reference_metrics
 
 
-def _tasks(speaker_rows, corpus, name, revision, repeats, seed):
+def _tasks(speaker_rows, corpus, name, revision, weighted, repeats, seed):
+    """The request rows of one model; `checkpoint` names its row of `mv_checkpoints`."""
     tasks = []
     for case in corpus:
         for original in speaker_rows:
@@ -450,6 +473,8 @@ def _tasks(speaker_rows, corpus, name, revision, repeats, seed):
                         "repeat": repeat,
                         "spoken_references": [case["spoken_text"]],
                     }
+                    if weighted:
+                        row["checkpoint"] = name
                     row.setdefault("length_target", None)
                     row.setdefault("text_family", None)
                     digest = hashlib.sha256(
@@ -537,11 +562,21 @@ def _nodes(config, groups, full):
     return Nodes(measure, models, list(metrics.values()))
 
 
-def _takes(p, name, tasks, model, fn_synth):
-    """The model's takes: one source of `clips`."""
+def _takes(p, name, tasks, model, fn_synth, weighted):
+    """The takes of a model: one source of `clips`. With checkpoints, each request joins
+    its row of `mv_checkpoints`, whose file the one synthesis op reads as `weights`: the
+    takes of every checkpoint are rows of one table."""
     import fieldgraph as fg
 
-    rows = p.table("takes_" + re.sub(r"\W", "_", name), tasks)
+    table = re.sub(r"\W", "_", name)
+    if weighted:
+        p.table(table + "_requests", tasks)
+        rows = p.view(
+            table,
+            f"SELECT r.*,c.blob AS weights FROM {table}_requests r JOIN mv_checkpoints c ON r.checkpoint=c._id",
+        )
+    else:
+        rows = p.table(table, tasks)
     batched = hasattr(fn_synth, "batch")
     node = batch_synthesis_node(model, fn_synth) if batched else synthesis_node(model, fn_synth)
     rows["generated"] = fg.op(
@@ -567,6 +602,7 @@ def _takes(p, name, tasks, model, fn_synth):
         rows.reference_sha256,
         rows.parameters,
         rows.paired_audio,
+        *([rows.weights] if weighted else []),
     )
     return rows
 
@@ -606,14 +642,14 @@ def _decision_graph(p):
     )
     repeats_table = p.view(
         "repeats",
-        "SELECT concat(_source, ':', speaker, ':', case_id) AS _id, _source AS model, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings, array_agg(asr.phonemes_per_second ORDER BY _id) AS rates, array_agg(features.intonation_profile ORDER BY _id) AS profiles, array_agg(features.word_durations ORDER BY _id) AS durations FROM clips WHERE _source <> 'references' GROUP BY _source,speaker,case_id",
+        "SELECT concat(model, ':', speaker, ':', case_id) AS _id, model, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings, array_agg(asr.phonemes_per_second ORDER BY _id) AS rates, array_agg(features.intonation_profile ORDER BY _id) AS profiles, array_agg(features.word_durations ORDER BY _id) AS durations FROM clips WHERE _source <> 'references' GROUP BY model,speaker,case_id",
     )
     repeats_table["consistency"] = fg.op(
         batch_repeat_similarity, name="repeat_identity", batch=fg.Batch(max_items=32)
     )(repeats_table.embeddings, repeats_table.rates, repeats_table.profiles, repeats_table.durations)
     decisions = p.view(
         "decisions",
-        "SELECT s._id,s._source AS model,s.text,s.generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,s.events,s.artifacts,s.pronunciation,pc.thresholds AS pronunciation_calibration,c.thresholds AS calibration,r.consistency AS repeat_similarity FROM clips s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s._source=r.model AND s.speaker=r.speaker AND s.case_id=r.case_id JOIN pronunciation_calibration pc ON s.language=pc.language WHERE s._source <> 'references'",
+        "SELECT s._id,s.model,s.text,s.generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,s.events,s.artifacts,s.pronunciation,pc.thresholds AS pronunciation_calibration,c.thresholds AS calibration,r.consistency AS repeat_similarity FROM clips s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s.model=r.model AND s.speaker=r.speaker AND s.case_id=r.case_id JOIN pronunciation_calibration pc ON s.language=pc.language WHERE s._source <> 'references'",
     )
     decisions["criteria"] = fg.op(BatchDecisions, name="criteria", batch=fg.Batch(max_items=32))(
         decisions.text,
@@ -634,7 +670,7 @@ def _decision_graph(p):
     aggregates = p.view(
         "voice_results",
         f"""
-        SELECT concat(s._source, ':', s.speaker) AS _id,s._source AS model,s.speaker AS speaker,s.language,
+        SELECT concat(s.model, ':', s.speaker) AS _id,s.model,s.speaker AS speaker,s.language,
                count(DISTINCT s._id) AS samples,
                sum(CASE WHEN d.criterion.applicability='applicable' AND d.criterion.failed=false THEN 1 ELSE 0 END) AS passed,
                sum(CASE WHEN d.criterion.applicability='applicable' AND d.criterion.failed=true THEN 1 ELSE 0 END) AS failed,
@@ -644,7 +680,7 @@ def _decision_graph(p):
                avg(CASE WHEN d.criterion.name='wrong_speaker' THEN CAST(s.voice.voice_similarity AS DOUBLE) END) AS similarity,avg(CASE WHEN d.criterion.name='wrong_speaker' THEN CAST(s.asr.phonemes_per_second AS DOUBLE) END) AS rate
         FROM clips s JOIN (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS criterion FROM decisions) d ON s._id=d._id
         WHERE d.criterion.name != 'inconsistent_generations' OR s.repeat=0
-        GROUP BY s._source,s.speaker,s.language
+        GROUP BY s.model,s.speaker,s.language
     """,
     )
     aggregates["summary"] = fg.op(AggregateVoice, name="aggregate_voice")(
@@ -664,7 +700,7 @@ def _decision_graph(p):
     comparison = p.view(
         "model_comparison",
         """
-        SELECT concat(s._source, ':', s.language) AS _id,s._source AS model,s.language,
+        SELECT concat(s.model, ':', s.language) AS _id,s.model,s.language,
                count(*) AS takes,
                sum(CASE WHEN s.generated.status='ok' THEN 1 ELSE 0 END) AS generated,
                avg(CASE WHEN s.generated.status='ok' THEN least(CAST(s.asr.wer AS DOUBLE),1.0) ELSE 1.0 END) AS wer,
@@ -682,7 +718,7 @@ def _decision_graph(p):
             FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
             GROUP BY _id
         ) d ON s._id=d._id
-        GROUP BY s._source,s.language
+        GROUP BY s.model,s.language
     """,
     )
     return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison]

@@ -42,6 +42,14 @@ class Voice:
 
 
 @dataclass(frozen=True)
+class Checkpoint:
+    """How the benchmark runs one row of the `mv_checkpoints` table."""
+
+    revision: str | None = None
+    lang: str = "both"
+
+
+@dataclass(frozen=True)
 class SynthesisRequest:
     text: str
     language: Language

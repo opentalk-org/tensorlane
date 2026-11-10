@@ -16,6 +16,11 @@ def _rng_lock():
     return RLock()
 
 
+def checkpoint_model(model, weights):
+    """The model one take runs: the model's spec with the take's checkpoint file."""
+    return model if weights is None else {**model, "checkpoint": str(weights)}
+
+
 def synthesis_node(model, fn_synth):
     def synthesize(
         text: str,
@@ -32,6 +37,7 @@ def synthesis_node(model, fn_synth):
         reference_sha256: str | None,
         parameters: dict | None,
         paired_audio: dict | None,
+        weights: Path | None = None,
     ) -> GeneratedAudio:
         request = SynthesisRequest(
             text=text,
@@ -59,7 +65,9 @@ def synthesis_node(model, fn_synth):
         sample_rate, num_samples = None, None
         try:
             with _rng_lock():
-                sample_rate, num_samples = write_audio(fn_synth(model, request), output)
+                sample_rate, num_samples = write_audio(
+                    fn_synth(checkpoint_model(model, weights), request), output
+                )
             result["metrics"].update(waveform_metrics(output))
         except (GenerationLimitError, TimeoutError, ValueError) as error:
             output.write_bytes(b"")
@@ -119,6 +127,7 @@ def batch_synthesis_node(model, fn_synth):
         reference_sha256: list[str | None],
         parameters: list[dict | None],
         paired_audio: list[dict | None],
+        weights: list[Path] | None = None,
     ) -> list[GeneratedAudio]:
         requests = [
             SynthesisRequest(
@@ -144,7 +153,15 @@ def batch_synthesis_node(model, fn_synth):
             for i in range(len(text))
         ]
         started = time.monotonic()
-        outputs = fn_synth.batch(model, requests)
+        outputs = [None] * len(requests)
+        files = weights or [None] * len(requests)
+        for file in dict.fromkeys(files):
+            rows = [i for i, value in enumerate(files) if value == file]
+            made = fn_synth.batch(checkpoint_model(model, file), [requests[i] for i in rows])
+            if len(made) != len(rows):
+                raise ValueError("Synthesis batch returned the wrong number of outputs")
+            for i, output in zip(rows, made, strict=True):
+                outputs[i] = output
         results = []
         for output in outputs:
             path = Path(tempfile.mkdtemp(prefix="tts-benchmark-")) / "audio.wav"
@@ -177,8 +194,6 @@ def batch_synthesis_node(model, fn_synth):
                         num_samples=None,
                     )
                 )
-        if len(results) != len(requests):
-            raise ValueError("Synthesis batch returned the wrong number of outputs")
         return results
 
     return synthesize_batch
