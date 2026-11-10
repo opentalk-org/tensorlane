@@ -147,7 +147,7 @@ because the published code has no batched call or draws every row from one rando
 | Audio8 TTS Preview 0.6B | 601M | `audio8.py` |
 | Ming-3.0-TTS 0.5B | 1.48B | `ming.py`, the training-format checkpoint; its spec names local files, not a published revision |
 | Pocket-TTS v4 | 100M | `pocket.py`, the training-format checkpoint; its spec names local files, not a published revision |
-| Pocket TTS (Kyutai, English) | 100M | `pocket_base.py`; not run: the weights are gated and no token was available |
+| Pocket TTS (Kyutai, English) | 100M | `pocket_base.py` with `pocket_base_env/`; the weights are gated |
 | KittenTTS 2 (C++ CPU) | 1.7B | the weights of `kittentts2.py` in another runtime |
 | Sopro V2 Turbo (streaming) | 120M | the weights of `sopro.py` in streaming mode |
 | SteerTTS (no refiner) | 23.1M | `steertts.py` with `inference: {"flow": false}` |
