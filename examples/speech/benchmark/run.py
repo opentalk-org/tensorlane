@@ -146,7 +146,7 @@ def run_benchmark(
         ]
         if analysis_ops:
             p.worker(
-                "analysis", ops=analysis_ops, env=evaluation.worker_env, cpu=evaluation.threads, memory="8GB"
+                "analysis", ops=analysis_ops, env=evaluation.worker_env, cpu=evaluation.threads, memory="4GB"
             )
     job = p.run(*targets).wait()
     if job.status != "succeeded":
