@@ -266,6 +266,7 @@ function pager(prefix, current, count, label) {
   wrapper.style.visibility = count > 1 ? "visible" : "hidden";
 }
 function ranking() {
+  renderModelComparison(comparisonRows);
   const list = (data.voice_ranking || []).filter(
     (r) => languageFilter === "all" || r.language === languageFilter,
   );
@@ -879,7 +880,6 @@ function results() {
     )
     .join("");
   $("result-checks").hidden = false;
-  $("summary-models").hidden = false;
   $("summary-columns").hidden = false;
   $("voice-control").hidden = false;
   $("result-summary").hidden = false;
@@ -888,7 +888,6 @@ function results() {
   $("result-checks").style.gridTemplateRows =
     `repeat(${cards.length}, minmax(0, 1fr))`;
   $("result-checks").innerHTML = cards.join("");
-  renderModelComparison(comparisonRows);
   if (screen === "results") rememberContext();
 }
 function exportData() {

@@ -1551,10 +1551,9 @@ tr:last-child th {
 
 #results[data-mode="all"] .summary-columns,
 #results[data-mode="all"] .result-row {
-  grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.55fr) minmax(
-      0,
-      0.55fr
-    ) minmax(0, 1.7fr);
+  grid-template-columns:
+    minmax(0, 1.2fr) minmax(0, 0.55fr) minmax(0, 0.55fr)
+    minmax(0, 1.7fr);
   gap: 10px;
 }
 .summary-entry-links {
@@ -1581,4 +1580,25 @@ tr:last-child th {
 .summary-entry-links button:hover,
 .summary-entry-links button:focus-visible {
   background: #dbeafe;
+}
+
+#ranking {
+  grid-template-rows: auto auto minmax(0, 1fr) 30px;
+}
+#ranking #summary-models {
+  grid-row: auto;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  overflow: hidden;
+}
+#ranking .model-comparison table {
+  font-size: 11px;
+}
+#ranking .model-comparison th,
+#ranking .model-comparison td {
+  padding: 5px 10px;
+}
+#results[data-mode="all"] {
+  grid-template-rows: 28px 48px 18px minmax(0, 1fr);
 }
