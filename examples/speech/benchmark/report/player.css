@@ -260,3 +260,108 @@
   background: #dbeafe;
   color: #1d4ed8;
 }
+
+/* One transport bar with consistent control dimensions. */
+#player-workspace .benchmark-player {
+  grid-template-rows: minmax(0, 1fr) 48px;
+}
+#player-workspace .player-controls {
+  display: grid;
+  grid-template-columns: auto minmax(30px, 1fr) auto;
+  gap: 16px;
+  height: 48px;
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+}
+.player-playback-group,
+.player-action-group,
+.player-clock {
+  display: flex;
+  align-items: center;
+}
+.player-playback-group {
+  gap: 10px;
+}
+.player-action-group {
+  gap: 4px;
+  border-left: 1px solid var(--line);
+  padding-left: 12px;
+}
+.player-clock {
+  gap: 4px;
+  white-space: nowrap;
+}
+.player-clock-divider {
+  color: #a1a1aa;
+  font-size: 12px;
+}
+#player-workspace .player-play,
+#player-workspace .player-loop,
+#player-workspace .player-download {
+  height: 32px;
+  min-height: 32px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 8px;
+  font-weight: 500;
+  line-height: 1;
+  font-family: inherit;
+  font-size: 12px;
+  text-decoration: none;
+}
+#player-workspace .player-play {
+  width: 32px;
+  min-width: 32px;
+  padding: 0;
+}
+#player-workspace .player-loop,
+#player-workspace .player-download {
+  width: auto;
+  min-width: 32px;
+  border: 1px solid transparent;
+  color: #52525b;
+  background: transparent;
+}
+#player-workspace .player-loop:hover,
+#player-workspace .player-download:hover {
+  background: #f4f4f5;
+}
+#player-workspace .player-loop[aria-pressed="true"] {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #2563eb;
+}
+#player-workspace .player-controls svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+}
+#player-workspace .player-time,
+#player-workspace .player-duration {
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1;
+}
+@media (max-width: 740px) {
+  #player-workspace .player-controls {
+    gap: 10px;
+  }
+  .player-playback-group {
+    gap: 6px;
+  }
+  .player-action-group {
+    padding-left: 6px;
+    gap: 2px;
+  }
+  #player-workspace .player-action-group span {
+    display: none;
+  }
+  #player-workspace .player-loop,
+  #player-workspace .player-download {
+    padding: 0;
+    width: 32px;
+  }
+}
