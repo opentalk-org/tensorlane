@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import shutil
 import tempfile
 import time
@@ -104,11 +105,14 @@ def run_benchmark(
     full_scoring = {"acoustic", "asr", "voice", "utmos", "events", "artifacts"} <= set(evaluation.groups)
     referenced = full_scoring and any(v["references"] for v in speaker_rows)
     nodes = _nodes(config, evaluation.groups, full_scoring)
-    targets = _reference_graph(p, speaker_rows, nodes, evaluation) if referenced else []
-    rows = _sample_graph(p, tasks, model, fn_synth, nodes)
-    targets.append(rows)
+    if name == "references" or not re.fullmatch(r"[\w.-]+", name):
+        raise ValueError("A model name is letters, digits, '.', '-' and '_', and not 'references'")
+    clips = p.table("clips")
     if referenced:
-        targets.extend(_decision_graph(p))
+        clips.sources["references"] = _recordings(p, speaker_rows, evaluation)
+    clips.sources[name] = _takes(p, name, tasks, model, fn_synth)
+    nodes.measure(clips)
+    targets = [clips, *(_decision_graph(p) if referenced else [])]
     if evaluation.cluster:
         separate_generation = evaluation.generation_env is not None
         gpu_share = (0.5 if separate_generation else 1.0) if evaluation.device == "cuda" else 0
@@ -154,12 +158,14 @@ def run_benchmark(
         raise RuntimeError(f"Fieldgraph job {job.id}: {job.status}: {job._error}: {errors}")
     calibrations, reference_metrics = _reference_results(p, evaluation) if referenced else ({}, {})
     columns = [
-        *(k for k in tasks[0] if k != "id"),
+        *tasks[0],
         "generated",
         *evaluation.groups,
         *(["pronunciation"] if full_scoring else []),
     ]
-    stored = p.sql(f"SELECT _id,{','.join(columns)} FROM samples ORDER BY _pos").to_pylist()
+    stored = p.sql(
+        f"SELECT _id,{','.join(columns)} FROM clips WHERE _source = ? ORDER BY _pos", [name]
+    ).to_pylist()
     missing = [
         row["_id"]
         for row in stored
@@ -169,7 +175,8 @@ def run_benchmark(
         errors = p.sql("SELECT op,message FROM fg.errors WHERE job = ? LIMIT 3", [job.id]).to_pylist()
         raise RuntimeError(f"Fieldgraph job {job.id} left {len(missing)} sample rows incomplete: {errors}")
     if full_scoring and calibrations:
-        by_id = {r["_id"]: r["criteria"] for r in p.sql("SELECT _id,criteria FROM decisions").to_pylist()}
+        decided = p.sql("SELECT _id,criteria FROM decisions WHERE model = ?", [name]).to_pylist()
+        by_id = {r["_id"]: r["criteria"] for r in decided}
         if any(by_id.get(row["_id"]) is None for row in stored):
             raise RuntimeError(f"Fieldgraph job {job.id} left criterion decisions incomplete")
         for item in stored:
@@ -213,7 +220,7 @@ def run_benchmark(
             measurements["pronunciation"] = dict(
                 status=item["pronunciation"]["status"], metrics={}, details=item["pronunciation"]
             )
-        target = audio / (item["_id"] + ".wav")
+        target = audio / (item["id"] + ".wav")
         shutil.copyfile(p.get(generated["audio"]), target)
         names = [
             "model",
@@ -234,7 +241,7 @@ def run_benchmark(
         ]
         row = {k: item[k] for k in names if item.get(k) is not None}
         row.update(
-            id=item["_id"],
+            id=item["id"],
             speaker=item["speaker"],
             speaker_kind=item["speaker_kind"],
             audio=str(target),
@@ -245,7 +252,7 @@ def run_benchmark(
             num_samples=generated["num_samples"],
             metrics=metrics,
             measurements=measurements,
-            review=reviews.get(item["_id"], dict.fromkeys(GATES)),
+            review=reviews.get(item["id"], dict.fromkeys(GATES)),
         )
         if "criteria" in item:
             row["criteria"] = item["criteria"]
@@ -255,7 +262,10 @@ def run_benchmark(
         samples.append(row)
     result = build_result(samples, reviews)
     if full_scoring and calibrations:
-        ranked = [r["summary"] for r in p.sql("SELECT summary FROM voice_results").to_pylist()]
+        ranked = [
+            r["summary"]
+            for r in p.sql("SELECT summary FROM voice_results WHERE model = ?", [name]).to_pylist()
+        ]
         ranked.sort(
             key=lambda r: (
                 r["hard_failures"] > 0,
@@ -281,7 +291,8 @@ def run_benchmark(
     result["run"] = dict(
         framework="fieldgraph",
         job_id=job.id,
-        table="samples",
+        table="clips",
+        source=name,
         **({"cluster": evaluation.cluster} if evaluation.cluster else {"store": str(output / "store")}),
         suite=suite,
         languages=sorted({c["language"] for c in corpus}),
@@ -305,6 +316,16 @@ def run_benchmark(
             sha256=hashlib.sha256(CORPUS_PATH.read_bytes()).hexdigest(),
         ),
     )
+    if full_scoring and calibrations:
+        compared = p.sql(
+            "SELECT model,language,takes,generated,wer,cer,utmosv2,voice_similarity,"
+            "phonemes_per_second,passed,evaluated FROM model_comparison ORDER BY model,language"
+        ).to_pylist()
+        result["run"]["model_comparison"] = compared
+        result["run"]["model_pages"] = [
+            dict(id=model, label=model, url=f"../{model}/")
+            for model in sorted({r["model"] for r in compared})
+        ]
     length = [r for r in samples if "length_target" in r]
     if length:
         result["run"]["length_design"] = dict(
@@ -350,7 +371,10 @@ def _speaker_rows(voices):
 
 
 def _reference_results(p, evaluation):
-    reference_stored = p.sql("SELECT * FROM references ORDER BY _pos").to_pylist()
+    columns = ["sha256", "speaker", "generated", "features", *evaluation.groups]
+    reference_stored = p.sql(
+        f"SELECT _id,{','.join(columns)} FROM clips WHERE _source = 'references' ORDER BY _pos"
+    ).to_pylist()
     missing = [r["_id"] for r in reference_stored if any(r.get(group) is None for group in evaluation.groups)]
     if missing:
         raise RuntimeError(f"Reference scoring left {len(missing)} rows incomplete")
@@ -499,10 +523,11 @@ def _nodes(config, groups, full):
     return Nodes(measure, list(models.values()), list(metrics.values()))
 
 
-def _sample_graph(p, tasks, model, fn_synth, nodes):
+def _takes(p, name, tasks, model, fn_synth):
+    """The model's takes: one source of `clips`."""
     import fieldgraph as fg
 
-    rows = p.table("samples", tasks)
+    rows = p.table("takes_" + re.sub(r"\W", "_", name), tasks)
     batched = hasattr(fn_synth, "batch")
     node = batch_synthesis_node(model, fn_synth) if batched else synthesis_node(model, fn_synth)
     rows["generated"] = fg.op(
@@ -529,30 +554,52 @@ def _sample_graph(p, tasks, model, fn_synth, nodes):
         rows.parameters,
         rows.paired_audio,
     )
-    nodes.measure(rows)
     return rows
 
 
 def _decision_graph(p):
+    """Calibration from the reference recordings, then decisions and summaries per model.
+    Every view reads `clips`: the references by `_source = 'references'`, each model's
+    takes by its source name."""
     import fieldgraph as fg
 
+    groups = ",".join(
+        f"array_agg({column} ORDER BY primary_reference DESC,id) AS "
+        + ("identity" if column == "voice" else column)
+        for column in ["acoustic", "asr", "voice", "utmos", "generated", "features", "events", "artifacts"]
+    )
+    controls = p.view(
+        "voice_calibration",
+        f"SELECT speaker AS _id,speaker AS voice,{groups} FROM clips WHERE _source = 'references' GROUP BY speaker",
+    )
+    controls["thresholds"] = fg.op(CalibrationNode, name="calibrate_reference")(
+        controls.voice,
+        controls.acoustic,
+        controls.asr,
+        controls.identity,
+        controls.utmos,
+        controls.generated,
+        controls.features,
+        controls.events,
+        controls.artifacts,
+    )
     pronunciation_controls = p.view(
         "pronunciation_calibration",
-        "SELECT language AS _id,language,array_agg(pronunciation ORDER BY id) AS scores FROM references GROUP BY language",
+        "SELECT language AS _id,language,array_agg(pronunciation ORDER BY id) AS scores FROM clips WHERE _source = 'references' GROUP BY language",
     )
     pronunciation_controls["thresholds"] = fg.op(calibrate_pronunciation, name="calibrate_pronunciation")(
         pronunciation_controls.scores
     )
     repeats_table = p.view(
         "repeats",
-        "SELECT concat(speaker, ':', case_id) AS _id, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings, array_agg(asr.phonemes_per_second ORDER BY _id) AS rates, array_agg(features.intonation_profile ORDER BY _id) AS profiles, array_agg(features.word_durations ORDER BY _id) AS durations FROM samples GROUP BY speaker,case_id",
+        "SELECT concat(_source, ':', speaker, ':', case_id) AS _id, _source AS model, speaker, case_id, array_agg(voice.embedding ORDER BY _id) AS embeddings, array_agg(asr.phonemes_per_second ORDER BY _id) AS rates, array_agg(features.intonation_profile ORDER BY _id) AS profiles, array_agg(features.word_durations ORDER BY _id) AS durations FROM clips WHERE _source <> 'references' GROUP BY _source,speaker,case_id",
     )
     repeats_table["consistency"] = fg.op(
         batch_repeat_similarity, name="repeat_identity", batch=fg.Batch(max_items=32)
     )(repeats_table.embeddings, repeats_table.rates, repeats_table.profiles, repeats_table.durations)
     decisions = p.view(
         "decisions",
-        "SELECT s._id,s.text,s.generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,s.events,s.artifacts,s.pronunciation,pc.thresholds AS pronunciation_calibration,c.thresholds AS calibration,r.consistency AS repeat_similarity FROM samples s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s.speaker=r.speaker AND s.case_id=r.case_id JOIN pronunciation_calibration pc ON s.language=pc.language",
+        "SELECT s._id,s._source AS model,s.text,s.generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,s.events,s.artifacts,s.pronunciation,pc.thresholds AS pronunciation_calibration,c.thresholds AS calibration,r.consistency AS repeat_similarity FROM clips s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s._source=r.model AND s.speaker=r.speaker AND s.case_id=r.case_id JOIN pronunciation_calibration pc ON s.language=pc.language WHERE s._source <> 'references'",
     )
     decisions["criteria"] = fg.op(BatchDecisions, name="criteria", batch=fg.Batch(max_items=32))(
         decisions.text,
@@ -573,7 +620,7 @@ def _decision_graph(p):
     aggregates = p.view(
         "voice_results",
         f"""
-        SELECT s.speaker AS _id,s.speaker AS speaker,s.language,
+        SELECT concat(s._source, ':', s.speaker) AS _id,s._source AS model,s.speaker AS speaker,s.language,
                count(DISTINCT s._id) AS samples,
                sum(CASE WHEN d.criterion.applicability='applicable' AND d.criterion.failed=false THEN 1 ELSE 0 END) AS passed,
                sum(CASE WHEN d.criterion.applicability='applicable' AND d.criterion.failed=true THEN 1 ELSE 0 END) AS failed,
@@ -581,9 +628,9 @@ def _decision_graph(p):
                sum(CASE WHEN d.criterion.name IN ({hard_names}) AND d.criterion.failed=true THEN 1 ELSE 0 END) AS hard,
                avg(CASE WHEN d.criterion.name='skipped_words' AND d.criterion.applicability='applicable' THEN CAST(s.asr.wer AS DOUBLE) END) AS wer,avg(CASE WHEN d.criterion.name='skipped_words' AND d.criterion.applicability='applicable' THEN CAST(s.asr.cer AS DOUBLE) END) AS cer,avg(CASE WHEN d.criterion.name='wrong_speaker' THEN CAST(s.utmos.utmosv2 AS DOUBLE) END) AS utmos,
                avg(CASE WHEN d.criterion.name='wrong_speaker' THEN CAST(s.voice.voice_similarity AS DOUBLE) END) AS similarity,avg(CASE WHEN d.criterion.name='wrong_speaker' THEN CAST(s.asr.phonemes_per_second AS DOUBLE) END) AS rate
-        FROM samples s JOIN (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS criterion FROM decisions) d ON s._id=d._id
+        FROM clips s JOIN (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS criterion FROM decisions) d ON s._id=d._id
         WHERE d.criterion.name != 'inconsistent_generations' OR s.repeat=0
-        GROUP BY s.speaker,s.language
+        GROUP BY s._source,s.speaker,s.language
     """,
     )
     aggregates["summary"] = fg.op(AggregateVoice, name="aggregate_voice")(
@@ -600,10 +647,34 @@ def _decision_graph(p):
         aggregates.similarity,
         aggregates.rate,
     )
-    return [pronunciation_controls, repeats_table, decisions, aggregates]
+    comparison = p.view(
+        "model_comparison",
+        """
+        SELECT concat(s._source, ':', s.language) AS _id,s._source AS model,s.language,
+               count(*) AS takes,
+               sum(CASE WHEN s.generated.status='ok' THEN 1 ELSE 0 END) AS generated,
+               avg(CASE WHEN d.looping THEN NULL ELSE CAST(s.asr.wer AS DOUBLE) END) AS wer,
+               avg(CASE WHEN d.looping THEN NULL ELSE CAST(s.asr.cer AS DOUBLE) END) AS cer,
+               avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
+               avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
+               avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
+               sum(d.passed) AS passed,sum(d.evaluated) AS evaluated
+        FROM clips s JOIN (
+            SELECT _id,
+                   bool_or(c.name='not_stopping' AND c.failed=true) AS looping,
+                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed=false THEN 1 ELSE 0 END) AS passed,
+                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated
+            FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
+            GROUP BY _id
+        ) d ON s._id=d._id
+        GROUP BY s._source,s.language
+    """,
+    )
+    return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison]
 
 
-def _reference_graph(p, speaker_rows, nodes, evaluation):
+def _recordings(p, speaker_rows, evaluation):
+    """The voices' reference recordings: the `references` source of `clips`."""
     import fieldgraph as fg
 
     reference_tasks = []
@@ -626,27 +697,6 @@ def _reference_graph(p, speaker_rows, nodes, evaluation):
                     paired_audio=None,
                 )
             )
-    refs = p.table("references", reference_tasks)
+    refs = p.table("recordings", reference_tasks)
     refs["generated"] = fg.op(reference_audio, name="reference_audio")(refs.audio, refs.sha256)
-    nodes.measure(refs)
-    groups = ",".join(
-        f"array_agg({column} ORDER BY primary_reference DESC,id) AS "
-        + ("identity" if column == "voice" else column)
-        for column in ["acoustic", "asr", "voice", "utmos", "generated", "features", "events", "artifacts"]
-    )
-    controls = p.view(
-        "voice_calibration",
-        "SELECT speaker AS _id,speaker AS voice," + groups + " FROM references GROUP BY speaker",
-    )
-    controls["thresholds"] = fg.op(CalibrationNode, name="calibrate_reference")(
-        controls.voice,
-        controls.acoustic,
-        controls.asr,
-        controls.identity,
-        controls.utmos,
-        controls.generated,
-        controls.features,
-        controls.events,
-        controls.artifacts,
-    )
-    return [refs, controls]
+    return refs

@@ -48,7 +48,9 @@ Each voice needs at least two distinct recordings with transcripts. Relative pat
 
 Requests use literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, and conditioning fields). Operators receive those columns directly; no request JSON column is stored or parsed.
 
-Two kinds of nodes run on the samples and on the reference recordings:
+One project holds every model. The table `clips` has sources: `references`, the voices' reference recordings, and one source per model, named after it, with that model's takes. A run adds or updates its model's source; the other models' rows stay as they are and are not recomputed. Every node below is defined once on `clips` and runs for the rows of every source.
+
+Two kinds of nodes run on `clips`:
 
 - **Model nodes** (`models.py`) run one model or external tool and store its raw output. They compare and threshold nothing.
 
@@ -67,13 +69,15 @@ Two kinds of nodes run on the samples and on the reference recordings:
 
 A changed rule recomputes its logic node and what reads it. No model runs again: the per-cell cache returns every stored output.
 
-- `references.generated` imports reference audio as typed blobs.
-- `references.features` derives local tempo, aligned text errors, marked-ending pitch range, and spectral balance.
-- `voice_calibration` groups reference measurements by voice; `thresholds` stores typed reference baselines and criterion ranges.
-- `samples.generated` calls the caller's synthesis function once per uncached request.
-- `repeats.consistency` measures minimum identity similarity across references and seeds for the same voice and text.
-- `decisions.criteria` joins sample measurements, reference thresholds, and repeat similarity. Each criterion stores its value, allowed range, failure decision, applicability, and provenance.
-- `voice_results.summary` aggregates criteria and core metrics per voice through a separate cached operation.
+- `recordings.generated` imports reference audio as typed blobs; `takes_<model>.generated` calls the caller's synthesis function once per uncached request. Both are sources of `clips`.
+- `clips.features` derives local tempo, aligned text errors, marked-ending pitch range, and spectral balance.
+- `voice_calibration` groups the reference rows by voice; `thresholds` stores typed reference baselines and criterion ranges. All models share it.
+- `repeats.consistency` measures minimum identity similarity across references and seeds for the same model, voice and text.
+- `decisions.criteria` joins each take's measurements with the reference thresholds and repeat similarity. Each criterion stores its value, allowed range, failure decision, applicability, and provenance.
+- `voice_results.summary` aggregates criteria and core metrics per model and voice.
+- `model_comparison` is a SQL view: per model and language, the takes generated, mean WER, CER, UTMOS, similarity and speaking rate, and the checks passed. The page's comparison table and model switch read it.
+
+`python -m examples.speech.benchmark.render one/results.json two/results.json --output site` renders one page per model under `site/<model>/`, each with the current comparison.
 
 Changing the speaker encoder does not invalidate the transcript or UTMOS. Scores and decisions are native Fieldgraph structs; exported JSON and HTML read those rows.
 

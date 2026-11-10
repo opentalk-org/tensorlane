@@ -12,40 +12,6 @@ from .pronunciation import pronunciation_findings
 from .types import BenchmarkResult
 
 
-def _comparison_rows(result, label, languages=None):
-    rows = []
-    for language in sorted({v["language"] for v in result["voice_ranking"]}):
-        if languages is not None and language not in languages:
-            continue
-        voices = {v["voice"] for v in result["voice_ranking"] if v["language"] == language}
-        samples = [s for s in result["samples"] if s["speaker"] in voices]
-        metrics = {}
-        for key in ("wer", "cer", "utmosv2", "voice_similarity", "phonemes_per_second"):
-            values = [
-                s["metrics"][key]
-                for s in samples
-                if s["status"] == "ok"
-                and s["metrics"].get(key) is not None
-                and (key not in ("wer", "cer") or s["criteria"]["not_stopping"]["failed"] is not True)
-            ]
-            metrics[key] = sum(values) / len(values) if values else None
-        checks = [
-            c for s in samples for c in s["criteria"].values() if c.get("applicability") != "not_applicable"
-        ]
-        rows.append(
-            {
-                "model": label,
-                "language": language,
-                **metrics,
-                "generated": sum(s["status"] == "ok" for s in samples),
-                "takes": len(samples),
-                "passed": sum(c["failed"] is False for c in checks),
-                "evaluated": sum(c["failed"] is not None for c in checks),
-            }
-        )
-    return rows
-
-
 def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = None) -> Path:
     output = Path(output_dir or tempfile.mkdtemp(prefix="tts-review-"))
     output.mkdir(parents=True, exist_ok=True)
@@ -177,9 +143,28 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
     return output / "index.html"
 
 
+def render_models(results: list[BenchmarkResult], output_dir: str | Path) -> Path:
+    """One page per model under `output_dir/<model>/`, all with the comparison of the run
+    that saw the most models, and an index that opens the first."""
+    output = Path(output_dir)
+    latest = max(results, key=lambda r: len(r["run"].get("model_pages", [])))["run"]
+    for result in results:
+        result["run"].update(
+            model_comparison=latest.get("model_comparison", []), model_pages=latest.get("model_pages", [])
+        )
+        render_benchmark(result, output / next(iter(result["models"])))
+    first = next(iter(results[0]["models"]))
+    (output / "index.html").write_text(f'<!doctype html><meta http-equiv="refresh" content="0;url={first}/">')
+    return output / "index.html"
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("result", type=Path)
+    parser.add_argument("result", type=Path, nargs="+", help="results.json of one model, or of several")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    print(render_benchmark(json.loads(args.result.read_text()), args.output or args.result.parent))
+    results = [json.loads(path.read_text()) for path in args.result]
+    if len(results) == 1:
+        print(render_benchmark(results[0], args.output or args.result[0].parent))
+    else:
+        print(render_models(results, args.output or args.result[0].parent.parent))
