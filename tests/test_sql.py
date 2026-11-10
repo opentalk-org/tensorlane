@@ -1168,6 +1168,9 @@ def test_gc_and_compaction_keep_the_version_references_point_into(p):
     assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
     versions = {v["version"] for v in lance.dataset(path).versions()}
     assert len(versions) <= 4, f"only referenced and latest versions stay: {sorted(versions)}"
+    fg_cli(p, "gc", "t")
+    assert rows(p, "SELECT _id, x FROM head ORDER BY _id") == second, "gc of the input alone"
+    assert rows(p, f"SELECT _id, x FROM head FOR VERSION AS OF '{j1.id}' ORDER BY _id") == first
 
 
 def test_a_set_based_view_sees_columns_computed_in_the_same_job(p):

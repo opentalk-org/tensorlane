@@ -102,6 +102,7 @@ async fn child(dir: &Path, n: u64, collect: bool) {
                 &tables,
                 &catalog,
                 Duration::ZERO,
+                &Default::default(),
             ))
         })
     });

@@ -680,6 +680,28 @@ def test_a_client_owned_store_holds_the_projects_of_its_organization(tmp_path, m
         # Naming a different bucket for the organization later is refused.
         with pytest.raises(fg.PermissionDenied):
             client(cluster, monkeypatch, "rr", None, store="s3://elsewhere/c")
+        # Removing one project of the bucket leaves the other.
+        cli = {**cluster.base, "FG_CLUSTER": cluster.address, "FG_CA": cluster.ca}
+        subprocess.run([str(FG), "project", "rm", "pp"], env=cli, check=True, capture_output=True)
+        left = [
+            o["Key"]
+            for o in boto3.client(
+                "s3",
+                endpoint_url=s3,
+                aws_access_key_id="x",
+                aws_secret_access_key="x",
+                region_name="us-east-1",
+            ).list_objects_v2(Bucket="client-bucket", Prefix="c/")["Contents"]
+        ]
+        assert not any(k.startswith("c/pp/") for k in left), left
+        assert sorted(k for k in left if k.startswith("c/qq/")) == sorted(
+            k for k in keys if k.startswith("c/qq/")
+        )
+        assert not state.exists()
+        unset = subprocess.run(
+            [str(FG), "store", "unset", "local"], env=cluster.base, capture_output=True, text=True
+        )
+        assert unset.returncode != 0 and "local.qq" in unset.stderr, unset.stderr
     finally:
         cluster.close()
 
@@ -790,3 +812,56 @@ def test_fg_share_lets_another_organization_read_one_table(cluster, monkeypatch,
     with pytest.raises(Exception, match="not shared with organization"):
         rows(reader, "SELECT * FROM acme.speech.clips")
     assert rows(reader, "SELECT _id, x FROM clips") == [{"_id": "a", "x": 1}], "the fork keeps its rows"
+
+
+def test_tokens_secrets_and_stores_can_be_removed(cluster, monkeypatch):
+    tok = token(cluster, "--org", "aa")
+    env = {
+        **cluster.base,
+        "FG_CLUSTER": cluster.address,
+        "FG_TOKEN": tok,
+        "FG_PROJECT": "pp",
+        "FG_CA": cluster.ca,
+    }
+
+    def fg_(*args, **kw):
+        return subprocess.run([str(FG), *args], env=env, capture_output=True, text=True, **kw)
+
+    assert fg_("secret", "set", "NAME", input="v\n").returncode == 0
+    assert fg_("secret", "rm", "NAME").returncode == 0
+    gone = fg_("secret", "rm", "NAME")
+    assert gone.returncode != 0 and "NAME" in gone.stderr, gone.stderr
+
+    client(cluster, monkeypatch, "pp", tok)
+    tid = tok.removeprefix("fgt_").split("_")[0]
+    last = fg_("token", "revoke", tid)
+    assert last.returncode != 0 and "last" in last.stderr, last.stderr
+    token(cluster, "--owner")
+    assert fg_("token", "revoke", tid).returncode == 0
+    with pytest.raises(fg.PermissionDenied):
+        client(cluster, monkeypatch, "pp", tok)
+    assert fg_("token", "revoke", tid).returncode != 0
+
+    assert fg_("store", "set", "aa", "--role", "arn:aws:iam::1:role/r").returncode == 0
+    assert fg_("store", "unset", "aa").returncode == 0
+    assert "no client-owned store" in fg_("store", "unset", "aa").stderr
+
+
+def test_project_rm_removes_a_project_of_the_cluster(cluster, monkeypatch):
+    cluster.node("n", ["cpu"])
+    p = client(cluster, monkeypatch, "gone", None)
+    p.table("t", [{"id": "a", "x": 1}])
+    store = pathlib.Path(
+        rows(p, "SELECT store FROM fg.projects WHERE name = 'gone'")[0]["store"].removeprefix("file://")
+    )
+    assert store.exists()
+    env = {**cluster.base, "FG_CLUSTER": cluster.address, "FG_CA": cluster.ca}
+    subprocess.run([str(FG), "project", "rm", "gone"], env=env, check=True, capture_output=True)
+    assert not store.exists()
+    q = client(cluster, monkeypatch, "other", None)
+    assert rows(q, "SELECT name FROM fg.projects WHERE name = 'gone'") == []
+    again = client(cluster, monkeypatch, "gone", None)
+    assert rows(again, "SELECT name FROM fg.tables") == []
+    typo = subprocess.run([str(FG), "project", "rm", "never"], env=env, capture_output=True, text=True)
+    assert typo.returncode != 0 and "no project" in typo.stderr, typo.stderr
+    assert rows(q, "SELECT name FROM fg.projects WHERE name = 'never'") == []

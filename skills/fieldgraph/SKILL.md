@@ -47,7 +47,8 @@ Orient with one query, act with one script, verify, stop.
    | A job failed or hangs | [debug.md](references/debug.md) |
    | A job is slow, or measuring throughput: the op that limits it and why | [slow.md](references/slow.md) |
    | Ops, versions, jobs, history, code of a job | [sql.md](references/sql.md) |
-| Read a table of another project or organization, share one | [sql.md](references/sql.md) |
+   | Read a table of another project or organization, share one | [sql.md](references/sql.md) |
+   | Remove data now: a job, an op's cache, old versions, a secret, a project | [sql.md](references/sql.md) |
 
 3. **Verify.** `job = p.run(...).wait()`, then check `job.status == "succeeded"`: no row
    failed. `partial` means some rows failed and the rest committed; `failed` also means
@@ -71,5 +72,7 @@ Orient with one query, act with one script, verify, stop.
 | `cannot pickle` | The op holds a lock, socket or open file. Create it inside the function, or in a class op's `__init__`. |
 | `only editable tables` | `append`, `update` and `delete` work on tables made by `p.table` from rows or `None`, not on op outputs. |
 | `p.drop(…): … read it` | Drop or redefine the tables named first. |
+| `p.drop("job-…"): the current definition of … comes from it`, `… it recorded the current recipe of …`, `… it wrote the latest version of …` | The job's outputs are still current. Drop that table, or define it with other code and run it, then drop the job. |
+| `p.drop("job-…"): the job is running; cancel it first` | `p.job("job-…").cancel()`, then drop it. |
 | `is not shared with organization` | Check the `org.project.table` name first: a missing project or table gives the same answer. If it is right, the owning organization runs `fg share P.T --to <your org>` ([sql.md](references/sql.md)). |
 | `need … GB, more than the … GB its memory limit leaves for workers` | Each process reserves `memory=` (default 4GB): give `p.worker(..., memory=...)` its real peak. |

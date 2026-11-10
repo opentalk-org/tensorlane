@@ -733,7 +733,14 @@ impl SqlEngine {
                 if self.tables.tag_version(table, id).await?.is_some() {
                     return Ok((self.tables.at_tag(table, id).await?, None));
                 }
-                if self.catalog.is_collected(id).await? {
+                if self.catalog.is_collected(id).await?
+                    || self
+                        .catalog
+                        .tables_committed_by(id)
+                        .await?
+                        .iter()
+                        .any(|t| t == table)
+                {
                     return Err(Error::VersionGone(format!(
                         "{table} as of job {id} was removed by garbage collection (pin a job to keep its versions)"
                     )));

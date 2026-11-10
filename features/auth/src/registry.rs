@@ -279,6 +279,25 @@ impl Registry {
         Ok(token)
     }
 
+    /// `fg token revoke`: the token and the node certificates issued to it stop working.
+    pub fn revoke_token(&self, id: &str) -> Result<()> {
+        let id = id.strip_prefix(PREFIX).unwrap_or(id);
+        let id = id.split('_').next().unwrap_or(id);
+        self.update(|s| {
+            if !s.tokens.contains_key(id) {
+                return Err(Error::NotFound(format!("token {id:?}")));
+            }
+            if s.tokens.len() == 1 {
+                return Err(Error::Definition(format!(
+                    "token {id:?} is the cluster's last: without a token the cluster serves every process of its machine unchecked; create another first"
+                )));
+            }
+            s.tokens.remove(id);
+            s.certs.retain(|_, t| t != id);
+            Ok(())
+        })
+    }
+
     /// Whether the cluster has no token (it then serves its own machine only).
     pub fn is_open(&self) -> Result<bool> {
         Ok(self.read()?.tokens.is_empty())
@@ -336,6 +355,35 @@ impl Registry {
                     uri,
                 },
             );
+            Ok(())
+        })
+    }
+
+    /// `fg store unset`: `org`'s next projects use the cluster's store. Refused while one
+    /// of `projects` (`org.project` → its store) is in the bucket.
+    pub fn unset_store(&self, org: &str, projects: &BTreeMap<String, String>) -> Result<()> {
+        self.update(|s| {
+            let Some(c) = s.stores.get(org) else {
+                return Err(Error::NotFound(format!(
+                    "organization {org:?} has no client-owned store"
+                )));
+            };
+            let bucket = c.uri.as_deref().map(|u| u.trim_end_matches('/'));
+            let inside: Vec<&str> = projects
+                .iter()
+                .filter(|(name, store)| {
+                    org_of(name) == org
+                        && bucket.is_some_and(|b| store.starts_with(&format!("{b}/")))
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            if !inside.is_empty() {
+                return Err(Error::Definition(format!(
+                    "organization {org:?} keeps {} in its store; remove them first (fg project rm)",
+                    inside.join(", ")
+                )));
+            }
+            s.stores.remove(org);
             Ok(())
         })
     }

@@ -57,4 +57,7 @@ while a current definition comes from its graph (`Definitions::jobs`), a tag of 
 GC left names it or one of its calls, or a kept job's call continues from one of its calls.
 Its code bundle then goes with the blobs nothing names. Reading one of its removed versions
 raises `VersionGone`, naming the job: in `p.sql`, and when a view names that version at
-`p.run`.
+`p.run`. `p.drop(job)` (`drop_job`) removes one ended job's history at once, with the
+same check, except that only tags on a table's latest version count; it deletes the job's
+tags, so retention frees its versions. `fg gc TARGET` (`targets`) runs retention with no
+window on the target's datasets, keeping tags of pinned and running jobs.

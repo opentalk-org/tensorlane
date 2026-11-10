@@ -291,8 +291,22 @@ impl ProjectHost {
 
     /// Apply retention now, one run at a time per project.
     pub async fn collect(&self, retention: Duration) -> Result<fg_cache::GcReport> {
+        self.collect_now(retention, None).await
+    }
+
+    /// `fg gc [TARGET]`: retention, and retention 0 for `target` (a table or view,
+    /// `cache:<op>`, or a job, dropped first).
+    pub async fn collect_now(
+        &self,
+        retention: Duration,
+        target: Option<&str>,
+    ) -> Result<fg_cache::GcReport> {
         let _one = self.gc.lock().await;
-        fg_cache::collect(&self.tables, &self.catalog, retention).await
+        let now_for = match target {
+            Some(t) => fg_cache::targets(&self.tables, &self.catalog, t).await?,
+            None => BTreeSet::new(),
+        };
+        fg_cache::collect(&self.tables, &self.catalog, retention, &now_for).await
     }
 
     /// Apply retention (`FG_RETENTION`) every `GC_INTERVAL` while the host is open, from one
@@ -1345,6 +1359,19 @@ impl ProjectHost {
             .await
     }
 
+    /// `fg project rm`: every table, cache, blob and record of the project, refused while a
+    /// job is queued or running.
+    pub async fn remove_project(&self) -> Result<()> {
+        let _one = self.gc.lock().await;
+        fg_cache::remove_project(&self.tables, &self.catalog, &self.name).await
+    }
+
+    pub async fn remove_secret(&self, name: &str) -> Result<()> {
+        fg_secrets::SecretStore::open(self.catalog.clone())?
+            .remove(name)
+            .await
+    }
+
     /// Remove a column's recipe (`del t["c"]`): its cells read as NULL from now on.
     pub async fn delete_recipe(&self, table: &str, column: &str) -> Result<()> {
         self.catalog
@@ -1445,6 +1472,21 @@ impl ProjectHost {
     /// becomes its latest, so its name starts clean and its earlier versions stay readable
     /// until retention. Refused while a current definition or a running job reads it.
     pub async fn drop_table(&self, name: &str) -> Result<()> {
+        if name.starts_with("job-") {
+            let _one = self.gc.lock().await;
+            return fg_cache::drop_job(&self.tables, &self.catalog, name)
+                .await
+                .map(|_| ());
+        }
+        if let Some(op) = name.strip_prefix("cache:") {
+            if !self.catalog.ops().await?.iter().any(|o| o.name == op) {
+                return Err(Error::NotFound(format!(
+                    "p.drop({name:?}): no op {op:?} in fg.ops"
+                )));
+            }
+            self.tables.delete(name, "true").await?;
+            return Ok(());
+        }
         let defs = fg_system::definitions(&self.catalog).await?;
         if !defs.tables.contains_key(name) {
             return Err(Error::NotFound(format!(

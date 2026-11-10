@@ -62,6 +62,11 @@ enum Command {
         #[command(subcommand)]
         action: WorkerAction,
     },
+    /// Remove a project.
+    Project {
+        #[command(subcommand)]
+        action: ProjectAction,
+    },
     /// Store a secret for fg.secret(NAME).
     Secret {
         #[command(subcommand)]
@@ -72,8 +77,10 @@ enum Command {
     Sql { query: String },
     /// Apply retention now (the coordinator and test mode apply it every hour): to a local
     /// project (`FG_PROJECT`, `FG_STORE`), or one on the cluster `FG_CLUSTER`. The window
-    /// is `FG_RETENTION` (default 7d).
-    Gc,
+    /// is `FG_RETENTION` (default 7d). With TARGET (a table or view, `cache:<op>`, or a
+    /// job, which is dropped first as `p.drop(job)`), TARGET's data goes now, as with no
+    /// window.
+    Gc { target: Option<String> },
     /// Print the project's pipeline as a box diagram in a markdown ```text fence: the
     /// definitions its jobs were submitted with, or with JOB what that job ran and its
     /// per-op done/cached counts. The store, cluster and project default to `FG_STORE`,
@@ -172,10 +179,21 @@ enum WorkerAction {
 }
 
 #[derive(Subcommand)]
+enum ProjectAction {
+    /// Remove project P (`FG_STORE` locally, else on `FG_CLUSTER`): its tables, caches,
+    /// blobs, secrets and every system table row. Refused while a job of it is queued or
+    /// running.
+    Rm { project: String },
+}
+
+#[derive(Subcommand)]
 enum SecretAction {
     /// The value is read from stdin (never an argument, so `ps` cannot see it). With
     /// `FG_CLUSTER`, it goes to that cluster's secret store for `FG_PROJECT`.
     Set { name: String },
+    /// Remove secret NAME (of `FG_PROJECT`, on `FG_CLUSTER` if set): calls that name it
+    /// fail from then on as if it was never set.
+    Rm { name: String },
 }
 
 #[derive(Subcommand)]
@@ -198,6 +216,10 @@ enum TokenAction {
         #[arg(long)]
         policy: Option<PathBuf>,
     },
+    /// Revoke a token by its id (the part after `fgt_`, before `_`), and the node
+    /// certificates issued to it: every connection that presents it is refused from then
+    /// on. Run it where `fg server` runs.
+    Revoke { id: String },
 }
 
 #[derive(Subcommand)]
@@ -211,6 +233,9 @@ enum StoreAction {
         #[arg(long)]
         role: String,
     },
+    /// Stop using organization ORG's client-owned store: its projects go back to the
+    /// cluster's store. Their data stays in the bucket.
+    Unset { org: String },
 }
 
 /// The project: `project`, else `FG_PROJECT`.
@@ -719,32 +744,40 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 _ => std::process::exit(1),
             }
         }
-        Command::Gc => {
+        Command::Gc { target } => {
             let retention = std::env::var("FG_RETENTION").ok();
             let r = match std::env::var("FG_CLUSTER") {
                 Ok(address) => {
                     cluster_client(&address, None)
                         .await?
-                        .call("gc", serde_json::json!({"retention": retention}))
+                        .call(
+                            "gc",
+                            serde_json::json!({"retention": retention, "target": target}),
+                        )
                         .await?
                 }
                 Err(_) => {
                     let (tables, catalog) = local_project(None, None).await?;
                     let retention = fg_cache::retention(retention.as_deref())?;
-                    fg_cache::collect(&tables, &catalog, retention)
+                    let now_for = match &target {
+                        Some(t) => fg_cache::targets(&tables, &catalog, t).await?,
+                        None => Default::default(),
+                    };
+                    fg_cache::collect(&tables, &catalog, retention, &now_for)
                         .await?
                         .to_json()
                 }
             };
             println!(
-                "collected {} jobs ({} with their history), {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies",
+                "collected {} jobs ({} with their history), {} versions ({} bytes), {} cache entries, {} blobs, {} moved copies, {} exited workers",
                 r["jobs_collected"],
                 r["jobs_forgotten"],
                 r["versions_removed"],
                 r["bytes_removed"],
                 r["cache_entries_removed"],
                 r["blobs_removed"],
-                r["copies_removed"]
+                r["copies_removed"],
+                r["workers_removed"]
             );
             for c in r["columns_dropped"].as_array().into_iter().flatten() {
                 println!("dropped removed column {}", c.as_str().unwrap_or_default());
@@ -774,6 +807,50 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
             }
         }
+        Command::Secret {
+            action: SecretAction::Rm { name },
+        } => match std::env::var("FG_CLUSTER") {
+            Ok(address) => {
+                cluster_client(&address, None)
+                    .await?
+                    .call("remove_secret", serde_json::json!({"name": name}))
+                    .await?;
+            }
+            Err(_) => {
+                let (_, catalog) = local_project(None, None).await?;
+                fg_secrets::SecretStore::open(catalog)?
+                    .remove(&name)
+                    .await?;
+            }
+        },
+        Command::Project {
+            action: ProjectAction::Rm { project },
+        } => match std::env::var("FG_CLUSTER") {
+            Ok(address) => {
+                cluster_client(&address, Some(project))
+                    .await?
+                    .call("remove_project", serde_json::json!({}))
+                    .await?;
+            }
+            Err(_) => {
+                let (tables, catalog) = local_project(Some(project.clone()), None).await?;
+                fg_cache::remove_project(&tables, &catalog, &project).await?;
+                let cache = PathBuf::from(std::env::var("HOME").unwrap_or_default())
+                    .join(".cache/fieldgraph")
+                    .join(&project);
+                match std::fs::remove_dir_all(&cache) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
+                    _ => {}
+                }
+            }
+        },
+        Command::Token {
+            action: TokenAction::Revoke { id },
+        } => fg_auth::Registry::at(&state_dir()).revoke_token(&id)?,
+        Command::Store {
+            action: StoreAction::Unset { org },
+        } => fg_auth::Registry::at(&state_dir())
+            .unset_store(&org, &fg_jobs::known_stores(&state_dir())?)?,
         Command::Share { table, to, revoke } => {
             let (project, table) = table
                 .rsplit_once('.')

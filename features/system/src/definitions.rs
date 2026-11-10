@@ -45,9 +45,9 @@ pub struct Definitions {
     pub tables: BTreeMap<String, Defined>,
     /// Names of ops that wrote a table, a column or a view once and no longer do.
     pub replaced: BTreeSet<String>,
-    /// The jobs whose graphs hold a part of a current definition: without them the
-    /// definitions would change.
-    pub jobs: BTreeSet<String>,
+    /// The jobs whose graphs hold a part of a current definition, each with a table it
+    /// defines: without them the definitions would change.
+    pub jobs: BTreeMap<String, String>,
 }
 
 impl Definitions {
@@ -254,17 +254,18 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         .filter(|w| !writing.contains(w))
         .cloned()
         .collect();
-    let jobs = tables
-        .values()
-        .flat_map(|d| {
-            d.parts
-                .values()
-                .map(|(_, j)| j)
-                .chain(&d.doc_job)
-                .chain([&d.job])
-                .cloned()
-        })
-        .collect();
+    let mut jobs = BTreeMap::new();
+    for (name, d) in &tables {
+        for job in d
+            .parts
+            .values()
+            .map(|(_, j)| j)
+            .chain(&d.doc_job)
+            .chain([&d.job])
+        {
+            jobs.entry(job.clone()).or_insert_with(|| name.clone());
+        }
+    }
     Ok(Definitions {
         tables,
         replaced,

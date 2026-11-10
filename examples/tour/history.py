@@ -181,6 +181,20 @@ def run(p: fg.Project, check, tmp: pathlib.Path, shop, mode) -> None:
         p.run(nums, fg.op(total)(nums), follow=True)
     check("definition and planning errors raise before any work", True)
 
+    # Dropping one job removes its history; its versions are gone.
+    scratch = p.table("scratch", [{"id": "a", "v": 1}])
+    scratch["d"] = fg.op(double)(scratch.v)
+    old = p.run(scratch.d).wait()
+    scratch["d"] = fg.op(gated)(scratch.v, gate=str(gate))
+    p.run(scratch.d).wait()
+    p.drop(old.id)
+    with raises(fg.VersionGone):
+        p.sql(f"SELECT * FROM scratch FOR VERSION AS OF '{old.id}'").to_arrow()
+    check(
+        "p.drop(job): its fg.jobs row and versions go",
+        p.sql("SELECT id FROM fg.jobs WHERE id = ?", [old.id]).to_pylist() == [],
+    )
+
     # The CLI reads the same project: `fg sql`, `fg gc`.
     env = mode.env(p)
     out = fg_cli(

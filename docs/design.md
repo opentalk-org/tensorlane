@@ -108,7 +108,7 @@ The complete surface, with exact signatures, is [api/fieldgraph.pyi](api/fieldgr
 | `Job` | `id`, `status`, `wait`, `cancel`, `progress`, `logs`, `pin` |
 | `Result` | iterate Arrow batches, `to_arrow`, `to_pandas`, `to_pylist` |
 | SQL | `FOR VERSION AS OF`; system tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers` (with each process's `status` and `reason`), `fg.recipes`, `fg.tables` (each table and view with its doc, columns, types, ops, rows, bytes, project, organization and shares), `fg.edges` (each input of each table and value of a job's graph, with each op's live `rows_in`, `queued` and the seconds its stage waited), `fg.projects`, `fg.nodes` (node runtimes and the leases they hold); per-row `_id`, `_pos`, `_job`, `_parent`, `_call`, `_cursor`, `_source`; external Iceberg/Delta/Parquet snapshots; `project.table` of the organization and shared `org.project.table` |
-| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set`, `fg sql`, `fg gc`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`), `fg store set`, `fg share` (`--to`, `--revoke`), `fg update` |
+| CLI | `fg server`, `fg node` (`--runtime process\|docker\|k3s`, `--memory`), `fg worker start` / `stop`, `fg secret set` / `rm`, `fg project rm`, `fg sql`, `fg gc [TARGET]`, `fg diagram` (`--json`), `fg wait`, `fg ui` (`--listen`), `fg token create` (`--org`, `--node`, `--owner`) / `revoke`, `fg store set` / `unset`, `fg share` (`--to`, `--revoke`), `fg update` |
 | Errors | Exception classes `RecipeConflict`, `VersionGone`, `PermissionDenied` |
 
 **Stability rule.**
@@ -197,6 +197,9 @@ stay readable. The current ones are what the next script builds on:
 - `p.drop(name)` removes a table or view from the current definitions. An empty version
   becomes its latest, so the name starts clean; earlier versions stay readable until
   retention. It fails while a current definition or a running job reads the table.
+- `p.drop(job_id)` removes a job's history now, as retention would (below), pinned or not.
+  It fails while the job is queued or running, or while a current definition or a table's
+  latest version comes from it. `p.drop("cache:<op>")` empties the op's cache.
 
 **Running a stored recipe.** A script that lists a column it does not define, such as
 `p.run(p.table("clips").text)`, or a table with such a column, runs the column's current
@@ -1101,6 +1104,8 @@ it.
   organization with host labels; an operator node token (`--node` without `--org`) serves
   every organization within its host policy; the owner token is a client of every
   organization. Clients read theirs from `FG_TOKEN` or `~/.fieldgraph/credentials`.
+  `fg token revoke ID` refuses the token and the node certificates issued to it on every
+  new connection.
 - **TLS** on every TCP connection; nodes use mutual TLS bound to their token.
 - **The organization is the boundary.** A project groups tables, ops and jobs inside one
   organization.
@@ -1529,7 +1534,13 @@ that root name (the latest, those inside the window, the tagged ones), and delet
 copies a move left behind.
 - **When.** The coordinator (`fg server`) and test mode apply retention to every project
   they have open once an hour, from an hour after opening it; `fg gc` applies it now
-  (with `FG_CLUSTER`, on the coordinator). A project nothing opened since the coordinator
+  (with `FG_CLUSTER`, on the coordinator). `fg gc TARGET` also applies retention 0 to one
+  table, view or `cache:<op>`; for a job, it drops the job first and applies it to every
+  table the job wrote. Lance removes a table's versions by age, so all of their versions
+  but the latest and those of pinned or running jobs go, not only the job's. Blobs are
+  pruned as with `FG_RETENTION=0`, in every store root: those no version left names go.
+- **Workers.** Retention removes the `fg.workers` rows of exited processes started before
+  the window. A project nothing opened since the coordinator
   started is collected once a client or job opens it. Runs on one open project never
   overlap.
 - **Beside running jobs.** GC runs while jobs commit. For each queued or running job it

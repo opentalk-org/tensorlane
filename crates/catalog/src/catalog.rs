@@ -1148,6 +1148,56 @@ impl Catalog {
     /// Remove the history of `jobs` (retention): their rows in `jobs` and in every table that
     /// records something per job. `collected` keeps them, so reading a version of one is
     /// `VersionGone`, naming the job.
+    /// The other projects of the catalog whose store is `store`.
+    pub async fn others_in_store(&self, store: &str) -> Result<Vec<String>> {
+        let rows = sqlx::query("SELECT name FROM projects WHERE name <> $1 AND store = $2")
+            .bind(&self.project)
+            .bind(store)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter().map(|r| r.try_get(0).map_err(err)).collect()
+    }
+
+    /// `fg project rm`: every row of the project, in one transaction.
+    pub async fn forget_project(&self) -> Result<()> {
+        let mut tx = self.pool.begin().await.map_err(err)?;
+        for sql in [
+            "DELETE FROM counters WHERE project = $1",
+            "DELETE FROM tables WHERE project = $1",
+            "DELETE FROM table_versions WHERE project = $1",
+            "DELETE FROM recipes WHERE project = $1",
+            "DELETE FROM ops WHERE project = $1",
+            "DELETE FROM jobs WHERE project = $1",
+            "DELETE FROM calls WHERE project = $1",
+            "DELETE FROM workers WHERE project = $1",
+            "DELETE FROM secrets WHERE project = $1",
+            "DELETE FROM shares WHERE project = $1",
+            "DELETE FROM views WHERE project = $1",
+            "DELETE FROM logs WHERE project = $1",
+            "DELETE FROM leases WHERE project = $1",
+            "DELETE FROM collected WHERE project = $1",
+            "DELETE FROM limited WHERE project = $1",
+            "DELETE FROM codes WHERE project = $1",
+            "DELETE FROM identities WHERE project = $1",
+            "DELETE FROM stores WHERE project = $1",
+            "DELETE FROM locations WHERE project = $1",
+            "DELETE FROM job_graphs WHERE project = $1",
+            "DELETE FROM job_code WHERE project = $1",
+            "DELETE FROM drops WHERE project = $1",
+            "DELETE FROM disk_cached WHERE project = $1",
+            "DELETE FROM sources WHERE project = $1",
+            "DELETE FROM projects WHERE name = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&self.project)
+                .execute(&mut *tx)
+                .await
+                .map_err(err)?;
+        }
+        tx.commit().await.map_err(err)
+    }
+
     pub async fn forget_jobs(&self, jobs: &[String]) -> Result<()> {
         let mut tx = self.pool.begin().await.map_err(err)?;
         for job in jobs {
@@ -1438,6 +1488,19 @@ impl Catalog {
         Ok(())
     }
 
+    /// Remove the exited workers started before `before` (µs); how many.
+    pub async fn forget_workers(&self, before: i64) -> Result<u64> {
+        let done = sqlx::query(
+            "DELETE FROM workers WHERE project = $1 AND status = 'exited' AND started < $2",
+        )
+        .bind(&self.project)
+        .bind(before)
+        .execute(&self.pool)
+        .await
+        .map_err(err)?;
+        Ok(done.rows_affected())
+    }
+
     pub async fn workers(&self) -> Result<Vec<WorkerRow>> {
         let rows = sqlx::query("SELECT name, process, host, env, cpu, gpu, memory, ops, transport, started, alive, status, reason FROM workers WHERE project = $1 ORDER BY started")
             .bind(&self.project)
@@ -1517,6 +1580,17 @@ impl Catalog {
         Ok(out)
     }
 
+    /// Remove a secret; whether it existed.
+    pub async fn remove_secret(&self, name: &str) -> Result<bool> {
+        let done = sqlx::query("DELETE FROM secrets WHERE project = $1 AND name = $2")
+            .bind(&self.project)
+            .bind(name)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(done.rows_affected() > 0)
+    }
+
     pub async fn secret(&self, name: &str) -> Result<Option<String>> {
         let row = sqlx::query("SELECT value FROM secrets WHERE project = $1 AND name = $2")
             .bind(&self.project)
@@ -1581,6 +1655,7 @@ fn call_row(r: &AnyRow) -> Result<CallRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WorkerStatus;
 
     /// `(table, column)` of every catalog table, sorted.
     async fn columns(cat: &Catalog, sql: &'static str) -> Vec<(String, String)> {
@@ -1695,6 +1770,44 @@ mod tests {
         assert_eq!(cat.content_version("t", 4, &frames).await.unwrap(), 3);
         assert_eq!(cat.content_version("t", 2, &frames).await.unwrap(), 1);
         assert_eq!(cat.content_version("t", 4, &[]).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn forget_workers_removes_exited_workers_started_before_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("c.db").display());
+        let cat = Catalog::open(&url, "p", "/s").await.unwrap();
+        let worker = |process: &str, started, status| WorkerRow {
+            name: "w".into(),
+            process: process.into(),
+            host: "h".into(),
+            env: None,
+            cpu: 1.0,
+            gpu: 0.0,
+            memory: "1G".into(),
+            ops: "[]".into(),
+            transport: "shm".into(),
+            started,
+            alive: false,
+            status,
+            reason: None,
+        };
+        for w in [
+            worker("old-exited", 1, WorkerStatus::Exited),
+            worker("old-running", 1, WorkerStatus::Running),
+            worker("new-exited", 10, WorkerStatus::Exited),
+        ] {
+            cat.upsert_worker(&w).await.unwrap();
+        }
+        assert_eq!(cat.forget_workers(5).await.unwrap(), 1);
+        let left: Vec<String> = cat
+            .workers()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|w| w.process)
+            .collect();
+        assert_eq!(left, ["old-running", "new-exited"]);
     }
 
     #[tokio::test]

@@ -26,6 +26,7 @@ use crate::{JobOutcome, ProjectHost};
 
 mod actors;
 mod fleet;
+pub use fleet::known_stores;
 mod version;
 
 /// The implicit CPU worker serving every op no `p.worker` names (design §3.8).
@@ -2971,6 +2972,20 @@ impl Server {
                 .await?;
             return Ok(Value::Null);
         }
+        if method == "remove_project" {
+            let opened = self
+                .known
+                .lock()
+                .unwrap()
+                .get(project)
+                .is_some_and(|k| k.store.is_some());
+            if !opened {
+                self.forget_project_record(project);
+                return Err(Error::NotFound(format!(
+                    "fg project rm: the cluster has no project {project:?}"
+                )));
+            }
+        }
         let host = self.project(project).await?;
         let v: Value = match method {
             "declare" => json!(
@@ -3121,6 +3136,21 @@ impl Server {
                     .await?;
                 Value::Null
             }
+            "remove_project" => {
+                host.remove_project().await?;
+                self.projects.lock().await.remove(project);
+                self.forget_project_record(project);
+                let cache = self.opts.cache_dir.join(project);
+                match std::fs::remove_dir_all(&cache) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e)?,
+                    _ => {}
+                }
+                Value::Null
+            }
+            "remove_secret" => {
+                host.remove_secret(arg_str(&args, "name")?).await?;
+                Value::Null
+            }
             "job_graph" => json!(host.job_graph(arg_str(&args, "job")?).await?),
             "job_code" => {
                 let job = arg_str(&args, "job")?;
@@ -3146,7 +3176,9 @@ impl Server {
             "store_uri" => json!(host.store.uri()),
             "gc" => {
                 let retention = fg_cache::retention(args["retention"].as_str())?;
-                host.collect(retention).await?.to_json()
+                host.collect_now(retention, args["target"].as_str())
+                    .await?
+                    .to_json()
             }
             "stop_worker" => json!(self.stop_worker(project, arg_str(&args, "worker")?).await?),
             other => return Err(Error::Protocol(format!("unknown call {other:?}"))),

@@ -9,7 +9,8 @@ mod keyset;
 mod probe;
 mod store;
 
-pub use gc::{GC_INTERVAL, GcReport, collect, retention};
+pub use gc::{GC_INTERVAL, GcReport, collect, retention, targets};
+pub use history::{drop_job, remove_project};
 pub use keys::{cell_keys, hash_row_values};
 pub use keyset::KeySet;
 
