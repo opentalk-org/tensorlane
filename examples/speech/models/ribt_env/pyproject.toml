@@ -1,0 +1,9 @@
+[project]
+name = "ribt-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.13"
+# `ribt-tts` is not a Python package: build github.com/muni-works/ribt at commit
+# e729c299bd095817577a47b4bb004361ac1d1843 with cargo (`--features cuda` or `cpu`) and put it on PATH.
+dependencies = ["librosa", "soundfile", "numpy", "huggingface-hub", "pyarrow", "pandas", "cloudpickle"]
+[tool.uv]
+package = false
