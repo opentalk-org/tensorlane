@@ -1,0 +1,10 @@
+[project]
+name = "fish-15-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.10,<3.11"
+dependencies = [
+  "fish-speech @ git+https://github.com/fishaudio/fish-speech@7902e408c85b37193ce3f3c2361ca3c76be0d533",
+  "torchaudio", "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
