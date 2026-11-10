@@ -260,7 +260,8 @@ class PredictMos:
                         input_dir=directory,
                         device=self.device,
                         batch_size=min(16, len(group)),
-                        num_workers=min(self.config.get("threads", 4), (len(group) + 1) // 2),
+                        # The cost is each clip's spectrograms, computed in the loader processes.
+                        num_workers=min(16, len(group)),
                         num_repetitions=self.config.get("utmos_repetitions", 2),
                         verbose=False,
                     )
