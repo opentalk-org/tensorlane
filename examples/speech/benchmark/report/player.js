@@ -1,0 +1,611 @@
+(() => {
+  const players = new WeakMap();
+  const cache = new Map();
+  const queue = [];
+  let context;
+  let analyzing = false;
+  let sequence = 0;
+  const requests = new Map();
+
+  function analysisWorker() {
+    function fft(real, imag) {
+      const n = real.length;
+      for (let i = 1, j = 0; i < n; i++) {
+        let bit = n >> 1;
+        for (; j & bit; bit >>= 1) j ^= bit;
+        j ^= bit;
+        if (i < j) {
+          [real[i], real[j]] = [real[j], real[i]];
+          [imag[i], imag[j]] = [imag[j], imag[i]];
+        }
+      }
+      for (let size = 2; size <= n; size <<= 1) {
+        const angle = (-2 * Math.PI) / size;
+        const stepReal = Math.cos(angle),
+          stepImag = Math.sin(angle);
+        for (let offset = 0; offset < n; offset += size) {
+          let wr = 1,
+            wi = 0;
+          for (let j = 0; j < size / 2; j++) {
+            const a = offset + j,
+              b = a + size / 2;
+            const tr = wr * real[b] - wi * imag[b];
+            const ti = wr * imag[b] + wi * real[b];
+            real[b] = real[a] - tr;
+            imag[b] = imag[a] - ti;
+            real[a] += tr;
+            imag[a] += ti;
+            const next = wr * stepReal - wi * stepImag;
+            wi = wr * stepImag + wi * stepReal;
+            wr = next;
+          }
+        }
+      }
+    }
+    self.onmessage = ({ data }) => {
+      try {
+        const { id, samples, rate } = data;
+        const nfft = 2048,
+          bands = 64,
+          buckets = 1024;
+        const frames = Math.max(
+          1,
+          Math.min(512, Math.ceil(samples.length / 512)),
+        );
+        const wave = new Float32Array(buckets * 2);
+        let peak = 0;
+        for (let b = 0; b < buckets; b++) {
+          const lo = Math.floor((b * samples.length) / buckets);
+          const hi = Math.min(
+            samples.length,
+            Math.max(lo + 1, Math.floor(((b + 1) * samples.length) / buckets)),
+          );
+          let min = 0,
+            max = 0;
+          for (let i = lo; i < hi; i++) {
+            min = Math.min(min, samples[i]);
+            max = Math.max(max, samples[i]);
+          }
+          wave[b * 2] = min;
+          wave[b * 2 + 1] = max;
+          peak = Math.max(peak, -min, max);
+        }
+        const mel = (hz) => 2595 * Math.log10(1 + hz / 700);
+        const hz = (value) => 700 * (10 ** (value / 2595) - 1);
+        const maximum = Math.min(8000, rate / 2);
+        const edges = Array.from({ length: bands + 2 }, (_, i) =>
+          hz((mel(maximum) * i) / (bands + 1)),
+        );
+        const filters = Array.from({ length: bands }, (_, b) => {
+          const weights = [];
+          for (
+            let k = Math.max(0, Math.floor((edges[b] * nfft) / rate));
+            k <= Math.min(nfft / 2, Math.ceil((edges[b + 2] * nfft) / rate));
+            k++
+          ) {
+            const frequency = (k * rate) / nfft;
+            const value = Math.max(
+              0,
+              Math.min(
+                (frequency - edges[b]) / (edges[b + 1] - edges[b]),
+                (edges[b + 2] - frequency) / (edges[b + 2] - edges[b + 1]),
+              ),
+            );
+            if (value) weights.push([k, value]);
+          }
+          return weights;
+        });
+        const window = Float64Array.from(
+          { length: nfft },
+          (_, i) => 0.5 * (1 - Math.cos((2 * Math.PI * i) / (nfft - 1))),
+        );
+        const powers = new Float32Array(frames * bands);
+        const real = new Float64Array(nfft),
+          imag = new Float64Array(nfft);
+        let highest = -120;
+        for (let frame = 0; frame < frames; frame++) {
+          const center = Math.round(
+            (frame * Math.max(0, samples.length - 1)) / Math.max(1, frames - 1),
+          );
+          real.fill(0);
+          imag.fill(0);
+          for (let i = 0; i < nfft; i++)
+            real[i] = (samples[center + i - nfft / 2] || 0) * window[i];
+          fft(real, imag);
+          for (let band = 0; band < bands; band++) {
+            let power = 0;
+            for (const [bin, weight] of filters[band])
+              power += (weight * (real[bin] ** 2 + imag[bin] ** 2)) / nfft ** 2;
+            const db = 10 * Math.log10(Math.max(1e-12, power));
+            powers[frame * bands + band] = db;
+            highest = Math.max(highest, db);
+          }
+        }
+        const image = new Uint8Array(powers.length);
+        if (highest > -119)
+          for (let i = 0; i < powers.length; i++)
+            image[i] = Math.round(
+              255 * Math.max(0, Math.min(1, (powers[i] - highest + 80) / 80)),
+            );
+        self.postMessage(
+          {
+            id,
+            wave,
+            peak,
+            image,
+            frames,
+            bands,
+            maximum,
+            duration: samples.length / rate,
+          },
+          [wave.buffer, image.buffer],
+        );
+      } catch (error) {
+        self.postMessage({ id: data.id, error: error.message });
+      }
+    };
+  }
+
+  const workerURL = URL.createObjectURL(
+    new Blob([`(${analysisWorker.toString()})()`], { type: "text/javascript" }),
+  );
+  const worker = new Worker(workerURL);
+  worker.onmessage = ({ data }) => {
+    const pending = requests.get(data.id);
+    if (!pending) return;
+    requests.delete(data.id);
+    data.error ? pending.reject(new Error(data.error)) : pending.resolve(data);
+  };
+  worker.onerror = (error) => {
+    for (const pending of requests.values())
+      pending.reject(new Error(error.message));
+    requests.clear();
+  };
+  async function pump() {
+    if (analyzing) return;
+    analyzing = true;
+    while (queue.length) {
+      const item = queue.shift();
+      try {
+        if (item.cancelled || ![...item.users].some((current) => current()))
+          throw new DOMException("No longer visible", "AbortError");
+        const response = await fetch(item.url);
+        if (!response.ok) throw new Error(`Audio HTTP ${response.status}`);
+        context ||= new (window.AudioContext || window.webkitAudioContext)();
+        const decoded = await context.decodeAudioData(
+          await response.arrayBuffer(),
+        );
+        if (item.cancelled || ![...item.users].some((current) => current()))
+          throw new DOMException("No longer visible", "AbortError");
+        const samples = new Float32Array(decoded.length);
+        for (let channel = 0; channel < decoded.numberOfChannels; channel++) {
+          const values = decoded.getChannelData(channel);
+          for (let i = 0; i < samples.length; i++)
+            samples[i] += values[i] / decoded.numberOfChannels;
+        }
+        const id = ++sequence;
+        const result = await new Promise((resolve, reject) => {
+          requests.set(id, { resolve, reject });
+          worker.postMessage({ id, samples, rate: decoded.sampleRate }, [
+            samples.buffer,
+          ]);
+        });
+        item.ready = true;
+        item.users.clear();
+        item.resolve(result);
+      } catch (error) {
+        if (cache.get(item.url) === item) cache.delete(item.url);
+        item.reject(error);
+      }
+    }
+    analyzing = false;
+  }
+  function analyze(url, current) {
+    let item = cache.get(url);
+    if (item) {
+      cache.delete(url);
+      cache.set(url, item);
+      if (!item.ready) item.users.add(current);
+      return item.promise;
+    }
+    item = { url, users: new Set([current]), ready: false, cancelled: false };
+    item.promise = new Promise((resolve, reject) => {
+      item.resolve = resolve;
+      item.reject = reject;
+    });
+    cache.set(url, item);
+    queue.push(item);
+    while (cache.size > 6) {
+      const oldest = cache.keys().next().value;
+      const evicted = cache.get(oldest);
+      if (!evicted.ready && ![...evicted.users].some((valid) => valid()))
+        evicted.cancelled = true;
+      cache.delete(oldest);
+    }
+    pump();
+    return item.promise;
+  }
+  const time = (value) =>
+    `${Math.floor((value || 0) / 60)}:${((value || 0) % 60).toFixed(1).padStart(4, "0")}`;
+  const icon = (name) =>
+    ({ play: "▶", pause: "Ⅱ", stop: "■", loop: "↻" })[name];
+
+  class Player {
+    constructor(audio) {
+      this.audio = audio;
+      this.start = 0;
+      this.end = 0;
+      this.loop = false;
+      this.token = 0;
+      this.frame = 0;
+      this.root = document.createElement("div");
+      this.root.className = "benchmark-player";
+      if (audio.id) this.root.dataset.audioId = audio.id;
+      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play">${icon("play")}</button><button type="button" class="player-stop" aria-label="Stop">${icon("stop")}</button><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false">${icon("loop")}</button><span class="player-time">0:00.0</span><span class="player-range" title="Selected segment"></span></div>`;
+      audio.classList.add("benchmark-native-audio");
+      audio.after(this.root);
+      this.plots = this.root.querySelector(".player-plots");
+      this.mel = this.root.querySelector(".player-mel");
+      this.wave = this.root.querySelector(".player-wave");
+      this.segment = this.root.querySelector(".player-segment");
+      this.cursor = this.root.querySelector(".player-cursor");
+      this.playButton = this.root.querySelector(".player-play");
+      this.loopButton = this.root.querySelector(".player-loop");
+      this.playButton.onclick = () => {
+        if (!audio.paused) audio.pause();
+        else {
+          if (
+            audio.currentTime < this.start ||
+            audio.currentTime >= this.end - 0.01
+          )
+            audio.currentTime = this.start;
+          audio.play().catch((error) => this.showError(error));
+        }
+      };
+      this.root.querySelector(".player-stop").onclick = () => {
+        audio.pause();
+        if (this.end) audio.currentTime = this.start;
+        this.update();
+      };
+      this.loopButton.onclick = () => {
+        this.loop = !this.loop;
+        this.loopButton.setAttribute("aria-pressed", String(this.loop));
+        if (
+          this.loop &&
+          (audio.currentTime < this.start || audio.currentTime >= this.end)
+        )
+          audio.currentTime = this.start;
+        this.update();
+      };
+      audio.addEventListener("loadedmetadata", () => {
+        if (Number.isFinite(audio.duration)) {
+          this.end = audio.duration;
+          this.update();
+        }
+      });
+      audio.addEventListener("play", () => {
+        if (
+          audio.currentTime < this.start - 0.03 ||
+          audio.currentTime > this.end + 0.03
+        )
+          this.setSegment(0, audio.duration);
+        this.tick();
+      });
+      audio.addEventListener("pause", () => {
+        cancelAnimationFrame(this.frame);
+        this.frame = 0;
+        this.update();
+      });
+      audio.addEventListener("timeupdate", () => this.update());
+      audio.addEventListener("ended", () => {
+        if (this.loop) {
+          audio.currentTime = this.start;
+          audio.play().catch((error) => this.showError(error));
+        }
+        this.update();
+      });
+      this.plots.addEventListener("pointerdown", (event) => this.drag(event));
+      for (const handle of this.segment.children)
+        handle.addEventListener("keydown", (event) => {
+          if (
+            ![
+              "ArrowLeft",
+              "ArrowRight",
+              "ArrowUp",
+              "ArrowDown",
+              "Home",
+              "End",
+            ].includes(event.key)
+          )
+            return;
+          event.preventDefault();
+          const step =
+            (event.shiftKey ? 0.5 : 0.05) *
+            (["ArrowLeft", "ArrowDown"].includes(event.key) ? -1 : 1);
+          const startHandle = handle.classList.contains("segment-start");
+          const value =
+            event.key === "Home"
+              ? 0
+              : event.key === "End"
+                ? this.duration()
+                : (startHandle ? this.start : this.end) + step;
+          this.setSegment(
+            startHandle ? Math.min(value, this.end - 0.02) : this.start,
+            startHandle ? this.end : Math.max(value, this.start + 0.02),
+          );
+        });
+      this.resize = new ResizeObserver(() => {
+        this.draw();
+        this.update();
+      });
+      this.resize.observe(this.root);
+      this.sync();
+    }
+    duration() {
+      return (
+        this.analysis?.duration ||
+        (Number.isFinite(this.audio.duration) ? this.audio.duration : 0)
+      );
+    }
+    async sync() {
+      const url = this.audio.getAttribute("src");
+      this.root.hidden = this.audio.hidden || !url;
+      if (this.url === url) return;
+      this.url = url;
+      const token = ++this.token;
+      this.analysis = null;
+      this.spectrogram = null;
+      this.start = 0;
+      this.end = 0;
+      this.loop = false;
+      this.loopButton.setAttribute("aria-pressed", "false");
+      this.root.dataset.ready = "loading";
+      this.draw();
+      this.update();
+      if (!url) return;
+      try {
+        const result = await analyze(
+          new URL(url, location.href).href,
+          () =>
+            this.token === token &&
+            this.audio.isConnected &&
+            !this.audio.hidden,
+        );
+        if (this.token !== token) return;
+        this.analysis = result;
+        this.end = result.duration;
+        const canvas = document.createElement("canvas");
+        canvas.width = result.frames;
+        canvas.height = result.bands;
+        const ctx = canvas.getContext("2d");
+        const image = ctx.createImageData(result.frames, result.bands);
+        for (let x = 0; x < result.frames; x++)
+          for (let band = 0; band < result.bands; band++) {
+            const offset = ((result.bands - 1 - band) * result.frames + x) * 4;
+            const shade =
+              247 - Math.round(result.image[x * result.bands + band] * 0.78);
+            image.data[offset] =
+              image.data[offset + 1] =
+              image.data[offset + 2] =
+                shade;
+            image.data[offset + 3] = 255;
+          }
+        ctx.putImageData(image, 0, 0);
+        this.spectrogram = canvas;
+        this.root.dataset.ready = "true";
+        this.root.dataset.melBands = result.bands;
+        this.root.dataset.melFrames = result.frames;
+        this.draw();
+        this.update();
+      } catch (error) {
+        if (this.token === token && error.name !== "AbortError")
+          this.showError(error);
+      }
+    }
+    showError(error) {
+      this.root.dataset.ready = "error";
+      this.root.title = error.message;
+      this.draw();
+    }
+    setSegment(start, end) {
+      const duration = this.duration();
+      if (!duration) return;
+      this.start = Math.max(0, Math.min(start, duration - 0.02));
+      this.end = Math.max(this.start + 0.02, Math.min(end, duration));
+      this.update();
+    }
+    drag(event) {
+      if (!this.duration() || event.button !== 0) return;
+      event.preventDefault();
+      const rect = this.plots.getBoundingClientRect(),
+        width = Math.max(1, rect.width - 16);
+      const position = (e) =>
+        Math.max(0, Math.min(1, (e.clientX - rect.left - 16) / width)) *
+        this.duration();
+      const anchor = position(event);
+      const mode = event.target.classList.contains("segment-start")
+        ? "start"
+        : event.target.classList.contains("segment-end")
+          ? "end"
+          : "new";
+      const originalStart = this.start,
+        originalEnd = this.end;
+      this.plots.setPointerCapture(event.pointerId);
+      const move = (e) => {
+        const current = position(e);
+        if (mode === "start")
+          this.setSegment(Math.min(current, originalEnd - 0.02), originalEnd);
+        else if (mode === "end")
+          this.setSegment(
+            originalStart,
+            Math.max(current, originalStart + 0.02),
+          );
+        else
+          this.setSegment(
+            Math.min(anchor, current),
+            Math.max(anchor, current) + 0.02,
+          );
+      };
+      const up = (e) => {
+        move(e);
+        this.audio.currentTime = this.start;
+        this.plots.removeEventListener("pointermove", move);
+        this.plots.removeEventListener("pointerup", up);
+        this.plots.removeEventListener("pointercancel", up);
+      };
+      this.plots.addEventListener("pointermove", move);
+      this.plots.addEventListener("pointerup", up);
+      this.plots.addEventListener("pointercancel", up);
+    }
+    tick() {
+      cancelAnimationFrame(this.frame);
+      if (
+        !this.audio.paused &&
+        this.end &&
+        this.audio.currentTime >= this.end - 0.012
+      ) {
+        if (this.loop) this.audio.currentTime = this.start;
+        else {
+          this.audio.pause();
+          this.audio.currentTime = this.end;
+        }
+      }
+      this.update();
+      if (!this.audio.paused)
+        this.frame = requestAnimationFrame(() => this.tick());
+    }
+    update() {
+      const duration = this.duration();
+      this.playButton.textContent = icon(this.audio.paused ? "play" : "pause");
+      this.playButton.setAttribute(
+        "aria-label",
+        this.audio.paused ? "Play" : "Pause",
+      );
+      this.root.querySelector(".player-time").textContent = time(
+        this.audio.currentTime,
+      );
+      this.root.querySelector(".player-range").textContent = duration
+        ? `${time(this.start)}–${time(this.end)}`
+        : "—";
+      const plotWidth = Math.max(0, this.plots.clientWidth - 16);
+      this.segment.style.left = `${16 + plotWidth * (duration ? this.start / duration : 0)}px`;
+      this.segment.style.width = `${plotWidth * (duration ? (this.end - this.start) / duration : 1)}px`;
+      this.cursor.style.left = `${16 + Math.min(Math.max(0, plotWidth - 1), plotWidth * (duration ? this.audio.currentTime / duration : 0))}px`;
+      this.root.dataset.segmentStart = this.start.toFixed(5);
+      this.root.dataset.segmentEnd = this.end.toFixed(5);
+      this.root.dataset.loop = String(this.loop);
+      for (const handle of this.segment.children) {
+        const isStart = handle.classList.contains("segment-start");
+        handle.setAttribute(
+          "aria-valuemin",
+          (isStart ? 0 : this.start + 0.02).toFixed(2),
+        );
+        handle.setAttribute(
+          "aria-valuemax",
+          (isStart ? Math.max(0, this.end - 0.02) : duration).toFixed(2),
+        );
+        handle.setAttribute(
+          "aria-valuenow",
+          (isStart ? this.start : this.end).toFixed(2),
+        );
+        handle.setAttribute(
+          "aria-valuetext",
+          `${(isStart ? this.start : this.end).toFixed(2)} seconds`,
+        );
+      }
+    }
+    draw() {
+      for (const canvas of [this.mel, this.wave]) {
+        const bounds = canvas.getBoundingClientRect(),
+          scale = devicePixelRatio || 1;
+        canvas.width = Math.max(1, Math.round(bounds.width * scale));
+        canvas.height = Math.max(1, Math.round(bounds.height * scale));
+        const ctx = canvas.getContext("2d");
+        ctx.scale(scale, scale);
+        const width = bounds.width,
+          height = bounds.height;
+        ctx.fillStyle = "#f7f7f8";
+        ctx.fillRect(0, 0, width, height);
+        if (!this.analysis) {
+          ctx.fillStyle = "#71717a";
+          ctx.font = "9px system-ui";
+          if (canvas === this.mel)
+            ctx.fillText(
+              this.root.dataset.ready === "error"
+                ? "Visualization unavailable"
+                : "Loading…",
+              19,
+              Math.max(10, height / 2),
+            );
+          continue;
+        }
+        if (canvas === this.mel) {
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(
+            this.spectrogram,
+            16,
+            0,
+            Math.max(1, width - 16),
+            height,
+          );
+          ctx.fillStyle = "#71717a";
+          ctx.font = "8px system-ui";
+          ctx.fillText(`${Math.round(this.analysis.maximum / 1000)}k`, 1, 8);
+          ctx.fillText("0", 6, height - 2);
+        } else {
+          ctx.strokeStyle = "#52525b";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          const buckets = this.analysis.wave.length / 2;
+          for (let i = 0; i < Math.max(1, width - 16); i++) {
+            const b = Math.min(
+              buckets - 1,
+              Math.floor((i * buckets) / Math.max(1, width - 16)),
+            );
+            const multiplier =
+              (height - 4) / (2 * Math.max(0.01, this.analysis.peak));
+            ctx.moveTo(
+              i + 16,
+              height / 2 - this.analysis.wave[b * 2] * multiplier,
+            );
+            ctx.lineTo(
+              i + 16,
+              height / 2 - this.analysis.wave[b * 2 + 1] * multiplier,
+            );
+          }
+          ctx.stroke();
+        }
+      }
+    }
+  }
+  function initializeBenchmarkPlayers() {
+    for (const audio of document.querySelectorAll("#review audio")) {
+      if (!players.has(audio)) players.set(audio, new Player(audio));
+      else players.get(audio).sync();
+    }
+  }
+  window.initializeBenchmarkPlayers = initializeBenchmarkPlayers;
+  initializeBenchmarkPlayers();
+  new MutationObserver((mutations) => {
+    if (
+      mutations.some(
+        (m) =>
+          m.type === "childList" &&
+          [...m.addedNodes].some(
+            (n) =>
+              n.nodeType === 1 &&
+              (n.matches?.("audio") || n.querySelector?.("audio")),
+          ),
+      )
+    )
+      initializeBenchmarkPlayers();
+    for (const mutation of mutations)
+      if (mutation.target instanceof HTMLAudioElement)
+        players.get(mutation.target)?.sync();
+  }).observe(document.getElementById("review"), {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ["src", "hidden"],
+  });
+})();

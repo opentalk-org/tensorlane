@@ -158,8 +158,10 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
     page = (
         (folder / "index.html")
         .read_text()
-        .replace("__STYLE__", (folder / "styles.css").read_text())
-        .replace("__SCRIPT__", (folder / "app.js").read_text())
+        .replace(
+            "__STYLE__", (folder / "styles.css").read_text() + "\n" + (folder / "player.css").read_text()
+        )
+        .replace("__SCRIPT__", (folder / "app.js").read_text() + "\n" + (folder / "player.js").read_text())
         .replace("__DATA__", encoded)
     )
     (output / "index.html").write_text(page)

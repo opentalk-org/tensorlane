@@ -1,0 +1,138 @@
+#review audio.benchmark-native-audio {
+  display: none !important;
+}
+.benchmark-player {
+  min-width: 0;
+  width: 100%;
+  flex-shrink: 0;
+  color: #52525b;
+}
+.player-plots {
+  position: relative;
+  width: 100%;
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+}
+.player-mel,
+.player-wave {
+  display: block;
+  width: 100%;
+}
+.player-mel {
+  height: var(--player-mel-height, 38px);
+  border-radius: 3px 3px 0 0;
+}
+.player-wave {
+  height: var(--player-wave-height, 24px);
+}
+.player-segment {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #2563eb12;
+  border-left: 1px solid #2563eb;
+  border-right: 1px solid #2563eb;
+  pointer-events: none;
+}
+.segment-start,
+.segment-end {
+  position: absolute;
+  width: 9px;
+  top: 0;
+  bottom: 0;
+  cursor: ew-resize;
+  pointer-events: auto;
+}
+.segment-start {
+  left: 0;
+}
+.segment-end {
+  right: 0;
+}
+.segment-start::after,
+.segment-end::after {
+  content: "";
+  position: absolute;
+  top: 40%;
+  width: 4px;
+  height: 12px;
+  border-radius: 2px;
+  background: #2563eb;
+}
+.segment-start::after {
+  left: 0;
+}
+.segment-end::after {
+  right: 0;
+}
+.segment-start:focus-visible,
+.segment-end:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 1px;
+}
+.player-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: #18181b;
+  pointer-events: none;
+}
+.player-controls {
+  height: var(--player-controls-height, 26px);
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+.player-controls button {
+  width: 23px;
+  min-width: 23px;
+  height: 23px;
+  min-height: 23px;
+  padding: 0;
+  font-size: 11px;
+  border-color: #e4e4e7;
+  line-height: 1;
+}
+.player-controls .player-loop {
+  font-size: 15px;
+}
+.player-loop[aria-pressed="true"] {
+  color: #2563eb;
+  border-color: #93c5fd;
+  background: #eff6ff;
+}
+.player-time,
+.player-range {
+  white-space: nowrap;
+  font-size: 9px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.player-time {
+  margin-left: 2px;
+}
+.player-range {
+  margin-left: auto;
+  color: #71717a;
+  font-size: 8px;
+}
+@media (max-width: 740px) {
+  .player-controls {
+    gap: 2px;
+  }
+  .player-controls button {
+    width: 21px;
+    min-width: 21px;
+    height: 21px;
+    min-height: 21px;
+  }
+  .player-time {
+    font-size: 8px;
+  }
+  .player-range {
+    font-size: 7px;
+  }
+}

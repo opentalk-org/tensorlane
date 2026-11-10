@@ -3,12 +3,11 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Voice benchmark</title>
+  <title>Voice review</title>
   <style>__STYLE__</style>
 </head>
 <body>
   <header class="app-header">
-    <strong class="brand">Benchmark</strong>
     <label class="header-control" id="model-control">Model<select id="model-switch" aria-label="Model" hidden></select><span id="run-name"></span></label>
     <label class="header-control" id="voice-control" hidden>Voice<select id="voice" aria-label="Voice"></select></label>
     <nav aria-label="Benchmark">
@@ -16,7 +15,7 @@
       <button data-screen="review">Review</button>
       <button data-screen="results">Summary</button>
     </nav>
-    <button id="export" class="button-quiet">Export review</button>
+    <button id="export" class="button-quiet">Export</button>
   </header>
   <main>
     <section id="ranking">
@@ -27,12 +26,9 @@
         </div>
       </div>
       <div id="ranks" class="voice-grid"></div>
-      <p id="overall-progress" class="muted"></p>
-      <div class="model-comparison" hidden></div>
+      <div class="view-footer"><span id="overall-progress" class="muted"></span><div class="pager"><button id="voices-prev" aria-label="Previous voices">←</button><span id="voices-page"></span><button id="voices-next" aria-label="Next voices">→</button></div></div>
     </section>
     <section id="review" hidden>
-      <div class="section-heading review-context"><h1 id="review-title"></h1><span id="review-progress" class="muted"></span></div>
-      <progress id="progress" max="1" value="0" aria-label="Entries reviewed"></progress>
       <div id="sample-timeline" class="sample-timeline" role="group" aria-label="Entries"></div>
       <div class="review-layout" id="review-layout">
         <div class="listening-column" id="sample-panel">
@@ -43,7 +39,6 @@
               <div id="take-metrics" class="audio-metrics"></div>
               <p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p>
               <div id="failure-message" class="failure-message" hidden>Generation failed</div>
-              <details id="failure-details" class="technical-inline" hidden><summary>Error</summary><pre id="generation-error"></pre></details>
             </div>
           </article>
           <article class="panel take-panel">
@@ -55,7 +50,7 @@
             </div>
           </article>
           <article class="panel expected-panel">
-            <div class="panel-heading"><h2>Expected text</h2></div>
+            <div class="panel-heading"><h2>Expected text</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
             <div class="panel-body">
               <p id="text"></p>
               <aside id="original-panel" class="review-reference"><h2>Reference</h2><div id="references" class="reference-grid"></div></aside>
@@ -64,29 +59,31 @@
         </div>
         <div class="questions-column">
           <fieldset id="review-fields" class="panel">
-            <legend class="sr-only">Problems</legend>
-            <div class="panel-heading"><h2>Problems</h2><span id="answer-progress" class="muted"></span></div>
+            <legend class="sr-only">Quality checks</legend>
+            <div class="panel-heading"><h2>Checks</h2><span id="answer-progress" class="muted"></span></div>
             <div class="review-tools">
-              <button id="no-remaining">Mark remaining No</button>
               <div class="rating-control"><span>Rating</span><div id="quality" class="rating-buttons" role="group" aria-label="Overall rating">
                 <button data-rating="1" aria-label="Rating 1" aria-pressed="false">1</button><button data-rating="2" aria-label="Rating 2" aria-pressed="false">2</button><button data-rating="3" aria-label="Rating 3" aria-pressed="false">3</button><button data-rating="4" aria-label="Rating 4" aria-pressed="false">4</button><button data-rating="5" aria-label="Rating 5" aria-pressed="false">5</button>
               </div></div>
             </div>
             <div id="checks" class="check-grid"></div>
+            <div id="checks-pager" class="pager checks-pager" hidden><button id="checks-prev" aria-label="Previous checks">←</button><span id="checks-page"></span><button id="checks-next" aria-label="Next checks">→</button></div>
           </fieldset>
         </div>
       </div>
       <div class="review-footer">
         <button id="previous">← Previous</button>
-        <div class="footer-workspace"><textarea id="notes" rows="1" aria-label="Review notes" placeholder="Notes"></textarea><span id="save-status" role="status" aria-live="polite"></span></div>
-        <div class="review-navigation"><button id="next" class="primary">Next entry →</button><button id="finish" class="primary" hidden>Summary →</button></div>
+        <div class="footer-workspace"><input id="notes" type="text" aria-label="Review notes" placeholder="Notes" /><span id="save-status" role="status" aria-live="polite"></span></div>
+        <div class="review-navigation"><button id="next" class="primary">Confirm & next →</button><button id="finish" class="primary" hidden>Confirm & summary →</button></div>
       </div>
     </section>
     <section id="results" hidden>
       <div class="section-heading"><div><h1 id="summary-title">Summary</h1><span id="results-progress" class="muted"></span></div></div>
       <div id="result-summary" class="values"></div>
-      <div class="summary-columns"><span>Criterion</span><span>Automatic</span><span>Your review</span></div>
+      <div class="summary-columns" id="summary-columns"><span>Criterion</span><span>Automatic</span><span>Your review</span></div>
       <div id="result-checks" class="result-grid"></div>
+      <div id="summary-models" hidden><div class="model-comparison"></div></div>
+      <div class="view-footer"><span></span><div class="pager"><button id="summary-prev" aria-label="Previous summary page">←</button><span id="summary-page"></span><button id="summary-next" aria-label="Next summary page">→</button></div></div>
     </section>
   </main>
   <script id="benchmark-data" type="application/json">__DATA__</script>

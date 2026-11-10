@@ -1,5 +1,205 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+
+async function settled(page) {
+  await page.waitForFunction(() =>
+    document
+      .getAnimations()
+      .every((animation) => animation.playState !== "running"),
+  );
+}
+async function noScroll(page, label) {
+  await settled(page);
+  const overflow = await page.evaluate(() => {
+    const found = [];
+    for (const element of document.querySelectorAll(
+      "html, body, main, section, div, article, fieldset, p, pre, aside, .value b",
+    )) {
+      const box = element.getBoundingClientRect(),
+        style = getComputedStyle(element);
+      if (
+        box.width < 2 ||
+        box.height < 2 ||
+        style.visibility === "hidden" ||
+        element.closest(".sr-only")
+      )
+        continue;
+      const x =
+        element.scrollWidth > element.clientWidth + 2 &&
+        (style.overflowX !== "visible" || element.matches(".value b"));
+      const y =
+        element.scrollHeight > element.clientHeight + 2 &&
+        style.overflowY !== "visible";
+      if (x || y)
+        found.push({
+          element: element.id || element.className || element.tagName,
+          x,
+          y,
+          client: [element.clientWidth, element.clientHeight],
+          content: [element.scrollWidth, element.scrollHeight],
+          overflow: [style.overflowX, style.overflowY],
+        });
+    }
+    return found;
+  });
+  assert.deepEqual(
+    overflow,
+    [],
+    `${label}: scrolling or clipped content: ${JSON.stringify(overflow)}`,
+  );
+  assert.ok(
+    await page.evaluate(
+      () =>
+        document.documentElement.scrollWidth <= innerWidth + 2 &&
+        document.documentElement.scrollHeight <= innerHeight + 2,
+    ),
+    label,
+  );
+}
+async function available(page, id) {
+  const button = page.locator(`#${id}`);
+  return (
+    (await button.count()) > 0 &&
+    (await button.isVisible()) &&
+    (await button.isEnabled())
+  );
+}
+async function firstPage(page, prefix) {
+  for (let i = 0; i < 100 && (await available(page, `${prefix}-prev`)); i++)
+    await page.locator(`#${prefix}-prev`).click();
+}
+async function pages(page, prefix, visit) {
+  await firstPage(page, prefix);
+  for (let i = 0; i < 100; i++) {
+    await visit(i);
+    if (!(await available(page, `${prefix}-next`))) return;
+    await page.locator(`#${prefix}-next`).click();
+  }
+  assert.fail(`${prefix} pager did not terminate`);
+}
+async function screenshot(page, filename, suffix) {
+  if (!filename) return;
+  await settled(page);
+  const ext = path.extname(filename) || ".png";
+  await page.screenshot({
+    path:
+      filename.slice(0, filename.length - path.extname(filename).length) +
+      suffix +
+      ext,
+    fullPage: false,
+  });
+}
+async function textPages(page) {
+  const ids = ["text", "asr-transcript", "other-asr-transcript"];
+  const expected = await page.evaluate(() => ({
+    text: sample().text,
+    "asr-transcript": sample().asr_transcript ?? "Unavailable",
+    "other-asr-transcript":
+      entryTakes(sample())[1]?.asr_transcript ?? "Unavailable",
+  }));
+  const chunks = Object.fromEntries(ids.map((id) => [id, new Map()]));
+  await pages(page, "text", async () => {
+    await page.waitForFunction(
+      (ids) => ids.every((id) => document.getElementById(id)?.dataset.pages),
+      ids,
+    );
+    const values = await page.evaluate(
+      (ids) =>
+        ids.map((id) => ({
+          id,
+          index: document.getElementById(id).dataset.page,
+          text: document.getElementById(id).textContent,
+        })),
+      ids,
+    );
+    for (const value of values)
+      chunks[value.id].set(Number(value.index), value.text);
+    await noScroll(page, "Review text page");
+  });
+  const clean = (value) => String(value).replace(/\s+/g, " ").trim();
+  for (const id of ids) {
+    const actual = [...chunks[id]]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, text]) => text)
+      .join(" ");
+    assert.equal(
+      clean(actual),
+      clean(expected[id] || "Empty transcript"),
+      `${id}: text inaccessible through pagination`,
+    );
+  }
+}
+async function playerChecks(page) {
+  const player = page.locator('.benchmark-player[data-audio-id="audio"]');
+  await player.waitFor();
+  await page.waitForFunction(
+    () =>
+      document.querySelector('.benchmark-player[data-audio-id="audio"]')
+        ?.dataset.ready === "true",
+    null,
+    { timeout: 30000 },
+  );
+  const mel = await player.locator(".player-mel").boundingBox(),
+    wave = await player.locator(".player-wave").boundingBox();
+  assert.ok(
+    mel && wave && mel.y + mel.height <= wave.y + 2,
+    "Mel must be above waveform",
+  );
+  assert.ok(
+    await player.locator(".player-mel").evaluate((canvas) => {
+      const pixels = canvas
+        .getContext("2d")
+        .getImageData(0, 0, canvas.width, canvas.height).data;
+      const values = new Set();
+      for (let i = 0; i < pixels.length; i += 92) values.add(pixels[i]);
+      return values.size > 3;
+    }),
+    "Mel visualization is empty",
+  );
+  await page.mouse.move(wave.x + wave.width * 0.2, wave.y + wave.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(wave.x + wave.width * 0.6, wave.y + wave.height / 2, {
+    steps: 8,
+  });
+  await page.mouse.up();
+  const segment = await player.evaluate((el) => ({
+    start: Number(el.dataset.segmentStart),
+    end: Number(el.dataset.segmentEnd),
+  }));
+  const duration = await page
+    .locator("#audio")
+    .evaluate((audio) => audio.duration);
+  assert.ok(
+    segment.start > 0 && segment.end > segment.start && segment.end < duration,
+    JSON.stringify({ segment, duration }),
+  );
+  const loop = player.getByRole("button", {
+    name: "Loop selected segment",
+    exact: true,
+  });
+  await loop.click();
+  assert.equal(await loop.getAttribute("aria-pressed"), "true");
+  await player.getByRole("button", { name: "Play", exact: true }).click();
+  await page.waitForFunction(() => !document.getElementById("audio").paused);
+  await page.locator("#audio").evaluate((audio, end) => {
+    audio.currentTime = end - 0.01;
+  }, segment.end);
+  await page.waitForFunction(
+    (start) => document.getElementById("audio").currentTime < start + 0.09,
+    segment.start,
+    { timeout: 5000 },
+  );
+  await player.getByRole("button", { name: "Stop", exact: true }).click();
+  const stopped = await page
+    .locator("#audio")
+    .evaluate((audio) => ({ paused: audio.paused, time: audio.currentTime }));
+  assert.ok(
+    stopped.paused && Math.abs(stopped.time - segment.start) < 0.06,
+    JSON.stringify(stopped),
+  );
+}
 
 (async () => {
   const browser = await chromium.launch({
@@ -7,146 +207,329 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
     executablePath: process.env.CHROMIUM_EXECUTABLE,
     args: ["--no-sandbox"],
   });
-  const page = await browser.newPage({
-    viewport: { width: 1280, height: 800 },
-  });
-  const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
-  await page.goto(process.argv[2]);
-  await page.locator(".voice-card").first().waitFor();
-  assert.equal(await page.locator("nav [data-screen]").count(), 3);
-  assert.equal(await page.locator("#model-switch").count(), 1);
-  assert.equal(await page.locator("#voice").count(), 1);
-  await page.locator("[data-rank]").first().selectOption("1");
-  await page.reload();
-  assert.equal(await page.locator("[data-rank]").first().inputValue(), "1");
-  await page.locator("[data-review]").first().click();
-  assert.equal(await page.locator("#review audio").count(), 3);
-  const count = await page.locator("#sample-timeline button").count();
-  assert.ok(count > 1);
-  const yes = page.locator('[data-entry-check="bad_speed"][data-value="true"]');
-  await yes.click();
-  assert.equal(await yes.getAttribute("aria-pressed"), "true");
-  await yes.click();
-  assert.equal(await yes.getAttribute("aria-pressed"), "false");
-  await page
-    .locator("#sample-timeline button")
-    .nth(Math.min(7, count - 1))
-    .click();
-  const category = await page.locator("#review-title").textContent();
-  const voices = await page
-    .locator("#voice option")
-    .evaluateAll((options) => options.map((option) => option.value));
-  if (voices.length > 1) await page.locator("#voice").selectOption(voices[1]);
-  assert.equal(await page.locator("#review-title").textContent(), category);
-  await page.locator("#no-remaining").click();
-  await page.reload();
-  assert.equal(await page.locator("#review-title").textContent(), category);
-  assert.equal(
-    await page
-      .locator('[data-entry-check="bad_speed"][data-value="false"]')
-      .getAttribute("aria-pressed"),
-    "true",
-  );
-  const bounds = await page.evaluate(() => ({
-    height: innerHeight,
-    body: document.documentElement.scrollHeight,
-    width: innerWidth,
-    scrollWidth: document.documentElement.scrollWidth,
-    next: document.getElementById("next").getBoundingClientRect().bottom,
-  }));
-  assert.ok(bounds.body <= bounds.height + 1, JSON.stringify(bounds));
-  assert.ok(bounds.scrollWidth <= bounds.width, JSON.stringify(bounds));
-  assert.ok(bounds.next <= bounds.height, JSON.stringify(bounds));
-  const downloadPromise = page.waitForEvent("download");
-  await page.locator("#export").click();
-  const download = await downloadPromise;
-  const exported = JSON.parse(
-    await require("node:fs/promises").readFile(await download.path(), "utf8"),
-  );
-  assert.ok(Object.keys(exported.human_reviews).length > 0);
-  assert.ok(Object.values(exported.manual_voice_ranking).includes(1));
-  await page.locator("#audio").evaluate(async (player) => {
-    await player.play();
-  });
-  await page.locator('[data-screen="results"]').click();
-  assert.equal(await page.locator("#results audio").count(), 0);
-  assert.equal(await page.locator("#results select").count(), 0);
-  assert.equal(await page.locator("#results [data-entry-check]").count(), 0);
-  assert.equal(
-    await page.locator("#audio").evaluate((player) => player.paused),
-    true,
-  );
-  const flagged = page.locator("[data-open-entry]");
-  if (await flagged.count()) {
-    await flagged.first().click();
-    assert.equal(await page.locator("#review").isVisible(), true);
-  } else await page.locator('[data-screen="review"]').click();
-  const modelChoices = await page
-    .locator("#model-switch option:not(:disabled)")
-    .count();
-  if (modelChoices > 1 && process.env.CHECK_MODEL_SWITCH) {
-    const before = await page.evaluate(() =>
-      new URL(location.href).searchParams
-        .get("case_id")
-        .split(":")
-        .slice(1)
-        .join(":"),
+  try {
+    const page = await browser.newPage({
+        viewport: { width: 1280, height: 800 },
+      }),
+      errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(process.argv[2]);
+    const data = await page.locator("#benchmark-data").evaluate((el) => {
+      const d = JSON.parse(el.textContent);
+      return {
+        voices: d.voice_ranking.map((v) => v.voice),
+        labels: Object.keys(d.labels),
+        comparisons: d.model_comparison?.length || 0,
+      };
+    });
+    assert.equal(
+      await page.locator("[data-rank],.rank-label,#no-remaining").count(),
+      0,
     );
-    const currentModel = await page.locator("#model-switch").inputValue();
-    const nextModel = await page
-      .locator("#model-switch option:not(:disabled)")
-      .evaluateAll(
-        (options, current) =>
-          options.find((option) => option.value !== current).value,
-        currentModel,
-      );
-    await Promise.all([
-      page.waitForEvent("load"),
-      page.locator("#model-switch").selectOption(nextModel),
-    ]);
-    await page.locator("#review:visible").waitFor();
-    const after = await page.evaluate(() =>
-      new URL(location.href).searchParams
-        .get("case_id")
-        .split(":")
-        .slice(1)
-        .join(":"),
+    assert.equal(
+      await page.locator("#review-title,#review-progress,#progress").count(),
+      0,
     );
-    assert.equal(after, before);
-  }
-  await page.waitForFunction(() =>
-    document
-      .getAnimations()
-      .every((animation) => animation.playState !== "running"),
-  );
-  if (process.argv[3])
-    await page.screenshot({ path: process.argv[3], fullPage: true });
-  await page.setViewportSize({ width: 1280, height: 650 });
-  assert.ok(
-    await page.evaluate(
-      () =>
-        document.getElementById("next").getBoundingClientRect().bottom <=
-        innerHeight,
-    ),
-  );
-  await page.setViewportSize({ width: 390, height: 844 });
-  assert.ok(
-    await page.evaluate(
-      () => document.documentElement.scrollWidth <= innerWidth,
-    ),
-  );
-  if (process.argv[4]) {
-    await page.goto(process.argv[4]);
     await page.locator("[data-review]").first().click();
-    assert.equal(await page.locator("#failure-message").isVisible(), true);
-    assert.equal(await page.locator("#next").isEnabled(), true);
+    assert.equal(await page.locator("#review audio").count(), 3);
+    assert.equal(
+      await page.evaluate(() => Object.keys(saved.reviewed || {}).length),
+      0,
+    );
+    const no = page.locator(
+      '[data-entry-check="bad_speed"][data-value="true"]',
+    );
+    assert.equal(await no.textContent(), "No");
+    assert.equal(await no.getAttribute("aria-pressed"), "true");
+    const red = await no.evaluate((el) =>
+      getComputedStyle(el)
+        .backgroundColor.match(/\d+/g)
+        .slice(0, 3)
+        .map(Number),
+    );
+    assert.ok(
+      red[0] > red[1] * 1.3 && red[0] > red[2] * 1.3,
+      `No must be red: ${red}`,
+    );
+    await no.click();
+    assert.equal(await no.getAttribute("aria-pressed"), "false");
+    await no.click();
+    assert.equal(await no.getAttribute("aria-pressed"), "true");
+    const yes = page.locator(
+      '[data-entry-check="bad_speed"][data-value="false"]',
+    );
+    assert.equal(await yes.textContent(), "Yes");
+    await yes.click();
+    await settled(page);
+    const green = await yes.evaluate((el) =>
+      getComputedStyle(el)
+        .backgroundColor.match(/\d+/g)
+        .slice(0, 3)
+        .map(Number),
+    );
+    assert.ok(
+      green[1] > green[0] * 1.2 && green[1] > green[2] * 1.1,
+      `Yes must be green: ${green}`,
+    );
+    const takes = await page.evaluate(() =>
+      entryTakes(sample()).map((t) => t.id),
+    );
+    assert.ok(
+      await page.evaluate(
+        (ids) =>
+          ids.every(
+            (id) =>
+              saved.reviews[id].bad_speed === false && !saved.reviewed[id],
+          ),
+        takes,
+      ),
+    );
+    await playerChecks(page);
+    await page.locator("#next").click();
+    assert.ok(
+      await page.evaluate(
+        (ids) => ids.every((id) => saved.reviewed[id] === true),
+        takes,
+      ),
+    );
+    const caseBefore = await page.evaluate(() =>
+      sample().case_id.split(":").slice(1).join(":"),
+    );
+    const voices = await page
+      .locator("#voice option")
+      .evaluateAll((options) => options.map((o) => o.value));
+    const currentVoice = await page.locator("#voice").inputValue();
+    if (voices.length > 1)
+      await page
+        .locator("#voice")
+        .selectOption(voices.find((id) => id !== currentVoice));
+    assert.equal(
+      await page.evaluate(() => sample().case_id.split(":").slice(1).join(":")),
+      caseBefore,
+    );
+    await page.reload();
+    assert.equal(
+      await page.evaluate(() => sample().case_id.split(":").slice(1).join(":")),
+      caseBefore,
+    );
+    assert.ok(
+      await page.evaluate(
+        (ids) => ids.every((id) => saved.reviewed[id] === true),
+        takes,
+      ),
+    );
+    const downloadPromise = page.waitForEvent("download");
+    await page.locator("#export").click();
+    const download = await downloadPromise,
+      exported = JSON.parse(await fs.readFile(await download.path(), "utf8"));
+    assert.ok(!Object.hasOwn(exported, "manual_voice_ranking"));
+    assert.ok(takes.every((id) => exported.human_reviewed[id] === true));
+    assert.equal(
+      exported.review_answer_convention,
+      "true = problem; false = passes",
+    );
+
+    for (const viewport of [
+      { width: 1280, height: 800 },
+      { width: 1280, height: 650 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(viewport);
+      const size = `${viewport.width}x${viewport.height}`;
+      await page.locator('[data-screen="ranking"]').click();
+      const seenVoices = new Set();
+      await pages(page, "voices", async () => {
+        for (const id of await page
+          .locator("[data-select-voice]:visible")
+          .evaluateAll((cards) => cards.map((c) => c.dataset.selectVoice)))
+          seenVoices.add(id);
+        await noScroll(page, `Voices ${size}`);
+      });
+      assert.deepEqual(
+        [...seenVoices].sort(),
+        [...data.voices].sort(),
+        `Unreachable voices ${size}`,
+      );
+      await screenshot(page, process.argv[3], `-voices-${size}`);
+      await page.locator('[data-screen="results"]').click();
+      assert.equal(
+        await page
+          .locator("#results audio,#results select,#results [data-entry-check]")
+          .count(),
+        0,
+      );
+      const seenChecks = new Set(),
+        seenComparisons = new Set();
+      await pages(page, "summary", async () => {
+        for (const id of await page
+          .locator("#results .result-card:visible")
+          .evaluateAll((cards) => cards.map((c) => c.dataset.checkId)))
+          seenChecks.add(id);
+        for (const row of await page
+          .locator("#summary-models tbody tr:visible")
+          .allTextContents())
+          seenComparisons.add(row.replace(/\s+/g, " ").trim());
+        await noScroll(page, `Summary ${size}`);
+      });
+      assert.deepEqual(
+        [...seenChecks].sort(),
+        [...data.labels].sort(),
+        `Unreachable criteria ${size}`,
+      );
+      assert.equal(
+        seenComparisons.size,
+        data.comparisons,
+        `Unreachable model comparisons ${size}`,
+      );
+      await screenshot(page, process.argv[3], `-summary-${size}`);
+      const long = await page.evaluate(() => {
+        const clip = data.samples.find(
+          (s) =>
+            s.status === "ok" &&
+            s.case_id.includes("length_500") &&
+            entryTakes(s).every((t) => t.status === "ok"),
+        );
+        return clip
+          ? { voice: clip.speaker, case_id: clip.case_id, seed: clip.seed }
+          : null;
+      });
+      if (long) {
+        const url = new URL(page.url());
+        url.search = "";
+        url.searchParams.set("screen", "review");
+        for (const [k, v] of Object.entries(long)) url.searchParams.set(k, v);
+        await page.goto(url.toString());
+      } else await page.locator('[data-screen="review"]').click();
+      const visibleQuestions = new Set();
+      await pages(page, "checks", async () => {
+        for (const id of await page
+          .locator("#checks .check:visible")
+          .evaluateAll((checks) => checks.map((c) => c.dataset.checkId)))
+          visibleQuestions.add(id);
+        await noScroll(page, `Review checks ${size}`);
+      });
+      assert.deepEqual(
+        [...visibleQuestions].sort(),
+        [...data.labels].sort(),
+        `Unreachable questions ${size}`,
+      );
+      await textPages(page);
+      await screenshot(page, process.argv[3], `-review-${size}`);
+    }
+
+    if (
+      process.env.CHECK_MODEL_SWITCH &&
+      (await page.locator("#model-switch option:not(:disabled)").count()) > 1
+    ) {
+      const before = await page.evaluate(() =>
+        sample().case_id.split(":").slice(1).join(":"),
+      );
+      const current = await page.locator("#model-switch").inputValue();
+      const next = await page
+        .locator("#model-switch option:not(:disabled)")
+        .evaluateAll(
+          (options, current) => options.find((o) => o.value !== current).value,
+          current,
+        );
+      await Promise.all([
+        page.waitForEvent("load"),
+        page.locator("#model-switch").selectOption(next),
+      ]);
+      await page.locator("#review:visible").waitFor();
+      assert.equal(
+        await page.evaluate(() =>
+          sample().case_id.split(":").slice(1).join(":"),
+        ),
+        before,
+      );
+      await noScroll(page, "Model switch");
+    }
+    const migration = await page.evaluate(() => {
+      const clip = data.samples.find(
+        (s) =>
+          s.status === "ok" && entryTakes(s).every((t) => t.status === "ok"),
+      );
+      const takes = entryTakes(clip);
+      const reviews = Object.fromEntries(
+        takes.map((t) => [
+          t.id,
+          {
+            ...Object.fromEntries(Object.keys(labels).map((k) => [k, false])),
+            bad_speed: true,
+            notes: "Existing review",
+          },
+        ]),
+      );
+      const url = new URL(location.href);
+      url.search = "";
+      url.searchParams.set("screen", "review");
+      url.searchParams.set("voice", clip.speaker);
+      url.searchParams.set("case_id", clip.case_id);
+      url.searchParams.set("seed", clip.seed);
+      return {
+        key,
+        url: url.toString(),
+        ids: takes.map((t) => t.id),
+        state: { voice: clip.speaker, reviews, ranks: { [clip.speaker]: 1 } },
+      };
+    });
+    const legacyContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+    });
+    await legacyContext.addInitScript(
+      ({ key, state }) => localStorage.setItem(key, JSON.stringify(state)),
+      migration,
+    );
+    const legacyPage = await legacyContext.newPage();
+    legacyPage.on("pageerror", (error) => errors.push(error.message));
+    await legacyPage.goto(migration.url);
+    await legacyPage.locator("#checks .check").first().waitFor();
+    assert.ok(
+      await legacyPage.evaluate(
+        (ids) =>
+          ids.every(
+            (id) =>
+              saved.reviewed[id] === true &&
+              saved.reviews[id].wrong_speaker === false &&
+              saved.reviews[id].bad_speed === true &&
+              saved.reviews[id].notes === "Existing review",
+          ),
+        migration.ids,
+      ),
+      "Existing review meaning or completion changed",
+    );
+    assert.equal(
+      await legacyPage
+        .locator('[data-entry-check="bad_speed"][data-value="true"]')
+        .getAttribute("aria-pressed"),
+      "true",
+    );
+    assert.equal(
+      await legacyPage
+        .locator('[data-entry-check="wrong_speaker"][data-value="false"]')
+        .getAttribute("aria-pressed"),
+      "true",
+    );
+    await legacyPage
+      .locator('[data-entry-check="wrong_speaker"][data-value="true"]')
+      .click();
+    assert.ok(
+      await legacyPage.evaluate(
+        (ids) => ids.every((id) => !saved.reviewed[id]),
+        migration.ids,
+      ),
+      "Editing a confirmed review must require confirmation again",
+    );
+    await noScroll(legacyPage, "Existing review migration");
+    await legacyContext.close();
+    assert.deepEqual(errors, []);
+    console.log(
+      "No-scroll pagination, reversed reviews, confirmations, persistence, export and segment-player checks passed",
+    );
+    await page.close();
+  } finally {
+    await browser.close();
   }
-  assert.deepEqual(errors, []);
-  await browser.close();
-  console.log(
-    "Review navigation, voting, persistence, audio, summary and viewport checks passed",
-  );
 })().catch((error) => {
   console.error(error);
   process.exit(1);
