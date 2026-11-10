@@ -249,28 +249,14 @@
     display: none;
   }
 }
-#player-workspace .benchmark-player {
-  grid-template-rows: minmax(0, 1fr) 26px 40px;
+.asr-transcript .aligned-word {
+  cursor: pointer;
+  border-radius: 2px;
 }
-.player-words {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-width: 0;
-  overflow: hidden;
+.asr-transcript .aligned-word:hover {
+  background: #e4e4e7;
 }
-.player-words button {
-  padding: 2px 4px;
-  border: 0;
-  background: transparent;
-  font-size: 12px;
-  min-height: 22px;
-  white-space: nowrap;
-  color: #52525b;
-}
-.player-words .current-word {
+.asr-transcript .current-word {
   background: #dbeafe;
   color: #1d4ed8;
-  border-radius: 3px;
 }

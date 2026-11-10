@@ -509,8 +509,97 @@ function renderTextPages() {
   }
   renderPronunciation("asr-transcript", sample(), "audio");
   renderPronunciation("other-asr-transcript", takes[1], "other-audio");
+  renderAlignedWords("asr-transcript", sample(), "audio");
+  renderAlignedWords("other-asr-transcript", takes[1], "other-audio");
   pager("text", textPage, count, `Text ${textPage + 1} / ${count}`);
 }
+const alignedPages = new Map();
+function renderAlignedWords(id, take, audioId) {
+  const words = take?.asr_words || [];
+  if (!words.length) return;
+  const element = $(id),
+    chunks = textPagination.get(id) || [element.textContent];
+  const normalize = (word) =>
+    word.toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+  let cursor = 0;
+  const pages = chunks.map((chunk) =>
+    (chunk.match(/\S+|\s+/gu) || []).map((token) => {
+      const normalized = normalize(token);
+      if (!normalized) return { token };
+      const match = words.findIndex(
+        (word, index) => index >= cursor && normalize(word.word) === normalized,
+      );
+      if (match < 0) return { token };
+      cursor = match + 1;
+      return { token, index: match };
+    }),
+  );
+  alignedPages.set(audioId, pages);
+  element.replaceChildren();
+  for (const item of pages[Math.min(textPage, pages.length - 1)] || []) {
+    if (item.index == null) {
+      element.append(document.createTextNode(item.token));
+      continue;
+    }
+    const span = document.createElement("span"),
+      word = words[item.index];
+    span.className = "aligned-word";
+    span.textContent = item.token;
+    span.dataset.alignedAudio = audioId;
+    span.dataset.wordStart = word.start;
+    span.dataset.wordEnd = word.end;
+    span.tabIndex = 0;
+    span.setAttribute("role", "button");
+    const finding = take.pronunciation?.findings?.find(
+      (f) => normalize(f.word) === normalize(item.token),
+    );
+    if (finding) {
+      span.classList.add("pronunciation-word");
+      span.title = `${finding.expected} → ${finding.detected}`;
+    }
+    element.append(span);
+  }
+}
+window.updateTranscriptPlayback = (audioId, time, playing) => {
+  const pages = alignedPages.get(audioId);
+  const audio = $(audioId);
+  if (!pages || !audio) return;
+  const words = JSON.parse(audio.dataset.words || "[]");
+  const index = words.findIndex(
+    (word) => time >= word.start && time < word.end,
+  );
+  const page = pages.findIndex((items) =>
+    items.some((item) => item.index === index),
+  );
+  if (playing && page >= 0 && page !== textPage) {
+    textPage = page;
+    renderTextPages();
+  }
+  document
+    .querySelectorAll(`[data-aligned-audio="${audioId}"]`)
+    .forEach((span) => {
+      span.classList.toggle(
+        "current-word",
+        time >= Number(span.dataset.wordStart) &&
+          time < Number(span.dataset.wordEnd),
+      );
+    });
+};
+function playAlignedWord(event) {
+  const span = event.target.closest("[data-aligned-audio]");
+  if (
+    !span ||
+    (event.type === "keydown" && !["Enter", " "].includes(event.key))
+  )
+    return;
+  event.preventDefault();
+  const audio = $(span.dataset.alignedAudio);
+  window.selectBenchmarkAudio?.(audio.id);
+  audio.currentTime = Number(span.dataset.wordStart);
+  audio.play().catch(() => {});
+}
+document.addEventListener("click", playAlignedWord);
+document.addEventListener("keydown", playAlignedWord);
 function referenceRecordings(voiceId) {
   return (speakers.get(voiceId)?.references || [])
     .slice(0, 1)

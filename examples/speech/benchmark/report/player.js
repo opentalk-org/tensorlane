@@ -242,7 +242,7 @@
       this.root = document.createElement("div");
       this.root.className = "benchmark-player";
       if (audio.id) this.root.dataset.audioId = audio.id;
-      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-words" aria-label="Aligned words"></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play"></button><span class="player-time">0:00</span><input class="player-seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="Playback position"><span class="player-duration">0:00</span><button type="button" class="player-loop" title="Loop" aria-label="Loop selected segment" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h13l-3-3m6 11H7l3 3M20 8v4M4 16v-4"/></svg><span>Loop</span></button><a class="player-download active-download" download aria-label="Download recording" title="Download">↓</a></div><div class="player-selection-info" hidden><span class="player-range"></span><button type="button" class="player-clear" aria-label="Clear selection" title="Clear selection">×</button></div>`;
+      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play"></button><span class="player-time">0:00</span><input class="player-seek" type="range" min="0" max="0" step="0.01" value="0" aria-label="Playback position"><span class="player-duration">0:00</span><button type="button" class="player-loop" title="Loop" aria-label="Loop selected segment" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h13l-3-3m6 11H7l3 3M20 8v4M4 16v-4"/></svg><span>Loop</span></button><a class="player-download active-download" download aria-label="Download recording" title="Download">↓</a></div><div class="player-selection-info" hidden><span class="player-range"></span><button type="button" class="player-clear" aria-label="Clear selection" title="Clear selection">×</button></div>`;
       audio.classList.add("benchmark-native-audio");
       document.getElementById("player-workspace").append(this.root);
       instances.add(this);
@@ -253,17 +253,6 @@
       this.cursor = this.root.querySelector(".player-cursor");
       this.playButton = this.root.querySelector(".player-play");
       this.loopButton = this.root.querySelector(".player-loop");
-      this.wordStrip = this.root.querySelector(".player-words");
-      this.wordStrip.addEventListener("click", (event) => {
-        const button = event.target.closest("[data-word-start]");
-        if (!button) return;
-        this.setSegment(
-          Number(button.dataset.wordStart),
-          Number(button.dataset.wordEnd),
-        );
-        audio.currentTime = this.start;
-        audio.play().catch((error) => this.showError(error));
-      });
       this.seek = this.root.querySelector(".player-seek");
       this.seek.addEventListener("input", () => {
         const target = Number(this.seek.value);
@@ -516,33 +505,11 @@
         this.frame = requestAnimationFrame(() => this.tick());
     }
     update() {
-      const words = this.words || [];
-      const now = this.audio.currentTime;
-      const index = words.findIndex(
-        (word) => now >= word.start && now < word.end,
+      window.updateTranscriptPlayback?.(
+        this.audio.id,
+        this.audio.currentTime,
+        !this.audio.paused,
       );
-      const nearest =
-        index >= 0
-          ? index
-          : Math.max(0, words.findIndex((word) => word.start > now) - 1);
-      const key = `${index}:${nearest}`;
-      if (this.wordIndex !== key) {
-        this.wordIndex = key;
-        this.wordStrip.replaceChildren();
-        const count = innerWidth < 740 ? 5 : 11;
-        const start = Math.max(
-          0,
-          Math.min(words.length - count, nearest - Math.floor(count / 2)),
-        );
-        words.slice(start, start + count).forEach((word, offset) => {
-          const button = document.createElement("button");
-          button.textContent = word.word;
-          button.dataset.wordStart = word.start;
-          button.dataset.wordEnd = word.end;
-          button.classList.toggle("current-word", start + offset === index);
-          this.wordStrip.append(button);
-        });
-      }
       const duration = this.duration();
       this.playButton.innerHTML = this.audio.paused
         ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>'
