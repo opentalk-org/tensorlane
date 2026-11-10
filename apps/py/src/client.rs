@@ -4,6 +4,7 @@
 //! (`data_node`), so table and blob bytes never pass through the coordinator. It never holds
 //! table data; query results stream through.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -42,6 +43,8 @@ pub struct Client {
     data: Mutex<Option<Arc<Peer>>>,
     /// Blobs were uploaded since the data node last made them durable (`settle`).
     unsettled: AtomicBool,
+    /// Blobs the store is known to hold: a file that many rows name is asked about once.
+    stored: Mutex<HashSet<String>>,
 }
 
 /// Coordinator calls that do the same when sent twice: a call whose connection dropped
@@ -153,16 +156,20 @@ impl Client {
     }
 
     fn upload(&self, py: Python<'_>, hash: String, bytes: &[u8]) -> PyResult<String> {
+        if self.stored.lock().unwrap().contains(&hash) {
+            return Ok(hash);
+        }
         let have: bool = de(self
             .data_call(py, "has_blob", json!({"hash": hash}), None)?
             .0)?;
-        if have {
-            return Ok(hash);
+        if !have {
+            self.unsettled.store(true, Ordering::SeqCst);
+            let _: String = de(self
+                .data_call(py, "put_blob_bytes", json!({}), Some(bytes_batch(bytes)))?
+                .0)?;
         }
-        self.unsettled.store(true, Ordering::SeqCst);
-        de(self
-            .data_call(py, "put_blob_bytes", json!({}), Some(bytes_batch(bytes)))?
-            .0)
+        self.stored.lock().unwrap().insert(hash.clone());
+        Ok(hash)
     }
 }
 
@@ -254,6 +261,7 @@ impl Client {
             ca_pem,
             data: Mutex::default(),
             unsettled: AtomicBool::new(false),
+            stored: Mutex::new(HashSet::new()),
         })
     }
 

@@ -228,7 +228,14 @@ class PredictMos:
         import utmosv2
 
         self.device = self.config.get("device", "cpu")
+        # The loader processes fork from this one and inherit its thread pools: unlimited,
+        # each of them spreads over every core and they slow each other down.
+        import numba
+        from threadpoolctl import threadpool_limits
+
         torch.set_num_threads(1)
+        threadpool_limits(1)
+        numba.set_num_threads(1)
         self.model = utmosv2.create_model(
             pretrained=True, device=self.device, checkpoint_path=self.config.get("utmos_checkpoint")
         )
@@ -260,10 +267,10 @@ class PredictMos:
                         input_dir=directory,
                         device=self.device,
                         # The cost is each clip's spectrograms, computed in the loader
-                        # processes, one batch per process: 16 clips take 27 s with no
-                        # loader, 10.5 s with 4 and 7.9 s with 8 (RTX 5090, 128 cores).
+                        # processes, one batch per process: 16 short clips take 27 s with
+                        # no loader, 10.5 s with 4 and 7.9 s with 8 (RTX 5090, 128 cores).
                         batch_size=2,
-                        num_workers=min(8, (len(group) + 1) // 2),
+                        num_workers=min(16, (len(group) + 1) // 2),
                         num_repetitions=self.config.get("utmos_repetitions", 2),
                         verbose=False,
                     )

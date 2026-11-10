@@ -510,6 +510,7 @@ def _nodes(config, groups, full):
         "phonemes": fg.Batch(max_items=64),
         "signal": fg.Batch(max_items=16),
         "phoneme_posteriors": fg.Batch(max_items=8),
+        "utmos": fg.Batch(max_items=64, max_wait_ms=100),
     }
     models = {
         name: model(name, batch=batches.get(name, fg.Batch(max_items=16, max_wait_ms=100)))
