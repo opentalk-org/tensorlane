@@ -1489,3 +1489,13 @@ tr:last-child th {
   color: var(--red);
   font-weight: 600;
 }
+.asr-transcript .transcript-error {
+  color: var(--red);
+  background: #fee2e2;
+  border-radius: 2px;
+}
+.asr-transcript .missing-words {
+  color: var(--red);
+  font-weight: 700;
+  cursor: help;
+}

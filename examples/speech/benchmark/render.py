@@ -122,7 +122,14 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
                 .get("asr", {})
                 .get("details", {})
                 .get("hypothesis"),
-                "asr_words": sample.get("measurements", {}).get("asr", {}).get("details", {}).get("words", []),
+                "asr_words": sample.get("measurements", {})
+                .get("asr", {})
+                .get("details", {})
+                .get("words", []),
+                "asr_references": sample.get("measurements", {})
+                .get("asr", {})
+                .get("details", {})
+                .get("accepted_references", []),
                 "pronunciation": {
                     "findings": findings,
                     "scored": scored,
