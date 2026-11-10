@@ -68,6 +68,8 @@ rows = p.sql("SELECT _id, criteria FROM decisions").to_pylist()
 
 ## Decisions and review
 
+The header contains the model selector, the current voice, and Voices / Review / Summary navigation. Review contains the entry strip, both takes, the reference and voting controls. Summary contains read-only comparisons; flagged-entry links open Review. Voice and model changes retain the current text case, including its PL/EN counterpart. Answers and manual rankings persist in browser storage.
+
 All criterion questions describe problems: **Yes means failure**. Any affirmative hard gate disqualifies the voice in that evaluation. Missing measurements remain pending; irrelevant checks are marked not applicable. Automatic ranking places voices with hard failures last, then uses the fraction of applicable criteria passed, including missing checks in the denominator. An automatic suggestion never creates a human approval. Model budget exhaustion should raise `GenerationLimitError`; callback deadlines should raise `TimeoutError`, which remain explicit failure rows.
 
 The page starts with per-voice automatic ranks and editable manual ranks. Review shows both reference recordings, the generated sample, another generation for comparison, and all yes/no checks together. It advances through each sample and then the next voice. The results page compares automatic values and decisions against human decisions in one table, filtered by voice and sample. Reviews, notes, and manual ranks persist in browser storage, keyed by the actual generated audio. JSON export includes human verdicts per voice and for the checkpoint. Failed generations can be skipped and remain pending.
