@@ -242,7 +242,7 @@
       this.root = document.createElement("div");
       this.root.className = "benchmark-player";
       if (audio.id) this.root.dataset.audioId = audio.id;
-      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play"></button><span class="player-time">0:00.0 / 0:00.0</span><button type="button" class="player-loop" aria-label="Loop selected segment" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h13l-3-3m6 11H7l3 3M20 8v4M4 16v-4"/></svg></button></div><div class="player-selection-info" hidden><span class="player-range"></span><button type="button" class="player-clear" aria-label="Clear selection" title="Clear selection">×</button></div>`;
+      this.root.innerHTML = `<div class="player-plots"><canvas class="player-mel" aria-label="Mel spectrogram" role="img"></canvas><canvas class="player-wave" aria-label="Waveform" role="img"></canvas><div class="player-segment"><span class="segment-start" role="slider" tabindex="0" aria-label="Segment start"></span><span class="segment-end" role="slider" tabindex="0" aria-label="Segment end"></span></div><span class="player-cursor"></span></div><div class="player-controls"><button type="button" class="player-play" aria-label="Play"></button><span class="player-time">0:00.0 / 0:00.0</span><button type="button" class="player-loop" title="Loop" aria-label="Loop selected segment" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M4 8h13l-3-3m6 11H7l3 3M20 8v4M4 16v-4"/></svg><span>Loop</span></button><a class="player-download active-download" download aria-label="Download recording" title="Download">↓</a></div><div class="player-selection-info" hidden><span class="player-range"></span><button type="button" class="player-clear" aria-label="Clear selection" title="Clear selection">×</button></div>`;
       audio.classList.add("benchmark-native-audio");
       document.getElementById("player-workspace").append(this.root);
       instances.add(this);
@@ -633,6 +633,7 @@
       button.disabled = !available;
       const selected = available && audio.id === activeSource;
       button.setAttribute("aria-pressed", String(Boolean(selected)));
+      button.classList.toggle("recording-selected", Boolean(selected));
       button.classList.toggle("active", Boolean(selected));
     }
     for (const link of document.querySelectorAll("[data-download-audio]")) {
@@ -680,6 +681,18 @@
     }
     const host = document.getElementById("player-workspace");
     if (host) host.dataset.audioId = id;
+    const activeDownload = players
+      .get(audio)
+      ?.root.querySelector(".active-download");
+    if (activeDownload) {
+      activeDownload.href = audio.src;
+      activeDownload.download =
+        ({
+          audio: "take-1",
+          "other-audio": "take-2",
+          "reference-audio": "reference",
+        }[id] || "audio") + ".wav";
+    }
     updateSourceControls();
   }
   function initializeBenchmarkPlayers() {
@@ -714,7 +727,23 @@
   window.initializeBenchmarkPlayers = initializeBenchmarkPlayers;
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-player-source]");
-    if (button) activatePlayer(button.dataset.playerSource);
+    if (button && !event.target.closest("a,button,input,select"))
+      activatePlayer(button.dataset.playerSource);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (
+      (event.key === "Enter" || event.key === " ") &&
+      event.target.matches("[data-player-source]")
+    ) {
+      event.preventDefault();
+      activatePlayer(event.target.dataset.playerSource);
+    } else if (
+      event.code === "Space" &&
+      !event.target.closest("input,textarea,select,button,a,[role=button]")
+    ) {
+      event.preventDefault();
+      players.get(document.getElementById(activeSource))?.playButton.click();
+    }
   });
   document.addEventListener("keydown", (event) => {
     if (

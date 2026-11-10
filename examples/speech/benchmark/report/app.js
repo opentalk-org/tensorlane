@@ -315,10 +315,13 @@ function renderChecks() {
   if (!take) return;
   const keys = Object.keys(labels),
     grid = $("checks");
-  const minimum = innerWidth <= 740 ? 36 : 32;
+  const minimum = innerWidth <= 740 ? 36 : 30;
   const capacity = Math.max(
     1,
-    Math.min(keys.length, Math.floor(grid.clientHeight / minimum)),
+    Math.min(
+      keys.length,
+      Math.floor(grid.clientHeight / minimum) * (innerWidth > 740 ? 2 : 1),
+    ),
   );
   const pages = Math.max(1, Math.ceil(keys.length / capacity));
   checksPage = Math.min(checksPage, pages - 1);
@@ -326,7 +329,7 @@ function renderChecks() {
     extra = keys.length % pages;
   const start = checksPage * base + Math.min(checksPage, extra);
   const count = base + (checksPage < extra ? 1 : 0);
-  grid.style.gridTemplateRows = `repeat(${count}, minmax(0, 1fr))`;
+  grid.style.gridTemplateRows = `repeat(${Math.ceil(count / (innerWidth > 740 ? 2 : 1))}, minmax(0, 1fr))`;
   grid.innerHTML = keys
     .slice(start, start + count)
     .map(

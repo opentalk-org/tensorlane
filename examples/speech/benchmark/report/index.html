@@ -33,8 +33,8 @@
       <div class="review-layout" id="review-layout">
         <div class="listening-column" id="sample-panel">
           <div id="player-workspace" class="panel player-workspace" aria-label="Audio player"></div>
-          <article class="panel take-panel">
-            <div class="panel-heading"><h2><button class="track-select" data-player-source="audio">Take 1</button></h2><a class="audio-download" data-download-audio="audio" download aria-label="Download Take 1" title="Download Take 1"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div>
+          <article class="panel take-panel recording-card" data-player-source="audio" role="button" tabindex="0" aria-label="Take 1">
+            <div class="panel-heading"><h2>Take 1</h2></div>
             <div class="panel-body">
               <audio id="audio" controls preload="metadata" aria-label="Take 1"></audio>
               <div id="take-metrics" class="audio-metrics"></div>
@@ -42,19 +42,19 @@
               <div id="failure-message" class="failure-message" hidden>Generation failed</div>
             </div>
           </article>
-          <article class="panel take-panel">
-            <div class="panel-heading"><h2><button id="other-label" class="track-select" data-player-source="other-audio">Take 2</button></h2><a class="audio-download" data-download-audio="other-audio" download aria-label="Download Take 2" title="Download Take 2"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div>
+          <article class="panel take-panel recording-card" data-player-source="other-audio" role="button" tabindex="0" aria-label="Take 2">
+            <div class="panel-heading"><h2><span id="other-label">Take 2</span></h2></div>
             <div class="panel-body">
               <audio id="other-audio" controls preload="metadata" aria-label="Take 2"></audio>
               <div id="other-take-metrics" class="audio-metrics"></div>
               <div id="other-asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
             </div>
           </article>
-          <article class="panel expected-panel">
-            <div class="panel-heading"><h2>Expected text</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
+          <article class="panel expected-panel recording-card" data-player-source="reference-audio" role="button" tabindex="0" aria-label="Reference">
+            <div class="panel-heading"><h2>Reference</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
             <div class="panel-body">
-              <p id="text"></p>
-              <aside id="original-panel" class="review-reference"><div class="reference-heading"><h2><button class="track-select" data-player-source="reference-audio">Reference</button></h2><a class="audio-download" data-download-audio="reference-audio" download aria-label="Download reference" title="Download reference"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg></a></div><div id="references" class="reference-grid"></div></aside>
+              <aside id="original-panel" class="review-reference"><div id="references" class="reference-grid"></div></aside>
+              <div class="transcript-block"><span class="transcript-label">Expected text</span><p id="text"></p></div>
             </div>
           </article>
         </div>

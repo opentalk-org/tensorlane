@@ -167,7 +167,7 @@ async function textPages(page) {
     );
   }
 }
-async function stackedTakes(page, label) {
+async function recordingColumns(page, label) {
   const boxes = await page
     .locator("#sample-panel > .take-panel")
     .evaluateAll((panels) =>
@@ -176,20 +176,24 @@ async function stackedTakes(page, label) {
         return { x: b.x, y: b.y, width: b.width, height: b.height };
       }),
     );
-  const column = await page.locator("#sample-panel").boundingBox();
   assert.equal(boxes.length, 2);
   assert.ok(
-    Math.abs(boxes[0].x - boxes[1].x) < 2 &&
-      Math.abs(boxes[0].width - boxes[1].width) < 2,
-    `${label}: take rows differ ${JSON.stringify(boxes)}`,
+    Math.abs(boxes[0].y - boxes[1].y) < 2,
+    `${label}: take columns misaligned`,
   );
   assert.ok(
-    boxes[0].width >= column.width - 2,
-    `${label}: takes do not span listening column`,
+    boxes[1].x >= boxes[0].x + boxes[0].width,
+    `${label}: take columns overlap`,
   );
+  const reference = await page.locator(".expected-panel").boundingBox();
   assert.ok(
-    boxes[1].y >= boxes[0].y + boxes[0].height - 1,
-    `${label}: Take2 is not below Take1`,
+    reference.x >= boxes[1].x + boxes[1].width - 1,
+    `${label}: reference must be third column`,
+  );
+  const questions = await page.locator(".questions-column").boundingBox();
+  assert.ok(
+    questions.y >= reference.y + reference.height - 1,
+    `${label}: questions must be below recordings`,
   );
   const asrRows = await page
     .locator("#sample-panel > .take-panel")
@@ -364,7 +368,9 @@ async function playerChecks(page) {
     const source = await page
       .locator(`#${id}`)
       .evaluate((audio) => audio.currentSrc || audio.src);
-    const link = page.locator(`a[data-download-audio="${id}"]`);
+    const link = page.locator(
+      `#player-workspace .benchmark-player:visible .active-download`,
+    );
     assert.equal(
       await link
         .getAttribute("href")
@@ -471,7 +477,7 @@ async function playerChecks(page) {
         takes,
       ),
     );
-    await stackedTakes(page, "Initial review");
+    await recordingColumns(page, "Initial review");
     await playerChecks(page);
     await page.locator("#next").click();
     assert.ok(
@@ -590,7 +596,7 @@ async function playerChecks(page) {
         await page.goto(url.toString());
       } else await page.locator('[data-screen="review"]').click();
       await settled(page);
-      await stackedTakes(page, size);
+      await recordingColumns(page, size);
       const visibleQuestions = new Set();
       await pages(page, "checks", async () => {
         for (const id of await page
