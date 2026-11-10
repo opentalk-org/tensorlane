@@ -863,7 +863,7 @@ function results() {
     const manual = reviewFailures
       ? `${reviewFailures} failed`
       : reviewPending
-        ? `${reviewPending} unreviewed`
+        ? "—"
         : "Passed";
     const links = flagged
       .map(
