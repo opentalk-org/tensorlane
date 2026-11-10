@@ -2,6 +2,30 @@
   const players = new WeakMap();
   const instances = new Set();
   const AXIS = 24;
+  const MAGMA = (() => {
+    const stops = [
+      [0, 0, 4],
+      [29, 17, 71],
+      [81, 18, 124],
+      [131, 38, 129],
+      [183, 55, 121],
+      [231, 82, 99],
+      [252, 137, 97],
+      [254, 196, 136],
+      [252, 253, 191],
+    ];
+    return Array.from({ length: 256 }, (_, i) => {
+      const position = (i / 255) * (stops.length - 1),
+        low = Math.min(stops.length - 2, Math.floor(position)),
+        mix = position - low;
+      return [
+        ...stops[low].map((value, channel) =>
+          Math.round(value + (stops[low + 1][channel] - value) * mix),
+        ),
+        255,
+      ];
+    });
+  })();
   let activeSource = "audio";
   const cache = new Map();
   const queue = [];
@@ -48,12 +72,17 @@
     self.onmessage = ({ data }) => {
       try {
         const { id, samples, rate } = data;
-        const nfft = 2048,
-          bands = 64,
+        const span = Math.round(rate * 0.025),
+          nfft = 2 ** Math.ceil(Math.log2(Math.max(2048, span))),
+          bands = 96,
           buckets = 1024;
         const frames = Math.max(
           1,
-          Math.min(4096, Math.ceil(samples.length / (rate * 0.01))),
+          Math.min(
+            4096,
+            Math.max(1200, Math.ceil(samples.length / (rate * 0.01))),
+            Math.ceil(samples.length / (rate * 0.002)),
+          ),
         );
         const wave = new Float32Array(buckets * 2);
         let peak = 0;
@@ -96,39 +125,46 @@
             );
             if (value) weights.push([k, value]);
           }
+          if (!weights.length)
+            weights.push([Math.round((edges[b + 1] * nfft) / rate), 1]);
+          const total = weights.reduce((sum, [, value]) => sum + value, 0);
+          for (const weight of weights) weight[1] /= total;
           return weights;
         });
         const window = Float64Array.from(
-          { length: nfft },
-          (_, i) => 0.5 * (1 - Math.cos((2 * Math.PI * i) / (nfft - 1))),
+          { length: span },
+          (_, i) => 0.5 * (1 - Math.cos((2 * Math.PI * i) / (span - 1))),
         );
         const powers = new Float32Array(frames * bands);
         const real = new Float64Array(nfft),
           imag = new Float64Array(nfft);
-        let highest = -120;
         for (let frame = 0; frame < frames; frame++) {
           const center = Math.round(
             (frame * Math.max(0, samples.length - 1)) / Math.max(1, frames - 1),
           );
           real.fill(0);
           imag.fill(0);
-          for (let i = 0; i < nfft; i++)
-            real[i] = (samples[center + i - nfft / 2] || 0) * window[i];
+          for (let i = 0; i < span; i++)
+            real[i] = (samples[center + i - (span >> 1)] || 0) * window[i];
           fft(real, imag);
           for (let band = 0; band < bands; band++) {
             let power = 0;
             for (const [bin, weight] of filters[band])
-              power += (weight * (real[bin] ** 2 + imag[bin] ** 2)) / nfft ** 2;
-            const db = 10 * Math.log10(Math.max(1e-12, power));
-            powers[frame * bands + band] = db;
-            highest = Math.max(highest, db);
+              power += weight * (real[bin] ** 2 + imag[bin] ** 2);
+            powers[frame * bands + band] =
+              10 * Math.log10(Math.max(1e-12, power / span ** 2));
           }
         }
+        // The loudest 0.1% of cells are clicks and plosives; scaling to them washes out the speech.
+        const top =
+          Float32Array.from(powers).sort()[
+            Math.floor((powers.length - 1) * 0.999)
+          ];
         const image = new Uint8Array(powers.length);
-        if (highest > -119)
+        if (top > -119)
           for (let i = 0; i < powers.length; i++)
             image[i] = Math.round(
-              255 * Math.max(0, Math.min(1, (powers[i] - highest + 80) / 80)),
+              255 * Math.max(0, Math.min(1, (powers[i] - top + 70) / 70)),
             );
         self.postMessage(
           {
@@ -399,13 +435,10 @@
         for (let x = 0; x < result.frames; x++)
           for (let band = 0; band < result.bands; band++) {
             const offset = ((result.bands - 1 - band) * result.frames + x) * 4;
-            const shade =
-              247 - Math.round(result.image[x * result.bands + band] * 0.78);
-            image.data[offset] =
-              image.data[offset + 1] =
-              image.data[offset + 2] =
-                shade;
-            image.data[offset + 3] = 255;
+            image.data.set(
+              MAGMA[result.image[x * result.bands + band]],
+              offset,
+            );
           }
         ctx.putImageData(image, 0, 0);
         this.spectrogram = canvas;
@@ -600,7 +633,7 @@
           continue;
         }
         if (canvas === this.mel) {
-          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
           ctx.drawImage(
             this.spectrogram,
             AXIS,
