@@ -855,7 +855,7 @@ function results() {
         ? `${reviewPending} unreviewed`
         : "Passed";
     cards.push(
-      `<article class="result-card" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span></div>${flagged.length ? `<div class="flagged-clips" aria-label="Entries: ${esc(label)}">${flagged.map((entry) => `<button data-open-entry="${esc(entry.id)}" title="${esc(entry.text)}" aria-label="Review entry ${entries.indexOf(entry) + 1}">${entries.indexOf(entry) + 1}</button>`).join("")}</div>` : ""}</article>`,
+      `<article class="result-card" tabindex="0" data-check-id="${k}"><div class="result-row"><h2>${esc(label)}</h2><span class="${automaticFailures ? "problem-text" : ""}">${auto}</span><span class="${reviewFailures ? "problem-text" : ""}">${manual}</span></div>${flagged.length ? `<div class="flagged-clips" aria-label="Entries: ${esc(label)}">${flagged.map((entry) => `<button data-open-entry="${esc(entry.id)}" title="${esc(entry.text)}" aria-label="Review entry ${entries.indexOf(entry) + 1}">${entries.indexOf(entry) + 1}</button>`).join("")}</div>` : ""}</article>`,
     );
   }
   const failures = entries.filter(
@@ -878,70 +878,17 @@ function results() {
         `<div class="value"><span>${label}</span><b>${esc(value)}</b></div>`,
     )
     .join("");
-  const signature = `${innerWidth}:${innerHeight}`;
-  if (summarySizing.signature !== signature) {
-    summarySizing = {
-      signature,
-      height:
-        parseFloat(
-          getComputedStyle($("results")).gridTemplateRows.split(/\s+/)[3],
-        ) ||
-        $("result-checks").clientHeight ||
-        Math.max(100, $("results").clientHeight - 180),
-    };
-  }
-  const perPage = Math.max(
-    1,
-    Math.floor(summarySizing.height / (innerWidth <= 740 ? 118 : 66)),
-  );
-  const checkPages = Math.ceil(cards.length / perPage);
-  const modelsPerPage =
-    innerWidth <= 900
-      ? Math.max(1, Math.floor(summarySizing.height / 148)) *
-        (innerWidth > 560 ? 2 : 1)
-      : Math.max(1, Math.floor(summarySizing.height / 34) - 1);
-  const modelPages = Math.ceil(comparisonRows.length / modelsPerPage),
-    pages = checkPages + modelPages;
-  summaryPage = Math.min(summaryPage, Math.max(0, pages - 1));
-  const models = summaryPage >= checkPages;
-  $("result-checks").hidden = models;
-  $("summary-models").hidden = !models;
-  $("summary-columns").hidden = models;
-  $("voice-control").hidden = models;
-  $("summary-title").textContent = models ? "Model comparison" : "Summary";
-  $("results").dataset.mode = models ? "models" : "checks";
-  $("result-summary").hidden = models;
-  if (models) {
-    const modelPage = summaryPage - checkPages;
-    renderModelComparison(
-      comparisonRows.slice(
-        modelPage * modelsPerPage,
-        (modelPage + 1) * modelsPerPage,
-      ),
-    );
-    pager(
-      "summary",
-      summaryPage,
-      pages,
-      `Models ${modelPage * modelsPerPage + 1}–${Math.min(comparisonRows.length, (modelPage + 1) * modelsPerPage)} / ${comparisonRows.length}`,
-    );
-  } else {
-    const base = Math.floor(cards.length / checkPages),
-      extra = cards.length % checkPages;
-    const start = summaryPage * base + Math.min(summaryPage, extra);
-    const count = base + (summaryPage < extra ? 1 : 0);
-    $("result-checks").style.gridTemplateRows =
-      `repeat(${count},minmax(0,1fr))`;
-    $("result-checks").innerHTML = cards.slice(start, start + count).join("");
-    pager(
-      "summary",
-      summaryPage,
-      pages,
-      `Checks ${start + 1}–${start + count} / ${cards.length}`,
-    );
-  }
-  $("summary-next").textContent =
-    summaryPage === checkPages - 1 && modelPages ? "Models →" : "Next →";
+  $("result-checks").hidden = false;
+  $("summary-models").hidden = false;
+  $("summary-columns").hidden = false;
+  $("voice-control").hidden = false;
+  $("result-summary").hidden = false;
+  $("summary-title").textContent = "Summary";
+  $("results").dataset.mode = "all";
+  $("result-checks").style.gridTemplateRows =
+    `repeat(${cards.length}, minmax(0, 1fr))`;
+  $("result-checks").innerHTML = cards.join("");
+  renderModelComparison(comparisonRows);
   if (screen === "results") rememberContext();
 }
 function exportData() {
@@ -1065,14 +1012,6 @@ $("checks-prev").onclick = () => {
 $("checks-next").onclick = () => {
   checksPage++;
   renderChecks();
-};
-$("summary-prev").onclick = () => {
-  summaryPage--;
-  results();
-};
-$("summary-next").onclick = () => {
-  summaryPage++;
-  results();
 };
 $("text-prev").onclick = () => {
   textPage--;
