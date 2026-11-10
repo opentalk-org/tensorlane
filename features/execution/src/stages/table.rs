@@ -20,7 +20,7 @@ use super::Waited;
 use fg_tables::{
     ROWADDR_COLUMN, internal_key_column, internal_recipe_column, is_internal, key_array, key_at,
 };
-use futures::{StreamExt, TryStreamExt};
+use futures::{FutureExt, StreamExt, TryStreamExt};
 
 use super::{ResolvedValue, call_args, fg_catalog_now, report_errors, resolve_value_args};
 use crate::commit::Write;
@@ -651,7 +651,7 @@ impl TableStage {
                         let rows = msg.batch.num_rows();
                         let started = Instant::now();
                         let mut worked = Worked::default();
-                        let r = this.process(&ctx, msg, &mut worked).await;
+                        let r = caught(&this.table, this.process(&ctx, msg, &mut worked)).await;
                         drop(lane);
                         chunk.finished(rows, worked, started.elapsed());
                         slot.finish(seq, r).await;
@@ -1630,6 +1630,24 @@ const CHUNKS: usize = 64;
 
 type Done = (u64, Result<Option<Msg>>, tokio::sync::OwnedSemaphorePermit);
 
+/// `f`'s result, or its panic as an error: the chunk's slot then carries the error and the
+/// job fails, instead of the slot dropping with the chunk's rows.
+async fn caught<T>(table: &str, f: impl Future<Output = Result<T>>) -> Result<T> {
+    std::panic::AssertUnwindSafe(f)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|p| {
+            let text = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned());
+            Err(Error::Worker(format!(
+                "{table}: panicked: {}",
+                text.as_deref().unwrap_or("a panic")
+            )))
+        })
+}
+
 /// Rows of chunks being processed or finished and not yet taken by the drain: at most `n`.
 /// A finished chunk's result carries its permit, so a drain blocked on a slow reader stops
 /// the feeder instead of letting results pile up.
@@ -1774,6 +1792,13 @@ async fn only_jobs_wrote(
 mod tests {
     use super::*;
     use futures::FutureExt;
+
+    #[tokio::test]
+    async fn a_chunk_that_panics_finishes_with_an_error() {
+        let r: Result<()> = caught("t", async { panic!("decoder state") }).await;
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("t: panicked: decoder state"), "{e}");
+    }
 
     #[tokio::test]
     async fn finished_chunks_hold_their_rows_until_the_drain_takes_them() {

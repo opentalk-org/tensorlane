@@ -290,7 +290,8 @@ git worktree add .claude/worktrees/<name> -b claude/<name>
   the workspace crates and relinks `libfg_deps_dylib.so` into a new file, leaving the
   linked one alone (about 63 s for all targets); an empty `target/` compiles all ~680
   dependency crates again (about 14 min).
-- **`mold` links** (`.cargo/config.toml`); dependencies build without debug info.
+- **`mold` links** (`.cargo/config.toml`); dependencies build without debug info, and the
+  `lance*` crates as in a release build (`Cargo.toml`, `[profile.dev.package.lance*]`).
 - **Debug builds link the third-party crates as one dylib.** With `debug_assertions` on,
   `fg-core` links `libfg_deps_dylib.so` (`crates/deps-dylib`), so every binary, test and
   `_native` links it and `libstd.so` instead of its own copy of lance, DataFusion and

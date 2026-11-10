@@ -4,7 +4,7 @@ members = ["crates/*", "features/*", "apps/*", "benches"]
 exclude = ["crates/deps-dylib"]
 
 [workspace.package]
-version = "0.4.2"
+version = "0.4.3"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -94,6 +94,100 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 1
 debug = false
+
+# Lance runs as it does in a release build: its debug assertions reject states its release
+# builds handle (a take of a nested column's rows that span mini-block chunks schedules a
+# zero-row read, lance#10219), and tests should see what ships.
+
+[profile.dev.package.lance]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow-scalar]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-arrow-stats]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-bitpacking]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-datafusion]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-encoding]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-file]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-index-core]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-io]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-linalg]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-namespace-reqwest-client]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-select]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-table]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
+
+[profile.dev.package.lance-tokenizer]
+opt-level = 3
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 debug = "line-tables-only"
