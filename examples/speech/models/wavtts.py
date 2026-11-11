@@ -40,35 +40,44 @@ def load_wavtts(model_id, revision, checkpoint):
 
 
 def batch_wavtts(spec, requests):
-    """One audio per request, or the exception that take failed with. `infer_process`
-    takes one text per call, and the batched `CFM.sample` under it one seed for all its
-    rows, so the takes run in a loop."""
+    """One audio per request, or the exception that take failed with. `infer_batch_process`
+    generates the chunks of one text, and the batched `CFM.sample` under it draws all its
+    rows from one seed, so the takes run in a loop."""
     infer, model, device = load_wavtts(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(nfe_step=50, cfg_strength=3.0, speed=1.0)
     settings.update(spec.get("inference", {}))
 
-    def quiet(*_):
-        pass
-
     def generate(request):
-        reference, transcript = infer.preprocess_ref_audio_text(
-            str(request.voice.reference_audio), request.voice.reference_text, show_info=quiet
-        )
+        # `preprocess_ref_audio_text` first cuts a recording over 12 s, and the transcript of
+        # the whole recording then sets a wrong speaking rate: the recording is used as it
+        # is, with the transcript ended and the text split as `infer_process` does.
+        transcript = request.voice.reference_text
+        if not transcript.endswith((". ", "。")):
+            transcript += " " if transcript.endswith(".") else ". "
+        samples, rate = _reference(str(request.voice.reference_audio))
+        room = len(transcript.encode()) / (samples.shape[-1] / rate) * (22 - samples.shape[-1] / rate)
+        chunks = infer.chunk_text(request.text, max_chars=int(room * settings["speed"]))
         seed_torch(request.seed)
-        samples, sample_rate, _ = infer.infer_process(
-            reference,
-            transcript,
-            request.text,
-            model,
-            show_info=quiet,
-            progress=None,
-            device=device,
-            **settings,
-        )
         # The length is set from the text, in chunks far below the model's 40.96 s clamp: there is no cap to reach.
+        samples, sample_rate, _ = next(
+            infer.infer_batch_process(
+                (samples, rate), transcript, chunks, model, progress=None, device=device, **settings
+            )
+        )
         return take("WavTTS", [] if samples is None else samples, sample_rate)
 
     return each(requests, generate)
+
+
+@cache
+def _reference(path):
+    """A recording's samples (channels, time) and rate. `infer_process` reads it with
+    torchaudio, by the file's suffix; a checkpoint row's reference is a file without one."""
+    import soundfile
+    import torch
+
+    samples, rate = soundfile.read(path, dtype="float32", always_2d=True)
+    return torch.from_numpy(samples.T), rate
 
 
 def synthesize_wavtts(spec, request):

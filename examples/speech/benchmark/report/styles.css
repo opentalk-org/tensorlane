@@ -1377,18 +1377,30 @@ tr:last-child th {
 }
 
 #ranking {
-  grid-template-rows: repeat(3, max-content);
+  grid-auto-rows: max-content;
   overflow-y: auto;
 }
 #ranking .voice-grid {
   grid-auto-rows: 134px;
 }
-#ranking #summary-models {
+#ranking .models-overview {
   grid-row: auto;
-  background: white;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  overflow: hidden;
+  min-width: 0;
+}
+#ranking .model-comparison {
+  height: auto;
+}
+#ranking .comparison-scroll {
+  overflow-x: auto;
+}
+#ranking .model-comparison thead button {
+  text-align: left;
+  white-space: normal;
+  min-width: 64px;
+}
+#ranking .model-comparison td,
+#ranking .model-comparison tbody th {
+  white-space: nowrap;
 }
 #ranking .model-comparison table {
   font-size: 11px;

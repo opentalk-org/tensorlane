@@ -19,12 +19,18 @@ SAMPLE_RATE = 24000
 
 @cache
 def load_styletts2(model_id, revision, checkpoint):
+    from functools import partial
+    from unittest.mock import patch
+
+    import torch
     from huggingface_hub import hf_hub_download
     from styletts2.tts import StyleTTS2
 
     config = hf_hub_download(model_id, "Models/LibriTTS/config.yml", revision=revision)
     weights = checkpoint or hf_hub_download(model_id, WEIGHTS, revision=revision)
-    return StyleTTS2(model_checkpoint_path=weights, config_path=config)
+    # The package's checkpoints are pickles of more than tensors, loaded with `torch.load`'s default.
+    with patch.object(torch, "load", partial(torch.load, weights_only=False)):
+        return StyleTTS2(model_checkpoint_path=weights, config_path=config)
 
 
 def batch_styletts2(spec, requests):

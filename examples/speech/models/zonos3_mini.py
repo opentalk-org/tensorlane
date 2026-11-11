@@ -3,7 +3,8 @@ its Q4/Q8 GGUF, served by the C++ `zonos3-server`; 9 languages (en, fr, de, es, 
 ja, zh, ko), no Polish, Apache 2.0. It clones the voice of a reference recording (no
 transcript used) and ships default voices, chosen with `voice.parameters["voice"]`.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090) on 8 English takes: 37 s with the server's start, sentences
+transcribe correctly. Timing after the first batch and GPU memory are not measured.
 """
 
 from functools import cache
@@ -50,7 +51,7 @@ def load_zonos3_mini(model_id, revision, checkpoint):
     command = ["zonos3-server", f"{folder}/{WEIGHTS}", device, "--host", "127.0.0.1", "--port", port]
     server = subprocess.Popen(
         [*command, "--tts-default-voices-dir", f"{folder}/voices"],
-        env={**os.environ, "ZONOS3_ACCESS_TOKEN": token},
+        env={**os.environ, "ZONOS3_ACCESS_TOKEN": token, "ZONOS3_FFMPEG": _decoder()},
     )
     atexit.register(server.kill)
     call = partial(_call, f"http://127.0.0.1:{port}", token)
@@ -65,6 +66,35 @@ def load_zonos3_mini(model_id, revision, checkpoint):
             except subprocess.TimeoutExpired:
                 pass
     raise RuntimeError(f"zonos3-server did not start (exit status {server.poll()})")
+
+
+DECODER = """import sys
+
+import soundfile
+import soxr
+
+path, rate, seconds = (sys.argv[sys.argv.index(option) + 1] for option in ("-i", "-ar", "-t"))
+samples, source = soundfile.read(path, dtype="float32", always_2d=True)
+mono = soxr.resample(samples.mean(axis=1), source, int(rate))[: int(float(seconds) * int(rate))]
+sys.stdout.buffer.write(mono.astype("<f4").tobytes())
+"""
+
+
+def _decoder():
+    """The program the server runs as FFmpeg to read a reference recording: it is called as
+    `-i <file> -ac 1 -ar <rate> -t <seconds> -f f32le -`, and a worker has no FFmpeg."""
+    import os
+    import shlex
+    import sys
+    import tempfile
+
+    folder = tempfile.mkdtemp()
+    with open(f"{folder}/decode.py", "w") as script:
+        script.write(DECODER)
+    with open(f"{folder}/ffmpeg", "w") as launcher:
+        launcher.write(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {folder}/decode.py "$@"\n')
+    os.chmod(f"{folder}/ffmpeg", 0o755)
+    return f"{folder}/ffmpeg"
 
 
 def _call(url, token, method, route, body=None):

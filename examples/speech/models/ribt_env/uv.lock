@@ -505,10 +505,10 @@ requires-dist = [
     { name = "cloudpickle" },
     { name = "huggingface-hub" },
     { name = "librosa" },
-    { name = "numpy" },
+    { name = "numpy", specifier = "==2.5.4" },
     { name = "pandas" },
     { name = "pyarrow" },
-    { name = "soundfile" },
+    { name = "soundfile", specifier = "==0.14.0" },
 ]
 
 [[package]]

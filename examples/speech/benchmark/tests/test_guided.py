@@ -468,6 +468,7 @@ class GuidedTests(unittest.TestCase):
                     "pronunciation_calibration",
                     "repeats",
                     "voice_calibration",
+                    "voice_comparison",
                     "voice_results",
                     "voices",
                 ],
@@ -480,6 +481,16 @@ class GuidedTests(unittest.TestCase):
                 self.assertEqual(len(result["voice_ranking"]), 2)
                 self.assertEqual([m["id"] for m in result["run"]["model_pages"]], ["one", "two"])
                 compared = {(r["model"], r["language"]): r for r in result["run"]["model_comparison"]}
+                # Per check: the takes it failed, of those it judged; and the same rows per voice.
+                for row in result["run"]["model_comparison"]:
+                    self.assertLessEqual(row["wrong_speaker_failed"], row["wrong_speaker_judged"])
+                    self.assertLessEqual(row["wrong_speaker_judged"], row["takes"])
+                voices = result["run"]["voice_comparison"]
+                self.assertEqual(
+                    sum(r["takes"] for r in voices),
+                    sum(r["takes"] for r in result["run"]["model_comparison"]),
+                )
+                self.assertTrue(all(r["speaker"] and r["speaker_name"] for r in voices))
                 self.assertEqual(set(compared), {(m, lang) for m in ("one", "two") for lang in ("en", "pl")})
                 self.assertEqual((compared[name, "en"]["takes"], compared[name, "en"]["generated"]), (2, 2))
                 self.assertEqual(compared[name, "en"]["wer"], 0.0)

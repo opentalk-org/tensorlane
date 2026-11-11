@@ -1,15 +1,17 @@
 [project]
 name = "openvoice-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.12,<3.13"
 dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
   "myshell-openvoice @ git+https://github.com/myshell-ai/OpenVoice@74a1d147b17a8c3092dd5430504bd83ef6c7eb23",
   "melotts @ git+https://github.com/myshell-ai/MeloTTS@209145371cff8fc3bd60d7be902ea69cbdb7965a",
-  "torch<2.6", "torchaudio<2.6",
+  "torch==2.8.0", "torchaudio==2.8.0",
   "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false
+override-dependencies = ["numpy==2.5.4", "soundfile==0.14.0", "torch==2.8.0", "torchaudio==2.8.0", "librosa==0.11.0"]
 
 # OpenVoice's requirements without its reference splitter (faster-whisper, whisper-timestamped)
 # and its demo (gradio): their av 10 and numpy 1.22 pins do not resolve with MeloTTS.

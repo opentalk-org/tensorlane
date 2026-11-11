@@ -3,7 +3,8 @@ name = "ribt-generation-worker"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 # `ribt-tts` is not a Python package: build github.com/muni-works/ribt at commit
-# e729c299bd095817577a47b4bb004361ac1d1843 with cargo (`--features cuda` or `cpu`) and put it on PATH.
-dependencies = ["librosa", "soundfile", "numpy", "huggingface-hub", "pyarrow", "pandas", "cloudpickle"]
+# e729c299bd095817577a47b4bb004361ac1d1843 with cargo (`--no-default-features --features cuda`) and put it on
+# PATH. `ptx_cache.patch`, applied before the build, keeps each compiled CUDA program in `$TANG_PTX_CACHE`.
+dependencies = ["numpy==2.5.4", "soundfile==0.14.0", "librosa", "huggingface-hub", "pyarrow", "pandas", "cloudpickle"]
 [tool.uv]
 package = false

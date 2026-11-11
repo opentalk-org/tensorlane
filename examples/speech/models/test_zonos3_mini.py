@@ -1,10 +1,12 @@
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import soundfile
 
 from examples.speech.benchmark.types import GenerationLimitError, SynthesisRequest, Voice
 from examples.speech.models import zonos3_mini
@@ -98,6 +100,25 @@ class Zonos3MiniTests(unittest.TestCase):
             (body["speaker_embedding_id"], body["language"], body["max_tokens"]) for body in server.bodies()
         ]
         self.assertEqual(sorted(voices), [("default_0", "en_us", 2000), ("default_1", "de", 2000)])
+
+    def test_the_decoder_reads_a_recording_as_the_server_asks_ffmpeg(self):
+        with tempfile.TemporaryDirectory() as folder:
+            # Stereo at 22.05 kHz, in a file without a suffix.
+            soundfile.write(f"{folder}/clip", np.full((22050, 2), 0.25, np.float32), 22050, format="WAV")
+            asked = ["-nostdin", "-v", "error", "-i", f"{folder}/clip", "-ac", "1", "-ar", "44100"]
+            pcm = subprocess.run(
+                [zonos3_mini._decoder(), *asked, "-t", "60", "-f", "f32le", "-"],
+                capture_output=True,
+                check=True,
+            ).stdout
+            cut = subprocess.run(
+                [zonos3_mini._decoder(), *asked, "-t", "0.5", "-f", "f32le", "-"],
+                capture_output=True,
+                check=True,
+            ).stdout
+        samples = np.frombuffer(pcm, "<f4")
+        self.assertEqual((len(samples), len(cut)), (44100, 22050 * 4))
+        self.assertAlmostEqual(float(samples[22050]), 0.25, places=3)
 
     def test_one_take_is_a_batch_of_one(self):
         with (

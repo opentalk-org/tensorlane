@@ -17,20 +17,26 @@ COMMAND = ["ribt-tts", "synth", "--run", "/hub"]
 
 
 class Binary:
-    """`ribt-tts`: takes of 2 samples, nothing, then a failure."""
+    """`ribt-tts`: per seed a take of 2 samples (43), nothing (44), a failure (45) or a lost GPU (46)."""
 
     def __init__(self):
-        self.calls = []
-        self.references = []
+        self.calls = {}
+        self.references = {}
 
     def run(self, command, **options):
-        self.calls.append(command)
+        self.cache = options["env"]["TANG_PTX_CACHE"]
         value = dict(zip(command[4:], command[5:], strict=False))
-        self.references.append(soundfile.info(value["--ref"]))
-        if len(self.calls) == 3:
+        seed = int(value["--seed"])
+        self.calls[seed] = command
+        self.references[seed] = soundfile.info(value["--ref"])
+        if seed == 45:
             return types.SimpleNamespace(returncode=1, stderr="loaded\nError: reference.wav: 16000 Hz\n")
+        if seed == 46:
+            return types.SimpleNamespace(
+                returncode=101, stderr="upload: DriverError(CUDA_ERROR_OUT_OF_MEMORY)"
+            )
         Path(value["--out-dir"]).mkdir()
-        samples = np.full([2, 0][len(self.calls) - 1], 0.1, dtype=np.float32)
+        samples = np.full(2 if seed == 43 else 0, 0.1, dtype=np.float32)
         soundfile.write(f"{value['--out-dir']}/out_reference.wav", samples, 24000, subtype="FLOAT")
         return types.SimpleNamespace(returncode=0, stderr="")
 
@@ -63,20 +69,25 @@ class RibtTests(unittest.TestCase):
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (24000, np.float32, 2))
         self.assertIs(type(empty), RuntimeError)
         self.assertIn("16000 Hz", str(failed))
-        command = binary.calls[0]
+        command = binary.calls[43]
         self.assertEqual(command[:4], COMMAND)
         settings = ["--nfe", "1", "--temp", "0.5", "--pitch", "1", "--accent", "minnesota", "--rate", "1.2"]
         self.assertEqual(command[4:14], settings)
         self.assertEqual(command[16:20], ["--seed", "43", "--text", "Text 0."])
-        self.assertEqual([call[17] for call in binary.calls], ["43", "44", "45"])
-        reference = binary.references[0]
+        self.assertEqual(sorted(binary.calls), [43, 44, 45])
+        self.assertTrue(Path(binary.cache).is_dir())
+        reference = binary.references[43]
         self.assertEqual((reference.samplerate, reference.frames, reference.subtype), (24000, 2400, "PCM_16"))
+
+    def test_a_lost_gpu_fails_the_batch(self):
+        with self.assertRaisesRegex(ribt.DeviceError, "CUDA_ERROR_OUT_OF_MEMORY"):
+            self.run_batch(SPEC, self.requests(4))
 
     def test_without_a_reference_the_published_voice_speaks(self):
         spec = {"model_id": "exact", "revision": "pinned"}
         binary, load, _ = self.run_batch(spec, self.requests(1, Voice()), "/step.safetensors")
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/step.safetensors"))
-        command = binary.calls[0]
+        command = binary.calls[43]
         self.assertEqual(command[4:8], ["--nfe", "1", "--shortcut", "--temp"])
         self.assertEqual(command[command.index("--ref") + 1], self.voice)
 

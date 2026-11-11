@@ -107,6 +107,7 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
     payload = {
         **result,
         "model_comparison": result.get("run", {}).get("model_comparison", []),
+        "voice_comparison": result.get("run", {}).get("voice_comparison", []),
         "samples": samples,
         "labels": LABELS,
         "hard_gates": sorted(HARD_GATES),
@@ -171,7 +172,9 @@ def render_models(results: list[BenchmarkResult], output_dir: str | Path) -> Pat
     latest = max(results, key=lambda r: len(r["run"].get("model_pages", [])))["run"]
     for result in results:
         result["run"].update(
-            model_comparison=latest.get("model_comparison", []), model_pages=latest.get("model_pages", [])
+            model_comparison=latest.get("model_comparison", []),
+            voice_comparison=latest.get("voice_comparison", []),
+            model_pages=latest.get("model_pages", []),
         )
         render_benchmark(result, output / next(iter(result["models"])))
     first = next(iter(results[0]["models"]))

@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
+import soundfile
 import torch
 
 from examples.speech.benchmark.types import GenerationLimitError, SynthesisRequest, Voice
@@ -28,14 +29,19 @@ class Engine:
 
 
 def infer_auk():
-    module = MagicMock()
-    module.get_gen_duration.side_effect = lambda audio, ref_text, gen_text: len(gen_text) / len(ref_text)
-    return {"auk": MagicMock(), "auk.infer": MagicMock(), "auk.infer.infer_auk": module}
+    return {"auk": MagicMock(), "auk.infer": MagicMock(), "auk.infer.infer_auk": MagicMock()}
 
 
 class AukTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        # 2 s of stereo in a file without a suffix, as the cluster hands a reference over.
+        self.reference = Path(directory.name, "5f3a")
+        soundfile.write(self.reference, np.full((32000, 2), 0.5, np.float32), 16000, format="WAV")
+
     def requests(self, count):
-        voice = Voice(reference_audio=Path("/ref.wav"), reference_text="Orig")
+        voice = Voice(reference_audio=self.reference, reference_text="Orig")
         return [SynthesisRequest(f"Text {i}.", "en", voice, 43 + i, "test") for i in range(count)]
 
     def test_each_take_has_its_seed_reference_length_and_failure(self):
@@ -58,10 +64,12 @@ class AukTests(unittest.TestCase):
             message["content"],
             [
                 {"type": "text", "text": "Say the following with the same voice: 'Text 0.'"},
-                {"type": "audio", "audio": "/ref.wav"},
+                {"type": "audio", "audio": str(self.reference)},
             ],
         )
-        self.assertEqual((call["gen_seconds"], call["nfe"], call["cfg_strength"]), (7 / 4, 16, 2.0))
+        waveform, rate = call["audio"]
+        self.assertEqual((waveform.shape, waveform[0, 0].item(), rate), ((2, 32000), 0.5, 16000))
+        self.assertEqual((call["gen_seconds"], call["nfe"], call["cfg_strength"]), (2 * 7 / 4, 16, 2.0))
 
     def test_loader_pins_both_revisions_and_loads_a_checkpoint(self):
         hub, safetensors, modules = MagicMock(), MagicMock(), infer_auk()

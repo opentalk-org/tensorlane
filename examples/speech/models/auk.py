@@ -49,7 +49,8 @@ def batch_auk(spec, requests):
     """One audio per request, or the exception that take failed with. AuK generates one
     utterance per call, so the takes run in a loop. The caller gives the length (the
     reference's seconds per byte of transcript, times the text): there is no cap to reach."""
-    from auk.infer.infer_auk import get_gen_duration
+    import soundfile
+    import torch
 
     engine = load_auk(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(nfe=32, cfg_strength=2.0, sway_sampling_coef=-1.0)
@@ -63,11 +64,17 @@ def batch_auk(spec, requests):
             {"type": "text", "text": f"Say the following with the same voice: '{request.text}'"},
             {"type": "audio", "audio": reference},
         ]
-        seconds = get_gen_duration(
-            audio=reference, ref_text=request.voice.reference_text, gen_text=request.text
-        )
+        # The engine reads a path through torchaudio, which picks its reader by the file's
+        # suffix; a reference has none.
+        samples, rate = soundfile.read(reference, dtype="float32", always_2d=True)
+        # The length `get_gen_duration` gives: the reference's seconds per byte of transcript.
+        spoken, written = request.text.encode(), request.voice.reference_text.encode()
         audio, sample_rate = engine.generate(
-            [{"role": "user", "content": content}], gen_seconds=seconds, seed=request.seed, **settings
+            [{"role": "user", "content": content}],
+            audio=(torch.from_numpy(samples.T.copy()), rate),
+            gen_seconds=len(samples) / rate * len(spoken) / max(1, len(written)),
+            seed=request.seed,
+            **settings,
         )
         return take("AuK", audio.numpy(), sample_rate)
 

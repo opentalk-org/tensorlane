@@ -1,8 +1,11 @@
+import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import soundfile
 import torch
 
 from examples.speech.benchmark.types import GenerationLimitError, SynthesisRequest, Voice
@@ -23,7 +26,9 @@ class Model:
         self.calls = []
 
     def clone(self, **arguments):
-        self.calls.append(dict(arguments, sampling=self.sampling))
+        # As `preprocess_prompt_wav` reads the reference.
+        read = sys.modules["torchaudio"].load(arguments["prompt_wav_path"])
+        self.calls.append(dict(arguments, sampling=self.sampling, read=read))
         if len(self.calls) == 4:
             raise ValueError("no reference")
         self.outputs = outputs(["stop", "length", "stop"][len(self.calls) - 1])
@@ -31,8 +36,18 @@ class Model:
 
 
 class StepEditXTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        # Stereo in a file without a suffix, as the cluster hands a reference over.
+        self.reference = f"{directory.name}/5f3a"
+        soundfile.write(self.reference, np.full((8, 2), 0.5, np.float32), 16000, format="WAV")
+        modules = patch.dict(sys.modules, {"torchaudio": MagicMock()})
+        modules.start()
+        self.addCleanup(modules.stop)
+
     def requests(self, count):
-        voice = Voice(reference_audio="/ref.wav", reference_text="Original.")
+        voice = Voice(reference_audio=self.reference, reference_text="Original.")
         return [SynthesisRequest(f"Text {i}.", "en", voice, 43 + i, "test") for i in range(count)]
 
     def test_each_take_has_its_seed_reference_and_failure(self):
@@ -51,8 +66,10 @@ class StepEditXTests(unittest.TestCase):
         call = model.calls[0]
         self.assertEqual(
             (call["prompt_wav_path"], call["prompt_text"], call["target_text"]),
-            ("/ref.wav", "Original.", "Text 0."),
+            (self.reference, "Original.", "Text 0."),
         )
+        samples, rate = call["read"]
+        self.assertEqual((samples.shape, samples[0, 0].item(), rate), ((2, 8), 0.5, 16000))
 
     def test_sampling_is_set_on_each_vllm_call_and_its_outputs_are_kept(self):
         answer, calls = outputs("length"), []
@@ -61,7 +78,11 @@ class StepEditXTests(unittest.TestCase):
             calls.append((prompts, vars(parameters).copy(), options))
             return answer
 
-        model = sampled(SimpleNamespace(llm=SimpleNamespace(generate=generate)))
+        read = MagicMock()
+        model = sampled(SimpleNamespace(llm=SimpleNamespace(generate=generate), preprocess_prompt_wav=read))
+        self.assertIs(model.preprocess_prompt_wav("/a"), model.preprocess_prompt_wav("/a"))
+        model.preprocess_prompt_wav("/b")
+        self.assertEqual([call.args for call in read.call_args_list], [("/a",), ("/b",)])
         model.sampling = {"temperature": 0.5, "seed": 7}
         parameters = SimpleNamespace(temperature=0.7, max_tokens=100, seed=None)
         self.assertIs(model.llm.generate(["prompt"], parameters, use_tqdm=False), answer)

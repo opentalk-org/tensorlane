@@ -1,10 +1,11 @@
 [project]
 name = "mars5-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.10,<3.11"
+requires-python = ">=3.12,<3.13"
 dependencies = [
-  "torch==2.5.1", "torchaudio==2.5.1", "librosa", "vocos==0.1.0", "encodec==0.1.1", "safetensors", "regex",
-  "numpy<2", "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  "numpy==2.5.4", "soundfile==0.14.0",
+  "torch==2.8.0", "torchaudio==2.8.0", "librosa", "vocos==0.1.0", "encodec==0.1.1", "safetensors", "regex",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false

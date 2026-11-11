@@ -16,6 +16,7 @@ from typing import cast
 from .cases import CORPUS_PATH, cases
 from .criteria import (
     HARD_GATES,
+    LABELS,
     AggregateVoice,
     BatchDecisions,
     BatchFeatures,
@@ -359,10 +360,13 @@ def run_benchmark(
     )
     if full_scoring and calibrations:
         compared = p.sql(
-            "SELECT model,language,takes,generated,wer,cer,utmosv2,voice_similarity,"
-            "phonemes_per_second,passed,evaluated FROM model_comparison ORDER BY model,language"
+            f"SELECT model,language,{','.join(COMPARED)} FROM model_comparison ORDER BY model,language"
         ).to_pylist()
         result["run"]["model_comparison"] = compared
+        result["run"]["voice_comparison"] = p.sql(
+            f"SELECT model,language,speaker,speaker_name,{','.join(COMPARED)} FROM voice_comparison "
+            "ORDER BY model,language,speaker"
+        ).to_pylist()
         result["run"]["model_pages"] = [
             dict(id=model, label=model, url=f"../{model}/")
             for model in sorted({r["model"] for r in compared})
@@ -624,6 +628,61 @@ def _references(p, seed):
     )
 
 
+COMPARED = (
+    "takes",
+    "generated",
+    "wer",
+    "cer",
+    "utmosv2",
+    "voice_similarity",
+    "phonemes_per_second",
+    "passed",
+    "evaluated",
+    *(f"{name}_{count}" for name in LABELS for count in ("failed", "judged")),
+)
+
+
+def _comparison_sql(by):
+    """The comparison per model and language, and per each column of `clips` in `by`: the
+    takes generated, the mean measurements, the checks passed, and per check the takes it
+    failed out of those it judged. A take whose generation failed counts 1.0 in WER and
+    CER, and every applicable check as not passed."""
+    group = ("model", "language", *by)
+    checks = ",".join(
+        f"max(CASE WHEN c.name='{name}' AND c.applicability<>'not_applicable' AND c.failed THEN 1 ELSE 0 END) AS {name}_failed,"
+        f"max(CASE WHEN c.name='{name}' AND c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS {name}_judged"
+        for name in LABELS
+    )
+    sums = ",".join(
+        f"sum(d.{name}_{count}) AS {name}_{count}" for name in LABELS for count in ("failed", "judged")
+    )
+    return f"""
+        SELECT concat_ws(':', {",".join("s." + column for column in group)}) AS _id,
+               {",".join("s." + column for column in group)},
+               {"max(s.speaker_name) AS speaker_name," if "speaker" in by else ""}
+               count(*) AS takes,
+               sum(CASE WHEN s.value.status='ok' THEN 1 ELSE 0 END) AS generated,
+               avg(CASE WHEN s.value.status='ok' THEN least(CAST(s.asr.wer AS DOUBLE),1.0) ELSE 1.0 END) AS wer,
+               avg(CASE WHEN s.value.status='ok' THEN least(CAST(s.asr.cer AS DOUBLE),1.0) ELSE 1.0 END) AS cer,
+               avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
+               avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
+               avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
+               sum(d.passed) AS passed,
+               sum(CASE WHEN s.value.status='ok' THEN d.evaluated ELSE d.applicable END) AS evaluated,
+               {sums}
+        FROM clips s JOIN (
+            SELECT _id,
+                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed=false THEN 1 ELSE 0 END) AS passed,
+                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated,
+                   sum(CASE WHEN c.applicability<>'not_applicable' THEN 1 ELSE 0 END) AS applicable,
+                   {checks}
+            FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
+            GROUP BY _id
+        ) d ON s._id=d._id
+        GROUP BY {",".join("s." + column for column in group)}
+    """
+
+
 def _takes(p, name, adapter):
     """The takes of every checkpoint named `name` as rows of `clips`: their requests, with
     the audio the adapter's synthesis op makes as `value`."""
@@ -760,28 +819,6 @@ def _decision_graph(p):
         aggregates.similarity,
         aggregates.rate,
     )
-    comparison = p.view(
-        "model_comparison",
-        """
-        SELECT concat(s.model, ':', s.language) AS _id,s.model,s.language,
-               count(*) AS takes,
-               sum(CASE WHEN s.value.status='ok' THEN 1 ELSE 0 END) AS generated,
-               avg(CASE WHEN s.value.status='ok' THEN least(CAST(s.asr.wer AS DOUBLE),1.0) ELSE 1.0 END) AS wer,
-               avg(CASE WHEN s.value.status='ok' THEN least(CAST(s.asr.cer AS DOUBLE),1.0) ELSE 1.0 END) AS cer,
-               avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
-               avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
-               avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
-               sum(d.passed) AS passed,
-               sum(CASE WHEN s.value.status='ok' THEN d.evaluated ELSE d.applicable END) AS evaluated
-        FROM clips s JOIN (
-            SELECT _id,
-                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed=false THEN 1 ELSE 0 END) AS passed,
-                   sum(CASE WHEN c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS evaluated,
-                   sum(CASE WHEN c.applicability<>'not_applicable' THEN 1 ELSE 0 END) AS applicable
-            FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
-            GROUP BY _id
-        ) d ON s._id=d._id
-        GROUP BY s.model,s.language
-    """,
-    )
-    return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison]
+    comparison = p.view("model_comparison", _comparison_sql(()))
+    voices = p.view("voice_comparison", _comparison_sql(("speaker",)))
+    return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison, voices]
