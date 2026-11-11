@@ -1,6 +1,7 @@
+import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -73,6 +74,26 @@ class DiaTests(unittest.TestCase):
             batch_dia(SPEC, [])
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/weights"))
         fetch.assert_called_once_with(SPEC)
+
+    def test_the_loader_takes_the_codec_from_the_hub_at_its_revision(self):
+        hub, package, codec = MagicMock(), MagicMock(), MagicMock()
+        hub.hf_hub_download.side_effect = lambda repository, name, revision: (
+            f"/{repository}/{revision}/{name}"
+        )
+        loaded = package.Dia.from_local.return_value
+        modules = {"dac": codec, "dia": MagicMock(), "dia.model": package, "huggingface_hub": hub}
+        self.addCleanup(dia.load_dia.cache_clear)
+        with patch.dict(sys.modules, modules), patch.object(torch.cuda, "is_available", return_value=False):
+            model = dia.load_dia("exact", "pinned", None)
+        self.assertIs(model, loaded)
+        self.assertEqual(
+            package.Dia.from_local.call_args.args,
+            ("/exact/pinned/config.json", "/exact/pinned/pytorch_model.bin"),
+        )
+        self.assertIs(package.Dia.from_local.call_args.kwargs["load_dac"], False)
+        codec.DAC.load.assert_called_once_with(f"/{dia.DAC_ID}/{dia.DAC_REVISION}/weights.pth")
+        self.assertIs(model.dac_model, codec.DAC.load.return_value.to.return_value.eval.return_value)
+        self.assertIs(model.load_dac, True)
 
     def test_one_take_is_a_batch_of_one(self):
         with (

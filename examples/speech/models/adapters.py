@@ -31,6 +31,7 @@ from examples.speech.models import (
     pocket_base,
     qwentts_17b,
     sopro,
+    vibevoice_15b,
     voxcpm,
     zipvoice,
 )
@@ -85,6 +86,7 @@ ADAPTERS = {
     "breeze-tts2": published(breeze_tts2, languages=("en",)),
     "chatterbox": published(chatterbox),
     "longcat-3p5b": published(longcat_3p5b, languages=("en",), env="longcat_1b"),
+    "vibevoice-15b": published(vibevoice_15b, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

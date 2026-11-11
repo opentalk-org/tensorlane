@@ -13,23 +13,31 @@ from examples.speech.models.takes import each, seed_torch, take
 MODEL_ID = "nari-labs/Dia-1.6B-0626"
 MODEL_REVISION = "ef2795fcc29c5abe6ffc91fd33808588b49bbc66"
 WEIGHTS = "pytorch_model.bin"
+DAC_ID = "descript/descript-audio-codec"
+DAC_REVISION = "87c36ee089fed90045a27082677ddac081e73502"
 # The codec: 44.1 kHz audio, one frame of codes per 512 samples.
 SAMPLE_RATE, FRAME = 44100, 512
 
 
 @cache
 def load_dia(model_id, revision, checkpoint):
+    import dac
     import torch
     from dia.model import Dia
     from huggingface_hub import hf_hub_download
 
     cuda = torch.cuda.is_available()
-    return Dia.from_local(
+    model = Dia.from_local(
         hf_hub_download(model_id, "config.json", revision=revision),
         checkpoint or hf_hub_download(model_id, WEIGHTS, revision=revision),
         compute_dtype="float16" if cuda else "float32",
         device=torch.device("cuda" if cuda else "cpu"),
+        load_dac=False,
     )
+    # The package downloads the codec, unpinned, into `~/.cache/descript`: this is its file in the Hub's cache.
+    codec = dac.DAC.load(hf_hub_download(DAC_ID, "weights.pth", revision=DAC_REVISION))
+    model.dac_model, model.load_dac = codec.to(model.device).eval(), True
+    return model
 
 
 def batch_dia(spec, requests):
