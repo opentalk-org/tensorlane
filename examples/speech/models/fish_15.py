@@ -2,7 +2,9 @@
 Firefly GAN codec at 44.1 kHz, 13 languages (Polish and English included), CC-BY-NC-SA 4.0,
 clones the voice of a reference recording and its transcript.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090, bfloat16), Polish and English: 0.7 s per take at 320 tokens a
+second once the per-token step is compiled, which takes 200 s in the first take (28 s when
+Inductor's cache already holds it); 3.3 GB of GPU memory.
 """
 
 from functools import cache
@@ -27,7 +29,17 @@ def load_fish_15(model_id, revision, checkpoint):
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     path = snapshot_download(model_id, revision=revision)
-    model, decode_one_token = load_model(path, device, torch.bfloat16 if device == "cuda" else torch.float32)
+    # Upstream's `--compile`: the per-token step runs as one compiled graph.
+    model, decode_one_token = load_model(
+        path, device, torch.bfloat16 if device == "cuda" else torch.float32, compile=device == "cuda"
+    )
+    if device == "cuda":
+        compiled = decode_one_token
+
+        def decode_one_token(**step):
+            # The loop feeds each token to the next step, and a CUDA graph writes its next output over it.
+            return compiled(**step).clone()
+
     if checkpoint is not None:
         model.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
     with torch.device(device):

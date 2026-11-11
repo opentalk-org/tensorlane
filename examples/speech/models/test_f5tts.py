@@ -11,42 +11,55 @@ from examples.speech.models.f5tts import batch_f5tts, synthesize_f5tts
 SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"nfe_step": 16}}
 
 
-class Model:
-    """Takes of 2 samples, of no audio at all, then a failure."""
+class Runtime:
+    """The package under the adapter: takes of 2 samples, of no audio at all, then a failure."""
+
+    ema_model, vocoder, mel_spec_type, device = "model", "vocoder", "vocos", "cuda"
 
     def __init__(self):
         self.calls = []
+        self.seeds = []
 
-    def infer(self, **settings):
-        self.calls.append(settings)
+    def infer_process(self, *inputs, **settings):
+        self.calls.append((inputs, settings))
         if len(self.calls) == 3:
             raise FileNotFoundError("/ref.wav")
         return [np.full(2, 0.1), None][len(self.calls) - 1], 24000, None
 
+    def loaded(self):
+        return self, self.infer_process, self.seeds.append
+
 
 class F5TtsTests(unittest.TestCase):
-    def requests(self, count):
-        voice = Voice(reference_audio=Path("/ref.wav"), reference_text="Original.")
+    def requests(self, count, reference_text="Original."):
+        voice = Voice(reference_audio=Path("/ref.wav"), reference_text=reference_text)
         return [SynthesisRequest(f"Text {i}.", "en", voice, 43 + i, "test") for i in range(count)]
 
     def test_each_take_has_its_seed_reference_and_failure(self):
-        model = Model()
-        with patch.object(f5tts, "load_f5tts", return_value=model) as load:
+        runtime = Runtime()
+        with patch.object(f5tts, "load_f5tts", return_value=runtime.loaded()) as load:
             first, empty, failed = batch_f5tts(SPEC, self.requests(3))
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (24000, np.float32, 2))
         self.assertIs(type(empty), RuntimeError)
         self.assertIsInstance(failed, FileNotFoundError)
-        self.assertEqual([call["seed"] for call in model.calls], [43, 44, 45])
-        call = model.calls[0]
+        self.assertEqual(runtime.seeds, [43, 44, 45])
+        inputs, settings = runtime.calls[0]
+        self.assertEqual(inputs, ("/ref.wav", "Original. ", "Text 0.", "model", "vocoder", "vocos"))
         self.assertEqual(
-            (call["ref_file"], call["ref_text"], call["gen_text"]), ("/ref.wav", "Original.", "Text 0.")
+            settings, dict(device="cuda", nfe_step=16, cfg_strength=2, sway_sampling_coef=-1, speed=1.0)
         )
-        self.assertEqual((call["nfe_step"], call["cfg_strength"], call["speed"]), (16, 2, 1.0))
+
+    def test_the_transcript_ends_as_the_package_ends_it(self):
+        for transcript, ended in (("No stop", "No stop. "), ("Stop. ", "Stop. "), ("句子。", "句子。")):
+            runtime = Runtime()
+            with patch.object(f5tts, "load_f5tts", return_value=runtime.loaded()):
+                batch_f5tts(SPEC, self.requests(1, transcript))
+            self.assertEqual(runtime.calls[0][0][1], ended)
 
     def test_a_checkpoint_reaches_the_loader(self):
         with (
-            patch.object(f5tts, "load_f5tts", return_value=Model()) as load,
+            patch.object(f5tts, "load_f5tts", return_value=Runtime().loaded()) as load,
             patch.object(f5tts, "checkpoint_file", return_value="/weights") as fetch,
         ):
             batch_f5tts(SPEC, [])

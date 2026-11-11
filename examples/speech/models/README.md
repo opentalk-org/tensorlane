@@ -76,7 +76,7 @@ because the published code has no batched call or draws every row from one rando
 | dots.tts (soar) | `dots_tts.py` | 2B | 24; Polish: yes | audio + text | loop | `dots_tts_env/` | run on CUDA (bfloat16, compiled steps), Polish and English: 1.4 s per take after a 75 s first take, 11 GB of GPU memory; 3 of 374 takes stopped after 0.16 s |
 | DramaBox | `dramabox.py` | 3.3B | en; Polish: no | audio | loop | `dramabox_env/` | not run; needs CUDA; code fetched at load |
 | Echo-TTS | `echo.py` | 2.8B | en; Polish: no | audio | loop | `echo_env/` | run on CUDA; code fetched at load |
-| F5-TTS v1 | `f5tts.py` | 330M | zh, en; Polish: no | audio + text | loop | `f5tts_env/` | not run |
+| F5-TTS v1 | `f5tts.py` | 330M | zh, en; Polish: no | audio + text | loop | `f5tts_env/` | run on CUDA, English: 1.3 s per take after a 12 s first take; the whole reference is used, where `F5TTS.infer` cuts it to 12 s; the lock pins torch 2.8.0, whose torchaudio reads audio without FFmpeg |
 | FireRedTTS3 | `firered3.py` | 2.12B | 24; Polish: yes | audio + text | loop | `firered3_env/` | not run; CUDA only; cap not observable; flash-attn builds at install |
 | Fish Speech 1.5 | `fish_15.py` | ~500M | 13; Polish: yes | audio + text | loop | `fish_15_env/` | run on CUDA (bfloat16, compiled step), Polish and English: 0.7 s per take after a 200 s first take (28 s with a warm compile cache), 3.3 GB of GPU memory; the lock overrides Fish Speech's numpy cap and leaves out PyAudio |
 | Fish Speech S2-Pro | `fish_s2.py` | 4B (safetensors: 4.56B) | 80+; Polish: yes | audio + text | loop | `fish_s2_env/` | run on CUDA; compiles for about 6 minutes at load; 21 GB of GPU memory |
@@ -89,7 +89,7 @@ because the published code has no batched call or draws every row from one rando
 | Inflect-Nano v2 | `inflect_nano.py` | 3.96M | en; Polish: no | no, one voice | loop | `inflect_micro_env/` | not run; cap not observable |
 | KittenTTS Nano 0.1 | `kittentts.py` | 15M (model card; page: <100M) | en; Polish: no | no, fixed voices | loop | `kittentts_env/` | not run; the ONNX graph takes no seed |
 | KittenTTS Nano 0.8 | `kittentts08.py` | 15M | en; Polish: no | no, fixed voices | loop | `kittentts08_env/` | not run; the ONNX graph takes no seed |
-| KittenTTS 2 | `kittentts2.py` | 1.7B | 16; Polish: yes | audio + text, or built-in voices | loop | `kittentts2_env/` | not run; cap not observable; its decoder downloads unpinned |
+| KittenTTS 2 | `kittentts2.py` | 1.7B | 16; Polish: yes | audio + text, or built-in voices | real on CUDA (vLLM), loop on CPU | `kittentts2_env/` | run on CUDA (vLLM, bfloat16), Polish and English: 0.6 s per take in batches of 16 after a 45 s first batch (4 minutes more while vLLM compiles the first time on a machine); vLLM reserves a quarter of the GPU; cap not observable; its decoder downloads unpinned; the lock overrides vLLM's numpy and numba caps |
 | Kokoro | `kokoro.py` | 82M | en, es, fr, hi, it, ja, pt, zh; Polish: no | no, fixed voices | loop | `kokoro_env/` | not run |
 | LFM2.5-Audio 1.5B | `lfm2_audio.py` | 1.5B | en; Polish: no | no, fixed voices | loop | `lfm2_audio_env/` | not run; the package decodes on CUDA only |
 | LFM3-Audio 2B | `lfm3_audio.py` | 2.0B | 18; Polish: yes | no, female or male | loop | `lfm3_audio_env/` | not run; default cap is 256 tokens (about 20 s) |
