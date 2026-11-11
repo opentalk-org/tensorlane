@@ -8,6 +8,7 @@ from examples.speech.models import (
     audio8_01b,
     audio8_fast,
     audio8_realistic,
+    coqui,
     cosyvoice,
     dots_tts,
     echo,
@@ -19,11 +20,14 @@ from examples.speech.models import (
     indextts25,
     kittentts2,
     longcat_1b,
+    luxtts,
+    miratts,
     moss_tts_nano,
     omnivoice,
     pocket_base,
     sopro,
     voxcpm,
+    zipvoice,
 )
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
@@ -67,6 +71,10 @@ ADAPTERS = {
     "voxcpm": published(voxcpm),
     "audio8-01b": published(audio8_01b, languages=("en",), env="audio8_fast"),
     "higgs-v3": published(higgs_v3),
+    "miratts": published(miratts, languages=("en",)),
+    "zipvoice": published(zipvoice, languages=("en",)),
+    "luxtts": published(luxtts, languages=("en",)),
+    "coqui": published(coqui),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

@@ -3,13 +3,16 @@ lmdeploy's TurboMind and upsampled to 48 kHz, English (the model card adds Chine
 Polish. The code is MIT, the weights CC BY-NC-SA 4.0 on their model card. It clones the
 voice of a reference recording (no transcript used) and needs a GPU.
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA (an RTX 5090), English: 1.4 s per take after a 21 s
+first take, 5% word error rate on 32 takes; a text of one to three words often gains a
+word. A take stops at 1024 tokens, 20 s: the 500 character text reaches that cap. The
+codec's ONNX sessions run on the CPU, because the locked onnxruntime-gpu needs CUDA 13.
 """
 
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
-from examples.speech.models.takes import take
+from examples.speech.models.takes import each, take
 
 MODEL_ID = "YatharthS/MiraTTS"
 MODEL_REVISION = "ff750bd74e7b2a2d9313873d583df34a91ed7d8a"
@@ -42,41 +45,39 @@ def _with_weights(path, checkpoint):
     return directory
 
 
+@cache
+def _context(model_id, revision, checkpoint, reference):
+    """The codec's tokens of the first 8 s of a reference recording."""
+    model, _ = load_miratts(model_id, revision, checkpoint)
+    return model.encode_audio(reference)
+
+
 def batch_miratts(spec, requests):
-    """One audio per request, or the exception that take failed with. The engine generates
-    every take's tokens in one batch, each with its own seed and stop reason; the codec
-    then decodes them one by one."""
+    """One audio per request, or the exception that take failed with. The engine can generate
+    the takes of a batch together, but they then transcribe at 22% word error rate, 12% with
+    its prefix cache off, against 5% for one take per call, so the takes run in a loop."""
     import torch
 
-    model, config = load_miratts(spec["model_id"], spec["revision"], checkpoint_file(spec))
+    key = spec["model_id"], spec["revision"], checkpoint_file(spec)
+    model, config = load_miratts(*key)
     settings = dict(
         top_p=0.95, top_k=50, temperature=0.8, max_new_tokens=1024, repetition_penalty=1.2, min_p=0.05
     )
     settings.update(spec.get("inference", {}))
-    outputs, contexts, prompts = [None] * len(requests), {}, {}
-    for i, request in enumerate(requests):
-        try:
-            path = str(request.voice.reference_audio)
-            if path not in contexts:
-                contexts[path] = model.encode_audio(path)
-            prompts[i] = model.codec.format_prompt(request.text, contexts[path], None)
-        except Exception as error:
-            outputs[i] = error
-    responses = model.pipe(
-        list(prompts.values()),
-        gen_config=[config(random_seed=requests[i].seed, do_sample=True, **settings) for i in prompts],
-        do_preprocess=False,
-    )
-    for i, response in zip(prompts, responses, strict=True):
-        try:
-            if response.finish_reason == "length":
-                outputs[i] = take("MiraTTS", [], SAMPLE_RATE, capped=True)
-            else:
-                wav = model.codec.decode(response.text, contexts[str(requests[i].voice.reference_audio)])
-                outputs[i] = take("MiraTTS", torch.as_tensor(wav).float().cpu().numpy(), SAMPLE_RATE)
-        except Exception as error:
-            outputs[i] = error
-    return outputs
+
+    def generate(request):
+        context = _context(*key, str(request.voice.reference_audio))
+        (response,) = model.pipe(
+            [model.codec.format_prompt(request.text, context, None)],
+            gen_config=[config(random_seed=request.seed, do_sample=True, **settings)],
+            do_preprocess=False,
+        )
+        if response.finish_reason == "length":
+            return take("MiraTTS", [], SAMPLE_RATE, capped=True)
+        wav = model.codec.decode(response.text, context)
+        return take("MiraTTS", torch.as_tensor(wav).float().cpu().numpy(), SAMPLE_RATE)
+
+    return each(requests, generate)
 
 
 def synthesize_miratts(spec, request):

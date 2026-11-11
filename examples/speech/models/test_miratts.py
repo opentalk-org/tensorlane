@@ -18,7 +18,7 @@ class Model:
     """A reference that cannot be read, then takes of 2 samples, at the cap, of nothing and one that fails."""
 
     def __init__(self):
-        self.encoded, self.batches = [], []
+        self.encoded, self.calls = [], []
         self.codec = SimpleNamespace(
             format_prompt=lambda text, context, extra: f"{text}|{context}", decode=self.decode
         )
@@ -30,9 +30,9 @@ class Model:
         return f"context of {path}"
 
     def pipe(self, prompts, gen_config, do_preprocess):
-        self.batches.append((prompts, gen_config, do_preprocess))
-        reasons = ["stop", "length", "stop", "stop"]
-        return [SimpleNamespace(text=f"tokens {i}", finish_reason=reasons[i]) for i in range(len(prompts))]
+        self.calls.append((prompts, gen_config, do_preprocess))
+        reason = ["stop", "length", "stop", "stop"][len(self.calls) - 1]
+        return [SimpleNamespace(text=f"tokens {len(self.calls) - 1}", finish_reason=reason)]
 
     def decode(self, tokens, context):
         if tokens == "tokens 3":
@@ -41,13 +41,16 @@ class Model:
 
 
 class MiraTTSTests(unittest.TestCase):
+    def setUp(self):
+        miratts._context.cache_clear()
+
     def requests(self, references):
         return [
             SynthesisRequest(f"Text {i}.", "en", Voice(reference_audio=reference), 43 + i, "test")
             for i, reference in enumerate(references)
         ]
 
-    def test_one_batch_with_each_take_its_seed_reference_cut_and_failure(self):
+    def test_each_take_is_one_call_with_its_seed_reference_cut_and_failure(self):
         model = Model()
         requests = self.requests(["/missing.wav", "/a.wav", "/a.wav", "/b.wav", "/a.wav"])
         with patch.object(miratts, "load_miratts", return_value=(model, dict)) as load:
@@ -59,12 +62,17 @@ class MiraTTSTests(unittest.TestCase):
         self.assertIs(type(empty), RuntimeError)
         self.assertIsInstance(failed, ValueError)
         self.assertEqual(model.encoded, ["/missing.wav", "/a.wav", "/b.wav"])
-        ((prompts, configs, do_preprocess),) = model.batches
-        self.assertEqual(prompts[0], "Text 1.|context of /a.wav")
-        self.assertEqual(prompts[2], "Text 3.|context of /b.wav")
-        self.assertEqual([config["random_seed"] for config in configs], [44, 45, 46, 47])
-        self.assertEqual((configs[0]["temperature"], configs[0]["max_new_tokens"]), (0.6, 1024))
-        self.assertEqual((configs[0]["do_sample"], do_preprocess), (True, False))
+        self.assertEqual(
+            [prompts for prompts, _, _ in model.calls],
+            [
+                [f"Text {i}.|context of {path}"]
+                for i, path in ((1, "/a.wav"), (2, "/a.wav"), (3, "/b.wav"), (4, "/a.wav"))
+            ],
+        )
+        self.assertEqual([configs[0]["random_seed"] for _, configs, _ in model.calls], [44, 45, 46, 47])
+        _, (config,), do_preprocess = model.calls[0]
+        self.assertEqual((config["temperature"], config["max_new_tokens"]), (0.6, 1024))
+        self.assertEqual((config["do_sample"], do_preprocess), (True, False))
 
     def test_a_checkpoint_reaches_the_loader_and_replaces_the_weights_file(self):
         spec = {**SPEC, "checkpoint": {"project": "tts", "id": "step-1"}}

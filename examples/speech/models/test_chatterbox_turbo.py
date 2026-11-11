@@ -63,7 +63,11 @@ class ChatterboxTurboTests(unittest.TestCase):
 
     def test_checkpoint_replaces_the_t3_weights(self):
         model = SimpleNamespace(
-            t3=MagicMock(), sr=1000, conds=None, generate=lambda text, **settings: torch.zeros(1, 2)
+            t3=MagicMock(),
+            sr=1000,
+            conds=None,
+            generate=lambda text, **settings: torch.zeros(1, 2),
+            norm_loudness=lambda wav, sr: wav * np.float64(0.5),
         )
         turbo = MagicMock()
         turbo.ChatterboxTurboTTS.from_local.return_value = model
@@ -88,6 +92,7 @@ class ChatterboxTurboTests(unittest.TestCase):
         self.assertEqual(turbo.ChatterboxTurboTTS.from_local.call_args.args[0], "/snapshot")
         safetensors.load_file.assert_called_once_with("/row.safetensors")
         model.t3.load_state_dict.assert_called_once_with({"speech_head.weight": 2})
+        self.assertEqual(model.norm_loudness(np.ones(2, dtype=np.float32), 1000).dtype, np.float32)
 
     def test_one_take_is_a_batch_of_one(self):
         with (

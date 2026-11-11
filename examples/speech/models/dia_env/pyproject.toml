@@ -9,3 +9,5 @@ dependencies = [
 ]
 [tool.uv]
 package = false
+# Dia pins torch 2.6.0 from the CUDA 12.6 index, which has no kernels for an RTX 5090.
+override-dependencies = ["torch==2.8.0", "torchaudio==2.8.0", "triton==3.4.0 ; sys_platform == 'linux'"]

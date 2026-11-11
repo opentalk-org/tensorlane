@@ -1,10 +1,12 @@
 [project]
 name = "indextts-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "indextts @ git+https://github.com/index-tts/index-tts@830f6f8f94a51fea23ab1d639027a86200075a4e",
-  "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  "numpy==2.5.4", "soundfile==0.14.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false
+# IndexTTS pins numpy 1.26.2 and releases of numba, matplotlib, OpenCV and TensorBoard that need it.
+override-dependencies = ["numpy==2.5.4", "numba>=0.63", "matplotlib>=3.9", "opencv-python>=4.10", "tensorboard>=2.18"]

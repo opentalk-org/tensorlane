@@ -37,6 +37,9 @@ def load_chatterbox_turbo(model_id, revision, checkpoint):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     path = snapshot_download(model_id, revision=revision, allow_patterns=FILES)
     model = ChatterboxTurboTTS.from_local(path, device)
+    loudness = model.norm_loudness
+    # numpy 2 multiplies the float32 reference by the float64 gain into float64, which the tokenizer's mel filters refuse.
+    model.norm_loudness = lambda wav, *rest, **options: loudness(wav, *rest, **options).astype(wav.dtype)
     if checkpoint is not None:
         from safetensors.torch import load_file
 

@@ -24,8 +24,8 @@ class Interface:
     def __init__(self):
         self.created, self.presets, self.calls = [], [], []
 
-    def create_speaker(self, path):
-        self.created.append(path)
+    def create_speaker(self, path, whisper_model):
+        self.created.append((path, whisper_model))
         return f"speaker of {path}"
 
     def load_default_speaker(self, name):
@@ -52,6 +52,7 @@ class OuteTtsTests(unittest.TestCase):
         with (
             patch.dict(sys.modules, PACKAGE),
             patch.object(outetts, "load_outetts", return_value=interface) as load,
+            patch.object(outetts, "_whisper", return_value="/hub/whisper/turbo.pt"),
         ):
             first, empty, failed = batch_outetts(SPEC, self.requests(3, voice))
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
@@ -63,7 +64,9 @@ class OuteTtsTests(unittest.TestCase):
             torch.manual_seed(seed)
             expected.append(torch.rand(1).item())
         self.assertEqual([call["draw"] for call in interface.calls], expected)
-        self.assertEqual((interface.created, interface.presets), (["/ref.wav"], []))
+        self.assertEqual(
+            (interface.created, interface.presets), ([("/ref.wav", "/hub/whisper/turbo.pt")], [])
+        )
         call = interface.calls[0]
         self.assertEqual(
             (call["text"], call["speaker"], call["generation_type"], call["max_length"]),
@@ -73,6 +76,27 @@ class OuteTtsTests(unittest.TestCase):
             call["sampler_config"],
             dict(temperature=0.3, repetition_penalty=1.1, top_k=40, top_p=0.9, min_p=0.05),
         )
+
+    def test_whisper_keeps_its_weights_with_the_hub_files_and_reads_audio_without_ffmpeg(self):
+        downloads = []
+
+        def download(url, root, in_memory):
+            downloads.append((url, root, in_memory))
+            return f"{root}/large-v3-turbo.pt"
+
+        whisper = types.SimpleNamespace(
+            audio=types.SimpleNamespace(load_audio="runs ffmpeg"),
+            _MODELS={"turbo": "https://turbo"},
+            _download=download,
+        )
+        librosa = types.SimpleNamespace(load=lambda path, sr, mono: (f"{path} at {sr}, mono {mono}", sr))
+        hub = types.SimpleNamespace(constants=types.SimpleNamespace(HF_HOME="/hub"))
+        self.addCleanup(outetts._whisper.cache_clear)
+        outetts._whisper.cache_clear()
+        with patch.dict(sys.modules, {"whisper": whisper, "librosa": librosa, "huggingface_hub": hub}):
+            self.assertEqual(outetts._whisper(), "/hub/whisper/large-v3-turbo.pt")
+        self.assertEqual(downloads, [("https://turbo", "/hub/whisper", False)])
+        self.assertEqual(whisper.audio.load_audio("/ref.wav"), "/ref.wav at 16000, mono True")
 
     def test_no_reference_is_a_preset_voice_from_a_checkpoint(self):
         interface = Interface()

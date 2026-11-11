@@ -5,7 +5,7 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "numpy==2.5.4", "soundfile==0.14.0",
   "fastneutts @ git+https://github.com/ysharma3501/MiraTTS@6e1bd672326293ad27f5c6d65156ae400b469457",
-  "lmdeploy==0.18.0", "soundfile", "omegaconf", "torchaudio", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  "lmdeploy==0.18.0", "omegaconf", "torch==2.8.0", "torchaudio==2.8.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false

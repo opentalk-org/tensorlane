@@ -1,11 +1,11 @@
 """LuxTTS: a 123M-parameter ZipVoice distilled to 4 flow-matching steps, with a 48 kHz
 vocoder. English only (no Polish), Apache 2.0 by its repository and model card. It clones
-the voice of a reference recording; its own Whisper transcribes the first 5 s of it, so
-the reference transcript is not used.
+the voice of a reference recording; its own Whisper transcribes it, so the reference
+transcript is not used.
 
-Status: written from the published API, not run against weights; on a CPU the package
-downloads the head of its repository itself (ONNX files), so the revision and a checkpoint
-apply on CUDA only.
+Status: run against the weights on CUDA, English: 0.4 s per take after a 17 s first take, 4%
+word error rate on 34 takes. On a CPU the package downloads the head of its repository itself
+(ONNX files), so the revision and a checkpoint apply on CUDA only; that path was not run.
 """
 
 from functools import cache
@@ -32,7 +32,9 @@ def load_luxtts(model_id, revision, checkpoint):
         from zipvoice.utils.checkpoint import load_checkpoint
 
         load_checkpoint(filename=checkpoint, model=model.model, strict=True)
-    return model, cache(model.encode_prompt)
+    # The whole recording: `encode_prompt` cuts it at 5 s, in the middle of a word, and a
+    # take then often loses its first sentence (17% WER on 34 takes against 4%).
+    return model, cache(lambda path: model.encode_prompt(path, duration=None))
 
 
 def batch_luxtts(spec, requests):

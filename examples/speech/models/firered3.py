@@ -2,7 +2,8 @@
 over RedAE latents, 24 languages (Polish and English included), Apache 2.0. It clones the
 voice of a reference recording and its transcript. Its code runs on CUDA only.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090), Polish and English, with the flow head uncompiled: 6.8 s per
+take, 14 GB of GPU memory. With the flow head compiled, as here, 4 takes took 2.6 to 3.6 s each.
 """
 
 from functools import cache
@@ -24,6 +25,7 @@ def load_firered3(model_id, revision, checkpoint):
     """The model and `torchaudio.load`, which reads its reference recordings."""
     import sys
 
+    import torch
     import torchaudio
     from huggingface_hub import snapshot_download
 
@@ -37,6 +39,9 @@ def load_firered3(model_id, revision, checkpoint):
         from safetensors.torch import load_file
 
         model.tts_core.load_state_dict(load_file(checkpoint))
+    # The flow head runs 10 times per 160 ms of audio on one fixed shape: replayed as a CUDA
+    # graph a call takes 3 ms, where its Python takes 15.
+    model.tts_core.dit = torch.compile(model.tts_core.dit, mode="reduce-overhead")
     return model, torchaudio.load
 
 

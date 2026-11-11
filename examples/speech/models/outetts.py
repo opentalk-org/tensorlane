@@ -4,7 +4,11 @@ CC-BY-NC-SA 4.0 over the Llama 3.2 licence. It clones the voice of a reference r
 Whisper transcribes (the given transcript is not used); without a reference it speaks in the
 preset voice `voice.parameters["voice"]` names ("en-female-1-neutral" when it names none).
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA (bfloat16, the package's Transformers backend), 8
+takes: word error rate 1.3% in English and 9% in Polish, but a take needs 3.3 times its
+audio's length (24 s for 7 s of speech), and each new reference 7.5 s more for Whisper: about
+155 minutes for the benchmark's 374 takes. The package's batched backends (vLLM, EXL2) and
+llama.cpp were not tried.
 """
 
 from functools import cache
@@ -18,6 +22,7 @@ WEIGHTS = "model.safetensors"
 CODEC_ID = "ibm-research/DAC.speech.v1.0"
 CODEC_REVISION = "1ea7f64cd0678415e2d8c32d67b190722cb9b149"
 CODEC_WEIGHTS = "weights_24khz_1.5kbps_v1.0.pth"
+WHISPER = "turbo"
 
 
 @cache
@@ -49,9 +54,23 @@ def load_outetts(model_id, revision, checkpoint):
 @cache
 def _speaker(model_id, revision, checkpoint, reference, preset):
     interface = load_outetts(model_id, revision, checkpoint)
-    return (
-        interface.load_default_speaker(preset) if reference is None else interface.create_speaker(reference)
-    )
+    if reference is None:
+        return interface.load_default_speaker(preset)
+    return interface.create_speaker(reference, whisper_model=_whisper())
+
+
+@cache
+def _whisper():
+    """Whisper's weights, kept with the Hub's files where the package would use
+    `~/.cache/whisper`; a recording is read without the ffmpeg program Whisper runs."""
+    import os
+
+    import librosa
+    import whisper
+    from huggingface_hub import constants
+
+    whisper.audio.load_audio = lambda path, sr=16000: librosa.load(path, sr=sr, mono=True)[0]
+    return whisper._download(whisper._MODELS[WHISPER], os.path.join(constants.HF_HOME, "whisper"), False)
 
 
 def batch_outetts(spec, requests):

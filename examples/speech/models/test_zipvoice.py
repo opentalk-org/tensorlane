@@ -19,7 +19,7 @@ class Generate:
         self.calls = []
 
     def __call__(self, save_path, **settings):
-        self.calls.append(dict(draw=torch.rand(1).item(), **settings))
+        self.calls.append(dict(draw=torch.rand(1).item(), gradients=torch.is_grad_enabled(), **settings))
         if len(self.calls) == 3:
             raise ValueError("unknown token")
         soundfile.write(
@@ -48,6 +48,7 @@ class ZipVoiceTests(unittest.TestCase):
             torch.manual_seed(seed)
             expected.append(torch.rand(1).item())
         self.assertEqual([call["draw"] for call in generate.calls], expected)
+        self.assertFalse(any(call["gradients"] for call in generate.calls))
         call = generate.calls[0]
         self.assertEqual(
             (call["prompt_wav"], call["prompt_text"], call["text"]), ("/ref.wav", "Original.", "Text 0.")

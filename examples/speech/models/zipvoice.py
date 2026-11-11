@@ -2,7 +2,8 @@
 no Polish, Apache 2.0. It clones the voice of a reference recording and needs its
 transcript.
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA, English: 1.0 s per take after an 8 s first take,
+4% word error rate on 34 takes (1% without a one-word take of 0.2 s that is not heard).
 """
 
 from functools import cache
@@ -63,6 +64,7 @@ def batch_zipvoice(spec, requests):
     import tempfile
 
     import soundfile
+    import torch
 
     generate_sentence = load_zipvoice(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(num_step=16, guidance_scale=1.0, speed=1.0)
@@ -70,7 +72,8 @@ def batch_zipvoice(spec, requests):
 
     def generate(request):
         seed_torch(request.seed)
-        with tempfile.TemporaryDirectory() as folder:
+        # Upstream turns gradients off in its command line only, not in `generate_sentence`.
+        with tempfile.TemporaryDirectory() as folder, torch.inference_mode():
             generate_sentence(
                 save_path=f"{folder}/take.wav",
                 prompt_text=request.voice.reference_text,

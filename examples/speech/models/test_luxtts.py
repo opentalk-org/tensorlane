@@ -1,4 +1,6 @@
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -61,6 +63,29 @@ class LuxTTSTests(unittest.TestCase):
         self.assertEqual(fetch.call_args.args, (spec,))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/step-1.pt"))
         self.assertEqual(audio.sample_rate, 24000)
+
+    def test_the_prompt_is_the_whole_reference_encoded_once(self):
+        class LuxTTS:
+            def __init__(self, path, device):
+                self.path, self.device, self.encoded = path, device, []
+
+            def encode_prompt(self, path, duration):
+                self.encoded.append((path, duration))
+                return f"prompt of {path}"
+
+        modules = {
+            "zipvoice": SimpleNamespace(),
+            "zipvoice.luxvoice": SimpleNamespace(LuxTTS=LuxTTS),
+            "huggingface_hub": SimpleNamespace(snapshot_download=lambda model_id, revision: f"/{revision}"),
+        }
+        with patch.dict(sys.modules, modules), patch.object(torch.cuda, "is_available", return_value=False):
+            model, prompt = luxtts.load_luxtts.__wrapped__("exact", "pinned", None)
+        self.assertEqual((model.path, model.device), ("/pinned", "cpu"))
+        self.assertEqual(
+            [prompt("/a.wav"), prompt("/a.wav"), prompt("/b.wav")][::2],
+            ["prompt of /a.wav", "prompt of /b.wav"],
+        )
+        self.assertEqual(model.encoded, [("/a.wav", None), ("/b.wav", None)])
 
     def test_one_take_is_a_batch_of_one(self):
         with (
