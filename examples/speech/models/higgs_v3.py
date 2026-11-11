@@ -2,8 +2,8 @@
 (Polish and English included), Boson research licence (non-commercial), clones the voice of
 a reference recording and its transcript. Run through mlx-audio's port on MLX's CUDA backend.
 
-Status: run on CUDA through MLX: 0.33 s per take in padded batches of 16 after a 40 s first
-batch, 9 GB of GPU memory; 0% word error rate on 13 English takes and 8% on 19 Polish ones.
+Status: run on CUDA through MLX: 0.9 s per take in padded batches of 4 after a 24 s first
+batch, within 16 GB of GPU memory; 0% word error rate on 13 English takes and 8% on 19 Polish ones.
 Boson publishes a server (SGLang-Omni) for NVIDIA GPUs, and mlx-audio documents its port for
 Apple Silicon only.
 """
@@ -17,6 +17,8 @@ from examples.speech.models.takes import take
 MODEL_ID = "bosonai/higgs-audio-v3-tts-4b"
 MODEL_REVISION = "239f63fb7b02b1aa085f98d9efae5e35cc5523e8"
 WEIGHTS = "model.safetensors"
+# Takes decoded together: 16 long texts need more than the 16 GB the model may use beside scoring.
+ROWS = 4
 
 
 @cache
@@ -41,8 +43,8 @@ def load_higgs_v3(model_id, revision, checkpoint):
 
 
 def batch_higgs_v3(spec, requests):
-    """One audio per request, or the exception that take failed with. The takes decode as
-    one padded batch, each sampling from its own seed's stream; half-precision arithmetic
+    """One audio per request, or the exception that take failed with. The takes decode in
+    padded batches of `ROWS`, each sampling from its own seed's stream; half-precision arithmetic
     over a padded batch still makes a take's exact audio vary with the batch it ran in."""
     import numpy as np
 
@@ -78,10 +80,14 @@ def batch_higgs_v3(spec, requests):
         try:
             return generate(group)
         except Exception as error:
+            if "cuda" in str(error).lower():
+                # The device failed, not the take: every later call in this process fails too.
+                raise
             # A batch fails as a whole: its takes run again one by one, and each keeps its own failure.
             return [error] if len(group) == 1 else [audio for request in group for audio in run([request])]
 
-    return run(list(requests)) if requests else []
+    requests = list(requests)
+    return [audio for at in range(0, len(requests), ROWS) for audio in run(requests[at : at + ROWS])]
 
 
 @contextmanager
