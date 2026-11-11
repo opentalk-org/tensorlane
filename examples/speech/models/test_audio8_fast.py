@@ -21,11 +21,7 @@ def load_model(path, device=None):
 
 class FastArktts:
     def __init__(self, model, **settings):
-        self.model, self.settings, self.compiled = model, settings, False
-
-    def compile(self):
-        self.compiled = True
-        return self
+        self.model, self.settings, self.graph = model, settings, None
 """
 
 
@@ -33,7 +29,11 @@ class Generator:
     """Takes of 2 frames, 4 frames without a stop (the cap), 0 frames, then a failure."""
 
     def __init__(self):
-        self.calls = []
+        self.calls, self.graph = [], None
+
+    def capture_graph(self, prompt, mask):
+        torch.rand(3)
+        self.graph = (prompt, mask)
 
     def generate(self, prompt, mask):
         self.calls.append(dict(prompt=prompt, mask=mask, draw=torch.rand(1).item()))
@@ -73,6 +73,7 @@ class Audio8FastTests(unittest.TestCase):
             torch.manual_seed(seed)
             expected.append(torch.rand(1).item())
         self.assertEqual([call["draw"] for call in generator.calls], expected)
+        self.assertEqual(generator.graph[0], "Text 0.")
         self.assertEqual(
             (generator.calls[0]["prompt"], generator.calls[0]["mask"]),
             ("Text 0.", dict(reference_audio="/ref.wav", reference_text="Original.")),
@@ -101,9 +102,7 @@ class Audio8FastTests(unittest.TestCase):
         model.load_state_dict.assert_called_once_with(safetensors.load_file.return_value)
         safetensors.load_file.assert_called_once_with("/row.safetensors")
         self.assertIsInstance(generator, fast.FastArktts)
-        self.assertEqual(
-            (generator.model, generator.settings, generator.compiled), (model, {"top_k": 20}, True)
-        )
+        self.assertEqual((generator.model, generator.settings, generator.graph), (model, {"top_k": 20}, None))
 
     def test_one_take_is_a_batch_of_one(self):
         with (

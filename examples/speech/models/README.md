@@ -61,7 +61,7 @@ because the published code has no batched call or draws every row from one rando
 
 | Model | File | Parameters | Languages | Voice cloning | Batching | Environment | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Audio8 TTS 0.6B (compiled) | `audio8_fast.py` | 601M | 11; Polish: yes | audio + text | loop | `audio8_fast_env/` | not run; CUDA only; the Preview 0.6B modeling code was not read |
+| Audio8 TTS 0.6B (compiled) | `audio8_fast.py` | 601M | 11; Polish: yes | audio + text | loop | `audio8_fast_env/` | run on CUDA; CUDA only |
 | Audio8 TTS Preview 0.1B | `audio8_01b.py` | 170M | 8 on the model card (page: 11); Polish: no | audio + text | real | `audio8_fast_env/` | not run |
 | Audio8 TTS Realistic 0.6B | `audio8_realistic.py` | 601M | 23; Polish: yes | audio + text | real | `audio8_fast_env/` | not run; one failing row fails its whole batch |
 | AuK | `auk.py` | 1.53B | zh, en; Polish: no | audio | loop | `auk_env/` | not run |
