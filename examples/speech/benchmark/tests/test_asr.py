@@ -119,6 +119,22 @@ class TimestampTests(unittest.TestCase):
             short, long = node(clips)
         self.assertEqual((short.status, long.status), ("skipped", "ok"))
 
+    def test_a_clip_shorter_than_one_feature_frame_has_no_event_scores(self):
+        import tempfile
+
+        import numpy as np
+        import soundfile
+
+        from examples.speech.benchmark.models import TagEvents
+
+        node = TagEvents({})
+        node.model, node.tags = object(), []
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "short.wav"
+            soundfile.write(path, np.zeros(372, "float32"), 16000)
+            (scores,) = node([GeneratedAudio(path, "ok", None, 0.0, duration_s=372 / 16000)])
+        self.assertEqual(scores.status, "skipped")
+
     def test_apostrophe_does_not_split_word(self):
         words = timestamp_words(
             [

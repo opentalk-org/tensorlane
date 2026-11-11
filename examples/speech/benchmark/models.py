@@ -323,6 +323,9 @@ class TagEvents:
             self.load()
         rate, waves, owners, starts = 16000, [], [], []
         for i, audio in rows:
+            if len(audio) < rate // 40:
+                # Shorter than one 25 ms frame of the feature extractor: nothing to tag.
+                continue
             positions = list(range(0, max(1, len(audio) - 4 * rate + 1), 2 * rate))
             last = max(0, len(audio) - 4 * rate)
             if positions[-1] != last:
