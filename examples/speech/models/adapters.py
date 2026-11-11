@@ -37,6 +37,7 @@ from examples.speech.models import (
     ribt,
     sopro,
     step_editx,
+    styletts2,
     vibevoice_15b,
     voxcpm,
     wavtts,
@@ -101,6 +102,7 @@ ADAPTERS = {
     "wavtts": published(wavtts, languages=("en",)),
     "kokoro": published(kokoro, languages=("en",)),
     "ribt": published(ribt, languages=("en",)),
+    "styletts2": published(styletts2, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
