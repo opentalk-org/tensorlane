@@ -2,7 +2,8 @@
 waveform, Chinese and English, no Polish, MIT code and CC-BY-NC 4.0 weights. It clones the
 voice of a reference recording and needs its transcript.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090), English: 2.8 s per take after a 19 s first take, 4% word
+error rate on 24 takes.
 """
 
 from functools import cache
@@ -52,6 +53,10 @@ def batch_wavtts(spec, requests):
         # the whole recording then sets a wrong speaking rate: the recording is used as it
         # is, with the transcript ended and the text split as `infer_process` does.
         transcript = request.voice.reference_text
+        if transcript.isupper():
+            # The model spells a transcript in capitals letter by letter, and then speaks
+            # letters of the reference in the take (19% WER against 4% in sentence case).
+            transcript = transcript[0] + transcript[1:].lower()
         if not transcript.endswith((". ", "。")):
             transcript += " " if transcript.endswith(".") else ". "
         samples, rate = _reference(str(request.voice.reference_audio))

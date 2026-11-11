@@ -37,6 +37,7 @@ from examples.speech.models import (
     step_editx,
     vibevoice_15b,
     voxcpm,
+    wavtts,
     zipvoice,
 )
 from examples.speech.models.ming import synthesize_ming
@@ -95,6 +96,7 @@ ADAPTERS = {
     "miotts-01b": published(miotts_01b, languages=("en",)),
     "dia": published(dia, languages=("en",)),
     "step-editx": published(step_editx, languages=("en",)),
+    "wavtts": published(wavtts, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

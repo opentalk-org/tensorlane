@@ -59,6 +59,16 @@ class WavTTSTests(unittest.TestCase):
         self.assertEqual((call["nfe_step"], call["cfg_strength"], call["speed"]), (16, 3.0, 1.0))
         self.assertEqual((call["device"], call["progress"]), ("cpu", None))
 
+    def test_a_transcript_in_capitals_is_put_in_sentence_case(self):
+        infer = Infer()
+        voice = Voice(reference_audio="/ref.wav", reference_text="THE NEIGHBOR CAME")
+        with (
+            patch.object(wavtts, "load_wavtts", return_value=(infer, "model", "cpu")),
+            patch.object(wavtts, "_reference", return_value=(torch.zeros(1, 16000), 16000)),
+        ):
+            batch_wavtts(SPEC, [SynthesisRequest("Text.", "en", voice, 43, "test")])
+        self.assertEqual(infer.calls[0]["inputs"][1], "The neighbor came. ")
+
     def test_a_checkpoint_reaches_the_loader(self):
         spec = {**SPEC, "checkpoint": {"project": "tts", "id": "step-1"}}
         with (
