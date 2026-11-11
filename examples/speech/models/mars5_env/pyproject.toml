@@ -5,7 +5,8 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
   "numpy==2.5.4", "soundfile==0.14.0",
   "torch==2.8.0", "torchaudio==2.8.0", "librosa", "vocos==0.1.0", "encodec==0.1.1", "safetensors", "regex",
-  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  # Mars5TTS loads through ModelHubMixin with the `proxies` argument that huggingface-hub 1 dropped.
+  "huggingface-hub<1", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false

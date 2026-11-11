@@ -1,3 +1,4 @@
+import logging
 import unittest
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"temperature": 
 
 
 class Model:
-    """Takes of 2 samples, nothing, then a failure."""
+    """Takes of 2 samples, nothing, a failure, one that used its whole budget, and 2 samples."""
 
     sr = 1000
 
@@ -23,7 +24,9 @@ class Model:
         self.calls.append((text, ref_audio, ref_transcript, cfg, torch.rand(1).item()))
         if len(self.calls) == 3:
             raise AssertionError("Only beam width of 1 is supported")
-        return torch.zeros(3), torch.full(([2, 0][len(self.calls) - 1],), 0.1)
+        if len(self.calls) == 4:
+            logging.warning("[autoregressive generation] output length = 2000 -- inference likely failed")
+        return torch.zeros(3), torch.full(([2, 0, 2, 2, 2][len(self.calls) - 1],), 0.1)
 
 
 class Mars5Tests(unittest.TestCase):
@@ -37,14 +40,16 @@ class Mars5Tests(unittest.TestCase):
             patch.object(mars5, "load_mars5", return_value=(model, dict)) as load,
             patch.object(mars5, "_reference", return_value="samples") as reference,
         ):
-            first, empty, failed = batch_mars5(SPEC, self.requests(3))
+            first, empty, failed, capped, after = batch_mars5(SPEC, self.requests(5))
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
         self.assertEqual(reference.call_args.args, ("/ref.wav", 1000))
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (1000, np.float32, 2))
         self.assertIs(type(empty), RuntimeError)
         self.assertIsInstance(failed, AssertionError)
+        self.assertIsInstance(capped, GenerationLimitError)
+        self.assertEqual(len(after.samples), 2)
         expected = []
-        for seed in (43, 44, 45):
+        for seed in (43, 44, 45, 46, 47):
             torch.manual_seed(seed)
             expected.append(torch.rand(1).item())
         self.assertEqual([call[4] for call in model.calls], expected)
@@ -64,6 +69,20 @@ class Mars5Tests(unittest.TestCase):
         self.assertEqual(checkpoint.call_args.args, (spec,))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/ar.safetensors"))
         self.assertEqual((model.calls[0][2], model.calls[0][3]["deep_clone"]), (None, False))
+
+    def test_a_failure_of_the_device_fails_the_batch(self):
+        class Full:
+            sr = 1000
+
+            def tts(self, *args, **settings):
+                raise RuntimeError("CUDA out of memory. Tried to allocate 454.00 MiB.")
+
+        with (
+            patch.object(mars5, "load_mars5", return_value=(Full(), dict)),
+            patch.object(mars5, "_reference", return_value="samples"),
+            self.assertRaisesRegex(RuntimeError, "CUDA out of memory"),
+        ):
+            batch_mars5(SPEC, self.requests(2))
 
     def test_one_take_is_a_batch_of_one(self):
         with (

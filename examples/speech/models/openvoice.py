@@ -82,7 +82,12 @@ def batch_openvoice(spec, requests):
         return take("OpenVoice", samples, converter.hps.data.sampling_rate)
 
     with tempfile.TemporaryDirectory() as scratch:
-        return each(requests, generate)
+        outputs = each(requests, generate)
+    for output in outputs:
+        if isinstance(output, Exception) and "cuda" in str(output).lower():
+            # The device failed, not the take.
+            raise output
+    return outputs
 
 
 def synthesize_openvoice(spec, request):

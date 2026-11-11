@@ -72,6 +72,16 @@ class OpenVoiceTests(unittest.TestCase):
             (spoken["path"], "base tone", "tone of /ref.wav", 0.5),
         )
 
+    def test_a_failure_of_the_device_fails_the_batch(self):
+        converter = Converter()
+        converter.extract_se = lambda reference: (_ for _ in ()).throw(RuntimeError("CUDA out of memory."))
+        with (
+            patch.object(openvoice, "load_openvoice", return_value=(converter, "/hub")),
+            patch.object(openvoice, "_base_speaker", return_value=(Base(), 7, "base tone")),
+            self.assertRaisesRegex(RuntimeError, "CUDA out of memory"),
+        ):
+            batch_openvoice(SPEC, self.requests(2))
+
     def test_a_language_without_a_base_speaker_fails_its_take(self):
         with patch.object(openvoice, "load_openvoice", return_value=(Converter(), "/hub")):
             (failed,) = batch_openvoice(SPEC, self.requests(1, language="pl"))
