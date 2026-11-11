@@ -1,9 +1,13 @@
-"""StyleTTS 2 Polish: the owner's multi-speaker StyleTTS 2 checkpoint with an iSTFTNet
+"""StyleTTS 2 Polish: the owner's multi-speaker StyleTTS 2 checkpoint (160M) with an iSTFTNet
 decoder, 24 kHz, Polish only. It clones the voice of a reference recording (no transcript
 used). There are no published weights: the checkpoint is `spec["checkpoint"]`, a file with
 the model's `config`, the state dicts of its parts under `net` and the training
 `runtime_config`. The modules are those of yl4579/StyleTTS2 at a pinned commit, built from
 the checkpoint's `config`; inference follows that repository's `Demo/Inference_LibriTTS.ipynb`.
+
+Status: run on CUDA (RTX 5090), Polish: 0.21 s per take after a first take of 10 s, 1.5 GB of
+GPU memory. By the benchmark's ASR the 238 Polish takes have a word error rate of 7.6%, 4.3%
+without the numbers and dates texts; a final "ą" is heard as "o".
 """
 
 from functools import cache
@@ -26,16 +30,24 @@ PARTS = (
 )
 # The checkpoint stores the iSTFT window, which the repository's decoder keeps as an attribute.
 WINDOW = "generator.stft.window"
+# The checkpoint reads espeak's tie bar where the repository's symbol table ends with 'ᵻ': of
+# the 178 tokens only that one shortens the affricates it joins (the others lengthen them).
+TIE, TIE_SLOT = "\u0361", "ᵻ"
 # `meldataset.py` normalizes log mels with these.
 MEL_MEAN, MEL_STD = -4, 4
 # The repository's trailing cut: "weird pulse at the end of the model".
-TAIL = 50
+TAIL = 100
+# The punctuation of the symbol table, which the phonemizer keeps.
+MARKS = ';:,.!?¡¿—…"«»“”'
+SENTENCE = r"[^.!?…]+[.!?…]*"
 # The weight of the previous sentence's style in the next one's (`t` of `LFinference`).
 BLEND = 0.7
 
 
 @cache
 def load_styletts2_pl(checkpoint):
+    if checkpoint is None:
+        raise ValueError("StyleTTS 2 Polish has no published weights: the take needs a checkpoint file")
     import sys
     from types import SimpleNamespace
 
@@ -47,13 +59,12 @@ def load_styletts2_pl(checkpoint):
     from phonemizer.backend.espeak.wrapper import EspeakWrapper
     from transformers import AlbertConfig
 
-    if checkpoint is None:
-        raise ValueError("StyleTTS 2 Polish has no published weights: the take needs a checkpoint file")
     sys.path.insert(0, checkout(*CODE))
-    from models import build_model
     from Modules.diffusion.sampler import ADPM2Sampler, DiffusionSampler, KarrasSchedule
-    from text_utils import dicts
+    from text_utils import symbols
     from Utils.PLBERT.util import CustomAlbert
+
+    from models import build_model
 
     saved = torch.load(checkpoint, map_location="cpu", weights_only=True)
     config, states = saved["config"], dict(saved["net"])
@@ -78,7 +89,7 @@ def load_styletts2_pl(checkpoint):
     return SimpleNamespace(
         parts=parts,
         device=device,
-        tokens=dicts,
+        tokens={TIE if symbol == TIE_SLOT else symbol: i for i, symbol in enumerate(symbols)},
         positions=config["plbert_config"]["max_position_embeddings"],
         style_dim=config["style_dim"],
         sample_rate=preprocess["sr"],
@@ -102,14 +113,26 @@ def load_styletts2_pl(checkpoint):
     )
 
 
-def phonemes(model, text):
-    """The IPA of `espeak-ng -v pl --ipa --tie` with the text's punctuation."""
-    return model.phonemizer.phonemize([text.strip()])[0].strip()
+def _tokens(model, sentence):
+    """The token ids of one sentence: the IPA of `espeak-ng -v pl --ipa --tie` with the
+    sentence's punctuation, every mark a word of its own as NLTK's `word_tokenize` leaves it
+    in the repository's inference. As its `TextCleaner`, a character outside the symbol
+    table has no token."""
+    import re
+
+    phonemes = model.phonemizer.phonemize([sentence.strip()])[0]
+    words = re.findall(rf"\.\.+|[{MARKS}]|[^\s{MARKS}]+", phonemes)
+    return [0] + [model.tokens[c] for c in " ".join(words) if c in model.tokens]
 
 
 def batch_styletts2_pl(spec, requests):
     """One audio per request, or the exception that take failed with. The repository's
-    inference synthesizes one text per call, so the takes run in a loop."""
+    inference synthesizes one text per call, so the takes run in a loop. A take is spoken
+    sentence by sentence, each in a style blended with the one before it (the repository's
+    long-form inference)."""
+    import re
+
+    import numpy as np
     import torch
 
     from examples.speech.benchmark.types import GenerationLimitError
@@ -123,19 +146,22 @@ def batch_styletts2_pl(spec, requests):
             raise ValueError(f"StyleTTS 2 Polish speaks Polish, not {request.language!r}")
         if request.voice.reference_audio is None:
             raise ValueError("StyleTTS 2 Polish needs a reference recording")
-        # As `TextCleaner`: a character outside the symbol table has no token.
-        tokens = [0] + [model.tokens[c] for c in phonemes(model, request.text) if c in model.tokens]
-        if len(tokens) > model.positions:
+        sentences = [_tokens(model, sentence) for sentence in re.findall(SENTENCE, request.text)]
+        sentences = [tokens for tokens in sentences if len(tokens) > 1]
+        longest = max(map(len, sentences), default=0)
+        if longest > model.positions:
             return GenerationLimitError(
-                f"StyleTTS 2 Polish reads at most {model.positions} tokens, the text has {len(tokens)}"
+                f"StyleTTS 2 Polish reads at most {model.positions} tokens a sentence, one has {longest}"
             )
+        reference = _style(model, str(request.voice.reference_audio))
         seed_torch(request.seed)
+        waves, style = [], None
         with torch.no_grad():
-            samples, _ = _synthesize(
-                model, tokens, _style(model, str(request.voice.reference_audio)), None, **settings
-            )
+            for tokens in sentences:
+                wave, style = _synthesize(model, tokens, reference, style, **settings)
+                waves.append(wave)
         # A duration predictor sets the length: there is no generation cap to reach.
-        return take("StyleTTS 2 Polish", samples, model.sample_rate)
+        return take("StyleTTS 2 Polish", np.concatenate(waves or [[]]), model.sample_rate)
 
     return each(requests, generate)
 
@@ -180,7 +206,9 @@ def _synthesize(model, tokens, reference, previous, alpha, beta, diffusion_steps
         style = BLEND * previous + (1 - BLEND) * style
     acoustic = alpha * style[:, :dim] + (1 - alpha) * reference[:, :dim]
     prosodic = beta * style[:, dim:] + (1 - beta) * reference[:, dim:]
-    prosody = parts.predictor.text_encoder(parts.bert_encoder(bert).transpose(-1, -2), prosodic, lengths, mask)
+    prosody = parts.predictor.text_encoder(
+        parts.bert_encoder(bert).transpose(-1, -2), prosodic, lengths, mask
+    )
     hidden, _ = parts.predictor.lstm(prosody)
     durations = torch.sigmoid(parts.predictor.duration_proj(hidden)).sum(-1).round().clamp(min=1).long()[0]
     # Token i fills its predicted number of frames.

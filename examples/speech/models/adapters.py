@@ -38,6 +38,7 @@ from examples.speech.models import (
     sopro,
     step_editx,
     styletts2,
+    styletts2_pl,
     vibevoice_15b,
     voxcpm,
     wavtts,
@@ -103,6 +104,13 @@ ADAPTERS = {
     "kokoro": published(kokoro, languages=("en",)),
     "ribt": published(ribt, languages=("en",)),
     "styletts2": published(styletts2, languages=("en",)),
+    # A checkpoint of the owner's: its row's file is the model, there is no published revision.
+    "styletts2-pl": Adapter(
+        styletts2_pl.synthesize_styletts2_pl,
+        {},
+        env="examples/speech/models/styletts2_pl_env",
+        languages=("pl",),
+    ),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
