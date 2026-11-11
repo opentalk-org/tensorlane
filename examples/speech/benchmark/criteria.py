@@ -162,8 +162,20 @@ class Calibration:
     event_limits: list[EventLimit] | None = None
 
 
-def speaking_rate_bounds(rate):
-    return (0.65 * rate if rate else None, 18.0)
+# Below a WeSpeaker cosine of 0.45 to the reference a take is another voice: the lowest tenth of
+# the takes of the 27 models benchmarked. A margin under the reference pair's own cosine
+# flagged 70% of them.
+SPEAKER_FLOOR = 0.45
+# UTMOSv2 below 2.0 is flagged whatever the reference scored; between 2.0 and 2.5 only when it
+# is also 0.4 below the reference; above 2.5 never.
+MOS_FLOOR, MOS_CEILING, MOS_MARGIN = 2.0, 2.5, 0.4
+# Two takes of one text and voice differ too much below this cosine or above this aligned
+# intonation RMS (semitones): each is the worst tenth of the benchmarked takes.
+REPEAT_SPEAKER_FLOOR, REPEAT_INTONATION_LIMIT = 0.67, 4.2
+
+
+def speaking_rate_bounds():
+    return (10.0, 18.0)
 
 
 def calibrate(voice: str, refs: list[dict]) -> Calibration:
@@ -182,27 +194,26 @@ def calibrate(voice: str, refs: list[dict]) -> Calibration:
         v = values(key, feature)
         return max(minimum, max(v) + margin) if v else None
 
-    rate = center("phonemes_per_second")
     pitch = center("pitch_range", feature=True)
     mos = center("utmosv2")
     vectors = [r["embedding"] for r in refs if r.get("embedding")]
     pair = min((float(np.dot(a, b)) for a, b in itertools.combinations(vectors, 2)), default=None)
     limits = {
-        "wrong_speaker": [max(0.0, pair - 0.08) if pair is not None else None, None],
-        "tempo_changes": [None, 1.8],
+        "wrong_speaker": [SPEAKER_FLOOR if pair is not None else None, None],
+        "tempo_changes": [None, 1.75],
         "skipped_words": [None, 1.0],
         "hallucinated_vocalizations": [None, upper("insertion_rate", 0.08, 0.05, True)],
         "mispronunciation": [None, 0.0],
-        "bad_speed": list(speaking_rate_bounds(rate)),
+        "bad_speed": list(speaking_rate_bounds()),
         "intonation_ignored": [0.25 * pitch if pitch else None, None],
-        "bad_quality": [max(1.0, mos - 0.4) if mos else None, None],
+        "bad_quality": [max(MOS_FLOOR, min(mos - MOS_MARGIN, MOS_CEILING)) if mos else None, None],
         "acoustic_artifact": [None, upper("clipping_ratio", 0.002, 0.001)],
         "question_exclamation_ignored": [max(0.5, 0.25 * pitch) if pitch else None, None],
-        "inconsistent_generations": [max(0.0, pair - 0.08) if pair is not None else None, None],
+        "inconsistent_generations": [REPEAT_SPEAKER_FLOOR if pair is not None else None, None],
         "not_stopping": [None, 2.0],
         "repeat_rate": [None, 1.25],
         "repeat_local_rate": [None, 1.5],
-        "repeat_intonation": [None, max(2.5, 0.75 * pitch) if pitch else 2.5],
+        "repeat_intonation": [None, REPEAT_INTONATION_LIMIT],
         "click_prominence": [None, upper("click_prominence", 12.0, 4.0)],
     }
     for kind, floor in [("dot", 0.150), ("comma", 0.075)]:
@@ -405,7 +416,7 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
             "wrong_speaker",
             metrics.get("voice_similarity"),
             "WeSpeaker cosine",
-            "Two independent reference recordings; threshold = reference cosine minus 0.08",
+            f"Cosine to the reference below {SPEAKER_FLOOR}",
         ),
         criterion(
             "tempo_changes",
@@ -442,7 +453,12 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
             applicable=not looping and not duplicate_only,
             bounds=[None, 0.0],
         ),
-        criterion("bad_quality", metrics.get("utmosv2"), "UTMOSv2", "Flag only below reference minus 0.4"),
+        criterion(
+            "bad_quality",
+            metrics.get("utmosv2"),
+            "UTMOSv2",
+            f"Below {MOS_FLOOR}, or below {MOS_CEILING} and {MOS_MARGIN} under the reference",
+        ),
     ]
     pauses = [_dict(e) for e in metrics.get("punctuation_events") or []]
     margins = [e["duration_s"] / limits[e["kind"] + "_pause"][0] for e in pauses if needed.get(e["kind"], 0)]

@@ -94,7 +94,16 @@ The page starts with per-voice automatic ranks and editable manual ranks. Review
 
 Automatic criteria are **screening proxies**, not validated perceptual judgments. The WER/CER check fails when WER exceeds 0.08 or CER exceeds 0.04, excluding confirmed looping. Pronunciation uses acoustic phoneme evidence from the pinned multilingual XLSR checkpoint, independently of the Parakeet transcript. Pitch variation and marked-ending F0 range cannot establish appropriate emotion or question intonation. Human listening confirms these categories.
 
-Pace-change and repeat-consistency verdicts use reference-derived thresholds that have not been calibrated against listening. Speech above 18 phonemes/s is too fast; speech below 65% of the reference rate is too slow.
+The thresholds below were set from the distributions of 7,004 takes of 27 models; they have not been calibrated against listening.
+
+| Check | A take is flagged when |
+| --- | --- |
+| Wrong speaker | its WeSpeaker cosine to the reference is below 0.45, the lowest tenth of those takes |
+| Unjustified tempo changes | its local speech-rate p90/p10 exceeds 1.75 |
+| Bad speed | it speaks under 10 or over 18 phonemes per second |
+| Muffled / broken / noisy speech | its UTMOSv2 is below 2.0, or below 2.5 and 0.4 under the reference's |
+| Not stopping / looping | it lasts over 2.0 times its expected duration |
+| Inconsistent generations | two takes of one text and voice have a cosine below 0.67, an aligned intonation RMS over 4.2 semitones (each the worst tenth), a rate ratio over 1.25 or a local rate ratio over 1.5 |
 
 `clips.pronunciation` is computed from the stored phoneme posteriors. Parakeet timestamps locate word windows; phonetic CTC paths find the expected sounds within those windows. English accepts eSpeak US and UK variants; Polish uses eSpeak Polish. Each word records its acoustic margin, detected and expected phones, confidence, timestamp, and overlap with a transcript substitution. Missing words, shared numeric timestamps, unsupported phones, and insufficient evidence remain unresolved. Words shorter than three phonemes are not evaluated.
 

@@ -31,6 +31,12 @@ def reference(embedding):
     )
 
 
+def reference_scored(mos, embedding):
+    scored = reference(embedding)
+    scored["metrics"]["utmosv2"] = mos
+    return scored
+
+
 class RuleTests(unittest.TestCase):
     def setUp(self):
         self.calibration = calibrate("voice", [reference([1.0, 0.0]), reference([0.8, 0.6])])
@@ -77,11 +83,11 @@ class RuleTests(unittest.TestCase):
             )
         }
 
-    def test_identity_uses_independent_reference_similarity_minus_margin(self):
+    def test_identity_fails_below_a_fixed_cosine_to_the_reference(self):
         limit = next(v for v in self.calibration.limits if v.name == "wrong_speaker")
-        self.assertAlmostEqual(limit.lower, 0.72)
-        self.assertTrue(self.decisions(voice_similarity=0.71)["wrong_speaker"].failed)
-        self.assertFalse(self.decisions(voice_similarity=0.73)["wrong_speaker"].failed)
+        self.assertAlmostEqual(limit.lower, 0.45)
+        self.assertTrue(self.decisions(voice_similarity=0.44)["wrong_speaker"].failed)
+        self.assertFalse(self.decisions(voice_similarity=0.46)["wrong_speaker"].failed)
 
     def test_fixed_error_thresholds_and_loop_exclusion(self):
         self.assertTrue(self.decisions(wer=0.081)["skipped_words"].failed)
@@ -115,10 +121,10 @@ class RuleTests(unittest.TestCase):
         self.assertLess(checks["not_stopping"].value, 2.0)
 
     def test_pace_and_every_punctuation_boundary(self):
-        self.features.tempo_ratio = 1.81
+        self.features.tempo_ratio = 1.76
         pace = self.decisions()["tempo_changes"]
         self.assertTrue(pace.failed)
-        self.assertEqual(pace.value, 1.81)
+        self.assertEqual(pace.value, 1.76)
         self.assertFalse(self.decisions()["punctuation_ignored"].failed)
         self.metrics["punctuation_events"][0]["duration_s"] = 0.074
         self.assertTrue(self.decisions()["punctuation_ignored"].failed)
@@ -126,10 +132,20 @@ class RuleTests(unittest.TestCase):
         self.metrics["punctuation_events"][1]["duration_s"] = 0.149
         self.assertTrue(self.decisions()["punctuation_ignored"].failed)
 
-    def test_clarity_only_has_lower_reference_margin(self):
-        self.assertFalse(self.decisions(utmosv2=3.6)["bad_quality"].failed)
-        self.assertTrue(self.decisions(utmosv2=3.59)["bad_quality"].failed)
-        self.assertFalse(self.decisions(utmosv2=4.8)["bad_quality"].failed)
+    def test_clarity_mixes_a_floor_with_a_margin_under_the_reference(self):
+        # The reference scores 4.0: its margin of 0.4 is capped at 2.5.
+        self.assertFalse(self.decisions(utmosv2=3.5)["bad_quality"].failed)
+        self.assertFalse(self.decisions(utmosv2=2.5)["bad_quality"].failed)
+        self.assertTrue(self.decisions(utmosv2=2.49)["bad_quality"].failed)
+        # A reference at 2.6 allows 2.2; one at 2.2 still fails a take under the floor of 2.0.
+        for reference_mos, passes, fails in ((2.6, 2.2, 2.19), (2.2, 2.0, 1.99)):
+            limit = calibrate(
+                "voice",
+                [reference_scored(reference_mos, [1.0, 0.0]), reference_scored(reference_mos, [0.8, 0.6])],
+            )
+            lower = next(v for v in limit.limits if v.name == "bad_quality").lower
+            self.assertLessEqual(lower, passes)
+            self.assertGreater(lower, fails)
 
     def test_vocalization_is_audio_event_evidence(self):
         self.assertFalse(self.decisions()["hallucinated_vocalizations"].failed)
@@ -152,9 +168,9 @@ class RuleTests(unittest.TestCase):
     def test_consistency_checks_identity_rate_local_timing_and_intonation(self):
         self.assertFalse(self.decisions()["inconsistent_generations"].failed)
         for key, value in [
-            ("minimum_similarity", 0.7),
+            ("minimum_similarity", 0.66),
             ("rate_ratio", 1.3),
-            ("intonation_rms", 3.1),
+            ("intonation_rms", 4.3),
             ("local_rate_ratio", 1.6),
         ]:
             original = copy.deepcopy(self.repeat)
@@ -172,8 +188,8 @@ class RuleTests(unittest.TestCase):
     def test_speed_flags_above_eighteen_phonemes_per_second(self):
         self.assertFalse(self.decisions(phonemes_per_second=18.0)["bad_speed"].failed)
         self.assertTrue(self.decisions(phonemes_per_second=18.01)["bad_speed"].failed)
-        self.assertFalse(self.decisions(phonemes_per_second=6.5)["bad_speed"].failed)
-        self.assertTrue(self.decisions(phonemes_per_second=6.49)["bad_speed"].failed)
+        self.assertFalse(self.decisions(phonemes_per_second=10.0)["bad_speed"].failed)
+        self.assertTrue(self.decisions(phonemes_per_second=9.99)["bad_speed"].failed)
 
     def test_exclamation_failure_requires_both_alternative_cues(self):
         for pitch, energy, failed in [
