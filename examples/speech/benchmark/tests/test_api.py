@@ -6,7 +6,14 @@ from pathlib import Path
 
 import numpy as np
 
-from examples.speech.benchmark import Audio, Evaluation, SynthesisRequest, render_benchmark, run_benchmark
+from examples.speech.benchmark import (
+    Adapter,
+    Audio,
+    Evaluation,
+    SynthesisRequest,
+    render_benchmark,
+    run_benchmark,
+)
 
 
 @dataclass(frozen=True)
@@ -25,12 +32,29 @@ def failing(model: Tone, request: SynthesisRequest) -> Audio:
     return synthesize(model, request)
 
 
+def benchmark(model, synth, *, name=None, output_dir, **options):
+    """Benchmarks a fixture model: registers a checkpoint row named after it, with an
+    adapter of that name."""
+    import fieldgraph as fg
+
+    name = name or type(model).__name__
+    p = fg.project("tts-benchmark", store=str(Path(output_dir).resolve() / "store"))
+    stored = []
+    if p.sql("SELECT 1 FROM fg.tables WHERE name = 'mv_checkpoints' AND rows > 0").to_pylist():
+        stored = [r["_id"] for r in p.sql("SELECT _id FROM mv_checkpoints").to_pylist()]
+    if name not in stored:
+        p.table("mv_checkpoints").append(
+            [dict(id=name, run_id="run", name=name, step=0, created_ms=0, blob=None)]
+        )
+    return run_benchmark(name, adapters={name: Adapter(synth, model)}, output_dir=output_dir, **options)
+
+
 class APITests(unittest.TestCase):
     def test_callback_outputs_and_scores_are_fieldgraph_rows(self):
         import fieldgraph as fg
 
         with tempfile.TemporaryDirectory() as directory:
-            result = run_benchmark(
+            result = benchmark(
                 Tone(),
                 synthesize,
                 lang="en",
@@ -57,7 +81,7 @@ class APITests(unittest.TestCase):
 
     def test_callback_failure_is_an_explicit_row(self):
         with tempfile.TemporaryDirectory() as directory:
-            result = run_benchmark(
+            result = benchmark(
                 Tone(),
                 failing,
                 lang="en",
@@ -74,7 +98,7 @@ class APITests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             for speaker_model in ("encoder-one", "encoder-two"):
-                result = run_benchmark(
+                result = benchmark(
                     Tone(),
                     synthesize,
                     lang="en",
@@ -84,7 +108,7 @@ class APITests(unittest.TestCase):
                 )
             p = fg.project("tts-benchmark", store=result["run"]["store"])
             calls = p.sql("SELECT op, rows_cached FROM fg.calls ORDER BY _pos").to_pylist()
-            self.assertEqual(calls[-2]["op"], "synthesize")
+            self.assertEqual(calls[-2]["op"], "synthesize_Tone")
             self.assertEqual(calls[-2]["rows_cached"], 2)
             self.assertEqual(calls[-1]["op"], "pesq")
             self.assertEqual(calls[-1]["rows_cached"], 2)

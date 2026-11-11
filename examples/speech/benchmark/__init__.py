@@ -3,9 +3,9 @@
 from .render import render_benchmark
 from .run import run_benchmark
 from .types import (
+    Adapter,
     Audio,
     BenchmarkResult,
-    Checkpoint,
     Evaluation,
     GenerationLimitError,
     Reference,
@@ -15,9 +15,9 @@ from .types import (
 from .voices import load_voices
 
 __all__ = [
+    "Adapter",
     "Audio",
     "BenchmarkResult",
-    "Checkpoint",
     "Evaluation",
     "GenerationLimitError",
     "Reference",

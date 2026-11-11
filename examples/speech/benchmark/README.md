@@ -1,26 +1,16 @@
 # TTS benchmark
 
-The benchmark accepts a model, a synthesis callback, and voice references. It runs generation and separate cached Fieldgraph scoring operations, returns JSON, and renders a guided listening review. Model loading and model-specific generation stay in the callback.
+The benchmark runs checkpoints: rows of the Fieldgraph table `mv_checkpoints`, named by id. It generates their takes, scores them in separate cached Fieldgraph operations, returns JSON, and renders a guided listening review.
 
 ```python
 from examples.speech.benchmark import load_voices, run_benchmark, render_benchmark
 
 voices = load_voices("voices.json")
-
-def synth(model, request):
-    return model.generate(
-        text=request.text,
-        language=request.language,
-        reference_audio=request.voice.reference_audio,
-        reference_text=request.voice.reference_text,
-        seed=request.seed,
-    )  # WAV path, Audio(samples, sample_rate), or (samples, sample_rate)
-
-result = run_benchmark(model, synth, voices=voices, output_dir="run")
+result = run_benchmark(["ming-base", "ming-current"], voices=voices, output_dir="run")
 render_benchmark(result, "review")
 ```
 
-Adapt only the callback to each model's API. Use `name` and an immutable `revision` to identify checkpoints. Reuse `output_dir` to reuse cached results. A callback receives one active reference clip; the benchmark expands references and seeds automatically. Voices generate only their declared languages.
+A checkpoint row's `name` picks its adapter, and its `blob` is the weights file the adapter loads; a row without a `blob` runs the adapter's published revision. An adapter is an `Adapter(synthesize, spec, env, languages, revision)`: `synthesize(spec, request)` returns a WAV path, `Audio(samples, sample_rate)` or `(samples, sample_rate)`, and a `synthesize.batch(spec, requests)` runs takes together. `adapters=` maps names to adapters; without it the benchmark uses [`examples/speech/models/adapters.py`](../models/adapters.py). `lang=` narrows the adapter's languages for the named checkpoints. Reuse `output_dir` to reuse cached results. A take gets one active reference clip; the benchmark expands references and seeds. Voices generate only their declared languages.
 
 ## Voice inputs
 
@@ -46,14 +36,16 @@ Each voice needs at least two distinct recordings with transcripts. Relative pat
 
 ## Fieldgraph pipeline
 
-Requests use literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, and conditioning fields). Operators receive those columns directly; no request JSON column is stored or parsed.
+One project holds every checkpoint. Its inputs are four tables:
 
-One project holds every model in two stored tables:
+- `mv_checkpoints`: the checkpoints, as metrics-viewer writes them.
+- `models`: the ids of the checkpoints to benchmark, each with its languages. A run adds the ids it names; the others stay.
+- `cases`: the texts.
+- `voices`: the voices' reference recordings; a voice is cloned from its first.
 
-- `requests`: what each model is asked to speak, one row per take, and the voices' reference recordings as rows with `model = 'references'`. A run adds its model's rows; the rows of other models stay.
-- `clips`: one row per request with its audio as `value` and every score. Each model's synthesis op writes its rows straight into `clips`, reading its requests through an unstored view `<model>_requests`; the reference recordings enter the same way. A run computes its own model's rows; the other models' rows stay as they are. Every node below is defined once on `clips` and runs for the rows of every model.
+The view `requests` is one SQL statement over them: a row per benchmarked checkpoint, case in its languages, voice that speaks the case's language, and repeat, with literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, conditioning fields) and the checkpoint's `blob` as `weights`. It is not stored.
 
-Checkpoints of one model share its synthesis op. `run_benchmark(spec, synthesize, name="ming", checkpoints={"ming-base": Checkpoint(lang="en"), "ming-current": Checkpoint()})` names rows of the `mv_checkpoints` table by id. The view `ming_requests` joins each request to its checkpoint row, and the op reads the row's `blob` as the weights file. Adding a checkpoint adds requests and generates only those. The column `model` holds the model's name, or the checkpoint's id; decisions, summaries and the comparison group by it.
+`clips` holds one row per request with its audio as `value` and every score. Each adapter's synthesis op writes its rows straight into `clips`, reading `requests` through a filter on the adapter's name (`<adapter>_requests`); the reference recordings enter the same way from `voices`, with `model = 'references'`. Checkpoints with one adapter share its op. A run computes the rows of the adapters it names; the other rows stay as they are. The column `model` holds the checkpoint's id; decisions, summaries and the comparison group by it. Every node below is defined once on `clips` and runs for the rows of every checkpoint.
 
 Two kinds of nodes run on `clips`:
 
@@ -120,7 +112,7 @@ The PL/EN corpus contains 17 independent call-center texts with paired translati
 
 Runtime and connection errors propagate to Fieldgraph's retries and are never cached as generated audio. Validation errors, `GenerationLimitError`, and callback `TimeoutError` are recorded as generation failures.
 
-For models using another runtime, set `generation_env` to its locked uv environment. Fieldgraph places synthesis and metrics in separate worker processes, each reserving half a GPU. Audio8 uses `examples/speech/models/audio8_env` for MLX generation and `examples/speech/benchmark/worker_env` for PyTorch scoring.
+An adapter with an `env` generates in a worker process of that locked uv environment; scoring runs in its own processes, and the processes share the GPU equally. Audio8 uses `examples/speech/models/audio8_env` for MLX generation and `examples/speech/benchmark/worker_env` for PyTorch scoring.
 
 Voice similarity uses WeSpeaker ResNet34-LM pinned to `f0c48c298fd835726c27956a5d617bad7115627e`. UTMOS and ASR revisions are pinned in the environment and `Evaluation`. A requested CUDA worker fails if its GPU provider is unavailable.
 

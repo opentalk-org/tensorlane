@@ -35,18 +35,15 @@ from .models import MODELS, model_config, model_name
 from .pipeline import batch_synthesis_node, reference_audio, synthesis_node
 from .pronunciation import calibrate_pronunciation, score_pronunciation
 from .scoring import GATES, GROUPS, METRICS, build_result
-from .types import BenchmarkResult, Checkpoint, Evaluation, ModelT, Review, Suite, SynthFn, Voice
+from .types import Adapter, BenchmarkResult, Evaluation, Review, Suite, Voice
 
 
 def run_benchmark(
-    model: ModelT,
-    fn_synth: SynthFn[ModelT],
+    checkpoints: str | Sequence[str],
     *,
-    name: str | None = None,
-    revision: str | None = None,
-    checkpoints: Mapping[str, Checkpoint] | None = None,
+    adapters: Mapping[str, Adapter] | None = None,
     voices: Sequence[Voice] | None = None,
-    lang: str = "both",
+    lang: str | None = None,
     suite: Suite = "full",
     repeats: int = 2,
     seed: int = 42,
@@ -55,15 +52,20 @@ def run_benchmark(
     categories: Sequence[str] | None = None,
     reviews: dict[str, Review] | None = None,
 ) -> BenchmarkResult:
+    """Benchmarks rows of the `mv_checkpoints` table, named by id. A row's `name` picks its
+    adapter and its `blob` is the weights file the adapter loads. `lang` narrows the
+    adapter's languages for these checkpoints."""
     import fieldgraph as fg
 
-    if not callable(fn_synth):
-        raise TypeError("fn_synth must be callable")
+    checkpoints = [checkpoints] if isinstance(checkpoints, str) else list(checkpoints)
+    if not checkpoints or len(set(checkpoints)) != len(checkpoints) or "references" in checkpoints:
+        raise ValueError("Name distinct checkpoints; 'references' is not one")
     if repeats < 2:
         raise ValueError("At least two generations are required for consistency review")
-    name = name or (model if isinstance(model, str) else type(model).__name__)
-    if not isinstance(name, str) or not name:
-        raise ValueError("Model name must be nonempty")
+    if lang not in (None, "pl", "en", "both"):
+        raise ValueError("lang must be pl, en or both")
+    if adapters is None:
+        from examples.speech.models.adapters import ADAPTERS as adapters
     voices = list(voices) if voices is not None else [Voice()]
     if not voices or len({v.id for v in voices}) != len(voices):
         raise ValueError("Choose distinct, nonempty voice IDs")
@@ -73,35 +75,40 @@ def run_benchmark(
     evaluation = evaluation or Evaluation()
     if set(evaluation.groups) - set(GROUPS) or len(set(evaluation.groups)) != len(evaluation.groups):
         raise ValueError("Choose distinct supported measurement groups")
-    if name == "references" or not re.fullmatch(r"[\w.-]+", name):
-        raise ValueError("A model name is letters, digits, '.', '-' and '_', and not 'references'")
-    weighted = checkpoints is not None
-    if not weighted:
-        checkpoints = {name: Checkpoint(revision, lang)}
-    elif not checkpoints or not isinstance(model, dict):
-        raise ValueError("Checkpoints need a model spec that is a dict, and at least one checkpoint")
-    speaker_rows = _speaker_rows(voices)
-    tasks, corpus = [], {}
-    for entry, checkpoint in checkpoints.items():
-        if entry == "references" or not re.fullmatch(r"[\w.-]+", entry):
-            raise ValueError("A checkpoint name is letters, digits, '.', '-' and '_', and not 'references'")
-        chosen = cases(suite, checkpoint.lang)
-        if categories is not None:
-            if not categories or set(categories) - {c["category"] for c in chosen}:
-                raise ValueError("Unknown or empty case categories")
-            chosen = [c for c in chosen if c["category"] in categories]
-        chosen = [c for c in chosen if any(c["language"] in v["languages"] for v in speaker_rows)]
-        if not chosen:
-            raise ValueError("No cases match the configured voice languages")
-        corpus.update({c["case_id"]: c for c in chosen})
-        tasks += _tasks(speaker_rows, chosen, entry, checkpoint.revision, repeats, seed)
-    corpus = list(corpus.values())
-    for task in tasks:
-        if task["reference_audio"]:
-            task["reference_audio"] = Path(task["reference_audio"])
     output = Path(output_dir or tempfile.mkdtemp(prefix="tts-benchmark-")).resolve()
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
+    p = (
+        fg.project("tts-benchmark", cluster=evaluation.cluster)
+        if evaluation.cluster
+        else fg.project("tts-benchmark", store=str(output / "store"))
+    )
+    marks = ",".join("?" * len(checkpoints))
+    records = {
+        r["_id"]: r
+        for r in p.sql(
+            f"SELECT _id,name,blob FROM mv_checkpoints WHERE _id IN ({marks})", checkpoints
+        ).to_pylist()
+    }
+    unknown = [entry for entry in checkpoints if entry not in records]
+    if unknown:
+        raise ValueError(f"No rows of mv_checkpoints with ids {unknown}")
+    unadapted = sorted({r["name"] for r in records.values()} - set(adapters))
+    if unadapted:
+        raise ValueError(f"No adapters for checkpoints named {unadapted}")
+    speaker_rows = _speaker_rows(voices)
+    corpus = cases(suite, "both")
+    if categories is not None:
+        if not categories or set(categories) - {c["category"] for c in corpus}:
+            raise ValueError("Unknown or empty case categories")
+        corpus = [c for c in corpus if c["category"] in categories]
+    spoken = {language for v in speaker_rows for language in v["languages"]}
+    chosen = {}
+    for entry in checkpoints:
+        languages = adapters[records[entry]["name"]].languages if lang in (None, "both") else (lang,)
+        chosen[entry] = [language for language in languages if language in spoken]
+        if not any(c["language"] in chosen[entry] for c in corpus):
+            raise ValueError("No cases match the configured voice languages")
     config = asdict(evaluation)
     config.pop("groups")
     config.pop("cluster")
@@ -111,31 +118,27 @@ def run_benchmark(
         if path and Path(path).is_file():
             with Path(path).open("rb") as source:
                 config["artifact_hashes"][field] = hashlib.file_digest(source, "sha256").hexdigest()
-    p = (
-        fg.project("tts-benchmark", cluster=evaluation.cluster)
-        if evaluation.cluster
-        else fg.project("tts-benchmark", store=str(output / "store"))
-    )
     full_scoring = {"acoustic", "asr", "voice", "utmos", "events", "artifacts"} <= set(evaluation.groups)
     referenced = full_scoring and any(v["references"] for v in speaker_rows)
     nodes = _nodes(config, evaluation.groups, full_scoring)
-    recordings = _recordings(speaker_rows, evaluation, tasks[0]) if referenced else []
-    _requests(p, [*recordings, *tasks], list(checkpoints))
+    _benchmarked(p, chosen)
+    _requests(p, corpus, speaker_rows, repeats, seed)
     if referenced:
-        _references(p)
-    clips = _takes(p, name, list(checkpoints), model, fn_synth, weighted)
+        _references(p, evaluation.seed)
+    synthesis = {}
+    for name in sorted({r["name"] for r in records.values()}):
+        clips, synthesis[name] = _takes(p, name, adapters[name])
     nodes.measure(clips)
     targets = [clips, *(_decision_graph(p) if referenced else [])]
     if evaluation.cluster:
-        separate_generation = evaluation.generation_env is not None
         # UTMOS takes seconds per take; alone in its process it does not hold up the other models.
         models = dict(nodes.models)
         mos = models.pop("utmos", None)
-        workers = 1 + separate_generation + (mos is not None)
-        gpu_share = 1 / workers if evaluation.device == "cuda" else 0
+        own = {name: op for name, op in synthesis.items() if adapters[name].env}
+        gpu_share = 1 / (1 + len(own) + (mos is not None)) if evaluation.device == "cuda" else 0
         p.worker(
-            "metrics" if separate_generation else "models",
-            ops=[*models.values(), *([] if separate_generation else ["synthesize"])],
+            "models",
+            ops=[*models.values(), *(op for name, op in synthesis.items() if name not in own)],
             env=evaluation.worker_env,
             gpu=gpu_share,
             cpu=evaluation.threads,
@@ -150,11 +153,11 @@ def run_benchmark(
                 cpu=evaluation.threads,
                 memory="8GB",
             )
-        if separate_generation:
+        for name, op in own.items():
             p.worker(
-                "generation",
-                ops=["synthesize"],
-                env=evaluation.generation_env,
+                "generation_" + re.sub(r"\W", "_", name),
+                ops=[op],
+                env=adapters[name].env,
                 gpu=gpu_share,
                 cpu=evaluation.threads,
                 memory="12GB",
@@ -183,16 +186,16 @@ def run_benchmark(
         errors = p.sql("SELECT op,message FROM fg.errors WHERE job = ? LIMIT 3", [job.id]).to_pylist()
         raise RuntimeError(f"Fieldgraph job {job.id}: {job.status}: {job._error}: {errors}")
     calibrations, reference_metrics = _reference_results(p, evaluation) if referenced else ({}, {})
-    columns = [
-        *tasks[0],
-        "value AS generated",
-        *evaluation.groups,
-        *(["pronunciation"] if full_scoring else []),
-    ]
-    marks = ",".join("?" * len(checkpoints))
-    stored = p.sql(
-        f"SELECT _id,{','.join(columns)} FROM clips WHERE model IN ({marks}) ORDER BY _pos", list(checkpoints)
-    ).to_pylist()
+    stored = p.sql(f"SELECT * FROM clips WHERE model IN ({marks})", checkpoints).to_pylist()
+    order = {
+        name: {value: i for i, value in enumerate(values)}
+        for name, values in dict(
+            model=checkpoints, case_id=[c["case_id"] for c in corpus], speaker=[v["id"] for v in speaker_rows]
+        ).items()
+    }
+    stored.sort(key=lambda r: (*(order[name][r[name]] for name in order), r["repeat"]))
+    for row in stored:
+        row["generated"] = row.pop("value")
     missing = [
         row["_id"]
         for row in stored
@@ -327,11 +330,14 @@ def run_benchmark(
         table="clips",
         **({"cluster": evaluation.cluster} if evaluation.cluster else {"store": str(output / "store")}),
         suite=suite,
-        languages=sorted({c["language"] for c in corpus}),
+        languages=sorted({language for languages in chosen.values() for language in languages}),
         models=list(checkpoints),
         model_specs={
-            entry: dict(revision=checkpoint.revision, device=str(getattr(model, "device", "")) or None)
-            for entry, checkpoint in checkpoints.items()
+            entry: dict(
+                adapter=records[entry]["name"],
+                revision=records[entry]["blob"] or adapters[records[entry]["name"]].revision,
+            )
+            for entry in checkpoints
         },
         speakers=speaker_rows,
         repeats=repeats,
@@ -431,57 +437,6 @@ def _reference_results(p, evaluation):
     return calibrations, reference_metrics
 
 
-def _tasks(speaker_rows, corpus, name, revision, repeats, seed):
-    """The request rows of one model. A checkpoint's name is the id of its row of `mv_checkpoints`."""
-    tasks = []
-    for case in corpus:
-        for original in speaker_rows:
-            if case["language"] not in original["languages"]:
-                continue
-            references = original["references"] or [
-                dict(
-                    id="reference",
-                    audio=original["reference_audio"],
-                    text=original["reference_text"],
-                    sha256=original.get("reference_sha256"),
-                )
-            ]
-            for reference in references[:1]:
-                voice = {
-                    **original,
-                    "references": [],
-                    "reference_audio": reference["audio"],
-                    "reference_text": reference["text"],
-                    "reference_sha256": reference["sha256"],
-                }
-                for repeat in range(repeats):
-                    row = {
-                        **case,
-                        "model": name,
-                        "revision": revision,
-                        "speaker": voice["id"],
-                        "speaker_name": voice["name"],
-                        "speaker_kind": voice["kind"],
-                        "languages": voice["languages"],
-                        "reference_id": reference["id"],
-                        "reference_audio": reference["audio"],
-                        "reference_text": reference["text"],
-                        "reference_sha256": reference["sha256"],
-                        "parameters": voice["parameters"] or None,
-                        "paired_audio": voice["paired_audio"] or None,
-                        "seed": seed + repeat,
-                        "repeat": repeat,
-                        "spoken_references": [case["spoken_text"]],
-                    }
-                    row.setdefault("length_target", None)
-                    row.setdefault("text_family", None)
-                    digest = hashlib.sha256(
-                        json.dumps(row, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
-                    ).hexdigest()
-                    tasks.append(dict(id=digest, **row))
-    return tasks
-
-
 # What each node reads; a node not named here reads the audio, `clips.value`, alone.
 INPUTS = {
     "phonemes": lambda t: (t.text, t.language, t.spoken_references),
@@ -533,6 +488,7 @@ def _nodes(config, groups, full):
         "phonemes": fg.Batch(max_items=64),
         "signal": fg.Batch(max_items=16),
         "phoneme_posteriors": fg.Batch(max_items=8),
+        "speaker_embeddings": fg.Batch(max_items=4, max_wait_ms=100),
         "utmos": fg.Batch(max_items=64, max_wait_ms=100),
     }
     models = {
@@ -560,59 +516,138 @@ def _nodes(config, groups, full):
     return Nodes(measure, models, list(metrics.values()))
 
 
-def _requests(p, rows, models):
-    """Puts a run's requests into `requests`, the one table of what every model is asked
-    to speak and of the reference recordings. The requests of other models stay."""
-    requests = p.table(
-        "requests", doc="What each model is asked to speak, and the voices' reference recordings."
+def _benchmarked(p, chosen):
+    """Names the checkpoints to benchmark, each with its languages, in the table `models`.
+    The checkpoints other runs named stay."""
+    models = p.table("models", doc="The rows of mv_checkpoints to benchmark, and the languages of each.")
+    stored = set()
+    if p.sql("SELECT 1 FROM fg.tables WHERE name = 'models' AND rows > 0").to_pylist():
+        stored = {r["_id"] for r in p.sql("SELECT _id FROM models").to_pylist()}
+    for entry, languages in chosen.items():
+        if entry in stored:
+            models.update(entry, languages=languages)
+        else:
+            models.append([dict(id=entry, languages=languages)])
+
+
+CASE_COLUMNS = (
+    "case_id",
+    "language",
+    "category",
+    "text",
+    "spoken_text",
+    "style",
+    "expected_expression",
+    "text_length",
+    "length_target",
+    "text_family",
+)
+
+
+def _requests(p, corpus, speaker_rows, repeats, seed):
+    """The view `requests`: one row per take, for every benchmarked checkpoint, each case
+    in its languages, each voice that speaks the case's language, and each repeat."""
+    p.table(
+        "cases",
+        [dict(id=c["case_id"], **{name: c.get(name) for name in CASE_COLUMNS}) for c in corpus],
+        doc="The texts every model speaks.",
     )
-    stored = {}
-    if p.sql("SELECT 1 FROM fg.tables WHERE name = 'requests' AND rows > 0").to_pylist():
-        stored = {r["_id"]: r["model"] for r in p.sql("SELECT _id,model FROM requests").to_pylist()}
-    wanted = {row["id"] for row in rows}
-    for row_id, model in stored.items():
-        if model in models and row_id not in wanted:
-            requests.delete(row_id)
-    added = [row for row in rows if row["id"] not in stored]
-    if added:
-        requests.append(added)
+    recordings = []
+    for voice in speaker_rows:
+        references = voice["references"] or [
+            dict(
+                id="reference",
+                audio=voice["reference_audio"],
+                text=voice["reference_text"],
+                sha256=voice.get("reference_sha256"),
+            )
+        ]
+        for place, reference in enumerate(references):
+            recordings.append(
+                dict(
+                    id=voice["id"] + ":" + reference["id"],
+                    speaker=voice["id"],
+                    speaker_name=voice["name"],
+                    speaker_kind=voice["kind"],
+                    languages=voice["languages"],
+                    reference_id=reference["id"],
+                    place=place,
+                    calibration=bool(voice["references"]),
+                    audio=Path(reference["audio"]) if reference["audio"] else None,
+                    text=reference["text"],
+                    sha256=reference["sha256"],
+                    parameters=voice["parameters"] or None,
+                    paired_audio=voice["paired_audio"] or None,
+                )
+            )
+    p.table("voices", recordings, doc="The voices' reference recordings; a voice is cloned from its first.")
+    take = "concat(m._id,'+',c.case_id,'+',v.speaker,'+',CAST(r.repeat AS STRING))"
+    p.view(
+        "requests",
+        f"""
+        SELECT {take} AS _id,{take} AS id,m._id AS model,k.name AS adapter,k.blob AS weights,
+               {",".join("c." + name for name in CASE_COLUMNS)},make_array(c.spoken_text) AS spoken_references,
+               v.speaker,v.speaker_name,v.speaker_kind,v.languages,v.reference_id,v.audio AS reference_audio,
+               v.text AS reference_text,v.sha256 AS reference_sha256,v.parameters,v.paired_audio,
+               r.repeat,:seed + r.repeat AS seed
+        FROM models m JOIN mv_checkpoints k ON m._id=k._id
+        JOIN cases c ON array_has(m.languages,c.language)
+        JOIN voices v ON array_has(v.languages,c.language) AND v.place=0
+        CROSS JOIN (SELECT unnest(range(0,:repeats)) AS repeat) r
+        """,
+        params=dict(seed=seed, repeats=repeats),
+        store=False,
+        doc="One take to make: a benchmarked checkpoint, a text, a voice and a seed.",
+    )
 
 
-def _references(p):
+def _references(p, seed):
     """The reference recordings as rows of `clips`: their audio is the recording itself."""
     import fieldgraph as fg
 
-    asked = p.view("reference_requests", "SELECT * FROM requests WHERE model = 'references'", store=False)
-    p.table(
-        "clips", fg.op(reference_audio, name="reference_audio")(asked.reference_audio, asked.reference_sha256)
-    )
-
-
-def _takes(p, name, models, model, fn_synth, weighted):
-    """The takes of a model as rows of `clips`: its requests, with the audio its synthesis
-    op makes as `value`. With checkpoints, each request joins its row of `mv_checkpoints`,
-    whose file the op reads as `weights`."""
-    import fieldgraph as fg
-
-    chosen = ",".join("'" + entry + "'" for entry in models)
-    rows = p.view(
-        re.sub(r"\W", "_", name) + "_requests",
-        f"SELECT r.*,c.blob AS weights FROM requests r JOIN mv_checkpoints c ON r.model=c._id WHERE r.model IN ({chosen})"
-        if weighted
-        else f"SELECT * FROM requests WHERE model IN ({chosen})",
+    recordings = p.view(
+        "references",
+        """
+        SELECT _id,_id AS id,'references' AS model,speaker,text,languages[1] AS language,:seed AS seed,
+               place AS repeat,concat('reference:',reference_id) AS case_id,reference_id,
+               audio AS reference_audio,sha256 AS reference_sha256,make_array(text) AS spoken_references
+        FROM voices WHERE calibration
+        """,
+        params=dict(seed=seed),
         store=False,
     )
-    batched = hasattr(fn_synth, "batch")
-    node = batch_synthesis_node(model, fn_synth) if batched else synthesis_node(model, fn_synth)
-    audio = fg.op(
+    p.table(
+        "clips",
+        fg.op(reference_audio, name="reference_audio")(
+            recordings.reference_audio, recordings.reference_sha256
+        ),
+    )
+
+
+def _takes(p, name, adapter):
+    """The takes of every checkpoint named `name` as rows of `clips`: their requests, with
+    the audio the adapter's synthesis op makes as `value`."""
+    import fieldgraph as fg
+
+    slug = re.sub(r"\W", "_", name)
+    rows = p.view(
+        f"{slug}_requests",
+        "SELECT * FROM requests WHERE adapter = :name",
+        params=dict(name=name),
+        store=False,
+    )
+    batched = hasattr(adapter.synthesize, "batch")
+    node = (batch_synthesis_node if batched else synthesis_node)(adapter.spec, adapter.synthesize)
+    op = fg.op(
         node,
-        name="synthesize",
+        name=f"synthesize_{slug}",
         **(
             dict(batch=fg.Batch(max_items=16, max_cost=8000, cost="text_length", max_wait_ms=100))
             if batched
             else {}
         ),
-    )(
+    )
+    audio = op(
         rows.text,
         rows.language,
         rows.seed,
@@ -627,9 +662,12 @@ def _takes(p, name, models, model, fn_synth, weighted):
         rows.reference_sha256,
         rows.parameters,
         rows.paired_audio,
-        *([rows.weights] if weighted else []),
+        rows.weights,
     )
-    return p.table("clips", audio, doc="Every model's takes and the reference recordings, with their scores.")
+    clips = p.table(
+        "clips", audio, doc="Every checkpoint's takes and the reference recordings, with their scores."
+    )
+    return clips, op
 
 
 def _decision_graph(p):
@@ -747,33 +785,3 @@ def _decision_graph(p):
     """,
     )
     return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison]
-
-
-def _recordings(speaker_rows, evaluation, request):
-    """The voices' reference recordings as request rows: `model` is 'references', the
-    recording is `reference_audio`, and `repeat` is its place among the voice's recordings."""
-    rows = []
-    for voice in speaker_rows:
-        for index, ref in enumerate(voice["references"]):
-            rows.append(
-                dict.fromkeys(request)
-                | dict(
-                    id=voice["id"] + ":" + ref["id"],
-                    model="references",
-                    speaker=voice["id"],
-                    speaker_name=voice["name"],
-                    speaker_kind=voice["kind"],
-                    languages=voice["languages"],
-                    text=ref["text"],
-                    language=voice["languages"][0],
-                    seed=evaluation.seed,
-                    repeat=index,
-                    case_id="reference:" + ref["id"],
-                    reference_id=ref["id"],
-                    reference_audio=Path(ref["audio"]),
-                    reference_text=ref["text"],
-                    reference_sha256=ref["sha256"],
-                    spoken_references=[ref["text"]],
-                )
-            )
-    return rows

@@ -42,14 +42,6 @@ class Voice:
 
 
 @dataclass(frozen=True)
-class Checkpoint:
-    """How the benchmark runs one row of the `mv_checkpoints` table."""
-
-    revision: str | None = None
-    lang: str = "both"
-
-
-@dataclass(frozen=True)
 class SynthesisRequest:
     text: str
     language: Language
@@ -68,6 +60,20 @@ class Audio:
 AudioOutput: TypeAlias = Audio | tuple[ArrayLike, int] | str | Path
 ModelT = TypeVar("ModelT")
 SynthFn: TypeAlias = Callable[[ModelT, SynthesisRequest], AudioOutput]
+
+
+@dataclass(frozen=True)
+class Adapter:
+    """How the benchmark runs the rows of `mv_checkpoints` with one `name`. `synthesize`
+    gets `spec`; a row with a `blob` gives a dict `spec` that file's path as "checkpoint".
+    `env` is the locked uv environment synthesis runs in on a cluster, and `revision`
+    names the published weights of a row without a `blob`."""
+
+    synthesize: SynthFn
+    spec: object = None
+    env: str | None = None
+    languages: tuple[Language, ...] = ("pl", "en")
+    revision: str | None = None
 
 
 class GenerationLimitError(RuntimeError):
@@ -93,7 +99,6 @@ class Evaluation:
     espeak_library: str | None = None
     max_audio_s: float = 90
     worker_env: str | None = None
-    generation_env: str | None = None
 
 
 class Metrics(TypedDict):

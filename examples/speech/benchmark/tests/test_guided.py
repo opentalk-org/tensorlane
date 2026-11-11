@@ -9,12 +9,13 @@ from unittest.mock import patch
 import numpy as np
 import soundfile as sf
 
-from examples.speech.benchmark import Audio, load_voices, render_benchmark, run_benchmark
+from examples.speech.benchmark import Adapter, Audio, load_voices, render_benchmark, run_benchmark
 from examples.speech.benchmark.alignment import tokens
 from examples.speech.benchmark.cases import cases
 from examples.speech.benchmark.criteria import HARD_GATES, LABELS, Features, calibrate, decide, rank_voices
 from examples.speech.benchmark.models import MODELS
 from examples.speech.benchmark.run import INPUTS
+from examples.speech.benchmark.tests.test_api import benchmark
 from examples.speech.benchmark.types import (
     AudioEvent,
     EventScores,
@@ -265,7 +266,7 @@ class GuidedTests(unittest.TestCase):
             model = FixtureModel(str(root / "calls.jsonl"))
             voices = fixture_voices(root)
             with fixture_models():
-                result = run_benchmark(
+                result = benchmark(
                     model, synth, voices=voices, categories=["three_words"], output_dir=root / "run"
                 )
                 self.assertEqual(len(result["samples"]), 4)
@@ -287,9 +288,7 @@ class GuidedTests(unittest.TestCase):
                 self.assertEqual(compared["cer"], compared["wer"])
                 batches = (root / "batches.txt").read_text().splitlines()
                 self.assertTrue(any(int(size) > 1 for size in batches), batches)
-                run_benchmark(
-                    model, synth, voices=voices, categories=["three_words"], output_dir=root / "run"
-                )
+                benchmark(model, synth, voices=voices, categories=["three_words"], output_dir=root / "run")
                 self.assertEqual((root / "batches.txt").read_text().splitlines(), batches)
 
     def test_failed_scored_run_can_be_retried_in_same_store(self):
@@ -298,7 +297,7 @@ class GuidedTests(unittest.TestCase):
             voices = fixture_voices(root)
             model = FixtureModel(str(root / "calls.jsonl"))
             with fixture_models():
-                failed = run_benchmark(
+                failed = benchmark(
                     model,
                     fixture_failure,
                     voices=voices,
@@ -307,7 +306,7 @@ class GuidedTests(unittest.TestCase):
                 )
                 self.assertTrue(all(r["status"] == "error" for r in failed["samples"]))
                 self.assertEqual(failed["models"]["FixtureModel"]["automatic_status"], "pending")
-                recovered = run_benchmark(
+                recovered = benchmark(
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
                 self.assertTrue(all(r["status"] == "ok" for r in recovered["samples"]))
@@ -353,7 +352,7 @@ class GuidedTests(unittest.TestCase):
             voices = fixture_voices(root)
             model = FixtureModel(str(root / "calls.jsonl"))
             with fixture_models():
-                result = run_benchmark(
+                result = benchmark(
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
                 self.assertEqual(len(result["samples"]), 4)
@@ -376,7 +375,7 @@ class GuidedTests(unittest.TestCase):
                 writers = p.sql("SELECT _source,model,count(*) AS n FROM clips GROUP BY 1,2").to_pylist()
                 self.assertEqual(
                     {(r["_source"], r["model"]): r["n"] for r in writers},
-                    {("reference_requests", "references"): 4, ("FixtureModel_requests", "FixtureModel"): 4},
+                    {("references", "references"): 4, ("FixtureModel_requests", "FixtureModel"): 4},
                 )
                 for table, count in [
                     ("voice_calibration", 2),
@@ -392,16 +391,16 @@ class GuidedTests(unittest.TestCase):
                 json.dumps(result, allow_nan=False)
                 page = render_benchmark(result, root / "page")
                 self.assertTrue(page.is_file())
-                run_benchmark(
+                benchmark(
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
                 self.assertEqual(len((root / "calls.jsonl").read_text().splitlines()), 4)
                 cached = p.sql(
-                    "SELECT op,rows_cached FROM fg.calls WHERE op='synthesize' ORDER BY _pos"
+                    "SELECT op,rows_cached FROM fg.calls WHERE op='synthesize_FixtureModel' ORDER BY _pos"
                 ).to_pylist()
                 self.assertEqual(cached[-1]["rows_cached"], 4)
                 with patch("examples.speech.benchmark.criteria.calibrate", stricter_calibration):
-                    changed = run_benchmark(
+                    changed = benchmark(
                         model,
                         fixture_synth,
                         voices=voices,
@@ -412,7 +411,7 @@ class GuidedTests(unittest.TestCase):
                 self.assertTrue(all(r["criteria"]["bad_quality"]["failed"] for r in changed["samples"]))
                 self.assertEqual(self.model_rows_cached(p), dict.fromkeys(MODELS, 8))
                 with patch("examples.speech.benchmark.metrics.normalize_words", heard_nothing):
-                    deaf = run_benchmark(
+                    deaf = benchmark(
                         model,
                         fixture_synth,
                         voices=voices,
@@ -426,12 +425,12 @@ class GuidedTests(unittest.TestCase):
                     0.1 * np.sin(2 * np.pi * 310 * np.arange(3200) / 16000),
                     16000,
                 )
-                run_benchmark(
+                benchmark(
                     model, fixture_synth, voices=voices, categories=["two_sentences"], output_dir=root / "run"
                 )
                 self.assertEqual(len((root / "calls.jsonl").read_text().splitlines()), 6)
 
-    def test_models_write_one_table_from_one_request_table(self):
+    def test_models_write_one_table_from_one_requests_view(self):
         import fieldgraph as fg
 
         with tempfile.TemporaryDirectory() as temp:
@@ -440,7 +439,7 @@ class GuidedTests(unittest.TestCase):
             calls = {name: root / f"calls-{name}.jsonl" for name in ("one", "two")}
 
             def run(name):
-                return run_benchmark(
+                return benchmark(
                     FixtureModel(str(calls[name])),
                     fixture_synth,
                     name=name,
@@ -454,11 +453,25 @@ class GuidedTests(unittest.TestCase):
                 second = run("two")
                 again = run("one")
             p = fg.project("tts-benchmark", store=second["run"]["store"])
-            for table in ("clips", "requests"):
-                models = p.sql(f"SELECT model,count(*) AS n FROM {table} GROUP BY model").to_pylist()
-                self.assertEqual({r["model"]: r["n"] for r in models}, {"references": 4, "one": 4, "two": 4})
-            stored = p.sql("SELECT name FROM fg.tables WHERE kind <> 'view' ORDER BY name").to_pylist()
-            self.assertEqual([r["name"] for r in stored], ["clips", "requests"])
+            models = p.sql("SELECT model,count(*) AS n FROM clips GROUP BY model").to_pylist()
+            self.assertEqual({r["model"]: r["n"] for r in models}, {"references": 4, "one": 4, "two": 4})
+            stored = p.sql("SELECT name FROM fg.tables WHERE rows IS NOT NULL ORDER BY name").to_pylist()
+            self.assertEqual(
+                [r["name"] for r in stored],
+                [
+                    "cases",
+                    "clips",
+                    "decisions",
+                    "model_comparison",
+                    "models",
+                    "mv_checkpoints",
+                    "pronunciation_calibration",
+                    "repeats",
+                    "voice_calibration",
+                    "voice_results",
+                    "voices",
+                ],
+            )
             for path in calls.values():
                 self.assertEqual(len(path.read_text().splitlines()), 4)
             for result, name in [(second, "two"), (again, "one")]:
@@ -473,7 +486,6 @@ class GuidedTests(unittest.TestCase):
 
     def test_checkpoints_of_a_model_share_one_synthesis_op(self):
         import fieldgraph as fg
-        from examples.speech.benchmark import Checkpoint
         from examples.speech.benchmark.render import split_models
 
         def synth(model, request):
@@ -485,49 +497,54 @@ class GuidedTests(unittest.TestCase):
             root = Path(temp)
             voices = fixture_voices(root)
             spec = dict(calls=str(root / "calls.txt"), log=str(root / "log.jsonl"))
-            choices = {"base": Checkpoint(revision="r0", lang="en"), "trained": Checkpoint()}
             p = fg.project("tts-benchmark", store=str(root / "run/store"))
             records = []
-            for step, name in enumerate(choices):
+            for step, name in enumerate(["base", "trained"]):
                 (root / name).write_text(name)
                 records.append(
                     dict(id=name, run_id="run", name="family", step=step, created_ms=0, blob=root / name)
                 )
             p.table("mv_checkpoints", records)
 
-            def run(names):
+            def run(names, **options):
                 return run_benchmark(
-                    spec,
-                    synth,
-                    name="family",
-                    checkpoints={name: choices[name] for name in names},
+                    names,
+                    adapters={"family": Adapter(synth, spec)},
                     voices=voices,
                     categories=["two_sentences"],
                     output_dir=root / "run",
+                    **options,
                 )
 
+            with self.assertRaisesRegex(ValueError, "No rows of mv_checkpoints"):
+                run("absent")
             with fixture_models():
-                run(["base"])
-                result = run(["base", "trained"])
+                run("base", lang="en")
+                result = run("trained")
+                both = run(["base", "trained"], lang="en")
             calls = (root / "calls.txt").read_text().split()
             self.assertEqual((calls.count("base"), calls.count("trained")), (2, 4))
+            self.assertEqual({s["model"] for s in result["samples"]}, {"trained"})
+            self.assertEqual(result["run"]["model_specs"]["trained"]["adapter"], "family")
+            ops = p.sql(
+                "SELECT count(*) AS n FROM fg.ops WHERE current AND name = 'synthesize_family'"
+            ).to_pylist()
+            self.assertEqual(ops[0]["n"], 1)
+            compared = {(r["model"], r["language"]) for r in result["run"]["model_comparison"]}
+            self.assertEqual(compared, {("base", "en"), ("trained", "en"), ("trained", "pl")})
             rows = p.sql("SELECT _source,model,count(*) AS n FROM clips GROUP BY 1,2").to_pylist()
             self.assertEqual(
                 {(r["_source"], r["model"]): r["n"] for r in rows},
                 {
-                    ("reference_requests", "references"): 4,
+                    ("references", "references"): 4,
                     ("family_requests", "base"): 2,
-                    ("family_requests", "trained"): 4,
+                    ("family_requests", "trained"): 2,
                 },
             )
-            ops = p.sql("SELECT count(*) AS n FROM fg.ops WHERE current AND name = 'synthesize'").to_pylist()
-            self.assertEqual(ops[0]["n"], 1)
-            compared = {(r["model"], r["language"]) for r in result["run"]["model_comparison"]}
-            self.assertEqual(compared, {("base", "en"), ("trained", "en"), ("trained", "pl")})
-            base, trained = split_models(result)
-            self.assertEqual((len(base["samples"]), len(trained["samples"])), (2, 4))
+            base, trained = split_models(both)
+            self.assertEqual((len(base["samples"]), len(trained["samples"])), (2, 2))
             self.assertEqual({r["model"] for r in trained["voice_ranking"]}, {"trained"})
-            self.assertEqual(len(trained["voice_ranking"]), 2)
+            self.assertEqual(len(trained["voice_ranking"]), 1)
 
     def test_missing_scores_and_failures_never_pass(self):
         refs = [

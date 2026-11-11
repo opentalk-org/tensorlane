@@ -35,13 +35,13 @@ class InterruptedModel:
 
 class RetryTests(unittest.TestCase):
     def test_generation_runtime_failure_retries_instead_of_becoming_audio_data(self):
-        from examples.speech.benchmark import Evaluation, run_benchmark
+        from examples.speech.benchmark import Evaluation
 
-        from .test_api import Tone
+        from .test_api import Tone, benchmark
 
         InterruptedSynthesis.calls = {}
         with tempfile.TemporaryDirectory() as directory:
-            result = run_benchmark(
+            result = benchmark(
                 Tone(),
                 InterruptedSynthesis(),
                 lang="en",

@@ -34,15 +34,14 @@ A checkpoint is one row of `mv_checkpoints`, the table metrics-viewer shows chec
 from. The benchmark takes the rows to run by id:
 
 ```python
-run_benchmark(spec, synthesize_ming, name="ming",
-              checkpoints={"ming-base": Checkpoint(lang="en"), "ming-current": Checkpoint()})
+run_benchmark(["ming-base", "ming-current"], voices=voices)
 ```
 
-The takes of every checkpoint are rows of one table (`ming`), which joins each request to
-its `mv_checkpoints` row. One `synthesize` op fills it and reads the row's `blob` as a file;
+A row's `name` picks its adapter in `adapters.py`. The benchmark's `requests` view joins
+each take to its row, and the adapter's one synthesis op reads the row's `blob` as a file;
 the adapter gets that file's path as `spec["checkpoint"]` and loads it in place of the
-model's weights file. Without `checkpoints`, the loader loads the published revision. Open
-points of this contract:
+model's weights file. A row without a `blob` loads the published revision. Open points of
+this contract:
 
 - A row holds one file. The table does not say how a model of several files is stored. Each
   adapter replaces its main generative model and takes every other file (codec, vocoder,

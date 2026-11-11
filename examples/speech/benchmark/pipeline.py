@@ -17,7 +17,7 @@ def _rng_lock():
 
 
 def checkpoint_model(model, weights):
-    """The model one take runs: the model's spec with the take's checkpoint file."""
+    """The model one take runs: the adapter's spec, with the file of a checkpoint row that has one."""
     return model if weights is None else {**model, "checkpoint": str(weights)}
 
 
