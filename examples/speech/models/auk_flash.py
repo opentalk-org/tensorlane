@@ -3,7 +3,8 @@ that recipe for this checkpoint and ignores the sampling settings. Its card name
 and English: no Polish. MIT code and weights, Qwen Research (non-commercial) encoder. It
 clones the voice of a reference recording; the transcript only sets the length of the take.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA: 0.5 s per take with the GPU to itself after a 30 s first take, 16 GB of GPU
+memory while the weights load and 14.5 GB after; 2.4% word error rate on 24 English takes.
 """
 
 from examples.speech.models.auk import batch_auk, load_auk

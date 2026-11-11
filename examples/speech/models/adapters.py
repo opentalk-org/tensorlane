@@ -8,6 +8,8 @@ from examples.speech.models import (
     audio8_01b,
     audio8_fast,
     audio8_realistic,
+    auk,
+    auk_flash,
     breeze_tts2,
     chatterbox,
     chatterbox_turbo,
@@ -108,6 +110,8 @@ ADAPTERS = {
     "styletts2": published(styletts2, languages=("en",)),
     "zonos3-mini": published(zonos3_mini, languages=("en",)),
     "openvoice": published(openvoice, languages=("en",)),
+    "auk-flash": published(auk_flash, languages=("en",), env="auk"),
+    "auk": published(auk, languages=("en",)),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,

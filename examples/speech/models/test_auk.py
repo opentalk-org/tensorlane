@@ -74,6 +74,10 @@ class AukTests(unittest.TestCase):
     def test_loader_pins_both_revisions_and_loads_a_checkpoint(self):
         hub, safetensors, modules = MagicMock(), MagicMock(), infer_auk()
         engine = modules["auk.infer.infer_auk"].AukInfer
+        linear, norm = torch.nn.Linear(2, 2), torch.nn.LayerNorm(2)
+        transformer = engine.return_value.model.transformer
+        transformer.to.return_value = transformer
+        transformer.modules.return_value = [linear, norm]
         self.addCleanup(auk.load_auk.cache_clear)
         with tempfile.TemporaryDirectory() as directory:
             for name in ("auk_flash.safetensors", "vae.safetensors"):
@@ -97,6 +101,11 @@ class AukTests(unittest.TestCase):
         self.assertEqual(engine.call_args.kwargs["qwen_path"], "/qwen")
         safetensors.load_file.assert_called_once_with("/row.safetensors")
         loaded.model.load_state_dict.assert_called_once_with(safetensors.load_file.return_value, strict=False)
+        self.assertEqual(
+            (linear.weight.dtype, linear.bias.dtype, norm.weight.dtype),
+            (torch.bfloat16, torch.bfloat16, torch.float32),
+        )
+        self.assertEqual([call.args for call in transformer.to.call_args_list], [("cpu",), ("cpu",)])
 
     def test_checkpoint_of_the_spec_reaches_the_loader(self):
         with (
