@@ -2,7 +2,8 @@
 Japanese, no Polish, Apache 2.0. It clones the voice of a reference recording (no transcript
 used). The code is that of MioTTS 0.1B; only the weights differ.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090), English: 24 takes in batches of 16 in 51 s, 0% word error
+rate on sentences.
 """
 
 from examples.speech.models.miotts_01b import batch_miotts_01b, load_miotts_01b

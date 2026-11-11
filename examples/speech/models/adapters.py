@@ -25,6 +25,8 @@ from examples.speech.models import (
     longcat_1b,
     longcat_3p5b,
     luxtts,
+    miotts_01b,
+    miotts_06b,
     miratts,
     moss_tts_nano,
     omnivoice,
@@ -87,6 +89,8 @@ ADAPTERS = {
     "chatterbox": published(chatterbox),
     "longcat-3p5b": published(longcat_3p5b, languages=("en",), env="longcat_1b"),
     "vibevoice-15b": published(vibevoice_15b, languages=("en",)),
+    "miotts-06b": published(miotts_06b, languages=("en",), env="miotts_01b"),
+    "miotts-01b": published(miotts_01b, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
