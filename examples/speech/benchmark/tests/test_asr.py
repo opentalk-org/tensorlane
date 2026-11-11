@@ -98,6 +98,27 @@ class TimestampTests(unittest.TestCase):
         self.assertAlmostEqual(metrics["dot_duration_mean_s"], 0.4)
         self.assertEqual(len(events), 1)
 
+    def test_a_clip_shorter_than_the_mel_padding_has_no_signal_track(self):
+        import tempfile
+
+        import numpy as np
+        import soundfile
+        import torch
+
+        from examples.speech.benchmark import jdc
+        from examples.speech.benchmark.models import TrackSignal
+
+        node = TrackSignal({})
+        node.model = lambda mel: torch.full((1, mel.shape[-1]), 100.0)
+        with tempfile.TemporaryDirectory() as scratch:
+            clips = []
+            for name, length in (("short", 836), ("long", jdc.SAMPLE_RATE)):
+                path = Path(scratch) / f"{name}.wav"
+                soundfile.write(path, 0.1 * np.sin(np.arange(length) / 20).astype("float32"), jdc.SAMPLE_RATE)
+                clips.append(GeneratedAudio(path, "ok", None, 0.0, duration_s=length / jdc.SAMPLE_RATE))
+            short, long = node(clips)
+        self.assertEqual((short.status, long.status), ("skipped", "ok"))
+
     def test_apostrophe_does_not_split_word(self):
         words = timestamp_words(
             [

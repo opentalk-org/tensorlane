@@ -110,6 +110,9 @@ class TrackSignal:
         if self.model is None:
             self.model = jdc.load(device)
         for i, samples in rows:
+            if len(samples) <= jdc.N_FFT // 2:
+                # The mel front end pads by half its FFT: a clip that short has no track.
+                continue
             audio = torch.from_numpy(samples).to(device)
             with torch.inference_mode():
                 f0 = self.model(jdc.log_mel(audio)[None, None])[0].cpu().numpy()

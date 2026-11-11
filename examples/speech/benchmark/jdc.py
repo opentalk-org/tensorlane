@@ -12,7 +12,7 @@ from pathlib import Path
 import torch
 from torch import nn
 
-SAMPLE_RATE, HOP, WINDOW, F0_MIN = 24000, 300, 1200, 50.0
+SAMPLE_RATE, HOP, WINDOW, N_FFT, F0_MIN = 24000, 300, 1200, 2048, 50.0
 COMMIT = "5cedc71c333f8d8b8551ca59378bdcc7af4c9529"
 SHA256 = "54dc94364b97e18ac1dfa6287714ed121248cfaac4cfd39d061c6e0a089ef169"
 
@@ -96,5 +96,5 @@ def log_mel(audio):
     """StyleTTS2's front end: 80 mel bands, 2048-point FFT, 1200-sample window, hop 300."""
     import torchaudio
 
-    to_mel = torchaudio.transforms.MelSpectrogram(n_mels=80, n_fft=2048, win_length=WINDOW, hop_length=HOP)
+    to_mel = torchaudio.transforms.MelSpectrogram(n_mels=80, n_fft=N_FFT, win_length=WINDOW, hop_length=HOP)
     return (torch.log(to_mel.to(audio.device)(audio) + 1e-5) + 4) / 4
