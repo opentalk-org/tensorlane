@@ -136,8 +136,7 @@ function answerOf(take, k) {
   if (review && k in review) return review[k] ?? undefined;
   return typeof automatic === "boolean" ? automatic : undefined;
 }
-let voicesPage = 0,
-  checksPage = 0,
+let checksPage = 0,
   textPage = 0;
 let currentEntryId = null;
 const textPagination = new Map();
@@ -279,26 +278,16 @@ function ranking() {
   const list = (data.voice_ranking || []).filter(
     (r) => languageFilter === "all" || r.language === languageFilter,
   );
-  const grid = $("ranks"),
-    width = grid.clientWidth,
-    height = grid.clientHeight;
+  const grid = $("ranks");
   const columns = Math.max(
     1,
-    Math.floor((width + 8) / ((innerWidth <= 740 ? 160 : 245) + 8)),
+    Math.floor(
+      (grid.clientWidth + 8) / ((innerWidth <= 740 ? 160 : 245) + 8),
+    ),
   );
-  const maxRows = Math.max(1, Math.floor((height + 8) / 142));
-  const capacity = columns * maxRows,
-    pages = Math.max(1, Math.ceil(list.length / capacity));
-  voicesPage = Math.min(voicesPage, pages - 1);
-  const base = Math.floor(list.length / pages),
-    extra = list.length % pages;
-  const start = voicesPage * base + Math.min(voicesPage, extra);
-  const count = base + (voicesPage < extra ? 1 : 0);
-  const shown = list.slice(start, start + count);
   grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
-  grid.style.gridTemplateRows = `repeat(${maxRows}, minmax(0, 1fr))`;
   for (const audio of grid.querySelectorAll("audio")) audio.pause();
-  grid.innerHTML = shown
+  grid.innerHTML = list
     .map((r) => {
       const rows = reviewSamples(r.voice);
       const preview =
@@ -311,14 +300,6 @@ function ranking() {
       return `<article class="voice-card" data-select-voice="${esc(r.voice)}"><div class="voice-card-top"><h2 class="voice-name"><button data-review="${esc(r.voice)}">${esc(voiceName(r.voice))}</button></h2>${badge(r.language.toUpperCase())}</div><div class="voice-pass-count"><b>${total ? passed + "<span> / " + total + "</span>" : "—"}</b><span>Checks passed</span></div>${previewAudio ? `<audio controls preload="none" src="${esc(previewAudio)}" aria-label="Voice preview: ${esc(voiceName(r.voice))}"></audio>` : ""}</article>`;
     })
     .join("");
-  pager(
-    "voices",
-    voicesPage,
-    pages,
-    list.length
-      ? `${start + 1}–${start + shown.length} / ${list.length}`
-      : "0 voices",
-  );
 }
 function renderChecks() {
   const take = sample();
@@ -1017,7 +998,6 @@ document.addEventListener("click", (e) => {
     languageFilter = languageButton.dataset.language;
     for (const b of document.querySelectorAll(".segmented button"))
       b.classList.toggle("active", b === languageButton);
-    voicesPage = 0;
     ranking();
   }
   const resultVoice = e.target.closest("[data-open-voice]");
@@ -1054,14 +1034,6 @@ $("previous").onclick = () => {
 };
 $("next").onclick = advance;
 $("finish").onclick = advance;
-$("voices-prev").onclick = () => {
-  voicesPage--;
-  ranking();
-};
-$("voices-next").onclick = () => {
-  voicesPage++;
-  ranking();
-};
 $("checks-prev").onclick = () => {
   checksPage--;
   renderChecks();

@@ -192,7 +192,6 @@ h3 {
 }
 #ranking {
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) 30px;
   gap: 8px;
 }
 .voice-grid {
@@ -289,7 +288,6 @@ h3 {
 .failure-message {
   color: var(--red);
 }
-.view-footer,
 .pager {
   display: flex;
   align-items: center;
@@ -1093,7 +1091,6 @@ tr:last-child th {
   }
   #ranking {
     gap: 6px;
-    grid-template-rows: auto minmax(0, 1fr) 27px;
   }
   .section-heading {
     align-items: center;
@@ -1380,7 +1377,11 @@ tr:last-child th {
 }
 
 #ranking {
-  grid-template-rows: auto auto minmax(0, 1fr) 30px;
+  grid-template-rows: repeat(3, max-content);
+  overflow-y: auto;
+}
+#ranking .voice-grid {
+  grid-auto-rows: 134px;
 }
 #ranking #summary-models {
   grid-row: auto;

@@ -558,19 +558,28 @@ async function playerChecks(page) {
       await page.setViewportSize(viewport);
       const size = `${viewport.width}x${viewport.height}`;
       await page.locator('[data-screen="ranking"]').click();
-      const seenVoices = new Set();
-      await pages(page, "voices", async () => {
-        for (const id of await page
-          .locator("[data-select-voice]:visible")
-          .evaluateAll((cards) => cards.map((c) => c.dataset.selectVoice)))
-          seenVoices.add(id);
-        await noScroll(page, `Voices ${size}`);
+      // The Voices view scrolls: every voice has a card, and the last one comes into view.
+      const voices = await page.evaluate(() => {
+        const view = document.querySelector("#ranking");
+        const cards = [...view.querySelectorAll("[data-select-voice]")];
+        view.scrollTop = view.scrollHeight;
+        const last = cards.at(-1).getBoundingClientRect(),
+          box = view.getBoundingClientRect();
+        return {
+          ids: cards.map((c) => c.dataset.selectVoice),
+          reached: last.top >= box.top && last.bottom <= box.bottom + 1,
+          fixed:
+            document.documentElement.scrollHeight <= innerHeight + 2 &&
+            document.documentElement.scrollWidth <= innerWidth + 2,
+        };
       });
       assert.deepEqual(
-        [...seenVoices].sort(),
+        [...voices.ids].sort(),
         [...data.voices].sort(),
         `Unreachable voices ${size}`,
       );
+      assert.ok(voices.reached, `Voices ${size}: the last card is out of reach`);
+      assert.ok(voices.fixed, `Voices ${size}: the document scrolls`);
       await screenshot(page, process.argv[3], `-voices-${size}`);
       await page.locator('[data-screen="results"]').click();
       assert.equal(
