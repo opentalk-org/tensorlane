@@ -41,6 +41,7 @@ from examples.speech.models import (
     moss_tts_nano,
     omnivoice,
     openvoice,
+    outetts,
     pocket_base,
     qwentts_17b,
     ribt,
@@ -137,6 +138,7 @@ ADAPTERS = {
     "dramabox": published(dramabox, languages=("en",)),
     "firered3": published(firered3),
     "indextts2": published(indextts, languages=("en",)),
+    "outetts": published(outetts),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,
