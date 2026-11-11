@@ -371,8 +371,10 @@ dependencies = [
     { name = "cloudpickle" },
     { name = "fish-speech" },
     { name = "huggingface-hub" },
+    { name = "numpy" },
     { name = "pandas" },
     { name = "pyarrow" },
+    { name = "soundfile" },
 ]
 
 [package.metadata]
@@ -380,8 +382,10 @@ requires-dist = [
     { name = "cloudpickle" },
     { name = "fish-speech", git = "https://github.com/fishaudio/fish-speech?rev=0f8a12e8a651062fdee9c33a894bdccd3a8513f1" },
     { name = "huggingface-hub" },
+    { name = "numpy", specifier = "==2.5.4" },
     { name = "pandas" },
     { name = "pyarrow" },
+    { name = "soundfile", specifier = "==0.14.0" },
 ]
 
 [[package]]

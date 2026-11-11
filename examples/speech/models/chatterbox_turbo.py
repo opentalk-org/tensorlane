@@ -43,22 +43,28 @@ def load_chatterbox_turbo(model_id, revision, checkpoint):
         # `from_local` deletes the unused `tfmr.wte` that the weights file still holds.
         state = load_file(checkpoint)
         model.t3.load_state_dict({key: state[key] for key in state if not key.startswith("tfmr.wte.")})
-    return model
+    return model, model.conds
+
+
+@cache
+def conditionals(model, reference):
+    """What the model keeps of one reference recording: `generate` encodes it again at every call."""
+    model.prepare_conditionals(reference)
+    return model.conds
 
 
 def batch_chatterbox_turbo(spec, requests):
     """One audio per request, or the exception that take failed with. Chatterbox generates
     one utterance per call, so the takes run in a loop."""
-    model = load_chatterbox_turbo(spec["model_id"], spec["revision"], checkpoint_file(spec))
+    model, built_in = load_chatterbox_turbo(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(temperature=0.8, top_p=0.95, top_k=1000, repetition_penalty=1.2)
     settings.update(spec.get("inference", {}))
 
     def generate(request):
         seed_torch(request.seed)
         reference = request.voice.reference_audio
-        wav = model.generate(
-            request.text, audio_prompt_path=None if reference is None else str(reference), **settings
-        )
+        model.conds = built_in if reference is None else conditionals(model, str(reference))
+        wav = model.generate(request.text, **settings)
         samples = wav.squeeze(0).cpu().numpy()
         return take(
             "Chatterbox Turbo",

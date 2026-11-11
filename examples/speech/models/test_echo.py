@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -21,9 +22,6 @@ class Inference:
     def sample_euler_cfg_independent_guidances(self, **settings):
         return settings
 
-    def load_audio(self, path):
-        return f"audio of {path}"
-
     def sample_pipeline(self, model, autoencoder, pca, sample, **inputs):
         self.calls.append(dict(parts=(model, autoencoder, pca), settings=sample(), **inputs))
         if len(self.calls) == 4:
@@ -37,7 +35,10 @@ class EchoTests(unittest.TestCase):
 
     def run_batch(self, inference, requests):
         loaded = (inference, "model", "autoencoder", "pca")
-        with patch.object(echo, "load_echo", return_value=loaded) as load:
+        with (
+            patch.object(echo, "load_echo", return_value=loaded) as load,
+            patch.object(echo, "reference", side_effect=lambda path: f"audio of {path}"),
+        ):
             return batch_echo(SPEC, requests), load
 
     def test_each_take_has_its_seed_reference_and_failure(self):
@@ -60,6 +61,16 @@ class EchoTests(unittest.TestCase):
         inference = Inference()
         self.run_batch(inference, self.requests(1, Voice()))
         self.assertIsNone(inference.calls[0]["speaker_audio"])
+
+    def test_a_reference_is_mono_at_the_codec_rate_with_its_peak_kept(self):
+        import soundfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = f"{directory}/ref.wav"
+            soundfile.write(path, np.stack([np.full(22050, 0.5), np.full(22050, 0.25)], axis=1), 22050)
+            audio = echo.reference.__wrapped__(path)
+        self.assertEqual((tuple(audio.shape), audio.dtype), ((1, 44100), torch.float32))
+        self.assertAlmostEqual(float(audio[0, 22050]), 0.375, places=2)
 
     def test_a_checkpoint_reaches_the_loader(self):
         with (
