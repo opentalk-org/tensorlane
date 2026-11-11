@@ -614,6 +614,20 @@ def blocked(x: int, gate: str) -> int:
     return x
 
 
+def test_a_run_from_a_directory_too_big_for_a_project_fails_naming_it(p, tmp_path, monkeypatch):
+    from fieldgraph.workers import bundle
+
+    monkeypatch.setattr(bundle, "MAX_ENTRIES", 10)
+    for i in range(20):
+        (tmp_path / f"f{i}.txt").write_text("")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [""])
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = DOUBLE(t.x)
+    with pytest.raises(ValueError, match="pyproject.toml"):
+        p.run(t.y)
+
+
 def test_a_bundle_uploaded_for_a_refused_run_is_uploaded_again(p, tmp_path, monkeypatch):
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "proj"\nversion = "0"\n')
     (tmp_path / "settings.py").write_text("LR = 1\n")
@@ -898,7 +912,9 @@ def test_1_to_n_reruns_after_changed_parents_keep_every_child_once(p):
     t.delete("r10")
     t.append([{"id": "r40", "x": 43}])
     xs = {f"r{i}": i for i in range(41) if i not in (9, 10)} | {"r5": 105, "r21": 122, "r30": 132, "r40": 43}
-    want = sorted((f"{r}:{i}", r, x * 10 + i, (x * 10 + i) * 2) for r, x in xs.items() for i in range(x % 4))
+    want = sorted(
+        (f"nums:{r}:{i}", r, x * 10 + i, (x * 10 + i) * 2) for r, x in xs.items() for i in range(x % 4)
+    )
     sql = "SELECT _id, _parent, k, k2 FROM kids"
     for done, cached in ((4, 35), (0, 39)):
         job = p.run(kids, kids.k2).wait()
@@ -921,7 +937,7 @@ def test_a_refreshed_1_to_n_parent_keeps_only_its_new_children(p, tmp_path):
     flag.touch()
     assert p.run(kids, refresh=[op]).wait().status == "succeeded"
     for _ in range(2):
-        assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM kids")) == [f"r{i}:0" for i in range(4)]
+        assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM kids")) == [f"nums:r{i}:0" for i in range(4)]
         assert p.run(kids).wait().status == "succeeded"
 
 
@@ -952,7 +968,7 @@ def test_an_op_output_is_stored_when_named(p, module):
         assert progress(p.run(unnamed).wait())["score"]["done"] == done
     assert [progress(p.run(kept).wait())["other"]["done"] for _ in range(2)] == [5, 0]
     assert set(rows(p, "SELECT * FROM docs")[0]) == {"_id", "id", "text"}, "docs gets no column"
-    assert set(rows(p, "SELECT * FROM kept")[0]) == {"_id", "text", "value"}
+    assert set(rows(p, "SELECT * FROM kept")[0]) == {"_id", "id", "text", "value"}
     assert len(rows(p, "SELECT value FROM kept WHERE value IS NOT NULL")) == 5
 
     # Named anywhere in the project: the unnamed call site is stored too.
@@ -980,10 +996,6 @@ def test_ops_take_no_storage_options(p):
     for option in ({"store": False}, {"store": "s3://b/x"}, {"disk_cache": True}):
         with pytest.raises(TypeError, match="unexpected keyword"):
             fg.op(words, **option)
-    docs = p.table("docs", [{"id": "a", "text": "x"}])
-    docs["n"] = fg.op(lambda text: len(text), name="n")(docs.text)
-    with pytest.raises(TypeError, match="already"):
-        p.table("n", docs.n)
 
 
 def test_resume_and_named_yields_store_a_call_by_default(p, tmp_path):

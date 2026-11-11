@@ -608,22 +608,6 @@ impl Runtime {
         })
     }
 
-    /// The current sources of a table (`t.sources`): `(name, table)` pairs in rank order.
-    fn sources(&self, py: Python<'_>, table: String) -> PyResult<Vec<(String, String)>> {
-        let h = self.host.clone();
-        block(py, &self.rt, async move { h.sources(&table).await })
-    }
-
-    /// `del t.sources[name]`: its rows and their cells leave the table now.
-    fn delete_source(&self, py: Python<'_>, table: String, name: String) -> PyResult<()> {
-        let h = self.host.clone();
-        block(
-            py,
-            &self.rt,
-            async move { h.delete_source(&table, &name).await },
-        )
-    }
-
     fn table_uri(&self, table: String) -> String {
         self.host.table_uri(&table)
     }

@@ -386,7 +386,9 @@ def test_8_5_develop_and_debug(p, tmp_path):
     job = p.run(raw, raw.split, raw.n, limit=8).wait(60)  # [1]
     assert job.status == "partial", job._error
     errors = rows(p, "SELECT _id, error_type, message FROM fg.errors WHERE job = ?", [job.id])  # [2]
-    assert {e["_id"] for e in errors} == {"r001", "r005"} and errors[0]["error_type"] == "ValueError"
+    assert {e["_id"] for e in errors} == {"source:r001", "source:r005"} and errors[0][
+        "error_type"
+    ] == "ValueError"
     assert len(rows(p, "SELECT _id, text, split FROM raw LIMIT 20")) == 8  # [3]
     assert {r["op"] for r in job.progress().to_pylist()} >= {"count", "flaky_split"}  # [4]
     assert log.counts()["count"] == 8

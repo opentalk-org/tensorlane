@@ -314,7 +314,8 @@ impl Coordinator {
             // Whether every column the table can get is known: else a column it lacks may
             // still come with its rows.
             let known = match &t.source {
-                TableSource::Existing | TableSource::Sources { .. } => continue,
+                TableSource::Existing => continue,
+                TableSource::Writers { .. } => false,
                 TableSource::Editable => true,
                 TableSource::Node { node } => match index.node(node).map(|n| &n.kind) {
                     Ok(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
@@ -392,7 +393,7 @@ impl Coordinator {
                     .await?;
             }
         }
-        crate::sources::record(&self.catalog, &req.graph, &job_id).await?;
+        crate::writers::record(&self.catalog, &req.graph, &job_id).await?;
         // The plan pins every current recipe, so readers can tell stale cells from current ones.
         let pinned: BTreeMap<String, String> = self
             .catalog
@@ -407,10 +408,10 @@ impl Coordinator {
             .iter()
             .filter(|t| !matches!(t.source, fg_protocol::TableSource::Existing))
         {
-            let kind = match index.producer(&t.name) {
-                None => "editable",
-                Some(n) => match &n.kind {
-                    NodeKind::View { sources, .. } if !sources.is_empty() => "sources",
+            let kind = match (&t.source, index.producers(&t.name).first()) {
+                (_, None) => "editable",
+                (TableSource::Writers { .. }, Some(_)) => "op_output",
+                (_, Some(n)) => match &n.kind {
                     NodeKind::View { .. } => "view",
                     NodeKind::Of { .. } => "of",
                     NodeKind::Call {
@@ -421,9 +422,10 @@ impl Coordinator {
                 },
             };
             self.catalog.ensure_table(&t.name, kind).await?;
-            if let Some(NodeKind::View {
-                sql, params, store, ..
-            }) = index.producer(&t.name).map(|n| &n.kind)
+            if let TableSource::Node { node } = &t.source
+                && let NodeKind::View {
+                    sql, params, store, ..
+                } = &index.node(node)?.kind
             {
                 self.catalog
                     .define_view(&ViewRow {
@@ -629,8 +631,9 @@ impl Coordinator {
             }
             for input in index.inputs(node) {
                 let producer_listed = index
-                    .producer(&input.table)
-                    .is_some_and(|p| listed.contains(&p.id));
+                    .producers(&input.table)
+                    .iter()
+                    .any(|p| listed.contains(&p.id));
                 if producer_listed
                     || live_tables.contains(&input.table)
                     || fixed.contains_key(&input.table)
@@ -692,6 +695,19 @@ impl Coordinator {
             versions.insert(t.clone(), version);
             inputs.push(serde_json::json!({"node": t, "table": t, "version": version}));
         }
+        // Tables with writers other scripts defined: their rows are not this graph's alone.
+        let mut foreign = BTreeSet::new();
+        for t in &req.graph.tables {
+            if let TableSource::Writers { writers } = &t.source {
+                let current = self.catalog.sources(&t.name).await?;
+                if current
+                    .iter()
+                    .any(|s| !writers.iter().any(|w| w.name == s.name))
+                {
+                    foreign.insert(t.name.clone());
+                }
+            }
+        }
         let streaming = crate::streaming::plan(
             &index,
             &crate::streaming::Inputs {
@@ -699,6 +715,7 @@ impl Coordinator {
                 live_tables: &live_tables,
                 versions: &versions,
                 recorded: &recorded,
+                foreign: &foreign,
                 limit: req.limit,
             },
         )?;
@@ -812,7 +829,28 @@ impl Coordinator {
                 }
                 let mut parts: Vec<(&str, Option<&NodeSpec>)> = Vec::new();
                 if !live_tables.contains(table) {
-                    parts.push(("", index.producer(table)));
+                    match index.table(table).map(|s| &s.source) {
+                        // Each writer reads its own input; its rows are not one definition,
+                        // so only a `limit=` sample in them is checked.
+                        Ok(TableSource::Writers { .. }) => {
+                            if !index
+                                .producers(table)
+                                .iter()
+                                .any(|p| listed.contains(&p.id))
+                            {
+                                parts.push(("", None));
+                            }
+                            for p in index.producers(table) {
+                                if !listed.contains(&p.id)
+                                    && index.stores(p)
+                                    && visited.insert(p.id.as_str())
+                                {
+                                    todo.push(p);
+                                }
+                            }
+                        }
+                        _ => parts.push(("", index.producers(table).first().copied())),
+                    }
                 }
                 let reads = |c: &str| {
                     !c.starts_with('~') && columns.as_ref().is_none_or(|cs| cs.contains(&c))
@@ -867,12 +905,20 @@ impl Coordinator {
                     let Some(list) = writers.get(part) else {
                         continue;
                     };
+                    let writers_rows = part.is_empty()
+                        && matches!(
+                            index.table(table).map(|s| &s.source),
+                            Ok(TableSource::Writers { .. })
+                        );
                     if list[0].limited && req.limit.is_none() {
                         let mut why = format!("holds the sample of job {} (limit=)", list[0].job);
-                        if n.is_none() {
+                        if n.is_none() && !writers_rows {
                             why.push_str("; this script does not define it: define it here");
                         }
                         behind.insert(name, (why, None));
+                        continue;
+                    }
+                    if writers_rows {
                         continue;
                     }
                     let stored = self.stored_code(list, table, part, &mut graphs).await?;
@@ -1072,7 +1118,7 @@ impl Coordinator {
         };
         let index = GraphIndex::new(graph)?;
         let node = match part {
-            "" => index.producer(table),
+            "" => index.producers(table).first().copied(),
             c => index.column_node(table, c),
         };
         let Some(n) = node.filter(|n| index.stores(n)) else {

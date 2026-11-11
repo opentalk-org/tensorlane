@@ -1,12 +1,12 @@
-"""Reading a table made of several sources against one table of the same rows (design §3.3,
-"Sources"): N rows in K editable tables of N/K rows, combined into one table with a 1→1
+"""Reading a table with several writers against one table of the same rows (design §3.3,
+"Writers"): N rows in K editable tables of N/K rows, combined into one table with a 1→1
 column, against one editable table of N rows with the same column. Prints, for each, the
 first run (combining the rows and computing the column), an unchanged rerun, a rerun after
-one row was appended to one source, a full scan and a filter through `p.sql`, a streaming
+one row was appended to one writer, a full scan and a filter through `p.sql`, a streaming
 call reading every row in table order, and the bytes of the combined table's files after
 the first run and after the appends.
 
-    uv run --project python python benches/sources.py [N] [K] [single|sources|view]
+    uv run --project python python benches/writers.py [N] [K] [single|writers|view]
 
 `view` combines the K tables with a hand-written UNION ALL view.
 """
@@ -40,17 +40,16 @@ def build(p, mode: str, n: int, k: int):
     if mode == "view":
         arms = [f"SELECT 's{s}:' || _id AS _id, x FROM part{s}" for s in range(k)]
         return p.view("all", " UNION ALL ".join(arms)), "part0"
-    t = p.table("all")
-    for s in range(k):
-        t.sources[f"s{s}"] = parts[s]
+    for part in parts:
+        t = p.table("all", part)
     return t, "part0"
 
 
 def main() -> None:
     n = int(sys.argv[1]) if len(sys.argv) > 1 else 200_000
     k = int(sys.argv[2]) if len(sys.argv) > 2 else 4
-    mode = sys.argv[3] if len(sys.argv) > 3 else "sources"
-    print(f"# sources on {hardware()}, {mode}, {n} rows in {1 if mode == 'single' else k} tables")
+    mode = sys.argv[3] if len(sys.argv) > 3 else "writers"
+    print(f"# writers on {hardware()}, {mode}, {n} rows in {1 if mode == 'single' else k} tables")
     p = project("test")
     store = pathlib.Path(p._bench_tmp.name) / "store"
     t, grows = build(p, mode, n, k)
@@ -61,10 +60,10 @@ def main() -> None:
     job = p.run(t, s).wait()
     assert job.status == "succeeded", job._error
     print(
-        f"sources          first run (combine, {n} cells, one stream)    {time.perf_counter() - start:.2f} s"
+        f"writers          first run (combine, {n} cells, one stream)    {time.perf_counter() - start:.2f} s"
     )
     data = on_disk(store / "tables" / "all.lance")
-    print(f"sources          table all.lance on disk                       {data / n:.1f} B/row")
+    print(f"writers          table all.lance on disk                       {data / n:.1f} B/row")
     input_ = f"{n} rows, {mode}"
     samples: dict[str, list[float]] = {"rerun": [], "append": [], "scan": [], "filter": [], "stream": []}
     grow = p._tables[grows]
@@ -88,7 +87,7 @@ def main() -> None:
         samples["filter"].append(1e3 * (t5 - t4))
         samples["stream"].append(t6 - t5)
     data = on_disk(store / "tables" / "all.lance")
-    print(f"sources          table all.lance after {RUNS} appends             {data / n:.1f} B/row")
+    print(f"writers          table all.lance after {RUNS} appends             {data / n:.1f} B/row")
     report("unchanged rerun", input_, "s", samples["rerun"])
     report("rerun +1 row", input_, "s", samples["append"])
     report("scan SELECT *", input_, "ms", samples["scan"])

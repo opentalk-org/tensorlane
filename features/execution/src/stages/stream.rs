@@ -36,7 +36,7 @@ use super::feed::{CallFeed, Kept, Param, Pushed, Select, Source, bucket_of, dige
 use std::time::Instant;
 
 use super::Waited;
-use super::yields::{INDEX, Owner, rows_from_entries};
+use super::yields::{INDEX, Owner, Scope, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Sender};
@@ -323,6 +323,7 @@ pub struct StreamStage {
     op: OpSpec,
     plan: CallPlan,
     table: Option<String>,
+    scope: Option<Scope>,
     streams: Vec<StreamArg>,
     resume_type: Option<String>,
     in_loop: bool,
@@ -372,6 +373,7 @@ impl StreamStage {
             node: node.clone(),
             plan,
             table,
+            scope: Scope::of(index, &node.id),
             streams: stream_args(node),
             resume_type,
             in_loop: ctx.plan.loop_of(&node.id).is_some(),
@@ -596,8 +598,10 @@ impl StreamStage {
             return Ok(Vec::new());
         }
         let sql = format!(
-            "SELECT DISTINCT array_element(_pos, 1) AS b FROM \"{}\"",
-            t.replace('"', "\"\"")
+            "SELECT DISTINCT array_element(_pos, {}) AS b FROM \"{}\" WHERE {}",
+            self.element(1),
+            t.replace('"', "\"\""),
+            Scope::filter(self.scope.as_ref(), "true")
         );
         let batches: Vec<RecordBatch> = ctx
             .sql
@@ -631,6 +635,12 @@ impl StreamStage {
         } else {
             Select::All
         }
+    }
+
+    /// The SQL index of `_pos` element `k` (1-based) of its yields: a writer's rows start
+    /// with its rank.
+    fn element(&self, k: usize) -> usize {
+        k + usize::from(self.scope.is_some())
     }
 
     fn prefix_pos(&self, partition: u32) -> Vec<u64> {
@@ -787,10 +797,15 @@ impl StreamStage {
         }
         let filter = if self.plan.by.is_some() {
             let parts: Vec<String> = parts.iter().map(u32::to_string).collect();
-            format!(" WHERE array_element(_pos, 1) IN ({})", parts.join(", "))
+            format!(
+                "array_element(_pos, {}) IN ({})",
+                self.element(1),
+                parts.join(", ")
+            )
         } else {
-            String::new()
+            "true".to_string()
         };
+        let filter = format!(" WHERE {}", Scope::filter(self.scope.as_ref(), &filter));
         let sql = format!(
             "SELECT {columns} FROM \"{}\"{filter} {tail}",
             t.replace('"', "\"\"")
@@ -922,11 +937,15 @@ impl StreamStage {
         };
         let mut cond = format!(
             "array_element(_pos, {}) = {index}",
-            self.prefix_pos(p).len() + 1
+            self.element(self.prefix_pos(p).len() + 1)
         );
         if self.plan.by.is_some() {
-            cond.push_str(&format!(" AND array_element(_pos, 1) = {p}"));
+            cond.push_str(&format!(
+                " AND array_element(_pos, {}) = {p}",
+                self.element(1)
+            ));
         }
+        let cond = Scope::filter(self.scope.as_ref(), &cond);
         let sql = format!("SELECT * FROM \"{}\" WHERE {cond}", t.replace('"', "\"\""));
         let batches: Vec<RecordBatch> = ctx
             .sql
@@ -1485,11 +1504,14 @@ impl StreamStage {
         }
         let mut conds = Vec::new();
         if self.plan.by.is_some() {
-            conds.push(format!("array_element(_pos, 1) = {p}"));
+            conds.push(format!("array_element(_pos, {}) = {p}", self.element(1)));
         }
         if let Some(k) = keep_until {
-            let depth = self.prefix_pos(p).len() + 1;
+            let depth = self.element(self.prefix_pos(p).len() + 1);
             conds.push(format!("array_element(_pos, {depth}) > {k}"));
+        }
+        if let Some(w) = &self.scope {
+            conds.push(w.only());
         }
         let calls: Vec<String> = run_calls.iter().map(|c| quote(c)).collect();
         conds.push(format!(
@@ -1812,6 +1834,7 @@ impl StreamStage {
             self.table.as_deref().unwrap_or(&self.op.name),
             &ctx.job_id,
             Some(call_id),
+            self.scope.as_ref(),
         )?;
         let keep: Vec<usize> = (0..batch.num_columns())
             .filter(|i| batch.schema().field(*i).name() != KEY_COLUMN)

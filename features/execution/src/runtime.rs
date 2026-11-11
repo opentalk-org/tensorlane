@@ -441,7 +441,9 @@ fn blame(index: &GraphIndex<'_>, node: &str) -> String {
 /// A table's failure is its producer's, or the table's own when nothing produces it.
 fn blame_table(index: &GraphIndex<'_>, table: &str) -> String {
     index
-        .producer(table)
+        .producers(table)
+        .first()
+        .copied()
         .map_or_else(|| table.to_string(), |n| blame(index, &n.id))
 }
 
@@ -551,7 +553,7 @@ impl NodeRuntime {
                     .graph
                     .tables
                     .iter()
-                    .find(|t| matches!(&t.source, TableSource::Node { node } if node == n));
+                    .find(|t| t.source.nodes().contains(&n.as_str()));
                 if let Some(t) = table {
                     let v = self.tables.latest_version(&t.name).await?.unwrap_or(0);
                     plan.fixed.insert(t.name.clone(), v);
@@ -664,7 +666,7 @@ impl NodeRuntime {
                 ));
             }
         }
-        let mut table_in: HashMap<String, Receiver> = HashMap::new();
+        let mut table_in: HashMap<String, table::Input> = HashMap::new();
         let mut producer_out: HashMap<String, Sender> = HashMap::new();
         // A table the leases read as it commits takes its source's rows from storage.
         let tailed: BTreeSet<&String> = match (&plan.split, &self.split) {
@@ -672,13 +674,27 @@ impl NodeRuntime {
             _ => BTreeSet::new(),
         };
         for t in &wiring.tables {
-            if let Some(p) = wiring.listed_producer.get(t)
-                && !tailed.contains(t)
-            {
+            let Some(ps) = wiring
+                .listed_producer
+                .get(t)
+                .filter(|_| !tailed.contains(t))
+            else {
+                continue;
+            };
+            let mut inputs = Vec::new();
+            for p in ps {
                 let (tx, rx) = edge(EdgeKind::Stored, &self.memory);
                 producer_out.insert(p.clone(), tx);
-                table_in.insert(t.clone(), rx);
+                inputs.push(rx);
             }
+            let input = match index.table(t).map(|s| &s.source) {
+                Ok(TableSource::Writers { .. }) => table::Input::Writers {
+                    writers: ps.iter().flat_map(|p| writer_names(&index, p)).collect(),
+                    inputs,
+                },
+                _ => table::Input::Producer(inputs.pop().expect("one producer")),
+            };
+            table_in.insert(t.clone(), input);
         }
         let mut done_tx = HashMap::new();
         for id in &plan.listed {
@@ -749,7 +765,7 @@ impl NodeRuntime {
                 t,
                 wiring.columns.get(t).cloned().unwrap_or_default(),
             )?;
-            let input = table_in.remove(t);
+            let input = table_in.remove(t).unwrap_or(table::Input::Stored);
             let outs = table_out.remove(t).unwrap_or_default();
             let done = done_tx.remove(t).unwrap();
             let (ctx2, table) = (ctx.clone(), t.clone());
@@ -807,7 +823,7 @@ impl NodeRuntime {
                     let tail = wiring
                         .listed_producer
                         .iter()
-                        .find(|(t, p)| *p == id && tailed.contains(t))
+                        .find(|(t, p)| p.contains(id) && tailed.contains(t))
                         .map(|(t, _)| t.clone());
                     set.spawn(blamed(op.clone(), async move {
                         stage.run(ctx2.clone(), out).await?;
@@ -998,7 +1014,7 @@ impl NodeRuntime {
                 None => index.unstored_columns(&arg.table).is_empty(),
             };
             let kept = match (
-                index.producer(&arg.table).is_none_or(|p| index.stores(p)),
+                index.producers(&arg.table).iter().all(|p| index.stores(p)),
                 column_stored,
             ) {
                 (false, _) => Kept::Nothing,
@@ -1095,14 +1111,36 @@ fn returning_calls(index: &GraphIndex<'_>, nodes: &BTreeSet<String>) -> Vec<(Str
         .collect()
 }
 
+/// The writers of its table that `node` writes: itself, or each arm of a view copying tables.
+fn writer_names(index: &GraphIndex<'_>, node: &str) -> Vec<String> {
+    if let Some((name, _)) = index.writer_of(node) {
+        return vec![name.to_string()];
+    }
+    match index.node(node).map(|n| &n.kind) {
+        Ok(NodeKind::View { sources, .. }) => sources.iter().map(|a| a.name.clone()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// The rank of the first writer `node` writes.
+fn writer_rank(index: &GraphIndex<'_>, node: &str) -> u64 {
+    if let Some((_, rank)) = index.writer_of(node) {
+        return rank;
+    }
+    match index.node(node).map(|n| &n.kind) {
+        Ok(NodeKind::View { sources, .. }) => sources.iter().map(|a| a.rank).min().unwrap_or(0),
+        _ => 0,
+    }
+}
+
 /// Which stages a job has and how they connect.
 struct Wiring {
     /// Tables with a table stage.
     tables: BTreeSet<String>,
     /// Listed per-row column nodes per table.
     columns: BTreeMap<String, Vec<String>>,
-    /// Table → listed node producing its rows.
-    listed_producer: BTreeMap<String, String>,
+    /// Table → listed nodes producing its rows (one, or its writers in rank order).
+    listed_producer: BTreeMap<String, Vec<String>>,
     /// Table → listed nodes reading its rows through an edge.
     consumers: BTreeMap<String, Vec<String>>,
 }
@@ -1150,7 +1188,9 @@ impl Wiring {
             );
             if let Some(t) = index.table_of(id).filter(|_| !actor) {
                 w.tables.insert(t.to_string());
-                w.listed_producer.insert(t.to_string(), id.clone());
+                let ps = w.listed_producer.entry(t.to_string()).or_default();
+                ps.push(id.clone());
+                ps.sort_by_key(|p| writer_rank(index, p));
             }
             if let NodeKind::Call {
                 shape: Shape::Row | Shape::RowStream,
@@ -1183,8 +1223,9 @@ impl Wiring {
                 let live = plan.live_tables.contains(&input.table)
                     || computed_live.contains(&input.table)
                     || index
-                        .producer(&input.table)
-                        .is_some_and(|p| plan.listed.contains(&p.id));
+                        .producers(&input.table)
+                        .iter()
+                        .any(|p| plan.listed.contains(&p.id));
                 let through_edge = match (&node.kind, input.kind) {
                     (
                         NodeKind::Call {
@@ -1226,10 +1267,11 @@ impl Wiring {
             .collect();
         w.tables = needed;
         for t in &w.tables {
-            if let Ok(spec) = index.table(t)
-                && let TableSource::Node { node } = &spec.source
-                && !plan.listed.contains(node)
-                && w.listed_producer.contains_key(t)
+            if w.listed_producer.contains_key(t)
+                && index
+                    .producers(t)
+                    .iter()
+                    .any(|p| !plan.listed.contains(&p.id))
             {
                 return Err(Error::Planning(format!("{t} has an unlisted producer")));
             }
@@ -1252,7 +1294,7 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
     let index = GraphIndex::new(&plan.graph)?;
     let refreshed = |node: &NodeSpec| {
         let producer = match &node.kind {
-            NodeKind::Of { table, .. } => index.producer(table),
+            NodeKind::Of { table, .. } => index.producers(table).first().copied(),
             _ => Some(node),
         };
         producer
@@ -1305,8 +1347,9 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
                     inputs.iter().all(|t| {
                         !plan.live_tables.contains(t)
                             && index
-                                .producer(t)
-                                .is_none_or(|p| !plan.listed.contains(&p.id))
+                                .producers(t)
+                                .iter()
+                                .all(|p| !plan.listed.contains(&p.id))
                     }) && readers.iter().all(|r| {
                         index.node(r).is_ok_and(|n| {
                             matches!(n.kind, NodeKind::View { .. })

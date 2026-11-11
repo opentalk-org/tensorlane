@@ -3,6 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use fg_core::{Error, Result};
 use fg_protocol::{
     ArgValue, GraphSpec, NodeKind, NodeSpec, OpSpec, Shape, TableSource, TableSpec, Target,
+    WriterRows,
 };
 
 /// How a node reads one of its inputs.
@@ -77,6 +78,8 @@ pub struct GraphIndex<'a> {
     column_of: HashMap<&'a str, (&'a str, &'a str)>,
     /// node id → the table it produces.
     table_of: HashMap<&'a str, &'a str>,
+    /// node id → (name, rank) of the writer it is, for a table with writers.
+    writer_of: HashMap<&'a str, (&'a str, u64)>,
     /// node id → the outermost graph calls containing it.
     stages_of: HashMap<&'a str, Vec<&'a NodeSpec>>,
     /// outermost graph call id → its nodes, nested graphs' included.
@@ -105,6 +108,7 @@ impl<'a> GraphIndex<'a> {
         let mut tables = HashMap::new();
         let mut column_of = HashMap::new();
         let mut table_of = HashMap::new();
+        let mut writer_of = HashMap::new();
         for t in &spec.tables {
             if tables.insert(t.name.as_str(), t).is_some() {
                 return Err(Error::Definition(format!(
@@ -112,20 +116,45 @@ impl<'a> GraphIndex<'a> {
                     t.name
                 )));
             }
-            if let TableSource::Sources { .. } = &t.source {
-                return Err(Error::Definition(format!(
-                    "table {:?}: its sources are resolved before it is planned",
-                    t.name
-                )));
-            }
-            if let TableSource::Node { node } = &t.source {
-                if !nodes.contains_key(node.as_str()) {
+            let produced: Vec<&str> = match &t.source {
+                TableSource::Node { node } => vec![node.as_str()],
+                TableSource::Writers { writers } => {
+                    let mut out = Vec::new();
+                    for w in writers {
+                        let (WriterRows::Node { node }, Some(rank)) = (&w.rows, w.rank) else {
+                            return Err(Error::Definition(format!(
+                                "table {:?}: writer {:?} is resolved before the job is planned",
+                                t.name, w.name
+                            )));
+                        };
+                        let copies = spec.nodes.iter().any(|n| {
+                            n.id == *node
+                                && matches!(&n.kind, NodeKind::View { sources, .. } if !sources.is_empty())
+                        });
+                        if !copies {
+                            writer_of.insert(node.as_str(), (w.name.as_str(), rank));
+                        }
+                        if !out.contains(&node.as_str()) {
+                            out.push(node.as_str());
+                        }
+                    }
+                    out
+                }
+                TableSource::Editable | TableSource::Existing => Vec::new(),
+            };
+            for node in produced {
+                if !nodes.contains_key(node) {
                     return Err(Error::Definition(format!(
                         "table {:?} names unknown node {node}",
                         t.name
                     )));
                 }
-                table_of.insert(node.as_str(), t.name.as_str());
+                if let Some(other) = table_of.insert(node, t.name.as_str()) {
+                    return Err(Error::Definition(format!(
+                        "node {node} produces both {other:?} and {:?}",
+                        t.name
+                    )));
+                }
             }
             for c in &t.columns {
                 if !nodes.contains_key(c.node.as_str()) {
@@ -200,6 +229,7 @@ impl<'a> GraphIndex<'a> {
             ops,
             column_of,
             table_of,
+            writer_of,
             stages_of,
             members,
         })
@@ -248,11 +278,17 @@ impl<'a> GraphIndex<'a> {
         let mut out = DiskCached::default();
         for t in self.spec.tables.iter().filter(|t| t.disk_cache) {
             out.tables.insert(t.name.clone());
-            let mut producer = self.producer(&t.name);
-            while let Some(NodeKind::Of { table, .. }) = producer.map(|n| &n.kind) {
-                producer = self.producer(table);
+            let mut producers = self.producers(&t.name);
+            while let Some(i) = producers
+                .iter()
+                .position(|n| matches!(n.kind, NodeKind::Of { .. }))
+            {
+                let NodeKind::Of { table, .. } = &producers.remove(i).kind else {
+                    unreachable!()
+                };
+                producers.extend(self.producers(table));
             }
-            let ops = producer
+            let ops = producers
                 .into_iter()
                 .chain(
                     t.columns
@@ -272,12 +308,40 @@ impl<'a> GraphIndex<'a> {
         self.table_of.get(node).copied()
     }
 
-    /// The node producing a table's rows (`None` for editable tables).
-    pub fn producer(&self, table: &str) -> Option<&'a NodeSpec> {
-        match &self.tables.get(table)?.source {
-            TableSource::Node { node } => self.nodes.get(node.as_str()).copied(),
-            TableSource::Editable | TableSource::Existing | TableSource::Sources { .. } => None,
-        }
+    /// The nodes producing a table's rows: one, or one per writer this graph defines; none
+    /// for editable tables and tables read as committed.
+    pub fn producers(&self, table: &str) -> Vec<&'a NodeSpec> {
+        let Some(spec) = self.tables.get(table) else {
+            return Vec::new();
+        };
+        let ids: Vec<&str> = match &spec.source {
+            TableSource::Node { node } => vec![node],
+            TableSource::Writers { writers } => {
+                let mut ids = Vec::new();
+                for w in writers {
+                    if let WriterRows::Node { node } = &w.rows
+                        && !ids.contains(&node.as_str())
+                    {
+                        ids.push(node.as_str());
+                    }
+                }
+                ids
+            }
+            TableSource::Editable | TableSource::Existing => Vec::new(),
+        };
+        ids.iter()
+            .filter_map(|id| self.nodes.get(id).copied())
+            .collect()
+    }
+
+    /// Whether `table` has a producing node in this graph.
+    pub fn produced(&self, table: &str) -> bool {
+        !self.producers(table).is_empty()
+    }
+
+    /// `(name, rank)` of the writer `node` is, when it writes a table with writers.
+    pub fn writer_of(&self, node: &str) -> Option<(&'a str, u64)> {
+        self.writer_of.get(node).copied()
     }
 
     /// Whether `table`'s rows are produced, through any chain of nodes, from `ancestor`'s.
@@ -285,15 +349,16 @@ impl<'a> GraphIndex<'a> {
         let mut seen: BTreeSet<&str> = BTreeSet::new();
         let mut todo = vec![table.to_string()];
         while let Some(t) = todo.pop() {
-            let Some(p) = self.producer(&t) else { continue };
-            if !seen.insert(p.id.as_str()) {
-                continue;
-            }
-            for i in self.inputs(p) {
-                if i.table == ancestor {
-                    return true;
+            for p in self.producers(&t) {
+                if !seen.insert(p.id.as_str()) {
+                    continue;
                 }
-                todo.push(i.table);
+                for i in self.inputs(p) {
+                    if i.table == ancestor {
+                        return true;
+                    }
+                    todo.push(i.table);
+                }
             }
         }
         false
@@ -349,10 +414,17 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
-            NodeKind::View { inputs, .. } => {
+            NodeKind::View {
+                inputs, sources, ..
+            } => {
                 for t in inputs {
                     if !t.starts_with("fg.") {
                         push(t, InputKind::Sql, None);
+                    }
+                }
+                for a in sources {
+                    if let Some(c) = &a.column {
+                        push(&a.table, InputKind::Sql, Some(c));
                     }
                 }
             }
@@ -366,8 +438,8 @@ impl<'a> GraphIndex<'a> {
     /// graph call lists the nodes of its outermost call that it reads, transitively; nodes
     /// that have no committed version (unnamed columns, `store=False` ops) run inside the
     /// listed nodes that read them.
-    /// A table target is the whole dataset: its rows, every named column, and each source
-    /// the script defines, as a table target of its own.
+    /// A table target is the whole dataset: its rows (from every writer the script defines)
+    /// and every named column.
     fn list_table(
         &self,
         table: &str,
@@ -381,19 +453,9 @@ impl<'a> GraphIndex<'a> {
             .filter(|c| !c.name.starts_with('~'))
             .map(|c| c.node.as_str())
             .collect();
-        if let Some(n) = self.producer(table) {
-            listed.insert(n.id.clone());
-            if let NodeKind::View { sources, .. } = &n.kind {
-                for a in sources.iter().filter(|a| a.defined) {
-                    // A source with nothing to run (editable, or reopened by name) is read
-                    // as committed; a continuous job reads an editable one live.
-                    if self.producer(&a.table).is_some()
-                        || !self.table(&a.table)?.columns.is_empty()
-                    {
-                        self.list_table(&a.table, listed, live_tables)?;
-                    }
-                }
-            }
+        let producers = self.producers(table);
+        if !producers.is_empty() {
+            listed.extend(producers.iter().map(|n| n.id.clone()));
         } else if matches!(spec.source, TableSource::Editable) {
             live_tables.insert(table.to_string());
         } else if columns.is_empty() {
@@ -470,11 +532,12 @@ impl<'a> GraphIndex<'a> {
                 }
             }
             // Listing a `t.of(T)` table runs the call whose yields it projects.
-            if let NodeKind::Of { table, .. } = &node.kind
-                && let Some(p) = self.producer(table)
-                && listed.insert(p.id.clone())
-            {
-                frontier.push(p.id.clone());
+            if let NodeKind::Of { table, .. } = &node.kind {
+                for p in self.producers(table) {
+                    if listed.insert(p.id.clone()) {
+                        frontier.push(p.id.clone());
+                    }
+                }
             }
             // A function reading whole rows reads every named column, those without a
             // committed version included.
@@ -498,11 +561,11 @@ impl<'a> GraphIndex<'a> {
                         }
                     }
                 }
-                if let Some(p) = self.producer(&input.table)
-                    && (!self.stores(p) || self.projects_unstored(p))
-                    && listed.insert(p.id.clone())
-                {
-                    frontier.push(p.id.clone());
+                for p in self.producers(&input.table) {
+                    if (!self.stores(p) || self.projects_unstored(p)) && listed.insert(p.id.clone())
+                    {
+                        frontier.push(p.id.clone());
+                    }
                 }
             }
         }
@@ -546,7 +609,7 @@ impl<'a> GraphIndex<'a> {
     /// the call runs, so a reader of the projection runs it too.
     pub fn projects_unstored(&self, node: &NodeSpec) -> bool {
         matches!(&node.kind, NodeKind::Of { table, .. }
-            if self.producer(table).is_some_and(|p| !self.stores(p)))
+            if self.producers(table).iter().any(|p| !self.stores(p)))
     }
 
     /// Whether a node's output is stored (has a committed version).

@@ -52,8 +52,8 @@ print(job.status)
 - What is named is stored and cached; an unnamed op output is computed inside whoever
   reads it, in every job. Ops take no storage option. To keep a slow per-row result
   without adding a column to a table you must not change, name it as its own table:
-  `asr = p.table("asr", fg.op(transcribe)(rec.audio))` holds `_id`, the columns the op
-  reads and the result as `value`; `p.run(asr)` computes it.
+  `asr = p.table("asr", fg.op(transcribe)(rec.audio))` holds the rows of `rec` with the
+  result as `value`; each row's `_parent` is its `rec` row's `_id`. `p.run(asr)` computes it.
 - Prefer a view (`p.view`, SQL) to an op for filters, joins and aggregates.
 - An op that calls a service (a model server, an API) lets connection errors raise:
   Fieldgraph retries them (`retries=`, `timeout=`) and keeps them out of the cache.
@@ -61,6 +61,39 @@ print(job.status)
 - GPUs and environments are placement: `p.worker("gpu", ops=[transcribe], gpu=1,
   env="envs/asr")`. They never change a result or a cache key.
 - `fg.op(f, batch=fg.Batch(max_items=32))` gives a 1→1 op lists of inputs.
+
+Rows from several ops go into one table: each `p.table("spoken", X)` adds a writer. Here
+one request table feeds two models through filters nothing else reads, so only
+`requests`, `spoken` and the ops' caches are stored:
+
+```python
+import fieldgraph as fg
+
+
+def synth_fast(text: str) -> str:
+    """A quick clip of the text."""
+    return f"fast:{text}"
+
+
+def synth_slow(text: str) -> str:
+    """A careful clip of the text."""
+    return f"slow:{text}"
+
+
+p = fg.project("<name>", store="<store>")
+p.table("requests", [{"id": "r1", "text": "hi", "model": "fast"}, {"id": "r2", "text": "bye", "model": "slow"}],
+        doc="What to synthesize, and with which model.")
+for model, synth in (("fast", synth_fast), ("slow", synth_slow)):
+    asked = p.view(f"{model}_requests", f"SELECT _id, text FROM requests WHERE model = '{model}'", store=False)
+    spoken = p.table("spoken", fg.op(synth)(asked.text), doc="One clip per request.")
+job = p.run(spoken).wait()
+print(job.status, p.sql("SELECT _source, text, value FROM spoken ORDER BY _pos").to_pylist())
+```
+
+- A writer is named by the table it reads (`fast_requests`); its rows have that `_source`
+  and `_id` `"<writer>:<id>"`. The result is the column `value`.
+- Running the script again with a changed writer replaces that writer's rows only.
+  `p.drop("fast_requests")` removes the view and its rows from `spoken`.
 
 A table nothing reads any more is dropped by name:
 

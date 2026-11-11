@@ -245,6 +245,16 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
 
 
+def test_fg_tables_lists_an_uploaded_table_before_any_job(p):
+    p.table("plain", [{"id": "a", "x": 1}])
+    [t] = rows(p, "SELECT name, kind, defined_in_job, rows FROM fg.tables")
+    assert t == {"name": "plain", "kind": "editable", "defined_in_job": None, "rows": 1}
+    p.drop("plain")
+    assert rows(p, "SELECT name FROM fg.tables") == []
+    p.table("plain", [{"id": "b", "x": 2}])
+    assert [r["name"] for r in rows(p, "SELECT name FROM fg.tables")] == ["plain"]
+
+
 def test_a_table_a_redefined_view_no_longer_reads_can_be_dropped(p):
     old = p.table("old", [{"id": "a", "x": 1}])
     new = p.table("new", [{"id": "a", "x": 2}])
@@ -324,7 +334,7 @@ def test_row_local_views_stream(p):
         "the downstream op started before the source finished"
     )
     assert len(rows(p, "SELECT _id FROM evens")) == 2 * 256
-    assert rows(p, "SELECT y FROM evens WHERE _id = 'r0010'") == [{"y": 100}]
+    assert rows(p, "SELECT y FROM evens WHERE _id = 'produce:r0010'") == [{"y": 100}]
 
 
 def test_row_local_views_inherit_positions(p):
@@ -356,7 +366,7 @@ def test_parent_joins_between_live_inputs_stream(p):
     j = p.run(docs, parts, v, v.y).wait()
     assert j.status == "succeeded", j._error
     assert len(rows(p, "SELECT _id FROM joined")) == 3 * 256
-    assert rows(p, "SELECT word, x FROM joined WHERE _id = 'r0005:0'") == [{"word": "5", "x": 5}]
+    assert rows(p, "SELECT word, x FROM joined WHERE _id = 'docs:produce:r0005:0'") == [{"word": "5", "x": 5}]
     assert min(SEEN["downstream"]) < max(SEEN["source"])
 
 
@@ -370,7 +380,7 @@ def test_id_joins_with_an_upstream_live_input_stream(p):
     j = p.run(src, evens, v, v.y).wait()
     assert j.status == "succeeded", j._error
     assert len(rows(p, "SELECT _id FROM back")) == 3 * 128
-    assert rows(p, "SELECT y FROM back WHERE _id = 'r0010'") == [{"y": 100}]
+    assert rows(p, "SELECT y FROM back WHERE _id = 'produce:r0010'") == [{"y": 100}]
     assert min(SEEN["downstream"]) < max(SEEN["source"])
 
 
@@ -679,7 +689,7 @@ def test_a_left_join_on_parent_keeps_parents_without_children(p):
     assert j.status == "succeeded", j._error
     got = rows(p, "SELECT _id, x, word FROM joined ORDER BY x")
     assert got == [
-        {"_id": f"r{i:04d}", "x": i, "word": str(i) if i % 2 == 0 else None} for i in range(3 * 256)
+        {"_id": f"produce:r{i:04d}", "x": i, "word": str(i) if i % 2 == 0 else None} for i in range(3 * 256)
     ]
 
 
@@ -837,7 +847,7 @@ def test_lookup_against_an_external_snapshot_streams(p, tmp_path, monkeypatch):
     j = p.run(src, v, v.y).wait()
     assert j.status == "succeeded", j._error
     assert min(SEEN["downstream"]) < max(SEEN["source"])
-    assert rows(p, "SELECT v FROM with_ext WHERE _id = 'r0001'") == [{"v": 1}]
+    assert rows(p, "SELECT v FROM with_ext WHERE _id = 'produce:r0001'") == [{"v": 1}]
 
 
 def test_unversioned_external_reads_need_store_false(p, tmp_path):
@@ -890,7 +900,7 @@ def test_rows_added_after_a_date(p):
         params={"since": str(since["finished"])},
         store=False,
     )
-    assert rows(p, "SELECT _id FROM recent") == [{"_id": "new:0"}]
+    assert rows(p, "SELECT _id FROM recent") == [{"_id": "docs:new:0"}]
 
 
 def post_alert(op: str, n: int) -> str:
@@ -1229,8 +1239,7 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     clips["text"] = fg.op(describe_text)(clips.audio)
     j = p.run(clips.text).wait()
     assert j.status == "succeeded", j._error
-    samples = p.table("samples")
-    samples.sources["clips"] = clips
+    samples = p.table("samples", clips)
     samples["text"] = fg.op(describe_text)(samples.audio)
     assert p.run(samples).wait().status == "succeeded"
     fill = {
@@ -1265,7 +1274,7 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     [tables] = out["SKILL.md"]
     assert [(t["name"], t["kind"], t["doc"], t["rows"]) for t in tables] == [
         ("clips", "editable", "Audio clips.", 1),
-        ("samples", "view", None, 1),
+        ("samples", "op", None, 1),
     ]
     assert [(c["name"], c["op"]) for c in tables[0]["columns"]] == [
         ("id", None),
@@ -1284,7 +1293,7 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     ran = progress(new_data)["describe_text"]
     assert (ran["done"], ran["cached"]) == (1, 1), "rows computed before are cache hits"
     ran = progress(added)["describe_text"]
-    assert (ran["done"], ran["cached"]) == (0, 3), "the new source's file was computed before"
+    assert (ran["done"], ran["cached"]) == (0, 2), "the new writer's file was computed before"
     _, compared = out["references/edit-op.md"]
     assert {r["_id"]: (r["text"], r["before"]) for r in compared} == {"a": ("1 words", "5 chars")}
     assert rows(q, "SELECT _id, text FROM clips ORDER BY _pos") == [
@@ -1293,8 +1302,7 @@ def test_the_agent_skill_runs_as_written(p, tmp_path):
     ]
     assert rows(q, "SELECT _id, _source FROM samples ORDER BY _pos") == [
         {"_id": "clips:a", "_source": "clips"},
-        {"_id": "clips:main", "_source": "clips"},
-        {"_id": "more:main", "_source": "more"},
+        {"_id": "more_clips:main", "_source": "more_clips"},
     ]
     names = {t["name"] for t in rows(q, "SELECT name FROM fg.tables")}
     assert {"docs", "words", "fixes", "final_text", "metrics", "checkpoints"} <= names

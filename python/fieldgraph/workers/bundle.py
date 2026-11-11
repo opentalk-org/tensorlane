@@ -35,6 +35,8 @@ SKIP_DIRS = {
     "build",
 }
 KEEP_NAMES = {"pyproject.toml", "uv.lock"}
+# A project tree holding more entries is not a project (a home or temp directory).
+MAX_ENTRIES = 100_000
 KEEP_SUFFIXES = {".py", ".pyi"}
 # The Python that pickles a job's call sites; only the same major.minor runs the bytecode
 # of functions they carry by value.
@@ -58,8 +60,16 @@ def project_root() -> pathlib.Path:
 def sources(root: pathlib.Path) -> list[pathlib.Path]:
     """The project's Python source and lockfiles, in bundle order."""
     files = []
+    seen = 0
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.endswith(".egg-info"))
+        seen += len(dirnames) + len(filenames)
+        if seen > MAX_ENTRIES:
+            raise ValueError(
+                f"the code bundle of {root} would scan more than {MAX_ENTRIES} files: no pyproject.toml "
+                "is above the script, so its whole directory is the project; run it from the project's "
+                "directory or put a pyproject.toml at the project's root"
+            )
         for f in sorted(filenames):
             p = pathlib.Path(dirpath) / f
             if f in KEEP_NAMES or p.suffix in KEEP_SUFFIXES:
@@ -179,7 +189,7 @@ class _Ref:
 
         self._fg_rows = isinstance(ref, Table | Column)
         self._fg_column = isinstance(ref, Column)
-        producer = _attr(ref, "_node")
+        producer = producer_of(ref)
         self._fg_yields = (
             getattr(getattr(producer, "op", None), "_is_generator", False) and not self._fg_column
         )
@@ -193,10 +203,18 @@ def yield_type(ref: Any) -> Any:
     rows as `T`."""
     from fieldgraph.graph.ops import _yielded_type
 
-    op = getattr(_attr(ref, "_node"), "op", None)
+    op = getattr(producer_of(ref), "op", None)
     if not getattr(op, "_is_generator", False):
         return None
     return _yielded_type(op._hints.get("return"))
+
+
+def producer_of(ref: Any) -> Any:
+    """The node yielding a table's rows: its own, or the call of its one writer."""
+    writers = _attr(ref, "_writers")
+    if writers is not None:
+        return next(iter(writers.values())).call() if len(writers) == 1 else None
+    return _attr(ref, "_node")
 
 
 def _attr(ref: Any, name: str) -> Any:

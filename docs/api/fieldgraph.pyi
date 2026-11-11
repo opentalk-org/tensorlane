@@ -20,7 +20,7 @@ Stability rule: names and meanings below never change. Evolution is additive onl
 keyword-only options, new methods, new columns in system tables. Every option is
 keyword-only, and unknown keywords are errors, so additions never break existing code.
 """
-from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence, TypeVar
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence, TypeVar
 
 import pyarrow
 import pandas
@@ -107,11 +107,18 @@ class Project:
               index: Sequence[str] = (), doc: str | None = None,
               disk_cache: bool | None = None) -> "Table":
         """Name a table. source = literal rows (an editable table; _id from their `id`),
-        an op's output Table, a per-row op's unnamed Column (a stored view of the rows it
-        reads: _id, the columns the op reads, and its result as column `value`; run with the
-        table; the table it reads gets no column), or None (an empty editable table filled by
-        append; a table or view the project already has under that name, as it is defined).
-        A table declared with None can later be given a source under the same name; nodes
+        None (an empty editable table filled by append; a table or view the project already
+        has under that name, as it is defined), or a writer of its rows: an op's output
+        Table, a table or view, or a Column (the rows of its table with it as `value`).
+        Each call with a writer adds it; the table holds the rows of every writer. A writer
+        is named by the table it reads (an op's first table or column argument; an op
+        reading no table: the op's name); one of the same name replaces it, and writers
+        other scripts added stay. A writer's rows have _id "<writer>:<id>" and
+        _source = writer; a copied row's _parent is the _id it copies; columns match by name, a missing one is NULL, and types that do
+        not unify fail, naming both writers. Rows are in the order writers were first
+        added, each writer's rows in its own order. p.run(t) runs every writer the script
+        defines and every column (docs/design.md 3.3).
+        A table declared with None can later be given a writer under the same name; nodes
         that read it before then form a feedback loop (docs/design.md 3.10).
         An op's outputs are stored, cached and versioned exactly when one is named (a table,
         a column of a stored table, a t.of(T)), or the op has resume=, is a DDP group or an
@@ -121,7 +128,7 @@ class Project:
         stored). Placement only: moving a table keeps its results and cache (docs/design.md 8).
         disk_cache: True: machines keep its data files and the blobs it names on local disk
         for later reads; other downloads pass through (docs/design.md 7). Placement only.
-        A definition (rows, a Table, a Column) sets it, False when None; p.table(name)
+        A definition (rows, a writer) sets it, False when None; p.table(name)
         keeps the setting given before unless one is given.
         index: columns that get a BTREE for exact lookups (`WHERE col = x`); every other
         number, string, boolean or timestamp column has a zone map. Speed only: changing it
@@ -203,7 +210,9 @@ class Project:
         """Remove a table or view from the definitions: it leaves fg.tables, its recipes and
         the ops writing it stop being current, and an empty version becomes its latest, so the
         name starts clean. Earlier versions stay readable (FOR VERSION AS OF) until retention
-        and `fg gc`. Fails while a current table or view, or a running job, reads it.
+        and `fg gc`. A table a writer reads leaves with that writer's rows, from every table
+        it writes into. Fails while a current table or view reads it other than as a writer,
+        or while a running job reads or writes it.
         name a job id: its history goes (fg.jobs, fg.calls, fg.logs, fg.errors, fg.edges,
         its graph and code), and its versions are VersionGone, pinned or not; fails while it
         is queued or running, or while a current definition or a table's latest version
@@ -252,19 +261,6 @@ class Table:
         """Remove a column's recipe; cached values stay until GC."""
     def of(self, type_: type) -> "Table":
         """Yields of exactly this type; its fields (dict: keys) become columns."""
-
-    @property
-    def sources(self) -> MutableMapping[str, "Table"]:
-        """Tables whose rows are rows of this one (p.table(name) with no rows, or a table
-        that has sources). t.sources[name] = a table, view or op output Table: its rows
-        join t with _id "<name>:<its _id>" and _source = name; columns match by name, a
-        missing one is NULL, and types that do not unify fail, naming both sources. Each
-        source is its own definition: assigning a name again replaces only that source,
-        scripts adding different sources never conflict, and p.run(t) runs every source
-        and every column (columns apply to the rows of every source). Rows are in the order
-        sources were first added, each source's rows in its own order; a new source never
-        moves existing rows. del t.sources[name] removes the source and its rows (an error
-        for an unknown name, or while a running job writes that source)."""
 
     # Editable tables only (p.table with literal rows or None):
     def append(self, rows: Iterable[Mapping | Any]) -> None: ...
@@ -374,9 +370,10 @@ class PermissionDenied(Exception):
 # fg.recipes   table_name, column, op_key, job, defined, current (the column's latest recipe,
 #              not removed by del)
 # fg.tables    name, kind ("editable" | "op" | "view"), doc, op (whose yields are its rows),
-#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job, defined,
-#              project, org, shared (organizations it is shared with; "public": every one):
-#              each named table and view of the current definitions
+#              columns (list of {name, type, op, doc}), rows, bytes, defined_in_job (NULL for
+#              an editable table no job named yet), defined, project, org, shared
+#              (organizations it is shared with; "public": every one): each named table and
+#              view of the current definitions
 # fg.edges     job, upstream (the table, view or value read; NULL for a box nothing flows into),
 #              downstream (the box written: a table name, or as `fg diagram` titles an unnamed
 #              one), op (the op or view moving rows along it; NULL for .of(T)), label (the

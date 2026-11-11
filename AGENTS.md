@@ -7,8 +7,9 @@ API in `docs/api/fieldgraph.pyi`.
 Status: partly implemented. Test mode (`fg.project(store=<dir>)`, everything in one process)
 runs editable tables, per-row (1→1) and 1→N ops, sources, views (row-local ones stream,
 set-based ones wait, or in a continuous job run again each time the editable tables they
-read settle; stored views are kept up to date from version diffs), tables with sources
-(`t.sources`: each source its own definition, kept up to date from its own diffs), external
+read settle; stored views are kept up to date from version diffs), tables with several writers
+(`p.table(name, X)` per writer, named by the table it reads; op writers commit straight into
+the table, table writers are copied from their own diffs), external
 Iceberg/Delta/Parquet snapshots, the per-cell cache, versions and time travel, zone maps and
 `index=` BTREEs, system tables, dynamic batching in the node runtime, async ops, classes
 with `init` Values, `@fg.graph`

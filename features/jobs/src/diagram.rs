@@ -14,7 +14,7 @@ use fg_sql::{Params, Snapshot, SqlEngine};
 use futures::TryStreamExt;
 
 /// System columns the boxes leave out (`_id` is shown after the user columns).
-const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor"];
+const HIDDEN: &[&str] = &["_pos", "_parent", "_job", "_call", "_cursor", "_source"];
 
 fn set_based(sql: &str, live: &BTreeSet<String>, upstream: &dyn Fn(&str, &str) -> bool) -> bool {
     fg_sql::classify(sql, live, upstream).is_ok_and(|s| s.is_set_based())

@@ -78,9 +78,8 @@ class Builder:
         return t.name
 
     def add_table(self, t: Table) -> str:
-        filled = getattr(t, "_filled_by", None)
-        if filled is not None:
-            return self.add_table(filled)
+        if t._writes_into is not None:
+            return self.add_table(t._writes_into)
         name = self.table_name(t)
         if name in self.tables:
             return name
@@ -92,20 +91,26 @@ class Builder:
                 "named": True,
                 "disk_cache": t._disk_cache,
             }
-        elif t._sources is not None and not t._editable:
-            sources: list[dict[str, str]] = []
+        elif t._writers is not None:
+            writers: list[dict[str, Any]] = []
             self.tables[name] = {
                 "name": name,
-                "source": "sources",
-                "sources": sources,
+                "source": "writers",
+                "writers": writers,
                 "columns": [],
                 "named": True,
                 "index": t._index,
                 "doc": t._doc,
                 "disk_cache": t._disk_cache,
             }
-            for n, src in t._sources._defined.items():
-                sources.append({"name": n, "table": self.add_table(src)})
+            self.table_objs[name] = t
+            for n, w in t._writers.items():
+                if w.node is not None:
+                    writers.append({"name": n, "rows": "node", "node": self.add_node(w.node)})
+                    continue
+                table = self.add_table(w.table)
+                column = None if w.column is None else self.column_name(w.column)
+                writers.append({"name": n, "rows": "table", "table": table, "column": column})
         elif t._node is None:
             self.tables[name] = {
                 "name": name,
@@ -223,7 +228,9 @@ class Builder:
             }
             # Named `t.of(T)` tables of this call's yields: running the call fills them.
             for t in list(self.project._all_tables()):
-                if isinstance(t._node, OfNode) and t._node.base._node is node:
+                if (isinstance(t._node, OfNode) and t._node.base._node is node) or any(
+                    isinstance(w.node, OfNode) and w.call() is node for w in (t._writers or {}).values()
+                ):
                     self.add_table(t)
         elif isinstance(node, ViewNode):
             for t in node.inputs:
@@ -257,8 +264,9 @@ class Builder:
                 inner.append(self.add_node(n))
                 self.add_outputs(n)
             for t in node.tables:
-                if t._sources is not None and not t._editable:
-                    # The node the coordinator makes of its sources (features/jobs/src/sources.rs).
+                if t._writers is not None and any(w.node is None for w in t._writers.values()):
+                    # The node the coordinator makes of its writers that copy tables
+                    # (features/jobs/src/writers.rs).
                     inner.append(f"{self.add_table(t)}:sources")
             self.nodes[node.id] = {
                 "id": node.id,
@@ -275,7 +283,7 @@ class Builder:
     def add_outputs(self, n: Node) -> None:
         """Make sure a graph's inner node has its table (or column) in the spec."""
         for t in list(self.project._all_tables()):
-            if t._node is n:
+            if t._node is n or any(w.node is n for w in (t._writers or {}).values()):
                 self.add_table(t)
             for node in t._columns.values():
                 if node is n:
@@ -288,7 +296,11 @@ class Builder:
         # copies a table's columns once. A listed table gets every current recipe of its
         # columns.
         self.project._stored_columns(
-            [getattr(r, "_filled_by", None) or r for r in refs if isinstance(r, Table) and r.name is not None]
+            [
+                r._writes_into or r
+                for r in refs
+                if isinstance(r, Table) and (r._writes_into or r).name is not None
+            ]
         )
         return [self.target(ref) for ref in [self.stored(ref) for ref in refs]]
 
@@ -326,8 +338,12 @@ class Builder:
         one, or a named `t.of(T)` of the op's yields."""
         named: set[str] = set()
         for t in [*self.project._tables.values(), *self.table_objs.values()]:
-            if t.name is None or (t.name.startswith("_") and t._source_of is None):
+            if t.name is None or t.name.startswith("_"):
                 continue
+            for w in (t._writers or {}).values():
+                node = w.call() or (w.column._node if w.column is not None else None)
+                if isinstance(node, CallNode):
+                    named.add(node.op.name)
             node = t._node.base._node if isinstance(t._node, OfNode) else t._node
             if isinstance(node, CallNode):
                 named.add(node.op.name)
@@ -356,6 +372,10 @@ class Builder:
             loc = self.location(t)
             node = t._node.base._node if isinstance(t._node, OfNode) else t._node
             ops = [node.op] if isinstance(node, CallNode) else []
+            for w in (t._writers or {}).values():
+                call = w.call() or (w.column._node if w.column is not None else None)
+                if isinstance(call, CallNode):
+                    ops.append(call.op)
             ops += [
                 self.node_objs[c["node"]].op
                 for c in entry["columns"]

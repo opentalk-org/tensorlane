@@ -12,7 +12,7 @@ use std::time::Duration;
 use datafusion::execution::SendableRecordBatchStream;
 use fg_catalog::{Catalog, WorkerRow, now_micros};
 use fg_core::{Error, Key, PartitionRange, Result};
-use fg_protocol::{ControlPlane, GraphSpec, JobPlan, NodeKind, Progress, RunRequest};
+use fg_protocol::{ControlPlane, GraphSpec, JobPlan, Progress, RunRequest};
 use fg_sql::{Params, SqlEngine};
 use fg_store::{Credentials, Store};
 use fg_system::{ErrorEvent, SystemWriter};
@@ -1019,7 +1019,7 @@ impl ProjectHost {
     /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
     /// reports its end with `finish`.
     pub async fn plan(&self, mut req: RunRequest) -> Result<JobPlan> {
-        crate::sources::resolve(&self.catalog, &mut req.graph).await?;
+        crate::writers::resolve(&self.catalog, &mut req.graph).await?;
         // The job's code bundle and every literal's files are in the store before any node
         // reads them: they are written while the job is planned.
         let (settled, planned) = futures::join!(self.store.blobs().settle(), async {
@@ -1249,7 +1249,7 @@ impl ProjectHost {
     pub async fn draw(&self, graph: &str, rows: usize) -> Result<String> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        crate::sources::resolve(&self.catalog, &mut spec).await?;
+        crate::writers::resolve(&self.catalog, &mut spec).await?;
         crate::draw(&self.sql, &spec, rows).await
     }
 
@@ -1257,7 +1257,7 @@ impl ProjectHost {
     pub async fn draw_json(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        crate::sources::resolve(&self.catalog, &mut spec).await?;
+        crate::writers::resolve(&self.catalog, &mut spec).await?;
         crate::draw_json(&self.sql, &spec, rows).await
     }
 
@@ -1385,72 +1385,6 @@ impl ProjectHost {
             .await
     }
 
-    /// The current sources of `table` (`t.sources`): `(name, table holding its rows)`, in
-    /// rank order.
-    pub async fn sources(&self, table: &str) -> Result<Vec<(String, String)>> {
-        Ok(self
-            .catalog
-            .sources(table)
-            .await?
-            .into_iter()
-            .map(|s| (s.name, s.input))
-            .collect())
-    }
-
-    /// `del t.sources[name]`: the source's rows and their cells leave `table` now. Refused
-    /// for a name that is not a current source, and while a queued or running job has it.
-    pub async fn delete_source(&self, table: &str, name: &str) -> Result<()> {
-        if !self
-            .catalog
-            .sources(table)
-            .await?
-            .iter()
-            .any(|s| s.name == name)
-        {
-            return Err(Error::NotFound(format!(
-                "del {table}.sources[{name:?}]: {table} has no source {name:?}"
-            )));
-        }
-        let running: BTreeSet<String> = self
-            .catalog
-            .jobs()
-            .await?
-            .into_iter()
-            .filter(|j| matches!(j.status.as_str(), "queued" | "running"))
-            .map(|j| j.id)
-            .collect();
-        for (job, graph, _) in self.catalog.job_graphs().await? {
-            if !running.contains(&job) {
-                continue;
-            }
-            let Ok(g) = serde_json::from_str::<GraphSpec>(&graph) else {
-                continue;
-            };
-            let uses = g.nodes.iter().any(|n| {
-                matches!(&n.kind, NodeKind::View { sources, .. }
-                    if n.id == format!("{table}:sources") && sources.iter().any(|a| a.name == name))
-            });
-            if uses {
-                return Err(Error::Definition(format!(
-                    "del {table}.sources[{name:?}]: job {job} uses it; cancel it or wait for it first"
-                )));
-            }
-        }
-        let filter = format!(
-            "{} = '{}'",
-            fg_core::SOURCE_COLUMN,
-            name.replace('\'', "''")
-        );
-        if self.tables.latest(table).await?.is_some()
-            && let Some(v) = self.tables.delete(table, &filter).await?
-        {
-            self.catalog.record_commit(table, v, None, 0, None).await?;
-            self.tables.appended(table);
-        }
-        self.catalog.delete_source(table, name).await?;
-        Ok(())
-    }
-
     /// The definitions job `job_id` was submitted with (JSON `GraphSpec`).
     pub async fn job_graph(&self, job_id: &str) -> Result<String> {
         self.own_job(job_id).await?;
@@ -1496,7 +1430,13 @@ impl ProjectHost {
         let readers: Vec<&str> = defs
             .tables
             .iter()
-            .filter(|(_, d)| d.reads.contains(name))
+            .filter(|(n, d)| *n != name && d.reads_besides_writer(name))
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let written: Vec<&str> = defs
+            .tables
+            .iter()
+            .filter(|(_, d)| d.writers().any(|w| w == name))
             .map(|(n, _)| n.as_str())
             .collect();
         if !readers.is_empty() {
@@ -1515,13 +1455,31 @@ impl ProjectHost {
             .collect();
         for (job, graph, _) in self.catalog.job_graphs().await? {
             let uses = running.contains(&job)
-                && serde_json::from_str::<GraphSpec>(&graph)
-                    .is_ok_and(|g| g.tables.iter().any(|t| t.name == name));
+                && serde_json::from_str::<GraphSpec>(&graph).is_ok_and(|g| {
+                    g.tables
+                        .iter()
+                        .any(|t| t.name == name || written.contains(&t.name.as_str()))
+                });
             if uses {
                 return Err(Error::Definition(format!(
                     "p.drop({name:?}): job {job} uses it; cancel it or wait for it first"
                 )));
             }
+        }
+        // Its writer's rows leave each table it writes into.
+        let filter = format!(
+            "{} = '{}'",
+            fg_core::SOURCE_COLUMN,
+            name.replace('\'', "''")
+        );
+        for t in written {
+            if self.tables.latest(t).await?.is_some()
+                && let Some(v) = self.tables.delete(t, &filter).await?
+            {
+                self.catalog.record_commit(t, v, None, 0, None).await?;
+                self.tables.appended(t);
+            }
+            self.catalog.delete_source(t, name).await?;
         }
         if let Some(v) = self.tables.delete(name, "true").await? {
             self.catalog.record_commit(name, v, None, 0, None).await?;

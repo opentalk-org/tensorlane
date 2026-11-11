@@ -15,7 +15,7 @@ use futures::StreamExt;
 use std::time::Instant;
 
 use super::Waited;
-use super::yields::{INDEX, Owner, rows_from_entries};
+use super::yields::{INDEX, Owner, Scope, rows_from_entries};
 use super::{fg_catalog_now, report_errors, report_logs};
 use crate::commit::Write;
 use crate::edge::{Msg, Sender};
@@ -29,6 +29,7 @@ pub struct SourceStage {
     key_base: Key,
     call_key: Key,
     table: String,
+    scope: Option<Scope>,
     /// `fg.calls.args`, set when the stage starts.
     call_args: Arc<fg_system::CallArgs>,
 }
@@ -57,6 +58,7 @@ impl SourceStage {
             key_base: *key_base,
             call_key,
             table: table.to_string(),
+            scope: Scope::of(index, &node.id),
             call_args: Arc::default(),
         })
     }
@@ -122,7 +124,10 @@ impl SourceStage {
             .scan_stream(
                 &ds,
                 None,
-                Some(&format!("_call = {}", quote(call))),
+                Some(&Scope::filter(
+                    self.scope.as_ref(),
+                    &format!("_call = {}", quote(call)),
+                )),
                 ctx.config.batch_rows,
             )
             .await?;
@@ -228,8 +233,14 @@ impl SourceStage {
                         is_parent: false,
                     })
                     .collect();
-                let batch =
-                    rows_from_entries(&rows, &owners, &self.table, &ctx.job_id, Some(&call_id))?;
+                let batch = rows_from_entries(
+                    &rows,
+                    &owners,
+                    &self.table,
+                    &ctx.job_id,
+                    Some(&call_id),
+                    self.scope.as_ref(),
+                )?;
                 let batch = drop_key(batch)?;
                 let n = batch.num_rows() as u64;
                 produced += n;
@@ -271,9 +282,9 @@ impl SourceStage {
         let sink = ctx.sink(&self.table);
         sink.flush().await?;
         if !stopped_early {
-            sink.write(Write::Delete(format!(
-                "_call IS NULL OR _call <> {}",
-                quote(&call_id)
+            sink.write(Write::Delete(Scope::filter(
+                self.scope.as_ref(),
+                &format!("_call IS NULL OR _call <> {}", quote(&call_id)),
             )))
             .await?;
             sink.flush().await?;

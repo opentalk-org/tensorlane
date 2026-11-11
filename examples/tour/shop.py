@@ -303,7 +303,7 @@ def run(p: fg.Project, check) -> SimpleNamespace:
     [after] = p.sql("SELECT sentiment FROM facts WHERE _id = 'r01'").to_pylist()
     check("FOR VERSION AS OF a job", before["sentiment"] < 0 < after["sentiment"], (before, after))
     g.jobs = [j1, j2, j3]
-    sources(p, check)
+    writers(p, check)
     return g
 
 
@@ -311,13 +311,12 @@ def title_length(title: str) -> int:
     return len(title)
 
 
-def sources(p: fg.Project, check) -> None:
-    """One table of two shops' items: each source its own definition (design 3.3)."""
-    catalog = p.table("catalog")
-    catalog.sources["shop"] = p.table(
-        "shop_items", [{"id": "p1", "title": "mug"}, {"id": "p2", "title": "bowl"}]
-    )
-    catalog.sources["partner"] = p.table("partner_items", [{"id": "p1", "title": "teapot"}])
+def writers(p: fg.Project, check) -> None:
+    """One table of two shops' items: each table a writer of it (design 3.3)."""
+    shop = p.table("shop", [{"id": "p1", "title": "mug"}, {"id": "p2", "title": "bowl"}])
+    partner = p.table("partner", [{"id": "p1", "title": "teapot"}])
+    p.table("catalog", shop)
+    catalog = p.table("catalog", partner)
     catalog["length"] = fg.op(title_length)(catalog.title)
     job = p.run(catalog).wait()
     got = p.sql("SELECT _id, _source, length FROM catalog ORDER BY _pos").to_pylist()
@@ -326,7 +325,7 @@ def sources(p: fg.Project, check) -> None:
         {"_id": "shop:p2", "_source": "shop", "length": 4},
         {"_id": "partner:p1", "_source": "partner", "length": 6},
     ]
-    check("sources: one table of several, ids namespaced, a column over all", got == want, (job._error, got))
-    del catalog.sources["partner"]
+    check("writers: one table of several, ids namespaced, a column over all", got == want, (job._error, got))
+    p.drop("partner")
     left = p.sql("SELECT _source, count(*) AS n FROM catalog GROUP BY _source").to_pylist()
-    check("del a source removes its rows", left == [{"_source": "shop", "n": 2}], left)
+    check("dropping a writer's table removes its rows", left == [{"_source": "shop", "n": 2}], left)

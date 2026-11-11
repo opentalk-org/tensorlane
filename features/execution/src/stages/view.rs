@@ -14,10 +14,10 @@
 //! Positions (§3.3): a row-local view inherits its driving input's `_pos`; `UNION ALL` and
 //! unordered set-based views number rows in commit order; `ORDER BY` numbers them in order.
 //!
-//! A table with sources (`t.sources`) is a view with one arm per source. Each source keeps
-//! only its own rows (`_source`, ids `name:<_id>`, positions `[rank] ++ _pos`), maintained
-//! from its own input's version diff and recorded as its own call (`<table>:<source>`), so a
-//! job never writes the rows of a source it does not have.
+//! The writers of a table that copy tables or columns are one view with one arm per writer.
+//! Each writer keeps only its own rows (`_source`, ids `name:<_id>`, positions
+//! `[rank] ++ _pos`), maintained from its own input's version diff and recorded as its own
+//! call (`<table>:<writer>`), so a job never writes the rows of a writer it does not have.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -127,8 +127,9 @@ fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTr
             plan.live_tables.contains(*t)
                 || (plan.follow && fg_system::APPENDED_TABLES.contains(&t.as_str()))
                 || index
-                    .producer(t)
-                    .is_some_and(|p| plan.listed.contains(&p.id))
+                    .producers(t)
+                    .iter()
+                    .any(|p| plan.listed.contains(&p.id))
         })
         .cloned()
         .collect()
@@ -177,6 +178,14 @@ pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resul
         index.derives_from(a, b)
     })?;
     let mut out: Vec<String> = Vec::new();
+    // A writer that is a column reads the cells its table stage computes in this job.
+    if let NodeKind::View { sources, .. } = &node.kind {
+        for a in sources.iter().filter(|a| a.column.is_some()) {
+            if !out.contains(&a.table) {
+                out.push(a.table.clone());
+            }
+        }
+    }
     if let ViewShape::RowLocal { arms, .. } = &shape {
         for s in arms.iter().filter_map(|a| a.stream.clone()) {
             if !out.contains(&s) {
@@ -312,7 +321,7 @@ impl ViewStage {
         for s in &self.sources {
             let schema = match ctx.tables.latest(&s.table).await? {
                 Some(ds) => arrow::datatypes::Schema::from(ds.schema()),
-                None => match index.producer(&s.table).map(|n| &n.kind) {
+                None => match index.producers(&s.table).first().copied().map(|n| &n.kind) {
                     Some(NodeKind::Call { op, .. }) => match &index.op(op)?.yield_schema {
                         Some(hex) => fg_tables::declared_schema(op, hex)?,
                         None => continue,
@@ -328,7 +337,7 @@ impl ViewStage {
             for (other, o) in &seen {
                 if let Some((c, a, b)) = type_conflict(o, &schema) {
                     return Err(Error::Definition(format!(
-                        "{}: column {c} is {a} in source {other:?} and {b} in source {:?}",
+                        "{}: column {c} is {a} in writer {other:?} and {b} in writer {:?}",
                         self.name, s.name
                     )));
                 }
@@ -529,7 +538,8 @@ impl ViewStage {
                     ids,
                     positions: pos,
                     job: Some(ctx.job_id.clone()),
-                    parents: None,
+                    // A writer's copied row comes from its input's row.
+                    parents: (!self.sources.is_empty()).then(|| strings(&b, "_parent")),
                     call: None,
                 },
                 &user,
@@ -689,7 +699,13 @@ impl ViewStage {
             && ctx.tables.latest(&self.name).await?.is_some()
         {
             if emit == Emit::All {
-                let n = self.emit_committed(ctx, out, Some(&HashSet::new())).await?;
+                let n = match self.sources.is_empty() {
+                    true => self.emit_committed(ctx, out, Some(&HashSet::new())).await?,
+                    false => {
+                        let of = self.sources.iter().map(|s| s.name.as_str()).collect();
+                        self.emit_sources(ctx, out, &of, &Fresh::default()).await?
+                    }
+                };
                 self.progress(ctx, n, 0, n);
             }
             return Ok(());
@@ -1181,7 +1197,12 @@ impl ViewStage {
         if let Some(ids) = ids {
             snap.only.insert(s.table.clone(), ids);
         }
-        let sql = sources_sql([(s.name.as_str(), s.table.as_str(), s.rank)]);
+        let sql = sources_sql([(
+            s.name.as_str(),
+            s.table.as_str(),
+            s.column.as_deref(),
+            s.rank,
+        )]);
         let mut rows = ctx.sql.query(&sql, &Params::None, &snap).await?;
         let mut written = 0u64;
         while let Some(b) = rows.try_next().await.map_err(Error::sql)? {
@@ -1197,8 +1218,8 @@ impl ViewStage {
         Ok((written, Some((s, now))))
     }
 
-    /// Rows of source `s` whose column types do not unify with what the table holds fail,
-    /// naming the source that holds the other type (design §3.3).
+    /// Rows of writer `s` whose column types do not unify with what the table holds fail,
+    /// naming the writer that holds the other type (design §3.3).
     async fn check_types(&self, ctx: &Ctx, rows: &RecordBatch, s: &SourceArm) -> Result<()> {
         let Some(ds) = ctx.tables.latest(&self.name).await? else {
             return Ok(());
@@ -1213,12 +1234,12 @@ impl ViewStage {
                 && let Ok(f) = arrow::datatypes::Schema::from(t.schema()).field_with_name(&c)
                 && unify(f.data_type(), &new).is_none()
             {
-                other = format!("source {:?}", o.name);
+                other = format!("writer {:?}", o.name);
                 break;
             }
         }
         Err(Error::Definition(format!(
-            "{}: column {c} is {new} in source {:?} and {old} in {other}",
+            "{}: column {c} is {new} in writer {:?} and {old} in {other}",
             self.name, s.name
         )))
     }
@@ -1395,6 +1416,7 @@ impl ViewStage {
             .boxed()
         });
         let mut merged = futures::stream::select_all(streams);
+        let mut seen: HashMap<String, HashSet<String>> = HashMap::new();
         while let Some(item) = merged.next().await {
             let (input, msg) = item?;
             ctx.check_cancelled()?;
@@ -1421,13 +1443,21 @@ impl ViewStage {
                 rows_in += msg.batch.num_rows() as u64;
                 let mut snap = base.clone();
                 snap.memory.insert(input.clone(), vec![msg.batch.clone()]);
-                let sql = sources_sql([(s.name.as_str(), s.table.as_str(), s.rank)]);
+                let sql = sources_sql([(
+                    s.name.as_str(),
+                    s.table.as_str(),
+                    s.column.as_deref(),
+                    s.rank,
+                )]);
                 let fresh = msg.kind.is_fresh() || whole.contains(&s.name);
                 for r in self
                     .finish_rows(ctx, self.query(ctx, &sql, &snap).await?, &mut 0)
                     .await?
                 {
                     self.check_types(ctx, &r, s).await?;
+                    seen.entry(s.name.clone())
+                        .or_default()
+                        .extend(strings(&r, "_id").into_iter().flatten());
                     total += r.num_rows() as u64;
                     let (written, kept) = match fresh {
                         true => (r, None),
@@ -1454,7 +1484,9 @@ impl ViewStage {
         sink.flush().await?;
         let versions = self.input_versions(ctx).await?;
         for s in &live {
-            self.drop_gone(ctx, s, &versions).await?;
+            let none = HashSet::new();
+            let seen = seen.get(&s.name).unwrap_or(&none);
+            self.drop_gone(ctx, s, seen, &versions).await?;
             let version = versions.get(&s.table).copied().unwrap_or(0);
             let record = ArmRecord {
                 table: s.table.clone(),
@@ -1468,29 +1500,22 @@ impl ViewStage {
         self.record(ctx, versions, total).await
     }
 
-    /// After a streaming run: drop the rows of source `s` whose input rows are gone.
+    /// After a streaming run: drop the rows of writer `s` its input did not send (`seen`).
     async fn drop_gone(
         &self,
         ctx: &Arc<Ctx>,
         s: &SourceArm,
+        seen: &HashSet<String>,
         versions: &BTreeMap<String, u64>,
     ) -> Result<()> {
         if ctx.tables.latest(&self.name).await?.is_none() {
             return Ok(());
         }
-        let input = match versions.get(&s.table) {
-            Some(v) if *v > 0 => format!(
-                " AND _id NOT IN (SELECT {} || _id FROM {})",
-                quote(&format!("{}:", s.name)),
-                quote_ident(&s.table)
-            ),
-            _ => String::new(),
-        };
         let stale = self
             .query(
                 ctx,
                 &format!(
-                    "SELECT _id FROM {} WHERE {SOURCE_COLUMN} = {}{input}",
+                    "SELECT _id FROM {} WHERE {SOURCE_COLUMN} = {}",
                     quote_ident(&self.name),
                     quote(&s.name)
                 ),
@@ -1501,6 +1526,7 @@ impl ViewStage {
             .iter()
             .flat_map(|b| strings(b, "_id"))
             .flatten()
+            .filter(|id| !seen.contains(id))
             .collect();
         let sink = ctx.sink(&self.name);
         for chunk in ids.chunks(1000) {

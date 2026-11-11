@@ -179,8 +179,8 @@ pub enum NodeKind {
         params: BTreeMap<String, serde_json::Value>,
         store: bool,
         inputs: Vec<String>,
-        /// The sources of a table with sources (`t.sources`), in rank order, as the
-        /// coordinator resolves them (`TableSource::Sources`); `sql` is their union
+        /// The writers of a table that copy another table's rows (`p.table(name, t)`, of a
+        /// table, a view or a column), in rank order; `sql` is their union
         /// (`fg_sql::sources_sql`). Empty for every other view.
         #[serde(default)]
         sources: Vec<SourceArm>,
@@ -290,30 +290,66 @@ pub enum TableSource {
     Existing,
     /// The output of a node (a yielding call, a view or an `of`).
     Node { node: String },
-    /// A table with sources (`t.sources`): the sources this client defines. The coordinator
-    /// adds the table's other current sources and turns it into a view (`NodeKind::View`
-    /// with `sources`) before the job is planned.
-    Sources { sources: Vec<SourceDef> },
+    /// Rows several nodes write (`p.table(name, X)` once per writer, design §3.3): each
+    /// writer's rows are `<writer>:<id>` with `_source = <writer>`, at `[rank] ++ _pos`.
+    /// Writers other scripts defined are not here; their rows stay as committed.
+    Writers { writers: Vec<Writer> },
 }
 
-/// One source a client defines for a table: its name and the table holding its rows.
+impl TableSource {
+    /// The nodes producing the table's rows: its node, or each writer's.
+    pub fn nodes(&self) -> Vec<&str> {
+        match self {
+            TableSource::Node { node } => vec![node],
+            TableSource::Writers { writers } => writers
+                .iter()
+                .filter_map(|w| match &w.rows {
+                    WriterRows::Node { node } => Some(node.as_str()),
+                    WriterRows::Table { .. } => None,
+                })
+                .collect(),
+            TableSource::Editable | TableSource::Existing => Vec::new(),
+        }
+    }
+}
+
+/// One writer of a table, named by the table it reads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SourceDef {
+pub struct Writer {
     pub name: String,
-    pub table: String,
+    #[serde(flatten)]
+    pub rows: WriterRows,
+    /// Given by the coordinator when the writer is first added; never reused for another
+    /// writer of the table. `None` until the coordinator resolves the job's writers.
+    #[serde(default)]
+    pub rank: Option<u64>,
 }
 
-/// One source of a table, resolved: rows of `table` become rows `name:<_id>` of the table,
-/// at positions `[rank] ++ _pos` (design §3.3).
+/// What a writer writes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rows", rename_all = "snake_case")]
+pub enum WriterRows {
+    /// The rows a yielding call yields, committed by the call itself.
+    Node { node: String },
+    /// The rows of a table, with `column` of it as `value` when the writer is a column.
+    /// The coordinator turns these into arms of one view node (`NodeKind::View` `sources`).
+    Table {
+        table: String,
+        #[serde(default)]
+        column: Option<String>,
+    },
+}
+
+/// A writer copying a table's rows, resolved: rows of `table` become rows `name:<_id>`, at
+/// positions `[rank] ++ _pos` (design §3.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceArm {
     pub name: String,
     pub table: String,
-    /// Given when the source was first added; never reused for another source of the table.
+    /// Its column written as `value`, for a writer that is a column.
+    #[serde(default)]
+    pub column: Option<String>,
     pub rank: u64,
-    /// The job's client defines it, so the job records it as current; else it is the
-    /// table's current source in the catalog.
-    pub defined: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

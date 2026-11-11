@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fg_protocol::{ArgValue, NodeKind, NodeSpec, TableSource};
+use fg_protocol::{ArgValue, NodeKind, NodeSpec};
 
 use crate::index::GraphIndex;
 
@@ -82,6 +82,26 @@ impl<'a> GraphIndex<'a> {
                     }
                 }
             }
+            // A writer's copy reads its table's columns but those the table it writes into
+            // computes, which take their place.
+            NodeKind::View { sources, .. } if !sources.is_empty() => {
+                let own: Vec<&str> = self
+                    .table_of(&node.id)
+                    .and_then(|t| self.table(t).ok())
+                    .map(|s| s.columns.iter().map(|c| c.name.as_str()).collect())
+                    .unwrap_or_default();
+                for a in sources {
+                    let mut named: Vec<&str> = self.table(&a.table).map_or(Vec::new(), |s| {
+                        s.columns
+                            .iter()
+                            .map(|c| c.name.as_str())
+                            .filter(|c| !own.contains(c))
+                            .collect()
+                    });
+                    named.extend(a.column.as_deref());
+                    read(&a.table, Some(&named));
+                }
+            }
             NodeKind::View { inputs, sql, .. } => {
                 for t in inputs {
                     match self.table(t) {
@@ -110,9 +130,7 @@ impl<'a> GraphIndex<'a> {
         let mut out = BTreeSet::new();
         for (t, columns) in self.reads(node) {
             let Ok(spec) = self.table(t) else { continue };
-            if let TableSource::Node { node } = &spec.source {
-                out.insert(node.as_str());
-            }
+            out.extend(spec.source.nodes());
             for c in &spec.columns {
                 if columns
                     .as_ref()

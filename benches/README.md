@@ -44,7 +44,7 @@ uv run --project python python benches/tensor_handoff.py        # tensors betwee
 uv run --project python python benches/actor_calls.py 2000 test,direct,relayed  # actor round trips
 uv run --project python python benches/recompute_copies.py 200000  # bytes a recomputed column stores
 uv run --project python python benches/storage.py 200000          # bytes a stored row costs, per input class
-uv run --project python python benches/sources.py 200000 4 sources  # a table of 4 sources vs one table (single, view)
+uv run --project python python benches/writers.py 200000 4 writers  # a table of 4 writers vs one table (single, view)
 uv run --project python python benches/purge.py 2000000             # bytes a purge of one row near the start rewrites
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
@@ -1460,6 +1460,9 @@ Bytes per stored row are unchanged in every class. The unchanged reruns are 3–
 after; the first runs and per-row costs are within the spread.
 
 ## Tables with sources
+
+Measured with `t.sources`, before tables with writers replaced it; `benches/writers.py`
+(the same rows as writers) is not measured yet.
 
 `benches/sources.py 200000 4 MODE`, test mode, debug build, one run per mode back to back.
 200 000 rows with a 1→1 column `y` (`Batch(max_items=4096)`) and a streaming reader of every

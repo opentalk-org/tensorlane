@@ -349,7 +349,7 @@ def test_ddp_ranks_and_by_buckets_run_on_the_processes_of_every_node(tmp_path, m
         assert len(keys) == 30 and {e["host"] for e in keys} == {"a", "b"}
         got = rows(p, "SELECT _id, first FROM first ORDER BY _id")
         assert got == sorted(
-            ({"_id": f"k{i}", "first": f"{i:03d}"} for i in range(30)), key=lambda r: r["_id"]
+            ({"_id": f"t:k{i}", "first": f"{i:03d}"} for i in range(30)), key=lambda r: r["_id"]
         )
     finally:
         c.close()
@@ -695,9 +695,8 @@ def test_a_split_job_reads_a_source_that_grew_after_a_later_one_in_table_order(
         p = c.project(monkeypatch)
         a = p.table("a_in", [{"id": f"a{i}", "x": i} for i in range(60)])
         b = p.table("b_in", [{"id": f"b{i}", "x": 1000 + i} for i in range(60)])
-        t = p.table("nums")
-        t.sources["a"] = a
-        t.sources["b"] = b
+        p.table("nums", a)
+        t = p.table("nums", b)
         assert p.run(t).wait(180).status == "succeeded"
         a.append([{"id": f"a{i}", "x": i} for i in range(60, 80)])
         assert p.run(t).wait(180).status == "succeeded"

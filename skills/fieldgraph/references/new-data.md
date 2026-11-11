@@ -29,11 +29,10 @@ print(job.status, p.sql("SELECT text FROM clips WHERE _id = 'main'").to_pylist()
 - `changed since job … computed it` means the function was edited since the column
   was computed. Define the column in the script as in [edit-op.md](edit-op.md).
 
-## Add a dataset as a source
+## Add a dataset to a table with writers
 
-A table that takes its rows from sources (`fg.tables` shows it as a `view`, and its rows
-have `_source`) gets a new dataset as one more source. Its columns then compute for the
-new rows too, by their stored recipes:
+A table whose rows have `_source` takes rows from writers. A new dataset becomes one more
+writer; the table's columns then compute for its rows too, by their stored recipes:
 
 ```python
 from pathlib import Path
@@ -41,14 +40,19 @@ from pathlib import Path
 import fieldgraph as fg
 
 p = fg.project("<name>", store="<store>")
-samples = p.table("samples")  # reopens the table with its sources and columns
-samples.sources["more"] = p.table("more_clips", [{"id": "main", "audio": Path("<file>")}])
+more = p.table("more_clips", [{"id": "main", "audio": Path("<file>")}])
+samples = p.table("samples", more)  # adds a writer; the others and the columns stay
 job = p.run(samples).wait()
 print(job.status, p.sql("SELECT _id, _source, text FROM samples ORDER BY _pos").to_pylist())
 ```
 
-- A row's `_id` is `"<source>:<its id>"`, so two sources may use the same ids.
-- The new source's rows come after the rows already there; existing rows keep their place.
-- Assigning `samples.sources["more"]` again replaces that source only; sources other
-  scripts added stay. `del samples.sources["more"]` removes it and its rows.
-- `SELECT _source, count(*) FROM samples GROUP BY _source` counts the rows of each source.
+- A writer is named by the table it reads: here `more_clips`, so its rows have
+  `_source = 'more_clips'` and `_id` `"more_clips:<its id>"`.
+- An op over the dataset writes too, without a table of its own:
+  `p.table("samples", fg.op(convert)(raw.audio))` names the writer `raw`.
+- The new writer's rows come after the rows already there; existing rows keep their place.
+- `p.table("samples", X)` again with an X that reads the same table replaces that writer.
+  Writers other scripts added keep their rows as committed; to take rows appended to one
+  of them since, add it again here: `p.table("samples", p.table("clips"))`.
+- `p.drop("more_clips")` removes the table and its rows from `samples`.
+- `SELECT _source, count(*) FROM samples GROUP BY _source` counts the rows of each writer.

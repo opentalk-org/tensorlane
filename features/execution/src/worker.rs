@@ -37,6 +37,29 @@ pub struct RowsRequest {
     pub input: RecordBatch,
     /// Stream parameters of a per-row op, read in full for each row.
     pub streams: Option<Arc<dyn StreamFeed>>,
+    /// Leading `_id` segments that name writers, before a row's root (`root_skip`).
+    pub root_skip: usize,
+}
+
+/// The writer segments that start the `_id`s of the rows a per-row call reads: 1 when it
+/// reads a table with writers, else 0.
+pub fn root_skip(graph: &fg_protocol::GraphSpec, node: &str) -> usize {
+    use fg_protocol::{ArgValue, NodeKind, TableSource};
+    let Some(NodeKind::Call {
+        args, row_table, ..
+    }) = graph.nodes.iter().find(|n| n.id == node).map(|n| &n.kind)
+    else {
+        return 0;
+    };
+    let table = row_table.as_deref().or_else(|| {
+        args.iter().find_map(|a| match &a.value {
+            ArgValue::Column { table, .. } => Some(table.as_str()),
+            _ => None,
+        })
+    });
+    table.and_then(|t| graph.table(t)).map_or(0, |t| {
+        usize::from(matches!(t.source, TableSource::Writers { .. }))
+    })
 }
 
 /// Results of a 1→1 call: column `value`, one row per input row (failed rows are null and

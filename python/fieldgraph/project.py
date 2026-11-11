@@ -22,7 +22,7 @@ from fieldgraph import streaming as _actors
 from fieldgraph.cache.keys import blake3_hex, git_state, reached
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
-from fieldgraph.graph.refs import CallNode, Column, Sources, Table, Value, ViewNode
+from fieldgraph.graph.refs import CallNode, Column, OfNode, Table, Value, ViewNode, Writer, _capture
 from fieldgraph.graph.spec import Builder
 from fieldgraph.streaming import Actor
 from fieldgraph.tables import codec
@@ -233,8 +233,8 @@ class Project:
         doc: str | None = None,
         disk_cache: bool | None = None,
     ) -> Table:
-        """Name a table: literal rows (editable), an op's output Table, a per-row op's Column
-        (its own table over the rows it reads), or None (empty editable)."""
+        """Name a table: literal rows (editable), None (empty editable), or a writer of its
+        rows: an op's output Table, a table or view, or a Column (docs/design.md 3.3)."""
         if not isinstance(name, str) or not name or name.startswith("_") or "." in name:
             raise ValueError("table names are non-empty, contain no '.', and do not start with '_'")
         if store is False:
@@ -246,8 +246,6 @@ class Project:
             raise TypeError(f"p.table({name!r}): store= is True, None or a store URI")
         if disk_cache is not None and not isinstance(disk_cache, bool):
             raise TypeError(f"p.table({name!r}): disk_cache= is True, False or None")
-        if isinstance(source, Column):
-            return self._column_table(name, source, store, index, doc, disk_cache)
         columns = _index_columns(name, index)
         _check_doc(name, doc)
         t = self._named_table(name, source, store, disk_cache)
@@ -266,15 +264,12 @@ class Project:
     ) -> Table:
         location = self._location(store) if isinstance(store, str) else None
         if source is None:
-            if name in self._tables and self._tables[name]._sources is not None:
+            if name in self._tables and self._tables[name]._writers is not None:
                 return self._tables[name]
             if name in self._tables and not self._tables[name]._editable:
                 raise ValueError(f"table {name!r} already has a source")
             kind, kept = self._runtime.declare(name, location, disk_cache)
-            if kind == "sources":
-                t = Table(self, name=name)
-                object.__setattr__(t, "_sources", Sources(t))
-            elif kind is not None:
+            if kind is not None:
                 # An op's output or a view the project has: read as committed, its definition
                 # kept; a later p.table(name, source) in this script fills it (a loop).
                 t = Table(self, name=name, existing=True)
@@ -284,23 +279,10 @@ class Project:
             self._tables[name] = t
             self._declared.add(name)
             return t
-        if isinstance(source, Table):
-            if source.name is not None and source.name != name:
-                raise ValueError(f"that table is already named {source.name!r}")
-            if source._node is None:
-                raise ValueError("p.table(name, t) names an op output; editable tables already have a name")
-            if name in self._declared:
-                # Filling a declared table closes a feedback loop (design 3.10): readers of the
-                # declared table now read this node's output, and it is no longer editable.
-                object.__setattr__(self._tables[name], "_editable", False)
-                object.__setattr__(self._tables[name], "_filled_by", source)
-                self._declared.discard(name)
-            object.__setattr__(source, "_name", name)
-            object.__setattr__(source, "_disk_cache", bool(disk_cache))
-            self._tables[name] = source
-            return source
+        if isinstance(source, Table | Column):
+            return self._add_writer(name, source, disk_cache)
         if isinstance(source, Value):
-            raise TypeError("p.table(name, source) takes rows, a Table or a per-row op's Column, not a Value")
+            raise TypeError("p.table(name, source) takes rows, a Table or a Column, not a Value")
         rows = [_row_dict(r) for r in source]
         batch = _encode_rows(rows, self._put_blob)
         sink = pa.BufferOutputStream()
@@ -313,71 +295,36 @@ class Project:
         self._tables[name] = t
         return t
 
-    def _column_table(
-        self,
-        name: str,
-        column: Column,
-        store: bool | str | None,
-        index: Sequence[str],
-        doc: str | None,
-        disk_cache: bool | None,
-    ) -> Table:
-        """`p.table(name, op(t.x))`: a stored view of the rows of `t` the op reads (`_id` and
-        those columns), with the op's result as its column `value`. `t` keeps no new column;
-        cell keys do not depend on the table, so cells computed elsewhere are hits."""
-        node = column._node
-        if (
-            not isinstance(node, CallNode)
-            or node.shape not in ("row", "row_stream")
-            or not column._name.startswith("~")
-        ):
-            raise TypeError(
-                f"p.table({name!r}, column) names the result of a per-row op; "
-                f"{column._table.name}.{column._name} is a column of a table already"
-            )
-        base = node.row_table
-        if base is None or base.name is None:
-            raise ValueError(
-                f"p.table({name!r}, column): the op reads rows of an unnamed table; name it first"
-            )
-        needed: list[str] = []
-
-        def inputs(n: CallNode) -> None:
-            for _, v in n.args:
-                if isinstance(v, Column) and v._table is base:
-                    if isinstance(v._node, CallNode) and v._name.startswith("~"):
-                        inputs(v._node)
-                    elif v._name not in needed:
-                        needed.append(v._name)
-
-        inputs(node)
-        cols = ", ".join(f'"{c}"' for c in ["_id", *needed])
-        view = self.view(
-            name,
-            f'SELECT {cols} FROM "{base.name}"',
-            store=True if store is None else store,
-            index=index,
-            doc=doc if doc is not None else node.op._doc,
-            disk_cache=bool(disk_cache),
-        )
-
-        def rebase(n: CallNode) -> Column:
-            args = []
-            for p, v in n.args:
-                if isinstance(v, Column) and v._table is base:
-                    v = (
-                        rebase(v._node)
-                        if isinstance(v._node, CallNode) and v._name.startswith("~")
-                        else view[v._name]
-                    )
-                args.append((p, v))
-            moved = CallNode(n.op, n.shape, args, n.consts, view, n.key_base)
-            view._hidden[moved.id] = moved
-            return Column(view, f"~{moved.id}", moved)
-
-        view["value"] = rebase(node)
-        object.__setattr__(view, "_value", view.value)
-        return view
+    def _add_writer(self, name: str, source: Table | Column, disk_cache: bool | None) -> Table:
+        """`p.table(name, X)`: X writes rows of `name`, as the writer named after the table it
+        reads; a writer of that name defined before is replaced."""
+        writer_name, writer = _writer(name, source)
+        t = self._tables.get(name)
+        if t is None or t._writers is None:
+            if t is not None and t._editable and name not in self._declared:
+                raise ValueError(
+                    f"p.table({name!r}, …): {name} is an editable table with rows in this script; "
+                    f"give its rows a table of their own (p.table('{name}_rows', rows)) and add that"
+                )
+            if t is None:
+                t = Table(self, name=name)
+                self._tables[name] = t
+            # A table declared by name (a feedback loop's, or the project's) gets its rows here.
+            object.__setattr__(t, "_editable", False)
+            object.__setattr__(t, "_existing", False)
+            object.__setattr__(t, "_writers", {})
+            self._declared.discard(name)
+        if writer.table is t or (writer.table is not None and _writes(writer.table, t)):
+            raise ValueError(f"p.table({name!r}, …): that reads {name} itself")
+        _check_types(name, t._writers, writer_name, writer)
+        t._writers.pop(writer_name, None)
+        t._writers[writer_name] = writer
+        if writer.node is not None and isinstance(source, Table) and source is not t:
+            object.__setattr__(source, "_writes_into", t)
+        if writer.node is None:
+            _capture(t)  # its copying writers run as a node of the enclosing @fg.graph
+        object.__setattr__(t, "_disk_cache", bool(disk_cache))
+        return t
 
     def _append(self, table: str, rows: Iterable[Mapping | Any]) -> None:
         recs = [_row_dict(r) for r in rows]
@@ -548,7 +495,7 @@ class Project:
         if not targets:
             raise ValueError("p.diagram needs at least one target")
         b = Builder(self)
-        b.targets(_with_values(targets))
+        b.targets(targets)
         out = self._runtime.diagram(_json.dumps(b.spec()), json)
         return _json.loads(out) if json else out
 
@@ -563,7 +510,6 @@ class Project:
         idle_ms: int | None = None,
     ) -> str:
         """The JSON run request of a job over `targets`."""
-        targets = _with_values(targets)
         b = Builder(self)
         target_specs = b.targets(targets)
         spec = b.spec()
@@ -805,13 +751,60 @@ def _credentials() -> tuple[str | None, str]:
     return token, ca
 
 
-def _with_values(targets: Sequence[Column | Table | Value]) -> list[Column | Table | Value]:
-    """The targets, with the `value` column of each table that names a per-row op's column."""
-    out = list(targets)
-    out += [
-        t._value for t in targets if isinstance(t, Table) and t._value is not None and t._value not in out
-    ]
-    return out
+def _writer(name: str, source: Table | Column) -> tuple[str, Writer]:
+    """The writer `source` is, and its name: the table it reads."""
+    if isinstance(source, Column):
+        if source._fields:
+            raise TypeError(f"p.table({name!r}, column): a column, not a field of one")
+        t = source._table
+        if t.name is None or t.name.startswith("_"):
+            raise ValueError(f"p.table({name!r}, column): the column's table has no name; name it first")
+        return t.name, Writer(table=t, column=source)
+    node = source._node
+    if isinstance(node, OfNode):
+        base = node.base._writes_into or node.base
+        name_of = base.name if base.name is not None and not base.name.startswith("_") else None
+        if name_of is None and isinstance(base._node, CallNode):
+            name_of, _ = _writer(name, base)
+        return name_of or node.type_name.split(":")[-1], Writer(node=node)
+    if isinstance(node, CallNode):
+        for _, v in node.args:
+            t = v._table if isinstance(v, Column) else v if isinstance(v, Table) else None
+            if t is not None and t._writes_into is not None:
+                t = t._writes_into
+            if t is not None and t.name is not None and not t.name.startswith("_"):
+                return t.name, Writer(node=node)
+        return node.op.name, Writer(node=node)
+    if source.name is None:
+        raise ValueError(
+            f"p.table({name!r}, t): that table has no name; name it with p.table or p.view first"
+        )
+    return source.name, Writer(table=source)
+
+
+def _writes(t: Table, target: Table) -> bool:
+    """Whether `t`'s rows come, through writers, from `target`."""
+    return any(
+        w.table is target or (w.table is not None and _writes(w.table, target))
+        for w in (t._writers or {}).values()
+    )
+
+
+def _check_types(name: str, writers: dict[str, Writer], writer_name: str, writer: Writer) -> None:
+    """Two writers whose rows declare one column with types that do not unify fail here."""
+    mine = writer.declared()
+    if mine is None:
+        return
+    for other, w in writers.items():
+        theirs = w.declared()
+        if other == writer_name or theirs is None:
+            continue
+        conflict = _native.type_conflict(theirs, mine)
+        if conflict is not None:
+            column, a, b = conflict
+            raise TypeError(
+                f"{name}: column {column} is {a} in writer {other!r} and {b} in writer {writer_name!r}"
+            )
 
 
 def _graph_names() -> set[str]:

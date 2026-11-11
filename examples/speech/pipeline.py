@@ -139,11 +139,9 @@ def ingest():
 # ── stage 2: HF emotions → voice and style classifiers ──────────────────────────
 @fg.graph
 def train_classifiers(hf_raw):
-    labeled = p.table("labeled_voices")
     for spec in HF_DATASETS:
-        name = hf_name(spec)
-        labeled.sources[name] = p.table(f"{name}_emotions", hf_emotions(
-            hf_raw[name], audio_column=spec["audio_column"],
+        labeled = p.table("labeled_voices", hf_emotions(
+            hf_raw[hf_name(spec)], audio_column=spec["audio_column"],
             emotion_column=spec["emotion_column"], speaker_column=spec["speaker_column"],
             age_column=spec["age_column"], gender_column=spec["gender_column"]))  # [box] Extract emotions to common format; drop unlabeled; keep voice labels / IDs
     labeled["features"] = prosody(labeled.audio)                              # [box] Extract F0 and other audio features
@@ -183,7 +181,8 @@ def process(rec, classifiers):
                r.supplied_speaker, r.extra,
                coalesce(r.source || ':' || r.supplied_speaker,
                         r.source || ':' || r.source_group, c.speaker_id) AS split_group
-        FROM cut_parts c JOIN recordings r ON c._parent = r._id""")
+        FROM cut_parts c JOIN rough ro ON c._parent = ro._id
+        JOIN recordings r ON ro._parent = r._id""")
     parts["disagreement"] = disagreement(parts.hypotheses, language=lang)
 
     parts["clean_audio"] = denoise(parts.audio)                                # [box] Clean audio with denoiser; retain transcripts / metadata

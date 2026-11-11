@@ -11,6 +11,7 @@ use fg_protocol::{NodeKind, NodeSpec};
 use fg_sql::{Params, Snapshot};
 use futures::TryStreamExt;
 
+use super::yields::Scope;
 use crate::commit::Write;
 use crate::edge::{Msg, Receiver, Sender};
 use crate::runtime::Ctx;
@@ -24,6 +25,7 @@ pub struct OfStage {
     schema: Option<String>,
     /// The yields come from a `by=` call: the first `_pos` element is the partition.
     by: bool,
+    scope: Option<Scope>,
 }
 
 impl OfStage {
@@ -40,7 +42,7 @@ impl OfStage {
         let out = index
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("{} has no table", node.id)))?;
-        let by = match index.producer(table).map(|n| &n.kind) {
+        let by = match index.producers(table).first().copied().map(|n| &n.kind) {
             Some(NodeKind::Call { op, .. }) => index.op(op)?.options.by.is_some(),
             _ => false,
         };
@@ -51,6 +53,7 @@ impl OfStage {
             fields: fields.clone(),
             schema: schema.clone(),
             by,
+            scope: Scope::of(index, &node.id),
         })
     }
 
@@ -64,7 +67,10 @@ impl OfStage {
                 let ids: Vec<String> = strings(&msg.batch, "_id")
                     .into_iter()
                     .flatten()
-                    .map(|s| quote(&s))
+                    .map(|s| match &self.scope {
+                        Some(w) => quote(&format!("{}:{s}", w.name)),
+                        None => quote(&s),
+                    })
                     .collect();
                 for chunk in ids.chunks(1000) {
                     ctx.sink(&self.table)
@@ -88,7 +94,9 @@ impl OfStage {
                 let calls = strings(&b, "_call");
                 for (pos, call) in positions(&b).into_iter().zip(calls) {
                     let part = if self.by {
-                        pos.first().copied().unwrap_or(0)
+                        pos.get(usize::from(self.scope.is_some()))
+                            .copied()
+                            .unwrap_or(0)
                     } else {
                         0
                     };
@@ -121,14 +129,26 @@ impl OfStage {
         }
         drop(out);
         if ctx.plan.limit.is_none()
-            && ctx.tables.latest(&self.table).await?.is_some()
+            && ctx.tables.latest(&self.table).await?.is_some_and(|d| {
+                self.scope.is_none() || d.schema().field(fg_core::SOURCE_COLUMN).is_some()
+            })
             && ctx.tables.latest(&self.base).await?.is_some()
         {
+            let prefix = match &self.scope {
+                Some(w) => format!("{} || ", quote(&format!("{}:", w.name))),
+                None => String::new(),
+            };
             let sql = format!(
-                "SELECT _id FROM \"{}\" WHERE _id NOT IN (SELECT _id FROM \"{}\" WHERE \"type\" = {})",
+                "SELECT _id FROM \"{}\" WHERE {}",
                 self.table,
-                self.base,
-                quote(&self.type_name)
+                Scope::filter(
+                    self.scope.as_ref(),
+                    &format!(
+                        "_id NOT IN (SELECT {prefix}_id FROM \"{}\" WHERE \"type\" = {})",
+                        self.base,
+                        quote(&self.type_name)
+                    )
+                )
             );
             let gone = ctx
                 .sql
@@ -155,9 +175,12 @@ impl OfStage {
             None => "_id",
         };
         let sql = format!(
-            "SELECT {columns} FROM \"{}\" WHERE _call IS NULL OR _call NOT IN ({})",
+            "SELECT {columns} FROM \"{}\" WHERE {}",
             self.table.replace('"', "\"\""),
-            calls.join(",")
+            Scope::filter(
+                self.scope.as_ref(),
+                &format!("_call IS NULL OR _call NOT IN ({})", calls.join(","))
+            )
         );
         let mut rows = ctx
             .sql
@@ -194,6 +217,10 @@ impl OfStage {
                 .collect::<Vec<_>>(),
         );
         let f = filter_record_batch(b, &mask).map_err(Error::storage)?;
+        let f = match &self.scope {
+            Some(w) => w.apply(&f)?,
+            None => f,
+        };
         let keep: Vec<usize> = (0..f.num_columns())
             .filter(|i| {
                 let name = f.schema().field(*i).name().clone();
