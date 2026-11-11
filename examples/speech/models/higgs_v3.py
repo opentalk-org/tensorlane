@@ -30,6 +30,8 @@ def load_higgs_v3(model_id, revision, checkpoint):
 
     mx.set_default_device(mx.gpu)
     mx.set_cache_limit(512 * 1024**2)
+    # Scoring models share the GPU: without a limit MLX grows to 28 GB on the benchmark.
+    mx.set_memory_limit(16 * 1024**3)
     model = load(snapshot_download(model_id, revision=revision))
     if checkpoint is not None:
         model.load_weights(list(model.sanitize(mx.load(checkpoint)).items()))
