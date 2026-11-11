@@ -49,6 +49,7 @@ from examples.speech.models import (
     voxcpm,
     wavtts,
     zipvoice,
+    zonos,
     zonos3_mini,
 )
 from examples.speech.models.ming import synthesize_ming
@@ -129,6 +130,7 @@ ADAPTERS = {
     "openvoice": published(openvoice, languages=("en",)),
     "auk-flash": published(auk_flash, languages=("en",), env="auk"),
     "auk": published(auk, languages=("en",)),
+    "zonos": published(zonos),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,
