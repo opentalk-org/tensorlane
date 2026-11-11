@@ -23,6 +23,7 @@ from examples.speech.models import (
     indextts25,
     kittentts2,
     longcat_1b,
+    longcat_3p5b,
     luxtts,
     miratts,
     moss_tts_nano,
@@ -83,6 +84,7 @@ ADAPTERS = {
     "qwentts-17b": published(qwentts_17b, languages=("en",)),
     "breeze-tts2": published(breeze_tts2, languages=("en",)),
     "chatterbox": published(chatterbox),
+    "longcat-3p5b": published(longcat_3p5b, languages=("en",), env="longcat_1b"),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
