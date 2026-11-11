@@ -356,7 +356,15 @@ async function playerChecks(page) {
   );
   await player.getByRole("button", { name: "Play", exact: true }).click();
   let previousSource = "audio";
-  for (const id of ["other-audio", "reference-audio", "audio"]) {
+  // A built-in voice has no reference recording: its card says so and holds no player.
+  const builtIn = await page.locator("#references .built-in-voice").count();
+  if (builtIn) {
+    assert.equal(await page.locator("#references").innerText(), "Built-in voice");
+    assert.equal(await page.locator("#reference-audio").count(), 0);
+  }
+  for (const id of builtIn
+    ? ["other-audio", "audio"]
+    : ["other-audio", "reference-audio", "audio"]) {
     await page.locator(`[data-player-source="${id}"]`).click();
     await page.waitForFunction((id) => {
       const selected = [
@@ -601,11 +609,11 @@ async function playerChecks(page) {
         const sorted = async () =>
           page
             .locator("#summary-models tbody tr")
-            .evaluateAll((rows) => rows.map((r) => parseFloat(r.children[2].textContent)));
-        await page.locator('#summary-models [data-sort="2"]').click();
+            .evaluateAll((rows) => rows.map((r) => parseFloat(r.children[3].textContent)));
+        await page.locator('#summary-models [data-sort="3"]').click();
         let wer = await sorted();
         assert.deepEqual(wer, [...wer].sort((a, b) => a - b), `WER ascending ${size}`);
-        await page.locator('#summary-models [data-sort="2"]').click();
+        await page.locator('#summary-models [data-sort="3"]').click();
         wer = await sorted();
         assert.deepEqual(wer, [...wer].sort((a, b) => b - a), `WER descending ${size}`);
       }
@@ -708,16 +716,24 @@ async function playerChecks(page) {
     await page.locator('[data-screen="ranking"]').click();
     await page.locator('[data-language="all"]').click();
     if (data.comparisons) {
-      // Merged languages: one row per model, counts summed, means weighted by their takes.
+      // Merged languages: one row per model and mode, counts summed, means weighted by
+      // their takes, the score computed from the summed counts.
       const expected = await page.evaluate(() => {
-        const rows = data.model_comparison.filter(
-            (r) => r.model === data.model_comparison[0].model,
+        const first = data.model_comparison[0],
+          rows = data.model_comparison.filter(
+            (r) => r.model === first.model && r.mode === first.mode,
           ),
           sum = (k) => rows.reduce((n, r) => n + r[k], 0),
-          wer = rows.reduce((n, r) => n + r.wer * r.takes, 0) / sum("takes");
+          wer = rows.reduce((n, r) => n + r.wer * r.takes, 0) / sum("takes"),
+          shares = Object.keys(data.labels)
+            .filter((k) => k !== "wrong_speaker" && sum(k + "_judged"))
+            .map((k) => 1 - sum(k + "_failed") / sum(k + "_judged"));
         return {
-          models: new Set(data.model_comparison.map((r) => r.model)).size,
+          models: new Set(data.model_comparison.map((r) => r.model + " " + r.mode)).size,
+          cloning: data.model_comparison.filter((r) => r.mode === "clone").length,
           model: rows[0].model,
+          mode: { clone: "Cloning", "built-in": "Built-in voices" }[first.mode],
+          score: `${((shares.reduce((n, v) => n + v, 0) / shares.length) * 100).toFixed(1)}%`,
           language: [...new Set(rows.map((r) => r.language.toUpperCase()))]
             .sort()
             .join("+"),
@@ -733,10 +749,10 @@ async function playerChecks(page) {
           rows.map((r) => [...r.children].map((c) => c.textContent)),
         );
       assert.equal(merged.length, expected.models, "Merged rows");
-      const row = merged.find((r) => r[0] === expected.model);
+      const row = merged.find((r) => r[0] === expected.model && r[2] === expected.mode);
       assert.deepEqual(
-        [row[1], row[2], row[7].split(" ")[1]],
-        [expected.language, expected.wer, expected.passed],
+        [row[1], row[3], row[8], row[9].split(" ")[1]],
+        [expected.language, expected.wer, expected.score, expected.passed],
         "Merged cells",
       );
       await page.locator('[data-language="en"]').click();
@@ -747,6 +763,34 @@ async function playerChecks(page) {
       );
       await page.locator('[data-language="all"]').click();
       await page.locator('#summary-models [data-merged="false"]').click();
+      assert.equal(
+        await page.locator("#summary-models tbody tr").count(),
+        data.comparisons,
+      );
+      // The voices switch filters both tables; a built-in voice's row has no similarity.
+      await page.locator('#summary-models [data-mode="clone"]').click();
+      assert.equal(
+        await page.locator("#summary-models tbody tr").count(),
+        expected.cloning,
+        "Cloning rows",
+      );
+      await page.locator('#summary-models [data-mode="built-in"]').click();
+      for (const table of ["#summary-models", "#summary-voices"]) {
+        const cells = await page
+          .locator(`${table} tbody tr`)
+          .evaluateAll((rows) =>
+            rows.map((r) =>
+              [...r.children]
+                .filter((c) => ["Mode", "Sim"].includes(c.dataset.label))
+                .map((c) => c.textContent),
+            ),
+          );
+        assert.ok(
+          cells.every(([mode, sim]) => mode === "Built-in voices" && sim === ""),
+          `Built-in rows of ${table}`,
+        );
+      }
+      await page.locator('#summary-models [data-mode="both"]').click();
       assert.equal(
         await page.locator("#summary-models tbody tr").count(),
         data.comparisons,

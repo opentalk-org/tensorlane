@@ -81,6 +81,7 @@ function moveIn(element) {
 }
 let languageFilter = "all",
   languagesMerged = false,
+  modeFilter = "both",
   referenceSignature = "";
 function reviewKey(value) {
   let hash = 14695981039346656037n;
@@ -132,8 +133,8 @@ if (saved.answerDefaultsVersion === 1)
           delete saved.reviews[take.id][k];
 saved.answerDefaultsVersion = 2;
 const takesById = new Map(data.samples.map((take) => [take.id, take]));
-// A check that does not apply to a take's text (a question check on a text without a
-// question) has no answer and is not asked for.
+// A check that does not apply to a take (a question check on a text without a question,
+// the speaker check on a built-in voice) has no answer and is not asked for.
 function applies(take, k) {
   return take.criteria?.[k]?.applicability !== "not_applicable";
 }
@@ -204,7 +205,7 @@ function entryAnswer(k, takes) {
 function answerControl(k, takes) {
   const value = entryAnswer(k, takes);
   if (!takes.some((s) => applies(s, k)))
-    return `<div class="entry-answer-control not-applicable">Does not apply to this text</div>`;
+    return `<div class="entry-answer-control not-applicable">Does not apply to ${k === "wrong_speaker" && takes.every((s) => s.mode === "built-in") ? "a built-in voice" : "this text"}</div>`;
   const mixed =
     value == null &&
     takes.every((s) => !applies(s, k) || typeof answerOf(s, k) === "boolean");
@@ -657,6 +658,8 @@ function setAudio(element, url) {
   element.src = url || "";
 }
 function referenceRecordings(voiceId) {
+  if (speakers.get(voiceId)?.adapter)
+    return `<div class="reference-recording built-in-voice">Built-in voice</div>`;
   return (speakers.get(voiceId)?.references || [])
     .slice(0, 1)
     .map(
@@ -832,13 +835,29 @@ function criterionDetails(k, takes) {
   });
   return `<span class="score-popover"><button class="score-trigger" aria-label="Scores: ${esc(labels[k])}" aria-expanded="false">i</button><span class="score-tooltip"><strong>${esc(labels[k])}</strong><dl>${fields.map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl></span></span>`;
 }
-// One row per model: counts are summed, and each mean is weighted by the takes it averages.
+const modeNames = { clone: "Cloning", "built-in": "Built-in voices" };
+// The mean, over the checks that apply in both modes and judged a take, of the share of
+// takes each one passes.
+function comparisonScore(r) {
+  const shares = Object.keys(labels)
+    .filter((k) => k !== "wrong_speaker" && r[k + "_judged"])
+    .map((k) => 1 - r[k + "_failed"] / r[k + "_judged"]);
+  return shares.length
+    ? shares.reduce((sum, share) => sum + share, 0) / shares.length
+    : null;
+}
+// One row per model and mode: counts are summed, each mean is weighted by the takes it
+// averages, and the score is computed from the summed counts.
 function mergeLanguages(rows) {
   const models = new Map();
-  for (const r of rows) models.set(r.model, [...(models.get(r.model) || []), r]);
+  for (const r of rows) {
+    const k = JSON.stringify([r.model, r.mode]);
+    models.set(k, [...(models.get(k) || []), r]);
+  }
   return [...models.values()].map((parts) => {
     const merged = {
       model: parts[0].model,
+      mode: parts[0].mode,
       language: [...new Set(parts.map((r) => r.language))].sort().join("+"),
     };
     for (const k of Object.keys(parts[0]))
@@ -857,6 +876,7 @@ function mergeLanguages(rows) {
         ? valued.reduce((sum, r) => sum + r[k] * r[weight], 0) / total
         : null;
     }
+    merged.score = comparisonScore(merged);
     return merged;
   });
 }
@@ -874,7 +894,7 @@ function comparisonLink(r, byVoice) {
     : selectedContext();
   return `<a href="${esc(contextUrl(here ? location.href : page.url, context))}" ${here ? `data-open-here="${esc(byVoice ? r.speaker : "")}"` : ""}>${esc(r.model)}</a>`;
 }
-// One comparison table: per model and language, or per model, language and voice.
+// One comparison table: per model, language and mode, or per model, language, mode and voice.
 function renderComparison(target, rows, sort, byVoice) {
   const number = (value, digits = 3) =>
     value == null ? "—" : Number(value).toFixed(digits);
@@ -889,11 +909,17 @@ function renderComparison(target, rows, sort, byVoice) {
       ? [["Voice", (r) => r.speaker_name || r.speaker, (r) => r.speaker_name || r.speaker]]
       : []),
     ["Lang", (r) => r.language, (r) => r.language.toUpperCase()],
+    ["Mode", (r) => modeNames[r.mode], (r) => modeNames[r.mode]],
     ["WER", (r) => r.wer, (r) => percent(r.wer)],
     ["CER", (r) => r.cer, (r) => percent(r.cer)],
     ["UTMOS", (r) => r.utmosv2, (r) => number(r.utmosv2)],
-    ["Sim", (r) => r.voice_similarity, (r) => number(r.voice_similarity)],
+    [
+      "Sim",
+      (r) => r.voice_similarity,
+      (r) => (r.mode === "built-in" ? "" : number(r.voice_similarity)),
+    ],
     ["Phonemes/s", (r) => r.phonemes_per_second, (r) => number(r.phonemes_per_second, 2)],
+    ["Score", (r) => r.score, (r) => percent(r.score)],
     [
       "Checks passed",
       (r) => share(r.passed, r.evaluated),
@@ -910,7 +936,9 @@ function renderComparison(target, rows, sort, byVoice) {
     ]),
   ];
   rows = rows.filter(
-    (r) => languageFilter === "all" || r.language === languageFilter,
+    (r) =>
+      (languageFilter === "all" || r.language === languageFilter) &&
+      (modeFilter === "both" || r.mode === modeFilter),
   );
   const mergeable = !byVoice && languageFilter === "all";
   if (mergeable && languagesMerged) rows = mergeLanguages(rows);
@@ -933,7 +961,7 @@ function renderComparison(target, rows, sort, byVoice) {
       ? document.activeElement.dataset.sort
       : null;
   $(target).innerHTML =
-    `<div class="model-comparison"><div class="comparison-heading"><h2>${byVoice ? "Models and voices" : "Models"}</h2>${byVoice ? "" : `<div class="segmented" role="group" aria-label="Languages">${[["Per language", false], ["Languages merged", true]].map(([title, merged]) => `<button data-merged="${merged}" aria-pressed="${mergeable && merged === languagesMerged}" class="${mergeable && merged === languagesMerged ? "active" : ""}" ${mergeable ? "" : "disabled"}>${title}</button>`).join("")}</div>`}</div><div class="comparison-scroll"><table><thead><tr>${columns.map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${columns.map(([title, , text], i) => (i === 0 ? `<th scope="row">${comparisonLink(r, byVoice)}</th>` : `<td data-label="${esc(title)}">${esc(text(r))}</td>`)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
+    `<div class="model-comparison"><div class="comparison-heading"><h2>${byVoice ? "Models and voices" : "Models"}</h2>${byVoice ? "" : `<div class="comparison-controls"><div class="segmented" role="group" aria-label="Voices">${[["Cloning", "clone"], ["Built-in voices", "built-in"], ["Both", "both"]].map(([title, mode]) => `<button data-mode="${mode}" aria-pressed="${mode === modeFilter}" class="${mode === modeFilter ? "active" : ""}">${title}</button>`).join("")}</div><div class="segmented" role="group" aria-label="Languages">${[["Per language", false], ["Languages merged", true]].map(([title, merged]) => `<button data-merged="${merged}" aria-pressed="${mergeable && merged === languagesMerged}" class="${mergeable && merged === languagesMerged ? "active" : ""}" ${mergeable ? "" : "disabled"}>${title}</button>`).join("")}</div></div>`}</div><div class="comparison-scroll"><table><thead><tr>${columns.map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${columns.map(([title, , text], i) => (i === 0 ? `<th scope="row">${comparisonLink(r, byVoice)}</th>` : `<td data-label="${esc(title)}">${esc(text(r))}</td>`)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
   const scroller = $(target).querySelector(".comparison-scroll");
   if (scroller) scroller.scrollLeft = scrolled;
   if (focused != null)
@@ -1214,6 +1242,12 @@ document.addEventListener("click", (e) => {
     $("summary-models")
       .querySelector(`[data-merged="${languagesMerged}"]`)
       .focus();
+  }
+  const modeButton = e.target.closest("[data-mode]");
+  if (modeButton) {
+    modeFilter = modeButton.dataset.mode;
+    renderComparisons();
+    $("summary-models").querySelector(`[data-mode="${modeFilter}"]`).focus();
   }
   // A row of the model this page shows needs no page load.
   const openHere = e.target.closest("[data-open-here]");

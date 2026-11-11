@@ -202,6 +202,65 @@ class RuleTests(unittest.TestCase):
         # A check that applies and found nothing passes.
         self.assertIs(checks["bad_quality"].failed, False)
 
+    def test_a_voice_without_reference_recordings_is_judged_against_its_language(self):
+        from dataclasses import asdict
+
+        from examples.speech.benchmark.criteria import DecisionNode
+
+        # A voice's limits come from its first recording, a language's from all of them.
+        recordings = [reference_scored(mos, [1.0, 0.0]) for mos in (4.0, 3.0, 2.8)]
+        quality = {
+            pooled: next(
+                v.lower for v in calibrate("en", recordings, pooled).limits if v.name == "bad_quality"
+            )
+            for pooled in (False, True)
+        }
+        self.assertAlmostEqual(quality[False], 2.7)
+        self.assertAlmostEqual(quality[True], 2.6)
+        language = calibrate("en", recordings, True)
+        scores = dict(
+            pronunciation=dict(status="ok", words=[]), pronunciation_calibration=dict(lower=-2, words=40)
+        )
+
+        def judged(calibration, mode):
+            row = dict(status="ok")
+            return {
+                c.name: c
+                for c in DecisionNode()(
+                    "Hello, there. Are you ready?",
+                    self.generated,
+                    self.features,
+                    row,
+                    {**self.metrics, **row},
+                    dict(row, voice_similarity=0.9 if mode == "clone" else None),
+                    dict(row, utmosv2=2.65),
+                    calibration,
+                    self.repeat,
+                    row,
+                    row,
+                    scores["pronunciation"],
+                    scores["pronunciation_calibration"],
+                    mode,
+                    asdict(language),
+                )
+            }
+
+        own = judged(asdict(self.calibration), "clone")
+        self.assertTrue(own["bad_quality"].failed)
+        self.assertNotIn("language baseline", own["bad_quality"].basis)
+        fallback = judged(None, "built-in")
+        self.assertFalse(fallback["bad_quality"].failed)
+        self.assertIn("language baseline", fallback["bad_quality"].basis)
+        self.assertEqual(
+            (fallback["wrong_speaker"].applicability, fallback["wrong_speaker"].failed),
+            ("not_applicable", None),
+        )
+        self.assertIn("built-in voice", fallback["wrong_speaker"].basis)
+        self.assertEqual(fallback["inconsistent_generations"].applicability, "applicable")
+        self.assertFalse(fallback["inconsistent_generations"].failed)
+        # A cloned voice without recordings of its own is still compared with its reference.
+        self.assertEqual(judged(None, "clone")["wrong_speaker"].applicability, "applicable")
+
     def test_speed_flags_above_eighteen_phonemes_per_second(self):
         self.assertFalse(self.decisions(phonemes_per_second=18.0)["bad_speed"].failed)
         self.assertTrue(self.decisions(phonemes_per_second=18.01)["bad_speed"].failed)

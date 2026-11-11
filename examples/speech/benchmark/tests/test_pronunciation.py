@@ -49,7 +49,7 @@ class IndependentDecisionTests(unittest.TestCase):
     def test_streaming_decisions_wait_for_reference_calibration(self):
         from ..criteria import DecisionNode
 
-        checks = DecisionNode()("Hello", *[None] * 12)
+        checks = DecisionNode()("Hello", *[None] * 12, "clone", None)
         self.assertTrue(checks)
         self.assertTrue(all(c.failed is None for c in checks))
 

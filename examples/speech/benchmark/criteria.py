@@ -178,11 +178,15 @@ def speaking_rate_bounds():
     return (10.0, 18.0)
 
 
-def calibrate(voice: str, refs: list[dict]) -> Calibration:
+def calibrate(voice: str, refs: list[dict], pooled: bool = False) -> Calibration:
+    """The limits of a voice, measured on the recording it is cloned from, its first; or,
+    `pooled`, of a language, measured on every recording of its voices."""
+    measured = refs if pooled else refs[:1]
+
     def values(key, feature=False):
         return [
             r["features" if feature else "metrics"][key]
-            for r in refs[:1]
+            for r in measured
             if r["features" if feature else "metrics"].get(key) is not None
         ]
 
@@ -245,7 +249,7 @@ def calibrate(voice: str, refs: list[dict]) -> Calibration:
         and all(
             all(r["metrics"].get(k) is not None for k in ["wer", "cer", "utmosv2", "phonemes_per_second"])
             and all(r["features"].get(k) is not None for k in ["pitch_range", "spectral_ratio"])
-            for r in refs[:1]
+            for r in measured
         )
         else "incomplete",
         [
@@ -255,17 +259,22 @@ def calibrate(voice: str, refs: list[dict]) -> Calibration:
                     0.35,
                     min(
                         0.95,
-                        max(e["score"] for r in refs[:1] for e in r.get("events", []) if e["label"] == label)
+                        max(e["score"] for r in measured for e in r.get("events", []) if e["label"] == label)
                         + 0.15,
                     ),
                 ),
             )
-            for label in sorted({e["label"] for r in refs[:1] for e in r.get("events", [])})
+            for label in sorted({e["label"] for r in measured for e in r.get("events", [])})
         ],
     )
 
 
-def decide(text, generated, metrics, features, calibration, repeat_similarity=None) -> list[Criterion]:
+def decide(
+    text, generated, metrics, features, calibration, repeat_similarity=None, mode="clone", baseline="voice"
+) -> list[Criterion]:
+    """`mode`: the take clones a reference voice ("clone") or speaks in a voice of the
+    model ("built-in"), which has no reference to be compared with. `baseline`: the
+    calibration is the voice's own ("voice") or its language's ("language")."""
     f, c = _dict(features), _dict(calibration)
     limits = {item["name"]: [item["lower"], item["upper"]] for item in c["limits"]}
     proxy = "Reference-derived screening threshold; listening review remains authoritative"
@@ -417,6 +426,7 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
             metrics.get("voice_similarity"),
             "WeSpeaker cosine",
             f"Cosine to the reference below {SPEAKER_FLOOR}",
+            applicable=mode == "clone",
         ),
         criterion(
             "tempo_changes",
@@ -518,10 +528,18 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
         for item in result:
             if item.applicability == "not_applicable":
                 item.failed = None
-                item.basis += "; does not apply to this text"
+                item.basis += (
+                    "; does not apply to a built-in voice"
+                    if item.name == "wrong_speaker" and mode != "clone"
+                    else "; does not apply to this text"
+                )
             elif item.failed is None:
                 item.failed = False
                 item.basis += "; no measured evidence of this problem"
+    if baseline == "language":
+        for item in result:
+            if item.applicability == "applicable":
+                item.basis += "; judged against the language baseline: the voice has no reference recordings"
     return sorted(result, key=lambda item: list(LABELS).index(item.name))
 
 
@@ -588,6 +606,8 @@ def rank_voices(samples):
 
 
 class CalibrationNode:
+    pooled = False
+
     def __call__(
         self,
         voice: str,
@@ -633,7 +653,14 @@ class CalibrationNode:
                     windows=[_dict(w) for w in (_dict(speaker).get("windows") or [])],
                 )
             )
-        return calibrate(voice, references)
+        return calibrate(voice, references, self.pooled)
+
+
+class LanguageCalibration(CalibrationNode):
+    """The baseline of a language, for a voice without reference recordings: `voice` is
+    the language, and the lists hold every reference recording of its voices."""
+
+    pooled = True
 
 
 @dataclass
@@ -745,7 +772,11 @@ class DecisionNode:
         artifacts: ScoreRow,
         pronunciation: PronunciationScore,
         pronunciation_calibration: PronunciationCalibration,
+        mode: str,
+        language_calibration: Calibration,
     ) -> list[Criterion]:
+        baseline = "voice" if calibration is not None else "language"
+        calibration = calibration if calibration is not None else language_calibration
         if any(
             value is None
             for value in [
@@ -781,7 +812,9 @@ class DecisionNode:
         metrics["phonemes_per_second"] = _dict(asr).get("phonemes_per_second")
         metrics["pronunciation"] = _dict(pronunciation)
         metrics["pronunciation_calibration"] = _dict(pronunciation_calibration)
-        return decide(text, _dict(generated), metrics, features, _dict(calibration), repeat_similarity)
+        return decide(
+            text, _dict(generated), metrics, features, _dict(calibration), repeat_similarity, mode, baseline
+        )
 
 
 class BatchFeatures(FeatureNode):
@@ -810,6 +843,8 @@ class BatchDecisions(DecisionNode):
         artifacts: list[ScoreRow],
         pronunciation: list[PronunciationScore],
         pronunciation_calibration: list[PronunciationCalibration],
+        mode: list[str],
+        language_calibration: list[Calibration],
     ) -> list[list[Criterion]]:
         return [
             super(BatchDecisions, self).__call__(*row)
@@ -827,6 +862,8 @@ class BatchDecisions(DecisionNode):
                 artifacts,
                 pronunciation,
                 pronunciation_calibration,
+                mode,
+                language_calibration,
                 strict=True,
             )
         ]

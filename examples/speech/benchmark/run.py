@@ -21,6 +21,7 @@ from .criteria import (
     BatchDecisions,
     BatchFeatures,
     CalibrationNode,
+    LanguageCalibration,
     batch_repeat_similarity,
     rank_voices,
 )
@@ -55,7 +56,8 @@ def run_benchmark(
 ) -> BenchmarkResult:
     """Benchmarks rows of the `mv_checkpoints` table, named by id. A row's `name` picks its
     adapter and its `blob` is the weights file the adapter loads. `lang` narrows the
-    adapter's languages for these checkpoints."""
+    adapter's languages for these checkpoints. An adapter that clones speaks in every
+    voice of `voices`; an adapter with built-in voices speaks in each of them too."""
     import fieldgraph as fg
 
     checkpoints = [checkpoints] if isinstance(checkpoints, str) else list(checkpoints)
@@ -98,15 +100,20 @@ def run_benchmark(
     if unadapted:
         raise ValueError(f"No adapters for checkpoints named {unadapted}")
     speaker_rows = _speaker_rows(voices)
+    adapted = sorted({r["name"] for r in records.values()})
+    # Every adapter's voices, not only this run's: the table `voices` is the whole set.
+    built_in = [voice for name in sorted(adapters) for voice in _built_in_voices(name, adapters[name])]
     corpus = cases(suite, "both")
     if categories is not None:
         if not categories or set(categories) - {c["category"] for c in corpus}:
             raise ValueError("Unknown or empty case categories")
         corpus = [c for c in corpus if c["category"] in categories]
-    spoken = {language for v in speaker_rows for language in v["languages"]}
+    cloned = {language for v in speaker_rows for language in v["languages"]}
     chosen = {}
     for entry in checkpoints:
-        languages = adapters[records[entry]["name"]].languages if lang in (None, "both") else (lang,)
+        adapter = adapters[records[entry]["name"]]
+        languages = adapter.languages if lang in (None, "both") else (lang,)
+        spoken = {*(cloned if _clones(adapter) else ()), *getattr(adapter, "voices", {})}
         chosen[entry] = [language for language in languages if language in spoken]
         if not any(c["language"] in chosen[entry] for c in corpus):
             raise ValueError("No cases match the configured voice languages")
@@ -123,11 +130,16 @@ def run_benchmark(
     referenced = full_scoring and any(v["references"] for v in speaker_rows)
     nodes = _nodes(config, evaluation.groups, full_scoring)
     _benchmarked(p, chosen)
-    _requests(p, corpus, speaker_rows, repeats, seed)
+    p.table(
+        "adapters",
+        [dict(id=name, clones=_clones(adapter)) for name, adapter in adapters.items()],
+        doc="The adapters, and whether each clones a reference voice.",
+    )
+    _requests(p, corpus, speaker_rows, built_in, repeats, seed)
     if referenced:
         _references(p, evaluation.seed)
     synthesis = {}
-    for name in sorted({r["name"] for r in records.values()}):
+    for name in adapted:
         clips, synthesis[name] = _takes(p, name, adapters[name])
     nodes.measure(clips)
     targets = [clips, *(_decision_graph(p) if referenced else [])]
@@ -169,6 +181,7 @@ def run_benchmark(
                 [
                     "reference_audio",
                     "calibrate_reference",
+                    "calibrate_language",
                     "calibrate_pronunciation",
                     "repeat_identity",
                     "criteria",
@@ -191,7 +204,9 @@ def run_benchmark(
     order = {
         name: {value: i for i, value in enumerate(values)}
         for name, values in dict(
-            model=checkpoints, case_id=[c["case_id"] for c in corpus], speaker=[v["id"] for v in speaker_rows]
+            model=checkpoints,
+            case_id=[c["case_id"] for c in corpus],
+            speaker=[v["id"] for v in (*speaker_rows, *built_in)],
         ).items()
     }
     stored.sort(key=lambda r: (*(order[name][r[name]] for name in order), r["repeat"]))
@@ -268,6 +283,7 @@ def run_benchmark(
             "expected_expression",
             "seed",
             "repeat",
+            "mode",
             "reference_id",
             "length_target",
             "text_family",
@@ -340,7 +356,7 @@ def run_benchmark(
             )
             for entry in checkpoints
         },
-        speakers=speaker_rows,
+        speakers=[*speaker_rows, *built_in],
         repeats=repeats,
         seed=seed,
         samples=len(samples),
@@ -360,12 +376,13 @@ def run_benchmark(
     )
     if full_scoring and calibrations:
         compared = p.sql(
-            f"SELECT model,language,{','.join(COMPARED)} FROM model_comparison ORDER BY model,language"
+            f"SELECT model,language,mode,{','.join(COMPARED)} FROM model_comparison "
+            "ORDER BY model,language,mode"
         ).to_pylist()
         result["run"]["model_comparison"] = compared
         result["run"]["voice_comparison"] = p.sql(
-            f"SELECT model,language,speaker,speaker_name,{','.join(COMPARED)} FROM voice_comparison "
-            "ORDER BY model,language,speaker"
+            f"SELECT model,language,mode,speaker,speaker_name,{','.join(COMPARED)} FROM voice_comparison "
+            "ORDER BY model,language,mode,speaker"
         ).to_pylist()
         result["run"]["model_pages"] = [
             dict(id=model, label=model, url=f"../{model}/")
@@ -413,6 +430,31 @@ def _speaker_rows(voices):
         row["languages"] = list(voice.languages)
         speaker_rows.append(row)
     return speaker_rows
+
+
+def _clones(adapter):
+    return getattr(adapter, "clones", True)
+
+
+def _built_in_voices(name, adapter):
+    """The built-in voices of an adapter as speakers: `<adapter>:<voice>`, with no
+    reference recording."""
+    languages = {}
+    for language, voices in getattr(adapter, "voices", {}).items():
+        for voice in voices:
+            languages.setdefault(voice, []).append(language)
+    return [
+        dict(
+            id=f"{name}:{voice}",
+            name=voice,
+            languages=spoken,
+            kind="ordinary",
+            adapter=name,
+            parameters=dict(voice=voice),
+            references=[],
+        )
+        for voice, spoken in languages.items()
+    ]
 
 
 def _reference_results(p, evaluation):
@@ -548,9 +590,11 @@ CASE_COLUMNS = (
 )
 
 
-def _requests(p, corpus, speaker_rows, repeats, seed):
+def _requests(p, corpus, speaker_rows, built_in, repeats, seed):
     """The view `requests`: one row per take, for every benchmarked checkpoint, each case
-    in its languages, each voice that speaks the case's language, and each repeat."""
+    in its languages, each voice that speaks the case's language, and each repeat. A
+    checkpoint whose adapter clones speaks in every reference voice (`mode` 'clone'); a
+    built-in voice is spoken by the checkpoints of its adapter (`mode` 'built-in')."""
     p.table(
         "cases",
         [dict(id=c["case_id"], **{name: c.get(name) for name in CASE_COLUMNS}) for c in corpus],
@@ -582,9 +626,34 @@ def _requests(p, corpus, speaker_rows, repeats, seed):
                     sha256=reference["sha256"],
                     parameters=voice["parameters"] or None,
                     paired_audio=voice["paired_audio"] or None,
+                    adapter=None,
                 )
             )
-    p.table("voices", recordings, doc="The voices' reference recordings; a voice is cloned from its first.")
+    for voice in built_in:
+        recordings.append(
+            dict(
+                id=voice["id"],
+                speaker=voice["id"],
+                speaker_name=voice["name"],
+                speaker_kind=voice["kind"],
+                languages=voice["languages"],
+                reference_id=None,
+                place=0,
+                calibration=False,
+                audio=None,
+                text=None,
+                sha256=None,
+                parameters=voice["parameters"],
+                paired_audio=None,
+                adapter=voice["adapter"],
+            )
+        )
+    p.table(
+        "voices",
+        recordings,
+        doc="The voices' reference recordings; a voice is cloned from its first. "
+        "A row with an `adapter` is a built-in voice of that adapter's model, without a recording.",
+    )
     take = "concat(m._id,'+',c.case_id,'+',v.speaker,'+',CAST(r.repeat AS STRING))"
     p.view(
         "requests",
@@ -593,10 +662,13 @@ def _requests(p, corpus, speaker_rows, repeats, seed):
                {",".join("c." + name for name in CASE_COLUMNS)},make_array(c.spoken_text) AS spoken_references,
                v.speaker,v.speaker_name,v.speaker_kind,v.languages,v.reference_id,v.audio AS reference_audio,
                v.text AS reference_text,v.sha256 AS reference_sha256,v.parameters,v.paired_audio,
-               r.repeat,:seed + r.repeat AS seed
+               r.repeat,:seed + r.repeat AS seed,
+               CASE WHEN v.adapter IS NULL THEN 'clone' ELSE 'built-in' END AS mode
         FROM models m JOIN mv_checkpoints k ON m._id=k._id
+        JOIN adapters a ON a._id=k.name
         JOIN cases c ON array_has(m.languages,c.language)
         JOIN voices v ON array_has(v.languages,c.language) AND v.place=0
+             AND CASE WHEN v.adapter IS NULL THEN a.clones ELSE v.adapter=k.name END
         CROSS JOIN (SELECT unnest(range(0,:repeats)) AS repeat) r
         """,
         params=dict(seed=seed, repeats=repeats),
@@ -636,18 +708,34 @@ COMPARED = (
     "utmosv2",
     "voice_similarity",
     "phonemes_per_second",
+    "score",
     "passed",
     "evaluated",
     *(f"{name}_{count}" for name in LABELS for count in ("failed", "judged")),
 )
 
 
+# A take's mode. A row of `clips` gets the column when its adapter next runs; one without
+# it is a cloned take.
+TAKE_MODE = "coalesce(s.mode,'clone')"
+# The checks that apply to a take in either mode: a built-in voice has no reference to be
+# the wrong speaker of.
+SCORED = tuple(name for name in LABELS if name != "wrong_speaker")
+
+
 def _comparison_sql(by):
-    """The comparison per model and language, and per each column of `clips` in `by`: the
-    takes generated, the mean measurements, the checks passed, and per check the takes it
-    failed out of those it judged. A take whose generation failed counts 1.0 in WER and
-    CER, and every applicable check as not passed."""
-    group = ("model", "language", *by)
+    """The comparison per model, language and mode, and per each column of `clips` in
+    `by`: the takes generated, the mean measurements, the checks passed, and per check the
+    takes it failed out of those it judged. `score` is the mean over the `SCORED` checks
+    that judged a take of the share of takes each one passes. A take whose generation
+    failed counts 1.0 in WER and CER, and every applicable check as not passed."""
+    group = {column: "s." + column for column in ("model", "language", "mode", *by)}
+    group["mode"] = TAKE_MODE
+    shares = "+".join(
+        f"CASE WHEN sum(d.{name}_judged)>0 THEN 1-CAST(sum(d.{name}_failed) AS DOUBLE)/sum(d.{name}_judged) ELSE 0 END"
+        for name in SCORED
+    )
+    judging = "+".join(f"CASE WHEN sum(d.{name}_judged)>0 THEN 1 ELSE 0 END" for name in SCORED)
     checks = ",".join(
         f"max(CASE WHEN c.name='{name}' AND c.applicability<>'not_applicable' AND c.failed THEN 1 ELSE 0 END) AS {name}_failed,"
         f"max(CASE WHEN c.name='{name}' AND c.applicability<>'not_applicable' AND c.failed IS NOT NULL THEN 1 ELSE 0 END) AS {name}_judged"
@@ -657,8 +745,8 @@ def _comparison_sql(by):
         f"sum(d.{name}_{count}) AS {name}_{count}" for name in LABELS for count in ("failed", "judged")
     )
     return f"""
-        SELECT concat_ws(':', {",".join("s." + column for column in group)}) AS _id,
-               {",".join("s." + column for column in group)},
+        SELECT concat_ws(':', {",".join(group.values())}) AS _id,
+               {",".join(f"{value} AS {column}" for column, value in group.items())},
                {"max(s.speaker_name) AS speaker_name," if "speaker" in by else ""}
                count(*) AS takes,
                sum(CASE WHEN s.value.status='ok' THEN 1 ELSE 0 END) AS generated,
@@ -667,6 +755,7 @@ def _comparison_sql(by):
                avg(CAST(s.utmos.utmosv2 AS DOUBLE)) AS utmosv2,
                avg(CAST(s.voice.voice_similarity AS DOUBLE)) AS voice_similarity,
                avg(CAST(s.asr.phonemes_per_second AS DOUBLE)) AS phonemes_per_second,
+               ({shares})/nullif({judging},0) AS score,
                sum(d.passed) AS passed,
                sum(CASE WHEN s.value.status='ok' THEN d.evaluated ELSE d.applicable END) AS evaluated,
                {sums}
@@ -679,7 +768,7 @@ def _comparison_sql(by):
             FROM (SELECT _id,unnest(CAST(criteria AS ARRAY<STRUCT<name STRING, value DOUBLE, lower DOUBLE, upper DOUBLE, failed BOOLEAN, measure STRING, basis STRING, applicability STRING>>)) AS c FROM decisions)
             GROUP BY _id
         ) d ON s._id=d._id
-        GROUP BY {",".join("s." + column for column in group)}
+        GROUP BY {",".join(group.values())}
     """
 
 
@@ -755,6 +844,22 @@ def _decision_graph(p):
         controls.events,
         controls.artifacts,
     )
+    languages = p.view(
+        "language_calibration",
+        f"SELECT language AS _id,language,{groups} FROM clips WHERE model = 'references' GROUP BY language",
+        doc="The baseline of a voice without reference recordings: every recording of its language.",
+    )
+    languages["thresholds"] = fg.op(LanguageCalibration, name="calibrate_language")(
+        languages.language,
+        languages.acoustic,
+        languages.asr,
+        languages.identity,
+        languages.utmos,
+        languages.generated,
+        languages.features,
+        languages.events,
+        languages.artifacts,
+    )
     pronunciation_controls = p.view(
         "pronunciation_calibration",
         "SELECT language AS _id,language,array_agg(pronunciation ORDER BY id) AS scores FROM clips WHERE model = 'references' GROUP BY language",
@@ -771,7 +876,17 @@ def _decision_graph(p):
     )(repeats_table.embeddings, repeats_table.rates, repeats_table.profiles, repeats_table.durations)
     decisions = p.view(
         "decisions",
-        "SELECT s._id,s.model,s.text,s.value AS generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,s.events,s.artifacts,s.pronunciation,pc.thresholds AS pronunciation_calibration,c.thresholds AS calibration,r.consistency AS repeat_similarity FROM clips s JOIN voice_calibration c ON s.speaker=c.voice JOIN repeats r ON s.model=r.model AND s.speaker=r.speaker AND s.case_id=r.case_id JOIN pronunciation_calibration pc ON s.language=pc.language WHERE s.model <> 'references'",
+        f"""
+        SELECT s._id,s.model,s.text,s.value AS generated,s.features,s.acoustic,s.asr,s.voice,s.utmos,
+               s.events,s.artifacts,s.pronunciation,{TAKE_MODE} AS mode,pc.thresholds AS pronunciation_calibration,
+               c.thresholds AS calibration,l.thresholds AS language_calibration,
+               r.consistency AS repeat_similarity
+        FROM clips s LEFT JOIN voice_calibration c ON s.speaker=c.voice
+        JOIN language_calibration l ON s.language=l.language
+        JOIN repeats r ON s.model=r.model AND s.speaker=r.speaker AND s.case_id=r.case_id
+        JOIN pronunciation_calibration pc ON s.language=pc.language
+        WHERE s.model <> 'references'
+        """,
     )
     decisions["criteria"] = fg.op(BatchDecisions, name="criteria", batch=fg.Batch(max_items=32))(
         decisions.text,
@@ -787,6 +902,8 @@ def _decision_graph(p):
         decisions.artifacts,
         decisions.pronunciation,
         decisions.pronunciation_calibration,
+        decisions.mode,
+        decisions.language_calibration,
     )
     hard_names = ",".join("'" + name + "'" for name in sorted(HARD_GATES))
     aggregates = p.view(
@@ -821,4 +938,13 @@ def _decision_graph(p):
     )
     comparison = p.view("model_comparison", _comparison_sql(()))
     voices = p.view("voice_comparison", _comparison_sql(("speaker",)))
-    return [controls, pronunciation_controls, repeats_table, decisions, aggregates, comparison, voices]
+    return [
+        controls,
+        languages,
+        pronunciation_controls,
+        repeats_table,
+        decisions,
+        aggregates,
+        comparison,
+        voices,
+    ]

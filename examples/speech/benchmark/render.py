@@ -42,6 +42,8 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
         refs = voice.get("references") or [
             dict(id="reference", audio=voice.get("reference_audio"), text=voice.get("reference_text"))
         ]
+        if voice.get("adapter"):
+            refs = []  # a built-in voice
         rendered = []
         for ref in refs:
             path = ref.get("audio")

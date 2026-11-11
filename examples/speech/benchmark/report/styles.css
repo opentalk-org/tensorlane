@@ -1526,6 +1526,15 @@ tr:last-child th {
   flex-wrap: wrap;
   gap: 4px 10px;
 }
+.comparison-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.built-in-voice {
+  color: var(--muted);
+  font-size: 12px;
+}
 .model-comparison tbody a {
   color: var(--primary);
   text-decoration: underline;

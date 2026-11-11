@@ -2,7 +2,10 @@
 `mv_checkpoints` table. Pocket and Ming load local files: a deployment replaces their
 `spec` with the paths on its workers (`dataclasses.replace(ADAPTERS["ming"], spec=...)`)."""
 
-from examples.speech.benchmark.types import Adapter
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
+
+from examples.speech.benchmark import types
 from examples.speech.models import (
     audio8,
     audio8_01b,
@@ -50,6 +53,16 @@ from examples.speech.models import (
 )
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
+
+
+@dataclass(frozen=True)
+class Adapter(types.Adapter):
+    """An adapter that says which voices its model speaks in. `clones`: it speaks in the
+    voice of a reference recording. `voices`: the names of the model's built-in voices
+    per language; a take in one gets its name as `voice.parameters["voice"]`."""
+
+    clones: bool = True
+    voices: Mapping[types.Language, tuple[str, ...]] = field(default_factory=dict)
 
 
 def published(module, languages=("pl", "en"), env=None):
@@ -105,7 +118,11 @@ ADAPTERS = {
     "dia": published(dia, languages=("en",)),
     "step-editx": published(step_editx, languages=("en",)),
     "wavtts": published(wavtts, languages=("en",)),
-    "kokoro": published(kokoro, languages=("en",)),
+    "kokoro": replace(
+        published(kokoro, languages=("en",)),
+        clones=False,
+        voices={"en": ("af_heart", "af_bella", "am_fenrir", "am_michael")},
+    ),
     "ribt": published(ribt, languages=("en",)),
     "styletts2": published(styletts2, languages=("en",)),
     "zonos3-mini": published(zonos3_mini, languages=("en",)),

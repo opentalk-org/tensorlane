@@ -32,8 +32,8 @@ from examples.speech.benchmark.types import (
 )
 
 
-def stricter_calibration(voice, refs):
-    result = calibrate(voice, refs)
+def stricter_calibration(voice, refs, pooled=False):
+    result = calibrate(voice, refs, pooled)
     for limit in result.limits:
         if limit.name == "bad_quality":
             limit.lower = 4.5
@@ -143,10 +143,10 @@ class FixtureEmbed:
 
     def __call__(self, generated, reference_audio):
         return [
-            SpeakerEmbeddings("ok", [1.0, 0.0], [], [0.9, 0.19**0.5], "fixture")
+            SpeakerEmbeddings("ok", [1.0, 0.0], [], [0.9, 0.19**0.5] if reference else None, "fixture")
             if audio.status == "ok"
             else SpeakerEmbeddings("skipped")
-            for audio in generated
+            for audio, reference in zip(generated, reference_audio, strict=True)
         ]
 
 
@@ -459,9 +459,11 @@ class GuidedTests(unittest.TestCase):
             self.assertEqual(
                 [r["name"] for r in stored],
                 [
+                    "adapters",
                     "cases",
                     "clips",
                     "decisions",
+                    "language_calibration",
                     "model_comparison",
                     "models",
                     "mv_checkpoints",
@@ -556,6 +558,117 @@ class GuidedTests(unittest.TestCase):
             self.assertEqual((len(base["samples"]), len(trained["samples"])), (2, 2))
             self.assertEqual({r["model"] for r in trained["voice_ranking"]}, {"trained"})
             self.assertEqual(len(trained["voice_ranking"]), 1)
+
+    def test_built_in_voices_are_takes_beside_cloned_ones(self):
+        import fieldgraph as fg
+        from examples.speech.benchmark.run import SCORED
+        from examples.speech.models.adapters import Adapter as VoicedAdapter
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            voices = fixture_voices(root)
+            p = fg.project("tts-benchmark", store=str(root / "run/store"))
+            p.table("mv_checkpoints").append(
+                [
+                    dict(id=name, run_id="run", name=name, step=0, created_ms=0, blob=None)
+                    for name in ("cloner", "fixed", "either")
+                ]
+            )
+            models = {name: FixtureModel(str(root / f"calls-{name}.jsonl")) for name in ("cloner", "fixed")}
+            adapters = {
+                "cloner": Adapter(fixture_synth, models["cloner"]),
+                "fixed": VoicedAdapter(
+                    fixture_synth,
+                    models["fixed"],
+                    languages=("en",),
+                    clones=False,
+                    voices={"en": ("anna", "ben")},
+                ),
+                "either": VoicedAdapter(
+                    fixture_synth, models["cloner"], languages=("en",), voices={"en": ("cara",)}
+                ),
+            }
+            with fixture_models():
+                result = run_benchmark(
+                    ["cloner", "fixed", "either"],
+                    adapters=adapters,
+                    voices=voices,
+                    categories=["two_sentences"],
+                    output_dir=root / "run",
+                )
+            texts = [c for c in cases("full", "both") if c["category"] == "two_sentences"]
+            takes = {name: [s for s in result["samples"] if s["model"] == name] for name in adapters}
+            # A cloned take keeps its id: checkpoint, text, reference voice (named by its language) and repeat.
+            self.assertEqual(
+                {s["id"] for s in takes["cloner"]},
+                {f"cloner+{c['case_id']}+{c['language']}+{repeat}" for c in texts for repeat in (0, 1)},
+            )
+            self.assertEqual({s["mode"] for s in takes["cloner"]}, {"clone"})
+            english = next(c["case_id"] for c in texts if c["language"] == "en")
+            self.assertEqual(
+                {s["id"] for s in takes["fixed"]},
+                {f"fixed+{english}+fixed:{voice}+{repeat}" for voice in ("anna", "ben") for repeat in (0, 1)},
+            )
+            self.assertEqual({s["mode"] for s in takes["fixed"]}, {"built-in"})
+            self.assertEqual(
+                {(s["speaker"], s["mode"]) for s in takes["either"]},
+                {("en", "clone"), ("either:cara", "built-in")},
+            )
+            spoken = [json.loads(line) for line in (root / "calls-fixed.jsonl").read_text().splitlines()]
+            self.assertEqual(
+                {(r["voice"], r["reference"]) for r in spoken},
+                {("fixed:anna", "None"), ("fixed:ben", "None")},
+            )
+            named = p.sql("SELECT speaker_name,parameters FROM clips WHERE model = 'fixed'").to_pylist()
+            self.assertTrue(all(r["parameters"] == {"voice": r["speaker_name"]} for r in named), named)
+            for take in takes["fixed"]:
+                checks = take["criteria"]
+                self.assertEqual(
+                    (checks["wrong_speaker"]["applicability"], checks["wrong_speaker"]["failed"]),
+                    ("not_applicable", None),
+                )
+                self.assertIn("built-in voice", checks["wrong_speaker"]["basis"])
+                self.assertIsNone(take["metrics"]["voice_similarity"])
+                self.assertEqual(checks["inconsistent_generations"]["applicability"], "applicable")
+                self.assertIsNotNone(checks["inconsistent_generations"]["failed"])
+                self.assertIn("language baseline", checks["bad_quality"]["basis"])
+            for take in takes["cloner"]:
+                self.assertIsNotNone(take["criteria"]["wrong_speaker"]["failed"])
+                self.assertNotIn("language baseline", take["criteria"]["bad_quality"]["basis"])
+            compared = {(r["model"], r["language"], r["mode"]): r for r in result["run"]["model_comparison"]}
+            self.assertEqual(
+                set(compared),
+                {
+                    ("cloner", "en", "clone"),
+                    ("cloner", "pl", "clone"),
+                    ("fixed", "en", "built-in"),
+                    ("either", "en", "clone"),
+                    ("either", "en", "built-in"),
+                },
+            )
+            for row in compared.values():
+                shares = [
+                    1 - row[f"{name}_failed"] / row[f"{name}_judged"]
+                    for name in SCORED
+                    if row[f"{name}_judged"]
+                ]
+                self.assertAlmostEqual(row["score"], sum(shares) / len(shares))
+                self.assertEqual(row["wrong_speaker_judged"], row["takes"] * (row["mode"] == "clone"))
+                self.assertEqual(row["takes"], 4 if row["model"] == "fixed" else 2)
+            by_voice = {(r["model"], r["speaker"], r["mode"]) for r in result["run"]["voice_comparison"]}
+            self.assertIn(("fixed", "fixed:anna", "built-in"), by_voice)
+            self.assertIn(("either", "either:cara", "built-in"), by_voice)
+            built_in = {v["id"]: v for v in result["run"]["speakers"] if v.get("adapter")}
+            self.assertEqual(set(built_in), {"fixed:anna", "fixed:ben", "either:cara"})
+            page = render_benchmark(result, root / "page")
+            shown = json.loads(
+                page.read_text()
+                .split('<script id="benchmark-data" type="application/json">')[1]
+                .split("</script>")[0]
+            )
+            self.assertEqual(
+                [v["references"] for v in shown["run"]["speakers"] if v["id"] == "fixed:anna"], [[]]
+            )
 
     def test_missing_scores_and_failures_never_pass(self):
         refs = [
