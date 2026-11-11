@@ -80,6 +80,7 @@ function moveIn(element) {
     );
 }
 let languageFilter = "all",
+  languagesMerged = false,
   referenceSignature = "";
 function reviewKey(value) {
   let hash = 14695981039346656037n;
@@ -214,9 +215,8 @@ const modelPages = data.run.model_pages || [],
 function selectedContext() {
   return { screen, voice, clip: sample() };
 }
-function contextUrl(target) {
-  const url = new URL(target, location.href),
-    context = selectedContext();
+function contextUrl(target, context = selectedContext()) {
+  const url = new URL(target, location.href);
   url.searchParams.set("screen", context.screen);
   url.searchParams.set("voice", context.voice);
   url.searchParams.delete("filter_voice");
@@ -819,6 +819,48 @@ function criterionDetails(k, takes) {
   });
   return `<span class="score-popover"><button class="score-trigger" aria-label="Scores: ${esc(labels[k])}" aria-expanded="false">i</button><span class="score-tooltip"><strong>${esc(labels[k])}</strong><dl>${fields.map(([name, value]) => `<div><dt>${esc(name)}</dt><dd>${esc(value)}</dd></div>`).join("")}</dl></span></span>`;
 }
+// One row per model: counts are summed, and each mean is weighted by the takes it averages.
+function mergeLanguages(rows) {
+  const models = new Map();
+  for (const r of rows) models.set(r.model, [...(models.get(r.model) || []), r]);
+  return [...models.values()].map((parts) => {
+    const merged = {
+      model: parts[0].model,
+      language: [...new Set(parts.map((r) => r.language))].sort().join("+"),
+    };
+    for (const k of Object.keys(parts[0]))
+      if (/^(takes|generated|passed|evaluated)$|_(failed|judged)$/.test(k))
+        merged[k] = parts.reduce((sum, r) => sum + (r[k] || 0), 0);
+    for (const [k, weight] of [
+      ["wer", "takes"],
+      ["cer", "takes"],
+      ["utmosv2", "generated"],
+      ["voice_similarity", "generated"],
+      ["phonemes_per_second", "generated"],
+    ]) {
+      const valued = parts.filter((r) => r[k] != null && r[weight]),
+        total = valued.reduce((sum, r) => sum + r[weight], 0);
+      merged[k] = total
+        ? valued.reduce((sum, r) => sum + r[k] * r[weight], 0) / total
+        : null;
+    }
+    return merged;
+  });
+}
+// The link a comparison row opens: its model's page, and for a voice's row that voice
+// in Review at its first entry.
+function comparisonLink(r, byVoice) {
+  const page = modelPages.find(
+    (m) => (m.label || m.id) === r.model && m.available !== false,
+  );
+  const here = page?.id === currentModel;
+  if (!page || (byVoice && here && !reviewSamples(r.speaker).length))
+    return esc(r.model);
+  const context = byVoice
+    ? { screen: "review", voice: r.speaker, clip: null }
+    : selectedContext();
+  return `<a href="${esc(contextUrl(here ? location.href : page.url, context))}" ${here ? `data-open-here="${esc(byVoice ? r.speaker : "")}"` : ""}>${esc(r.model)}</a>`;
+}
 // One comparison table: per model and language, or per model, language and voice.
 function renderComparison(target, rows, sort, byVoice) {
   const number = (value, digits = 3) =>
@@ -844,19 +886,21 @@ function renderComparison(target, rows, sort, byVoice) {
       (r) => share(r.passed, r.evaluated),
       (r) => `${percent(share(r.passed, r.evaluated))} (${r.passed}/${r.evaluated})`,
     ],
-    // Per check: the takes it failed, of those it judged.
+    // Per check, under its question: the takes that pass it, of those it judged.
     ...checks.map((k) => [
-      `${labels[k]}, failed`,
-      (r) => share(r[k + "_failed"], r[k + "_judged"]),
+      labels[k],
+      (r) => share(r[k + "_judged"] - r[k + "_failed"], r[k + "_judged"]),
       (r) =>
         r[k + "_judged"]
-          ? `${percent(share(r[k + "_failed"], r[k + "_judged"]))} (${r[k + "_failed"]}/${r[k + "_judged"]})`
+          ? `${percent(share(r[k + "_judged"] - r[k + "_failed"], r[k + "_judged"]))} (${r[k + "_judged"] - r[k + "_failed"]}/${r[k + "_judged"]})`
           : "—",
     ]),
   ];
   rows = rows.filter(
     (r) => languageFilter === "all" || r.language === languageFilter,
   );
+  const mergeable = !byVoice && languageFilter === "all";
+  if (mergeable && languagesMerged) rows = mergeLanguages(rows);
   if (sort.column != null) {
     const key = columns[sort.column][1],
       sign = sort.descending ? -1 : 1;
@@ -871,7 +915,7 @@ function renderComparison(target, rows, sort, byVoice) {
   const heading = ([title], column) =>
     `<th aria-sort="${sort.column !== column ? "none" : sort.descending ? "descending" : "ascending"}"><button data-sort="${column}" data-sort-table="${target}">${esc(title)}</button></th>`;
   $(target).innerHTML =
-    `<div class="model-comparison"><h2>${byVoice ? "Models and voices" : "Models"}</h2><div class="comparison-scroll"><table><thead><tr>${columns.map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${columns.map(([title, , text], i) => (i === 0 ? `<th scope="row">${esc(text(r))}</th>` : `<td data-label="${esc(title)}">${esc(text(r))}</td>`)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
+    `<div class="model-comparison"><div class="comparison-heading"><h2>${byVoice ? "Models and voices" : "Models"}</h2>${byVoice ? "" : `<div class="segmented" role="group" aria-label="Languages">${[["Per language", false], ["Languages merged", true]].map(([title, merged]) => `<button data-merged="${merged}" aria-pressed="${mergeable && merged === languagesMerged}" class="${mergeable && merged === languagesMerged ? "active" : ""}" ${mergeable ? "" : "disabled"}>${title}</button>`).join("")}</div>`}</div><div class="comparison-scroll"><table><thead><tr>${columns.map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${columns.map(([title, , text], i) => (i === 0 ? `<th scope="row">${comparisonLink(r, byVoice)}</th>` : `<td data-label="${esc(title)}">${esc(text(r))}</td>`)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
 }
 function renderComparisons() {
   renderComparison("summary-models", comparisonRows, comparisonSort.models, false);
@@ -1137,10 +1181,30 @@ document.addEventListener("click", (e) => {
     sort.column = column;
     renderComparisons();
   }
+  const mergedButton = e.target.closest("[data-merged]");
+  if (mergedButton) {
+    languagesMerged = mergedButton.dataset.merged === "true";
+    renderComparisons();
+    $("summary-models")
+      .querySelector(`[data-merged="${languagesMerged}"]`)
+      .focus();
+  }
+  // A row of the model this page shows needs no page load.
+  const openHere = e.target.closest("[data-open-here]");
+  if (openHere && !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) {
+    e.preventDefault();
+    $("model-switch").value = currentModel;
+    if (openHere.dataset.openHere) {
+      voice = openHere.dataset.openHere;
+      index = 0;
+      persist();
+      show("review");
+    }
+  }
   const languageButton = e.target.closest("[data-language]");
   if (languageButton && languageButton.tagName === "BUTTON") {
     languageFilter = languageButton.dataset.language;
-    for (const b of document.querySelectorAll(".segmented button"))
+    for (const b of document.querySelectorAll("button[data-language]"))
       b.classList.toggle("active", b === languageButton);
     ranking();
   }
@@ -1236,6 +1300,14 @@ if (incomingClip < 0)
 if (incomingClip < 0)
   incomingClip = matchingEntry(samples(), incoming.get("case_id"));
 if (incomingClip >= 0) index = incomingClip;
+// A link to a voice this model has no takes for opens Voices.
+const incomingScreen =
+  incoming.get("screen") === "review" &&
+  incoming.get("voice") &&
+  incoming.get("voice") !== voice &&
+  !incoming.get("case_id")
+    ? "ranking"
+    : incoming.get("screen");
 $("voice").value = voice;
 $("model-switch").innerHTML = modelPages
   .map(
@@ -1251,10 +1323,10 @@ $("model-switch").onchange = () => {
     location.assign(contextUrl(target.url));
 };
 show(
-  ["review", "results"].includes(incoming.get("screen"))
-    ? incoming.get("screen") === "results" && incoming.get("case_id")
+  ["review", "results"].includes(incomingScreen)
+    ? incomingScreen === "results" && incoming.get("case_id")
       ? "review"
-      : incoming.get("screen")
+      : incomingScreen
     : "ranking",
 );
 
