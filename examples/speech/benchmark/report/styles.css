@@ -1500,3 +1500,16 @@ tr:last-child th {
   font-weight: 700;
   cursor: help;
 }
+.model-comparison thead button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font-weight: inherit;
+  cursor: pointer;
+}
+.model-comparison th[aria-sort="ascending"] button::after {
+  content: " ↑";
+}
+.model-comparison th[aria-sort="descending"] button::after {
+  content: " ↓";
+}

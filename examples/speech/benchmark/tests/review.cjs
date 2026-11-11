@@ -578,6 +578,17 @@ async function playerChecks(page) {
         [...data.voices].sort(),
         `Unreachable voices ${size}`,
       );
+      // A column heading sorts the comparison; a second click reverses it.
+      const sorted = async () =>
+        page
+          .locator("#ranking .model-comparison tbody tr")
+          .evaluateAll((rows) => rows.map((r) => parseFloat(r.children[3].textContent)));
+      await page.locator('#ranking .model-comparison [data-sort="3"]').click();
+      let wer = await sorted();
+      assert.deepEqual(wer, [...wer].sort((a, b) => a - b), `WER ascending ${size}`);
+      await page.locator('#ranking .model-comparison [data-sort="3"]').click();
+      wer = await sorted();
+      assert.deepEqual(wer, [...wer].sort((a, b) => b - a), `WER descending ${size}`);
       assert.ok(voices.reached, `Voices ${size}: the last card is out of reach`);
       assert.ok(voices.fixed, `Voices ${size}: the document scrolls`);
       await screenshot(page, process.argv[3], `-voices-${size}`);

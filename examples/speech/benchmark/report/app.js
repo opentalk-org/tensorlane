@@ -136,6 +136,7 @@ function answerOf(take, k) {
   if (review && k in review) return review[k] ?? undefined;
   return typeof automatic === "boolean" ? automatic : undefined;
 }
+const comparisonSort = { column: null, descending: false };
 let checksPage = 0,
   textPage = 0;
 let currentEntryId = null;
@@ -822,8 +823,32 @@ function renderModelComparison(rows) {
     "Phonemes/s",
     "Checks passed",
   ];
+  const keys = [
+    (r) => r.model,
+    (r) => r.language,
+    (r) => r.generated,
+    (r) => r.wer,
+    (r) => r.cer,
+    (r) => r.utmosv2,
+    (r) => r.voice_similarity,
+    (r) => r.phonemes_per_second,
+    (r) => (r.evaluated ? r.passed / r.evaluated : null),
+  ];
+  if (comparisonSort.column != null) {
+    const key = keys[comparisonSort.column],
+      sign = comparisonSort.descending ? -1 : 1;
+    // A model without a value stays last in either direction.
+    rows = [...rows].sort((a, b) => {
+      const x = key(a),
+        y = key(b);
+      if (x == null || y == null) return (x == null) - (y == null);
+      return sign * (typeof x === "string" ? x.localeCompare(y) : x - y);
+    });
+  }
+  const heading = (title, column) =>
+    `<th aria-sort="${comparisonSort.column !== column ? "none" : comparisonSort.descending ? "descending" : "ascending"}"><button data-sort="${column}">${title}</button></th>`;
   $("summary-models").innerHTML =
-    `<div class="model-comparison"><table><thead><tr><th>Model</th>${titles.map((title) => `<th>${title}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.model)}</th>${[r.language.toUpperCase(), `${r.generated}/${r.takes}`, percent(r.wer), percent(r.cer), number(r.utmosv2), number(r.voice_similarity), number(r.phonemes_per_second, 2), `${r.passed}/${r.evaluated}`].map((value, i) => `<td data-label="${titles[i]}">${esc(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    `<div class="model-comparison"><table><thead><tr>${["Model", ...titles].map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr><th scope="row">${esc(r.model)}</th>${[r.language.toUpperCase(), `${r.generated}/${r.takes}`, percent(r.wer), percent(r.cer), number(r.utmosv2), number(r.voice_similarity), number(r.phonemes_per_second, 2), `${r.passed}/${r.evaluated}`].map((value, i) => `<td data-label="${titles[i]}">${esc(value)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 function results() {
   const voices = summaryAllVoices
@@ -993,6 +1018,14 @@ document.addEventListener("click", (e) => {
   const voiceCard = e.target.closest("[data-select-voice]");
   if (voiceCard && !e.target.closest("button, audio, select, label"))
     selectVoice(voiceCard.dataset.selectVoice);
+  const sortButton = e.target.closest("[data-sort]");
+  if (sortButton) {
+    const column = Number(sortButton.dataset.sort);
+    comparisonSort.descending =
+      comparisonSort.column === column && !comparisonSort.descending;
+    comparisonSort.column = column;
+    renderModelComparison(comparisonRows);
+  }
   const languageButton = e.target.closest("[data-language]");
   if (languageButton && languageButton.tagName === "BUTTON") {
     languageFilter = languageButton.dataset.language;
