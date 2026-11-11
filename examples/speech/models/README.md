@@ -63,7 +63,7 @@ because the published code has no batched call or draws every row from one rando
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | Audio8 TTS 0.6B (compiled) | `audio8_fast.py` | 601M | 11; Polish: yes | audio + text | loop | `audio8_fast_env/` | run on CUDA; CUDA only |
 | Audio8 TTS Preview 0.1B | `audio8_01b.py` | 170M | 8 on the model card (page: 11); Polish: no | audio + text | real | `audio8_fast_env/` | not run |
-| Audio8 TTS Realistic 0.6B | `audio8_realistic.py` | 601M | 23; Polish: yes | audio + text | real | `audio8_fast_env/` | not run; one failing row fails its whole batch |
+| Audio8 TTS Realistic 0.6B | `audio8_realistic.py` | 601M | 23; Polish: yes | audio + text | loop on CUDA, real elsewhere | `audio8_fast_env/` | run on CUDA in the compiled loop of `audio8_fast.py`, Polish and English: 1.7 s per take after an 11 s first take, 3 GB of GPU memory; word error rate 3.6% on the 136 English takes and 8% on 29 Polish ones, and a one-word text is sometimes followed by "said"; its Transformers code on padded batches of 16 takes 2.3 s per take and 12 GB, and was not run on a CPU |
 | AuK | `auk.py` | 1.53B | zh, en; Polish: no | audio | loop | `auk_env/` | not run |
 | AuK-Flash | `auk_flash.py` | 1.53B | zh, en; Polish: no | audio | loop | `auk_env/` | not run |
 | AuroraTTS-100K | `auroratts.py` | 95.6K | en; Polish: no | no, one voice | loop | `auroratts_env/` | not run; fetches NLTK data at first use |

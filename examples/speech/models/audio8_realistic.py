@@ -1,18 +1,38 @@
 """Audio8 TTS Realistic 0.6B: a 601M dual-autoregressive model with its own 44.1 kHz codec,
-run from its published Transformers code. 23 languages (Polish and English included),
-Apache 2.0, clones the voice of a reference recording and its transcript.
+a fine-tune of Audio8 TTS Preview 0.6B with the same code. On CUDA it runs in that model's
+compiled loop (`audio8_fast.py`, one utterance per call), elsewhere from its published
+Transformers code. 23 languages (Polish and English included), Apache 2.0, clones the voice
+of a reference recording and its transcript.
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA. The compiled loop takes 1.7 s per take after an
+11 s first take, in 3 GB of GPU memory, at 3.6% word error rate on the 136 English takes and
+8% on 29 Polish ones; a one-word text is sometimes followed by "said". A transcript in
+capitals put in sentence case does not change that (4.2% on the same 136 takes). The
+Transformers code on padded batches of 16 takes 86 ms a frame whatever the batch: 2.3 s per
+take, in 12 GB. It was not run on a CPU.
 """
 
 from functools import cache
 
+from examples.speech.models.audio8_fast import batch_audio8_fast
 from examples.speech.models.checkpoints import checkpoint_file
 from examples.speech.models.takes import take
 
 MODEL_ID = "Edge0/Audio8-TTS-Realistic-0.6b"
 MODEL_REVISION = "23c305cc013fde378edb459f538317043c993a74"
 WEIGHTS = "model.safetensors"
+
+
+def batch_audio8_realistic(spec, requests):
+    """One audio per request, or the exception that take failed with, at the sampling
+    settings of this model's card: the takes of `batch_audio8_fast` on CUDA, and of
+    `batch_audio8_transformers` elsewhere."""
+    import torch
+
+    settings = dict(temperature=0.8, top_p=0.95, top_k=50)
+    settings.update(spec.get("inference", {}))
+    batch = batch_audio8_fast if torch.cuda.is_available() else batch_audio8_transformers
+    return batch({**spec, "inference": settings}, requests)
 
 
 @cache
@@ -33,10 +53,10 @@ def load_audio8_realistic(model_id, revision, checkpoint):
     return processor, model
 
 
-def batch_audio8_realistic(spec, requests):
+def batch_audio8_transformers(spec, requests):
     """One audio per request, or the exception that take failed with. Takes with a reference
-    and takes without one run as two padded batches; a batch that fails fails each of its
-    takes. Each take samples from its own seed's stream; half-precision arithmetic over a
+    and takes without one run as two padded batches; a batch that fails runs its takes one
+    by one. Each take samples from its own seed's stream; half-precision arithmetic over a
     padded batch still makes its exact audio vary with the batch it ran in."""
     processor, model = load_audio8_realistic(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(max_new_tokens=1024, temperature=0.8, top_p=0.95, top_k=50)
@@ -56,16 +76,20 @@ def batch_audio8_realistic(spec, requests):
             generated = model.generate(**inputs, do_sample=True, return_dict_in_generate=True, **settings)
             waveforms, lengths = model.decode_audio(generated.codes)
         except Exception as error:
-            for i in indices:
-                outputs[i] = error
-            continue
+            failure = error
+        else:
+            failure = None
         finally:
             del model._sample
         for row, i in enumerate(indices):
-            samples = waveforms[row, : int(lengths[row])].float().cpu().numpy()
-            outputs[i] = take(
-                "Audio8", samples, model.config.codec_sample_rate, capped=not bool(generated.finished[row])
-            )
+            if failure is None:
+                samples = waveforms[row, : int(lengths[row])].float().cpu().numpy()
+                capped = not bool(generated.finished[row])
+                outputs[i] = take("Audio8", samples, model.config.codec_sample_rate, capped=capped)
+            elif len(indices) == 1:
+                outputs[i] = failure
+            else:
+                (outputs[i],) = batch_audio8_transformers(spec, [requests[i]])
     return outputs
 
 

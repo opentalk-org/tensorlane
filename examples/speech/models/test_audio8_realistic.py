@@ -11,6 +11,7 @@ from examples.speech.models import audio8_realistic
 from examples.speech.models.audio8_realistic import (
     _sampler,
     batch_audio8_realistic,
+    batch_audio8_transformers,
     synthesize_audio8_realistic,
 )
 
@@ -49,7 +50,7 @@ class Audio8RealisticTests(unittest.TestCase):
     def run_batch(self, requests):
         model = Model()
         with patch.object(audio8_realistic, "load_audio8_realistic", return_value=(processor, model)) as load:
-            return model, load, batch_audio8_realistic(SPEC, requests)
+            return model, load, batch_audio8_transformers(SPEC, requests)
 
     def test_batch_cuts_each_take_and_records_its_failure(self):
         model, load, (first, capped, empty) = self.run_batch(self.requests(3))
@@ -75,14 +76,19 @@ class Audio8RealisticTests(unittest.TestCase):
         self.assertEqual((first[0], second[0]), (first[1], second[1]))
         self.assertNotEqual(first[0], second[0])
 
-    def test_takes_without_a_reference_run_apart_and_a_failed_batch_fails_its_takes(self):
+    def test_takes_without_a_reference_run_apart_and_a_failed_batch_runs_its_takes_one_by_one(self):
         referenced, plain = self.requests(1)[0], self.requests(1, reference=None)[0]
         unspeakable = SynthesisRequest("", "pl", referenced.voice, 50, "test")
         model, _, outputs = self.run_batch([referenced, plain, unspeakable])
-        self.assertIsInstance(outputs[0], ValueError)
-        self.assertIs(outputs[2], outputs[0])
-        self.assertEqual(len(outputs[1].samples), 6)
-        self.assertEqual([call["prompt"] for call in model.calls], [{"text": ["Text 0."]}])
+        self.assertEqual([len(outputs[0].samples), len(outputs[1].samples)], [6, 6])
+        self.assertIsInstance(outputs[2], ValueError)
+        self.assertEqual(
+            [call["prompt"] for call in model.calls],
+            [
+                {"text": ["Text 0."], "reference_audio": ["/ref.wav"], "reference_text": ["Original."]},
+                {"text": ["Text 0."]},
+            ],
+        )
         self.assertFalse(hasattr(model, "_sample"))
 
     def test_loader_pins_the_revision_and_loads_a_checkpoint(self):
@@ -105,8 +111,29 @@ class Audio8RealisticTests(unittest.TestCase):
             patch.object(audio8_realistic, "load_audio8_realistic", return_value=(processor, model)) as load,
             patch.object(audio8_realistic, "checkpoint_file", return_value="/row.safetensors"),
         ):
-            batch_audio8_realistic(SPEC, self.requests(1))
+            batch_audio8_transformers(SPEC, self.requests(1))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/row.safetensors"))
+
+    def test_on_cuda_the_takes_are_the_compiled_loop_with_the_cards_sampling(self):
+        requests = self.requests(2)
+        spec = {**SPEC, "inference": {"temperature": 0.6}}
+        with (
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(audio8_realistic, "batch_audio8_fast", return_value=["first", "second"]) as fast,
+        ):
+            self.assertEqual(batch_audio8_realistic(spec, requests), ["first", "second"])
+        sent, takes = fast.call_args.args
+        self.assertEqual(sent, {**SPEC, "inference": {"temperature": 0.6, "top_p": 0.95, "top_k": 50}})
+        self.assertEqual(takes, requests)
+        self.assertEqual(spec["inference"], {"temperature": 0.6})
+
+    def test_without_cuda_the_takes_are_the_transformers_batches(self):
+        with (
+            patch.object(torch.cuda, "is_available", return_value=False),
+            patch.object(audio8_realistic, "batch_audio8_transformers", return_value=["take"]) as batch,
+        ):
+            self.assertEqual(batch_audio8_realistic(SPEC, self.requests(1)), ["take"])
+        self.assertEqual(batch.call_args.args[0]["inference"]["max_new_tokens"], 4)
 
     def test_one_take_is_a_batch_of_one(self):
         with (
