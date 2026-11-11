@@ -82,7 +82,7 @@ because the published code has no batched call or draws every row from one rando
 | Fish Speech S2-Pro | `fish_s2.py` | 4B (safetensors: 4.56B) | 80+; Polish: yes | audio + text | loop | `fish_s2_env/` | run on CUDA; compiles for about 6 minutes at load; 21 GB of GPU memory |
 | Higgs Audio v3 TTS | `higgs_v3.py` | 4B (safetensors: 4.65B) | 100; Polish: yes | audio + text | loop | `higgs_v3_env/` | not run; uses the mlx-audio port on MLX CUDA, because Boson publishes a server only |
 | Hojo-TTS-Light 40M | `hojo_40m.py` | 84.5M | zh, en; Polish: no | no, fixed voices | loop | `hojo_40m_env/` | not run; runs upstream's `onnx_model.py`, fetched at a pinned commit at load |
-| Hojo-TTS-Light 80M | `hojo_80m.py` | 167M | zh, en; Polish: no | audio + text | loop | `hojo_40m_env/` | not run; as Hojo 40M |
+| Hojo-TTS-Light 80M | `hojo_80m.py` | 167M | zh, en; Polish: no | audio + text | loop | `hojo_40m_env/` | run on CUDA (ONNX Runtime, the language model's cache kept on the GPU), English: 3.7 s per take after an 8 s first take (10.5 s per take with the runtime's own loop), 3 GB of GPU memory; word error rate 12% on 24 takes: 2% on sentences, and a text of one or two words is sometimes said twice or followed by the end of the reference; runs upstream's `onnx_model.py`, fetched at a pinned commit at load; numpy 2.5.4, where upstream asks for numpy below 2 |
 | IndexTTS-2 | `indextts.py` | 1.5B | zh, en; Polish: no | audio | loop | `indextts_env/` | not run; auxiliary models unpinned |
 | IndexTTS-2.5 | `indextts25.py` | 0.97B | zh, en, ja, es, ar; Polish: no | audio | loop | `indextts25_env/` | not run; auxiliary models unpinned |
 | Inflect-Micro v2 | `inflect_micro.py` | 9.36M | en; Polish: no | no, one voice | loop | `inflect_micro_env/` | not run; cap not observable |
@@ -105,7 +105,7 @@ because the published code has no batched call or draws every row from one rando
 | MioTTS 0.1B | `miotts_01b.py` | 0.1B | en, ja; Polish: no | audio | loop | `miotts_01b_env/` | not run; upstream publishes a server, the adapter generates with transformers |
 | MioTTS 0.6B | `miotts_06b.py` | 0.6B | en, ja; Polish: no | audio | loop | `miotts_01b_env/` | not run; as MioTTS 0.1B |
 | MiraTTS | `miratts.py` | 0.5B | en; Polish: no | audio | real | `miratts_env/` | not run; CUDA only; model card licence is CC-BY-NC-SA 4.0 (page: MIT) |
-| MOSS-TTS-Nano | `moss_tts_nano.py` | 100M | 20 on the model card; Polish: yes | audio | loop | `moss_tts_nano_env/` | not run |
+| MOSS-TTS-Nano | `moss_tts_nano.py` | 100M | 20 on the model card; Polish: yes | audio | real | `moss_tts_nano_env/` | run on CUDA (bfloat16), Polish and English: 0.6 s per take in batches of 16 after a 12 s first batch (4 s per take one at a time), 2 GB of GPU memory; word error rate 6% in English and 24% in Polish on 48 takes, the same one take at a time; the lock uses torch 2.8.0: the PyPI wheel of 2.7.0, which upstream pins, has no CUDA kernels for an RTX 5090 |
 | NeuTTS Air | `neutts_air.py` | 748M | en; Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository; cap not observable |
 | NeuTTS Nano | `neutts_nano.py` | 229M | en (this repository); Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository |
 | OmniVoice | `omnivoice.py` | ~1B | 600+; Polish: yes | audio + text | loop | `omnivoice_env/` | run on CUDA (float16), Polish and English: 1.1 s per take |

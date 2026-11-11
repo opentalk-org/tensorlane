@@ -12,8 +12,10 @@ from examples.speech.models import (
     f5tts,
     fish_15,
     fish_s2,
+    hojo_80m,
     kittentts2,
     longcat_1b,
+    moss_tts_nano,
     omnivoice,
     pocket_base,
 )
@@ -21,13 +23,14 @@ from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
 
 
-def published(module, languages=("pl", "en")):
-    """The adapter of a model run from its published revision, in its own environment."""
+def published(module, languages=("pl", "en"), env=None):
+    """The adapter of a model run from its published revision, in its own environment or
+    the one it shares with another model."""
     name = module.__name__.rsplit(".", 1)[1]
     return Adapter(
         getattr(module, f"synthesize_{name}"),
         dict(model_id=module.MODEL_ID, revision=module.MODEL_REVISION),
-        env=f"examples/speech/models/{name}_env",
+        env=f"examples/speech/models/{env or name}_env",
         languages=languages,
         revision=module.MODEL_REVISION,
     )
@@ -50,6 +53,8 @@ ADAPTERS = {
     "kittentts2": published(kittentts2),
     "f5tts": published(f5tts, languages=("en",)),
     "cosyvoice": published(cosyvoice, languages=("en",)),
+    "moss-tts-nano": published(moss_tts_nano),
+    "hojo-80m": published(hojo_80m, languages=("en",), env="hojo_40m"),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
