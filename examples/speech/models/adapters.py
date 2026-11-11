@@ -14,6 +14,7 @@ from examples.speech.models import (
     f5tts,
     fish_15,
     fish_s2,
+    higgs_v3,
     hojo_80m,
     indextts25,
     kittentts2,
@@ -65,6 +66,7 @@ ADAPTERS = {
     "sopro": published(sopro, languages=("en",)),
     "voxcpm": published(voxcpm),
     "audio8-01b": published(audio8_01b, languages=("en",), env="audio8_fast"),
+    "higgs-v3": published(higgs_v3),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
