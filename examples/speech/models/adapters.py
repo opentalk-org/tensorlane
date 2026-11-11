@@ -20,6 +20,7 @@ from examples.speech.models import (
     cosyvoice,
     dia,
     dots_tts,
+    dramabox,
     echo,
     f5tts,
     fish_15,
@@ -131,6 +132,7 @@ ADAPTERS = {
     "auk-flash": published(auk_flash, languages=("en",), env="auk"),
     "auk": published(auk, languages=("en",)),
     "zonos": published(zonos),
+    "dramabox": published(dramabox, languages=("en",)),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,
