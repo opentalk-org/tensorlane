@@ -1519,6 +1519,21 @@ tr:last-child th {
   font-weight: inherit;
   cursor: pointer;
 }
+.comparison-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.model-comparison tbody a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.model-comparison tbody a:hover {
+  text-decoration-thickness: 2px;
+}
 .model-comparison th[aria-sort="ascending"] button::after {
   content: " ↑";
 }

@@ -595,17 +595,20 @@ async function playerChecks(page) {
         [...data.voices].sort(),
         `Unreachable voices ${size}`,
       );
-      // A column heading sorts the comparison; a second click reverses it.
-      const sorted = async () =>
-        page
-          .locator("#ranking .model-comparison tbody tr")
-          .evaluateAll((rows) => rows.map((r) => parseFloat(r.children[3].textContent)));
-      await page.locator('#ranking .model-comparison [data-sort="3"]').click();
-      let wer = await sorted();
-      assert.deepEqual(wer, [...wer].sort((a, b) => a - b), `WER ascending ${size}`);
-      await page.locator('#ranking .model-comparison [data-sort="3"]').click();
-      wer = await sorted();
-      assert.deepEqual(wer, [...wer].sort((a, b) => b - a), `WER descending ${size}`);
+      // A column heading sorts the comparison; a second click reverses it. The narrow
+      // layout shows each row as a card, without headings.
+      if (viewport.width > 390) {
+        const sorted = async () =>
+          page
+            .locator("#summary-models tbody tr")
+            .evaluateAll((rows) => rows.map((r) => parseFloat(r.children[2].textContent)));
+        await page.locator('#summary-models [data-sort="2"]').click();
+        let wer = await sorted();
+        assert.deepEqual(wer, [...wer].sort((a, b) => a - b), `WER ascending ${size}`);
+        await page.locator('#summary-models [data-sort="2"]').click();
+        wer = await sorted();
+        assert.deepEqual(wer, [...wer].sort((a, b) => b - a), `WER descending ${size}`);
+      }
       assert.ok(voices.reached, `Voices ${size}: the end of the view is out of reach`);
       assert.ok(voices.cardsFirst, `Voices ${size}: the cards are not above the comparison`);
       assert.ok(voices.fixed, `Voices ${size}: the document scrolls`);
@@ -701,6 +704,99 @@ async function playerChecks(page) {
       await screenshot(page, process.argv[3], `-review-${size}`);
     }
 
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.locator('[data-screen="ranking"]').click();
+    await page.locator('[data-language="all"]').click();
+    if (data.comparisons) {
+      // Merged languages: one row per model, counts summed, means weighted by their takes.
+      const expected = await page.evaluate(() => {
+        const rows = data.model_comparison.filter(
+            (r) => r.model === data.model_comparison[0].model,
+          ),
+          sum = (k) => rows.reduce((n, r) => n + r[k], 0),
+          wer = rows.reduce((n, r) => n + r.wer * r.takes, 0) / sum("takes");
+        return {
+          models: new Set(data.model_comparison.map((r) => r.model)).size,
+          model: rows[0].model,
+          language: [...new Set(rows.map((r) => r.language.toUpperCase()))]
+            .sort()
+            .join("+"),
+          wer: `${(wer * 100).toFixed(1)}%`,
+          passed: `(${sum("passed")}/${sum("evaluated")})`,
+        };
+      });
+      await page.locator('#summary-models [data-merged="true"]').focus();
+      await page.keyboard.press("Enter");
+      const merged = await page
+        .locator("#summary-models tbody tr")
+        .evaluateAll((rows) =>
+          rows.map((r) => [...r.children].map((c) => c.textContent)),
+        );
+      assert.equal(merged.length, expected.models, "Merged rows");
+      const row = merged.find((r) => r[0] === expected.model);
+      assert.deepEqual(
+        [row[1], row[2], row[7].split(" ")[1]],
+        [expected.language, expected.wer, expected.passed],
+        "Merged cells",
+      );
+      await page.locator('[data-language="en"]').click();
+      assert.equal(
+        await page.locator("#summary-models [data-merged]:disabled").count(),
+        2,
+        "A language filter leaves nothing to merge",
+      );
+      await page.locator('[data-language="all"]').click();
+      await page.locator('#summary-models [data-merged="false"]').click();
+      assert.equal(
+        await page.locator("#summary-models tbody tr").count(),
+        data.comparisons,
+      );
+    }
+    // A voice's row of this page's model opens Review at that voice's first entry,
+    // whatever the order of the table; the model's own row stays on the page.
+    const ownRows = page.locator("#summary-voices tbody a[data-open-here]");
+    if (await ownRows.count()) {
+      await page.locator('#summary-voices [data-sort="1"]').click();
+      await page.locator('#summary-voices [data-sort="1"]').click();
+      const opened = await ownRows.last().getAttribute("data-open-here");
+      await page.evaluate(() => (index = 1));
+      await ownRows.last().focus();
+      await page.keyboard.press("Enter");
+      await page.locator("#review:visible").waitFor();
+      assert.deepEqual(
+        await page.evaluate(() => [voice, index, $("voice").value]),
+        [opened, 0, opened],
+        "A voice's row opens its first entry",
+      );
+      await page.locator('[data-screen="ranking"]').click();
+      await page.locator("#summary-models tbody a[data-open-here]").first().click();
+      assert.ok(await page.locator("#ranking").isVisible());
+    }
+    const otherRow = page.locator(
+      "#summary-voices tbody a:not([data-open-here])",
+    );
+    if (process.env.CHECK_MODEL_SWITCH && (await otherRow.count())) {
+      const here = page.url(),
+        href = new URL(await otherRow.first().getAttribute("href"), here);
+      await Promise.all([page.waitForEvent("load"), otherRow.first().click()]);
+      await page.locator("#review:visible").waitFor();
+      assert.equal(new URL(page.url()).pathname, href.pathname);
+      assert.deepEqual(
+        await page.evaluate(() => [voice, index, $("model-switch").value === currentModel]),
+        [href.searchParams.get("voice"), 0, true],
+        "Another model's voice row opens its first entry",
+      );
+      await page.goto(here);
+      const otherModel = page.locator(
+        "#summary-models tbody a:not([data-open-here])",
+      );
+      await Promise.all([page.waitForEvent("load"), otherModel.first().click()]);
+      await page.locator("#ranking:visible").waitFor();
+      assert.notEqual(new URL(page.url()).pathname, new URL(here).pathname);
+      await page.goto(here);
+    }
+    await page.setViewportSize({ width: 390, height: 650 });
+    await page.locator('[data-screen="review"]').click();
     if (
       process.env.CHECK_MODEL_SWITCH &&
       (await page.locator("#model-switch option:not(:disabled)").count()) > 1
