@@ -43,6 +43,7 @@ from examples.speech.models import (
     voxcpm,
     wavtts,
     zipvoice,
+    zonos3_mini,
 )
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
@@ -104,6 +105,7 @@ ADAPTERS = {
     "kokoro": published(kokoro, languages=("en",)),
     "ribt": published(ribt, languages=("en",)),
     "styletts2": published(styletts2, languages=("en",)),
+    "zonos3-mini": published(zonos3_mini, languages=("en",)),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,

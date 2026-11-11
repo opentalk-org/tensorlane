@@ -3,8 +3,9 @@ its Q4/Q8 GGUF, served by the C++ `zonos3-server`; 9 languages (en, fr, de, es, 
 ja, zh, ko), no Polish, Apache 2.0. It clones the voice of a reference recording (no
 transcript used) and ships default voices, chosen with `voice.parameters["voice"]`.
 
-Status: run on CUDA (RTX 5090) on 8 English takes: 37 s with the server's start, sentences
-transcribe correctly. Timing after the first batch and GPU memory are not measured.
+Status: run on CUDA (RTX 5090), English: the 136 takes in 44 s (12 s to the first batch of
+16 with the weights on disk, then 0.27 s per take), 10.2 GB of GPU memory, word error rate
+0.062 on 24 takes (0.00-0.05 outside the numbers and dates texts).
 """
 
 from functools import cache
@@ -22,10 +23,9 @@ LANGUAGES = {"en": "en_us"}
 
 @cache
 def load_zonos3_mini(model_id, revision, checkpoint):
-    """Starts the server and returns `call(method, route, body)`. `zonos3-server` comes from
-    PATH: `servers/ggml` of github.com/Zyphra/ZONOS3-Mini at b820f6da278862d7c2db3e628d21cbae85983720,
-    built with CMake (`-DGGML_CUDA=ON` for a GPU)."""
-    import atexit
+    """Starts the server and returns `call(method, route, body)` and the server's process.
+    `zonos3-server` comes from PATH: `servers/ggml` of github.com/Zyphra/ZONOS3-Mini at
+    b820f6da278862d7c2db3e628d21cbae85983720, built with CMake (`-DGGML_CUDA=ON` for a GPU)."""
     import os
     import secrets
     import shutil
@@ -49,16 +49,22 @@ def load_zonos3_mini(model_id, revision, checkpoint):
     token = secrets.token_urlsafe(32)
     device = "--gpu" if shutil.which("nvidia-smi") else "--cpu"
     command = ["zonos3-server", f"{folder}/{WEIGHTS}", device, "--host", "127.0.0.1", "--port", port]
-    server = subprocess.Popen(
-        [*command, "--tts-default-voices-dir", f"{folder}/voices"],
-        env={**os.environ, "ZONOS3_ACCESS_TOKEN": token, "ZONOS3_FFMPEG": _decoder()},
+    # A worker is stopped with SIGKILL, which runs no exit handler: the kernel kills the server
+    # when the thread that started it ends, so that thread is one that lasts as long as the process.
+    server = (
+        _starter()
+        .submit(
+            subprocess.Popen,
+            ["setpriv", "--pdeathsig", "KILL", *command, "--tts-default-voices-dir", f"{folder}/voices"],
+            env={**os.environ, "ZONOS3_ACCESS_TOKEN": token, "ZONOS3_FFMPEG": _decoder()},
+        )
+        .result()
     )
-    atexit.register(server.kill)
     call = partial(_call, f"http://127.0.0.1:{port}", token)
     for _ in range(2400):
         try:
             call("GET", "/v2/capabilities")
-            return call
+            return call, server
         except OSError:
             try:
                 server.wait(0.25)
@@ -66,6 +72,13 @@ def load_zonos3_mini(model_id, revision, checkpoint):
             except subprocess.TimeoutExpired:
                 pass
     raise RuntimeError(f"zonos3-server did not start (exit status {server.poll()})")
+
+
+@cache
+def _starter():
+    from concurrent.futures import ThreadPoolExecutor
+
+    return ThreadPoolExecutor(1)
 
 
 DECODER = """import sys
@@ -131,12 +144,13 @@ def _speaker(call, reference, name):
 def batch_zonos3_mini(spec, requests):
     """One audio per request, or the exception that take failed with. The server batches
     the requests it holds at once (8 slots), each sampled from its own seed, so the takes
-    are sent together; each voice is resolved once before them."""
+    are sent together; each voice is resolved once before them. A server that died fails the
+    batch, not its takes."""
     from concurrent.futures import ThreadPoolExecutor
 
     import numpy as np
 
-    call = load_zonos3_mini(spec["model_id"], spec["revision"], checkpoint_file(spec))
+    call, server = load_zonos3_mini(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(temperature=0.75, topk=80, top_p=0.69, max_tokens=2000, speaker_mode="reference")
     settings.update(spec.get("inference", {}))
 
@@ -166,7 +180,10 @@ def batch_zonos3_mini(spec, requests):
         return output
 
     with ThreadPoolExecutor(8) as pool:
-        return list(pool.map(attempt, requests, each(requests, speaker)))
+        outputs = list(pool.map(attempt, requests, each(requests, speaker)))
+    if server.poll() is not None:
+        raise RuntimeError(f"zonos3-server exited with status {server.returncode}")
+    return outputs
 
 
 def synthesize_zonos3_mini(spec, request):

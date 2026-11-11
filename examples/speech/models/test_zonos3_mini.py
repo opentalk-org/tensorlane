@@ -21,6 +21,10 @@ class Server:
 
     def __init__(self):
         self.calls = []
+        self.returncode = None
+
+    def poll(self):
+        return self.returncode
 
     def __call__(self, method, route, body=None):
         self.calls.append((method, route, body))
@@ -53,7 +57,7 @@ class Zonos3MiniTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             reference = Path(folder, "ref.wav")
             reference.write_bytes(b"clip")
-            with patch.object(zonos3_mini, "load_zonos3_mini", return_value=server) as load:
+            with patch.object(zonos3_mini, "load_zonos3_mini", return_value=(server, server)) as load:
                 first, capped, empty, failed = batch_zonos3_mini(
                     SPEC, self.requests(4, reference_audio=reference)
                 )
@@ -89,7 +93,7 @@ class Zonos3MiniTests(unittest.TestCase):
         ]
         with (
             patch.object(zonos3_mini, "checkpoint_file", return_value="/blob.gguf") as fetch,
-            patch.object(zonos3_mini, "load_zonos3_mini", return_value=server) as load,
+            patch.object(zonos3_mini, "load_zonos3_mini", return_value=(server, server)) as load,
         ):
             first, second, unknown = batch_zonos3_mini(spec, requests)
         self.assertEqual(fetch.call_args.args, (spec,))
@@ -100,6 +104,15 @@ class Zonos3MiniTests(unittest.TestCase):
             (body["speaker_embedding_id"], body["language"], body["max_tokens"]) for body in server.bodies()
         ]
         self.assertEqual(sorted(voices), [("default_0", "en_us", 2000), ("default_1", "de", 2000)])
+
+    def test_a_dead_server_fails_the_batch(self):
+        server = Server()
+        server.returncode = -6
+        with (
+            patch.object(zonos3_mini, "load_zonos3_mini", return_value=(server, server)),
+            self.assertRaisesRegex(RuntimeError, "exited with status -6"),
+        ):
+            batch_zonos3_mini(SPEC, self.requests(2))
 
     def test_the_decoder_reads_a_recording_as_the_server_asks_ffmpeg(self):
         with tempfile.TemporaryDirectory() as folder:
