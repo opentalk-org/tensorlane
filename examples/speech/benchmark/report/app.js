@@ -132,11 +132,22 @@ if (saved.answerDefaultsVersion === 1)
           delete saved.reviews[take.id][k];
 saved.answerDefaultsVersion = 2;
 const takesById = new Map(data.samples.map((take) => [take.id, take]));
+// A check that does not apply to a take's text (a question check on a text without a
+// question) has no answer and is not asked for.
+function applies(take, k) {
+  return take.criteria?.[k]?.applicability !== "not_applicable";
+}
 function answerOf(take, k) {
   const review = saved.reviews[take.id],
     automatic = take.criteria?.[k]?.failed;
   if (review && k in review) return review[k] ?? undefined;
+  if (!applies(take, k)) return undefined;
   return typeof automatic === "boolean" ? automatic : undefined;
+}
+function answered(take) {
+  return Object.keys(labels).every(
+    (k) => !applies(take, k) || typeof answerOf(take, k) === "boolean",
+  );
 }
 const comparisonSort = {
   models: { column: null, descending: false },
@@ -182,7 +193,7 @@ function takeButtons(k, take, i) {
 }
 function entryAnswer(k, takes) {
   const values = takes
-    .filter((s) => s.status === "ok")
+    .filter((s) => s.status === "ok" && applies(s, k))
     .map((s) => answerOf(s, k));
   if (k === "inconsistent_generations" && values.some((v) => v === true))
     return true;
@@ -192,8 +203,11 @@ function entryAnswer(k, takes) {
 }
 function answerControl(k, takes) {
   const value = entryAnswer(k, takes);
+  if (!takes.some((s) => applies(s, k)))
+    return `<div class="entry-answer-control not-applicable">Does not apply to this text</div>`;
   const mixed =
-    value == null && takes.every((s) => typeof answerOf(s, k) === "boolean");
+    value == null &&
+    takes.every((s) => !applies(s, k) || typeof answerOf(s, k) === "boolean");
   const disabled = takes.every((s) => s.status !== "ok") ? "disabled" : "";
   return `<div class="entry-answer-control"><div class="answer-buttons">${[false, true].map((v) => `<button data-entry-check="${esc(k)}" data-entry-id="${esc(takes[0].id)}" data-value="${v}" aria-label="${v ? "No" : "Yes"}: ${esc(labels[k])}" aria-pressed="${value === v}" class="${value === v ? "active" : ""}" ${disabled}>${v ? "No" : "Yes"}</button>`).join("")}</div><span class="mixed-answer" ${mixed ? "" : "hidden"}>Mixed</span>${k !== "inconsistent_generations" ? `<details class="take-override"><summary aria-label="Per-take review: ${esc(labels[k])}" title="Per-take review">⋯</summary><div class="take-override-panel">${takes.map((take, i) => takeButtons(k, take, i)).join("")}</div></details>` : ""}</div>`;
 }
@@ -345,6 +359,7 @@ function refreshAnswers() {
   const s = sample();
   if (!s) return;
   for (const row of document.querySelectorAll("#checks .check")) {
+    if (row.querySelector(".not-applicable")) continue;
     const values = entryTakes(s)
       .filter((take) => take.status === "ok")
       .map((take) => answerOf(take, row.dataset.checkId));
@@ -653,8 +668,7 @@ function referenceRecordings(voiceId) {
 function clipComplete(s) {
   if (s.status !== "ok") return saved.reviews[s.id]?.unavailable === true;
   return (
-    saved.reviewed[s.id] === true &&
-    Object.keys(labels).every((k) => typeof answerOf(s, k) === "boolean")
+    saved.reviewed[s.id] === true && answered(s)
   );
 }
 function complete(s) {
@@ -778,8 +792,7 @@ function advance() {
   if (take) {
     for (const row of entryTakes(take)) {
       if (
-        row.status === "ok" &&
-        Object.keys(labels).every((k) => typeof answerOf(row, k) === "boolean")
+        row.status === "ok" && answered(row)
       )
         saved.reviewed[row.id] = true;
     }
@@ -1041,6 +1054,7 @@ function exportData() {
         answers,
         answer_sources: sources,
         automatic,
+        not_applicable: Object.keys(labels).filter((k) => !applies(take, k)),
         ...(review.notes ? { notes: review.notes } : {}),
         ...(review.unavailable ? { unavailable: true } : {}),
       };

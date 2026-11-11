@@ -1540,3 +1540,7 @@ tr:last-child th {
 .model-comparison th[aria-sort="descending"] button::after {
   content: " ↓";
 }
+.entry-answer-control.not-applicable {
+  color: var(--muted);
+  font-size: 12px;
+}

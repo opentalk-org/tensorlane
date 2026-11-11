@@ -513,16 +513,15 @@ def decide(text, generated, metrics, features, calibration, repeat_similarity=No
             item.failed = None
     result.append(stop)
     if generated.get("status") == "ok":
-        # Every check of a generated take has a verdict: it fails on evidence of its
-        # problem and passes without it, and the basis says which case it is.
+        # A check that applies to the text has a verdict: it fails on evidence of its problem
+        # and passes without it. One that does not apply has none and is counted nowhere.
         for item in result:
-            if item.failed is None:
+            if item.applicability == "not_applicable":
+                item.failed = None
+                item.basis += "; does not apply to this text"
+            elif item.failed is None:
                 item.failed = False
-                item.basis += (
-                    "; does not apply to this text"
-                    if item.applicability == "not_applicable"
-                    else "; no measured evidence of this problem"
-                )
+                item.basis += "; no measured evidence of this problem"
     return sorted(result, key=lambda item: list(LABELS).index(item.name))
 
 

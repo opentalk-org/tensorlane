@@ -185,6 +185,23 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(raw.minimum_similarity, 1.0)
         self.assertAlmostEqual(raw.intonation_rms, 6.0)
 
+    def test_a_check_that_does_not_apply_to_the_text_has_no_verdict(self):
+        self.features.reference_words = 1
+        checks = {
+            c.name: c
+            for c in decide(
+                "Thanks", self.generated, self.metrics, self.features, self.calibration, self.repeat
+            )
+        }
+        # One word: no question or exclamation, no comma or period, too few words for a tempo.
+        for name in ("question_exclamation_ignored", "punctuation_ignored", "tempo_changes"):
+            self.assertEqual(
+                (checks[name].applicability, checks[name].failed), ("not_applicable", None), name
+            )
+            self.assertIn("does not apply to this text", checks[name].basis)
+        # A check that applies and found nothing passes.
+        self.assertIs(checks["bad_quality"].failed, False)
+
     def test_speed_flags_above_eighteen_phonemes_per_second(self):
         self.assertFalse(self.decisions(phonemes_per_second=18.0)["bad_speed"].failed)
         self.assertTrue(self.decisions(phonemes_per_second=18.01)["bad_speed"].failed)
