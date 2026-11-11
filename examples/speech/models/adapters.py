@@ -9,6 +9,7 @@ from examples.speech.models import (
     audio8_fast,
     audio8_realistic,
     breeze_tts2,
+    chatterbox,
     chatterbox_turbo,
     coqui,
     cosyvoice,
@@ -81,6 +82,7 @@ ADAPTERS = {
     "chatterbox-turbo": published(chatterbox_turbo, languages=("en",), env="chatterbox"),
     "qwentts-17b": published(qwentts_17b, languages=("en",)),
     "breeze-tts2": published(breeze_tts2, languages=("en",)),
+    "chatterbox": published(chatterbox),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
