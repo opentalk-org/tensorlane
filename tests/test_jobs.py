@@ -794,6 +794,20 @@ def test_a_process_worker_logs_what_is_written_to_its_file_descriptors(shared_cl
     assert rows(p, "SELECT stream FROM fg.logs ORDER BY line") == [{"stream": "stdout"}, {"stream": "stderr"}]
 
 
+def test_a_process_worker_gives_user_code_the_descriptor_of_its_stdout(shared_cluster, monkeypatch):
+    # Libraries redirect output through `sys.stdout.fileno()` (vLLM does while it loads).
+    def raw(x: int) -> int:
+        os.write(sys.stdout.fileno(), f"through fileno {x}\n".encode())
+        return x
+
+    p = shared_cluster.project(monkeypatch)
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(raw)(t.x)
+    j = p.run(t.y).wait()
+    assert j.status == "succeeded", j._error
+    assert list(j.logs()) == ["through fileno 1"]
+
+
 def test_fd_capture_marks_of_calls_at_once_arrive_in_any_order():
     # Two calls ending at once write their sync marks 2 then 1: the call waiting for mark 2
     # finds it seen, not overwritten by mark 1 (it would wait out its 5 s timeout).
