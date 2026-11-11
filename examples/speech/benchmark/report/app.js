@@ -914,13 +914,25 @@ function renderComparison(target, rows, sort, byVoice) {
   }
   const heading = ([title], column) =>
     `<th aria-sort="${sort.column !== column ? "none" : sort.descending ? "descending" : "ascending"}"><button data-sort="${column}" data-sort-table="${target}">${esc(title)}</button></th>`;
+  // The table is rebuilt: it stays where it was scrolled sideways, and the heading clicked keeps the focus.
+  const scrolled = $(target).querySelector(".comparison-scroll")?.scrollLeft || 0,
+    focused = $(target).contains(document.activeElement)
+      ? document.activeElement.dataset.sort
+      : null;
   $(target).innerHTML =
     `<div class="model-comparison"><div class="comparison-heading"><h2>${byVoice ? "Models and voices" : "Models"}</h2>${byVoice ? "" : `<div class="segmented" role="group" aria-label="Languages">${[["Per language", false], ["Languages merged", true]].map(([title, merged]) => `<button data-merged="${merged}" aria-pressed="${mergeable && merged === languagesMerged}" class="${mergeable && merged === languagesMerged ? "active" : ""}" ${mergeable ? "" : "disabled"}>${title}</button>`).join("")}</div>`}</div><div class="comparison-scroll"><table><thead><tr>${columns.map(heading).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${columns.map(([title, , text], i) => (i === 0 ? `<th scope="row">${comparisonLink(r, byVoice)}</th>` : `<td data-label="${esc(title)}">${esc(text(r))}</td>`)).join("")}</tr>`).join("")}</tbody></table></div></div>`;
+  const scroller = $(target).querySelector(".comparison-scroll");
+  if (scroller) scroller.scrollLeft = scrolled;
+  if (focused != null)
+    $(target).querySelector(`[data-sort="${focused}"]`)?.focus({ preventScroll: true });
 }
 function renderComparisons() {
+  const view = $("ranking"),
+    top = view.scrollTop;
   renderComparison("summary-models", comparisonRows, comparisonSort.models, false);
   $("summary-voices").hidden = !voiceComparisonRows.length;
   renderComparison("summary-voices", voiceComparisonRows, comparisonSort.voices, true);
+  view.scrollTop = top;
 }
 function results() {
   const voices = summaryAllVoices
