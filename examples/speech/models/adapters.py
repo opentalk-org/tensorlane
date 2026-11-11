@@ -32,6 +32,7 @@ from examples.speech.models import (
     miratts,
     moss_tts_nano,
     omnivoice,
+    openvoice,
     pocket_base,
     qwentts_17b,
     ribt,
@@ -106,6 +107,7 @@ ADAPTERS = {
     "ribt": published(ribt, languages=("en",)),
     "styletts2": published(styletts2, languages=("en",)),
     "zonos3-mini": published(zonos3_mini, languages=("en",)),
+    "openvoice": published(openvoice, languages=("en",)),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,

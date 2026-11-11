@@ -3,7 +3,8 @@ MIT. It clones the tone colour of a reference recording (no transcript used). Th
 cover English, Spanish, French, Chinese, Japanese and Korean: no Polish. This adapter pins the
 English one.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090), English: 0.25 s per take, 19 s to the first take with the
+weights on disk, 1.9 GB of GPU memory, word error rate 0.007 on 24 takes.
 """
 
 from functools import cache
@@ -20,10 +21,13 @@ BASES = {"en": ("EN", "EN-Default", "myshell-ai/MeloTTS-English", "bb4fb7346d566
 
 @cache
 def load_openvoice(model_id, revision, checkpoint):
+    import nltk
     import torch
     from huggingface_hub import snapshot_download
     from openvoice.api import ToneColorConverter
 
+    # g2p_en, MeloTTS's English phonemizer, fetches only the tagger that NLTK before 3.9 reads.
+    nltk.download("averaged_perceptron_tagger_eng", quiet=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     path = snapshot_download(
         model_id, revision=revision, allow_patterns=["converter/*", "base_speakers/ses/*"]
@@ -52,6 +56,12 @@ def _base_speaker(language, path, device):
     return tts, tts.hps.data.spk2id[speaker], tone
 
 
+@cache
+def _tone(converter, reference):
+    """The tone colour of a reference recording."""
+    return converter.extract_se(reference)
+
+
 def batch_openvoice(spec, requests):
     """One audio per request, or the exception that take failed with. MeloTTS and the
     converter take one utterance per call, so the takes run in a loop."""
@@ -61,16 +71,13 @@ def batch_openvoice(spec, requests):
     settings = dict(speed=1.0, sdp_ratio=0.2, noise_scale=0.6, noise_scale_w=0.8, tau=0.3)
     settings.update(spec.get("inference", {}))
     tau = settings.pop("tau")
-    tones = {}
 
     def generate(request):
         tts, speaker, tone = _base_speaker(request.language, path, converter.device)
-        reference = str(request.voice.reference_audio)
-        if reference not in tones:
-            tones[reference] = converter.extract_se(reference)
+        target = _tone(converter, str(request.voice.reference_audio))
         seed_torch(request.seed)
         tts.tts_to_file(request.text, speaker, f"{scratch}/base.wav", quiet=True, **settings)
-        samples = converter.convert(f"{scratch}/base.wav", src_se=tone, tgt_se=tones[reference], tau=tau)
+        samples = converter.convert(f"{scratch}/base.wav", src_se=tone, tgt_se=target, tau=tau)
         # Neither model is autoregressive: there is no generation cap to reach.
         return take("OpenVoice", samples, converter.hps.data.sampling_rate)
 
