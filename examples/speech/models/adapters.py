@@ -8,6 +8,7 @@ from examples.speech.models import (
     audio8_01b,
     audio8_fast,
     audio8_realistic,
+    chatterbox_turbo,
     coqui,
     cosyvoice,
     dots_tts,
@@ -75,6 +76,7 @@ ADAPTERS = {
     "zipvoice": published(zipvoice, languages=("en",)),
     "luxtts": published(luxtts, languages=("en",)),
     "coqui": published(coqui),
+    "chatterbox-turbo": published(chatterbox_turbo, languages=("en",), env="chatterbox"),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
