@@ -340,3 +340,41 @@ class SharedAlignmentTests(unittest.TestCase):
         self.assertTrue(all(v is not None for v in durations))
         self.assertTrue(all(v is None for v in profile))
         self.assertGreater(endings[0].energy_delta, 10.0)
+
+
+class NisqaTests(unittest.TestCase):
+    def test_a_clip_shorter_than_one_segment_has_no_score_and_the_others_keep_theirs(self):
+        import tempfile
+        from pathlib import Path
+
+        import numpy as np
+        import soundfile as sf
+        import torch
+
+        from examples.speech.benchmark.models import PredictNisqa
+
+        node = PredictNisqa({})
+        node.device = "cpu"
+        # The published NISQA v2 settings, which the checkpoint carries as `args`.
+        node.args = dict(
+            ms_sr=48000,
+            ms_fmax=20000,
+            ms_n_fft=4096,
+            ms_hop_length=0.01,
+            ms_win_length=0.02,
+            ms_n_mels=48,
+            ms_seg_length=15,
+            ms_seg_hop_length=4,
+            ms_max_segments=1300,
+            ms_channel=None,
+        )
+        node.model = lambda x, lengths: torch.arange(5.0).repeat(len(lengths), 1)
+        with tempfile.TemporaryDirectory() as directory:
+            takes = []
+            for name, seconds in (("short", 0.08), ("long", 1.0), ("failed", 0.0)):
+                path = Path(directory, name + ".wav")
+                sf.write(path, 0.1 * np.sin(np.arange(int(48000 * seconds)) / 20), 48000)
+                takes.append(dict(status="error" if name == "failed" else "ok", audio=path))
+            short, long, failed = node(takes)
+        self.assertEqual((short.status, short.mos, failed.status), ("skipped", None, "skipped"))
+        self.assertEqual((long.status, long.mos, long.loudness), ("ok", 0.0, 4.0))

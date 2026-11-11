@@ -373,17 +373,25 @@ class PredictNisqa:
             return output
         if self.model is None:
             self.load()
-        tensors, lengths = [], []
-        for _, audio in rows:
+        tensors, lengths, measured = [], [], []
+        for row, audio in rows:
             spec = _get_librosa_melspec(audio[None], 48000, self.args)
-            tensor, length = _segment_specs(torch.from_numpy(spec), self.args)
+            try:
+                tensor, length = _segment_specs(torch.from_numpy(spec), self.args)
+            except RuntimeError as error:
+                # A clip shorter than one NISQA segment has no score.
+                if "too short" not in str(error):
+                    raise
+                continue
             tensors.append(tensor)
             lengths.append(int(length))
+            measured.append(row)
+        rows = measured
         for start in range(0, len(rows), 8):
             x = torch.cat(tensors[start : start + 8]).to(self.device)
             with torch.inference_mode():
                 scores = self.model(x, torch.tensor(lengths[start : start + 8])).float().cpu().tolist()
-            for (i, _), values in zip(rows[start : start + 8], scores, strict=True):
+            for i, values in zip(rows[start : start + 8], scores, strict=True):
                 output[i] = NisqaScores("ok", *values, checkpoint_sha256=NISQA_SHA)
         return output
 
