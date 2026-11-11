@@ -48,9 +48,12 @@ Each voice needs at least two distinct recordings with transcripts. Relative pat
 
 Requests use literal columns (`text`, `language`, `seed`, `speaker`, `reference_audio`, `reference_text`, and conditioning fields). Operators receive those columns directly; no request JSON column is stored or parsed.
 
-One project holds every model. The table `clips` has sources: `references`, the voices' reference recordings, and one source per model, named after it, with that model's takes. A run adds or updates its model's source; the other models' rows stay as they are and are not recomputed. Every node below is defined once on `clips` and runs for the rows of every source.
+One project holds every model in two stored tables:
 
-Checkpoints of one model are rows, not sources. `run_benchmark(spec, synthesize, name="ming", checkpoints={"ming-base": Checkpoint(lang="en"), "ming-current": Checkpoint()})` names rows of the `mv_checkpoints` table by id. The requests of every checkpoint go to `ming_requests`; the view `ming` joins each to its checkpoint row, and one `synthesize` op fills `ming.generated`, reading the row's `blob` as the weights file. Adding a checkpoint adds rows and generates only those. The column `model` holds the checkpoint's id; decisions, summaries and the comparison group by it.
+- `requests`: what each model is asked to speak, one row per take, and the voices' reference recordings as rows with `model = 'references'`. A run adds its model's rows; the rows of other models stay.
+- `clips`: one row per request with its audio as `value` and every score. Each model's synthesis op writes its rows straight into `clips`, reading its requests through an unstored view `<model>_requests`; the reference recordings enter the same way. A run computes its own model's rows; the other models' rows stay as they are. Every node below is defined once on `clips` and runs for the rows of every model.
+
+Checkpoints of one model share its synthesis op. `run_benchmark(spec, synthesize, name="ming", checkpoints={"ming-base": Checkpoint(lang="en"), "ming-current": Checkpoint()})` names rows of the `mv_checkpoints` table by id. The view `ming_requests` joins each request to its checkpoint row, and the op reads the row's `blob` as the weights file. Adding a checkpoint adds requests and generates only those. The column `model` holds the model's name, or the checkpoint's id; decisions, summaries and the comparison group by it.
 
 Two kinds of nodes run on `clips`:
 
@@ -71,7 +74,7 @@ Two kinds of nodes run on `clips`:
 
 A changed rule recomputes its logic node and what reads it. No model runs again: the per-cell cache returns every stored output.
 
-- `recordings.generated` imports reference audio as typed blobs; `<model>.generated` calls the caller's synthesis function once per uncached request. Both are sources of `clips`.
+- `clips.value` is the audio: the reference recording as a typed blob, or what the caller's synthesis function made, called once per uncached request.
 - `clips.features` derives local tempo, aligned text errors, marked-ending pitch range, and spectral balance.
 - `voice_calibration` groups the reference rows by voice; `thresholds` stores typed reference baselines and criterion ranges. All models share it.
 - `repeats.consistency` measures minimum identity similarity across references and seeds for the same model, voice and text.

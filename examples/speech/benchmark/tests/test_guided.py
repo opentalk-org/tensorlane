@@ -220,7 +220,7 @@ def fixture_models():
             ),
         )
     )
-    stack.enter_context(patch.dict(INPUTS, dict(transcript=lambda t: (t.generated, t.text))))
+    stack.enter_context(patch.dict(INPUTS, dict(transcript=lambda t: (t.value, t.text))))
     return stack
 
 
@@ -373,9 +373,10 @@ class GuidedTests(unittest.TestCase):
                     {"text", "language", "seed", "speaker", "reference_audio", "reference_text"}
                     <= set(sample_columns)
                 )
-                sources = p.sql("SELECT _source,count(*) AS n FROM clips GROUP BY _source").to_pylist()
+                writers = p.sql("SELECT _source,model,count(*) AS n FROM clips GROUP BY 1,2").to_pylist()
                 self.assertEqual(
-                    {r["_source"]: r["n"] for r in sources}, {"references": 4, "FixtureModel": 4}
+                    {(r["_source"], r["model"]): r["n"] for r in writers},
+                    {("reference_requests", "references"): 4, ("FixtureModel_requests", "FixtureModel"): 4},
                 )
                 for table, count in [
                     ("voice_calibration", 2),
@@ -430,7 +431,7 @@ class GuidedTests(unittest.TestCase):
                 )
                 self.assertEqual(len((root / "calls.jsonl").read_text().splitlines()), 6)
 
-    def test_models_are_sources_of_one_table(self):
+    def test_models_write_one_table_from_one_request_table(self):
         import fieldgraph as fg
 
         with tempfile.TemporaryDirectory() as temp:
@@ -453,8 +454,11 @@ class GuidedTests(unittest.TestCase):
                 second = run("two")
                 again = run("one")
             p = fg.project("tts-benchmark", store=second["run"]["store"])
-            sources = p.sql("SELECT _source,count(*) AS n FROM clips GROUP BY _source").to_pylist()
-            self.assertEqual({r["_source"]: r["n"] for r in sources}, {"references": 4, "one": 4, "two": 4})
+            for table in ("clips", "requests"):
+                models = p.sql(f"SELECT model,count(*) AS n FROM {table} GROUP BY model").to_pylist()
+                self.assertEqual({r["model"]: r["n"] for r in models}, {"references": 4, "one": 4, "two": 4})
+            stored = p.sql("SELECT name FROM fg.tables WHERE kind <> 'view' ORDER BY name").to_pylist()
+            self.assertEqual([r["name"] for r in stored], ["clips", "requests"])
             for path in calls.values():
                 self.assertEqual(len(path.read_text().splitlines()), 4)
             for result, name in [(second, "two"), (again, "one")]:
@@ -467,7 +471,7 @@ class GuidedTests(unittest.TestCase):
                 self.assertEqual((compared[name, "en"]["takes"], compared[name, "en"]["generated"]), (2, 2))
                 self.assertEqual(compared[name, "en"]["wer"], 0.0)
 
-    def test_checkpoints_of_a_model_are_rows_of_one_table(self):
+    def test_checkpoints_of_a_model_share_one_synthesis_op(self):
         import fieldgraph as fg
         from examples.speech.benchmark import Checkpoint
         from examples.speech.benchmark.render import split_models
@@ -510,7 +514,11 @@ class GuidedTests(unittest.TestCase):
             rows = p.sql("SELECT _source,model,count(*) AS n FROM clips GROUP BY 1,2").to_pylist()
             self.assertEqual(
                 {(r["_source"], r["model"]): r["n"] for r in rows},
-                {("references", None): 4, ("family", "base"): 2, ("family", "trained"): 4},
+                {
+                    ("reference_requests", "references"): 4,
+                    ("family_requests", "base"): 2,
+                    ("family_requests", "trained"): 4,
+                },
             )
             ops = p.sql("SELECT count(*) AS n FROM fg.ops WHERE current AND name = 'synthesize'").to_pylist()
             self.assertEqual(ops[0]["n"], 1)
