@@ -572,16 +572,19 @@ async function playerChecks(page) {
       await page.setViewportSize(viewport);
       const size = `${viewport.width}x${viewport.height}`;
       await page.locator('[data-screen="ranking"]').click();
-      // The Voices view scrolls: every voice has a card, and the last one comes into view.
+      // The Voices view scrolls: every voice has a card, and its end comes into view.
       const voices = await page.evaluate(() => {
         const view = document.querySelector("#ranking");
         const cards = [...view.querySelectorAll("[data-select-voice]")];
         view.scrollTop = view.scrollHeight;
-        const last = cards.at(-1).getBoundingClientRect(),
+        const last = view.lastElementChild.getBoundingClientRect(),
           box = view.getBoundingClientRect();
         return {
           ids: cards.map((c) => c.dataset.selectVoice),
-          reached: last.top >= box.top && last.bottom <= box.bottom + 1,
+          reached: last.bottom <= box.bottom + 1,
+          cardsFirst:
+            cards[0].getBoundingClientRect().top <
+            view.querySelector("#summary-models").getBoundingClientRect().top,
           fixed:
             document.documentElement.scrollHeight <= innerHeight + 2 &&
             document.documentElement.scrollWidth <= innerWidth + 2,
@@ -603,7 +606,8 @@ async function playerChecks(page) {
       await page.locator('#ranking .model-comparison [data-sort="3"]').click();
       wer = await sorted();
       assert.deepEqual(wer, [...wer].sort((a, b) => b - a), `WER descending ${size}`);
-      assert.ok(voices.reached, `Voices ${size}: the last card is out of reach`);
+      assert.ok(voices.reached, `Voices ${size}: the end of the view is out of reach`);
+      assert.ok(voices.cardsFirst, `Voices ${size}: the cards are not above the comparison`);
       assert.ok(voices.fixed, `Voices ${size}: the document scrolls`);
       await screenshot(page, process.argv[3], `-voices-${size}`);
       await page.locator('[data-screen="results"]').click();
