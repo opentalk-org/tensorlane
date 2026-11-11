@@ -1,12 +1,12 @@
 [project]
 name = "chatterbox-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.13,<3.14"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "chatterbox-tts @ git+https://github.com/resemble-ai/chatterbox@ab55923c27757c90cfcc407baa57dc25a7d25217",
   "setuptools<80", "numpy==2.5.4", "soundfile==0.14.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false
-# Chatterbox pins torch 2.6.0, whose wheels have no kernels for RTX 50 GPUs.
-override-dependencies = ["torch==2.8.0", "torchaudio==2.8.0"]
+# Chatterbox pins torch 2.6.0, whose wheels have no kernels for RTX 50 GPUs, and caps numpy below 2 on Python 3.12.
+override-dependencies = ["torch==2.8.0", "torchaudio==2.8.0", "numpy==2.5.4"]

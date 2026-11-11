@@ -92,6 +92,21 @@ class BreezeTTS2Tests(unittest.TestCase):
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/row.safetensors"))
         self.assertEqual(build.call_args.args[:3], ("exact", "pinned", "/row.safetensors"))
 
+    def test_the_runtime_replays_cuda_graphs_in_every_stage(self):
+        streaming = MagicMock()
+        self.addCleanup(breeze_tts2._runtime.cache_clear)
+        with (
+            patch.dict(sys.modules, {"models": MagicMock(), "models.fast_streaming": streaming}),
+            patch.object(breeze_tts2, "load_breeze_tts2", return_value=("tokenizer", "model", "codec")),
+        ):
+            runtime = breeze_tts2._runtime("exact", "pinned", None, (("max_new_tokens", 4),))
+        self.assertIs(runtime, streaming.FastBreezeStreamingRuntime.return_value)
+        streaming.FastStreamingConfig.assert_called_once_with(fast_all=True, max_new_tokens=4)
+        self.assertEqual(
+            streaming.FastBreezeStreamingRuntime.call_args,
+            (("model", "codec", streaming.FastStreamingConfig.return_value), {"tokenizer": "tokenizer"}),
+        )
+
     def test_loader_pins_the_revision_and_loads_a_checkpoint(self):
         hub, breeze, config, codec, safetensors = (
             MagicMock(),
