@@ -117,7 +117,7 @@ because the published code has no batched call or draws every row from one rando
 | Phonon 40m | `phonon_40m.py` | 50.5M | en (this repository); Polish: no | no, fixed voices | loop | `phonon_31m_env/` | not run; gated repository |
 | Piper | `piper.py` | not published (page: ~25 MB files) | 35; Polish: yes | no, fixed voices | loop | `piper_env/` | not run; the API takes no seed |
 | Qwen3-TTS 0.6B CustomVoice | `qwentts_06b.py` | 0.6B | 10; Polish: no | no, fixed voices | loop | `qwentts_06b_env/` | not run |
-| Qwen3-TTS 1.7B | `qwentts_17b.py` | 1.7B | 10; Polish: no | audio + text | loop | `qwentts_17b_env/` | not run; CUDA only; runs on faster-qwen3-tts, the page's CUDA-graph runtime |
+| Qwen3-TTS 1.7B | `qwentts_17b.py` | 1.7B | 10; Polish: no | audio + text | loop | `qwentts_17b_env/` | run on CUDA (bfloat16, CUDA graphs of faster-qwen3-tts, the page's CUDA-graph runtime), English, beside a benchmark job on the same GPU: 2.0 s per take after a 12 s first take (136 takes in 276 s), 7 GB of GPU memory, 1.3% word error rate on the 136 takes, none at the cap; a one-word text sometimes gains words; a seed set before a take reaches the sampling inside the replayed graphs; CUDA only; the lock pins transformers 5.15.1, which qwen-tts-hf 0.1.1.post1 was released against: its codec does not load on 5.18 or 5.22 |
 | ribt | `ribt.py` | 54M | en; Polish: no | audio | loop | `ribt_env/` | not run; needs the `ribt-tts` binary built with cargo, one process per take |
 | sanoTTS Amy | `sanotts_amy.py` | 1.46M | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run; the model draws no noise, so the seed is unused |
 | sanoTTS Heart-Nano | `sanotts_heart_nano.py` | 294K | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run |

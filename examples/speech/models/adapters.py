@@ -26,6 +26,7 @@ from examples.speech.models import (
     moss_tts_nano,
     omnivoice,
     pocket_base,
+    qwentts_17b,
     sopro,
     voxcpm,
     zipvoice,
@@ -77,6 +78,7 @@ ADAPTERS = {
     "luxtts": published(luxtts, languages=("en",)),
     "coqui": published(coqui),
     "chatterbox-turbo": published(chatterbox_turbo, languages=("en",), env="chatterbox"),
+    "qwentts-17b": published(qwentts_17b, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
