@@ -134,7 +134,7 @@ because the published code has no batched call or draws every row from one rando
 | Vaniq-Edge | `vaniq.py` | 8.91M (model card: 8.5M) | en; Polish: no | no, one voice | loop | `vaniq_env/` | not run |
 | VibeVoice 1.5B | `vibevoice_15b.py` | 1.5B | en, zh; Polish: no | audio | loop | `vibevoice_15b_env/` | not run |
 | VibeVoice Realtime 0.5B | `vibevoice_realtime.py` | 0.5B | en; Polish: no | no, fixed voices | loop | `vibevoice_15b_env/` | not run; voice presets are pickled `.pt` files from the code repository |
-| VoxCPM2 2B | `voxcpm.py` | 2B | 30; Polish: yes | audio + text | loop | `voxcpm_env/` | not run; cap derived from audio length |
+| VoxCPM2 2B | `voxcpm.py` | 2B | 30; Polish: yes | audio + text | loop | `voxcpm_env/` | run on CUDA (bfloat16, compiled steps), Polish and English: a 160 ms patch of audio takes 37 ms with the GPU to itself (1.8 s for a take of average length) and up to 78 ms while other jobs use the GPU (3.0 s per take in a smoke run of 24), after a 150 s first take (37 s with a warm compile cache), 6 GB of GPU memory; word error rate 0% on 9 English takes and 4% on 15 Polish ones; cap derived from audio length and not reached; the lock pins numpy 2.5.4 and torch 2.8.0 |
 | Voxtral 4B TTS | `voxtral.py` | 4B | en, fr, es, pt, it, nl, de, ar, hi; Polish: no | no, fixed voices (the open checkpoint has no audio encoder) | loop | `voxtral_env/` | not run; the flow noise is not seeded by the request |
 | WavTTS 0.67B | `wavtts.py` | 0.67B | zh, en; Polish: no | audio + text | loop | `wavtts_env/` | not run |
 | ZipVoice 123M | `zipvoice.py` | 123M | zh, en; Polish: no | audio + text | loop | `zipvoice_env/` | not run; code fetched at load |

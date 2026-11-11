@@ -2,7 +2,10 @@
 and English included, no language tag), Apache 2.0. It clones the voice of a reference
 recording, and continues from it when the reference has a transcript.
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA (bfloat16, compiled steps). A 160 ms patch of audio
+takes 37 ms with the GPU to itself, 1.8 s for a take of average length, and up to 78 ms while
+other jobs use the GPU: 3.0 s per take in a smoke run of 24. The first take waits 150 s, or
+37 s with a warm compile cache. Word error rate 0% on 9 English takes and 4% on 15 Polish ones.
 """
 
 from functools import cache

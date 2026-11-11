@@ -21,6 +21,7 @@ from examples.speech.models import (
     omnivoice,
     pocket_base,
     sopro,
+    voxcpm,
 )
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
@@ -61,6 +62,7 @@ ADAPTERS = {
     "indextts25": published(indextts25, languages=("en",)),
     "audio8-realistic": published(audio8_realistic, env="audio8_fast"),
     "sopro": published(sopro, languages=("en",)),
+    "voxcpm": published(voxcpm),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
