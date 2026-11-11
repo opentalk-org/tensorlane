@@ -916,54 +916,134 @@ function results() {
   $("result-checks").innerHTML = rows.join("");
 }
 function exportData() {
-  const confirmed = new Set(
-    data.samples.filter(clipComplete).map((take) => take.id),
+  const known = new Set(data.samples.map((take) => take.id));
+  const touched = (id) =>
+    saved.reviewed[id] === true ||
+    Object.keys(saved.reviews[id] || {}).length > 0;
+  // A marked take: its answers, where each came from, and the automatic values to compare with.
+  const takes = data.samples
+    .filter((take) => touched(take.id))
+    .map((take) => {
+      const review = saved.reviews[take.id] || {},
+        answers = {},
+        sources = {},
+        automatic = {};
+      for (const k of Object.keys(labels)) {
+        const answer = answerOf(take, k),
+          check = take.criteria?.[k];
+        if (answer !== undefined) {
+          answers[k] = answer;
+          sources[k] = typeof review[k] === "boolean" ? "reviewer" : "automatic";
+        }
+        if (check)
+          automatic[k] = {
+            failed: check.failed ?? null,
+            value: check.value ?? null,
+            lower: check.lower ?? null,
+            upper: check.upper ?? null,
+          };
+      }
+      return {
+        id: take.id,
+        model: take.model,
+        case_id: take.case_id,
+        language: take.language,
+        speaker: take.speaker,
+        seed: take.seed,
+        status: take.status,
+        // Confirmed with Next; complete when every check also has an answer.
+        confirmed: saved.reviewed[take.id] === true,
+        complete: clipComplete(take),
+        answers,
+        answer_sources: sources,
+        automatic,
+        ...(review.notes ? { notes: review.notes } : {}),
+        ...(review.unavailable ? { unavailable: true } : {}),
+      };
+    });
+  // Marks this page stores for takes it does not show (an earlier run of the model).
+  const unmatched = Object.fromEntries(
+    [...new Set([...Object.keys(saved.reviews), ...Object.keys(saved.reviewed)])]
+      .filter((id) => !known.has(id) && touched(id))
+      .map((id) => [
+        id,
+        { review: saved.reviews[id] || {}, confirmed: saved.reviewed[id] === true },
+      ]),
   );
-  const answers = (keep) =>
-    Object.fromEntries(
-      data.samples
-        .filter(
-          (take) =>
-            keep(take.id) && (take.status === "ok" || saved.reviews[take.id]),
-        )
-        .map((take) => [
-          take.id,
-          {
-            ...saved.reviews[take.id],
-            ...Object.fromEntries(
-              Object.keys(labels)
-                .map((k) => [k, answerOf(take, k)])
-                .filter(([, value]) => value !== undefined),
-            ),
-          },
-        ]),
-    );
+  // Marks made on the pages of other models in this browser, as they are stored.
+  const otherPages = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const name = localStorage.key(i);
+    if (name === key || !name.startsWith("voice-review:")) continue;
+    let other;
+    try {
+      other = JSON.parse(localStorage.getItem(name));
+    } catch {
+      continue;
+    }
+    const reviews = Object.fromEntries(
+        Object.entries(other?.reviews || {}).filter(
+          ([, review]) => Object.keys(review || {}).length,
+        ),
+      ),
+      reviewed = Object.keys(other?.reviewed || {}).filter(
+        (id) => other.reviewed[id] === true,
+      );
+    if (Object.keys(reviews).length || reviewed.length)
+      otherPages[name] = { reviews, confirmed: reviewed };
+  }
+  // Nothing stored may be left out: every mark of this page is looked up in what is exported.
+  const exported = new Map(takes.map((take) => [take.id, take])),
+    missing = [];
+  for (const id of new Set([...Object.keys(saved.reviews), ...Object.keys(saved.reviewed)])) {
+    if (!touched(id) || id in unmatched) continue;
+    const take = exported.get(id),
+      review = saved.reviews[id] || {};
+    if (!take) {
+      missing.push(id);
+      continue;
+    }
+    for (const [k, value] of Object.entries(review))
+      if (
+        (typeof value === "boolean" && take.answers[k] !== value) ||
+        (k === "notes" && value && take.notes !== value) ||
+        (k === "unavailable" && value && take.unavailable !== true)
+      )
+        missing.push(`${id}: ${k}`);
+  }
   const result = {
-    ...data,
-    human_reviews: answers((id) => confirmed.has(id)),
-    draft_reviews: answers((id) => !confirmed.has(id)),
-    review_answer_sources: Object.fromEntries(
-      data.samples
-        .filter((take) => take.status === "ok")
-        .map((take) => [
-          take.id,
-          Object.fromEntries(
-            Object.keys(labels)
-              .filter((k) => answerOf(take, k) !== undefined)
-              .map((k) => [
-                k,
-                typeof saved.reviews[take.id]?.[k] === "boolean"
-                  ? "reviewer"
-                  : "automatic",
-              ]),
-          ),
-        ]),
-    ),
-    human_reviewed: Object.fromEntries([...confirmed].map((id) => [id, true])),
+    format: "tts-benchmark-review",
+    version: 2,
+    model: data.run.models,
+    job_id: data.run.job_id,
     review_answer_convention: "true = problem; false = passes",
+    labels,
+    takes,
+    unmatched,
+    other_pages: otherPages,
+    summary: {
+      takes_on_page: data.samples.length,
+      takes_exported: takes.length,
+      confirmed: takes.filter((take) => take.confirmed).length,
+      complete: takes.filter((take) => take.complete).length,
+      reviewer_answers: takes.reduce(
+        (sum, take) =>
+          sum +
+          Object.values(take.answer_sources).filter((v) => v === "reviewer").length,
+        0,
+      ),
+      notes: takes.filter((take) => take.notes).length,
+      unmatched: Object.keys(unmatched).length,
+      other_pages: Object.keys(otherPages).length,
+      missing,
+    },
     human_voice_results: humanVoiceResults(),
     human_status: humanStatus(),
   };
+  if (missing.length)
+    alert(
+      `Export is incomplete: ${missing.length} stored marks are not in the file. They are listed in summary.missing.`,
+    );
   const blob = new Blob([JSON.stringify(result, null, 2)], {
       type: "application/json",
     }),

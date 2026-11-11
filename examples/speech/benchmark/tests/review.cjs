@@ -542,8 +542,22 @@ async function playerChecks(page) {
     await page.locator("#export").click();
     const download = await downloadPromise,
       exported = JSON.parse(await fs.readFile(await download.path(), "utf8"));
+    // The file holds the marked takes only, each with its answers, and misses no stored mark.
+    assert.ok(!Object.hasOwn(exported, "samples"));
     assert.ok(!Object.hasOwn(exported, "manual_voice_ranking"));
-    assert.ok(takes.every((id) => exported.human_reviewed[id] === true));
+    const exportedTakes = new Map(exported.takes.map((take) => [take.id, take]));
+    assert.ok(takes.every((id) => exportedTakes.get(id)?.confirmed === true));
+    const stored = await page.evaluate(() => saved.reviews);
+    for (const [id, review] of Object.entries(stored))
+      for (const [check, value] of Object.entries(review))
+        if (typeof value === "boolean")
+          assert.equal(
+            (exportedTakes.get(id)?.answers ?? exported.unmatched[id]?.review)[check],
+            value,
+            `${id} ${check} is not in the export`,
+          );
+    assert.deepEqual(exported.summary.missing, []);
+    assert.equal(exported.summary.takes_exported, exported.takes.length);
     assert.equal(
       exported.review_answer_convention,
       "true = problem; false = passes",
