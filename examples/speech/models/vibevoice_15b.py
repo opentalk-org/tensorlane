@@ -74,15 +74,27 @@ def batch_vibevoice_15b(spec, requests):
     return outputs
 
 
+@cache
+def _reference(path, rate):
+    """The recording as the processor reads a path. The processor picks a reader by the
+    file's suffix, and a checkpoint row's reference is a file without one."""
+    import librosa
+
+    return librosa.load(path, sr=rate, mono=True)[0]
+
+
 def _generate(processor, model, requests, cfg_scale):
     """The takes of one call of `generate`. Upstream draws the noise of all rows from one
     stream: here each row draws from the stream of its own seed."""
     import torch
 
     cloned = requests[0].voice.reference_audio is not None
+    rate = processor.audio_processor.sampling_rate
     inputs = processor(
         text=["Speaker 1: " + request.text.replace("\n", " ") for request in requests],
-        voice_samples=[[str(request.voice.reference_audio)] for request in requests] if cloned else None,
+        voice_samples=[[_reference(str(request.voice.reference_audio), rate)] for request in requests]
+        if cloned
+        else None,
         padding=True,
         return_tensors="pt",
         return_attention_mask=True,

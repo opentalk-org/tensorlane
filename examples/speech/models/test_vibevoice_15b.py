@@ -18,6 +18,8 @@ class Processor:
 
     tokenizer = SimpleNamespace(speech_diffusion_id=SPEECH)
 
+    audio_processor = SimpleNamespace(sampling_rate=24000)
+
     def __init__(self):
         self.calls = []
 
@@ -92,6 +94,9 @@ class VibeVoice15bTests(unittest.TestCase):
         patcher = patch.object(vibevoice_15b, "load_vibevoice_15b", return_value=(self.processor, self.model))
         self.load = patcher.start()
         self.addCleanup(patcher.stop)
+        reader = patch.object(vibevoice_15b, "_reference", side_effect=lambda path, rate: (path, rate))
+        reader.start()
+        self.addCleanup(reader.stop)
 
     def test_takes_decode_together_each_with_its_reference_and_cap(self):
         requests = [
@@ -117,7 +122,11 @@ class VibeVoice15bTests(unittest.TestCase):
                 "Speaker 1: 3 frames, the longer text.",
             ],
         )
-        self.assertEqual(inputs["voice_samples"], [["/ref.wav"], ["/other.wav"], ["/ref.wav"], ["/ref.wav"]])
+        # Each reference is read by the adapter at the processor's rate, not handed over as a path.
+        self.assertEqual(
+            inputs["voice_samples"],
+            [[("/ref.wav", 24000)], [("/other.wav", 24000)], [("/ref.wav", 24000)], [("/ref.wav", 24000)]],
+        )
         (call,) = self.model.calls
         self.assertEqual(
             (call["cfg_scale"], call["tokenizer"], call["max_new_tokens"]),
