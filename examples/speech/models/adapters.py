@@ -23,6 +23,7 @@ from examples.speech.models import (
     dramabox,
     echo,
     f5tts,
+    firered3,
     fish_15,
     fish_s2,
     higgs_v3,
@@ -133,6 +134,7 @@ ADAPTERS = {
     "auk": published(auk, languages=("en",)),
     "zonos": published(zonos),
     "dramabox": published(dramabox, languages=("en",)),
+    "firered3": published(firered3),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,
