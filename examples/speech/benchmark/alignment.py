@@ -40,23 +40,27 @@ def _ordinal_genitive(text):
     )
 
 
+def _time_forms(hour, minute, language):
+    from num2words import num2words
+
+    h, m = num2words(hour, lang=language), num2words(minute, lang=language)
+    if language == "pl":
+        ordinal = num2words(hour, lang="pl", to="ordinal")
+        h = " ".join(
+            w[:-1] + ("iej" if w.endswith("i") else "ej") if w.endswith(("y", "i")) else w
+            for w in ordinal.split()
+        )
+    zero = ("zero " if language == "pl" else "oh ") if minute < 10 else ""
+    return [f"{h} {zero}{m}", f"{h} {m}"]
+
+
 def _number_forms(raw, language, currency=None):
     from num2words import num2words
 
     raw = raw.strip(".,!?:;€$£")
     if ":" in raw:
         hour, minute = (int(v) for v in raw.split(":", 1))
-        h, m = num2words(hour, lang=language), num2words(minute, lang=language)
-        if language == "pl":
-            ordinal = num2words(hour, lang="pl", to="ordinal")
-            h = " ".join(
-                w[:-1] + ("iej" if w.endswith("i") else "ej") if w.endswith(("y", "i")) else w
-                for w in ordinal.split()
-            )
-        return [
-            f"{h} {'zero ' if language == 'pl' and minute < 10 else 'oh ' if language == 'en' and minute < 10 else ''}{m}",
-            f"{h} {m}",
-        ]
+        return _time_forms(hour, minute, language)
     raw = re.sub(r"(?<=\d)[ ,](?=\d{3}(?:\D|$))", "", raw)
     raw = raw.replace(",", ".")
     try:
@@ -79,6 +83,13 @@ def _number_forms(raw, language, currency=None):
             forms = [v.replace("hundred and ", "hundred ") for v in forms] + forms
         return forms
     forms = [num2words(str(number), lang=language)]
+    # Parakeet writes a spoken time as "8.05" or "805", and a spoken "zero five" as "05".
+    clock = re.fullmatch(r"(\d{1,2})\.?(\d{2})", raw)
+    if clock and int(clock[1]) < 24 and int(clock[2]) < 60:
+        forms += _time_forms(int(clock[1]), int(clock[2]), language)
+    zeros = len(raw) - len(raw.lstrip("0")) if raw.isdigit() else 0
+    if 0 < zeros < len(raw):
+        forms += [" ".join([zero] * zeros + [forms[0]]) for zero in ("zero", "oh")[: 1 + (language == "en")]]
     if number == int(number):
         n = int(number)
         ordinal = num2words(n, lang=language, to="ordinal")
@@ -106,27 +117,44 @@ def normalize_words(words, reference, language):
         "zł": "PLN",
         "złotych": "PLN",
     }
+    numeral = r"[€$£]?\d+(?:[.,:]\d+)*(?:st|nd|rd|th)?"
+
+    def spoken(numeral, at, currency=None):
+        # Select among equivalent spoken renderings; a wrong numeric value remains wrong.
+        variants = [tokens(v) for v in _number_forms(numeral, language, currency)]
+        matches = [
+            (abs(j - at), -len(v), v)
+            for v in variants
+            for j in range(len(expected) - len(v) + 1)
+            if expected[j : j + len(v)] == v
+        ]
+        return (min(matches, key=lambda item: item[:2])[2] if matches else variants[0]), bool(matches)
+
     while i < len(words):
         w = words[i]
         raw = w["word"].strip('.,!?;:…“”"')
-        end, consume = w["end"], 1
-        if re.fullmatch(r"[€$£]?\d+(?:[.,:]\d+)*(?:st|nd|rd|th)?", raw):
-            next_word = words[i + 1]["word"].strip(".,!?;:").casefold() if i + 1 < len(words) else ""
-            currency = {"€": "EUR", "$": "USD", "£": "GBP"}.get(raw[:1]) or currencies.get(next_word)
-            if currency and next_word in currencies:
+        if language == "pl":
+            # Polish spells no word with "v": Parakeet's "dva" is "dwa".
+            raw = raw.casefold().replace("v", "w")
+        end, consume, chosen = w["end"], 1, []
+        if re.fullmatch(numeral, raw):
+            following = words[i + 1]["word"].strip(".,!?;:").casefold() if i + 1 < len(words) else ""
+            currency = {"€": "EUR", "$": "USD", "£": "GBP"}.get(raw[:1]) or currencies.get(following)
+            # "8 462" is one number when the reference reads it as one.
+            grouped, found = (
+                spoken(f"{raw} {following}", len(output))
+                if re.fullmatch(r"\d{1,3}", raw) and re.fullmatch(r"\d{3}", following)
+                else (None, False)
+            )
+            if found or (currency and following in currencies):
                 consume, end = 2, words[i + 1]["end"]
-            forms = _number_forms(re.sub(r"(st|nd|rd|th)$", "", raw), language, currency)
-            variants = [tokens(v) for v in forms]
-            # Select among equivalent spoken renderings; a wrong numeric value remains wrong.
-            matches = [
-                (abs(j - len(output)), -len(v), v)
-                for v in variants
-                for j in range(len(expected) - len(v) + 1)
-                if expected[j : j + len(v)] == v
-            ]
-            chosen = min(matches, key=lambda item: item[:2])[2] if matches else variants[0]
+            chosen = (
+                grouped if found else spoken(re.sub(r"(st|nd|rd|th)$", "", raw), len(output), currency)[0]
+            )
         else:
-            chosen = tokens(raw)
+            # A numeral glued to letters ("ósmej05", "ósmej.05") is a word of its own.
+            for part in re.findall(r"\d+(?:[.,:]\d+)*|\D+", raw):
+                chosen += spoken(part, len(output) + len(chosen))[0] if part[0].isdigit() else tokens(part)
         output.extend(dict(word=v, start=w["start"], end=end, source=i, span=consume) for v in chosen)
         i += consume
     return output

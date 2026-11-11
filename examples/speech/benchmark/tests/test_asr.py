@@ -45,6 +45,19 @@ class TranscriptMarkTests(unittest.TestCase):
         row = score("The balance is 123 euros and forty-five cents. The fee is 2 euros.", reference)
         self.assertEqual((row.wer, row.word_marks), (0.0, None))
 
+    def test_a_date_and_time_in_digits_matches_the_spoken_reference(self):
+        reference = (
+            "The visit is scheduled for November second, twenty twenty six, at eight oh five. Does that work?"
+        )
+        for time in ("805", "8.05", "8:05"):
+            row = score(
+                f"The visit is scheduled for November 2nd, 2026 at {time}. Does that work?", reference
+            )
+            self.assertEqual((row.wer, row.cer, row.word_marks), (0.0, 0.0, None), time)
+        row = score("The visit is scheduled for November 2nd, 2026 at 8.15. Does that work?", reference)
+        self.assertEqual(sorted(self.marks(row.hypothesis, reference)), [9])
+        self.assertGreater(row.cer, 0.04)
+
     def test_extra_replaced_and_missing_words_are_marked(self):
         self.assertEqual(self.marks("Thanks. Thanks.", "Thanks!"), {0: ("", [])})
         self.assertEqual(

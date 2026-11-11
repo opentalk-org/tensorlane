@@ -258,9 +258,41 @@ class NormalizationTests(unittest.TestCase):
             "123 złotych i czterdzieści pięć groszy",
         )
 
+    def differs(self, language, reference_text, asr):
+        words = [dict(word=w, start=i * 0.25, end=(i + 1) * 0.25) for i, w in enumerate(asr.split())]
+        actual = normalize_words(words, reference_text, language)
+        self.assertNotEqual([w["word"] for w in actual], tokens(reference_text), asr)
+
     def test_incorrect_numeric_value_stays_incorrect(self):
-        words = normalize_words([dict(word="724", start=0, end=1)], "siedemset dwadzieścia pięć", "pl")
-        self.assertNotEqual([w["word"] for w in words], tokens("siedemset dwadzieścia pięć"))
+        self.differs("pl", "siedemset dwadzieścia pięć", "724")
+
+    def test_times_as_parakeet_writes_them(self):
+        for heard in ("8.05.", "805.", "8:05.", "eight 05."):
+            self.check(
+                "en", "November second, twenty twenty six, at eight oh five.", f"November 2, 2026, at {heard}"
+            )
+        for heard in ("8.05.", "805.", "8:05.", "ósmej05.", "ósmej.05,", "ósmej 05"):
+            self.check("pl", "szóstego roku o ósmej zero pięć.", f"szóstego roku o {heard}")
+        self.check("en", "The rate is eight point zero five percent.", "The rate is 8.05 percent.")
+
+    def test_spaced_thousands_are_one_number_when_the_reference_reads_them_so(self):
+        self.check("pl", "to osiem tysięcy czterysta sześćdziesiąt dwa.", "to 8 462.")
+        self.check("pl", "pokój osiem, numer czterysta sześćdziesiąt dwa", "pokój 8 numer 462")
+        self.check("pl", "osiem czterysta sześćdziesiąt dwa", "8 462")
+
+    def test_polish_v_is_w(self):
+        self.check("pl", "sześćdziesiąt dwa", "sześćdziesiąt dva.")
+
+    def test_wrong_or_incomplete_numbers_stay_incorrect(self):
+        self.differs("en", "at eight oh five", "at 8.15")
+        self.differs("en", "at eight oh five", "at eight hundred five")
+        self.differs("pl", "roku o ósmej zero pięć", "roku o ósme.05")
+        self.differs("pl", "roku o ósmej zero pięć", "roku 8.05")
+        self.differs("pl", "to osiem tysięcy czterysta sześćdziesiąt dwa", "to 8 463")
+        self.differs("pl", "to osiem tysięcy czterysta sześćdziesiąt dwa", "to 8 tysięcz2")
+        self.differs(
+            "pl", "to osiem tysięcy czterysta sześćdziesiąt dwa", "to osiem czterysta sześćdziesiąt dwa"
+        )
 
 
 class AlignedProsodyTests(unittest.TestCase):
