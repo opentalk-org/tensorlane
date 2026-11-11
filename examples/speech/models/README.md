@@ -124,7 +124,7 @@ because the published code has no batched call or draws every row from one rando
 | Scylla's Band | `scyllasband.py` | ~131M | en, es, it, fr, de, vi; Polish: no | no, fixed voices | loop | `scyllasband_env/` | not run; CPU only |
 | Sesame CSM-1B | `sesame.py` | 1B (safetensors: 1.55B) | en; Polish: no | audio + text | loop | `sesame_env/` | not run; gated repository, generation defaults not read |
 | Soprano 1.1 80M | `soprano.py` | 80M | en; Polish: no | no, one voice | loop | `soprano_env/` | not run |
-| Sopro V2 Turbo | `sopro.py` | 120M | en, pt, fr, de; Polish: no | audio | loop | `sopro_env/` | not run; cap seen on one-segment texts only |
+| Sopro V2 Turbo | `sopro.py` | 120M | en, pt, fr, de; Polish: no | audio | loop | `sopro_env/` | run on CUDA, English: 0.4 s per take after a 5 s first take, 2 GB of GPU memory, 0.9% word error rate on 34 takes; the lock pins torch 2.8.0, whose torchaudio reads audio without FFmpeg |
 | SteerTTS | `steertts.py` | 40.8M | en; Polish: no | audio, or fixed voices | loop | `steertts_env/` | not run; gated repository; Vocos and WavLM unpinned |
 | Step-Audio-EditX | `step_editx.py` | 3B | zh, en, ja, ko; Polish: no | audio + text | loop | `step_editx_env/` | not run; CUDA only; needs upstream's source checkout on `PYTHONPATH` |
 | StyleTTS 2 | `styletts2.py` | ~148M | en; Polish: no | audio | loop | `styletts2_env/` | not run; auxiliary models unpinned |

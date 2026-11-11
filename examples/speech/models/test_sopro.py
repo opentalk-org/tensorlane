@@ -1,5 +1,4 @@
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -14,21 +13,25 @@ SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"temperature": 
 
 class Model:
     """50 tokens a second, so `max_seconds=2.0` is 100 tokens. Takes of 40 tokens, of 100, of
-    100 over two segments, of no audio, then a failure."""
+    two segments whose second is capped, of no audio, then a failure."""
 
     sample_rate = 1000
-    semantic_encoder = SimpleNamespace(token_samples=20)
-    generation = SimpleNamespace(max_segment_chars=20)
 
     def __init__(self):
         self.calls = []
 
-    def synthesize(self, text, on_tokens, **settings):
+    def _steps(self, seconds):
+        return int(seconds * 50)
+
+    def _synthesize_segment(self, tokens):
+        return torch.zeros(tokens), torch.zeros((1, tokens))
+
+    def synthesize(self, text, **settings):
         self.calls.append(dict(text=text, draw=torch.rand(1).item(), **settings))
         if len(self.calls) == 5:
             raise ValueError("unsupported language 'pl'")
-        for count in ([24, 40], [24, 100], [24, 100], [24])[len(self.calls) - 1]:
-            on_tokens(count)
+        for tokens in ([40], [100], [60, 100], [0])[len(self.calls) - 1]:
+            self._synthesize_segment(tokens)
         return torch.full(([3, 3, 3, 0][len(self.calls) - 1],), 0.1)
 
 
@@ -45,7 +48,8 @@ class SoproTests(unittest.TestCase):
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (1000, np.float32, 3))
         self.assertIsInstance(capped, GenerationLimitError)
-        self.assertEqual(len(long.samples), 3)
+        self.assertIsInstance(long, GenerationLimitError)
+        self.assertEqual(model._synthesize_segment.__func__, Model._synthesize_segment)
         self.assertIs(type(empty), RuntimeError)
         self.assertIsInstance(failed, ValueError)
         expected = []

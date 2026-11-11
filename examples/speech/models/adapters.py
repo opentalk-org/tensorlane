@@ -20,6 +20,7 @@ from examples.speech.models import (
     moss_tts_nano,
     omnivoice,
     pocket_base,
+    sopro,
 )
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
@@ -59,6 +60,7 @@ ADAPTERS = {
     "hojo-80m": published(hojo_80m, languages=("en",), env="hojo_40m"),
     "indextts25": published(indextts25, languages=("en",)),
     "audio8-realistic": published(audio8_realistic, env="audio8_fast"),
+    "sopro": published(sopro, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
