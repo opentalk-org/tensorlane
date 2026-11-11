@@ -51,7 +51,13 @@ class F5TtsTests(unittest.TestCase):
         )
 
     def test_the_transcript_ends_as_the_package_ends_it(self):
-        for transcript, ended in (("No stop", "No stop. "), ("Stop. ", "Stop. "), ("句子。", "句子。")):
+        cases = (
+            ("No stop", "No stop. "),
+            ("Stop. ", "Stop. "),
+            ("句子。", "句子。"),
+            ("ALL IN CAPITALS", "All in capitals. "),
+        )
+        for transcript, ended in cases:
             runtime = Runtime()
             with patch.object(f5tts, "load_f5tts", return_value=runtime.loaded()):
                 batch_f5tts(SPEC, self.requests(1, transcript))

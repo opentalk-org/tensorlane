@@ -2,7 +2,8 @@
 and English, no Polish, CC-BY-NC 4.0. It clones the voice of a reference recording and its
 transcript.
 
-Status: run on CUDA (RTX 5090), English: 1.3 s per take after a 12 s first take. The duration of
+Status: run on CUDA (RTX 5090), English: 1.3 s per take after a 12 s first take, 0% WER on
+16 takes by the benchmark's ASR. The duration of
 a take follows the speaking rate of the reference, so two-word texts come out under a second.
 """
 
@@ -51,6 +52,10 @@ def batch_f5tts(spec, requests):
         # recording then sets a wrong speaking rate: `infer_process` gets the recording as it
         # is, and the transcript ended as `infer` ends it.
         transcript = voice.reference_text
+        if transcript.isupper():
+            # The model reads a transcript in capitals badly: it then speaks the end of the
+            # reference at the start of the take (27% WER against 0% in sentence case).
+            transcript = transcript[0] + transcript[1:].lower()
         if not transcript.endswith((". ", "。")):
             transcript += " " if transcript.endswith(".") else ". "
         # The take lasts as long as `infer_process` computes from the two texts: it has no cap to reach.
