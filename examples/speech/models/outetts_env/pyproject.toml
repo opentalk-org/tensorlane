@@ -3,6 +3,7 @@ name = "outetts-generation-worker"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
   "outetts==0.4.4", "accelerate", "safetensors",
   # torchaudio 2.9 reads audio through torchcodec, which outetts does not install.
   "torch<2.9", "torchaudio<2.9",

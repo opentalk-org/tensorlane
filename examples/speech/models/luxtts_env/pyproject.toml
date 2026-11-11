@@ -1,8 +1,9 @@
 [project]
 name = "luxtts-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
   "zipvoice @ git+https://github.com/ysharma3501/LuxTTS@28ae6a61151684fffc9d1a7aa15eafa02286fe0b",
   "linacodec @ git+https://github.com/ysharma3501/LinaCodec@c0ae7c7285e121475c27592cfbb600624b714290",
   "huggingface-hub", "pyarrow", "pandas", "cloudpickle",

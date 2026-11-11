@@ -795,6 +795,7 @@ dependencies = [
     { name = "fastneutts" },
     { name = "huggingface-hub" },
     { name = "lmdeploy" },
+    { name = "numpy" },
     { name = "omegaconf" },
     { name = "pandas" },
     { name = "pyarrow" },
@@ -808,10 +809,12 @@ requires-dist = [
     { name = "fastneutts", git = "https://github.com/ysharma3501/MiraTTS?rev=6e1bd672326293ad27f5c6d65156ae400b469457" },
     { name = "huggingface-hub" },
     { name = "lmdeploy", specifier = "==0.18.0" },
+    { name = "numpy", specifier = "==2.5.4" },
     { name = "omegaconf" },
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "soundfile" },
+    { name = "soundfile", specifier = "==0.14.0" },
     { name = "torchaudio" },
 ]
 

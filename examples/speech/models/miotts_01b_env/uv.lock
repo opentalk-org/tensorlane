@@ -363,6 +363,7 @@ dependencies = [
     { name = "cloudpickle" },
     { name = "huggingface-hub" },
     { name = "miocodec" },
+    { name = "numpy" },
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "safetensors" },
@@ -376,10 +377,12 @@ requires-dist = [
     { name = "cloudpickle" },
     { name = "huggingface-hub" },
     { name = "miocodec", git = "https://github.com/Aratako/MioCodec?rev=f41765d4d6f48649461fbb0c67add80169ce0f00" },
+    { name = "numpy", specifier = "==2.5.4" },
     { name = "pandas" },
     { name = "pyarrow" },
     { name = "safetensors" },
     { name = "soundfile" },
+    { name = "soundfile", specifier = "==0.14.0" },
     { name = "transformers", specifier = "==4.57.6" },
 ]
 

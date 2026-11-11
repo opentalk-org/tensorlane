@@ -3,6 +3,7 @@ name = "miotts-generation-worker"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
   "miocodec @ git+https://github.com/Aratako/MioCodec@f41765d4d6f48649461fbb0c67add80169ce0f00",
   "transformers==4.57.6", "accelerate", "safetensors", "soundfile",
   "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
