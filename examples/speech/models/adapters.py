@@ -13,6 +13,7 @@ from examples.speech.models import (
     fish_15,
     fish_s2,
     hojo_80m,
+    indextts25,
     kittentts2,
     longcat_1b,
     moss_tts_nano,
@@ -55,6 +56,7 @@ ADAPTERS = {
     "cosyvoice": published(cosyvoice, languages=("en",)),
     "moss-tts-nano": published(moss_tts_nano),
     "hojo-80m": published(hojo_80m, languages=("en",), env="hojo_40m"),
+    "indextts25": published(indextts25, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

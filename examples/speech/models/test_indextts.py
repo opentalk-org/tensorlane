@@ -115,6 +115,14 @@ class IndexTTSTests(unittest.TestCase):
                 os.environ["HF_HUB_CACHE"] = "./checkpoints/hf_cache"
             self.assertNotIn("HF_HUB_CACHE", os.environ)
 
+    def test_the_hub_client_reads_its_cache_before_the_package_loads(self):
+        hub = {
+            name: sys.modules.pop(name) for name in list(sys.modules) if name.startswith("huggingface_hub")
+        }
+        self.addCleanup(sys.modules.update, hub)
+        with indextts.hub_cache_kept():
+            self.assertIn("huggingface_hub.constants", sys.modules)
+
     def test_one_take_is_a_batch_of_one(self):
         with (
             patch.object(indextts, "batch_indextts", return_value=[GenerationLimitError("cap")]) as batch,

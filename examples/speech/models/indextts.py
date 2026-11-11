@@ -28,10 +28,11 @@ def load_indextts(model_id, revision, checkpoint):
 @contextmanager
 def hub_cache_kept():
     """The package sets `HF_HUB_CACHE` to `./checkpoints/hf_cache` when it is imported: the
-    Hub client reads its cache directory first, and the variable is put back."""
+    Hub client reads its cache directory first (in its `constants` module, which
+    `import huggingface_hub` alone does not load), and the variable is put back."""
     import os
 
-    import huggingface_hub  # noqa: F401
+    from huggingface_hub import constants  # noqa: F401
 
     cache = os.environ.get("HF_HUB_CACHE")
     try:
