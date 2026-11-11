@@ -13,6 +13,7 @@ from examples.speech.models import (
     chatterbox_turbo,
     coqui,
     cosyvoice,
+    dia,
     dots_tts,
     echo,
     f5tts,
@@ -91,6 +92,7 @@ ADAPTERS = {
     "vibevoice-15b": published(vibevoice_15b, languages=("en",)),
     "miotts-06b": published(miotts_06b, languages=("en",), env="miotts_01b"),
     "miotts-01b": published(miotts_01b, languages=("en",)),
+    "dia": published(dia, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},
