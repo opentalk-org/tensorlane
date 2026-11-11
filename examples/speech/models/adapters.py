@@ -6,6 +6,7 @@ from examples.speech.benchmark.types import Adapter
 from examples.speech.models import (
     audio8,
     audio8_fast,
+    cosyvoice,
     dots_tts,
     echo,
     f5tts,
@@ -48,6 +49,7 @@ ADAPTERS = {
     "fish-15": published(fish_15),
     "kittentts2": published(kittentts2),
     "f5tts": published(f5tts, languages=("en",)),
+    "cosyvoice": published(cosyvoice, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

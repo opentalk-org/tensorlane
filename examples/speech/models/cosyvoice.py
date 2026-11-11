@@ -3,7 +3,9 @@ flow-matching decoder, 24 kHz, Apache 2.0. Chinese, English, Japanese, Korean, G
 French, Italian and Russian, no Polish. It clones the voice of a reference recording and its
 transcript.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090, float32), English: 4.2 s per take (half of real time: the
+language model makes about 55 tokens a second), after a first take of 42 s. By the benchmark's
+ASR, texts of a sentence or more come out right; a one-word text often gains or loses a word.
 """
 
 from functools import cache
@@ -58,10 +60,14 @@ def batch_cosyvoice(spec, requests):
     def generate(request):
         seed_torch(request.seed)
         voice = request.voice
+        # A speaker is a recording with its transcript, encoded once.
+        speaker = f"{voice.reference_audio}\n{voice.reference_text}"
+        if speaker not in model.frontend.spk2info:
+            model.add_zero_shot_spk(SYSTEM + voice.reference_text, str(voice.reference_audio), speaker)
         # The LM stops a sentence at 20 speech tokens per text token without saying so: the
         # cap cannot be observed.
         sentences = model.inference_zero_shot(
-            request.text, SYSTEM + voice.reference_text, str(voice.reference_audio), stream=False, **settings
+            request.text, "", "", zero_shot_spk_id=speaker, stream=False, **settings
         )
         samples = [sentence["tts_speech"].reshape(-1).cpu().numpy() for sentence in sentences]
         return take("CosyVoice 3", np.concatenate(samples or [[]]), model.sample_rate)

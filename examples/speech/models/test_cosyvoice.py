@@ -1,5 +1,6 @@
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -19,10 +20,20 @@ class Model:
 
     def __init__(self):
         self.calls = []
+        self.frontend = SimpleNamespace(spk2info={})
 
-    def inference_zero_shot(self, text, prompt_text, prompt_wav, **settings):
+    def add_zero_shot_spk(self, prompt_text, prompt_wav, speaker):
+        self.frontend.spk2info[speaker] = (prompt_text, prompt_wav)
+
+    def inference_zero_shot(self, text, prompt_text, prompt_wav, zero_shot_spk_id, **settings):
         self.calls.append(
-            dict(text=text, prompt=(prompt_text, prompt_wav), draw=torch.rand(1).item(), **settings)
+            dict(
+                text=text,
+                prompt=(prompt_text, prompt_wav),
+                speaker=self.frontend.spk2info[zero_shot_spk_id],
+                draw=torch.rand(1).item(),
+                **settings,
+            )
         )
         if len(self.calls) == 3:
             raise AssertionError("wav sample rate 8000 must be greater than 16000")
@@ -50,8 +61,19 @@ class CosyVoiceTests(unittest.TestCase):
         self.assertEqual([call["draw"] for call in model.calls], expected)
         call = model.calls[0]
         self.assertEqual(call["text"], "Text 0.")
-        self.assertEqual(call["prompt"], ("You are a helpful assistant.<|endofprompt|>Original.", "/ref.wav"))
+        self.assertEqual(call["prompt"], ("", ""))
+        self.assertEqual(
+            call["speaker"], ("You are a helpful assistant.<|endofprompt|>Original.", "/ref.wav")
+        )
+        self.assertEqual(len(model.frontend.spk2info), 1)
         self.assertEqual((call["speed"], call["text_frontend"], call["stream"]), (1.2, True, False))
+
+    def test_a_recording_with_another_transcript_is_another_speaker(self):
+        model = Model()
+        voices = [Voice(reference_audio=Path("/ref.wav"), reference_text=text) for text in ("One.", "Two.")]
+        with patch.object(cosyvoice, "load_cosyvoice", return_value=model):
+            batch_cosyvoice(SPEC, [SynthesisRequest("Text.", "en", voice, 1, "test") for voice in voices])
+        self.assertEqual([call["speaker"][0][-4:] for call in model.calls], ["One.", "Two."])
 
     def test_a_voice_without_a_transcript_fails_its_take(self):
         request = SynthesisRequest("Text.", "en", Voice(reference_audio="/ref.wav"), 1, "test")
