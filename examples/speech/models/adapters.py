@@ -3,9 +3,31 @@
 `spec` with the paths on its workers (`dataclasses.replace(ADAPTERS["ming"], spec=...)`)."""
 
 from examples.speech.benchmark.types import Adapter
-from examples.speech.models import audio8, audio8_fast, fish_s2, pocket_base
+from examples.speech.models import (
+    audio8,
+    audio8_fast,
+    dots_tts,
+    echo,
+    fish_s2,
+    longcat_1b,
+    omnivoice,
+    pocket_base,
+)
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
+
+
+def published(module, languages=("pl", "en")):
+    """The adapter of a model run from its published revision, in its own environment."""
+    name = module.__name__.rsplit(".", 1)[1]
+    return Adapter(
+        getattr(module, f"synthesize_{name}"),
+        dict(model_id=module.MODEL_ID, revision=module.MODEL_REVISION),
+        env=f"examples/speech/models/{name}_env",
+        languages=languages,
+        revision=module.MODEL_REVISION,
+    )
+
 
 ADAPTERS = {
     "audio8-mlx": Adapter(
@@ -14,18 +36,12 @@ ADAPTERS = {
         env="examples/speech/models/audio8_env",
         revision=audio8.MODEL_REVISION,
     ),
-    "audio8-fast": Adapter(
-        audio8_fast.synthesize_audio8_fast,
-        dict(model_id=audio8_fast.MODEL_ID, revision=audio8_fast.MODEL_REVISION),
-        env="examples/speech/models/audio8_fast_env",
-        revision=audio8_fast.MODEL_REVISION,
-    ),
-    "fish-s2": Adapter(
-        fish_s2.synthesize_fish_s2,
-        dict(model_id=fish_s2.MODEL_ID, revision=fish_s2.MODEL_REVISION),
-        env="examples/speech/models/fish_s2_env",
-        revision=fish_s2.MODEL_REVISION,
-    ),
+    "audio8-fast": published(audio8_fast),
+    "fish-s2": published(fish_s2),
+    "omnivoice": published(omnivoice),
+    "echo": published(echo, languages=("en",)),
+    "dots-tts": published(dots_tts),
+    "longcat-1b": published(longcat_1b, languages=("en",)),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

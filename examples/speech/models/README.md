@@ -78,8 +78,8 @@ because the published code has no batched call or draws every row from one rando
 | Echo-TTS | `echo.py` | 2.8B | en; Polish: no | audio | loop | `echo_env/` | run on CUDA; code fetched at load |
 | F5-TTS v1 | `f5tts.py` | 330M | zh, en; Polish: no | audio + text | loop | `f5tts_env/` | not run |
 | FireRedTTS3 | `firered3.py` | 2.12B | 24; Polish: yes | audio + text | loop | `firered3_env/` | not run; CUDA only; cap not observable; flash-attn builds at install |
-| Fish Speech 1.5 | `fish_15.py` | ~500M | 13; Polish: yes | audio + text | loop | `fish_15_env/` | not run |
-| Fish Speech S2-Pro | `fish_s2.py` | 4B (safetensors: 4.56B) | 80+; Polish: yes | audio + text | loop | `fish_s2_env/` | not run |
+| Fish Speech 1.5 | `fish_15.py` | ~500M | 13; Polish: yes | audio + text | loop | `fish_15_env/` | run on CUDA (bfloat16, compiled step), Polish and English: 0.7 s per take after a 200 s first take (28 s with a warm compile cache), 3.3 GB of GPU memory; the lock overrides Fish Speech's numpy cap and leaves out PyAudio |
+| Fish Speech S2-Pro | `fish_s2.py` | 4B (safetensors: 4.56B) | 80+; Polish: yes | audio + text | loop | `fish_s2_env/` | run on CUDA; compiles for about 6 minutes at load; 21 GB of GPU memory |
 | Higgs Audio v3 TTS | `higgs_v3.py` | 4B (safetensors: 4.65B) | 100; Polish: yes | audio + text | loop | `higgs_v3_env/` | not run; uses the mlx-audio port on MLX CUDA, because Boson publishes a server only |
 | Hojo-TTS-Light 40M | `hojo_40m.py` | 84.5M | zh, en; Polish: no | no, fixed voices | loop | `hojo_40m_env/` | not run; runs upstream's `onnx_model.py`, fetched at a pinned commit at load |
 | Hojo-TTS-Light 80M | `hojo_80m.py` | 167M | zh, en; Polish: no | audio + text | loop | `hojo_40m_env/` | not run; as Hojo 40M |

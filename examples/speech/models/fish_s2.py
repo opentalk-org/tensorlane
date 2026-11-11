@@ -2,7 +2,8 @@
 80+ languages (Polish and English included), research licence (non-commercial),
 clones the voice of a reference recording and its transcript.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA with upstream's compiled decode step: 71 tokens per second on an RTX 5090
+(9 without it), after a compile of about 6 minutes in each worker process. Peak memory 21 GB.
 """
 
 from functools import cache
