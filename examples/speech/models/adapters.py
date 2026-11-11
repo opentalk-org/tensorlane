@@ -28,6 +28,7 @@ from examples.speech.models import (
     fish_s2,
     higgs_v3,
     hojo_80m,
+    indextts,
     indextts25,
     kittentts2,
     kokoro,
@@ -135,6 +136,7 @@ ADAPTERS = {
     "zonos": published(zonos),
     "dramabox": published(dramabox, languages=("en",)),
     "firered3": published(firered3),
+    "indextts2": published(indextts, languages=("en",)),
     # A checkpoint of the owner's: its row's file is the model, there is no published revision.
     "styletts2-pl": Adapter(
         styletts2_pl.synthesize_styletts2_pl,
