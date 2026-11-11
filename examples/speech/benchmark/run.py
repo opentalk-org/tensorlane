@@ -488,7 +488,7 @@ def _nodes(config, groups, full):
         "phonemes": fg.Batch(max_items=64),
         "signal": fg.Batch(max_items=16),
         "phoneme_posteriors": fg.Batch(max_items=8),
-        "speaker_embeddings": fg.Batch(max_items=4, max_wait_ms=100),
+        "speaker_embeddings": fg.Batch(max_items=1),
         "utmos": fg.Batch(max_items=64, max_wait_ms=100),
     }
     models = {
