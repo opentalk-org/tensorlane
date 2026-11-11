@@ -133,10 +133,10 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(self.decisions()["punctuation_ignored"].failed)
 
     def test_clarity_mixes_a_floor_with_a_margin_under_the_reference(self):
-        # The reference scores 4.0: its margin of 0.4 is capped at 2.5.
+        # The reference scores 4.0: its margin of 0.4 is capped at 2.7.
         self.assertFalse(self.decisions(utmosv2=3.5)["bad_quality"].failed)
-        self.assertFalse(self.decisions(utmosv2=2.5)["bad_quality"].failed)
-        self.assertTrue(self.decisions(utmosv2=2.49)["bad_quality"].failed)
+        self.assertFalse(self.decisions(utmosv2=2.7)["bad_quality"].failed)
+        self.assertTrue(self.decisions(utmosv2=2.69)["bad_quality"].failed)
         # A reference at 2.6 allows 2.2; one at 2.2 still fails a take under the floor of 2.0.
         for reference_mos, passes, fails in ((2.6, 2.2, 2.19), (2.2, 2.0, 1.99)):
             limit = calibrate(

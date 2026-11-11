@@ -166,9 +166,9 @@ class Calibration:
 # the takes of the 27 models benchmarked. A margin under the reference pair's own cosine
 # flagged 70% of them.
 SPEAKER_FLOOR = 0.45
-# UTMOSv2 below 2.0 is flagged whatever the reference scored; between 2.0 and 2.5 only when it
-# is also 0.4 below the reference; above 2.5 never.
-MOS_FLOOR, MOS_CEILING, MOS_MARGIN = 2.0, 2.5, 0.4
+# UTMOSv2 below 2.0 is flagged whatever the reference scored; between 2.0 and 2.7 only when it
+# is also 0.4 below the reference; above 2.7 never.
+MOS_FLOOR, MOS_CEILING, MOS_MARGIN = 2.0, 2.7, 0.4
 # Two takes of one text and voice differ too much below this cosine or above this aligned
 # intonation RMS (semitones): each is the worst tenth of the benchmarked takes.
 REPEAT_SPEAKER_FLOOR, REPEAT_INTONATION_LIMIT = 0.67, 4.2

@@ -101,7 +101,7 @@ The thresholds below were set from the distributions of 7,004 takes of 27 models
 | Wrong speaker | its WeSpeaker cosine to the reference is below 0.45, the lowest tenth of those takes |
 | Unjustified tempo changes | its local speech-rate p90/p10 exceeds 1.75 |
 | Bad speed | it speaks under 10 or over 18 phonemes per second |
-| Muffled / broken / noisy speech | its UTMOSv2 is below 2.0, or below 2.5 and 0.4 under the reference's |
+| Muffled / broken / noisy speech | its UTMOSv2 is below 2.0, or below 2.7 and 0.4 under the reference's |
 | Not stopping / looping | it lasts over 2.0 times its expected duration |
 | Inconsistent generations | two takes of one text and voice have a cosine below 0.67, an aligned intonation RMS over 4.2 semitones (each the worst tenth), a rate ratio over 1.25 or a local rate ratio over 1.5 |
 
