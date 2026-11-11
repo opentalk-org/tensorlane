@@ -3,7 +3,7 @@
 CC-BY-NC weights. It clones the voice of a reference recording and its transcript; without a
 reference it picks a voice.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (float16), Polish and English.
 """
 
 from functools import cache
@@ -36,6 +36,12 @@ def load_omnivoice(model_id, revision, checkpoint):
     return model
 
 
+@cache
+def clone_prompt(model, reference_audio, reference_text):
+    """The reference's audio tokens, encoded once per recording."""
+    return model.create_voice_clone_prompt(ref_audio=reference_audio, ref_text=reference_text)
+
+
 def batch_omnivoice(spec, requests):
     """One audio per request, or the exception that take failed with. `generate` takes a list
     of texts, but draws every row's noise from one random stream, so the takes run in a loop,
@@ -50,13 +56,15 @@ def batch_omnivoice(spec, requests):
     config = OmniVoiceGenerationConfig(**settings)
 
     def generate(request):
+        voice = request.voice
+        prompt = None
+        if voice.reference_audio is not None:
+            prompt = clone_prompt(model, str(voice.reference_audio), voice.reference_text)
         seed_torch(request.seed)
-        reference = request.voice.reference_audio
         (samples,) = model.generate(
             text=request.text,
             language=request.language,
-            ref_audio=None if reference is None else str(reference),
-            ref_text=request.voice.reference_text,
+            voice_clone_prompt=prompt,
             generation_config=config,
         )
         # The length is set from the text before decoding: there is no generation cap to reach.

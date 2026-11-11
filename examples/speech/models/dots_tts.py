@@ -3,7 +3,7 @@ flow-matching head over a 48 kHz audio VAE), 24 languages (Polish and English in
 Apache 2.0. It clones the voice of a reference recording, with its transcript (continuation)
 or without (speaker embedding only).
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (bfloat16, upstream's compiled `optimize` path), Polish and English.
 """
 
 from functools import cache
@@ -18,23 +18,37 @@ WEIGHTS = "model.safetensors"
 
 @cache
 def load_dots_tts(model_id, revision, checkpoint):
-    """The runtime and the package's `seed_everything`."""
+    """The runtime and the package's `seed_everything`. On CUDA the runtime compiles its
+    steps (upstream's `optimize`) when a take first reaches them: its warmup, which compiles
+    all of them before the first take, takes 6 minutes."""
     import torch
     from dots_tts.runtime import DotsTtsRuntime
     from dots_tts.utils.util import seed_everything
 
-    precision = "bfloat16" if torch.cuda.is_available() else "float32"
-    runtime = DotsTtsRuntime.from_pretrained(model_id, revision=revision, precision=precision)
+    cuda = torch.cuda.is_available()
+    runtime = DotsTtsRuntime.from_pretrained(
+        model_id,
+        revision=revision,
+        precision="bfloat16" if cuda else "float32",
+        optimize=cuda,
+        warmup_on_optimize=False,
+    )
     if checkpoint is not None:
         runtime.model._load_artifact_module(runtime.model.core, checkpoint)
     return runtime, seed_everything
 
 
+@cache
+def prompt_patches(runtime, reference_audio):
+    """The patches a transcribed reference takes of `max_generate_length`."""
+    return runtime._estimate_prompt_audio_patch_count(
+        prompt_audio=runtime._load_prompt_audio(reference_audio), prompt_text="transcript"
+    )
+
+
 def batch_dots_tts(spec, requests):
     """One audio per request, or the exception that take failed with. `generate` takes one
     text per call, so the takes run in a loop."""
-    import soundfile
-
     runtime, seed_everything = load_dots_tts(spec["model_id"], spec["revision"], checkpoint_file(spec))
     settings = dict(num_steps=10, guidance_scale=1.2, speaker_scale=1.5)
     settings.update(spec.get("inference", {}))
@@ -53,11 +67,10 @@ def batch_dots_tts(spec, requests):
             **settings,
         )["audio"]
         samples = samples.float().cpu().numpy().reshape(-1)
-        # `max_generate_length` patches hold a transcribed prompt (the runtime trims its
-        # silence, this count does not) and the take.
-        prompt_s = soundfile.info(reference).duration if reference and voice.reference_text else 0
-        patches = samples.size / patch + prompt_s * rate / patch
-        return take("dots.tts", samples, rate, capped=patches >= runtime.max_generate_length - 1)
+        # `max_generate_length` patches hold a transcribed prompt and the take.
+        prompt = prompt_patches(runtime, reference) if reference and voice.reference_text else 0
+        capped = samples.size / patch + prompt >= runtime.max_generate_length - 1
+        return take("dots.tts", samples, rate, capped=capped)
 
     return each(requests, generate)
 

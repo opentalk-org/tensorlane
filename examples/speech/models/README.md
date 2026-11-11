@@ -73,9 +73,9 @@ because the published code has no batched call or draws every row from one rando
 | Coqui XTTS-v2 | `coqui.py` | 750M | 17; Polish: yes | audio | loop | `coqui_env/` | not run; cap derived from audio length |
 | CosyVoice 3 0.5B | `cosyvoice.py` | 0.5B | zh, en, ja, ko, de, es, fr, it, ru; Polish: no | audio + text | loop | `cosyvoice_env/` | not run; cap not observable; code fetched at load |
 | Dia 1.6B-0626 | `dia.py` | 1.6B | en; Polish: no | audio + text | loop | `dia_env/` | not run; DAC codec unpinned |
-| dots.tts (soar) | `dots_tts.py` | 2B | 24; Polish: yes | audio + text | loop | `dots_tts_env/` | not run |
+| dots.tts (soar) | `dots_tts.py` | 2B | 24; Polish: yes | audio + text | loop | `dots_tts_env/` | run on CUDA (bfloat16, compiled steps), Polish and English: 1.4 s per take after a 75 s first take, 11 GB of GPU memory; 3 of 374 takes stopped after 0.16 s |
 | DramaBox | `dramabox.py` | 3.3B | en; Polish: no | audio | loop | `dramabox_env/` | not run; needs CUDA; code fetched at load |
-| Echo-TTS | `echo.py` | 2.8B | en; Polish: no | audio | loop | `echo_env/` | not run; code fetched at load |
+| Echo-TTS | `echo.py` | 2.8B | en; Polish: no | audio | loop | `echo_env/` | run on CUDA; code fetched at load |
 | F5-TTS v1 | `f5tts.py` | 330M | zh, en; Polish: no | audio + text | loop | `f5tts_env/` | not run |
 | FireRedTTS3 | `firered3.py` | 2.12B | 24; Polish: yes | audio + text | loop | `firered3_env/` | not run; CUDA only; cap not observable; flash-attn builds at install |
 | Fish Speech 1.5 | `fish_15.py` | ~500M | 13; Polish: yes | audio + text | loop | `fish_15_env/` | not run |
@@ -94,7 +94,7 @@ because the published code has no batched call or draws every row from one rando
 | LFM2.5-Audio 1.5B | `lfm2_audio.py` | 1.5B | en; Polish: no | no, fixed voices | loop | `lfm2_audio_env/` | not run; the package decodes on CUDA only |
 | LFM3-Audio 2B | `lfm3_audio.py` | 2.0B | 18; Polish: yes | no, female or male | loop | `lfm3_audio_env/` | not run; default cap is 256 tokens (about 20 s) |
 | LinnetTTS | `linnet.py` | 41.4M | en; Polish: no | no, fixed voices | loop | `linnet_env/` | not run; CPU only; the native runtime was not read |
-| LongCat-AudioDiT 1B | `longcat_1b.py` | 1.42B | zh, en; Polish: no | audio + text | loop | `longcat_1b_env/` | not run; code fetched at load |
+| LongCat-AudioDiT 1B | `longcat_1b.py` | 1.42B | zh, en; Polish: no | audio + text | loop | `longcat_1b_env/` | run on CUDA, English: 1.2 s per take; code fetched at load; reference and take share 30 s, so the 250 and 500 character texts are takes at the cap |
 | LongCat-AudioDiT 3.5B | `longcat_3p5b.py` | 3.83B | zh, en; Polish: no | audio + text | loop | `longcat_1b_env/` | not run; code fetched at load |
 | LuxTTS | `luxtts.py` | 123M | en; Polish: no | audio | loop | `luxtts_env/` | not run; revision and checkpoint apply on CUDA only |
 | Magpie-TTS | `magpie.py` | 357M (model card: 364M) | 12 on the model card; Polish: no | no, fixed voices | loop | `magpie_env/` | not run; cap not observable |
@@ -108,7 +108,7 @@ because the published code has no batched call or draws every row from one rando
 | MOSS-TTS-Nano | `moss_tts_nano.py` | 100M | 20 on the model card; Polish: yes | audio | loop | `moss_tts_nano_env/` | not run |
 | NeuTTS Air | `neutts_air.py` | 748M | en; Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository; cap not observable |
 | NeuTTS Nano | `neutts_nano.py` | 229M | en (this repository); Polish: no | audio + text | loop | `neutts_air_env/` | not run; gated repository |
-| OmniVoice | `omnivoice.py` | ~1B | 600+; Polish: yes | audio + text | loop | `omnivoice_env/` | not run |
+| OmniVoice | `omnivoice.py` | ~1B | 600+; Polish: yes | audio + text | loop | `omnivoice_env/` | run on CUDA (float16), Polish and English: 1.1 s per take |
 | OpenVoice v2 | `openvoice.py` | ~100M | en base speaker; Polish: no | audio | loop | `openvoice_env/` | not run; the lock overrides OpenVoice's dependency metadata |
 | Orpheus-TTS 3B | `orpheus.py` | 3.3B | en; Polish: no | no, fixed voices | real | `orpheus_env/` | not run; CUDA only (vLLM); gated repository |
 | OuteTTS 1.0 1B | `outetts.py` | 1B | 23; Polish: yes | audio (Whisper transcribes it) | loop | `outetts_env/` | not run; cap not observable |
@@ -117,7 +117,7 @@ because the published code has no batched call or draws every row from one rando
 | Phonon 40m | `phonon_40m.py` | 50.5M | en (this repository); Polish: no | no, fixed voices | loop | `phonon_31m_env/` | not run; gated repository |
 | Piper | `piper.py` | not published (page: ~25 MB files) | 35; Polish: yes | no, fixed voices | loop | `piper_env/` | not run; the API takes no seed |
 | Qwen3-TTS 0.6B CustomVoice | `qwentts_06b.py` | 0.6B | 10; Polish: no | no, fixed voices | loop | `qwentts_06b_env/` | not run |
-| Qwen3-TTS 1.7B | `qwentts_17b.py` | 1.7B | 10; Polish: no | audio + text | loop | `qwentts_06b_env/` | not run; official package, not the page's CUDA-graph runtime |
+| Qwen3-TTS 1.7B | `qwentts_17b.py` | 1.7B | 10; Polish: no | audio + text | loop | `qwentts_17b_env/` | not run; CUDA only; runs on faster-qwen3-tts, the page's CUDA-graph runtime |
 | ribt | `ribt.py` | 54M | en; Polish: no | audio | loop | `ribt_env/` | not run; needs the `ribt-tts` binary built with cargo, one process per take |
 | sanoTTS Amy | `sanotts_amy.py` | 1.46M | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run; the model draws no noise, so the seed is unused |
 | sanoTTS Heart-Nano | `sanotts_heart_nano.py` | 294K | en; Polish: no | no, one voice | loop | `sanotts_amy_env/` | not run |

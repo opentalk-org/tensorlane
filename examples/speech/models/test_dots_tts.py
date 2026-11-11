@@ -14,8 +14,8 @@ VOICE = Voice(reference_audio="/ref.wav", reference_text="Original.")
 
 
 class Runtime:
-    """Patches of 10 samples, 20 of them at most: takes of 2 samples, 12 patches, nothing,
-    then a failure."""
+    """Patches of 10 samples, 20 of them at most, 7 of them a transcribed prompt: takes of
+    2 samples, 12 patches, nothing, then a failure."""
 
     sample_rate = 1000
     max_generate_length = 20
@@ -23,6 +23,14 @@ class Runtime:
 
     def __init__(self):
         self.calls = []
+        self.loaded = []
+
+    def _load_prompt_audio(self, path):
+        self.loaded.append(path)
+        return path
+
+    def _estimate_prompt_audio_patch_count(self, prompt_audio, prompt_text):
+        return 7 if prompt_text else 0
 
     def generate(self, **settings):
         self.calls.append(dict(draw=torch.rand(1).item(), **settings))
@@ -37,21 +45,19 @@ class DotsTtsTests(unittest.TestCase):
         return [SynthesisRequest(f"Text {i}.", "pl", voice, 43 + i, "test") for i in range(count)]
 
     def run_batch(self, runtime, requests):
-        with (
-            patch.object(dots_tts, "load_dots_tts", return_value=(runtime, torch.manual_seed)) as load,
-            patch("soundfile.info", return_value=SimpleNamespace(duration=0.07)) as info,
-        ):
-            return batch_dots_tts(SPEC, requests), load, info
+        with patch.object(dots_tts, "load_dots_tts", return_value=(runtime, torch.manual_seed)) as load:
+            return batch_dots_tts(SPEC, requests), load
 
     def test_each_take_has_its_seed_reference_and_failure(self):
         runtime = Runtime()
-        (first, capped, empty, failed), load, info = self.run_batch(runtime, self.requests(4))
+        (first, capped, empty, failed), load = self.run_batch(runtime, self.requests(4))
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (1000, np.float32, 2))
         self.assertIsInstance(capped, GenerationLimitError)
         self.assertIs(type(empty), RuntimeError)
         self.assertIsInstance(failed, ValueError)
-        info.assert_called_with("/ref.wav")
+        # The takes share one reference: its patches are counted once.
+        self.assertEqual(runtime.loaded, ["/ref.wav"])
         expected = []
         for seed in (43, 44, 45, 46):
             torch.manual_seed(seed)
@@ -64,9 +70,9 @@ class DotsTtsTests(unittest.TestCase):
 
     def test_a_prompt_without_a_transcript_takes_none_of_the_budget(self):
         runtime = Runtime()
-        (_, kept), _, info = self.run_batch(runtime, self.requests(2, Voice(reference_audio="/ref.wav")))
+        (_, kept), _ = self.run_batch(runtime, self.requests(2, Voice(reference_audio="/ref.wav")))
         self.assertEqual(len(kept.samples), 120)
-        info.assert_not_called()
+        self.assertEqual(runtime.loaded, [])
         self.assertEqual(runtime.calls[0]["prompt_text"], None)
 
     def test_a_checkpoint_reaches_the_loader(self):

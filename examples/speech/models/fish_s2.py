@@ -33,7 +33,8 @@ def load_fish_s2(model_id, revision, checkpoint):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     precision = torch.bfloat16 if device == "cuda" else torch.float32
     path = Path(snapshot_download(model_id, revision=revision))
-    model, decode_one_token = init_model(path, device, precision)
+    # Upstream's `--compile`: the per-token step runs as one compiled graph.
+    model, decode_one_token = init_model(path, device, precision, compile=device == "cuda")
     if checkpoint is not None:
         from safetensors.torch import load_file
 

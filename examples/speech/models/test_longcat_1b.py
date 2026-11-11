@@ -11,11 +11,18 @@ from examples.speech.models.longcat_1b import batch_longcat_1b, synthesize_longc
 
 SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"steps": 8}}
 VOICE = Voice(reference_audio="/ref.wav", reference_text="Original.")
-UTILS = SimpleNamespace(
-    normalize_text=str.lower,
-    approx_duration_from_text=lambda text, max_duration: min(max_duration, 0.25 * len(text)),
-    load_audio=lambda path, rate: torch.full((1, 8), float(rate)),
-)
+
+
+class UTILS:
+    normalize_text = staticmethod(str.lower)
+
+    @staticmethod
+    def approx_duration_from_text(text, max_duration):
+        return min(max_duration, 0.25 * len(text))
+
+    @staticmethod
+    def load_audio(path, rate):
+        return torch.full((1, 8), float(rate))
 
 
 class Model:
@@ -25,8 +32,10 @@ class Model:
 
     def __init__(self):
         self.calls = []
+        self.encoded = 0
 
     def encode_prompt_audio(self, prompt):
+        self.encoded += 1
         return None, 5
 
     def __call__(self, **inputs):
@@ -59,6 +68,8 @@ class LongCatTests(unittest.TestCase):
             torch.manual_seed(seed)
             expected.append(torch.rand(1).item())
         self.assertEqual([call["draw"] for call in model.calls], expected)
+        # The takes share one reference: it is loaded and measured once.
+        self.assertEqual(model.encoded, 1)
         call = model.calls[0]
         self.assertEqual(call["input_ids"], ["original. text 0."])
         self.assertEqual(call["attention_mask"], ("longest", "pt"))

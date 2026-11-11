@@ -3,7 +3,7 @@
 `spec` with the paths on its workers (`dataclasses.replace(ADAPTERS["ming"], spec=...)`)."""
 
 from examples.speech.benchmark.types import Adapter
-from examples.speech.models import audio8, audio8_fast, pocket_base
+from examples.speech.models import audio8, audio8_fast, fish_s2, pocket_base
 from examples.speech.models.ming import synthesize_ming
 from examples.speech.models.pocket import synthesize_pocket
 
@@ -19,6 +19,12 @@ ADAPTERS = {
         dict(model_id=audio8_fast.MODEL_ID, revision=audio8_fast.MODEL_REVISION),
         env="examples/speech/models/audio8_fast_env",
         revision=audio8_fast.MODEL_REVISION,
+    ),
+    "fish-s2": Adapter(
+        fish_s2.synthesize_fish_s2,
+        dict(model_id=fish_s2.MODEL_ID, revision=fish_s2.MODEL_REVISION),
+        env="examples/speech/models/fish_s2_env",
+        revision=fish_s2.MODEL_REVISION,
     ),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,

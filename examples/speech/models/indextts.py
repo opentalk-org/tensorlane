@@ -6,6 +6,7 @@ Status: written from the published API, not run against weights; the package fet
 auxiliary models (w2v-BERT, MaskGCT codec, CAM++, BigVGAN) itself, at no pinned revision.
 """
 
+from contextlib import contextmanager
 from functools import cache
 
 from examples.speech.models.checkpoints import checkpoint_file
@@ -18,9 +19,28 @@ WEIGHTS = "gpt.pth"
 
 @cache
 def load_indextts(model_id, revision, checkpoint):
-    from indextts.infer_v2 import IndexTTS2
+    with hub_cache_kept():
+        from indextts.infer_v2 import IndexTTS2
 
     return index_model(IndexTTS2, model_id, revision, checkpoint, use_fp16=True)
+
+
+@contextmanager
+def hub_cache_kept():
+    """The package sets `HF_HUB_CACHE` to `./checkpoints/hf_cache` when it is imported: the
+    Hub client reads its cache directory first, and the variable is put back."""
+    import os
+
+    import huggingface_hub  # noqa: F401
+
+    cache = os.environ.get("HF_HUB_CACHE")
+    try:
+        yield
+    finally:
+        if cache is None:
+            os.environ.pop("HF_HUB_CACHE", None)
+        else:
+            os.environ["HF_HUB_CACHE"] = cache
 
 
 def index_model(runtime, model_id, revision, checkpoint, **precision):

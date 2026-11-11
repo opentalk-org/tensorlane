@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 import warnings
@@ -103,6 +104,16 @@ class IndexTTSTests(unittest.TestCase):
             batch_indextts(spec, self.requests(1))
         self.assertEqual(fetch.call_args.args, (spec,))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/weights.pth"))
+
+    def test_the_package_cannot_move_the_hub_cache(self):
+        with patch.dict(os.environ, {"HF_HUB_CACHE": "/cache"}):
+            with indextts.hub_cache_kept():
+                os.environ["HF_HUB_CACHE"] = "./checkpoints/hf_cache"
+            self.assertEqual(os.environ["HF_HUB_CACHE"], "/cache")
+            del os.environ["HF_HUB_CACHE"]
+            with indextts.hub_cache_kept():
+                os.environ["HF_HUB_CACHE"] = "./checkpoints/hf_cache"
+            self.assertNotIn("HF_HUB_CACHE", os.environ)
 
     def test_one_take_is_a_batch_of_one(self):
         with (

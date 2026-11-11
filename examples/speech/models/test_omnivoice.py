@@ -33,6 +33,11 @@ class Model:
 
     def __init__(self):
         self.calls = []
+        self.encoded = []
+
+    def create_voice_clone_prompt(self, ref_audio, ref_text):
+        self.encoded.append((ref_audio, ref_text))
+        return ("prompt", ref_audio, ref_text)
 
     def generate(self, **settings):
         self.calls.append(dict(draw=torch.rand(1).item(), **settings))
@@ -64,9 +69,11 @@ class OmniVoiceTests(unittest.TestCase):
         self.assertEqual([call["draw"] for call in model.calls], expected)
         call = model.calls[0]
         self.assertEqual(
-            (call["text"], call["language"], call["ref_audio"], call["ref_text"]),
-            ("Text 0.", "pl", "/ref.wav", "Original."),
+            (call["text"], call["language"], call["voice_clone_prompt"]),
+            ("Text 0.", "pl", ("prompt", "/ref.wav", "Original.")),
         )
+        # The three takes share one reference: it is encoded once.
+        self.assertEqual(model.encoded, [("/ref.wav", "Original.")])
         self.assertEqual(call["generation_config"], Config(16, 2.0, 0.1, 5.0, 0.0))
 
     def test_an_unknown_setting_fails_before_any_take(self):
@@ -88,7 +95,8 @@ class OmniVoiceTests(unittest.TestCase):
         ):
             batch_omnivoice(spec, self.requests(1, reference=None))
         self.assertEqual((fetch.call_args.args, load.call_args.args), ((spec,), ("exact", "pinned", "/blob")))
-        self.assertIsNone(model.calls[0]["ref_audio"])
+        self.assertIsNone(model.calls[0]["voice_clone_prompt"])
+        self.assertEqual(model.encoded, [])
 
     def test_one_take_is_a_batch_of_one(self):
         with (
