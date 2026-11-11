@@ -5,6 +5,7 @@
 from examples.speech.benchmark.types import Adapter
 from examples.speech.models import (
     audio8,
+    audio8_01b,
     audio8_fast,
     audio8_realistic,
     cosyvoice,
@@ -63,6 +64,7 @@ ADAPTERS = {
     "audio8-realistic": published(audio8_realistic, env="audio8_fast"),
     "sopro": published(sopro, languages=("en",)),
     "voxcpm": published(voxcpm),
+    "audio8-01b": published(audio8_01b, languages=("en",), env="audio8_fast"),
     "pocket-tts": Adapter(
         pocket_base.synthesize_pocket_base,
         {},

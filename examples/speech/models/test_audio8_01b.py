@@ -15,13 +15,13 @@ class Audio8Preview01bTests(unittest.TestCase):
 
     def test_batch_is_the_realistic_batch_with_this_models_defaults(self):
         requests = self.requests(2)
-        with patch.object(audio8_01b, "batch_audio8_realistic", return_value=["a", "b"]) as batch:
+        with patch.object(audio8_01b, "batch_audio8_transformers", return_value=["a", "b"]) as batch:
             self.assertEqual(batch_audio8_01b(SPEC, requests), ["a", "b"])
         spec, passed = batch.call_args.args
         self.assertIs(passed, requests)
         self.assertEqual(
             spec,
-            {**SPEC, "inference": dict(max_new_tokens=512, temperature=0.7, top_p=0.9, top_k=20)},
+            {**SPEC, "inference": dict(max_new_tokens=1024, temperature=0.7, top_p=0.9, top_k=20)},
         )
 
     def test_loader_is_the_realistic_loader(self):
