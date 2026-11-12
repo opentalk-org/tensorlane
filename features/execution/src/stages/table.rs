@@ -204,7 +204,7 @@ impl TableStage {
     }
 
     pub fn new(
-        _ctx: &Arc<Ctx>,
+        ctx: &Arc<Ctx>,
         index: &GraphIndex<'_>,
         table: &str,
         nodes: Vec<String>,
@@ -243,7 +243,7 @@ impl TableStage {
                 },
                 op: index.op(op)?.clone(),
                 op_key: index.op(op)?.op_key,
-                key_base: *key_base,
+                key_base: ctx.plan.kept.get(id).copied().unwrap_or(*key_base),
                 args: args.clone(),
                 init_values,
                 values: Vec::new(),
@@ -1026,8 +1026,19 @@ impl TableStage {
                 .recipe(&self.table, name)
                 .and_then(Key::from_hex)
                 .map(|k| k.stored());
+            // A column whose op keeps its earlier code's cells (`keep=`) reads them too: this
+            // stage writes them again under the current recipe.
+            let earlier = self
+                .columns
+                .iter()
+                .find(|c| c.name == *name)
+                .and_then(|c| ctx.plan.kept.get(&c.node))
+                .map(|k| k.stored());
             let keep: Vec<bool> = (0..stored.len())
-                .map(|i| current.is_some() && key_at(stored.as_ref(), i) == current)
+                .map(|i| {
+                    let at = key_at(stored.as_ref(), i);
+                    (current.is_some() && at == current) || (earlier.is_some() && at == earlier)
+                })
                 .collect();
             if keep.iter().all(|k| *k) {
                 continue;
@@ -1203,6 +1214,17 @@ impl TableStage {
                 }
             }
         }
+        // An own hit stored under another recipe (its op's code changed under `keep=`) is
+        // written again with this one, or readers would mask it as stale.
+        let restamp: Vec<bool> = match batch.column_by_name(&internal_recipe_column(&c.name)) {
+            Some(rc) => (0..n)
+                .map(|i| {
+                    matches!(source[i], Some((0, _)))
+                        && key_at(rc.as_ref(), i) != recipe.map(|k| k.stored())
+                })
+                .collect(),
+            None => vec![false; n],
+        };
         // Probe 2: the op cache, for any table's rows.
         let want: Vec<Key> = (0..n)
             .filter(|i| !failed[*i] && source[*i].is_none())
@@ -1527,7 +1549,10 @@ impl TableStage {
         // Cells to commit: computed or taken from the cache (the row did not hold them yet).
         if c.keep == Keep::Table {
             let write: Vec<u32> = (0..n as u32)
-                .filter(|i| matches!(source[*i as usize], Some((1, _)) | Some((2, _))))
+                .filter(|i| {
+                    matches!(source[*i as usize], Some((1, _)) | Some((2, _)))
+                        || restamp[*i as usize]
+                })
                 .collect();
             if !write.is_empty() {
                 let wk = key_array(write.iter().map(|i| Some(keys[*i as usize])));

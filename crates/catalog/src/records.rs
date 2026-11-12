@@ -48,6 +48,8 @@ pub struct OpRow {
     pub args: String,
     pub defined_in_job: Option<String>,
     pub doc: Option<String>,
+    /// The op key whose cells this code uses (`p.run(keep=[op])`); read only.
+    pub keeps: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

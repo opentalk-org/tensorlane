@@ -169,6 +169,9 @@ pub enum NodeKind {
         op: String,
         shape: Shape,
         key_base: Key,
+        /// What `key_base` hashes after the op key: `call|<op key>|<key_rest>`.
+        #[serde(default)]
+        key_rest: Option<String>,
         args: Vec<ArgSpec>,
         /// The table whose rows a per-row call iterates.
         row_table: Option<String>,
@@ -391,6 +394,9 @@ pub struct RunRequest {
     pub targets: Vec<Target>,
     pub follow: bool,
     pub refresh: Vec<String>,
+    /// Ops whose code keeps the cells of their previous code (`p.run(keep=)`).
+    #[serde(default)]
+    pub keep: Vec<String>,
     pub limit: Option<u64>,
     pub name: Option<String>,
     pub git_commit: Option<String>,
@@ -436,6 +442,10 @@ pub struct JobPlan {
     /// Recipe version per `table.column`, pinned at submit.
     pub recipes: BTreeMap<String, String>,
     pub refresh: BTreeSet<String>,
+    /// Per-row calls of ops run with `keep=`: node id → the `key_base` their cells take,
+    /// that of the op's earlier code.
+    #[serde(default)]
+    pub kept: BTreeMap<String, Key>,
     pub limit: Option<u64>,
     /// The code key (hex) of each part its listed nodes write, by table then part ("" its
     /// rows, else a column): commit logs carry them for a catalog rebuilt from the logs.

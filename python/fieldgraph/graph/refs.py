@@ -36,6 +36,7 @@ class CallNode(Node):
         consts: dict[str, Any],
         row_table: Table | None,
         key_base: str,
+        key_rest: str | None = None,
     ):
         super().__init__("call")
         self.op = op
@@ -44,6 +45,9 @@ class CallNode(Node):
         self.consts = consts
         self.row_table = row_table
         self.key_base = key_base
+        # What key_base hashes after the op key: a run that keeps an op's earlier code
+        # (keep=) keys its cells with that code's key instead.
+        self.key_rest = key_rest
 
 
 class ViewNode(Node):

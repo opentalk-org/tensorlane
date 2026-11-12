@@ -223,6 +223,7 @@ class Builder:
                 "op": node.op.name,
                 "shape": node.shape,
                 "key_base": node.key_base,
+                "key_rest": node.key_rest,
                 "args": args,
                 "row_table": row_table,
             }

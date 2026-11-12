@@ -151,6 +151,7 @@ pub async fn catalog_table(catalog: &Catalog, tables: &Tables, name: &str) -> Re
                 Field::new("defined_in_job", DataType::Utf8, true),
                 Field::new("doc", DataType::Utf8, true),
                 Field::new("current", DataType::Boolean, false),
+                Field::new("keeps", DataType::Utf8, true),
             ]);
             RecordBatch::try_new(
                 Arc::new(schema),
@@ -165,6 +166,7 @@ pub async fn catalog_table(catalog: &Catalog, tables: &Tables, name: &str) -> Re
                     strings(ops.iter().map(|o| o.defined_in_job.clone()).collect()),
                     strings(ops.iter().map(|o| o.doc.clone()).collect()),
                     Arc::new(BooleanArray::from(current)),
+                    strings(ops.iter().map(|o| o.keeps.clone()).collect()),
                 ],
             )
             .map_err(Error::storage)
