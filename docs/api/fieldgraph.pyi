@@ -192,7 +192,8 @@ class Project:
         Feedback loops: listing any node runs the whole loop; it ends when its returning
         calls have returned (docs/design.md 3.10).
         Planning errors: a step upstream whose definition here differs from the one that
-        computed its stored rows, or that holds a limit= sample, naming each step, an upper
+        computed its stored rows, that holds a limit= sample, or a stored column of a table
+        with rows that no job computed, naming each step, an upper
         bound of the rows to redo and the run that fixes it (FOR VERSION AS OF reads and
         steps reading no table are exempt); a listed editable table read only by unlisted
         nodes; a node waiting for complete input downstream of a followed node; a listed

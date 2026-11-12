@@ -102,6 +102,16 @@ def test_a_run_reading_a_step_whose_code_changed_fails_before_it_starts(p):
         p.run(w)
 
 
+def test_a_run_reading_a_stored_column_no_job_computed_fails_before_it_starts(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["d"] = fg.op(double)(t.x)
+    t["q"] = fg.op(double, name="quad")(t.d)
+    with pytest.raises(ValueError, match=r"t\.d: no job has computed it"):
+        p.run(t.q)
+    assert p.run(t.d, t.q).wait().status == "succeeded"
+    assert rows(p, "SELECT q FROM t") == [{"q": 4}]
+
+
 SLOW_ADD = """
 import time
 
@@ -419,15 +429,6 @@ def test_every_job_records_its_code_uncommitted_edits_included(p, tmp_path, monk
     assert b1["bundle"] != b2["bundle"]
     assert bundled(p, j1.id, "settings.py") == "LR = 1\n"
     assert bundled(p, j2.id, "settings.py") == "LR = 2\n"
-
-
-def test_listing_a_column_reads_its_unlisted_inputs_as_committed(p):
-    t = p.table("t", [{"id": "a", "x": 1}])
-    t["d"] = fg.op(double)(t.x)
-    t["e"] = fg.op(plus_one)(t.d)
-    j = p.run(t.e).wait()
-    assert j.status == "failed" and "every row of plus_one" in j._error, j._error
-    assert rows(p, "SELECT d, e FROM t") == [{"d": None, "e": None}], "d is unlisted: NULL, so e has no input"
 
 
 def slow_stamp(x: int) -> float:

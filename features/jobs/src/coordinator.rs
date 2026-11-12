@@ -1010,6 +1010,15 @@ impl Coordinator {
                 let writers = self.catalog.writers(table, &wanted).await?;
                 for (part, n, name) in unseen {
                     let Some(list) = writers.get(part) else {
+                        // A column defined here that no job computed reads as NULL.
+                        if let Some(n) = n
+                            && !part.is_empty()
+                            && !in_loops.contains(&n.id)
+                            && let Some(ds) = self.tables.latest(table).await?
+                            && ds.count_rows(None).await.map_err(Error::storage)? > 0
+                        {
+                            behind.insert(name, ("no job has computed it".to_string(), Some(n)));
+                        }
                         continue;
                     };
                     let writers_rows = part.is_empty()
