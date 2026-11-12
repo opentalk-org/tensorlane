@@ -131,7 +131,6 @@ def find_lock() -> str | None:
     return None
 
 
-@functools.cache
 def package_version(top_module: str, lock: str | None) -> tuple[str, str]:
     dists = _distributions().get(top_module, [top_module])
     name = dists[0]

@@ -249,8 +249,19 @@ impl SqlEngine {
         let Some(defined) = defined else {
             return Ok(Snapshot::default());
         };
-        let defined: HashMap<String, String> = serde_json::from_str(defined)
+        let defined: HashMap<String, serde_json::Value> = serde_json::from_str(defined)
             .map_err(|e| Error::Protocol(format!("recipes of a query: {e}")))?;
+        let kept = self.catalog.kept().await?;
+        let defined = defined.into_iter().map(|(col, d)| {
+            let field = |k: &str| d[k].as_str().unwrap_or_default().to_string();
+            let base = match kept.get(&(field("op"), field("key"))) {
+                Some(to) if d["rest"].is_string() => {
+                    fg_core::Key::of(format!("call|{to}|{}", field("rest")).as_bytes()).to_hex()
+                }
+                _ => field("base"),
+            };
+            (col, base)
+        });
         let mut recipes: HashMap<String, String> = self
             .catalog
             .current_recipes()

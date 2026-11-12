@@ -2248,8 +2248,9 @@ class CountingProxy:
 
 
 def test_a_query_waits_for_a_node_runtime_to_connect(tmp_path, monkeypatch):
-    """`p.sql` runs on a node runtime: with none connected (a restarted coordinator that its
-    nodes have not rejoined yet) it waits up to the rejoin grace for one."""
+    """`p.sql` over what only a node holds runs on a node runtime: with none connected (a
+    restarted coordinator that its nodes have not rejoined yet) it waits up to the rejoin
+    grace for one."""
     import threading
     import time
 
@@ -2258,14 +2259,14 @@ def test_a_query_waits_for_a_node_runtime_to_connect(tmp_path, monkeypatch):
         p = c.project(monkeypatch)
         start = time.monotonic()
         with pytest.raises(Exception, match="no node runtime serving project"):
-            rows(p, "SELECT 1 AS x")
+            rows(p, "SELECT count(*) AS x FROM fg.edges")
         assert time.monotonic() - start >= 5.5, "it waited for the grace"
         got = []
-        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT 1 AS x")))
+        query = threading.Thread(target=lambda: got.append(rows(p, "SELECT count(*) AS x FROM fg.edges")))
         query.start()
         c.node("a")
         query.join(30)
-        assert got == [[{"x": 1}]]
+        assert got == [[{"x": 0}]]
     finally:
         c.close()
 

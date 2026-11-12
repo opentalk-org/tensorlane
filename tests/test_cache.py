@@ -450,6 +450,22 @@ def test_a_cell_computed_on_a_slice_hits_for_the_full_table(p, module):
     assert progress(j2)["score"]["done"] == 7
 
 
+def test_keep_survives_a_second_code_change(p, module):
+    """Cells kept over one code change stay readable and cached over the next one."""
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "y" * i} for i in range(5)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    assert p.run(docs.score).wait().status == "succeeded"
+    for edit in ("return len(text) * SCALE", "return SCALE * len(text)"):
+        m = module(CODE.format(scale=1).replace("return helper(len(text))", edit))
+        score = fg.op(m.score)
+        docs["score"] = score(docs.text)
+        j = p.run(docs.score, keep=[score]).wait()
+        assert j.status == "succeeded", j._error
+        assert (progress(j)["score"]["done"], progress(j)["score"]["cached"]) == (0, 5)
+        assert rows(p, "SELECT count(score) AS n FROM docs") == [{"n": 5}]
+
+
 def test_refresh_ignores_the_cache(p, module):
     m = module(CODE.format(scale=1))
     docs = p.table("docs", [{"id": "a", "text": "aa"}])

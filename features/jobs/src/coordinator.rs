@@ -329,10 +329,15 @@ impl Coordinator {
                 kept_ops.real.insert(op.name.clone(), op.op_key);
                 op.op_key = Key::from_hex(to)
                     .ok_or_else(|| Error::Protocol(format!("bad kept op key {to:?}")))?;
-                for n in &req.graph.nodes {
+                // The calls run under the earlier code's `key_base` too: their keys, their
+                // cells' recipe and the column's stay that code's across later edits.
+                for n in &mut req.graph.nodes {
                     if let NodeKind::Call {
-                        op: o, key_rest, ..
-                    } = &n.kind
+                        op: o,
+                        key_rest,
+                        key_base,
+                        ..
+                    } = &mut n.kind
                         && *o == op.name
                     {
                         let rest = key_rest.as_deref().ok_or_else(|| {
@@ -341,10 +346,8 @@ impl Coordinator {
                                 op.name
                             ))
                         })?;
-                        kept_ops.bases.insert(
-                            n.id.clone(),
-                            Key::of(format!("call|{to}|{rest}").as_bytes()),
-                        );
+                        *key_base = Key::of(format!("call|{to}|{rest}").as_bytes());
+                        kept_ops.bases.insert(n.id.clone(), *key_base);
                     }
                 }
             }

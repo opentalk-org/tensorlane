@@ -695,9 +695,10 @@ class Project:
             if params is None
             else json.dumps(_sql_params(list(params) if isinstance(params, Sequence) else dict(params)))
         )
-        # The recipes defined here: a column no job has computed yet reads as NULL.
+        # The recipes defined here: a column no job has computed yet reads as NULL. An op
+        # whose cells an earlier code keeps (keep=) reads under that code's recipe instead.
         recipes = {
-            f"{t.name}.{c}": n.key_base
+            f"{t.name}.{c}": {"base": n.key_base, "op": n.op.name, "key": n.op._op_key, "rest": n.key_rest}
             for t in self._all_tables()
             if t.name is not None and not (isinstance(t._node, ViewNode) and not t._node.store)
             for c, n in t._columns.items()
