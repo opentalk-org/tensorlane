@@ -368,7 +368,7 @@ def test_an_of_table_without_rows_has_the_columns_its_type_declares(p):
     run = fg.op(downloads)(empty)
     p.table("downloads", run.of(Download))
     fetched = p.view("fetched", "SELECT _id, url FROM downloads d WHERE d.fetched.audio IS NOT NULL")
-    j = p.run(run, fetched).wait()
+    j = p.run(empty, run, fetched).wait()
     assert j.status == "succeeded", j._error
     assert (
         rows(

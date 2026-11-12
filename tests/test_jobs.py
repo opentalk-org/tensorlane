@@ -112,6 +112,16 @@ def test_a_run_reading_a_stored_column_no_job_computed_fails_before_it_starts(p)
     assert rows(p, "SELECT q FROM t") == [{"q": 4}]
 
 
+def test_a_run_reading_rows_no_writer_computed_fails_before_it_starts(p):
+    src = p.table("src", [{"id": "a", "text": "ab"}])
+    words = p.table("words", fg.op(twice)(src.text))
+    words["n"] = fg.op(length)(words.w)
+    with pytest.raises(ValueError, match=r"- words: no job has computed it"):
+        p.run(words.n)
+    assert p.run(words, words.n).wait().status == "succeeded"
+    assert rows(p, "SELECT count(n) AS n FROM words") == [{"n": 2}]
+
+
 SLOW_ADD = """
 import time
 

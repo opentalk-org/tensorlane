@@ -402,7 +402,8 @@ declared (`dict`, no annotation) fails with an error saying so.
     the graph the job ran when no record exists, and missing only when neither exists.
 
   So does a step holding the sample of a run with `limit=` (section 3.9), unless this run
-  has a `limit=` too, and a stored column of a table with rows that no job computed. The error is the planning error, and it names:
+  has a `limit=` too, a stored column of a table with rows that no job computed, and the rows
+  of a named table that no writer has computed. The error is the planning error, and it names:
   - each such step (`table` for its rows, `table.column` for a column) and what changed,
     with the job that computed what it holds;
   - an upper bound of the rows to redo: the rows of the tables the step reads;

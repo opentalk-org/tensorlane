@@ -1013,12 +1013,25 @@ impl Coordinator {
                 let writers = self.catalog.writers(table, &wanted).await?;
                 for (part, n, name) in unseen {
                     let Some(list) = writers.get(part) else {
-                        // A column defined here that no job computed reads as NULL.
+                        // A named table's rows no writer computed are empty, and a column
+                        // defined here that no job computed reads as NULL. Unnamed steps run
+                        // inside the listed ones that read them.
+                        let named = spec.is_some_and(|s| s.named);
+                        let n = n.or_else(|| {
+                            (part.is_empty() && named)
+                                .then(|| index.producers(table).first().copied())
+                                .flatten()
+                        });
                         if let Some(n) = n
-                            && !part.is_empty()
                             && !in_loops.contains(&n.id)
-                            && let Some(ds) = self.tables.latest(table).await?
-                            && ds.count_rows(None).await.map_err(Error::storage)? > 0
+                            && (part.is_empty() && named
+                                || !part.is_empty()
+                                    && match self.tables.latest(table).await? {
+                                        Some(ds) => {
+                                            ds.count_rows(None).await.map_err(Error::storage)? > 0
+                                        }
+                                        None => false,
+                                    })
                         {
                             behind.insert(name, ("no job has computed it".to_string(), Some(n)));
                         }
