@@ -195,7 +195,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
                     When::End,
                 )
                 .await?;
-                settle(&mut pending).await?;
+                settle(&mut pending, ctx.cancelled()).await?;
                 return Ok(total);
             }
             // The node's commit log batches writes on its own tick: each goes at once.
@@ -239,7 +239,7 @@ async fn run(table: String, ctx: Arc<Ctx>, mut rx: mpsc::Receiver<Cmd>) -> Resul
             Some(Cmd::Flush(when, done)) => {
                 let writes = std::mem::take(&mut buf);
                 let r = match commit(&table, &ctx, with_caches, writes, &mut pending, when).await {
-                    Ok(n) => settle(&mut pending).await.map(|()| n),
+                    Ok(n) => settle(&mut pending, ctx.cancelled()).await.map(|()| n),
                     Err(e) => Err(e),
                 };
                 bytes = 0;
@@ -284,11 +284,19 @@ async fn commit(
     tokio::join!(hand, apply(table, ctx, writes, pending, when)).1
 }
 
-/// Wait until every queued log commit has its Lance version.
-async fn settle(pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>) -> Result<()> {
+/// Wait until every queued log commit has its Lance version, or the job is cancelled: its
+/// commits stay queued in the log, and the job ends without waiting for them.
+async fn settle(
+    pending: &mut Vec<oneshot::Receiver<Result<Option<u64>>>>,
+    cancelled: impl Future<Output = ()>,
+) -> Result<()> {
+    let mut cancelled = std::pin::pin!(cancelled);
     for rx in pending.drain(..) {
-        rx.await
-            .map_err(|_| Error::Storage("the commit log stopped".into()))??;
+        tokio::select! {
+            biased;
+            r = rx => r.map_err(|_| Error::Storage("the commit log stopped".into()))??,
+            () = &mut cancelled => return Err(Error::Cancelled),
+        };
     }
     Ok(())
 }
@@ -367,4 +375,23 @@ async fn apply(
     }
     ctx.system.flush().await?;
     Ok(applied.rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_queued_log_commits() {
+        let (built, rx) = oneshot::channel();
+        let mut pending = vec![rx];
+        let r = settle(&mut pending, std::future::ready(())).await;
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        assert!(built.is_closed(), "the commit is no longer waited for");
+
+        let (built, rx) = oneshot::channel();
+        built.send(Ok(Some(3))).unwrap();
+        let mut pending = vec![rx];
+        settle(&mut pending, std::future::pending()).await.unwrap();
+    }
 }

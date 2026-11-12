@@ -519,8 +519,19 @@ pub async fn prepare(
     writes: Vec<Write>,
 ) -> Result<Vec<(Write, Option<Write>)>> {
     let system = table.starts_with("cache:") || table.starts_with("fg.");
+    let stored: Option<std::collections::HashSet<String>> = tables
+        .latest(table)
+        .await?
+        .map(|ds| ds.schema().fields.iter().map(|f| f.name.clone()).collect());
     let mut out = Vec::new();
+    // Cells the coordinator writes as rows (a column's first cells, a widened type, rows
+    // this log writes too) go after the run of cells they are in: a column added before a
+    // prepared write of the same version would make that write stale.
+    let mut after: Vec<(Write, Option<Write>)> = Vec::new();
     for w in group(writes)? {
+        if !matches!(w, Write::Cells(_)) {
+            out.append(&mut after);
+        }
         let (prepared, rest) = match &w {
             Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => (None, None),
             Write::Append(b) => (
@@ -529,22 +540,34 @@ pub async fn prepare(
                     .await?,
                 None,
             ),
+            Write::Cells(b) if adds_a_column(stored.as_ref(), b) => (None, None),
             Write::Cells(b) => match tables.prepare_cells(table, b).await? {
                 Some((p, rest)) => (Some(p), rest),
                 None => (None, None),
             },
             _ => (None, None),
         };
-        match prepared {
-            Some(p) => out.push((Write::Prepared(Box::new(p)), Some(w))),
-            None => out.push((w, None)),
+        match (prepared, &w) {
+            (Some(p), _) => out.push((Write::Prepared(Box::new(p)), Some(w))),
+            (None, Write::Cells(_)) => after.push((w, None)),
+            (None, _) => out.push((w, None)),
         }
         // Cells of rows the log writes too: the coordinator joins them once it built those.
         if let Some(rest) = rest {
-            out.push((Write::Cells(rest), None));
+            after.push((Write::Cells(rest), None));
         }
     }
+    out.append(&mut after);
     Ok(out)
+}
+
+/// Whether cells name a column the table does not store yet.
+fn adds_a_column(stored: Option<&std::collections::HashSet<String>>, cells: &RecordBatch) -> bool {
+    stored.is_some_and(|s| {
+        cells.schema().fields().iter().any(|f| {
+            f.name() != "_id" && f.name() != fg_tables::ROWADDR_COLUMN && !s.contains(f.name())
+        })
+    })
 }
 
 /// Put the cells of rows that earlier writes carry (`targets`, from `cell_targets`) into

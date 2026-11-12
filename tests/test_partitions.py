@@ -1217,6 +1217,45 @@ def test_a_log_no_coordinator_built_is_built_by_the_rebuild(tmp_path, monkeypatc
         c.close()
 
 
+def test_cells_of_several_columns_in_one_log_are_never_stale_against_each_other(
+    tmp_path, monkeypatch, module
+):
+    # Eight stored columns of one table computed at once: each log carries cells of several
+    # of them, prepared on one version. Their first cells add the columns after the log's
+    # prepared cells, so no entry of a log is stale against another of the same log.
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="100")
+    try:
+        c.node("a")
+        m = module(
+            """
+            import time
+            def score(x: int) -> dict:
+                time.sleep(0.002)
+                return {"v": x, "s": str(x)}
+            """
+        )
+        p = c.project(monkeypatch)
+        t = p.table("clips", [{"id": f"r{i}", "x": i} for i in range(1500)])
+        cols = [f"m{k}" for k in range(8)]
+        for col in cols:
+            t[col] = fg.op(m.score, name=col)(t.x)
+        job = p.run(*(t[col] for col in cols)).wait(120)
+        assert job.status == "succeeded", job._error
+        logs = c.tmp / "store" / "local" / p.name / "logs"
+        stale = [
+            (f.name, e.get("columns"), b["Stale"][:200])
+            for f in logs.rglob("*.fglog")
+            for e, b in zip(log_footer(f)["entries"], log_footer(f)["built"], strict=True)
+            if "Stale" in b
+        ]
+        assert not stale, stale
+        assert not [ln for ln in c.server.lines if "under stale leases" in ln]
+        where = " AND ".join(f"{col}['v'] = x" for col in cols)
+        assert rows(p, f"SELECT count(*) AS n FROM clips WHERE {where}")[0]["n"] == 1500
+    finally:
+        c.close()
+
+
 def test_set_based_views_and_system_records_commit_through_the_logs(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path)
     try:

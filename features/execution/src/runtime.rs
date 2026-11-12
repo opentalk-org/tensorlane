@@ -989,7 +989,16 @@ impl NodeRuntime {
             first_err.get_or_insert(e.into());
         }
         let blobs_indexed = ctx.tables.blobs_indexed();
-        if let (Err(e), _, _) = tokio::join!(ctx.system.settle(), index_caches, blobs_indexed) {
+        // A cancelled job does not wait for its records' commit log.
+        let system = async {
+            ctx.system.flush().await?;
+            tokio::select! {
+                biased;
+                r = ctx.system.settle() => r,
+                () = ctx.cancelled() => Ok(()),
+            }
+        };
+        if let (Err(e), _, _) = tokio::join!(system, index_caches, blobs_indexed) {
             first_err.get_or_insert(e.into());
         }
         if !ctx.disk_cached.is_empty()

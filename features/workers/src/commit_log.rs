@@ -398,7 +398,30 @@ fn units(batch: &mut [Pending], stale: Vec<Unit>) -> Vec<Unit> {
     // node join them too (a lease ending shares the log with the next one): one column file
     // per fragment and log, where one per lease would be stale against the first.
     // A commit with no writes (a flush) resolves with the log, in no entry.
-    let mut groups: Vec<Unit> = stale;
+    let mut groups: Vec<Unit> = Vec::new();
+    for s in stale {
+        let p = &batch[s.members[0]];
+        let joins = groups.iter().rposition(|u| {
+            let q = &batch[u.members[0]];
+            (&q.table, &q.job) == (&p.table, &p.job)
+                && !u.alone
+                && !s.alone
+                && cells(&u.writes)
+                && cells(&s.writes)
+        });
+        match joins {
+            Some(g) => {
+                let u = &mut groups[g];
+                let known = u.members.clone();
+                u.own
+                    .extend(s.own.into_iter().filter(|(m, _)| !known.contains(m)));
+                u.members
+                    .extend(s.members.into_iter().filter(|m| !known.contains(m)));
+                u.writes.extend(s.writes);
+            }
+            None => groups.push(s),
+        }
+    }
     for i in 0..batch.len() {
         let p = &batch[i];
         if p.writes.is_empty() {
@@ -450,7 +473,7 @@ fn resolve(
     groups: &[Unit],
     results: Vec<(&Value, usize, Option<Write>, bool)>,
 ) -> Vec<Unit> {
-    let mut again = Vec::new();
+    let mut again: Vec<(usize, Unit)> = Vec::new();
     // Units of several leases refused: each lease's cells go again alone, once per unit.
     let mut split: Vec<usize> = Vec::new();
     for (e, g, source, merged) in results {
@@ -460,14 +483,25 @@ fn resolve(
             }
             continue;
         }
+        // A unit's stale writes go again as one unit: apart, each would be prepared on the
+        // same version as the others' and the next log's cells of the same columns, and be
+        // stale against them again.
         if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
-            let u = &groups[g];
-            again.push(Unit {
-                members: u.members.clone(),
-                writes: vec![source],
-                own: u.own.clone(),
-                alone: u.alone,
-            });
+            match again.iter_mut().find(|(h, _)| *h == g) {
+                Some((_, u)) => u.writes.push(source),
+                None => {
+                    let u = &groups[g];
+                    again.push((
+                        g,
+                        Unit {
+                            members: u.members.clone(),
+                            writes: vec![source],
+                            own: u.own.clone(),
+                            alone: u.alone,
+                        },
+                    ));
+                }
+            }
             continue;
         }
         for &i in &groups[g].members {
@@ -485,8 +519,12 @@ fn resolve(
             }
         }
     }
+    let mut again: Vec<Unit> = again
+        .into_iter()
+        .filter(|(g, _)| !split.contains(g))
+        .map(|(_, u)| u)
+        .collect();
     for g in split {
-        again.retain(|u: &Unit| u.members != groups[g].members);
         for &m in &groups[g].members {
             let own = groups[g].own.iter().filter(|(i, _)| *i == m);
             let writes = own.map(|(_, b)| Write::Cells(b.clone())).collect();
@@ -672,6 +710,66 @@ mod tests {
             Ok(Err(Error::PermissionDenied(_)))
         ));
         assert!(matches!(next_rx.try_recv(), Ok(Ok(Some(7)))));
+    }
+
+    #[test]
+    fn stale_writes_of_a_unit_go_again_as_one_unit_with_the_next_cells() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let cells = |column: &str| {
+            Write::Cells(
+                RecordBatch::try_from_iter([
+                    (
+                        "_id",
+                        Arc::new(arrow_array::StringArray::from(vec!["a"]))
+                            as arrow_array::ArrayRef,
+                    ),
+                    (
+                        column,
+                        Arc::new(arrow_array::Int64Array::from(vec![1])) as arrow_array::ArrayRef,
+                    ),
+                ])
+                .unwrap(),
+            )
+        };
+        let pending = |writes| {
+            let (done, _) = oneshot::channel();
+            Pending {
+                job: "job-1".into(),
+                codes: Default::default(),
+                limited: false,
+                generation: 1,
+                partitions: None,
+                table: "clips".into(),
+                writes,
+                due: Due::Tick,
+                result: Ok(None),
+                done,
+                _held: Held {
+                    holder: Arc::new(budget.holder()),
+                    bytes: 0,
+                },
+            }
+        };
+        let mut batch = vec![pending(vec![cells("x"), cells("y"), cells("z")])];
+        let groups = units(&mut batch, vec![]);
+        assert_eq!(groups.len(), 1);
+        // One entry per column; the coordinator applied x, and y and z were stale.
+        let (applied, stale) = (json!({"version": 7}), json!({"stale": "conflict"}));
+        let results = vec![
+            (&applied, 0, Some(cells("x")), false),
+            (&stale, 0, Some(cells("y")), false),
+            (&stale, 0, Some(cells("z")), false),
+        ];
+        let again = resolve("log", &mut batch, &groups, results);
+        assert_eq!(again.len(), 1, "one unit for the stale writes of one unit");
+        assert_eq!(again[0].writes.len(), 2);
+        let (done, mut batch, stale) = carry(batch, again, |p| p.due.urgent());
+        assert!(done.is_empty());
+        batch.push(pending(vec![cells("y"), cells("x")]));
+        let groups = units(&mut batch, stale);
+        assert_eq!(groups.len(), 1, "the next cells join the stale writes");
+        assert_eq!(groups[0].members, [0, 1]);
+        assert_eq!(groups[0].writes.len(), 4);
     }
 
     #[tokio::test]

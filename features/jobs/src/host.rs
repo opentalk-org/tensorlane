@@ -31,10 +31,19 @@ struct LogGroup {
     prepared: bool,
 }
 
-fn refused(built: &[fg_partitions::Built]) -> usize {
+/// Entries of a built log that are not in Lance: refused under a stale lease, or stale.
+fn not_applied(built: &[fg_partitions::Built]) -> usize {
     built
         .iter()
         .filter(|b| !matches!(b, fg_partitions::Built::Applied(_)))
+        .count()
+}
+
+/// Entries of a built log refused under a stale lease, for good.
+fn refused(built: &[fg_partitions::Built]) -> usize {
+    built
+        .iter()
+        .filter(|b| matches!(b, fg_partitions::Built::Refused(_)))
         .count()
 }
 
@@ -349,7 +358,7 @@ impl ProjectHost {
         let started = std::time::Instant::now();
         let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
         if let Some(built) = footer.built {
-            let rejected = refused(&built);
+            let rejected = not_applied(&built);
             self.catalog
                 .record_log(path, &footer.node, built.len() - rejected, rejected)
                 .await?;
@@ -511,15 +520,19 @@ impl ProjectHost {
         for (m, b) in built.into_iter().flatten() {
             out[m] = b;
         }
-        let rejected = refused(&out);
+        let rejected = not_applied(&out);
         let entries = footer.entries.len();
         let node = footer.node.clone();
         fg_partitions::seal_log(&self.store, path, footer, out.clone()).await?;
         self.catalog
             .record_log(path, &node, entries - rejected, rejected)
             .await?;
-        if rejected > 0 {
-            tracing::warn!(%path, rejected, "refused log entries under stale leases");
+        let fenced = refused(&out);
+        if fenced > 0 {
+            tracing::warn!(%path, refused = fenced, "refused log entries under stale leases");
+        }
+        if rejected > fenced {
+            tracing::debug!(%path, stale = rejected - fenced, "log entries prepared on an older version go again");
         }
         tracing::debug!(%path, entries, ms = started.elapsed().as_millis() as u64, "built a commit log into Lance");
         Ok(out)
@@ -727,7 +740,7 @@ impl ProjectHost {
                 }
             }
             if let Some(built) = footer.built.as_deref() {
-                let rejected = refused(built);
+                let rejected = not_applied(built);
                 self.catalog
                     .record_log(path, &footer.node, built.len() - rejected, rejected)
                     .await?;

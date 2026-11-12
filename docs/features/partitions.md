@@ -106,21 +106,24 @@ side).
 - Appends and cells of project tables are written in two phases. Before writing the log,
   the node runtime writes them as Lance files on the table's latest version: new rows of
   an existing table whose columns they fit as new fragments, and cells as one new column
-  file per fragment touched (`docs/features/tables.md`); the commit of a column's first
-  cells also adds the column.
+  file per fragment touched (`docs/features/tables.md`).
   The entry (`prepared`) carries the Lance transaction naming those files, no rows, and the
-  coordinator commits it as a manifest commit. Cells of rows the table does not hold yet
-  (rows written earlier in the same log) follow it as an entry of their own carrying them
-  as rows, which the coordinator writes once it built those rows. Every other write carries its rows as Arrow
+  coordinator commits it as a manifest commit. Every other write carries its rows as Arrow
   IPC and is applied by the coordinator: upserts, deletes, views, the first rows of a
-  table, rows adding a column, cells widening a column's type, and appends of up to 4 MB
-  to op caches and `fg.*` tables (cache entries, system records). A log then costs its
+  table, rows adding a column, a column's first cells, cells widening a column's type,
+  cells of rows the table does not hold yet (rows written earlier in the same log, which
+  the coordinator writes once it built those rows), and appends of up to 4 MB to op
+  caches and `fg.*` tables (cache entries, system records). Cells carried as rows follow
+  the prepared cells they were written with: a column added before them would make every
+  prepared cell write of that log stale. A log then costs its
   node one PUT for itself plus one per data file of its project tables' writes.
 - A prepared cell write is refused as stale when a commit since it was prepared rewrote
   one of its fragments' columns (another node's cells of the same fragment, a compaction):
   committing it would drop that commit's values. Its result is `stale`, and the node
   runtime prepares it again on the latest version when it writes its next log, first in
-  that log: at the next tick, or within 20 ms when a sink flushes. A flush queued after
+  that log, with every other stale write of its entry's unit and the next cells of the
+  same job and table: one entry per column again, never two of one column that would be
+  stale against each other: at the next tick, or within 20 ms when a sink flushes. A flush queued after
   it waits for that log too, so that log goes within 20 ms. Its commit resolves once that
   log is built.
 - Files of an entry the coordinator refuses (a stale lease, or a node that dies before its
@@ -248,7 +251,8 @@ cells with it. Refused entries are
 never applied, so no row computed after a lease moved appears in any version. Their rows
 are not lost: the lease or job run under the newer generation reads the table as Lance
 holds it, so the refused cells miss the cache and are computed again. The coordinator's
-warning `refused log entries under stale leases` counts entries, not rows.
+warning `refused log entries under stale leases` counts these entries, not rows, and not
+the stale ones, which go again.
 
 ## Rebuilding the catalog
 
