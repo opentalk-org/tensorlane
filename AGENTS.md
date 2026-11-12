@@ -245,6 +245,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 uv sync --project python                               # builds fieldgraph._native with maturin
 uv run --project python pytest tests                   # acceptance tests
+uv run --project python pytest -n 4 --dist worksteal tests  # the same, on 4 processes
 uv run --project python ruff check . && uv run --project python ruff format --check .
 ```
 
@@ -261,6 +262,11 @@ uv run --project python ruff check . && uv run --project python ruff format --ch
   feature.
 - Acceptance tests run in test mode (`fg.project(store=<tmp dir>)`), the same semantics as
   production, in one process.
+- `pytest -n 4 --dist worksteal` (pytest-xdist) spreads the tests over 4 processes, each
+  with its own temporary stores and clusters. On a 6-core host it runs `test_workers.py`
+  in 95 s instead of 298 s and `test_streaming.py` in 89 s instead of 377 s; the longest
+  test, `test_a_slow_first_row_holds_back_delivery_but_not_memory` (about 70–125 s), bounds
+  a run. `-n auto` works too, with less margin for the tests that assert timings.
 - Tests marked `sim` run on simulated machines (`benches/cluster_sim.py`) and take
   minutes. They are skipped by default; `pytest -m sim tests` runs them.
 - The speech example's tests: `cd examples/speech && python -m unittest discover -s tests`.

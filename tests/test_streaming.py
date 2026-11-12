@@ -612,7 +612,7 @@ def test_readers_of_a_call_that_continues_get_the_yields_it_keeps(p):
 def tag_slowly(rows: Iterable[dict]) -> Iterator[dict]:
     for r in rows:
         if r["x"] % 25 == 0:
-            time.sleep(0.003)
+            time.sleep(0.01)
         yield {"id": r["id"], "x": r["x"]}
 
 
