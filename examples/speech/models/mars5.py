@@ -3,7 +3,7 @@ refiner over Encodec codes), no Polish, AGPL-3.0. It clones the voice of a refer
 recording, with its transcript (deep clone) or without (shallow clone).
 
 Status: run on CUDA (RTX 5090), too slow for the benchmark: 48 s per take on 16 takes
-(about 109 min for the 136), 15.7 GB of GPU memory; word error rate not measured. The
+(about 109 min for the 136), 15.7 GB of GPU memory; word error rate 43–67% on 15 takes. The
 refiner takes most of it: 200 steps of two float32 passes over the reference twice and
 the take (29 s for one word after a 14 s reference).
 """
