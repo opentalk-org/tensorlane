@@ -1,15 +1,15 @@
 """Audio8 TTS Realistic 0.6B: a 601M dual-autoregressive model with its own 44.1 kHz codec,
 a fine-tune of Audio8 TTS Preview 0.6B with the same code. On CUDA it runs in that model's
-compiled loop (`audio8_fast.py`, one utterance per call), elsewhere from its published
+loop (`audio8_fast.py`, 16 takes a frame as one CUDA graph), elsewhere from its published
 Transformers code. 23 languages (Polish and English included), Apache 2.0, clones the voice
 of a reference recording and its transcript.
 
-Status: run against the weights on CUDA. The compiled loop takes 1.7 s per take after an
-11 s first take, in 3 GB of GPU memory, at 3.6% word error rate on the 136 English takes and
-8% on 29 Polish ones; a one-word text is sometimes followed by "said". A transcript in
-capitals put in sentence case does not change that (4.2% on the same 136 takes). The
-Transformers code on padded batches of 16 takes 86 ms a frame whatever the batch: 2.3 s per
-take, in 12 GB. It was not run on a CPU.
+Status: run against the weights on CUDA. The loop of `audio8_fast.py` makes 24 takes in
+batches of 16 in 32 s, 21 s of it the first call with the load, beside another job on the
+same GPU, at 0.5% word error rate on 9 English takes and 11% on 15 Polish ones (1.2% and 10%
+on the same takes one at a time); the 374 takes were not run. A one-word text is sometimes
+followed by "said". The Transformers code on padded batches of 16 takes 86 ms a frame
+whatever the batch: 2.3 s per take, in 12 GB. It was not run on a CPU.
 """
 
 from functools import cache
