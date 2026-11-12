@@ -277,16 +277,8 @@ class FishS2Tests(unittest.TestCase):
                 answers.append(codes)
         return model.decode(torch.cat(answers, dim=1)).numpy() if answers else np.zeros(0)
 
-    def test_takes_of_different_lengths_are_generated_as_alone(self):
-        model = Model()
-        takes = [
-            ("One.", 43, "/a"),
-            ("A longer text here.", 44, "/ref.wav"),
-            ("Mid one.", 45, None),
-            ("Then.", 46, "/a"),
-        ]
-        takes += [(f"Text {at}.", 50 + at, "/ref.wav") for at in range(6)]
-        outputs = self.batch(model, [request(text, seed, reference) for text, seed, reference in takes])
+    def assert_as_alone(self, model, takes, outputs):
+        """Each take, (text, seed, reference), is the one generated alone; their lengths differ."""
         lengths = set()
         for (text, seed, reference), audio in zip(takes, outputs, strict=True):
             expected = self.expected(model, [text], seed, reference=reference)
@@ -300,8 +292,49 @@ class FishS2Tests(unittest.TestCase):
             self.assertEqual((audio.sample_rate, audio.samples.dtype), (44100, np.float32))
             np.testing.assert_allclose(audio.samples, expected)
         self.assertGreater(len(lengths), 2)
+
+    def test_takes_of_different_lengths_are_generated_as_alone(self):
+        model = Model()
+        takes = [
+            ("One.", 43, "/a"),
+            ("A longer text here.", 44, "/ref.wav"),
+            ("Mid one.", 45, None),
+            ("Then.", 46, "/a"),
+        ]
+        takes += [(f"Text {at}.", 50 + at, "/ref.wav") for at in range(6)]
+        outputs = self.batch(model, [request(text, seed, reference) for text, seed, reference in takes])
+        self.assert_as_alone(model, takes, outputs)
         # A recording is encoded once.
         self.assertEqual(sorted(model.encoded), ["/a", "/ref.wav"])
+
+    def test_takes_whose_caches_do_not_fit_together_are_generated_in_smaller_groups(self):
+        model = Model()
+        takes = [(f"Text {at}.", 50 + at, "/ref.wav") for at in range(7)]
+        with (
+            patch.object(fish_s2, "WINDOW", 4),
+            patch.object(fish_s2, "POSITIONS", 3 * 140),
+            patch.object(fish_s2, "_codes", wraps=fish_s2._codes) as codes,
+        ):
+            outputs = self.batch(model, [request(text, seed, reference) for text, seed, reference in takes])
+        # A prompt is 124 positions and its text is expected to speak 14 frames; the cache grows 4 at a time.
+        self.assertEqual([len(call.args[1]) for call in codes.call_args_list], [3, 3, 1])
+        self.assert_as_alone(model, takes, outputs)
+
+    def test_a_group_holds_the_positions_of_the_takes_still_speaking(self):
+        def sizes(*frames, prompt=500):
+            prompts = [torch.zeros(BOOKS + 1, prompt)] * len(frames)
+            return [len(group) for group in fish_s2._groups(range(len(frames)), prompts, frames)]
+
+        # 16 takes of 768 positions; of 1024, 12; of 1280, 9; of 1536, 8.
+        self.assertEqual(sizes(*[200] * 20), [16, 4])
+        self.assertEqual(sizes(*[200] * 12, *[400] * 2, *[700] * 2), [16])
+        self.assertEqual(sizes(*[200] * 3, *[400] * 13), [15, 1])
+        self.assertEqual(sizes(*[700] * 20), [9, 9, 2])
+        self.assertEqual(sizes(*[1000] * 20), [8, 8, 4])
+        self.assertEqual(sizes(10, 10, 1000, 1000, prompt=12000), [1, 1, 1, 1])
+        # A longer prompt moves every take of its group.
+        prompts = [torch.zeros(BOOKS + 1, size) for size in [500] * 15 + [600]]
+        self.assertEqual([len(group) for group in fish_s2._groups(range(16), prompts, [200] * 16)], [15, 1])
 
     def test_a_take_that_does_not_end_fails_at_the_cap(self):
         capped, also = self.batch(Model(end=-1e9), [request("One."), request("Two.", 44)])

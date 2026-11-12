@@ -2,14 +2,17 @@
 80+ languages (Polish and English included), research licence (non-commercial),
 clones the voice of a reference recording and its transcript.
 
-Status: run on CUDA (bfloat16), Polish and English: the 374 takes in batches of 16 in 344 s,
-76 s of it the first call (the load and 16 takes), none failed; 15 GB of GPU memory, 13.4 GB
-of it the weights and the codec. Word error rate 2% in English and 11% in Polish on 48 takes
-(0% and 11% by Fish's own `generate_long`, not compiled, on the same takes; "zamówienia" is
-misspoken in both). `generate_long` takes one text at 91 ms a frame, or 14 ms compiled after
+Status: run on CUDA (bfloat16), Polish and English: the 374 takes in batches of 16 in 350 s,
+74 s of it the first call (the load and 16 takes), none failed; 12 GB of GPU memory, 10.2 GB
+of it the weights and the codec, the rest the attention cache of the takes generated
+together or the decoding of one take. Word error rate 7% in English (2% without a take
+of one word that is heard with a second) and 4% in Polish on 48 takes (0% and 11% by Fish's
+own `generate_long`, not compiled, on 48 other takes; "zamówienia" is misspoken in both).
+`generate_long` takes one text at 91 ms a frame, or 14 ms compiled after
 6 minutes of compiling and with 21 GB, so the adapter runs the model's loop itself: several
 takes at once, a frame of 16 takes in 33 to 46 ms as a CUDA graph. For the same frames its
-logits are the model's own to one bfloat16 step.
+logits are the model's own to one bfloat16 step, and which takes share a group moves them
+by as much: a take's audio is the same sample for sample only in the same group.
 """
 
 from functools import cache
@@ -23,6 +26,13 @@ MODEL_REVISION = "1de9996b6be38b745688de084d87a5633f714e4e"
 ROWS = 16
 # Positions by which the attention cache grows.
 WINDOW = 256
+# Cache positions of the takes generated together: 1.7 GB. Decoding the longest take
+# after them needs 1.9 GB.
+POSITIONS = ROWS * 3 * WINDOW
+# Frames a take is expected to speak at most per byte of its text, which sets how many
+# takes of long texts are generated together. A take that speaks more widens the cache
+# past `POSITIONS`.
+FRAMES_PER_BYTE = 2
 # Frames between two looks at which takes have ended.
 CHECK = 8
 # Frames in which a code may not come again, and how a code is drawn when it does:
@@ -39,24 +49,33 @@ def load_fish_s2(model_id, revision, checkpoint):
     from types import SimpleNamespace
 
     import torch
-    from fish_speech.models.text2semantic.inference import (
-        decode_to_audio,
-        encode_audio,
-        init_model,
-        load_codec_model,
-    )
+    from fish_speech.models.text2semantic.inference import decode_to_audio, encode_audio, load_codec_model
+    from fish_speech.models.text2semantic.llama import DualARTransformer
     from huggingface_hub import snapshot_download
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     precision = torch.bfloat16 if device == "cuda" else torch.float32
     path = Path(snapshot_download(model_id, revision=revision))
-    # The adapter runs the model's loop itself, so nothing is compiled.
-    model, _ = init_model(path, device, precision, compile=False)
+    # `init_model` without the device: the adapter runs the model's loop itself, so nothing is compiled.
+    model = DualARTransformer.from_pretrained(path, load_weights=True)
+    codec = load_codec_model(path / "codec.pth", "cpu", precision)
+    # Upstream's causal masks, 1 GB each, never reach the device: the adapter masks by
+    # position, and the codec's transformers make the mask of each call.
+    del model.causal_mask
+    for module in codec.modules():
+        if "causal_mask" in module._buffers:
+            del module.causal_mask
+        # The device gets back each layer's memory, which the next layer, a little longer, does not fit in.
+        if not list(module.children()):
+            module.register_forward_hook(lambda *_: torch.cuda.empty_cache())
+    model.to(device=device, dtype=precision).eval()
+    # The codec is loaded in inference mode, which its tensors only move in.
+    with torch.inference_mode():
+        codec.to(device)
     if checkpoint is not None:
         from safetensors.torch import load_file
 
         model.load_state_dict(load_file(checkpoint))
-    codec = load_codec_model(path / "codec.pth", device, precision)
     return SimpleNamespace(
         transformer=model,
         encode=partial(encode_audio, codec=codec, device=device),
@@ -102,15 +121,16 @@ def batch_fish_s2(spec, requests):
         rows = [at for at in chunks if outputs[at] is None and chunks[at]]
         # Texts of similar length run together: a group runs until its longest take ends.
         rows.sort(key=lambda at: len(chunks[at][0]))
-        prompts = {}
+        prompts, frames = {}, {}
         for at in rows:
             try:
-                conversations[at].append(Message(role="user", parts=[TextPart(text=chunks[at].pop(0))]))
+                text = chunks[at].pop(0)
+                conversations[at].append(Message(role="user", parts=[TextPart(text=text)]))
                 prompts[at] = _prompt(transformer, conversations[at])
+                frames[at] = min(settings["max_new_tokens"], FRAMES_PER_BYTE * len(text.encode()))
             except Exception as error:
                 outputs[at] = _failure(error)
-        rows = [at for at in rows if at in prompts]
-        for group in (rows[at : at + ROWS] for at in range(0, len(rows), ROWS)):
+        for group in _groups([at for at in rows if at in prompts], prompts, frames):
             try:
                 seeds = [requests[at].seed + CHUNK_SEED * chunk for at in group]
                 made = _codes(
@@ -140,6 +160,8 @@ def batch_fish_s2(spec, requests):
                 outputs[at] = take("Fish Speech S2-Pro", samples, model.sample_rate)
             except Exception as error:
                 outputs[at] = _failure(error)
+    # Between two calls the device holds the model only.
+    torch.cuda.empty_cache()
     return outputs
 
 
@@ -149,6 +171,34 @@ def _failure(error):
     if "cuda" in str(error).lower():
         raise error
     return error
+
+
+def _width(position):
+    """The width of an attention cache that holds `position`."""
+    return (position // WINDOW + 1) * WINDOW
+
+
+def _groups(rows, prompts, frames):
+    """`rows` in groups of up to `ROWS` takes generated together, whose cache is expected
+    to hold `POSITIONS` at most, or one take. `frames` is how many each take is expected to
+    speak."""
+    group = []
+    for at in rows:
+        if len(group) == ROWS or (group and not _fits([*group, at], prompts, frames)):
+            yield group
+            group = []
+        group.append(at)
+    if group:
+        yield group
+
+
+def _fits(group, prompts, frames):
+    """Whether the cache of `group` stays within `POSITIONS`. The prompts end at one
+    position, so a take's last frame is that many positions after the longest prompt, and
+    a cache that grows leaves the ended takes behind."""
+    longest = max(prompts[at].shape[1] for at in group)
+    widths = [_width(longest + frames[at]) for at in group]
+    return all(width * sum(other >= width for other in widths) <= POSITIONS for width in widths)
 
 
 def _conversation(reference_text, reference_codes):
@@ -210,6 +260,19 @@ def _codes(transformer, prompts, generators, max_new_tokens, top_p, top_k, tempe
         # The takes in the batch: a finished one stays until `Steps.keep` drops it.
         rows = torch.arange(count, device=device)
         for step in range(max_new_tokens):
+            # Reading who has ended waits for the device, so the frames between two readings queue up.
+            if step and (step % CHECK == 0 or steps.full):
+                keep = lengths[rows] < 0
+                running = int(keep.sum())
+                if not running:
+                    break
+                # A cache that grows is copied anyway, so it leaves the ended takes behind.
+                if running <= len(rows) // 2 or (steps.full and running < len(rows)):
+                    rows = rows[keep]
+                    generators = [
+                        generator for generator, kept in zip(generators, keep.tolist(), strict=True) if kept
+                    ]
+                    steps.keep(keep)
             noise = torch.stack(
                 [
                     torch.rand(config.num_codebooks + 1, top_k, generator=generator, device=device)
@@ -220,18 +283,6 @@ def _codes(transformer, prompts, generators, max_new_tokens, top_p, top_k, tempe
             frames[rows, step] = frame[:, 1:]
             ended = (frame[:, 0] == end) & (lengths[rows] < 0)
             lengths[rows] = torch.where(ended, step, lengths[rows])
-            # Reading who has ended waits for the device, so the frames between two readings queue up.
-            if (step + 1) % CHECK == 0:
-                keep = lengths[rows] < 0
-                running = int(keep.sum())
-                if not running:
-                    break
-                if running <= len(rows) // 2:
-                    rows = rows[keep]
-                    generators = [
-                        generator for generator, kept in zip(generators, keep.tolist(), strict=True) if kept
-                    ]
-                    steps.keep(keep)
         return [
             None if length < 0 else row[:length].T
             for row, length in zip(frames, lengths.tolist(), strict=True)
@@ -264,13 +315,18 @@ class Steps:
         self.allowed = torch.zeros(self.config.vocab_size, dtype=torch.bool, device=device)
         self.allowed[self.config.semantic_begin_id : self.config.semantic_end_id + 1] = True
         self.allowed[end] = True
-        keys, values, logits, hidden = (
-            [[] for _ in transformer.layers],
-            [[] for _ in transformer.layers],
-            [],
-            [],
+        # Zeros: a masked position's weight is 0, and 0 times an unwritten NaN is not.
+        self.keys, self.values = (
+            [
+                transformer.norm.weight.new_zeros(
+                    len(prompts), block.attention.n_local_heads, _width(self.at), block.attention.head_dim
+                )
+                for block in transformer.layers
+            ]
+            for _ in range(2)
         )
-        for prompt, size in zip(prompts, sizes, strict=True):
+        logits, hidden = [], []
+        for row, (prompt, size) in enumerate(zip(prompts, sizes, strict=True)):
             x = self._embedded(prompt.T.to(device))[None]
             turn = transformer.freqs_cis[:size]
             for layer, block in enumerate(transformer.layers):
@@ -285,32 +341,34 @@ class Steps:
                 )
                 x = x + attention.wo(attended.transpose(1, 2).reshape(1, size, -1))
                 x = x + block.feed_forward(block.ffn_norm(x))
-                keys[layer].append(torch.nn.functional.pad(key[0], (0, 0, self.at - size, 0)))
-                values[layer].append(torch.nn.functional.pad(value[0], (0, 0, self.at - size, 0)))
+                self.keys[layer][row, :, self.at - size : self.at] = key[0]
+                self.values[layer][row, :, self.at - size : self.at] = value[0]
             made = self._read(x[:, -1])
             logits.append(made[0][0])
             hidden.append(made[1][0])
-        self.keys, self.values = [torch.stack(key) for key in keys], [torch.stack(value) for value in values]
         # What a step reads and leaves for the next: the slow transformer's logits and state,
         # and the codes of the last frames.
         self.logits, self.hidden = torch.stack(logits), torch.stack(hidden)
         self.recent = torch.zeros(len(prompts), REPEAT_WINDOW, dtype=torch.long, device=device)
         self.first = True
-        self.graph = None
-        self._fit()
+        self.graph = self.frame = None
 
     def _fit(self, keep=None):
         """The cache of the rows kept, wide enough for the next step."""
-        width = (self.at // WINDOW + 1) * WINDOW
+        import torch
+
+        width = _width(self.at)
+        self.graph = self.frame = None
         for memories in (self.keys, self.values):
-            for layer, memory in enumerate(memories):
-                if keep is not None:
-                    memory = memory[keep]
-                # Zeros: a masked position's weight is 0, and 0 times an unwritten NaN is not.
-                wider = memory.new_zeros(*memory.shape[:2], width, memory.shape[3])
-                wider[:, :, : memory.shape[2]] = memory
-                memories[layer] = wider
-        self.graph = None
+            for layer in range(len(memories)):
+                memories[layer] = _widened(memories[layer] if keep is None else memories[layer][keep], width)
+                # The device gets back the narrower layer, which no wider one fits in.
+                torch.cuda.empty_cache()
+
+    @property
+    def full(self):
+        """Whether the next step widens the cache."""
+        return self.at == self.keys[0].shape[2]
 
     def keep(self, rows):
         """Drops the takes that `rows` marks False."""
@@ -323,7 +381,7 @@ class Steps:
         `noise`, [takes, 1 + codebooks, top_k], is uniform."""
         import torch
 
-        if self.at == self.keys[0].shape[2]:
+        if self.full:
             self._fit()
         if noise.device.type != "cuda":
             self.noise = noise
@@ -461,6 +519,13 @@ class Steps:
         else:
             logits = transformer.output(normed)
         return logits, transformer.fast_project_in(normed if config.norm_fastlayer_input else x)
+
+
+def _widened(memory, width):
+    """`memory`, [rows, heads, positions, head size], with `width` positions, the new ones zeros."""
+    wider = memory.new_zeros(*memory.shape[:2], width, memory.shape[3])
+    wider[:, :, : memory.shape[2]] = memory
+    return wider
 
 
 def _attended(query, keys, values, mask=None):
