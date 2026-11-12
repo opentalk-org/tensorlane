@@ -91,9 +91,14 @@ def _lock_versions(lock: str | None) -> dict[str, str]:
     if not lock:
         return {}
     try:
-        data = tomllib.loads(pathlib.Path(lock).read_text())
+        return lock_versions(lock)
     except (OSError, tomllib.TOMLDecodeError):
         return {}
+
+
+def lock_versions(lock: str) -> dict[str, str]:
+    """Each package of `lock` with its version as op keys name it (a git one with its commit)."""
+    data = tomllib.loads(pathlib.Path(lock).read_text())
     return {
         p["name"].lower().replace("_", "-"): _with_commit(p.get("version", ""), _locked_commit(p))
         for p in data.get("package", [])

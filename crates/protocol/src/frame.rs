@@ -326,7 +326,6 @@ mod tests {
             fixed: [("t".to_string(), 3)].into(),
             recipes: Default::default(),
             refresh: Default::default(),
-            kept: Default::default(),
             limit: Some(5),
             codes: Default::default(),
             follow: false,

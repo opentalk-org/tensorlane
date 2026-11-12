@@ -183,6 +183,8 @@ pub struct Mark {
 pub type Done = HashMap<(usize, usize), u64>;
 
 const MARKS: &str = "fg.built";
+/// A write found stale this many times in a row warns, and again at 10 and 100 times as many.
+const STALE_WARN: u32 = 10;
 
 /// The transaction properties of one commit holding the writes of `marks`, each at its
 /// commit index.
@@ -264,13 +266,22 @@ pub async fn apply(
             }
             // Another commit to the table since this one read it: nothing was written, so
             // it commits again on the latest version (every write here is idempotent).
-            g => loop {
-                let props = mark.map(|(m, _)| marks_property([(m, c)]));
-                match commit(tables, table, &g, rows_are, props).await {
-                    Err(e) if fg_tables::is_stale(&e) => continue,
-                    r => break r?,
+            g => {
+                let (mut tries, mut warn_at) = (0u32, STALE_WARN);
+                loop {
+                    let props = mark.map(|(m, _)| marks_property([(m, c)]));
+                    match commit(tables, table, &g, rows_are, props).await {
+                        Err(e) if fg_tables::is_stale(&e) => {
+                            tries += 1;
+                            if tries == warn_at {
+                                warn_at = warn_at.saturating_mul(10);
+                                tracing::warn!(%table, write = g.kind(), "a write found stale {tries} times in a row: {e}");
+                            }
+                        }
+                        r => break r?,
+                    }
                 }
-            },
+            }
         };
         if v.is_some() {
             version = v;

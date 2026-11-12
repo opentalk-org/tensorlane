@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, progress, rows, wait_for
+from conftest import FG, git_package, progress, rows, wait_for
 
 INITS = []
 
@@ -978,6 +978,25 @@ def test_a_fused_op_needs_its_packages_in_the_env(p, tmp_path):
     p.worker("w", ops=[op], env=str(env))
     with pytest.raises(ValueError, match="pyarrow"):
         p.run(t.y)
+
+
+def test_an_env_locking_a_git_package_at_the_keyed_commit_fits(tmp_path, monkeypatch):
+    from fieldgraph.project import _check_env
+
+    op = fg.op(git_package(tmp_path, monkeypatch, "a" * 40).double)
+    env = tmp_path / "env"
+    env.mkdir()
+
+    def worker_locking(commit):
+        (env / "uv.lock").write_text(
+            'version = 1\n\n[[package]]\nname = "fggitlib"\nversion = "0.1.0"\n'
+            'source = { git = "https://example.com/fggitlib.git?rev=main#' + commit + '" }\n'
+        )
+        return {"name": "w", "env": str(env), "ops": [op.name]}
+
+    _check_env(worker_locking("a" * 40), {op.name: op})
+    with pytest.raises(ValueError, match="b{40}"):
+        _check_env(worker_locking("b" * 40), {op.name: op})
 
 
 def prints_secret(x: int, token: str) -> int:

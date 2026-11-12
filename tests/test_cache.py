@@ -13,7 +13,7 @@ from collections.abc import Iterator
 import pytest
 
 import fieldgraph as fg
-from conftest import FG, Cluster, fg_cli, progress, rows, stored_blobs, wait_for
+from conftest import FG, Cluster, fg_cli, git_package, progress, rows, stored_blobs, wait_for
 
 CODE = """
 SCALE = {scale}
@@ -379,26 +379,6 @@ def test_functions_of_one_installed_package_have_distinct_keys_on_a_cluster(tmp_
         c.close()
 
 
-def git_package(tmp_path, monkeypatch, commit):
-    """`fggitlib` 0.1.0, installed from git at `commit` (PEP 610 `direct_url.json`)."""
-    from fieldgraph.cache import keys
-
-    site = tmp_path / commit / "site-packages"
-    info = site / "fggitlib-0.1.0.dist-info"
-    info.mkdir(parents=True)
-    (site / "fggitlib.py").write_text("def double(x: int) -> int:\n    return 2 * x\n")
-    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: fggitlib\nVersion: 0.1.0\n")
-    (info / "top_level.txt").write_text("fggitlib\n")
-    url = {"url": "https://example.com/fggitlib.git", "vcs_info": {"vcs": "git", "commit_id": commit}}
-    (info / "direct_url.json").write_text(json.dumps(url))
-    monkeypatch.syspath_prepend(str(site))
-    monkeypatch.delitem(sys.modules, "fggitlib", raising=False)
-    keys._distributions.cache_clear()
-    import fggitlib
-
-    return fggitlib
-
-
 def test_a_package_from_git_enters_the_key_with_its_commit(tmp_path, monkeypatch):
     a = fg.op(git_package(tmp_path, monkeypatch, "a" * 40).double)
     b = fg.op(git_package(tmp_path, monkeypatch, "b" * 40).double)
@@ -464,6 +444,26 @@ def test_keep_survives_a_second_code_change(p, module):
         assert j.status == "succeeded", j._error
         assert (progress(j)["score"]["done"], progress(j)["score"]["cached"]) == (0, 5)
         assert rows(p, "SELECT count(score) AS n FROM docs") == [{"n": 5}]
+
+
+def test_keep_takes_the_code_that_computed_the_cells_not_the_last_defined(p, module):
+    """Code a run defined without computing it (another column of the table was listed) is
+    not what keep= keeps."""
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "y" * i} for i in range(5)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    assert p.run(docs.score).wait().status == "succeeded"
+    for edit in ("return len(text) * SCALE", "return SCALE * len(text)"):
+        m = module(CODE.format(scale=1).replace("return helper(len(text))", edit))
+        score = fg.op(m.score)
+        docs["score"] = score(docs.text)
+        docs["upper"] = fg.op(m.other)(docs.text)
+        if edit.startswith("return len"):
+            assert p.run(docs.upper).wait().status == "succeeded"
+    j = p.run(docs.score, keep=[score]).wait()
+    assert j.status == "succeeded", j._error
+    assert (progress(j)["score"]["done"], progress(j)["score"]["cached"]) == (0, 5)
+    assert rows(p, "SELECT count(score) AS n FROM docs") == [{"n": 5}]
 
 
 def test_refresh_ignores_the_cache(p, module):
@@ -1036,6 +1036,34 @@ def test_a_refreshed_1_to_n_parent_keeps_only_its_new_children(p, tmp_path):
     for _ in range(2):
         assert sorted(r["_id"] for r in rows(p, "SELECT _id FROM kids")) == [f"nums:r{i}:0" for i in range(4)]
         assert p.run(kids).wait().status == "succeeded"
+
+
+def test_refresh_replaces_the_cache_entries_of_the_cells_it_computes(p, tmp_path):
+    import lance
+
+    flag = tmp_path / "fewer"
+
+    def some(x: int) -> Iterator[dict]:
+        for i in range(1 if flag.exists() else 3):
+            yield {"k": x * 10 + i}
+
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(4)])
+    twice = fg.op(double, name="twice")
+    t["y"] = twice(t.x)
+    some_op = fg.op(some, name="some", key=None)
+    kids = p.table("kids", some_op(t.x))
+    assert p.run(t.y, kids).wait().status == "succeeded"
+    flag.touch()
+    for _ in range(2):
+        assert p.run(t.y, kids, refresh=[twice, some_op]).wait().status == "succeeded"
+    cache = pathlib.Path(p._runtime.store_uri) / "cache"
+    assert lance.dataset(str(cache / "twice.lance")).count_rows() == 4, "one entry per cell, not one per run"
+    assert lance.dataset(str(cache / "some.lance")).count_rows() == 4, "only the refreshed children"
+    other = p.table("other", [{"id": f"o{i}", "x": i} for i in range(4)])
+    more = p.table("more", some_op(other.x))
+    job = p.run(more).wait()
+    assert progress(job)["some"]["cached"] == 4
+    assert rows(p, "SELECT count(*) AS n FROM more") == [{"n": 4}], "a hit reads the refreshed children"
 
 
 def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):

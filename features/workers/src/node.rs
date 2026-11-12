@@ -114,6 +114,8 @@ pub(crate) struct Proc {
     /// What the process announced in `Hello`: the ops it serves, if it named them (a worker
     /// in another language), and the version of the code serving each.
     pub declared: Mutex<Declared>,
+    /// It ran a call of a class op: it holds a loaded instance until it exits.
+    pub holds_instance: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -299,6 +301,14 @@ struct Relayed {
     call: u64,
     of: JobOp,
     hold: Hold,
+}
+
+/// Which of a project's processes `reap_later` stops.
+#[derive(Clone, Copy)]
+enum Reap {
+    /// Those holding no class instance and running no call.
+    Plain,
+    All,
 }
 
 /// How a relayed call holds its process.
@@ -1349,28 +1359,16 @@ impl NodeHost {
     /// stop at once, the others after `idle_after` without a job (a loaded model is worth
     /// keeping for the next job; a plain function is not).
     fn job_ended(self: Arc<Self>, project: String, plan: &JobPlan) {
-        let classes: HashSet<String> = plan
-            .graph
-            .ops
-            .iter()
-            .filter(|o| o.is_class)
-            .map(|o| o.name.clone())
-            .collect();
         self.clone()
-            .reap_later(project.clone(), Duration::ZERO, Some(classes));
+            .reap_later(project.clone(), Duration::ZERO, Reap::Plain);
         let after = self.idle_after(plan);
-        self.reap_later(project, after, None);
+        self.reap_later(project, after, Reap::All);
     }
 
-    /// Stop a project's worker processes once it has had no job here for `after`; with
-    /// `plain`, only those serving none of these class ops. With no job of the project
-    /// running, its blobs that no `disk_cache=True` table or call value named go now.
-    fn reap_later(
-        self: Arc<Self>,
-        project: String,
-        after: Duration,
-        plain: Option<HashSet<String>>,
-    ) {
+    /// Stop a project's worker processes (`which` of them) once it has had no job here for
+    /// `after`. With no job of the project running, its blobs that no `disk_cache=True`
+    /// table or call value named go now.
+    fn reap_later(self: Arc<Self>, project: String, after: Duration, which: Reap) {
         tokio::spawn(async move {
             let idle = |node: &Self| {
                 !node
@@ -1387,13 +1385,7 @@ impl NodeHost {
                 tracing::warn!("dropping cached blobs of {project}: {e}");
             }
             tokio::time::sleep(after).await;
-            if self
-                .jobs
-                .lock()
-                .unwrap()
-                .values()
-                .any(|j| j.project == project)
-            {
+            if !idle(&self) {
                 return;
             }
             let procs: Vec<Arc<Proc>> = {
@@ -1401,17 +1393,13 @@ impl NodeHost {
                 let ids: Vec<String> = all
                     .values()
                     .filter(|p| p.project == project && !p.hand_started)
-                    .filter(|p| {
-                        plain.as_ref().is_none_or(|classes| {
-                            // One still running a call (a late lease) waits for the idle stop.
-                            if !p.running.lock().unwrap().is_empty() {
-                                return false;
-                            }
-                            let ops = &p.spec.lock().unwrap().ops;
-                            // A worker naming no ops serves every op of the job.
-                            !(ops.is_empty() && !classes.is_empty()
-                                || ops.iter().any(|o| classes.contains(o)))
-                        })
+                    .filter(|p| match which {
+                        Reap::All => true,
+                        // One still running a call (a late lease) waits for the idle stop.
+                        Reap::Plain => {
+                            p.running.lock().unwrap().is_empty()
+                                && !p.holds_instance.load(Ordering::SeqCst)
+                        }
                     })
                     .map(|p| p.id.clone())
                     .collect();
@@ -1609,6 +1597,7 @@ impl NodeHost {
                 feeds: Mutex::default(),
                 calls: AtomicU32::new(0),
                 declared: Mutex::default(),
+                holds_instance: AtomicBool::new(false),
             });
             self.procs.lock().unwrap().insert(id, proc.clone());
             let launch = self.launch_spec(&proc, spec, index, count, &env)?;
@@ -1742,6 +1731,7 @@ impl NodeHost {
                     Ok(Some(mut child)) => {
                         let pid = child.id().unwrap_or(0);
                         proc.pid.store(pid, Ordering::SeqCst);
+                        proc.holds_instance.store(false, Ordering::SeqCst);
                         self.report_worker(&proc, "", WorkerStatus::Starting, None)
                             .await;
                         let status = child.wait().await;
@@ -1787,6 +1777,7 @@ impl NodeHost {
     async fn admit(&self, proc: &Proc, bytes: u64) -> bool {
         let limit = self.opts.resources.memory_bytes;
         let mut reported = false;
+        let mut waiting = crate::wait::LongWait::start();
         loop {
             if !proc.wanted.load(Ordering::SeqCst) {
                 return false;
@@ -1822,6 +1813,15 @@ impl NodeHost {
                     .await;
                 reported = true;
             }
+            waiting.round(|| {
+                format!(
+                    "worker process {} waits for memory: needs {}, {} free on {}",
+                    proc.id,
+                    fg_system::gigabytes(bytes),
+                    fg_system::gigabytes(free),
+                    self.opts.host
+                )
+            });
             let _ = tokio::time::timeout(Duration::from_secs(1), notified).await;
         }
     }
@@ -2126,6 +2126,7 @@ impl NodeHost {
                     feeds: Mutex::default(),
                     calls: AtomicU32::new(0),
                     declared: Mutex::default(),
+                    holds_instance: AtomicBool::new(false),
                 });
                 self.procs.lock().unwrap().insert(p.id.clone(), p.clone());
                 p

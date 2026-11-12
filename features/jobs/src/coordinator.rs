@@ -189,15 +189,6 @@ fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Pr
         .collect()
 }
 
-/// Ops that run under the op key of earlier code (`keep=`).
-#[derive(Default)]
-struct Kept {
-    /// Op name → the op key of the code that runs.
-    real: BTreeMap<String, Key>,
-    /// Call node → its `key_base` under the earlier code.
-    bases: BTreeMap<String, Key>,
-}
-
 /// Whether a job over `listed` runs op `op`. Unstored ops run inside whoever reads them.
 fn runs_op(index: &GraphIndex, listed: &BTreeSet<String>, op: &str) -> bool {
     index.op(op).is_ok_and(|o| !o.options.store)
@@ -271,15 +262,14 @@ impl Coordinator {
     }
 
     /// Give each op whose code keeps the cells of earlier code (`keep=`, now or in an
-    /// earlier run) the op key of that code. Returns the keys of the ops it changed, and the
-    /// `key_base` of each of their calls under the earlier code.
-    async fn kept_keys(&self, req: &mut RunRequest) -> Result<Kept> {
+    /// earlier run) the op key of that code, and its calls their `key_base` under it. Returns
+    /// op name → the op key of the code that runs, for the ops it changed.
+    async fn kept_keys(&self, req: &mut RunRequest) -> Result<BTreeMap<String, Key>> {
         let kept = self.catalog.kept().await?;
-        let mut keeps: BTreeMap<&str, String> = BTreeMap::new();
+        let mut keeps: BTreeMap<&str, Key> = BTreeMap::new();
         if !req.keep.is_empty() {
             let index = GraphIndex::new(&req.graph)?;
             let (listed, _) = index.listed(&req.targets)?;
-            let ops = self.catalog.ops().await?;
             for name in &req.keep {
                 if req.refresh.contains(name) {
                     return Err(Error::Planning(format!(
@@ -291,7 +281,6 @@ impl Coordinator {
                         "keep= names op {name:?}, which this job does not run"
                     )));
                 }
-                let key = index.op(name)?.op_key;
                 let per_row = req.graph.nodes.iter().all(|n| match &n.kind {
                     NodeKind::Call { op, shape, .. } if op == name => *shape == Shape::Row,
                     _ => true,
@@ -302,64 +291,114 @@ impl Coordinator {
                          those keep their cells"
                     )));
                 }
-                let hex = key.to_hex();
-                let earlier = ops
-                    .iter()
-                    .rev()
-                    .find(|o| o.name == *name && o.op_key != hex)
-                    .ok_or_else(|| {
-                        Error::Planning(format!(
+                match self.stored_op_key(&index, name).await? {
+                    Some(k) if k != index.op(name)?.op_key => keeps.insert(name, k),
+                    _ => {
+                        return Err(Error::Planning(format!(
                             "keep= names op {name:?}, which never ran with other code"
-                        ))
-                    })?;
-                let earlier = kept
-                    .get(&(name.clone(), earlier.op_key.clone()))
-                    .unwrap_or(&earlier.op_key);
-                keeps.insert(name, earlier.clone());
+                        )));
+                    }
+                };
             }
         }
-        let mut kept_ops = Kept::default();
+        let mut real = BTreeMap::new();
         for op in &mut req.graph.ops {
-            let hex = op.op_key.to_hex();
             let to = match keeps.get(op.name.as_str()) {
-                Some(k) => Some(k),
-                None => kept.get(&(op.name.clone(), hex.clone())),
+                Some(k) => *k,
+                None => match kept.get(&(op.name.clone(), op.op_key.to_hex())) {
+                    Some(k) => Key::from_hex(k)
+                        .ok_or_else(|| Error::Protocol(format!("bad kept op key {k:?}")))?,
+                    None => continue,
+                },
             };
-            if let Some(to) = to.filter(|k| **k != hex) {
-                kept_ops.real.insert(op.name.clone(), op.op_key);
-                op.op_key = Key::from_hex(to)
-                    .ok_or_else(|| Error::Protocol(format!("bad kept op key {to:?}")))?;
-                // The calls run under the earlier code's `key_base` too: their keys, their
-                // cells' recipe and the column's stay that code's across later edits.
-                for n in &mut req.graph.nodes {
-                    if let NodeKind::Call {
-                        op: o,
-                        key_rest,
-                        key_base,
-                        ..
-                    } = &mut n.kind
-                        && *o == op.name
-                    {
-                        let rest = key_rest.as_deref().ok_or_else(|| {
-                            Error::Planning(format!(
-                                "op {:?} keeps earlier cells, but this client sends no key_rest",
-                                op.name
-                            ))
-                        })?;
-                        *key_base = Key::of(format!("call|{to}|{rest}").as_bytes());
-                        kept_ops.bases.insert(n.id.clone(), *key_base);
+            if to == op.op_key {
+                continue;
+            }
+            real.insert(op.name.clone(), op.op_key);
+            op.op_key = to;
+            // The calls run under the earlier code's `key_base` too: their keys, their
+            // cells' recipe and the column's stay that code's across later edits.
+            for n in &mut req.graph.nodes {
+                if let NodeKind::Call {
+                    op: o,
+                    key_rest,
+                    key_base,
+                    ..
+                } = &mut n.kind
+                    && *o == op.name
+                {
+                    let rest = key_rest.as_deref().ok_or_else(|| {
+                        Error::Planning(format!(
+                            "op {:?} keeps earlier cells, but this client sends no key_rest",
+                            op.name
+                        ))
+                    })?;
+                    *key_base = Key::call_base(&to, rest);
+                }
+            }
+        }
+        Ok(real)
+    }
+
+    /// The op key of the code that computed the stored cells of the columns op `name` writes:
+    /// the op's key in the graph of each job that committed them. `None` when no job did.
+    async fn stored_op_key(&self, index: &GraphIndex<'_>, name: &str) -> Result<Option<Key>> {
+        let mut found: Option<(Key, String)> = None;
+        for t in &index.spec.tables {
+            for c in &t.columns {
+                if !c.stored
+                    || !matches!(&index.node(&c.node)?.kind, NodeKind::Call { op, .. } if op == name)
+                {
+                    continue;
+                }
+                let writers = self.catalog.writers(&t.name, &[&c.name]).await?;
+                for w in writers.values().flatten() {
+                    if w.code == WriterCode::NotComputed {
+                        continue;
+                    }
+                    let graph = self.catalog.job_graph(&w.job).await?;
+                    let graph: Option<fg_protocol::GraphSpec> =
+                        graph.and_then(|g| serde_json::from_str(&g).ok());
+                    let Some(graph) = graph else {
+                        return Err(Error::Planning(format!(
+                            "keep= names op {name:?}, but job {} that computed {}.{} recorded \
+                             no graph",
+                            w.job, t.name, c.name
+                        )));
+                    };
+                    let index = GraphIndex::new(&graph)?;
+                    let key = match index.column_node(&t.name, &c.name).map(|n| &n.kind) {
+                        Some(NodeKind::Call { op, .. }) if op == name => index.op(op)?.op_key,
+                        _ => {
+                            return Err(Error::Planning(format!(
+                                "keep= names op {name:?}, but job {} computed {}.{} with \
+                                 another op",
+                                w.job, t.name, c.name
+                            )));
+                        }
+                    };
+                    let at = format!("{}.{} (job {})", t.name, c.name, w.job);
+                    match &found {
+                        Some((k, other)) if *k != key => {
+                            return Err(Error::Planning(format!(
+                                "keep= names op {name:?}, whose stored cells come from \
+                                 different code: {other} and {at}"
+                            )));
+                        }
+                        Some(_) => {}
+                        None => found = Some((key, at)),
                     }
                 }
             }
         }
-        Ok(kept_ops)
+        Ok(found.map(|(k, _)| k))
     }
 
     /// Plan a run (design §3.4) and record the job. Nothing has run when this returns.
     pub async fn submit(&self, mut req: RunRequest) -> Result<JobPlan> {
         // Ops whose code keeps earlier cells run under the earlier key; `fg.ops` records
         // their own.
-        let Kept { real, bases } = self.kept_keys(&mut req).await?;
+        let real = self.kept_keys(&mut req).await?;
         let index = GraphIndex::new(&req.graph)?;
         let (listed, mut live_tables) = index.listed(&req.targets)?;
         check_editable_targets(&index, &req.targets, &listed)?;
@@ -879,7 +918,6 @@ impl Coordinator {
             fixed,
             recipes: pinned,
             refresh: req.refresh.into_iter().collect(),
-            kept: bases,
             limit: req.limit,
             codes,
             follow: req.follow,

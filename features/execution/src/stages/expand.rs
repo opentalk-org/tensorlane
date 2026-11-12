@@ -9,7 +9,7 @@ use arrow::array::{Array, AsArray, FixedSizeBinaryArray, RecordBatch, StringArra
 use arrow::buffer::{OffsetBuffer, ScalarBuffer};
 use arrow::compute::concat_batches;
 use arrow::datatypes::Int64Type;
-use fg_cache::{CACHE_KEY, cell_keys, entry_keys};
+use fg_cache::{CACHE_KEY, cell_keys, entries_of, entry_keys};
 use fg_core::{Error, Key, Result, SOURCE_COLUMN, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, NodeKind, NodeSpec, OpSpec, Progress};
@@ -533,10 +533,14 @@ impl ExpandStage {
                 );
             }
             if !entry_parts.is_empty() {
-                for e in unify(&entry_parts)? {
-                    ctx.sink(&format!("cache:{}", self.op.name))
-                        .write(Write::Append(e))
+                let sink = ctx.sink(&format!("cache:{}", self.op.name));
+                if ctx.refresh(&self.op.name) {
+                    let done = misses.iter().filter(|i| !failed[**i as usize]);
+                    sink.write(Write::Delete(entries_of(done.map(|i| keys[*i as usize]))))
                         .await?;
+                }
+                for e in unify(&entry_parts)? {
+                    sink.write(Write::Append(e)).await?;
                 }
             }
         }

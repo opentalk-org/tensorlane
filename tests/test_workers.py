@@ -626,6 +626,63 @@ def test_plain_workers_stop_with_their_job_and_class_workers_close_when_idle(
     assert (tmp_path / "closed").read_text() == "yes", "close() ran before it exited"
 
 
+def test_a_process_holding_a_class_instance_outlives_a_later_job_of_plain_ops(
+    cluster, monkeypatch, module, tmp_path
+):
+    cluster.node("h1", FG_WORKER_IDLE_MS="600000")
+    m = module(
+        f"""
+        import os, pathlib
+
+        OUT = pathlib.Path({str(tmp_path)!r})
+
+        def note(name):
+            with open(OUT / name, "a") as f:
+                f.write(f"{{os.getpid()}}\\n")
+
+        def plain(x: int) -> int:
+            note("plain")
+            return x
+
+        def clock(x: int) -> int:
+            note("clock")
+            return x
+
+        class Model:
+            def __init__(self):
+                note("init")
+
+            def __call__(self, x: int) -> int:
+                return x + 1
+        """
+    )
+
+    def pids(name):
+        return [int(line) for line in (tmp_path / name).read_text().split()]
+
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1}])
+    plain, clock, model = fg.op(m.plain), fg.op(m.clock), fg.op(m.Model)
+    t["b"] = model(t.x)
+    p.worker("w", ops=[plain, model])
+    p.worker("clock_w", ops=[clock])
+    assert p.run(t.b).wait(120).status == "succeeded"
+    # A table with no class op: the second job's plan names none.
+    u = p.table("plain_nums", [{"id": "0", "x": 1}])
+    u["a"] = plain(u.x)
+    u["c"] = clock(u.x)
+    assert p.run(u.a, u.c).wait(120).status == "succeeded"
+    [model_pid] = pids("init")
+    assert pids("plain") == [model_pid], "the second job ran on the process that loaded the model"
+    [clock_pid] = pids("clock")
+    wait_for(lambda: not _alive(clock_pid), 20, "the plain clock worker to stop with its job")
+    assert _alive(model_pid), "the process holding the model waits for the next job"
+    more = p.table("more", [{"id": "0", "x": 2}])
+    more["b"] = model(more.x)
+    assert p.run(more.b).wait(120).status == "succeeded"
+    assert pids("init") == [model_pid], "the next job reuses the loaded model"
+
+
 def test_unix_socket_when_shared_memory_is_off(cluster, monkeypatch, module, counter):
     cluster.node("h1", FG_TRANSPORTS="unix,tcp")
     m = counted_ops(module, counter.path)

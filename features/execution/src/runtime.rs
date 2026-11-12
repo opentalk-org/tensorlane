@@ -760,7 +760,6 @@ impl NodeRuntime {
                 continue;
             }
             let stage = table::TableStage::new(
-                &ctx,
                 &index,
                 t,
                 wiring.columns.get(t).cloned().unwrap_or_default(),

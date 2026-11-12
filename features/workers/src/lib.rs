@@ -15,6 +15,7 @@ mod kube;
 mod launch;
 mod node;
 mod pool;
+mod wait;
 
 pub use env::cache_root;
 pub use launch::Mode;

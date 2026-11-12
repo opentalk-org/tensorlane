@@ -442,10 +442,6 @@ pub struct JobPlan {
     /// Recipe version per `table.column`, pinned at submit.
     pub recipes: BTreeMap<String, String>,
     pub refresh: BTreeSet<String>,
-    /// Per-row calls of ops run with `keep=`: node id → the `key_base` their cells take,
-    /// that of the op's earlier code.
-    #[serde(default)]
-    pub kept: BTreeMap<String, Key>,
     pub limit: Option<u64>,
     /// The code key (hex) of each part its listed nodes write, by table then part ("" its
     /// rows, else a column): commit logs carry them for a catalog rebuilt from the logs.

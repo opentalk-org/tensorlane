@@ -1,6 +1,7 @@
 import atexit
 import ctypes
 import importlib
+import json
 import os
 import pathlib
 import re
@@ -403,3 +404,23 @@ class Cluster:
     def close(self):
         for p in reversed(self.procs):
             p.kill()
+
+
+def git_package(tmp_path, monkeypatch, commit):
+    """`fggitlib` 0.1.0, installed from git at `commit` (PEP 610 `direct_url.json`)."""
+    from fieldgraph.cache import keys
+
+    site = tmp_path / commit / "site-packages"
+    info = site / "fggitlib-0.1.0.dist-info"
+    info.mkdir(parents=True)
+    (site / "fggitlib.py").write_text("def double(x: int) -> int:\n    return 2 * x\n")
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: fggitlib\nVersion: 0.1.0\n")
+    (info / "top_level.txt").write_text("fggitlib\n")
+    url = {"url": "https://example.com/fggitlib.git", "vcs_info": {"vcs": "git", "commit_id": commit}}
+    (info / "direct_url.json").write_text(json.dumps(url))
+    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.delitem(sys.modules, "fggitlib", raising=False)
+    keys._distributions.cache_clear()
+    import fggitlib
+
+    return fggitlib

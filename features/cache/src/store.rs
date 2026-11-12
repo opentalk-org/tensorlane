@@ -170,6 +170,16 @@ pub fn cell_entries(
     .map_err(Error::storage)
 }
 
+/// The Lance predicate matching the entries of `keys`. A run that refreshes an op deletes
+/// them before it appends its own: a probe takes the first entry it finds for a key.
+pub fn entries_of(keys: impl IntoIterator<Item = Key>) -> String {
+    let list: Vec<String> = keys
+        .into_iter()
+        .map(|k| format!("X'{}'", k.stored().to_hex()))
+        .collect();
+    format!("{CACHE_KEY} IN ({})", list.join(", "))
+}
+
 /// An entry: the cell it names (table, column, `_id`) and the job that computed it.
 struct Entry {
     key: StoredKey,

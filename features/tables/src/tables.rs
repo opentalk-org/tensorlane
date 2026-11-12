@@ -844,8 +844,9 @@ impl Tables {
                 Ok(Some(version))
             }
             Some(mut ds) => {
+                let absent = absent_columns(&ds, batches.iter().map(|b| b.schema()));
                 let batch = Self::aligned_to(&mut ds, &batches).await?;
-                let ds = Box::pin(self.merge_rows(table, ds, batch)).await?;
+                let ds = Box::pin(self.merge_rows(table, ds, batch, &absent)).await?;
                 let version = ds.version().version;
                 Box::pin(self.maintain_indexes_at(table, ds)).await?;
                 Ok(Some(version))
@@ -948,6 +949,8 @@ impl Tables {
         };
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
+        let absent = absent_columns(&ds, [batch.schema()]);
+        let batch = carry_cells(&ds, batch, &existing, &absent).await?;
         let Some(append) = self
             .prepare_append_at(table, ds.clone(), std::slice::from_ref(&batch))
             .await?
@@ -1029,15 +1032,18 @@ impl Tables {
     /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Which
     /// is which comes from one probe of the `_id` index per commit; Lance's merge would
     /// build a hash table of the whole table's ids instead.
+    /// `absent`: the table's columns none of the written batches had, null in `batch`.
     async fn merge_rows(
         &self,
         table: &str,
         mut ds: Dataset,
         batch: RecordBatch,
+        absent: &[String],
     ) -> Result<Dataset> {
         let batch = dedupe_rows(table, &batch)?;
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
+        let batch = carry_cells(&ds, batch, &existing, absent).await?;
         let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
         let replaced: Vec<&str> = (0..batch.num_rows())
             .map(|i| ids.value(i))
@@ -2360,6 +2366,104 @@ fn duplicate(table: &str, id: &str, a: &Origin, b: &Origin) -> Result<()> {
     Ok(())
 }
 
+/// The columns of `ds` that none of `schemas` has.
+fn absent_columns(ds: &Dataset, schemas: impl IntoIterator<Item = SchemaRef>) -> Vec<String> {
+    let schemas: Vec<SchemaRef> = schemas.into_iter().collect();
+    ds.schema()
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .filter(|n| schemas.iter().all(|s| s.field_with_name(n).is_err()))
+        .collect()
+}
+
+/// A row written again unchanged by its job at its `_pos` (a retry) keeps the cells the
+/// table's row holds in the `absent` columns: cells computed into it since its first write.
+/// Other rows replacing a row (new values, an edit, a rerun) leave those columns null.
+async fn carry_cells(
+    ds: &Dataset,
+    batch: RecordBatch,
+    existing: &HashMap<String, Origin>,
+    absent: &[String],
+) -> Result<RecordBatch> {
+    if absent.is_empty() || existing.is_empty() {
+        return Ok(batch);
+    }
+    let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
+    let retried: Vec<usize> = (0..batch.num_rows())
+        .filter(|&i| {
+            let origin = origin_of(&batch, i);
+            origin.1.is_some() && existing.get(ids.value(i)) == Some(&origin)
+        })
+        .collect();
+    if retried.is_empty() {
+        return Ok(batch);
+    }
+    let written: Vec<&str> = batch
+        .schema_ref()
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .filter(|n| !absent.iter().any(|a| a == n))
+        .collect();
+    if written.iter().any(|n| ds.schema().field(n).is_none()) {
+        return Ok(batch);
+    }
+    let want: Vec<&str> = retried.iter().map(|&i| ids.value(i)).collect();
+    let addrs: Vec<u64> = id_addresses(ds, &want).await?.into_values().collect();
+    let mut columns: Vec<&str> = absent.iter().map(String::as_str).collect();
+    columns.extend(&written);
+    let old = ds
+        .take_rows(
+            &addrs,
+            ProjectionRequest::from_columns(columns, ds.schema()),
+        )
+        .await
+        .map_err(lerr)?;
+    let old_ids = old.column_by_name("_id").unwrap().as_string::<i32>();
+    let at: HashMap<&str, u32> = (0..old.num_rows())
+        .map(|r| (old_ids.value(r), r as u32))
+        .collect();
+    let same = |i: usize, r: u32| {
+        written.iter().all(|n| {
+            let (a, b) = (batch.column_by_name(n), old.column_by_name(n));
+            a.zip(b)
+                .is_some_and(|(a, b)| a.slice(i, 1).to_data() == b.slice(r as usize, 1).to_data())
+        })
+    };
+    let mut from = vec![None; batch.num_rows()];
+    for i in retried {
+        from[i] = at.get(ids.value(i)).copied().filter(|&r| same(i, r));
+    }
+    let from = UInt32Array::from(from);
+    let mut fields: Vec<FieldRef> = batch.schema().fields().iter().cloned().collect();
+    let mut cols = batch.columns().to_vec();
+    for name in absent {
+        let (Ok(f), Some(c)) = (
+            old.schema().field_with_name(name).cloned(),
+            old.column_by_name(name),
+        ) else {
+            continue;
+        };
+        let carried = arrow::compute::take(c, &from, None).map_err(Error::storage)?;
+        match fields.iter().position(|x| x.name() == name) {
+            Some(k) => cols[k] = carried,
+            None => {
+                fields.push(Arc::new(f));
+                cols.push(carried);
+            }
+        }
+    }
+    RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(
+            fields,
+            batch.schema().metadata().clone(),
+        )),
+        cols,
+    )
+    .map_err(Error::storage)
+}
+
 /// One row per `_id` in a write, the later one of a retry or rerun (see [`duplicate`]).
 fn dedupe_rows(table: &str, b: &RecordBatch) -> Result<RecordBatch> {
     let ids = b.column_by_name("_id").unwrap().as_string::<i32>();
@@ -3335,6 +3439,78 @@ mod tests {
             2
         );
         let _ = b.column(0).len();
+    }
+
+    /// A row its job writes again unchanged at its `_pos` (a retried commit) keeps the cells
+    /// computed into it since, through both upsert paths; a row written by another job, or
+    /// with new values, does not.
+    #[tokio::test]
+    async fn a_retried_upsert_keeps_the_rows_computed_cells() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.upsert_rows("t", vec![rows(&["a", "b", "c", "d"], &[1, 2, 3, 4], 0)])
+            .await
+            .unwrap();
+        let cells = RecordBatch::try_from_iter([
+            (
+                "_id",
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef,
+            ),
+            (
+                "y",
+                Arc::new(StringArray::from(vec!["A", "B", "C", "D"])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        t.write_cells("t", vec![CellWrite { batch: cells }])
+            .await
+            .unwrap();
+        t.upsert_rows("t", vec![rows(&["a"], &[1], 0)])
+            .await
+            .unwrap();
+        let again = rows(&["b"], &[2], 1);
+        let prepared = t.prepare_upsert("t", &again).await.unwrap().unwrap();
+        t.commit_prepared("t", prepared).await.unwrap();
+        let mut rerun = rows(&["c"], &[3], 2);
+        let k = rerun.schema().index_of("_job").unwrap();
+        let mut cols = rerun.columns().to_vec();
+        cols[k] = Arc::new(StringArray::from(vec!["job-2"]));
+        rerun = RecordBatch::try_new(rerun.schema(), cols).unwrap();
+        t.upsert_rows("t", vec![rerun]).await.unwrap();
+        t.upsert_rows("t", vec![rows(&["d"], &[40], 3)])
+            .await
+            .unwrap();
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let out = t
+            .scan(&ds, Some(&["_id".into(), "y".into()]), None, 100)
+            .await
+            .unwrap();
+        let mut got: Vec<(String, Option<String>)> = Vec::new();
+        for b in &out {
+            let (ids, ys) = (
+                b.column(0).as_string::<i32>(),
+                b.column(1).as_string::<i32>(),
+            );
+            for i in 0..b.num_rows() {
+                got.push((
+                    ids.value(i).into(),
+                    ys.is_valid(i).then(|| ys.value(i).into()),
+                ));
+            }
+        }
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                ("a".into(), Some("A".into())),
+                ("b".into(), Some("B".into())),
+                ("c".into(), None),
+                ("d".into(), None),
+            ]
+        );
     }
 }
 

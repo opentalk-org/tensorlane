@@ -20,12 +20,15 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::node::{CoordLink, JobState};
+use crate::wait::LongWait;
 
 /// Commits queued for the log task; a full queue makes submitters wait.
 const QUEUE: usize = 256;
 
 /// How long an urgent commit waits for others to share its log.
 const URGENT_WINDOW: Duration = Duration::from_millis(20);
+/// Writes found stale in this many logs in a row (and every this many after) warn.
+const STALE_WARN: u32 = 10;
 
 /// When a queued commit's log is due.
 enum Due {
@@ -123,15 +126,17 @@ impl NodeLog {
             due: Due::Now,
             result: Ok(None),
             done,
-            _held: self.hold(0).await,
+            _held: self.hold(0, "", "").await,
         };
         if self.tx.send(p).await.is_ok() {
             let _ = rx.await;
         }
     }
 
-    /// Hold `bytes` of the budget; the first queued commit always gets them.
-    async fn hold(&self, bytes: usize) -> Held {
+    /// Hold `bytes` of the budget for a commit of `job` to `table`; the first queued commit
+    /// always gets them.
+    async fn hold(&self, bytes: usize, job: &str, table: &str) -> Held {
+        let mut waiting = LongWait::start();
         loop {
             let room = self.holder.room();
             if self.holder.held() + bytes <= self.cap && self.holder.try_take(bytes) {
@@ -141,7 +146,14 @@ impl NodeLog {
                 self.holder.take_floor(bytes);
                 break;
             }
-            room.await;
+            waiting.round(|| {
+                format!(
+                    "a commit of job {job} to {table} waits for {bytes} bytes of the commit log's {} ({} held by commits not yet logged)",
+                    self.cap,
+                    self.holder.held()
+                )
+            });
+            let _ = tokio::time::timeout(crate::wait::LONG, room).await;
         }
         Held {
             holder: self.holder.clone(),
@@ -252,6 +264,8 @@ struct Unit {
     own: Vec<(usize, RecordBatch)>,
     /// Sent again apart from the leases it shared an entry with: it joins no other lease's.
     alone: bool,
+    /// Logs in a row that found its writes stale.
+    stale: u32,
 }
 
 impl Unit {
@@ -261,6 +275,7 @@ impl Unit {
             writes,
             own: Vec::new(),
             alone,
+            stale: 0,
         }
     }
 }
@@ -418,6 +433,7 @@ fn units(batch: &mut [Pending], stale: Vec<Unit>) -> Vec<Unit> {
                 u.members
                     .extend(s.members.into_iter().filter(|m| !known.contains(m)));
                 u.writes.extend(s.writes);
+                u.stale = u.stale.max(s.stale);
             }
             None => groups.push(s),
         }
@@ -486,11 +502,16 @@ fn resolve(
         // A unit's stale writes go again as one unit: apart, each would be prepared on the
         // same version as the others' and the next log's cells of the same columns, and be
         // stale against them again.
-        if let (Some(_), Some(source)) = (e["stale"].as_str(), source) {
+        if let (Some(conflict), Some(source)) = (e["stale"].as_str(), source) {
             match again.iter_mut().find(|(h, _)| *h == g) {
                 Some((_, u)) => u.writes.push(source),
                 None => {
                     let u = &groups[g];
+                    let stale = u.stale + 1;
+                    if stale.is_multiple_of(STALE_WARN) {
+                        let p = &batch[u.members[0]];
+                        tracing::warn!(%path, job = %p.job, table = %p.table, "writes found stale in {stale} logs in a row: {conflict}");
+                    }
                     again.push((
                         g,
                         Unit {
@@ -498,6 +519,7 @@ fn resolve(
                             writes: vec![source],
                             own: u.own.clone(),
                             alone: u.alone,
+                            stale,
                         },
                     ));
                 }
@@ -574,20 +596,22 @@ impl CommitLog for JobLog {
             }
         };
         Box::pin(async move {
+            let generation = self
+                .generation
+                .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst));
+            let held = self.log.hold(bytes, &self.job.plan.job_id, &table).await;
             let p = Pending {
                 job: self.job.plan.job_id.clone(),
                 codes: self.job.plan.codes.get(&table).cloned().unwrap_or_default(),
                 limited: self.job.plan.limit.is_some(),
-                generation: self
-                    .generation
-                    .unwrap_or_else(|| self.job.generation.load(Ordering::SeqCst)),
+                generation,
                 partitions: self.partitions,
                 table,
                 writes,
                 due,
                 result: Ok(None),
                 done,
-                _held: self.log.hold(bytes).await,
+                _held: held,
             };
             if let Err(mpsc::error::SendError(p)) = self.log.tx.send(p).await {
                 let _ = p
@@ -772,6 +796,53 @@ mod tests {
         assert_eq!(groups[0].writes.len(), 4);
     }
 
+    #[test]
+    fn writes_found_stale_again_count_the_logs_in_a_row() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let cells = || {
+            Write::Cells(
+                RecordBatch::try_from_iter([(
+                    "_id",
+                    Arc::new(arrow_array::StringArray::from(vec!["a"])) as arrow_array::ArrayRef,
+                )])
+                .unwrap(),
+            )
+        };
+        let (done, _) = oneshot::channel();
+        let mut batch = vec![Pending {
+            job: "job-1".into(),
+            codes: Default::default(),
+            limited: false,
+            generation: 1,
+            partitions: None,
+            table: "clips".into(),
+            writes: vec![cells()],
+            due: Due::Tick,
+            result: Ok(None),
+            done,
+            _held: Held {
+                holder: Arc::new(budget.holder()),
+                bytes: 0,
+            },
+        }];
+        let mut stale = Vec::new();
+        for round in 1..=STALE_WARN {
+            let groups = units(&mut batch, stale);
+            let conflict = json!({"stale": "conflict"});
+            stale = resolve(
+                "log",
+                &mut batch,
+                &groups,
+                vec![(&conflict, 0, Some(cells()), false)],
+            );
+            assert_eq!(stale.len(), 1);
+            assert_eq!(
+                stale[0].stale, round,
+                "the logs in a row that found it stale"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn queued_commits_wait_past_two_logs_worth() {
         let budget = fg_core::Budget::new(1 << 30);
@@ -780,9 +851,9 @@ mod tests {
             holder: Arc::new(budget.holder()),
             cap: 200,
         };
-        let a = log.hold(150).await;
-        let b = log.hold(50).await;
-        let more = log.hold(10);
+        let a = log.hold(150, "job-1", "t").await;
+        let b = log.hold(50, "job-1", "t").await;
+        let more = log.hold(10, "job-1", "t");
         tokio::pin!(more);
         assert!(futures::poll!(more.as_mut()).is_pending(), "over the cap");
         drop(a);
@@ -790,7 +861,7 @@ mod tests {
         drop(b);
         // A commit larger than the cap goes when nothing else is queued.
         drop(_c);
-        let _big = log.hold(500).await;
+        let _big = log.hold(500, "job-1", "t").await;
         assert_eq!(budget.used(), 500);
     }
 }

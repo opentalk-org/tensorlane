@@ -16,4 +16,6 @@ pub use keyset::KeySet;
 
 pub use probe::merge_probe;
 
-pub use store::{CACHE_KEY, OpCache, cell_entries, entry_keys, index as index_cache, snapshot};
+pub use store::{
+    CACHE_KEY, OpCache, cell_entries, entries_of, entry_keys, index as index_cache, snapshot,
+};

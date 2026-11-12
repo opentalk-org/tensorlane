@@ -254,10 +254,11 @@ impl SqlEngine {
         let kept = self.catalog.kept().await?;
         let defined = defined.into_iter().map(|(col, d)| {
             let field = |k: &str| d[k].as_str().unwrap_or_default().to_string();
-            let base = match kept.get(&(field("op"), field("key"))) {
-                Some(to) if d["rest"].is_string() => {
-                    fg_core::Key::of(format!("call|{to}|{}", field("rest")).as_bytes()).to_hex()
-                }
+            let to = kept
+                .get(&(field("op"), field("key")))
+                .and_then(|k| fg_core::Key::from_hex(k));
+            let base = match (to, d["rest"].as_str()) {
+                (Some(to), Some(rest)) => fg_core::Key::call_base(&to, rest).to_hex(),
                 _ => field("base"),
             };
             (col, base)

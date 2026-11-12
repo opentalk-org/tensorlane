@@ -933,8 +933,8 @@ Limits are in section 10.
     match) but misses on other tables: its cache starts empty under the new name;
   - a different function under a name used before shares that cache without false hits
     (its op key differs), and `fg.ops` lists both versions, the latest `current`;
-  - code run with `keep=[op]` takes the op key of the code it replaces (`fg.ops.keeps`):
-    its rows hit that code's cells, and so do the cells computed from them;
+  - code run with `keep=[op]` takes the op key of the code that computed the op's stored
+    cells (`fg.ops.keeps`): its rows hit those cells, and so do the cells computed from them;
   - two different ops under one name in one job are rejected (section 3.1).
 
 **How changes propagate:**
@@ -992,7 +992,7 @@ so their draws can depend on each other.
 | Keep a table on the machines that read it | `disk_cache=True` on `p.table` or `p.view`: its data files and the blobs it names stay in the node disk cache (section 7), for an editable table and an op's output alike; kept in the catalog, so a later `p.table(name)` keeps it; placement only, never in a key |
 | Recompute despite the cache | `p.run(..., refresh=[op])` |
 | Keep the cache across a refactor | Nothing: formatting, comments and code no op reaches never change keys |
-| Keep the cache across a code change that keeps results (a faster op) | `p.run(..., keep=[op])`: the op runs under the op key of the code it last ran with, in this run and later ones, until its code changes again; `fg.ops.keeps` records it. It is a claim, not a check: compare a `limit=` run's outputs first. `refresh=[op]` recomputes them. A DDP group op cannot be kept |
+| Keep the cache across a code change that keeps results (a faster op) | `p.run(..., keep=[op])`: the op runs under the op key of the code that computed its stored cells, in this run and later ones, until its code changes again; `fg.ops.keeps` records it. It is a claim, not a check: compare a `limit=` run's outputs first. `refresh=[op]` recomputes them. A DDP group op cannot be kept |
 | Drop old versions | Retention, applied hourly (`fg gc` applies it now): unreferenced versions and cache entries go, and the history of the jobs they belonged to |
 | Keep versions forever | `job.pin()`: everything that job read and wrote is kept |
 

@@ -10,7 +10,6 @@ import re
 import socket
 import sys
 import time
-import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
@@ -19,7 +18,7 @@ import pyarrow as pa
 
 from fieldgraph import _native
 from fieldgraph import streaming as _actors
-from fieldgraph.cache.keys import blake3_hex, git_state, reached
+from fieldgraph.cache.keys import blake3_hex, git_state, lock_versions, reached
 from fieldgraph.graph import ops as _ops
 from fieldgraph.graph.ops import Op
 from fieldgraph.graph.refs import CallNode, Column, OfNode, Table, Value, ViewNode, Writer, _capture
@@ -887,8 +886,7 @@ def _check_env(worker: dict[str, Any], ops: Mapping[str, Op]) -> None:
     lock = _bundle.project_root() / env / "uv.lock"
     if not lock.is_file():
         raise ValueError(f"p.worker({worker['name']!r}): env {env!r} has no uv.lock")
-    with lock.open("rb") as f:
-        locked = {_norm(p["name"]): p.get("version") for p in tomllib.load(f).get("package", [])}
+    locked = lock_versions(str(lock))
     for name in worker["ops"]:
         for pkg, version in ops[name]._packages.items():
             have = locked.get(_norm(pkg), _MISSING)

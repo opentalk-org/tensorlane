@@ -142,9 +142,12 @@ At `p.run` the coordinator places every worker definition before it records the 
 
 - A node runtime starts the processes placed on it when it gets the job's `Lease`. A
   process outlives jobs: the next job of the project sends it `Assign` and reuses it.
-  When a job ends, its project's processes that hold no class op instance stop. The
-  others, which keep a loaded model for the next job, stop once the project has had no job
-  on the node for `FG_WORKER_IDLE_MS`. A stopping process calls each instance's `close()`,
+  When a job ends, its project's processes that hold no class op instance stop. A process
+  holds one from its first call of a class op, in any job, until it exits; a later job that
+  runs only plain ops on it does not change that. Those processes, which keep a loaded
+  model for the next job, stop once the project has had no job on the node for
+  `FG_WORKER_IDLE_MS`, as does a plain process still running a call of a late lease when
+  its job ends. After an actor's job every process of the project stops at once. A stopping process calls each instance's `close()`,
   if it has one, and exits; one still running after 30 s is killed.
 - `fg worker stop NAME` (with `FG_CLUSTER`, `FG_PROJECT`) stops the processes of worker
   `NAME` on every node now, those started by hand too: the node kills those it started and

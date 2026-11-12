@@ -11,6 +11,12 @@ impl Key {
         Key(*blake3::hash(bytes).as_bytes())
     }
 
+    /// The `key_base` of a call of op `op_key`, with `rest` its arguments and call site, as
+    /// the client builds it (`python/fieldgraph/graph/ops.py`).
+    pub fn call_base(op_key: &Key, rest: &str) -> Key {
+        Key::of(format!("call|{}|{rest}", op_key.to_hex()).as_bytes())
+    }
+
     pub fn to_hex(&self) -> String {
         blake3::Hash::from_bytes(self.0).to_hex().to_string()
     }

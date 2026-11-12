@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{Array, ArrayRef, AsArray, BooleanArray, RecordBatch, new_null_array};
 use arrow::compute::interleave;
-use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entry_keys, merge_probe};
+use fg_cache::{CACHE_KEY, cell_entries, cell_keys, entries_of, entry_keys, merge_probe};
 use fg_core::{Error, Hasher, Key, Result, StoredKey, new_call_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{ArgSpec, ArgValue, NodeKind, OpSpec, Progress};
@@ -205,12 +205,7 @@ impl TableStage {
         w.report(ctx, self.columns.iter().map(|c| &c.op.name));
     }
 
-    pub fn new(
-        ctx: &Arc<Ctx>,
-        index: &GraphIndex<'_>,
-        table: &str,
-        nodes: Vec<String>,
-    ) -> Result<TableStage> {
+    pub fn new(index: &GraphIndex<'_>, table: &str, nodes: Vec<String>) -> Result<TableStage> {
         let spec = index.table(table).ok();
         let mut cols = Vec::new();
         for id in &nodes {
@@ -245,7 +240,7 @@ impl TableStage {
                 },
                 op: index.op(op)?.clone(),
                 op_key: index.op(op)?.op_key,
-                key_base: ctx.plan.kept.get(id).copied().unwrap_or(*key_base),
+                key_base: *key_base,
                 args: args.clone(),
                 init_values,
                 values: Vec::new(),
@@ -582,7 +577,7 @@ impl TableStage {
                 };
                 if let Some(ds) = ds.filter(|_| fresh.as_ref().is_none_or(|f| !f.is_empty())) {
                     let left = ctx.plan.cap(&this.table).map(|l| l as usize);
-                    let columns = this.read_columns(&ctx, &ds, &outs);
+                    let columns = this.read_columns(&ds, &outs);
                     let scan = ctx
                         .tables
                         .scan_addressed_columns(
@@ -649,9 +644,8 @@ impl TableStage {
     /// What a scan of the stored rows reads: `None` (every column) when a reader takes
     /// whole rows or a column reads them; else the `_`-prefixed and `__fg_*` columns, the
     /// columns the listed columns read and the ones readers read. Value columns only a
-    /// hit would pass on (audio, large structs) stay unread, except a `keep=` column's: its
-    /// hits are written again under the current recipe.
-    fn read_columns(&self, ctx: &Ctx, ds: &lance::Dataset, outs: &[Reader]) -> Option<Vec<String>> {
+    /// hit would pass on (audio, large structs) stay unread.
+    fn read_columns(&self, ds: &lance::Dataset, outs: &[Reader]) -> Option<Vec<String>> {
         let mut want: Vec<&str> = Vec::new();
         for r in outs {
             match &r.reads {
@@ -660,9 +654,6 @@ impl TableStage {
             }
         }
         for c in &self.columns {
-            if ctx.plan.kept.contains_key(&c.node) {
-                want.push(&c.name);
-            }
             // A `Batch(cost=<column>)` reads that column of each row.
             if let Some(fg_protocol::Cost::Column(cost)) =
                 c.op.options.batch.as_ref().and_then(|b| b.cost.as_ref())
@@ -1236,18 +1227,10 @@ impl TableStage {
                 .recipe(&self.table, name)
                 .and_then(Key::from_hex)
                 .map(|k| k.stored());
-            // A column whose op keeps its earlier code's cells (`keep=`) reads them too: this
-            // stage writes them again under the current recipe.
-            let earlier = self
-                .columns
-                .iter()
-                .find(|c| c.name == *name)
-                .and_then(|c| ctx.plan.kept.get(&c.node))
-                .map(|k| k.stored());
             let keep: Vec<bool> = (0..stored.len())
                 .map(|i| {
                     let at = key_at(stored.as_ref(), i);
-                    (current.is_some() && at == current) || (earlier.is_some() && at == earlier)
+                    current.is_some() && at == current
                 })
                 .collect();
             if keep.iter().all(|k| *k) {
@@ -1416,25 +1399,21 @@ impl TableStage {
         let recipe = ctx.recipe(&self.table, &c.name).and_then(Key::from_hex);
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table),
-        // computed by the current recipe, or by the earlier code `keep=` keeps (written again
-        // under this recipe, or readers would mask it as stale). A cell under any other
-        // recipe reads as NULL (`mask_stale`): it is no hit.
+        // computed by the current recipe. A cell under any other recipe reads as NULL
+        // (`mask_stale`): it is no hit.
         let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
-        let mut restamp = vec![false; n];
         if !refresh
             && c.op.options.store
             && let Some(k) = batch.column_by_name(&internal_key_column(&c.name))
         {
             let stamps = batch.column_by_name(&internal_recipe_column(&c.name));
             let current = recipe.map(|k| k.stored());
-            let earlier = ctx.plan.kept.get(&c.node).map(|k| k.stored());
             for (i, hit) in merge_probe(&keys, k.as_ref()).into_iter().enumerate() {
                 if !hit || failed[i] {
                     continue;
                 }
                 match stamps.map(|rc| key_at(rc.as_ref(), i)) {
                     Some(at) if at == current => {}
-                    Some(at) if earlier.is_some() && at == earlier => restamp[i] = true,
                     Some(_) => continue,
                     None => {}
                 }
@@ -1668,9 +1647,12 @@ impl TableStage {
                             .map_err(Error::storage)?;
                     set_column(&entry, "value", v.column(vi).clone(), meta.clone())?
                 };
-                ctx.sink(&format!("cache:{}", c.op.name))
-                    .write(Write::Append(entry))
-                    .await?;
+                let sink = ctx.sink(&format!("cache:{}", c.op.name));
+                if c.refreshed {
+                    let ok_keys = ok.iter().map(|j| keys[misses[*j as usize] as usize]);
+                    sink.write(Write::Delete(entries_of(ok_keys))).await?;
+                }
+                sink.write(Write::Append(entry)).await?;
             }
             computed_values = Some((values, meta));
             slow = resp.compute > ctx.config.commit_interval;
@@ -1765,10 +1747,7 @@ impl TableStage {
         // Cells to commit: computed or taken from the cache (the row did not hold them yet).
         if c.keep == Keep::Table {
             let write: Vec<u32> = (0..n as u32)
-                .filter(|i| {
-                    matches!(source[*i as usize], Some((1, _)) | Some((2, _)))
-                        || restamp[*i as usize]
-                })
+                .filter(|i| matches!(source[*i as usize], Some((1, _)) | Some((2, _))))
                 .collect();
             if !write.is_empty() {
                 let wk = key_array(write.iter().map(|i| Some(keys[*i as usize])));
