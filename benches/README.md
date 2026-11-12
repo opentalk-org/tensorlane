@@ -998,8 +998,9 @@ The remaining 3 ms are the walk and `stat` of the project's files.
 
 `benches/op_keys.py OPS HELPERS RUNS` defines OPS ops that all reach one module of HELPERS
 helper functions and classes, then builds the run request (no submit). It compares the
-key walk with its source caches cleared before every op against the default, which parses
-each function, class and module once per process (`cache/keys.py`). Not measured yet.
+key walk with its parse caches (`_parsed`, `_owner_source`) cleared before every op against
+the default, which parses each function, class and module once per process
+(`cache/keys.py`). Not measured yet.
 
 ## `by=` rerun after one new key
 

@@ -43,7 +43,8 @@ and never at 10–100 machines. `by=` buckets and DDP ranks run on processes of 
 the home node runs their stage, feeds their streams and commits their yields. A job's 1→1
 ops can run in partition leases that push their rows to the home node's streaming calls and
 views before they commit; client queries, uploads and downloads run on a node runtime the
-coordinator picks. The layout below is
+coordinator picks, except queries of catalog-backed system tables only (`fg.jobs`,
+`fg.ops`, …), which the coordinator answers. The layout below is
 the layout to build; create a directory when its first code lands, and keep this list in
 sync with the tree.
 
@@ -63,8 +64,8 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/graph/` - Definitions the client sends: ops, views, `@fg.graph`, shapes from signatures, `RecipeConflict`, and their box drawing for `fg diagram` (§2, §3.1, §3.6)
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
 - `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
-- `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7)
-- `features/streaming/` - Streaming calls: passes, continue, rewind, `resume=`, DDP groups, feedback loops (§3.5, §3.10, §5); actors run as a stage of `features/execution` (§3.11)
+- `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7); its stages (`src/stages/`) include the ones that run streaming calls and DDP groups (`stream.rs`), feedback loops (`loop_rows.rs`) and actors (`actor.rs`, §3.11)
+- `features/streaming/` - The parts of streaming calls that do not depend on a running job: the live log a first pass reads, read positions, and the resume rule (hit, continue, rewind, new call) (§3.5, §3.10, §5)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
 - `features/system/` - System tables `fg.jobs`, `fg.calls`, `fg.ops`, `fg.errors`, `fg.logs`, `fg.workers`, `fg.recipes`, `fg.edges`, `fg.projects`, `fg.nodes` (§2)
@@ -80,6 +81,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
   - `python/fieldgraph/__init__.pyi` - The end-user API: a byte-for-byte copy of `docs/api/fieldgraph.pyi` (a test checks it)
   - `python/fieldgraph/<feature>/` - The Python side of a feature, under the same name as its crate: `graph/` (building nodes from the API), `cache/` (op keys from reached code and `uv.lock`), `tables/` (Python values <-> Arrow columns), `workers/` (the worker loop calling user functions, generators and classes, and actors' instances; the worker process `python -m fieldgraph.workers`; code bundles), `streaming/` (the actor handle `Actor` and its `Future`)
   - `python/fieldgraph/project.py` - The client: `Project`, `Job`, `Result`, wiring the features to `fieldgraph._native`
+  - `python/fieldgraph/cli.py` - The package's `fg` script: runs the `fg` CLI through `fieldgraph._native.cli`
 - `tests/` - End-to-end acceptance tests in Python, against test mode (`fg.project(store=<dir>)`) and a local cluster (the tests of design §12)
 - `benches/` - Benchmarks behind every performance claim
 - `examples/minimal.py` - The minimal program

@@ -380,8 +380,9 @@ Rust serving the per-row op `double`.
   node directory (`FG_NODE_DIR`) and joins under it again. The coordinator gives it that id
   when the id names the node's host and no connected node holds it, else a fresh one. A
   restarted node holds no jobs: the leases it held went back to the queue when it left,
-  and a log it wrote but never reported stays unbuilt until the project next opens, where
-  its entries are fenced as stale ("Rebuilding the catalog" in
+  and a log it wrote but never reported stays unbuilt until the project next opens. The
+  open builds it: entries under a lease generation that went back to the queue are
+  refused, and the others are built ("Rebuilding the catalog" in
   `docs/features/partitions.md`).
 - When the coordinator goes away, node runtimes keep running their jobs (calls to it wait)
   and dial it again. `fg server` keeps unfinished jobs and the lease generation in

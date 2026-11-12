@@ -60,7 +60,6 @@ def walls(ops: int, n: int, runs: int, clear: bool) -> list[float]:
             if clear:
                 keys._parsed.cache_clear()
                 keys._owner_source.cache_clear()
-                keys.package_version.cache_clear()
             t[f"c{i}"] = fg.op(module.make(i), name=f"step{run}_{i}")(t.x)
         p._run_request([t])
         out.append((time.perf_counter() - start) * 1e3)

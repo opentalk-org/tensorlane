@@ -973,8 +973,7 @@ Use `refresh=[op]` or change an argument.
 **Random generators.** Before each call, and before each row of a per-row or 1→N op whose
 code reaches the `random` module or any package, the worker seeds Python's `random`,
 NumPy's global generator and torch's default generators from that call's or cell's key
-(NumPy and torch also when the call imports them). Seeding costs about 5 µs per row
-(`benches/row_cost.py`); other per-row ops skip it. So a
+(NumPy and torch also when the call imports them). Other per-row ops skip it. So a
 rerun draws the same numbers, whatever else ran in the process before. A batched op
 (`fg.Batch`) is seeded once per batch, from its first row. Test mode runs every op in the
 client process: there, requests of per-row and 1→N ops that seed take turns, one at a
@@ -1104,11 +1103,13 @@ least-loaded remote one. Only the op's input columns travel.
 
 **Client data.** `p.sql`, `fg sql`, uploads and `p.get` of files and values run on a node
 runtime the coordinator picks for the client, which connects to it with a one-time
-ticket. A client the node does not answer within 3 s connects through the coordinator's
-relay instead: a `Hello` with role `relay` and the same ticket, after which the coordinator
-connects to the node the ticket is for and passes the bytes both ways. TLS runs end to end
-between client and node inside them, so the coordinator reads none of them and never opens
-the store. A client that reaches the node never uses the relay.
+ticket. A query that reads only `fg.jobs`, `fg.ops`, `fg.recipes`, `fg.tables` and
+`fg.workers` is the exception: the coordinator answers it from its catalog. A client the
+node does not answer within 3 s connects through the coordinator's relay instead: a `Hello`
+with role `relay` and the same ticket, after which the coordinator connects to the node the
+ticket is for and passes the bytes both ways. TLS runs end to end between client and node
+inside them, so the coordinator reads none of them. A client that reaches the node never
+uses the relay.
 
 **Failure.** A dropped connection is a dead peer. Unacknowledged batches are re-sent, and
 idempotent commits by row key absorb duplicates.

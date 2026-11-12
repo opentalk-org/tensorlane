@@ -115,17 +115,18 @@ side).
   the coordinator writes once it built those rows), and appends of up to 4 MB to op
   caches and `fg.*` tables (cache entries, system records). Cells carried as rows follow
   the prepared cells they were written with: a column added before them would make every
-  prepared cell write of that log stale. A log then costs its
-  node one PUT for itself plus one per data file of its project tables' writes.
-- A prepared cell write is refused as stale when a commit since it was prepared rewrote
-  one of its fragments' columns (another node's cells of the same fragment, a compaction):
-  committing it would drop that commit's values. Its result is `stale`, and the node
-  runtime prepares it again on the latest version when it writes its next log, first in
-  that log, with every other stale write of its entry's unit and the next cells of the
-  same job and table: one entry per column again, never two of one column that would be
-  stale against each other: at the next tick, or within 20 ms when a sink flushes. A flush queued after
-  it waits for that log too, so that log goes within 20 ms. Its commit resolves once that
-  log is built.
+  prepared cell write of that log stale. A log then costs its node one PUT for itself plus
+  one per data file of its project tables' writes.
+- A prepared cell write is stale when a commit since it was prepared rewrote one of its
+  fragments' columns (another node's cells of the same fragment, a compaction): committing
+  it would drop that commit's values. Its result is `stale`, not refused.
+- The node runtime prepares a stale write again on the latest version, first in its next
+  log. That log goes at the next tick, or within 20 ms when a sink flushes.
+- The write goes with every other stale write of its entry's unit and the next cells of
+  the same job and table. They form one entry per column, never two entries of one column
+  that would be stale against each other.
+- A flush queued after the stale write waits for that log too, so that log goes within
+  20 ms. The write's commit resolves once that log is built.
 - Files of an entry the coordinator refuses (a stale lease, or a node that dies before its
   log is registered) are referenced by no version; retention deletes them once they are older
   than Lance's 7-day threshold for unreferenced files, so files of a log still in flight
