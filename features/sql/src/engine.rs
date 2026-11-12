@@ -1046,6 +1046,25 @@ fn relations(stmt: &DfStatement) -> Vec<String> {
     r.0
 }
 
+/// The relations a query reads besides the catalog-backed system tables (`fg.jobs`,
+/// `fg.ops`, `fg.recipes`, `fg.tables`, `fg.workers`): what only a node runtime serves.
+/// Empty when the coordinator can answer the query from its catalog alone. A `WITH` name
+/// counts as a relation: it may shadow a table it reads.
+pub fn table_data(sql: &str) -> Result<Vec<String>> {
+    let (rewritten, _) = rewrite_versions(sql)?;
+    let stmt = SessionContext::new()
+        .state()
+        .sql_to_statement(&rewritten, &datafusion::config::Dialect::Generic)
+        .map_err(derr)?;
+    Ok(relations(&stmt)
+        .into_iter()
+        .filter(|r| {
+            !r.strip_prefix("fg.")
+                .is_some_and(|t| CATALOG_TABLES.contains(&t))
+        })
+        .collect())
+}
+
 /// `*` means `_id` plus user columns (design §3.3): wildcards over project tables exclude
 /// the other system columns.
 fn hide_system_columns(stmt: &mut Statement, fg_tables: &HashMap<String, Vec<String>>) {
@@ -1159,6 +1178,30 @@ mod tests {
     use futures::TryStreamExt;
 
     use super::*;
+
+    #[test]
+    fn catalog_queries_read_no_table_data() {
+        assert!(
+            table_data("SELECT id, status FROM fg.jobs")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            table_data("SELECT o.name FROM fg.ops o JOIN fg.jobs j ON true")
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            table_data("WITH clips AS (SELECT * FROM clips) SELECT * FROM clips").unwrap(),
+            ["clips"]
+        );
+        assert_eq!(
+            table_data("SELECT * FROM fg.jobs JOIN clips ON true").unwrap(),
+            ["clips"]
+        );
+        assert_eq!(table_data("SELECT * FROM fg.calls").unwrap(), ["fg.calls"]);
+        assert_eq!(table_data("SELECT * FROM fg.nodes").unwrap(), ["fg.nodes"]);
+    }
 
     #[test]
     fn names_of_other_projects_tables() {

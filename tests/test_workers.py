@@ -133,6 +133,40 @@ def test_cluster_runs_like_test_mode(catalog, request, monkeypatch, module, coun
     assert expected["lc"][0][3]["d"] == 6 and expected["lc"][0][3]["s"] == 9
 
 
+def test_catalog_queries_need_no_node_runtime(tmp_path, monkeypatch, module):
+    cluster = Cluster(tmp_path, FG_REJOIN_GRACE_MS="500")
+    try:
+        node = cluster.node("h1")
+        m = module(
+            """
+            def double(x: int) -> int:
+                return 2 * x
+            """
+        )
+        p = cluster.project(monkeypatch)
+        t = p.table("nums", [{"id": str(i), "x": i} for i in range(3)])
+        t["d"] = fg.op(m.double)(t.x)
+        job = p.run(t.d)
+        assert job.wait(120).status == "succeeded", job._error
+        node.kill()
+        assert {"id": job.id, "status": "succeeded"} in rows(p, "SELECT id, status FROM fg.jobs")
+        assert rows(p, "SELECT name FROM fg.ops WHERE current") == [{"name": "double"}]
+        assert rows(p, "SELECT name FROM fg.tables") == [{"name": "nums"}]
+        assert rows(p, "SELECT count(*) AS n FROM fg.jobs WHERE id = ?", [job.id]) == [{"n": 1}]
+        cli = subprocess.run(
+            [str(FG), "sql", "SELECT id FROM fg.jobs"],
+            env={**cluster.base, "FG_CLUSTER": cluster.address, "FG_CA": cluster.ca, "FG_PROJECT": p.name},
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert cli.returncode == 0 and job.id in cli.stdout, cli.stderr
+        with pytest.raises(Exception, match="no node runtime serving project .* is connected"):
+            rows(p, "SELECT d FROM nums")
+    finally:
+        cluster.close()
+
+
 def test_count_starts_processes_and_hosts_place_them(cluster, monkeypatch, module, counter):
     cluster.node("a", ["a"])
     cluster.node("b", ["b"])
@@ -646,7 +680,8 @@ def test_a_fast_source_stays_within_its_memory_limit(cluster, monkeypatch, modul
     assert rows(p, "SELECT count(*) AS n, count(DISTINCT _id) AS d FROM src") == [
         {"n": 1_000_000, "d": 1_000_000}
     ]
-    assert rows(p, "SELECT count(*) AS n FROM fg.workers WHERE name = 'w' AND NOT alive")[0]["n"] == 0
+    # One process ran the whole source: none was killed and started again.
+    assert rows(p, "SELECT count(*) AS n FROM fg.workers WHERE name = 'w'")[0]["n"] == 1
 
 
 def test_hand_started_worker_adds_a_process(cluster, monkeypatch, module, counter):
@@ -1051,16 +1086,12 @@ def test_by_partitions_and_ddp_ranks_run_on_their_own_processes(cluster, monkeyp
         pid_of_key.setdefault(r["k"], set()).add(r["pid"])
     assert all(len(v) == 1 for v in pid_of_key.values()), "each key in one process"
     assert len({next(iter(v)) for v in pid_of_key.values()}) == 3
-    alive = {
-        int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'by3' AND alive")
-    }
-    assert {next(iter(v)) for v in pid_of_key.values()} <= alive
+    by3 = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'by3'")}
+    assert {next(iter(v)) for v in pid_of_key.values()} <= by3
     # Rank 0's yields are the call's; the group had 2 processes with one rendezvous port.
     lead = rows(p, "SELECT rank, world, port, pid, n FROM ddp")
     assert [r["rank"] for r in lead] == [0] and lead[0]["world"] == 2
-    ddp_pids = {
-        int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2' AND alive")
-    }
+    ddp_pids = {int(r["process"]) for r in rows(p, "SELECT process FROM fg.workers WHERE name = 'ddp2'")}
     assert lead[0]["pid"] in ddp_pids and len(ddp_pids) == 2
 
 

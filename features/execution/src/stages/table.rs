@@ -663,6 +663,12 @@ impl TableStage {
             if ctx.plan.kept.contains_key(&c.node) {
                 want.push(&c.name);
             }
+            // A `Batch(cost=<column>)` reads that column of each row.
+            if let Some(fg_protocol::Cost::Column(cost)) =
+                c.op.options.batch.as_ref().and_then(|b| b.cost.as_ref())
+            {
+                want.push(cost);
+            }
             for a in &c.args {
                 match &a.value {
                     ArgValue::Column { column, .. } => want.push(column),
@@ -871,6 +877,8 @@ impl TableStage {
         let rows = ctx.config.inflight_batches.max(1) * ctx.config.batch_rows.max(1);
         let (slots, mut done) = Inflight::new(rows);
         let chunk = Arc::new(self.chunk_rows(ctx.config.batch_rows, ctx.config.inflight_batches));
+        // Dropping the stage (an error, or a cancel) aborts the chunks still running.
+        let mut tasks = tokio::task::JoinSet::new();
         let feeder = async {
             let mut seq = 0u64;
             let mut rest: Option<Msg> = None;
@@ -888,6 +896,7 @@ impl TableStage {
                     }
                 };
                 ctx.check_cancelled()?;
+                while tasks.try_join_next().is_some() {}
                 let n = chunk.rows();
                 let msg = if !msg.kind.is_deleted() && msg.batch.num_rows() > n {
                     let len = msg.batch.num_rows() - n;
@@ -905,7 +914,7 @@ impl TableStage {
                     self.waited(ctx, Waited::Saturated(waiting.elapsed()));
                     let (this, ctx) = (self.clone(), ctx.clone());
                     let chunk = chunk.clone();
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let rows = msg.batch.num_rows();
                         let started = Instant::now();
                         let mut worked = Worked::default();
@@ -948,9 +957,9 @@ impl TableStage {
             }
             Ok::<_, Error>(())
         };
-        let (a, b) = tokio::join!(feeder, drain);
-        a?;
-        b
+        // A failed drain leaves finished chunks holding their rows' slots: the feeder would
+        // wait for them forever, so it stops with the drain.
+        tokio::try_join!(feeder, drain).map(|_| ())
     }
 
     /// Chunks are never smaller than what a `batch=` column packs, so its batches fill, nor

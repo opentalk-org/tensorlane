@@ -825,6 +825,33 @@ def test_a_paused_node_is_fenced_and_its_late_commits_refused(tmp_path, monkeypa
         c.close()
 
 
+def test_a_restarted_node_keeps_its_id_and_its_job_computes_every_row(tmp_path, monkeypatch, module, counter):
+    c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="200")
+    try:
+        node_dir = str(tmp_path / "node-a")
+        first = c.node("a", FG_NODE_DIR=node_dir)
+        m = ops(module, counter.path, slow_host="a", delay=0.01)
+        p = c.project(monkeypatch)
+        t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(600)])
+        t["d"] = fg.op(m.double)(t.x)
+        [before] = [r["id"] for r in rows(p, "SELECT id FROM fg.nodes WHERE alive")]
+        job = p.run(t.d)
+        wait_for(lambda: len(counter()) > 150, 90, "node a to compute rows")
+        first.kill()
+        # The coordinator gives a joining node its old id only once the old connection left.
+        c.server.line_containing("node left", 30)
+        c.node("a", FG_NODE_DIR=node_dir)
+        assert job.wait(180).status == "succeeded", job._error
+        assert [r["id"] for r in rows(p, "SELECT id FROM fg.nodes WHERE alive")] == [before]
+        logs = c.tmp / "store" / "local" / p.name / "logs"
+        assert [d.name for d in logs.iterdir()] == [before]
+        got = rows(p, "SELECT _id, d FROM nums")
+        assert len(got) == 600 and len({r["_id"] for r in got}) == 600
+        assert all(r["d"] == 2 * int(r["_id"][1:]) for r in got)
+    finally:
+        c.close()
+
+
 def test_each_node_writes_one_log_per_commit_interval(tmp_path, monkeypatch, module, counter):
     c = Cluster(tmp_path, FG_COMMIT_INTERVAL_MS="1000")
     try:

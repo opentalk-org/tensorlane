@@ -44,7 +44,9 @@ and writes a table or a column of one. The shape of a Python node comes from its
 
 Every box is a process that speaks FGP, the fieldgraph protocol (section 6). The
 coordinator serves no client data: a client's queries, uploads and downloads go to a node
-runtime the coordinator picks. It does apply the rows that commit-log entries and edits
+runtime the coordinator picks. A query that reads only `fg.jobs`, `fg.ops`, `fg.recipes`,
+`fg.tables` and `fg.workers` is answered by the coordinator from its catalog, with no node
+runtime connected too. It does apply the rows that commit-log entries and edits
 carry ([partitions.md](features/partitions.md)). A client that cannot reach that node
 connects through the coordinator's relay, which passes the encrypted bytes on unread.
 

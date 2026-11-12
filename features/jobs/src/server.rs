@@ -1239,6 +1239,11 @@ impl Server {
             let role = role.clone();
             let access = access.clone();
             tokio::spawn(async move {
+                if role == "client" && method == "sql" {
+                    let r = me.catalog_sql(&project, &frame.message_args()).await;
+                    let _ = peer2.reply_frame(seq, r).await;
+                    return;
+                }
                 let r = match role.as_str() {
                     "client" => me.client_call(&project, &access, &method, &frame).await,
                     "node" => {
@@ -1344,17 +1349,25 @@ impl Server {
             _ => (j.labels, j.policy),
         };
         // A node runtime rejoining after a coordinator restart keeps its id, and the jobs it
-        // still runs stay its own under their generation (lease clocks paused meanwhile).
+        // still runs stay its own under their generation (lease clocks paused meanwhile). A
+        // restarted node runtime keeps its id too, with no jobs: the leases it held went back
+        // to the queue when it left.
         let previous = args["node"]
             .as_str()
+            .filter(|id| {
+                id.strip_prefix(&format!("node-{}-", j.host))
+                    .is_some_and(|n| n.parse::<u64>().is_ok())
+            })
             .filter(|id| !self.nodes.lock().unwrap().contains_key(*id))
             .map(str::to_string);
         let id = previous.clone().unwrap_or_else(|| {
-            format!(
-                "node-{}-{}",
-                j.host,
-                self.next_node.fetch_add(1, Ordering::Relaxed)
-            )
+            loop {
+                let n = self.next_node.fetch_add(1, Ordering::Relaxed);
+                let id = format!("node-{}-{n}", j.host);
+                if !self.nodes.lock().unwrap().contains_key(&id) {
+                    break id;
+                }
+            }
         });
         if previous.is_some() {
             let running: Vec<(String, u64)> =
@@ -3202,6 +3215,37 @@ impl Server {
         }
     }
 
+    /// A client's query that reads only catalog-backed system tables (`fg_sql::table_data`
+    /// is empty): answered from the catalog here, so it needs no node runtime. Its rows are
+    /// the catalog's records, in one batch. Every other query runs on a node (`data_node`).
+    async fn catalog_sql(
+        &self,
+        project: &str,
+        args: &Value,
+    ) -> Result<(Value, Option<RecordBatch>)> {
+        let params = fg_sql::Params::from_json(args["params"].as_str())?;
+        let query = fg_sql::bind(arg_str(args, "query")?, &params)?;
+        let data = fg_sql::table_data(&query)?;
+        if !data.is_empty() {
+            return Err(Error::Planning(format!(
+                "the coordinator answers queries of fg.jobs, fg.ops, fg.recipes, fg.tables and fg.workers only; {} run on a node runtime (`data_node`)",
+                data.join(", ")
+            )));
+        }
+        let host = self.project(project).await?;
+        let stream = host
+            .sql
+            .query(&query, &fg_sql::Params::None, &fg_sql::Snapshot::default())
+            .await?;
+        let schema = stream.schema();
+        let batches: Vec<RecordBatch> = futures::TryStreamExt::try_collect(stream)
+            .await
+            .map_err(Error::sql)?;
+        let batch =
+            datafusion::arrow::compute::concat_batches(&schema, &batches).map_err(Error::sql)?;
+        Ok((Value::Null, Some(batch)))
+    }
+
     /// A node runtime for a client's data requests (`p.sql`, uploads, `p.get` of files and
     /// values), so table and blob bytes never pass through the coordinator: the project's
     /// ready nodes in turn, with a one-time ticket the node checks with `check_ticket`.
@@ -3256,7 +3300,7 @@ impl Server {
             }
             if std::time::Instant::now() >= deadline {
                 return Err(Error::Planning(format!(
-                    "no node runtime serving project {project:?} is connected (start `fg node`): queries and uploads run on one"
+                    "no node runtime serving project {project:?} is connected (start `fg node`): queries of tables, views, fg.calls, fg.errors, fg.logs, fg.edges, fg.nodes and fg.projects, and uploads and downloads, run on one"
                 )));
             }
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;

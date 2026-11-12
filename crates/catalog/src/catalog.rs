@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fg_core::{Error, Result};
@@ -26,11 +26,17 @@ pub struct Catalog {
     pool: AnyPool,
     project: String,
     sqlite: bool,
+    /// The graphs of jobs read so far, by job: a job's graph never changes once submitted,
+    /// so each one is fetched from the database once per process.
+    graphs: Arc<Mutex<HashMap<String, Arc<str>>>>,
 }
 
 fn err(e: sqlx::Error) -> Error {
     Error::catalog(e)
 }
+
+/// Job ids per query that fetches graphs.
+const GRAPHS_PER_QUERY: usize = 100;
 
 /// Connections to a database server per process: every project's catalog in this process
 /// shares one bounded pool per URL (projects are rows, not connections).
@@ -88,6 +94,7 @@ impl Catalog {
             pool,
             project: project.to_string(),
             sqlite: url.starts_with("sqlite:"),
+            graphs: Arc::default(),
         };
         sqlx::query("INSERT INTO projects (name, store, created) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING")
             .bind(project)
@@ -1150,15 +1157,27 @@ impl Catalog {
 
     /// The definitions a job was submitted with (JSON `GraphSpec`), for `fg diagram`.
     /// The definitions job `id` was submitted with (JSON `GraphSpec`), if recorded.
-    pub async fn job_graph(&self, id: &str) -> Result<Option<String>> {
-        sqlx::query("SELECT graph FROM job_graphs WHERE project = $1 AND job = $2")
-            .bind(&self.project)
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(err)?
-            .map(|r| r.try_get(0).map_err(err))
-            .transpose()
+    pub async fn job_graph(&self, id: &str) -> Result<Option<Arc<str>>> {
+        if let Some(g) = self.graphs.lock().unwrap().get(id) {
+            return Ok(Some(g.clone()));
+        }
+        let graph: Option<String> =
+            sqlx::query("SELECT graph FROM job_graphs WHERE project = $1 AND job = $2")
+                .bind(&self.project)
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(err)?
+                .map(|r| r.try_get(0).map_err(err))
+                .transpose()?;
+        Ok(graph.map(|g| {
+            let g: Arc<str> = g.into();
+            self.graphs
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), g.clone());
+            g
+        }))
     }
 
     pub async fn set_job_graph(&self, id: &str, graph: &str) -> Result<()> {
@@ -1169,6 +1188,10 @@ impl Catalog {
             .execute(&self.pool)
             .await
             .map_err(err)?;
+        self.graphs
+            .lock()
+            .unwrap()
+            .insert(id.to_string(), graph.into());
         Ok(())
     }
 
@@ -1185,22 +1208,64 @@ impl Catalog {
         Ok(())
     }
 
-    /// `(job, graph, progress)` of every job, in submit order.
-    pub async fn job_graphs(&self) -> Result<Vec<(String, String, Option<String>)>> {
-        let rows = sqlx::query("SELECT g.job, g.graph, g.progress FROM job_graphs g JOIN jobs j ON j.project = g.project AND j.id = g.job WHERE g.project = $1 ORDER BY j.submitted, g.job")
+    /// `(job, graph)` of every job, in submit order. Only the graphs this process has not
+    /// read yet come from the database; the rest from memory.
+    pub async fn job_graphs(&self) -> Result<Vec<(String, Arc<str>)>> {
+        let ids: Vec<String> = sqlx::query("SELECT g.job FROM job_graphs g JOIN jobs j ON j.project = g.project AND j.id = g.job WHERE g.project = $1 ORDER BY j.submitted, g.job")
             .bind(&self.project)
             .fetch_all(&self.pool)
             .await
-            .map_err(err)?;
-        rows.iter()
-            .map(|r| {
-                Ok((
-                    r.try_get(0).map_err(err)?,
-                    r.try_get(1).map_err(err)?,
-                    r.try_get(2).map_err(err)?,
-                ))
-            })
-            .collect()
+            .map_err(err)?
+            .iter()
+            .map(|r| r.try_get(0).map_err(err))
+            .collect::<Result<_>>()?;
+        let missing: Vec<String> = {
+            let known = self.graphs.lock().unwrap();
+            ids.iter()
+                .filter(|j| !known.contains_key(*j))
+                .cloned()
+                .collect()
+        };
+        for chunk in missing.chunks(GRAPHS_PER_QUERY) {
+            let marks: Vec<String> = (0..chunk.len()).map(|i| format!("${}", i + 2)).collect();
+            // Only the placeholders are formatted in; the ids are bound.
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(format!(
+                "SELECT job, graph FROM job_graphs WHERE project = $1 AND job IN ({})",
+                marks.join(", ")
+            )))
+            .bind(&self.project);
+            for j in chunk {
+                q = q.bind(j.as_str());
+            }
+            let rows = q.fetch_all(&self.pool).await.map_err(err)?;
+            let mut known = self.graphs.lock().unwrap();
+            for r in rows {
+                let job: String = r.try_get(0).map_err(err)?;
+                let graph: String = r.try_get(1).map_err(err)?;
+                known.insert(job, graph.into());
+            }
+        }
+        let mut known = self.graphs.lock().unwrap();
+        let current: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+        known.retain(|j, _| current.contains(j.as_str()));
+        Ok(ids
+            .into_iter()
+            .filter_map(|j| known.get(&j).cloned().map(|g| (j, g)))
+            .collect())
+    }
+
+    /// The per-op counters (JSON) each job recorded last (`set_job_progress`), by job.
+    pub async fn job_progresses(&self) -> Result<HashMap<String, String>> {
+        sqlx::query(
+            "SELECT job, progress FROM job_graphs WHERE project = $1 AND progress IS NOT NULL",
+        )
+        .bind(&self.project)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(err)?
+        .iter()
+        .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+        .collect()
     }
 
     pub async fn set_job_inputs(&self, id: &str, inputs: &str) -> Result<()> {
@@ -1938,5 +2003,61 @@ mod tests {
             other.job("job-1").await.unwrap().is_none(),
             "projects are isolated"
         );
+    }
+
+    /// Graphs come in submit order whichever process recorded them, past one query's worth
+    /// of ids, and a forgotten job's graph leaves the listing.
+    #[tokio::test]
+    async fn job_graphs_in_submit_order_across_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("c.db").display());
+        let (writer, reader) = (
+            Catalog::open(&url, "p", "/s").await.unwrap(),
+            Catalog::open(&url, "p", "/s").await.unwrap(),
+        );
+        let n = GRAPHS_PER_QUERY + 5;
+        for i in 0..n {
+            let id = format!("job-{i:03}");
+            writer
+                .insert_job(&JobRow {
+                    id: id.clone(),
+                    name: None,
+                    status: "succeeded".into(),
+                    submitted: i as i64,
+                    started: None,
+                    finished: None,
+                    git_commit: None,
+                    git_dirty_hash: None,
+                    bundle: None,
+                    client_host: None,
+                    targets: "[]".into(),
+                    pinned: false,
+                    inputs: "[]".into(),
+                    error: None,
+                })
+                .await
+                .unwrap();
+            writer
+                .set_job_graph(&id, &format!("{{\"n\":{i}}}"))
+                .await
+                .unwrap();
+        }
+        writer.set_job_progress("job-001", "{}").await.unwrap();
+        let first = reader.job_graphs().await.unwrap();
+        assert_eq!(first.len(), n);
+        for (i, (job, graph)) in first.iter().enumerate() {
+            assert_eq!(job, &format!("job-{i:03}"));
+            assert_eq!(&**graph, format!("{{\"n\":{i}}}"));
+        }
+        writer.forget_jobs(&["job-002".into()]).await.unwrap();
+        let again = reader.job_graphs().await.unwrap();
+        assert_eq!(again.len(), n - 1);
+        assert!(again.iter().all(|(j, _)| j != "job-002"));
+        assert_eq!(
+            reader.job_graph("job-003").await.unwrap().as_deref(),
+            Some("{\"n\":3}")
+        );
+        let progress = reader.job_progresses().await.unwrap();
+        assert_eq!(progress.keys().collect::<Vec<_>>(), ["job-001"]);
     }
 }

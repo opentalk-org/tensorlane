@@ -131,6 +131,7 @@ def find_lock() -> str | None:
     return None
 
 
+@functools.cache
 def package_version(top_module: str, lock: str | None) -> tuple[str, str]:
     dists = _distributions().get(top_module, [top_module])
     name = dists[0]
@@ -163,6 +164,20 @@ class _Normalize(ast.NodeTransformer):
 
 
 def _source_tree(obj: Any) -> ast.AST | None:
+    """The normalized syntax of `obj`, parsed once per object: every op of a script walks
+    the same helpers, and on Python 3.12 the source of a class parses its whole module."""
+    try:
+        return _parsed(obj)
+    except TypeError:  # unhashable
+        return _parse_source(obj)
+
+
+@functools.lru_cache(maxsize=8192)
+def _parsed(obj: Any) -> ast.AST | None:
+    return _parse_source(obj)
+
+
+def _parse_source(obj: Any) -> ast.AST | None:
     try:
         src = textwrap.dedent(inspect.getsource(obj))
     except (OSError, TypeError):
@@ -421,13 +436,30 @@ def _assigned(owner: Any, name: str) -> str | None:
     if not isinstance(owner, types.ModuleType | type):
         return None
     try:
-        src = inspect.getsource(owner)
+        src = _owner_source(owner, _file_stamp(owner))
     except (OSError, TypeError):
         return None
-    literals, rebound = _assignments(textwrap.dedent(src), isinstance(owner, type))
+    literals, rebound = _assignments(src, isinstance(owner, type))
     if name in literals:
         return literals[name]
     return "" if name in rebound else None
+
+
+def _file_stamp(owner: types.ModuleType | type) -> tuple[int, int] | None:
+    """Size and mtime of a module's file: `importlib.reload` keeps the module object."""
+    f = getattr(owner, "__file__", None) if isinstance(owner, types.ModuleType) else None
+    try:
+        st = os.stat(f) if f else None
+    except OSError:
+        return None
+    return (st.st_size, st.st_mtime_ns) if st else None
+
+
+@functools.lru_cache(maxsize=4096)
+def _owner_source(owner: types.ModuleType | type, stamp: tuple[int, int] | None) -> str:
+    """A module's or class's dedented source, read once per `stamp` (each global name a
+    walk follows asks for it)."""
+    return textwrap.dedent(inspect.getsource(owner))
 
 
 @functools.lru_cache(maxsize=256)

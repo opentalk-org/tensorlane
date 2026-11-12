@@ -612,6 +612,54 @@ def test_a_failed_cell_drops_its_row_only_for_its_readers(p):
     assert rows(p, "SELECT count(*) AS n FROM of_f") == [{"n": 0}]
 
 
+def fails_from_1000(x: int) -> dict:
+    if 1000 <= x < 2500:
+        raise ValueError(f"bad clip {x}")
+    return {"score": x % 7, "loud": x % 2 == 0}
+
+
+def test_a_set_based_view_runs_after_many_failed_rows(p):
+    # Many failed rows over many chunks, a column reading the failing one by field, and
+    # set-based views over the table: they run once it is complete, and the job ends.
+    t = p.table("t", [{"id": f"r{i:04d}", "x": i, "g": i % 3} for i in range(3000)])
+    t["m"] = fg.op(fails_from_1000, retries=2)(t.x)
+    t["s"] = fg.op(plus_one)(t.m.score)
+    by_g = p.view("by_g", "SELECT g AS _id, count(*) AS n, count(m) AS ok FROM t GROUP BY g")
+    loud = p.view("loud", "SELECT _id, s FROM t WHERE m['loud'] ORDER BY _id")
+    j = p.run(t, by_g, loud).wait(300)
+    assert j.status == "partial", j._error
+    assert rows(p, "SELECT count(*) AS n FROM fg.errors WHERE job = ?", [j.id]) == [{"n": 1500}]
+    assert rows(p, "SELECT sum(n) AS n, sum(ok) AS ok FROM by_g") == [{"n": 3000, "ok": 1500}]
+    assert rows(p, "SELECT count(*) AS n, count(s) AS s FROM loud") == [{"n": 750, "s": 750}]
+    assert {k: progress(j)["fails_from_1000"][k] for k in ("done", "failed")} == {
+        "done": 1500,
+        "failed": 1500,
+    }
+
+
+def slow_failure(x: int, started: str) -> int:
+    with open(started, "a") as f:
+        f.write(f"{x}\n")
+    time.sleep(4)
+    raise ValueError(f"slow failure {x}")
+
+
+def test_cancel_takes_effect_while_failed_rows_wait_for_their_retries(p, tmp_path):
+    # Each attempt takes 4 s, so a failed row waits at least 2 s before the next one: a
+    # cancel must not wait for the attempts and backoffs left.
+    started = tmp_path / "started"
+    t = p.table("t", [{"id": f"r{i}", "x": i} for i in range(8)])
+    t["y"] = fg.op(slow_failure, retries=5)(t.x, started=str(started))
+    t["z"] = fg.op(double)(t.x)
+    j = p.run(t.y, t.z)
+    wait_for(lambda: started.exists() and started.read_text().count("\n") >= 2, 60, "attempts to start")
+    asked = time.monotonic()
+    j.cancel()
+    assert j.wait(30).status == "cancelled"
+    took = time.monotonic() - asked
+    assert took < 3, f"cancel took {took:.1f} s"
+
+
 def test_timeout_counts_as_a_failure(p):
     def slow(x: int) -> int:
         time.sleep(2)

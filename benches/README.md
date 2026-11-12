@@ -47,6 +47,7 @@ uv run --project python python benches/storage.py 200000          # bytes a stor
 uv run --project python python benches/writers.py 200000 4 writers  # a table of 4 writers vs one table (single, view)
 uv run --project python python benches/purge.py 2000000             # bytes a purge of one row near the start rewrites
 uv run --project python python benches/bundle.py 50             # code bundle per job, test mode
+uv run --project python python benches/op_keys.py 25 100 5      # op keys before a submit, test mode
 uv run --project python python benches/by_rerun.py 3000 1000      # by= rerun after one new key, test mode
 uv run --project python python benches/append.py 400000 cluster   # client appends of 40 MB
 python/.venv/bin/python benches/zone_maps.py gen STORE 2000000 20 [key]  # zone maps and index=
@@ -992,6 +993,13 @@ Every job records its packed project source (`fg.jobs.bundle`, design §6).
 | packed only when a file's path, size or mtime changes (`Bundles`) | 17.6–17.7 ms | 33–47 ms |
 
 The remaining 3 ms are the walk and `stat` of the project's files.
+
+## Op keys before a submit
+
+`benches/op_keys.py OPS HELPERS RUNS` defines OPS ops that all reach one module of HELPERS
+helper functions and classes, then builds the run request (no submit). It compares the
+key walk with its source caches cleared before every op against the default, which parses
+each function, class and module once per process (`cache/keys.py`). Not measured yet.
 
 ## `by=` rerun after one new key
 

@@ -148,12 +148,14 @@ async fn edges(catalog: &Catalog, running: &Running) -> Result<RecordBatch> {
     let mut rows_in = vec![];
     let mut queued = vec![];
     let (mut starved, mut saturated, mut blocked) = (vec![], vec![], vec![]);
-    for (id, graph, stored) in catalog.job_graphs().await? {
+    let mut stored = catalog.job_progresses().await?;
+    for (id, graph) in catalog.job_graphs().await? {
         let spec: GraphSpec =
             serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
         let progress: BTreeMap<String, Progress> = match running.get(&id) {
             Some(p) => p.clone(),
             None => stored
+                .remove(&id)
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default(),
         };

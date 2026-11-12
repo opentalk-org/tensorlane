@@ -472,12 +472,19 @@ fn public_host(listen: &str) -> Result<String> {
 /// The certificate a node got when it last joined, kept in its run directory: it presents
 /// it to the coordinator again, which checks it was issued to the node's token.
 fn saved_identity(run_dir: &Path) -> Option<Identity> {
-    let v: Value =
-        serde_json::from_slice(&std::fs::read(run_dir.join("identity.json")).ok()?).ok()?;
-    identity_from(&v).ok()
+    identity_from(&saved_join(run_dir)?).ok()
 }
 
-fn save_identity(run_dir: &Path, id: &Identity) -> Result<()> {
+/// The id the node last joined under: a restarted node joins under it again.
+fn saved_node(run_dir: &Path) -> Option<String> {
+    saved_join(run_dir)?["node"].as_str().map(str::to_string)
+}
+
+fn saved_join(run_dir: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(run_dir.join("identity.json")).ok()?).ok()
+}
+
+fn save_identity(run_dir: &Path, node: &str, id: &Identity) -> Result<()> {
     let path = run_dir.join("identity.json");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -485,7 +492,7 @@ fn save_identity(run_dir: &Path, id: &Identity) -> Result<()> {
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     std::io::Write::write_all(
         &mut opts.open(&path)?,
-        json!({"cert": id.cert_pem, "key": id.key_pem})
+        json!({"node": node, "cert": id.cert_pem, "key": id.key_pem})
             .to_string()
             .as_bytes(),
     )?;
@@ -593,7 +600,9 @@ impl NodeHost {
         lower_oom_score();
         let (overlay, python) = overlay_paths(&opts.python)?;
         std::fs::create_dir_all(&opts.run_dir)?;
-        let (coord, mut incoming, joined) = join_coordinator(&opts, None, vec![]).await?;
+        let saved = saved_node(&opts.run_dir);
+        let (coord, mut incoming, joined) =
+            join_coordinator(&opts, saved.as_deref(), vec![]).await?;
         let id = joined["node"].as_str().unwrap_or_default().to_string();
         let org = joined["org"].as_str().map(str::to_string);
         if org.is_none() && opts.mode == Mode::Process && opts.policy.is_none() {
@@ -602,7 +611,7 @@ impl NodeHost {
             ));
         }
         let identity = identity_from(&joined)?;
-        save_identity(&opts.run_dir, &identity)?;
+        save_identity(&opts.run_dir, &id, &identity)?;
         let labels: Vec<String> =
             serde_json::from_value(joined["labels"].clone()).unwrap_or_default();
         let socket = opts.run_dir.join("node.sock");
@@ -1394,6 +1403,10 @@ impl NodeHost {
                     .filter(|p| p.project == project && !p.hand_started)
                     .filter(|p| {
                         plain.as_ref().is_none_or(|classes| {
+                            // One still running a call (a late lease) waits for the idle stop.
+                            if !p.running.lock().unwrap().is_empty() {
+                                return false;
+                            }
                             let ops = &p.spec.lock().unwrap().ops;
                             // A worker naming no ops serves every op of the job.
                             !(ops.is_empty() && !classes.is_empty()

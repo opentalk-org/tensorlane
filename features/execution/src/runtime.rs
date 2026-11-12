@@ -896,7 +896,21 @@ impl NodeRuntime {
         drop(producer_out);
 
         let mut first_err: Option<Failure> = None;
-        while let Some(r) = set.join_next().await {
+        // A cancel ends every stage, whatever each one waits for (a worker, a backoff, a
+        // table it reads).
+        let mut cancel = std::pin::pin!(ctx.cancelled());
+        loop {
+            let r = tokio::select! {
+                r = set.join_next() => match r {
+                    Some(r) => r,
+                    None => break,
+                },
+                _ = &mut cancel, if first_err.is_none() => {
+                    first_err = Some(Error::Cancelled.into());
+                    set.abort_all();
+                    continue;
+                }
+            };
             let r = r
                 .map_err(|e| Error::Worker(format!("stage panicked: {e}")).into())
                 .and_then(|r| r);

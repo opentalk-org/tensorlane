@@ -207,6 +207,15 @@ async fn connect(
     }
 }
 
+/// Whether a query reads only catalog-backed system tables, which the coordinator answers
+/// (with no node runtime connected too); other queries go to the data node.
+fn catalog_only(query: &str, params: Option<&str>) -> bool {
+    fg_sql::Params::from_json(params)
+        .and_then(|p| fg_sql::bind(query, &p))
+        .and_then(|q| fg_sql::table_data(&q))
+        .is_ok_and(|d| d.is_empty())
+}
+
 fn de<T: serde::de::DeserializeOwned>(v: Value) -> PyResult<T> {
     serde_json::from_value(v).map_err(|e| to_py(Error::protocol(e)))
 }
@@ -410,6 +419,15 @@ impl Client {
         params: Option<String>,
         recipes: Option<String>,
     ) -> PyResult<Py<PyAny>> {
+        if catalog_only(&query, params.as_deref()) {
+            let (_, body) =
+                self.call_body(py, "sql", json!({"query": query, "params": params}), None)?;
+            let batch =
+                body.ok_or_else(|| to_py(Error::Protocol("query result without rows".into())))?;
+            let schema = batch.schema();
+            let reader = arrow::array::RecordBatchIterator::new([Ok(batch)], schema);
+            return to_reader(py, Box::new(reader));
+        }
         let peer = self.data(py)?;
         let (replies, schema) = py
             .detach(|| {

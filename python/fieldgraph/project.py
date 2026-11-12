@@ -191,6 +191,7 @@ class Project:
         self._declared: set[str] = set()
         # Call sites of each job, unpickled from its code (`job_code`); a job's code never changes.
         self._job_sites: dict[str, dict[str, Any]] = {}
+        self._job_graphs: dict[str, dict[str, Any]] = {}
         self._workers: dict[str, dict[str, Any]] = {}
         self._bundles = _bundle.Bundles()
         # Store roots named by `store=`, as the runtime keeps them (None: the project's own).
@@ -580,14 +581,14 @@ class Project:
             return
         names = list(dict.fromkeys(t.name for t in tables))
         found = self.sql(
-            f'SELECT table_name, "column" FROM fg.recipes WHERE table_name IN ({", ".join("?" * len(names))})'
-            ' AND current ORDER BY "column"',
+            'SELECT table_name, "column", job FROM fg.recipes'
+            f' WHERE table_name IN ({", ".join("?" * len(names))}) AND current ORDER BY "column"',
             names,
         ).to_pylist()
         for table in tables:
             for r in found:
-                if r["table_name"] == table.name and r["column"] not in table._columns:
-                    self._stored_column(table, r["column"])
+                if r["table_name"] == table.name and r["column"] not in table._columns and r["job"]:
+                    self._recipe_column(table, r["column"], r["job"])
 
     def _stored_column(self, table: Table, column: str) -> Column | None:
         """`table[column]` as its current recipe defines it, rebuilt from the job that defined
@@ -599,8 +600,13 @@ class Project:
         ).to_pylist()
         if not found or found[0]["job"] is None:
             return None
-        job = found[0]["job"]
-        graph = json.loads(self._runtime.job_graph(job))
+        return self._recipe_column(table, column, found[0]["job"])
+
+    def _recipe_column(self, table: Table, column: str, job: str) -> Column:
+        """`table[column]` as job `job` computed it."""
+        graph = self._job_graphs.get(job)
+        if graph is None:
+            graph = self._job_graphs[job] = json.loads(self._runtime.job_graph(job))
         [spec] = [t for t in graph["tables"] if t["name"] == table.name]
         [node_id] = [c["node"] for c in spec["columns"] if c["name"] == column]
         [node] = [n for n in graph["nodes"] if n["id"] == node_id]

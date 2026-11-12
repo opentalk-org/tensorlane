@@ -652,14 +652,20 @@ impl Tables {
     }
 
     /// Tag `version` with a job or call id (the reading contract: `lance.dataset(path,
-    /// version="<job id>")`). Re-tagging the same id moves it.
+    /// version="<job id>")`). Re-tagging the same id moves it, also when another tagger
+    /// creates it between this one's update and create.
     pub async fn tag(&self, table: &str, tag: &str, version: u64) -> Result<()> {
         let Some(ds) = self.handle(table).await? else {
             return Ok(());
         };
         let tags = ds.tags();
         match tags.update(tag, version).await {
-            Err(lance::Error::RefNotFound { .. }) => tags.create(tag, version).await.map_err(lerr),
+            Err(lance::Error::RefNotFound { .. }) => match tags.create(tag, version).await {
+                Err(lance::Error::RefConflict { .. }) => {
+                    tags.update(tag, version).await.map_err(lerr)
+                }
+                r => r.map_err(lerr),
+            },
             r => r.map_err(lerr),
         }
     }
@@ -3218,6 +3224,35 @@ mod tests {
             err.to_string().contains("column seg has type Utf8"),
             "{err}"
         );
+    }
+
+    /// A job's outputs are tagged by every finish that records them: taggers racing on one
+    /// new tag all succeed, and a later tag moves it.
+    #[tokio::test]
+    async fn tagging_twice_or_at_once_succeeds() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let v1 = t
+            .upsert_rows("t", vec![rows(&["a"], &[1], 0)])
+            .await
+            .unwrap()
+            .unwrap();
+        let racing: Vec<_> = (0..8).map(|_| t.tag("t", "job-twice", v1)).collect();
+        for r in futures::future::join_all(racing).await {
+            r.unwrap();
+        }
+        t.tag("t", "job-twice", v1).await.unwrap();
+        assert_eq!(t.tag_version("t", "job-twice").await.unwrap(), Some(v1));
+        let v2 = t
+            .upsert_rows("t", vec![rows(&["b"], &[2], 1)])
+            .await
+            .unwrap()
+            .unwrap();
+        t.tag("t", "job-twice", v2).await.unwrap();
+        assert_eq!(t.tag_version("t", "job-twice").await.unwrap(), Some(v2));
     }
 
     #[tokio::test]

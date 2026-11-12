@@ -143,16 +143,15 @@ async fn described(
     rows: usize,
     counts: &Counts,
 ) -> Result<Described> {
-    let graphs = catalog.job_graphs().await?;
     let parse =
         |g: &str| serde_json::from_str::<GraphSpec>(g).map_err(|e| Error::Protocol(e.to_string()));
     let mut d = match job {
         Some(id) => {
-            let Some((_, graph, _)) = graphs.iter().find(|(j, _, _)| j == id) else {
+            let Some(graph) = catalog.job_graph(id).await? else {
                 return Err(Error::Definition(format!("no job {id} in this project")));
             };
             fg_graph::describe(
-                &parse(graph)?,
+                &parse(&graph)?,
                 &set_based,
                 &fg_sql::identifiers,
                 counts,
@@ -160,6 +159,7 @@ async fn described(
             )?
         }
         None => {
+            let graphs = catalog.job_graphs().await?;
             if graphs.is_empty() {
                 return Err(Error::Definition(
                     "no definitions yet: they reach the catalog when p.run submits them".into(),
@@ -173,7 +173,7 @@ async fn described(
                 .map(|r| format!("{}.{}", r.table_name, r.column))
                 .collect();
             let mut all = vec![];
-            for (_, graph, _) in &graphs {
+            for (_, graph) in &graphs {
                 let spec = parse(graph)?;
                 all.push(fg_graph::describe(
                     &spec,
@@ -230,7 +230,7 @@ async fn history(catalog: &Catalog, sql: &SqlEngine, rows: usize) -> Result<Desc
     let mut all = vec![];
     // Output box key → the op of the latest job writing it.
     let mut writer: BTreeMap<String, String> = BTreeMap::new();
-    for (job_id, graph, _) in &graphs {
+    for (job_id, graph) in &graphs {
         let spec =
             serde_json::from_str::<GraphSpec>(graph).map_err(|e| Error::Protocol(e.to_string()))?;
         let mut d = fg_graph::describe(

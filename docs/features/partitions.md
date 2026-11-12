@@ -63,7 +63,11 @@ side).
   `FG_COMMIT_INTERVAL_MS`. The old holder's commits are refused from then on; its
   `chunk_done` does not count. Each hand-off of a range doubles the time before it can
   move again, so a stalled range does not move between idle nodes forever.
-- **Lost node.** Its running leases go back to the front of the queue.
+- **Lost node.** Its running leases go back to the front of the queue. Entries of its
+  leases built later are refused ("Fencing" below); the node that takes the range computes
+  their rows again. A restarted node joins under its old id
+  (`docs/features/workers.md`, "Failures"), so its logs stay in one directory and the
+  locality of its ranges holds.
 - **Lease clock.** Lease ages advance only while the coordinator runs (a 100 ms tick that
   adds at most two ticks per step), so a stopped coordinator hands no lease off when it
   resumes.
@@ -241,7 +245,10 @@ partition lease still running. An entry holding several leases' cells is applied
 every generation it lists passes; refused, it goes again in the node's next log as one
 entry per lease, never merged again, so a lease handed off does not take a fresh lease's
 cells with it. Refused entries are
-never applied, so no row computed after a lease moved appears in any version.
+never applied, so no row computed after a lease moved appears in any version. Their rows
+are not lost: the lease or job run under the newer generation reads the table as Lance
+holds it, so the refused cells miss the cache and are computed again. The coordinator's
+warning `refused log entries under stale leases` counts entries, not rows.
 
 ## Rebuilding the catalog
 

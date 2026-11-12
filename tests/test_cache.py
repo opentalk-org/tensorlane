@@ -124,6 +124,49 @@ def test_unreached_code_keeps_the_key(module):
     assert a._op_key == b._op_key
 
 
+def test_ops_sharing_helpers_read_their_source_once(module, monkeypatch):
+    import inspect
+
+    m = module("""
+LIMIT = 3
+
+
+class Helper:
+    SCALE = 2
+
+    def apply(self, x):
+        return x * Helper.SCALE + LIMIT
+
+
+def helper(x):
+    return Helper().apply(x)
+
+
+def make(i):
+    def step(x: int) -> int:
+        return helper(x) + i
+
+    return step
+""")
+    reads = []
+    getsource = inspect.getsource
+
+    def counted(obj):
+        reads.append(obj)
+        return getsource(obj)
+
+    monkeypatch.setattr(inspect, "getsource", counted)
+    first = fg.op(m.make(0), name="step0")
+    shared = [r for r in reads if r in (m, m.Helper, m.helper)]
+    assert shared, "the first op reads the helpers' source"
+    reads.clear()
+    keys = {fg.op(m.make(i), name=f"step{i}")._op_key for i in range(1, 25)}
+    assert [r for r in reads if r in (m, m.Helper, m.helper)] == [], "parsed once per process"
+    assert len(keys) == 24 and first._op_key not in keys
+    edited = module(inspect.getsource(m).replace("LIMIT = 3", "LIMIT = 40"))
+    assert fg.op(edited.make(0), name="step0")._op_key != first._op_key, "a reloaded module's literal"
+
+
 def test_callable_constants_are_hashed_by_type_and_state(module):
     from fieldgraph.cache.keys import value_hash
 

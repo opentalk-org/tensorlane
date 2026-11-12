@@ -125,7 +125,7 @@ fn op_of(graph: &GraphSpec, node: &str) -> Option<OpRef> {
 /// The op whose yields fill `table` in the latest job defining it (through `t.of(T)` too).
 pub async fn yielding_op(catalog: &Catalog, table: &str) -> Result<Option<String>> {
     let mut found = None;
-    for (_, graph, _) in catalog.job_graphs().await? {
+    for (_, graph) in catalog.job_graphs().await? {
         let graph: GraphSpec =
             serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
         if graph
@@ -202,7 +202,7 @@ pub async fn definitions(catalog: &Catalog) -> Result<Definitions> {
         .collect();
     let mut tables: BTreeMap<String, Defined> = BTreeMap::new();
     let mut writers = BTreeSet::new();
-    for (job, graph, _) in catalog.job_graphs().await? {
+    for (job, graph) in catalog.job_graphs().await? {
         let graph: GraphSpec =
             serde_json::from_str(&graph).map_err(|e| Error::Protocol(e.to_string()))?;
         for t in graph.tables.iter().filter(|t| t.named) {

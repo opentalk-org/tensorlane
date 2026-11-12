@@ -183,7 +183,8 @@ Processes, each speaking FGP (Fieldgraph Protocol):
 - **Coordinator** (`apps/fg server`; `features/graph`, `jobs`, `system`, `auth`,
   `partitions`): projects, recipes, op keys, versions, jobs, calls, leases. Every commit gets
   the next number in one sequence. It stores nothing per row and serves no client data: a
-  client's queries, uploads and downloads go to a node runtime it picks. It applies the rows
+  client's queries, uploads and downloads go to a node runtime it picks; it answers only
+  queries of its catalog-backed system tables (`fg.jobs`, `fg.ops`, …) itself. It applies the rows
   that commit-log entries and edits carry into Lance. It relays the data connection
   (queries, uploads, blobs, actor calls) of a client that cannot reach a node runtime,
   passing its bytes on, TLS-encrypted end to end with the node, without reading them.

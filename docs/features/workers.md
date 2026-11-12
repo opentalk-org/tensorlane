@@ -46,6 +46,11 @@ reaches a worker, and what the deployment modes do. The semantics are in
   and catalog. Uploads wait in the node's disk cache until the client asks it to `settle`
   them, which it does before the table write or `p.run` that names them. The coordinator
   answers a client's `Fetch` with `PermissionDenied`.
+- A query that reads only the catalog-backed system tables (`fg.jobs`, `fg.ops`,
+  `fg.recipes`, `fg.tables`, `fg.workers`) goes to the coordinator instead (`sql`), which
+  answers it from the catalog in one batch: these work with no node runtime connected.
+  Any other relation (a table, a view, `fg.calls`, `fg.errors`, `fg.logs`, the fleet
+  tables) sends the query to a data node.
 - A client the data node does not answer within 3 s (another network) dials the
   coordinator with a `Hello` of role `relay` and a fresh ticket. The coordinator connects to
   the node that ticket is for and copies bytes both ways (`Incoming::pass_through`); the
@@ -368,6 +373,13 @@ Rust serving the per-row op `double`.
   are refused. The rerun skips cells already committed, and commits are idempotent by
   row key. A streaming call the lost node was running resumes from its last committed
   yield of the `resume=` type.
+- A node runtime keeps its id across restarts: it saves the id in `identity.json` of its
+  node directory (`FG_NODE_DIR`) and joins under it again. The coordinator gives it that id
+  when the id names the node's host and no connected node holds it, else a fresh one. A
+  restarted node holds no jobs: the leases it held went back to the queue when it left,
+  and a log it wrote but never reported stays unbuilt until the project next opens, where
+  its entries are fenced as stale ("Rebuilding the catalog" in
+  `docs/features/partitions.md`).
 - When the coordinator goes away, node runtimes keep running their jobs (calls to it wait)
   and dial it again. `fg server` keeps unfinished jobs and the lease generation in
   `<FG_STATE_DIR>/jobs.json`; a node that rejoins under its id keeps the jobs it reports,

@@ -1389,11 +1389,9 @@ impl ProjectHost {
     pub async fn job_graph(&self, job_id: &str) -> Result<String> {
         self.own_job(job_id).await?;
         self.catalog
-            .job_graphs()
+            .job_graph(job_id)
             .await?
-            .into_iter()
-            .find(|(j, _, _)| j == job_id)
-            .map(|(_, g, _)| g)
+            .map(|g| g.to_string())
             .ok_or_else(|| self.not_ours(&format!("job {job_id}")))
     }
 
@@ -1453,13 +1451,15 @@ impl ProjectHost {
             .filter(|j| matches!(j.status.as_str(), "queued" | "running"))
             .map(|j| j.id)
             .collect();
-        for (job, graph, _) in self.catalog.job_graphs().await? {
-            let uses = running.contains(&job)
-                && serde_json::from_str::<GraphSpec>(&graph).is_ok_and(|g| {
-                    g.tables
-                        .iter()
-                        .any(|t| t.name == name || written.contains(&t.name.as_str()))
-                });
+        for job in &running {
+            let Some(graph) = self.catalog.job_graph(job).await? else {
+                continue;
+            };
+            let uses = serde_json::from_str::<GraphSpec>(&graph).is_ok_and(|g| {
+                g.tables
+                    .iter()
+                    .any(|t| t.name == name || written.contains(&t.name.as_str()))
+            });
             if uses {
                 return Err(Error::Definition(format!(
                     "p.drop({name:?}): job {job} uses it; cancel it or wait for it first"

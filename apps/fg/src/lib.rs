@@ -333,6 +333,17 @@ async fn query(sql: &str) -> Result<Vec<arrow::array::RecordBatch>> {
         return Ok(stream.try_collect().await?);
     };
     let coord = cluster_client(&address, None).await?;
+    // Queries of catalog-backed system tables only are the coordinator's to answer.
+    if fg_sql::table_data(sql).is_ok_and(|d| d.is_empty()) {
+        let f = coord
+            .call_frame(
+                "sql",
+                serde_json::json!({"query": sql, "params": null}),
+                None,
+            )
+            .await?;
+        return Ok(f.body.into_iter().collect());
+    }
     let addr = fg_transport::Address::parse(&address)?;
     let peer = fg_jobs::data_peer(&coord, &addr, &cluster_ca()?, &project_name(None)?).await?;
     let msg = fg_protocol::Message::Request {
