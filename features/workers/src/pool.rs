@@ -4,6 +4,7 @@
 //! A batch whose worker dies is sent again (idempotent commits absorb the duplicate).
 
 use std::collections::HashMap;
+use std::ops::Deref;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,14 +44,21 @@ pub(crate) async fn exec_on(proc: &Proc, job: Option<&JobState>, frame: Frame) -
     };
     let id = &job.plan.job_id;
     proc.begin(id);
+    let _ends = Running(proc, id);
     // After `begin`: a cancel either sees the call or is seen here.
-    let r = if job.cancelled.load(Ordering::SeqCst) {
-        Err(Error::Cancelled)
-    } else {
-        peer.request(frame).await
-    };
-    proc.end(id);
-    r
+    if job.cancelled.load(Ordering::SeqCst) {
+        return Err(Error::Cancelled);
+    }
+    peer.request(frame).await
+}
+
+/// A call of a job on a process, ended when dropped (an aborted stage drops it mid-call).
+struct Running<'a>(&'a Proc, &'a str);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.end(self.1);
+    }
 }
 
 /// Send GPU handles back to the worker process that exported them; it releases them.
@@ -163,6 +171,19 @@ pub(crate) async fn acquire_local(node: &NodeHost, job: &JobState, op: &str) -> 
             return Ok(p);
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
+    }
+}
+
+/// A process taken for a call, given back when dropped: however the call ends, a stage
+/// aborted mid-call included.
+struct Taken<P: Deref<Target = Inner>> {
+    pool: P,
+    exec: Exec,
+}
+
+impl<P: Deref<Target = Inner>> Drop for Taken<P> {
+    fn drop(&mut self) {
+        self.pool.release(&self.exec);
     }
 }
 
@@ -565,12 +586,16 @@ impl Inner {
         let attempts = self.attempts(&req.op);
         let mut last = None;
         for attempt in 1..=attempts {
-            let exec = self.acquire(&req.op, target).await?;
-            let pid = match &exec {
+            let taken = Taken {
+                pool: self,
+                exec: self.acquire(&req.op, target).await?,
+            };
+            let exec = &taken.exec;
+            let pid = match exec {
                 Exec::Local(p) => p.pid.load(Ordering::SeqCst),
                 _ => 0,
             };
-            let worker = match &exec {
+            let worker = match exec {
                 Exec::Local(p) | Exec::Shared(p) => p.id.clone(),
                 Exec::Remote { placement, .. } => {
                     format!("{}@{}", placement.worker, placement.node)
@@ -611,21 +636,21 @@ impl Inner {
             let sent = std::time::Instant::now();
             let of = (req.job_id.clone(), req.op.clone());
             let r = self
-                .run(&exec, msg, Some(body), req.streams.as_ref(), &of)
+                .run(exec, msg, Some(body), req.streams.as_ref(), &of)
                 .await;
             let took = sent.elapsed();
-            let oom = match &exec {
+            let oom = match exec {
                 Exec::Local(p) => match &r {
                     Err(e) => died_of_oom(p, pid, e).await,
                     Ok(_) => None,
                 },
                 _ => None,
             };
-            self.release(&exec);
-            if let (Ok(_), Exec::Remote { placement, .. }) = (&r, &exec) {
+            if let (Ok(_), Exec::Remote { placement, .. }) = (&r, exec) {
                 // Its reply names blobs that peer made: fetch them from it first.
                 self.node.announced(&self.job.project, &placement.host);
             }
+            drop(taken);
             match r {
                 Ok((f, logs)) => return Ok((f, logs, worker, took)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
@@ -908,8 +933,11 @@ impl WorkerPool for JobPool {
         );
         let this = self.0.clone();
         Box::pin(async move {
-            let exec = this.acquire_shared(&op, &Target::Any).await?;
-            let link = link_of(&exec);
+            let exec = Taken {
+                pool: this.clone(),
+                exec: this.acquire_shared(&op, &Target::Any).await?,
+            };
+            let link = link_of(&exec.exec);
             let of = (job_id.clone(), op.clone());
             let msg = Message::Batch {
                 seq: 0,
@@ -928,22 +956,13 @@ impl WorkerPool for JobPool {
                 }),
                 feed: false,
             };
-            let started = this.run(&exec, msg, None, None, &of).await;
-            let (f, _) = match started {
-                Ok(x) => x,
-                Err(e) => {
-                    this.release(&exec);
-                    return Err(e);
-                }
-            };
+            let (f, _) = this.run(&exec.exec, msg, None, None, &of).await?;
             let call = match &f.message {
                 Message::Result { seq, .. } => *seq,
                 Message::Error { kind, message, .. } => {
-                    this.release(&exec);
                     return Err(Error::from_wire(kind, message));
                 }
                 other => {
-                    this.release(&exec);
                     return Err(Error::Protocol(format!(
                         "expected Result, got {}",
                         other.name()
@@ -966,8 +985,11 @@ impl WorkerPool for JobPool {
         let this = self.0.clone();
         Box::pin(async move {
             let target = this.stream_target(&req)?;
-            let exec = this.acquire_shared(&req.op, &target).await?;
-            let link = link_of(&exec);
+            let exec = Taken {
+                pool: this.clone(),
+                exec: this.acquire_shared(&req.op, &target).await?,
+            };
+            let link = link_of(&exec.exec);
             let of = (req.job_id.clone(), req.op.clone());
             let msg = Message::Batch {
                 seq: 0,
@@ -991,28 +1013,26 @@ impl WorkerPool for JobPool {
                 feed: true,
             };
             let started = match stream_body(&req) {
-                Ok(body) => this.run(&exec, msg, Some(body), Some(&req.feed), &of).await,
+                Ok(body) => {
+                    this.run(&exec.exec, msg, Some(body), Some(&req.feed), &of)
+                        .await
+                }
                 Err(e) => Err(e),
             };
             let call = match started.map(|(f, _)| f.message) {
                 Ok(Message::Result { seq, .. }) => seq,
                 Ok(Message::Error { kind, message, .. }) => {
-                    this.release(&exec);
                     return Err(Error::from_wire(&kind, &message));
                 }
                 Ok(other) => {
-                    this.release(&exec);
                     return Err(Error::Protocol(format!(
                         "expected Result, got {}",
                         other.name()
                     )));
                 }
-                Err(e) => {
-                    this.release(&exec);
-                    return Err(e);
-                }
+                Err(e) => return Err(e),
             };
-            let pid = match &exec {
+            let pid = match &exec.exec {
                 Exec::Local(p) | Exec::Shared(p) => p.pid.load(Ordering::SeqCst),
                 Exec::Remote { .. } => 0,
             };
@@ -1152,7 +1172,7 @@ fn forget_feed(pool: &Inner, e: &Exec, call: u64) {
 /// A call that reads streams, running on one process until it ends.
 struct Stream {
     pool: Arc<Inner>,
-    exec: Option<Exec>,
+    exec: Option<Taken<Arc<Inner>>>,
     link: Option<Arc<Peer>>,
     of: JobOp,
     /// The process the call runs on (0: on another machine).
@@ -1164,8 +1184,7 @@ struct Stream {
 impl Stream {
     fn end(&mut self) {
         if let Some(e) = self.exec.take() {
-            forget_feed(&self.pool, &e, self.call);
-            self.pool.release(&e);
+            forget_feed(&self.pool, &e.exec, self.call);
         }
     }
 }
@@ -1173,7 +1192,7 @@ impl Stream {
 impl StreamCall for Stream {
     fn next(&mut self) -> BoxFuture<'_, Result<Option<StreamChunk>>> {
         Box::pin(async move {
-            let Some(exec) = &self.exec else {
+            let Some(Taken { exec, .. }) = &self.exec else {
                 return Ok(None);
             };
             let msg = Message::Read {
@@ -1241,7 +1260,7 @@ impl StreamCall for Stream {
 
     fn abort(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
-            match &self.exec {
+            match self.exec.as_ref().map(|t| &t.exec) {
                 Some(Exec::Local(p) | Exec::Shared(p)) => {
                     crate::node::kill(p.pid.load(std::sync::atomic::Ordering::SeqCst));
                 }
@@ -1281,9 +1300,8 @@ impl StreamCall for Stream {
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = pool.pull(&exec, &link, msg, &of).await;
-                forget_feed(&pool, &exec, call);
-                pool.release(&exec);
+                let _ = pool.pull(&exec.exec, &link, msg, &of).await;
+                forget_feed(&pool, &exec.exec, call);
             });
         })
     }
@@ -1519,7 +1537,7 @@ fn empty_yields() -> RecordBatch {
 struct Source {
     pool: Arc<Inner>,
     /// The process running the call (it holds the generator) until the call ends.
-    exec: Option<Exec>,
+    exec: Option<Taken<Arc<Inner>>>,
     link: Option<Arc<Peer>>,
     of: JobOp,
     call: u64,
@@ -1529,7 +1547,7 @@ struct Source {
 impl SourceCall for Source {
     fn next(&mut self) -> BoxFuture<'_, Result<Option<YieldChunk>>> {
         Box::pin(async move {
-            let Some(exec) = &self.exec else {
+            let Some(Taken { exec, .. }) = &self.exec else {
                 return Ok(None);
             };
             let msg = Message::Read {
@@ -1549,10 +1567,7 @@ impl SourceCall for Source {
                 })),
                 Message::Return { errors, .. } => {
                     self.result = f.body;
-                    let exec = self.exec.take();
-                    if let Some(e) = &exec {
-                        self.pool.release(e);
-                    }
+                    self.exec = None;
                     if errors.is_empty() {
                         Ok(None)
                     } else {
@@ -1587,8 +1602,7 @@ impl SourceCall for Source {
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = self.pool.pull(&exec, &self.link, msg, &self.of).await;
-                self.pool.release(&exec);
+                let _ = self.pool.pull(&exec.exec, &self.link, msg, &self.of).await;
             }
         })
     }
