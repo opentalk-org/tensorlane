@@ -205,7 +205,8 @@ def test_a_partitioned_job_is_leased_again_after_a_coordinator_restart(
 ):
     """A restarted coordinator does not know the partition leases it handed out: nodes do
     not report them when they rejoin, and the job is leased again after the rejoin grace."""
-    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000")
+    # Node a is slow on purpose: its lease after the restart moves on after FG_HANDOFF_MS.
+    c = Cluster(tmp_path, FG_REJOIN_GRACE_MS="2000", FG_HANDOFF_MS="3000")
     try:
         for h in ("a", "b", "c"):
             c.node(h)
