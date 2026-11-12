@@ -339,6 +339,44 @@ impl Catalog {
             .collect()
     }
 
+    /// The Lance version (and its timestamp) at which every row of `table` held current cells
+    /// of the listed columns signed `sig` (see `fg_execution` table stage, design §7).
+    pub async fn current_cells(&self, table: &str, sig: &str) -> Result<Option<(u64, i64)>> {
+        let row = sqlx::query(
+            "SELECT lance_version, stamp FROM current_cells WHERE project = $1 AND tbl = $2 AND sig = $3",
+        )
+        .bind(&self.project)
+        .bind(table)
+        .bind(sig)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(err)?;
+        row.map(|r| {
+            let v: i64 = r.try_get(0).map_err(err)?;
+            Ok((v as u64, r.try_get(1).map_err(err)?))
+        })
+        .transpose()
+    }
+
+    pub async fn set_current_cells(
+        &self,
+        table: &str,
+        sig: &str,
+        lance_version: u64,
+        stamp: i64,
+    ) -> Result<()> {
+        sqlx::query("INSERT INTO current_cells (project, tbl, sig, lance_version, stamp) VALUES ($1, $2, $3, $4, $5) ON CONFLICT (project, tbl, sig) DO UPDATE SET lance_version = excluded.lance_version, stamp = excluded.stamp")
+            .bind(&self.project)
+            .bind(table)
+            .bind(sig)
+            .bind(lance_version as i64)
+            .bind(stamp)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
     /// How many commits of `table`'s Lance version `lance_version` are recorded.
     pub async fn commits_of(&self, table: &str, lance_version: u64) -> Result<u64> {
         let row = sqlx::query(

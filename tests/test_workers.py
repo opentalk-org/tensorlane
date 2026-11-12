@@ -289,6 +289,60 @@ def test_killed_worker_restarts_and_rows_commit_once(cluster, monkeypatch, modul
     assert str(first["pid"]) not in {r["process"] for r in alive}
 
 
+def test_a_killed_worker_whose_child_holds_its_socket_restarts_and_its_batches_run(
+    cluster, monkeypatch, module, counter, tmp_path
+):
+    # The forked child inherits the worker's socket: the connection stays open after the kill.
+    cluster.node("h1")
+    gate, forked = tmp_path / "gate", tmp_path / "forked"
+    m = counted_ops(
+        module,
+        counter.path,
+        extra=f"""
+        import pathlib, time
+        def slow(x: int) -> int:
+            note("slow", x)
+            if not pathlib.Path({str(forked)!r}).exists():
+                child = os.fork()
+                if child == 0:
+                    time.sleep(600)
+                    os._exit(0)
+                scoped = "/fg-" in open("/proc/self/cgroup").read()
+                pathlib.Path({str(forked)!r}).write_text(json.dumps({{"child": child, "scoped": scoped}}))
+            while not pathlib.Path({str(gate)!r}).exists():
+                time.sleep(0.01)
+            return x + 1
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(30)])
+    t["y"] = fg.op(m.slow)(t.x)
+    job = p.run(t.y)
+    first = wait_for(lambda: [e for e in counter() if e["op"] == "slow"], what="first row")[0]
+    info = json.loads(wait_for(lambda: forked.exists() and forked.read_text(), what="the forked child"))
+    try:
+        os.kill(first["pid"], signal.SIGKILL)
+        wait_for(
+            lambda: {e["pid"] for e in counter() if e["op"] == "slow"} - {first["pid"]},
+            60,
+            "a restarted worker",
+        )
+        gate.touch()
+        assert job.wait(180).status == "succeeded", job._error
+        got = rows(p, "SELECT _id, y FROM nums ORDER BY _pos")
+        assert [r["y"] for r in got] == [i + 1 for i in range(30)]
+        assert rows(p, "SELECT * FROM fg.errors WHERE job = ?", [job.id]) == []
+        if info["scoped"]:
+            wait_for(
+                lambda: not pathlib.Path(f"/proc/{info['child']}").exists(), 30, "the child to be killed"
+            )
+    finally:
+        try:
+            os.kill(info["child"], signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
 def test_killed_node_is_replaced_without_duplicates(cluster, monkeypatch, module, counter, tmp_path):
     first = cluster.node("h1")
     gate = tmp_path / "gate"
@@ -404,6 +458,96 @@ def test_cancel_stops_a_worker_blocked_in_user_code(cluster, monkeypatch, module
     job.cancel()
     assert job.wait(60).status == "cancelled"
     wait_for(lambda: not pathlib.Path(f"/proc/{pid}").exists(), 30, "the worker to exit")
+
+
+def test_cancel_stops_a_streaming_call_mid_step(cluster, monkeypatch, module, counter):
+    cluster.node("h1", FG_WORKER_IDLE_MS="600000")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        from typing import Iterable
+
+        def train(rows: Iterable[dict]) -> Iterator[dict]:
+            n = sum(1 for _ in rows)
+            note("train", n)
+            import time
+            while True:
+                time.sleep(1)
+            yield {"n": n}
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(50)])
+    train = fg.op(m.train)
+    out = p.table("trained", train(t))
+    p.worker("trainer", ops=[train], count=2)
+    job = p.run(out)
+    wait_for(lambda: [e for e in counter() if e["op"] == "train"], what="the call to read its stream")
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+    pids = {e["pid"] for e in counter() if e["op"] == "train"}
+    wait_for(lambda: not any(_alive(pid) for pid in pids), 30, "the trainers to exit")
+    wait_for(
+        lambda: not rows(p, "SELECT process FROM fg.workers WHERE name = 'trainer' AND alive"),
+        30,
+        "fg.workers to show the trainers stopped",
+    )
+
+
+def test_cancel_stops_a_jobs_processes_for_good(cluster, monkeypatch, module, counter):
+    cluster.node("h1", FG_WORKER_IDLE_MS="600000")
+    m = counted_ops(
+        module,
+        counter.path,
+        extra="""
+        class Stuck(Scale):
+            def __call__(self, x: int) -> int:
+                note("stuck", x)
+                import time
+                while True:
+                    time.sleep(1)
+        """,
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i, "text": "w"} for i in range(1000)])
+    stuck = fg.op(m.Stuck, init={"factor": 3})
+    t["s"] = stuck(t.x)
+    p.worker("gpu", ops=[stuck], count=2)
+    job = p.run(t.s)
+    wait_for(lambda: [e for e in counter() if e["op"] == "stuck"], what="a batch to run")
+    wait_for(lambda: len([e for e in counter() if e["op"] == "init"]) == 2, what="both processes to load")
+    job.cancel()
+    assert job.wait(60).status == "cancelled"
+    pids = {e["pid"] for e in counter() if e["op"] == "init"}
+    wait_for(lambda: not any(_alive(pid) for pid in pids), 30, "the job's processes to exit")
+    # Another job runs meanwhile: long enough for a restarted process to show up.
+    other = p.table("other", [{"id": "0", "x": 1, "text": "w"}])
+    other["d"] = fg.op(m.double)(other.x)
+    assert p.run(other.d).wait(120).status == "succeeded"
+    assert not rows(p, "SELECT process FROM fg.workers WHERE name = 'gpu' AND alive"), (
+        "nothing restarts for it"
+    )
+    assert len([e for e in counter() if e["op"] == "init"]) == 2, "no process loads the class again"
+
+
+def test_a_worker_sizes_thread_pools_to_its_cpus(cluster, monkeypatch, module):
+    cluster.node("h1")
+    m = module(
+        """
+        import os
+
+        def threads(x: int) -> str:
+            return os.environ.get("OMP_NUM_THREADS", "") + "," + os.environ.get("MKL_NUM_THREADS", "")
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1}])
+    op = fg.op(m.threads)
+    t["n"] = op(t.x)
+    p.worker("pair", ops=[op], cpu=1.5)
+    assert p.run(t.n).wait(120).status == "succeeded"
+    assert rows(p, "SELECT n FROM nums") == [{"n": "2,2"}]
 
 
 def test_unix_socket_when_shared_memory_is_off(cluster, monkeypatch, module, counter):

@@ -1245,6 +1245,7 @@ impl Tables {
             if batch.num_columns() <= 1 {
                 continue;
             }
+            Box::pin(retype_for_recipe(&mut ds, &batch)).await?;
             Box::pin(add_missing_columns(&mut ds, &batch)).await?;
             let full = Schema::from(ds.schema());
             let fields: Vec<Field> = batch
@@ -1312,11 +1313,10 @@ impl Tables {
             .map(|f| full.field_with_name(f.name()).ok())
             .collect();
         // All of the cells' columns are stored with these types, or none of them is (the
-        // commit adds them); anything else (a widened type) is written as cells.
-        let all_stored = stored
-            .iter()
-            .zip(&values)
-            .all(|(s, f)| s.is_some_and(|s| s.data_type() == f.data_type()));
+        // commit adds them); anything else (a widened or retyped column) is written as cells.
+        let all_stored = stored.iter().zip(&values).all(|(s, f)| {
+            s.is_some_and(|s| s.data_type() == f.data_type() && kind_of(s) == kind_of(f))
+        });
         if values.is_empty() || !(all_stored || stored.iter().all(Option::is_none)) {
             return Ok(None);
         }
@@ -1680,7 +1680,20 @@ impl Tables {
         fragments: Option<Vec<lance::table::format::Fragment>>,
         batch_rows: usize,
     ) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
+        self.scan_addressed_columns(ds, fragments, None, batch_rows)
+            .await
+    }
+
+    /// [`Tables::scan_addressed`] of `columns` only (`None`: every column).
+    pub async fn scan_addressed_columns(
+        &self,
+        ds: &Dataset,
+        fragments: Option<Vec<lance::table::format::Fragment>>,
+        columns: Option<&[String]>,
+        batch_rows: usize,
+    ) -> Result<impl futures::Stream<Item = Result<RecordBatch>> + use<>> {
         let read = Read {
+            columns,
             addressed: true,
             ..Read::new(batch_rows)
         };
@@ -2693,6 +2706,88 @@ fn without_nulls(f: &Field, a: &ArrayRef) -> Option<(Field, ArrayRef)> {
     }
 }
 
+/// Cells of a recipe the stored column holds no cell of, of another type than it stores
+/// (an op whose output type changed): the column is dropped, and `add_missing_columns`
+/// adds it back with their type and metadata, its other cells NULL (they are stale, design
+/// §3.3). The type unification rule holds within one recipe only. Should the process stop
+/// in between, the next write adds the column back the same way.
+async fn retype_for_recipe(ds: &mut Dataset, batch: &RecordBatch) -> Result<()> {
+    use arrow::array::FixedSizeBinaryArray;
+    let schema = batch.schema();
+    for f in schema.fields() {
+        let name = f.name();
+        if name.starts_with('_') || f.data_type() == &DataType::Null {
+            continue;
+        }
+        let rc = crate::columns::internal_recipe_column(name);
+        let (Some(stored), Some(recipes)) =
+            (ds.schema().field(name).cloned(), batch.column_by_name(&rc))
+        else {
+            continue;
+        };
+        let stored_arrow = Field::from(&stored);
+        if stored_arrow.data_type() == f.data_type() && kind_of(&stored_arrow) == kind_of(f) {
+            continue;
+        }
+        let Some(recipes) = recipes.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
+            continue;
+        };
+        let incoming: HashSet<&[u8]> = recipes.iter().flatten().collect();
+        if incoming.is_empty() || ds.schema().field(&rc).is_none() {
+            continue;
+        }
+        if holds_recipe(ds, &rc, &incoming).await? {
+            continue;
+        }
+        let old_id = stored.id;
+        let stale: Vec<String> = ds
+            .load_indices()
+            .await
+            .map_err(lerr)?
+            .iter()
+            .filter(|i| i.fields.contains(&old_id))
+            .map(|i| i.name.clone())
+            .collect();
+        for i in stale {
+            ds.drop_index(&i).await.map_err(lerr)?;
+        }
+        // Its key and recipe columns share its data files and describe the same stale cells:
+        // all three go, and come back as a new column's.
+        let key = crate::columns::internal_key_column(name);
+        let gone: Vec<&str> = [name.as_str(), key.as_str(), rc.as_str()]
+            .into_iter()
+            .filter(|c| ds.schema().field(c).is_some())
+            .collect();
+        ds.drop_columns(&gone).await.map_err(lerr)?;
+    }
+    Ok(())
+}
+
+/// Whether a cell of `ds` has one of `recipes` in recipe column `rc`, read batch by batch
+/// up to the first one.
+async fn holds_recipe(ds: &Dataset, rc: &str, recipes: &HashSet<&[u8]>) -> Result<bool> {
+    let mut held = ds
+        .scan()
+        .project(&[rc])
+        .map_err(lerr)?
+        .try_into_stream()
+        .await
+        .map_err(lerr)?;
+    while let Some(b) = held.try_next().await.map_err(lerr)? {
+        let Some(r) = b
+            .column(0)
+            .as_any()
+            .downcast_ref::<arrow::array::FixedSizeBinaryArray>()
+        else {
+            return Ok(true);
+        };
+        if r.iter().flatten().any(|k| recipes.contains(k)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Make the dataset able to store `batch`: columns it lacks are added (all NULL), and a
 /// column whose stored type is narrower than the unified type (design's unification rule,
 /// `schema::unify`) is rewritten at that type. Where the types do not unify, NULL-only
@@ -2778,6 +2873,10 @@ async fn set_metadata(
 async fn widen_column(ds: &mut Dataset, stored: &Field, to: DataType) -> Result<()> {
     const TMP: &str = "__fg_widen";
     let name = stored.name().clone();
+    // Left by a widening that stopped before its drop.
+    if ds.schema().field(TMP).is_some() {
+        ds.drop_columns(&[TMP]).await.map_err(lerr)?;
+    }
     let out = Arc::new(Schema::new(vec![Field::new(TMP, to.clone(), true)]));
     let mapper = {
         let (name, out, to) = (name.clone(), out.clone(), to.clone());

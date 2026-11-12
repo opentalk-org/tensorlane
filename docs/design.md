@@ -354,6 +354,10 @@ declared (`dict`, no annotation) fails with an error saying so.
 - Recipes are versioned. A job pins the recipe versions it was submitted with, and
   `fg.recipes` records changes. Rows not yet computed under the current recipe read as
   NULL, never as the old recipe's value.
+- Types unify within one recipe: dict records whose keys differ from row to row share one
+  struct. A recipe whose values have another type, such as a dataclass that gains a field
+  or a field that changes from int to str, gives the column its type when its first cells
+  commit. The cells of other recipes then read as NULL.
 - `p.sql` reads the recipes the client defined: a column no job has computed yet reads as
   NULL. The catalog learns a recipe when a job that holds it is planned; other readers
   (`fg sql`, other clients) see the column from then on.
@@ -1265,6 +1269,18 @@ changes only how v1 is laid out across machines, never what a user sees.
     in the object store. Commits are idempotent by row key, so execution is at-least-once but results are
     exactly-once. Ops whose calls compute longer than the commit interval (paid APIs, LLM
     calls; the wait for a free process and the fetch of its blobs do not count) commit each row as it finishes, without waiting for the commit, so a crash repeats at most the rows in flight.
+- **Reruns read the appended rows.** A table stage that reads a stored table and has no
+  reader in the job reads only `_`-prefixed, `__fg_*` and argument columns, never a value
+  column it does not need (audio, large structs). After a run in which every row read got
+  its cells and only that job changed the table, the catalog records the version reached
+  (`current_cells`), keyed by the effective keys and pinned recipes of the listed columns.
+  The next run with the same keys compares that version's fragments with the version it
+  reads: when each old fragment is still there with the same data files (deletions may
+  differ), it reads only the fragments added since and counts the others' rows as cached.
+  Any other change (an edit, a compaction, cells written by another job, `VersionGone`),
+  `limit=`, `refresh=`, a partition lease, a feedback loop or a stream parameter reads
+  every row. A table with readers in the job (a 1→N op, a view, a stream) is read whole
+  (known limit: the incremental read does not reach a chain of tables yet).
 - **Cache probe**, per batch: first each row's own cell key (`__fg_key_<c>`) against the
   pinned recipe, then the op cache.
   - A 1→N op's own cells are its children. The job reads its output table, as it was when

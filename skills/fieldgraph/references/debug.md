@@ -16,6 +16,14 @@ What an op printed:
 SELECT time, line FROM fg.logs WHERE job = '<job>' AND op = '<op>' ORDER BY time DESC LIMIT 50
 ```
 
+Whether a running job works right now, per op: rows read so far, rows waiting, and seconds
+its stage waited. These counters are live; `fg.calls` lists a call only once it commits, so
+a working job can show no calls there for minutes:
+
+```sql
+SELECT op, rows_in, queued, saturated_s, starved_s, blocked_s FROM fg.edges WHERE job = '<job>' AND op IS NOT NULL ORDER BY op
+```
+
 Where each op is: calls by status, rows read and rows found in the cache:
 
 ```sql

@@ -1533,3 +1533,42 @@ def test_a_row_added_to_an_earlier_writer_rewinds_a_resumed_reader_to_it(p, tmp_
     assert rows(p, "SELECT _id, n FROM out ORDER BY _pos") == [
         {"_id": f"samples:x{x}", "n": i + 1} for i, x in enumerate([0, 1, 2, 9, 10, 11, 12])
     ]
+
+
+CALIB = """
+import dataclasses
+
+@dataclasses.dataclass
+class Calib:
+    gain: float
+    offset: float{extra}
+
+def calibrate(x: int) -> Calib:
+    return Calib(x * 1.0, 0.5{arg})
+
+def total(c: Calib) -> float:
+    return c.gain + c.offset
+"""
+
+
+def test_a_stored_record_column_gains_a_field(p, module):
+    """An op whose dataclass gains a field reruns its rows; the column takes the new shape,
+    and a column, a view and later jobs downstream of it keep working."""
+    m = module(CALIB.format(extra="", arg=""))
+    src = p.table("calib_src", [{"id": str(i), "x": i} for i in range(3)])
+    src["calib"] = fg.op(m.calibrate)(src.x)
+    src["total"] = fg.op(m.total)(src.calib)
+    view = p.view("calib_gains", "SELECT _id, calib.gain AS gain FROM calib_src")
+    j = p.run(src, src.calib, src.total, view).wait()
+    assert j.status == "succeeded", j._error
+
+    m = module(CALIB.format(extra='\n    site: str = ""', arg=', f"s{x}"'))
+    src["calib"] = fg.op(m.calibrate)(src.x)
+    src["total"] = fg.op(m.total)(src.calib)
+    for _ in range(2):  # the rerun, then a later job over the new shape
+        j = p.run(src, src.calib, src.total, view).wait()
+        assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT calib.site AS site, total FROM calib_src ORDER BY _pos")
+    assert got == [{"site": f"s{i}", "total": i + 0.5} for i in range(3)]
+    assert [c.site for c in p.get(src.calib)] == ["s0", "s1", "s2"]
+    assert rows(p, "SELECT gain FROM calib_gains ORDER BY gain") == [{"gain": float(i)} for i in range(3)]

@@ -41,6 +41,17 @@ mod actors;
 const UPDATE_POLL: Duration = Duration::from_secs(5);
 const UPDATE_RETRY: Duration = Duration::from_secs(600);
 
+/// The variables that size BLAS, OpenMP (torch), Rayon (tokenizers) and polars thread pools.
+const THREAD_VARS: [&str; 7] = [
+    "OMP_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "RAYON_NUM_THREADS",
+    "POLARS_MAX_THREADS",
+];
+
 pub struct NodeOptions {
     pub coordinator: Address,
     pub mode: Mode,
@@ -87,8 +98,9 @@ pub(crate) struct Proc {
     pub hand_started: bool,
     /// Bytes of the node limit this process holds while it runs (its `memory=`).
     pub admitted: AtomicU64,
-    /// The job whose batch runs now (a `Cancel` of it stops the process).
-    pub running: Mutex<Option<String>>,
+    /// The jobs of the calls running here, one entry per call: a batch until its reply, a
+    /// generator call until it ends. A cancel of one of them stops the process.
+    pub running: Mutex<Vec<String>>,
     /// How the last process of this slot ended: its pid, and its peak memory when its scope
     /// was killed by the memory limit. Set by the supervisor before the slot restarts.
     pub exit: tokio::sync::watch::Sender<Option<(u32, Option<u64>)>>,
@@ -122,6 +134,23 @@ impl Declared {
 }
 
 impl Proc {
+    /// A call of `job` starts here.
+    pub fn begin(&self, job: &str) {
+        self.running.lock().unwrap().push(job.to_string());
+    }
+
+    /// A call of `job` that ran here ended.
+    pub fn end(&self, job: &str) {
+        let mut running = self.running.lock().unwrap();
+        if let Some(i) = running.iter().position(|j| j == job) {
+            running.swap_remove(i);
+        }
+    }
+
+    pub fn runs_job(&self, job: &str) -> bool {
+        self.running.lock().unwrap().iter().any(|j| j == job)
+    }
+
     pub fn connected(&self) -> Option<Arc<Peer>> {
         self.peer.lock().unwrap().clone().filter(|p| !p.is_closed())
     }
@@ -284,6 +313,7 @@ impl Relayed {
             Hold::Busy => self.proc.busy.store(false, Ordering::SeqCst),
             Hold::Shared => {
                 self.proc.calls.fetch_sub(1, Ordering::SeqCst);
+                self.proc.end(&self.of.0);
                 self.proc.feeds.lock().unwrap().remove(&self.call);
             }
         }
@@ -1223,7 +1253,7 @@ impl NodeHost {
                 let rt = runtime(Some(range), Some(lease), side, Some(end));
                 let (coord, control, flush) = (self.coord.clone(), control.clone(), flush.clone());
                 let split_tables = plan.split.as_ref().map(|s| s.tables.clone());
-                let (project, job_id) = (project.clone(), job_id.clone());
+                let (project, job_id, state) = (project.clone(), job_id.clone(), job.clone());
                 let mut task = AbortOnDrop(tokio::spawn(async move {
                     let mut r = rt.run(run, control).await;
                     // Its rows are committed: the home node may count this lease's stream done.
@@ -1237,7 +1267,7 @@ impl NodeHost {
                     }
                     // Its counters arrive first: the last lease to end may end the job.
                     flush.send().await;
-                    let (status, error) = outcome(&r);
+                    let (status, error) = outcome(&r, &state);
                     coord
                         .call(
                             "chunk_done",
@@ -1271,7 +1301,7 @@ impl NodeHost {
                 .run(plan.clone(), control.clone())
                 .await;
             flush.send().await;
-            let (status, error) = outcome(&r);
+            let (status, error) = outcome(&r, &job);
             self.coord
                 .call(
                     "finished",
@@ -1346,22 +1376,53 @@ impl NodeHost {
         });
     }
 
+    /// Stop a job here: its stages end, every process running a call of it is killed, and
+    /// the processes of its workers that no other job here uses stop for good.
     async fn cancel(&self, job_id: &str) {
         let job = self.jobs.lock().unwrap().get(job_id).cloned();
-        if let Some(j) = job {
+        if let Some(j) = &job {
             j.cancelled.store(true, Ordering::SeqCst);
         }
         let procs: Vec<Arc<Proc>> = self.procs.lock().unwrap().values().cloned().collect();
-        for p in procs {
-            if p.running.lock().unwrap().as_deref() == Some(job_id)
-                && let Some(peer) = p.connected()
-            {
+        for p in procs.iter().filter(|p| p.runs_job(job_id)) {
+            // A process the node started dies at once; one in a container or started by
+            // hand exits on `Cancel`.
+            if !p.hand_started {
+                kill(p.pid.load(Ordering::SeqCst));
+            }
+            if let Some(peer) = p.connected() {
                 let _ = peer
                     .send_message(Message::Cancel {
                         job: job_id.to_string(),
                     })
                     .await;
             }
+        }
+        if let Some(j) = &job {
+            let used: HashSet<String> = self
+                .jobs
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|o| o.project == j.project && !o.cancelled.load(Ordering::SeqCst))
+                .flat_map(|o| o.specs.iter().map(|s| s.name.clone()))
+                .collect();
+            let unused: Vec<Arc<Proc>> = {
+                let mut all = self.procs.lock().unwrap();
+                let ids: Vec<String> = all
+                    .values()
+                    .filter(|p| {
+                        p.project == j.project
+                            && !p.hand_started
+                            && j.specs.iter().any(|s| s.name == p.worker)
+                            && !used.contains(&p.worker)
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                ids.iter().filter_map(|id| all.remove(id)).collect()
+            };
+            stop_processes(unused);
+            self.rebudget();
         }
         self.notify.notify_waiters();
     }
@@ -1497,7 +1558,7 @@ impl NodeHost {
                 assigned: Mutex::default(),
                 wanted: AtomicBool::new(true),
                 hand_started: false,
-                running: Mutex::new(None),
+                running: Mutex::default(),
                 exit: tokio::sync::watch::Sender::new(None),
                 admitted: AtomicU64::new(0),
                 feeds: Mutex::default(),
@@ -1538,6 +1599,14 @@ impl NodeHost {
         vars.insert("FG_HOST_ID".into(), self.opts.host.clone());
         vars.insert("FG_WORKER_ENV".into(), spec.env.clone().unwrap_or_default());
         vars.insert("PYTHONUNBUFFERED".into(), "1".into());
+        // Thread pools size to the worker's `cpu=`, not the machine's cores; a variable set
+        // on the node wins.
+        let threads = (spec.cpu.ceil() as u64).max(1).to_string();
+        for k in THREAD_VARS {
+            if std::env::var_os(k).is_none() {
+                vars.insert(k.into(), threads.clone());
+            }
+        }
         if self.opts.policy.is_some() {
             vars.insert("FG_HOST_POLICY".into(), "1".into());
         }
@@ -1642,6 +1711,15 @@ impl NodeHost {
                             _ => None,
                         };
                         proc.exit.send_replace(Some((pid, oom)));
+                        if self.opts.mode == Mode::Process {
+                            crate::launch::kill_scope(&launch).await;
+                        }
+                        // A child the process forked may still hold its socket: its
+                        // requests fail now, so their batches go to another process.
+                        let link = proc.peer.lock().unwrap().clone();
+                        if let Some(peer) = link {
+                            peer.abort();
+                        }
                     }
                     Ok(None) => return,
                     Err(e) => tracing::error!(worker = %proc.id, "cannot start worker: {e}"),
@@ -1854,7 +1932,9 @@ impl NodeHost {
         let Some(spec) = job.specs.iter().find(|s| s.name == p.worker) else {
             return Ok(());
         };
-        if p.assigned.lock().unwrap().contains(&job.plan.job_id) {
+        if job.cancelled.load(Ordering::SeqCst)
+            || p.assigned.lock().unwrap().contains(&job.plan.job_id)
+        {
             return Ok(());
         }
         let workdir = job
@@ -1995,7 +2075,7 @@ impl NodeHost {
                     assigned: Mutex::default(),
                     wanted: AtomicBool::new(false),
                     hand_started: true,
-                    running: Mutex::new(None),
+                    running: Mutex::default(),
                     exit: tokio::sync::watch::Sender::new(None),
                     admitted: AtomicU64::new(0),
                     feeds: Mutex::default(),
@@ -2019,8 +2099,10 @@ impl NodeHost {
             },
             code: code.clone(),
         };
-        // Lines of requests the previous connection never answered.
+        // Lines and stream feeds of calls the previous connection never finished; call
+        // ids restart with the connection.
         proc.logs.lock().unwrap().clear();
+        proc.feeds.lock().unwrap().clear();
         let logs = proc.logs.clone();
         let (peer, mut incoming) = Peer::start_with_tap(
             conn,
@@ -2123,8 +2205,14 @@ impl NodeHost {
                 let _ = peer.send(reply).await;
             }
         }
-        *proc.peer.lock().unwrap() = None;
-        proc.busy.store(false, Ordering::SeqCst);
+        {
+            // The slot's restarted process may have connected already: leave its link alone.
+            let mut link = proc.peer.lock().unwrap();
+            if link.as_ref().is_some_and(|l| Arc::ptr_eq(l, &peer)) {
+                *link = None;
+                proc.busy.store(false, Ordering::SeqCst);
+            }
+        }
         let reason = match *proc.exit.borrow() {
             Some((_, Some(_))) => "out of memory: killed at its memory= limit",
             _ => "process exited",
@@ -2704,7 +2792,7 @@ impl NodeHost {
                     *call = r.call;
                     *seq = r.proc.connected().map(|p| p.seq()).unwrap_or(0);
                 }
-                let out = crate::pool::exec_on(&r.proc, f).await;
+                let out = crate::pool::exec_on(&r.proc, None, f).await;
                 // Lines of relayed calls do not reach the peer: they are dropped here.
                 r.proc.take_logs(&r.of);
                 let ends = matches!(&out, Ok(f) if matches!(f.message, Message::Return { .. }));
@@ -2784,7 +2872,7 @@ impl NodeHost {
                         }),
                     );
                 }
-                let mut r = crate::pool::exec_on(&proc, f).await;
+                let mut r = crate::pool::exec_on(&proc, Some(&*job), f).await;
                 proc.take_logs(&relayed.of);
                 // The reply crosses machines: GPU handles stay here, released by their producer.
                 if let Ok(reply) = &mut r
@@ -3187,10 +3275,12 @@ async fn end_now(
     Ok(())
 }
 
-fn outcome(r: &Result<()>) -> (&'static str, Option<String>) {
+/// A cancelled job's failure is the cancel's: it killed the processes the job ran on.
+fn outcome(r: &Result<()>, job: &JobState) -> (&'static str, Option<String>) {
     match r {
         Ok(()) => ("succeeded", None),
         Err(Error::Cancelled) => ("cancelled", None),
+        Err(_) if job.cancelled.load(Ordering::SeqCst) => ("cancelled", None),
         Err(e) => ("failed", Some(e.to_string())),
     }
 }

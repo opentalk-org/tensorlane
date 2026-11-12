@@ -1678,9 +1678,8 @@ impl StreamStage {
                     }
                 }
             };
-            // A call with no streams (a source with `resume=`) may block in user code with
-            // nothing to yield; a cancel stops it there.
-            let unfed = self.streams.is_empty();
+            // A cancel stops the call wherever it is: blocked in user code with nothing to
+            // yield, or mid-step on the rows it read.
             let next = async {
                 tokio::select! {
                     c = lead.next() => c.map(|c| match c {
@@ -1689,7 +1688,7 @@ impl StreamStage {
                     }),
                     Some(c) = fail_rx.recv() => Ok(Next::Chunk(c, false)),
                     r = edited => r.map(Next::Edited),
-                    _ = ctx.cancelled(), if unfed => Ok(Next::Cancelled),
+                    _ = ctx.cancelled() => Ok(Next::Cancelled),
                 }
             };
             let next = match (timeout, feeds.len() > 1) {
@@ -1737,7 +1736,13 @@ impl StreamStage {
                 }
                 Next::Edited(limits) => break Attempt::Rewound { limits },
                 Next::Cancelled => {
+                    let _ = abort_tx.send(true);
                     lead.abort().await;
+                    while let Some(c) = others.join_next().await {
+                        if let Ok(mut c) = c {
+                            c.abort().await;
+                        }
+                    }
                     return Err(Error::Cancelled);
                 }
             };

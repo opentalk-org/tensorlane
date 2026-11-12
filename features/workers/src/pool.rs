@@ -17,6 +17,8 @@ use fg_execution::{
 use fg_protocol::{BatchMode, Frame, Message, Placement, RankPlace, StreamStart, WireError};
 use futures::future::BoxFuture;
 
+use fg_transport::Peer;
+
 use crate::node::{JobOp, JobState, NodeHost, Proc};
 
 fn row_error(e: WireError) -> RowError {
@@ -30,16 +32,24 @@ fn row_error(e: WireError) -> RowError {
     }
 }
 
-/// Send a request to a local worker process and wait for its reply.
-pub(crate) async fn exec_on(proc: &Proc, frame: Frame) -> Result<Frame> {
+/// Send a request to a local worker process and wait for its reply. A `Batch` of `job` is
+/// one of the process's running calls until the reply, so a cancel of `job` finds it.
+pub(crate) async fn exec_on(proc: &Proc, job: Option<&JobState>, frame: Frame) -> Result<Frame> {
     let peer = proc
         .connected()
         .ok_or_else(|| Error::Worker(format!("worker {} is not connected", proc.id)))?;
-    if let Message::Batch { job, .. } = &frame.message {
-        *proc.running.lock().unwrap() = Some(job.clone());
-    }
-    let r = peer.request(frame).await;
-    *proc.running.lock().unwrap() = None;
+    let Some(job) = job.filter(|_| matches!(frame.message, Message::Batch { .. })) else {
+        return peer.request(frame).await;
+    };
+    let id = &job.plan.job_id;
+    proc.begin(id);
+    // After `begin`: a cancel either sees the call or is seen here.
+    let r = if job.cancelled.load(Ordering::SeqCst) {
+        Err(Error::Cancelled)
+    } else {
+        peer.request(frame).await
+    };
+    proc.end(id);
     r
 }
 
@@ -134,6 +144,7 @@ pub(crate) async fn acquire_local_shared(
         let p = node.procs.lock().unwrap().get(&id).cloned();
         if let Some(p) = p.filter(|p| serves(job, p, op)) {
             p.calls.fetch_add(1, Ordering::SeqCst);
+            p.begin(&job.plan.job_id);
             return Ok(p);
         }
         let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
@@ -388,6 +399,7 @@ impl Inner {
                 .min_by_key(|p| p.calls.load(Ordering::SeqCst));
             if let Some(p) = pick {
                 p.calls.fetch_add(1, Ordering::SeqCst);
+                p.begin(&self.job.plan.job_id);
                 return Ok(Exec::Shared(p));
             }
             let _ = tokio::time::timeout(Duration::from_secs(1), woken).await;
@@ -423,6 +435,7 @@ impl Inner {
             Exec::Local(p) => p.busy.store(false, Ordering::SeqCst),
             Exec::Shared(p) => {
                 p.calls.fetch_sub(1, Ordering::SeqCst);
+                p.end(&self.job.plan.job_id);
             }
             Exec::Remote { slot, .. } => {
                 if let Some(n) = self.remote_inflight.lock().unwrap().get_mut(slot) {
@@ -460,7 +473,7 @@ impl Inner {
                 if let Some(f) = feed {
                     p.feeds.lock().unwrap().insert(seq, f.clone());
                 }
-                let r = exec_on(p, Frame { message: msg, body }).await;
+                let r = exec_on(p, Some(&*self.job), Frame { message: msg, body }).await;
                 if feed.is_some() && (!keep || r.is_err()) {
                     p.feeds.lock().unwrap().remove(&seq);
                 }
@@ -498,6 +511,23 @@ impl Inner {
                 Ok((r?, vec![]))
             }
         }
+    }
+
+    /// A `Read` of a generator call, on the connection the call started on: a restarted
+    /// process numbers its calls again, so its own calls would answer.
+    async fn pull(
+        &self,
+        e: &Exec,
+        link: &Option<Arc<Peer>>,
+        msg: Message,
+        of: &JobOp,
+    ) -> Result<(Frame, Vec<LogLine>)> {
+        if let (Exec::Local(p) | Exec::Shared(p), Some(link)) = (e, link)
+            && !p.connected().is_some_and(|now| Arc::ptr_eq(&now, link))
+        {
+            return Err(Error::Protocol("peer closed".into()));
+        }
+        self.run(e, msg, None, None, of).await
     }
 
     async fn discard_to(&self, producer: &str, handles: arrow_array::ArrayRef) {
@@ -599,6 +629,10 @@ impl Inner {
             match r {
                 Ok((f, logs)) => return Ok((f, logs, worker, took)),
                 Err(Error::Cancelled) => return Err(Error::Cancelled),
+                // A cancel stopped its process: no retry, and no row failed.
+                Err(_) if self.job.cancelled.load(Ordering::SeqCst) => {
+                    return Err(Error::Cancelled);
+                }
                 Err(e) => {
                     tracing::warn!(op = %req.op, attempt, worker, "batch failed: {e}");
                     match oom {
@@ -875,6 +909,7 @@ impl WorkerPool for JobPool {
         let this = self.0.clone();
         Box::pin(async move {
             let exec = this.acquire_shared(&op, &Target::Any).await?;
+            let link = link_of(&exec);
             let of = (job_id.clone(), op.clone());
             let msg = Message::Batch {
                 seq: 0,
@@ -919,6 +954,7 @@ impl WorkerPool for JobPool {
             Ok(Box::new(Source {
                 pool: this.clone(),
                 exec: Some(exec),
+                link,
                 of,
                 call,
                 result: None,
@@ -931,6 +967,7 @@ impl WorkerPool for JobPool {
         Box::pin(async move {
             let target = this.stream_target(&req)?;
             let exec = this.acquire_shared(&req.op, &target).await?;
+            let link = link_of(&exec);
             let of = (req.job_id.clone(), req.op.clone());
             let msg = Message::Batch {
                 seq: 0,
@@ -982,6 +1019,7 @@ impl WorkerPool for JobPool {
             Ok(Box::new(Stream {
                 pool: this,
                 exec: Some(exec),
+                link,
                 of,
                 pid,
                 call,
@@ -1087,6 +1125,14 @@ fn stream_body(req: &StreamRequest) -> Result<RecordBatch> {
         .map_err(|e| Error::Protocol(e.to_string()))
 }
 
+/// The connection of the local process a generator call starts on.
+fn link_of(e: &Exec) -> Option<Arc<Peer>> {
+    match e {
+        Exec::Local(p) | Exec::Shared(p) => p.connected(),
+        Exec::Remote { .. } => None,
+    }
+}
+
 /// Drop the stream feed of `call` once it ended.
 fn forget_feed(pool: &Inner, e: &Exec, call: u64) {
     match e {
@@ -1107,6 +1153,7 @@ fn forget_feed(pool: &Inner, e: &Exec, call: u64) {
 struct Stream {
     pool: Arc<Inner>,
     exec: Option<Exec>,
+    link: Option<Arc<Peer>>,
     of: JobOp,
     /// The process the call runs on (0: on another machine).
     pid: u32,
@@ -1137,7 +1184,7 @@ impl StreamCall for Stream {
                 from: 0,
                 max_rows: 256,
             };
-            let r = self.pool.run(exec, msg, None, None, &self.of).await;
+            let r = self.pool.pull(exec, &self.link, msg, &self.of).await;
             let (f, logs) = match r {
                 Ok(x) => x,
                 Err(e) => {
@@ -1219,7 +1266,12 @@ impl StreamCall for Stream {
             let Some(exec) = self.exec.take() else {
                 return;
             };
-            let (pool, call, of) = (self.pool.clone(), self.call, self.of.clone());
+            let (pool, link, call, of) = (
+                self.pool.clone(),
+                self.link.clone(),
+                self.call,
+                self.of.clone(),
+            );
             tokio::spawn(async move {
                 let msg = Message::Read {
                     seq: 0,
@@ -1229,7 +1281,7 @@ impl StreamCall for Stream {
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = pool.run(&exec, msg, None, None, &of).await;
+                let _ = pool.pull(&exec, &link, msg, &of).await;
                 forget_feed(&pool, &exec, call);
                 pool.release(&exec);
             });
@@ -1468,6 +1520,7 @@ struct Source {
     pool: Arc<Inner>,
     /// The process running the call (it holds the generator) until the call ends.
     exec: Option<Exec>,
+    link: Option<Arc<Peer>>,
     of: JobOp,
     call: u64,
     result: Option<RecordBatch>,
@@ -1487,7 +1540,7 @@ impl SourceCall for Source {
                 from: 0,
                 max_rows: 256,
             };
-            let (f, logs) = self.pool.run(exec, msg, None, None, &self.of).await?;
+            let (f, logs) = self.pool.pull(exec, &self.link, msg, &self.of).await?;
             match f.message {
                 Message::Yield { errors, .. } => Ok(Some(YieldChunk {
                     rows: f.body.unwrap_or_else(empty_yields),
@@ -1534,7 +1587,7 @@ impl SourceCall for Source {
                     from: 0,
                     max_rows: 0,
                 };
-                let _ = self.pool.run(&exec, msg, None, None, &self.of).await;
+                let _ = self.pool.pull(&exec, &self.link, msg, &self.of).await;
                 self.pool.release(&exec);
             }
         })

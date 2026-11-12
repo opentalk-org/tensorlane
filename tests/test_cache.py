@@ -1050,3 +1050,25 @@ def test_resume_and_named_yields_store_a_call_by_default(p, tmp_path):
     assert len(reads(tmp_path / "resumed.txt")) == 20
     assert len(reads(tmp_path / "named.txt")) == 20
     assert len(reads(tmp_path / "unnamed.txt")) == 40
+
+
+def test_a_rerun_after_an_append_reads_only_the_new_rows(p, module):
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "x" * i} for i in range(50)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    first = progress(p.run(docs.score).wait())["score"]
+    assert (first["rows_in"], first["done"]) == (50, 50)
+    docs.append([{"id": str(i), "text": "x" * i} for i in range(50, 60)])
+    again = progress(p.run(docs.score).wait())["score"]
+    assert (again["rows_in"], again["done"], again["cached"]) == (10, 10, 50), "only the new rows are read"
+    idle = progress(p.run(docs.score).wait())["score"]
+    assert (idle["rows_in"], idle["done"], idle["cached"]) == (0, 0, 60)
+    assert [r["score"] for r in rows(p, "SELECT score FROM docs ORDER BY _pos")] == list(range(60))
+    docs.update("3", text="y" * 30)
+    edited = progress(p.run(docs.score).wait())["score"]
+    assert (edited["rows_in"], edited["done"]) == (60, 1), "an edit of an old row reads every row"
+    assert rows(p, "SELECT score FROM docs WHERE _id = '3'")[0]["score"] == 30
+    m2 = module(CODE.format(scale=2))
+    docs["score"] = fg.op(m2.score)(docs.text)
+    changed = progress(p.run(docs.score).wait())["score"]
+    assert (changed["rows_in"], changed["done"]) == (60, 60), "a changed op reads every row"

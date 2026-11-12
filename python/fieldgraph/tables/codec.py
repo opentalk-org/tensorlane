@@ -34,6 +34,7 @@ import importlib
 import os
 import pathlib
 import shutil
+import sys
 import tarfile
 import tempfile
 import types
@@ -623,9 +624,6 @@ def as_record(v: Any) -> tuple[str, dict[str, Any]]:
     return class_name(type(v)), {"value": v}
 
 
-_classes: dict[str, Any] = {}
-
-
 DIRECTORY = ".fieldgraph-directory"
 
 
@@ -675,17 +673,16 @@ def _local_path(p: pathlib.Path) -> pathlib.Path:
 
 
 def _load_class(name: str) -> Any:
-    if name not in _classes:
-        module, _, qual = name.partition(":")
-        obj: Any = None
-        try:
-            obj = importlib.import_module(module)
-            for part in qual.split("."):
-                obj = getattr(obj, part)
-        except (ImportError, AttributeError):
-            obj = None
-        _classes[name] = obj
-    return _classes[name]
+    """The class `module:qualname` names, looked up again each time: an edited and reloaded
+    module gives its new class."""
+    module, _, qual = name.partition(":")
+    try:
+        obj: Any = sys.modules.get(module) or importlib.import_module(module)
+        for part in qual.split("."):
+            obj = getattr(obj, part)
+    except (ImportError, AttributeError):
+        return None
+    return obj
 
 
 def _needs_rebuild(f: pa.Field) -> bool:

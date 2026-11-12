@@ -337,6 +337,24 @@ pub(crate) async fn oom_killed(l: &Launch) -> Option<u64> {
         .then(|| prop("MemoryPeak").and_then(|p| p.parse().ok()).unwrap_or(0))
 }
 
+/// Kill the processes left in a process worker's scope once its main process exited:
+/// children it forked would keep its GPU memory and the scope's name.
+pub(crate) async fn kill_scope(l: &Launch) {
+    if cgroup_wrapper(l).is_none() {
+        return;
+    }
+    let _ = tokio::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "kill",
+            "--signal=SIGKILL",
+            &format!("{}.scope", cgroup_unit(l)),
+        ])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await;
+}
+
 /// Forget a finished scope (a failed one stays to keep its `memory.events`), so the slot's
 /// next process can take the same name.
 pub(crate) fn reset_unit(l: &Launch) {

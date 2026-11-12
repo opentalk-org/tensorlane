@@ -196,6 +196,8 @@ pub struct TableStage {
     computed: Vec<String>,
     /// The project's partition count, for `fg.calls.partition`.
     partitions: u32,
+    /// A cell failed: the table does not hold every cell of the rows read.
+    incomplete: std::sync::atomic::AtomicBool,
 }
 
 impl TableStage {
@@ -280,6 +282,7 @@ impl TableStage {
                 .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
                 .unwrap_or_default(),
             partitions: 1,
+            incomplete: Default::default(),
         })
     }
 
@@ -570,11 +573,24 @@ impl TableStage {
                     None => ctx.tables.latest(&this.table).await?,
                 };
                 let read_version = ds.as_ref().map(|d| d.version().version).unwrap_or(0);
-                if let Some(ds) = ds {
+                let sig = this.signature(&ctx);
+                let fresh = match (&sig, &ds) {
+                    (Some(sig), Some(ds)) if outs.is_empty() => {
+                        this.fresh_fragments(&ctx, ds, sig).await?
+                    }
+                    _ => None,
+                };
+                if let Some(ds) = ds.filter(|_| fresh.as_ref().is_none_or(|f| !f.is_empty())) {
                     let left = ctx.plan.cap(&this.table).map(|l| l as usize);
+                    let columns = this.read_columns(&ctx, &ds, &outs);
                     let scan = ctx
                         .tables
-                        .scan_addressed(&ds, None, ctx.config.batch_rows)
+                        .scan_addressed_columns(
+                            &ds,
+                            fresh,
+                            columns.as_deref(),
+                            ctx.config.batch_rows,
+                        )
                         .await?;
                     let msgs = futures::stream::try_unfold(
                         (scan, left, this.clone(), ctx.clone()),
@@ -603,22 +619,207 @@ impl TableStage {
                 if ctx.plan.live_tables.contains(&this.table) {
                     this.follow_edits(&ctx, &outs, read_version).await?;
                 }
+                if let Some(sig) = sig.filter(|_| read_version > 0) {
+                    this.finish_sinks(&ctx).await?;
+                    this.record_current(&ctx, &sig, read_version).await?;
+                }
             }
         }
-        // The rows' sink hands the cache entries of their cells to the same log first.
-        if ctx.has_sink(&this.table) {
-            ctx.sink(&this.table).finish().await?;
-        }
-        for c in &this.columns {
-            if ctx.has_sink(&format!("cache:{}", c.op.name)) {
-                ctx.sink(&format!("cache:{}", c.op.name)).finish().await?;
-            }
-        }
+        this.finish_sinks(&ctx).await?;
         for c in &this.columns {
             c.hits_only
                 .record(&ctx, &c.op.name, c.op_key, Some(c.call_args.clone()));
         }
         Ok(())
+    }
+
+    async fn finish_sinks(&self, ctx: &Arc<Ctx>) -> Result<()> {
+        // The rows' sink hands the cache entries of their cells to the same log first.
+        if ctx.has_sink(&self.table) {
+            ctx.sink(&self.table).finish().await?;
+        }
+        for c in &self.columns {
+            if ctx.has_sink(&format!("cache:{}", c.op.name)) {
+                ctx.sink(&format!("cache:{}", c.op.name)).finish().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a scan of the stored rows reads: `None` (every column) when a reader takes
+    /// whole rows or a column reads them; else the `_`-prefixed and `__fg_*` columns, the
+    /// columns the listed columns read and the ones readers read. Value columns only a
+    /// hit would pass on (audio, large structs) stay unread, except a `keep=` column's: its
+    /// hits are written again under the current recipe.
+    fn read_columns(&self, ctx: &Ctx, ds: &lance::Dataset, outs: &[Reader]) -> Option<Vec<String>> {
+        let mut want: Vec<&str> = Vec::new();
+        for r in outs {
+            match &r.reads {
+                Reads::Columns(cs) => want.extend(cs.iter().map(String::as_str)),
+                Reads::Rows | Reads::Marked => return None,
+            }
+        }
+        for c in &self.columns {
+            if ctx.plan.kept.contains_key(&c.node) {
+                want.push(&c.name);
+            }
+            for a in &c.args {
+                match &a.value {
+                    ArgValue::Column { column, .. } => want.push(column),
+                    ArgValue::Rows { .. } => return None,
+                    _ => {}
+                }
+            }
+        }
+        Some(
+            ds.schema()
+                .fields
+                .iter()
+                .map(|f| f.name.clone())
+                .filter(|f| f.starts_with('_') || want.contains(&f.as_str()))
+                .collect(),
+        )
+    }
+
+    /// The identity of what this stage computes for a stored row, when nothing but the row
+    /// enters its cells: the effective key of each listed column (op key, code version,
+    /// `init` and `Value` contents, `keep=`) and its pinned recipe. `None` when the stage
+    /// must see every row: a partition lease, `limit=`, `refresh=`, a feedback loop, or a
+    /// stream parameter (its identity enters the keys per job).
+    fn signature(&self, ctx: &Ctx) -> Option<String> {
+        if ctx.plan.partition.is_some()
+            || ctx.plan.split.is_some()
+            || ctx.plan.cap(&self.table).is_some()
+            || ctx.plan.follow
+            || self.columns.is_empty()
+        {
+            return None;
+        }
+        let mut h = Hasher::new("fg-current-cells");
+        for c in &self.columns {
+            // Only cells stored in the table stay current; others compute on every read.
+            if c.keep != Keep::Table
+                || c.refreshed
+                || ctx.refresh(&c.op.name)
+                || ctx.plan.loop_of(&c.node).is_some()
+                || c.args
+                    .iter()
+                    .any(|a| matches!(a.value, ArgValue::Stream { .. }))
+            {
+                return None;
+            }
+            h.field(c.name.as_bytes());
+            h.raw(&c.key_base.0);
+            h.field(&[c.keep as u8]);
+            h.field(ctx.recipe(&self.table, &c.name).unwrap_or("").as_bytes());
+        }
+        Some(h.finish().to_hex())
+    }
+
+    /// The fragments of `ds` that may hold rows without current cells, when the catalog
+    /// knows a version at which every row held them under `sig` and `ds` only appended
+    /// to it since: each fragment of that version is in `ds` with the same data files
+    /// (deletions may differ: a deleted row needs no cell). `None`: read every row. The
+    /// skipped rows count as cached.
+    async fn fresh_fragments(
+        &self,
+        ctx: &Ctx,
+        ds: &lance::Dataset,
+        sig: &str,
+    ) -> Result<Option<Vec<lance::table::format::Fragment>>> {
+        let Some((at, stamp)) = ctx.sql.catalog().current_cells(&self.table, sig).await? else {
+            return Ok(None);
+        };
+        if at > ds.version().version {
+            return Ok(None);
+        }
+        let then = match ctx.tables.at(&self.table, at).await {
+            Ok(d) => d,
+            Err(Error::VersionGone(_) | Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if then.version().timestamp.timestamp_micros() != stamp {
+            return Ok(None);
+        }
+        let files = |f: &lance::table::format::Fragment| -> Vec<String> {
+            f.files.iter().map(|d| d.path.clone()).collect()
+        };
+        let now: HashMap<u64, &lance::table::format::Fragment> =
+            ds.manifest().fragments.iter().map(|f| (f.id, f)).collect();
+        let mut old = std::collections::HashSet::new();
+        for f in then.manifest().fragments.iter() {
+            match now.get(&f.id) {
+                Some(n) if files(n) == files(f) && n.physical_rows == f.physical_rows => {
+                    old.insert(f.id);
+                }
+                Some(_) => return Ok(None),
+                None if f.num_rows() == Some(0) => {}
+                None => return Ok(None),
+            }
+        }
+        let mut skipped = 0u64;
+        let mut fresh = Vec::new();
+        for f in ds.manifest().fragments.iter() {
+            match old.contains(&f.id) {
+                true => skipped += f.num_rows().unwrap_or(0) as u64,
+                false => fresh.push(f.clone()),
+            }
+        }
+        if skipped > 0 {
+            for c in &self.columns {
+                ctx.control.progress(
+                    &ctx.job_id,
+                    &c.op.name,
+                    Progress {
+                        cached: skipped,
+                        ..Default::default()
+                    },
+                );
+                c.hits_only.add(skipped, skipped, skipped, None);
+            }
+        }
+        Ok(Some(fresh))
+    }
+
+    /// After a stored scan whose every cell is now current: record the version that holds
+    /// them, when only this job changed the table's data since `read` (another writer's rows
+    /// were not read) and no cell failed.
+    async fn record_current(&self, ctx: &Ctx, sig: &str, read: u64) -> Result<()> {
+        if self.incomplete.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(ds) = ctx.tables.latest(&self.table).await? else {
+            return Ok(());
+        };
+        let upto = ds.version().version;
+        if upto > read {
+            let jobs = ctx
+                .sql
+                .catalog()
+                .version_jobs(&self.table, read, upto)
+                .await?;
+            let ours = ctx
+                .tables
+                .data_versions(&self.table, read, upto)
+                .await?
+                .iter()
+                .all(|v| {
+                    jobs.get(v)
+                        .is_some_and(|j| j.as_deref() == Some(ctx.job_id.as_str()))
+                });
+            if !ours {
+                return Ok(());
+            }
+        }
+        ctx.sql
+            .catalog()
+            .set_current_cells(
+                &self.table,
+                sig,
+                upto,
+                ds.version().timestamp.timestamp_micros(),
+            )
+            .await
     }
 
     /// The committed rows of a table with writers that writers other than `writers` wrote.
@@ -1097,6 +1298,9 @@ impl TableStage {
         }
         for c in self.columns.iter().filter(|c| c.lazy) {
             failed_by.insert(c.name.as_str(), lazy.remove(&c.name).unwrap().failed);
+        }
+        if failed_by.values().any(|f| f.contains(&true)) {
+            self.incomplete.store(true, Ordering::Relaxed);
         }
         // GPU handles no column of this table read go back to their producers; the batch
         // leaves the stage without them.

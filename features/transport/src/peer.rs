@@ -1,7 +1,7 @@
 //! Requests and replies over one connection. A reader task routes each reply to the
 //! request with the same `seq`; everything else (requests from the peer, pushes such as
-//! `Lease`, `Cancel`, `Log`) goes to the incoming queue. When the connection drops, every
-//! waiting request fails: a dropped connection is a dead peer.
+//! `Lease`, `Cancel`, `Log`) goes to the incoming queue. When the connection drops, or
+//! `abort` declares the peer dead, every waiting request fails.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +25,7 @@ pub struct Peer {
     tx: Tx,
     waiting: Waiters,
     next: AtomicU64,
+    closed_tx: Arc<watch::Sender<bool>>,
     closed: watch::Receiver<bool>,
     pub kind: TransportKind,
     /// The `Hello` the peer introduced itself with.
@@ -112,15 +113,18 @@ impl Peer {
         let waiting: Waiters = Arc::default();
         let (in_tx, in_rx) = mpsc::channel(INCOMING);
         let (closed_tx, closed) = watch::channel(false);
+        let closed_tx = Arc::new(closed_tx);
         let peer = Arc::new(Peer {
             tx,
             waiting: waiting.clone(),
             next: AtomicU64::new(1),
-            closed,
+            closed_tx: closed_tx.clone(),
+            closed: closed.clone(),
             kind,
             hello,
         });
-        tokio::spawn(async move {
+        let routing = waiting.clone();
+        let route = async move {
             loop {
                 let frame = match rx.recv().await {
                     Ok(Some(f)) => f,
@@ -136,7 +140,7 @@ impl Peer {
                 if let Some(seq) = frame.message.reply_seq() {
                     let last = is_last(&frame.message);
                     let w = {
-                        let mut w = waiting.lock().unwrap();
+                        let mut w = routing.lock().unwrap();
                         if last {
                             w.remove(&seq)
                         } else {
@@ -152,8 +156,15 @@ impl Peer {
                     break;
                 }
             }
+        };
+        let mut aborted = closed;
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = route => {}
+                _ = aborted.wait_for(|c| *c) => {}
+            }
             waiting.lock().unwrap().clear();
-            let _ = closed_tx.send(true);
+            closed_tx.send_replace(true);
         });
         (peer, in_rx)
     }
@@ -180,7 +191,12 @@ impl Peer {
             self.waiting.lock().unwrap().remove(&seq);
             return Err(Error::Protocol("peer closed".into()));
         }
-        if let Err(e) = self.tx.send(frame).await {
+        let mut closed = self.closed.clone();
+        let sent = tokio::select! {
+            r = self.tx.send(frame) => r,
+            _ = closed.wait_for(|c| *c) => Err(Error::Protocol("peer closed".into())),
+        };
+        if let Err(e) = sent {
             self.waiting.lock().unwrap().remove(&seq);
             return Err(e);
         }
@@ -251,6 +267,13 @@ impl Peer {
             }),
         };
         self.tx.send(frame).await
+    }
+
+    /// Treat the peer as dead although its connection is still open (its process exited,
+    /// a child it forked holds the socket): every waiting request fails and routing stops.
+    pub fn abort(&self) {
+        self.waiting.lock().unwrap().clear();
+        self.closed_tx.send_replace(true);
     }
 
     pub fn is_closed(&self) -> bool {

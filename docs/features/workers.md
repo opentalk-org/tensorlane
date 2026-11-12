@@ -343,8 +343,12 @@ Rust serving the per-row op `double`.
   after 10 s: keepalive probes on idle connections, `TCP_USER_TIMEOUT` with data in
   flight, and a 10 s limit on dials (`features/transport/src/liveness.rs`). A stopped
   process (SIGSTOP) is not detected this way: its kernel still answers for it.
+- When a process the node started exits, the node kills what is left in its scope
+  (children it forked) and fails its connection, even while a child still holds the
+  socket open. Every request waiting on it fails at once.
 - A batch whose worker dies is sent again to another process, or to the same slot once
-  restarted, up to `retries` times (at least twice). After that its rows are recorded
+  restarted, up to `retries` times (at least twice). The batch in flight counts one
+  attempt; batches still waiting for a process count none. After that its rows are recorded
   in `fg.errors` as `WorkerDied`, or `OutOfMemory` when the worker's cgroup recorded an
   OOM kill.
 - A batch of a `batch=` op whose worker is OOM-killed is split by the op's queue instead
@@ -377,14 +381,23 @@ Rust serving the per-row op `double`.
 - A DDP rank that dies or fails ends the group's attempt: every rank's process is killed
   and the group starts again, rank 0 from its last yield (`resume=`). A group that stops
   yielding is detected only with the op's `timeout=`.
-- `job.cancel()` reaches every node runtime. A worker running a batch of that job exits,
-  and its node runtime starts it again. `jobs.json` keeps the cancel: a job whose node is
-  gone ends `cancelled` at once, and a job leased again after a node or coordinator
-  restart ends `cancelled` instead of running.
+- `job.cancel()` reaches every node runtime. Each one:
+  - kills every process running a call of that job: a batch, or a generator call
+    (streaming calls, sources, DDP ranks, `by=` buckets). A process in a container or
+    started by hand gets `Cancel` and exits if it is running a batch of the job;
+  - stops for good the processes of the job's workers that no other running job there
+    uses, so none restarts for the cancelled job. A process another job uses starts again;
+  - sends no `Assign` of the cancelled job to a process that connects;
+  - retries nothing. Its stages end, and it reports the job `cancelled`, also when a stage
+    failed because its process was killed.
+
+  `jobs.json` keeps the cancel: a job whose node is gone ends `cancelled` at once, and a
+  job leased again after a node or coordinator restart ends `cancelled` instead of running.
 - A job's status counts its failed rows from its `fg.errors` rows, and a job leased again
   goes on from the counters its last commit saved: rows that failed before a coordinator
   restart still make it `partial`.
-- A streaming call whose worker process dies fails that attempt; it resumes like any failed
+- A streaming call whose worker process dies fails that attempt, also when the slot has
+  restarted since (reads go only to the process the call started on); it resumes like any failed
   attempt (`resume=`). A `by=` bucket's next attempt runs on the next process. A call
   OOM-killed twice at the same read positions fails with `OutOfMemory`, naming the call.
 

@@ -154,7 +154,8 @@ fn consecutive(idx: &[u32]) -> Option<usize> {
         .then_some(first as usize)
 }
 
-/// Cast `a` to `dt` (NULL arrays become typed nulls).
+/// `a` at `dt`, a type from [`common_type`] (NULL arrays become typed nulls): struct fields
+/// by name, missing fields NULL (the unification rule, `fg_tables::unify`).
 pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
     if a.data_type() == dt {
         return Ok(a.clone());
@@ -162,22 +163,35 @@ pub fn cast_to(a: &ArrayRef, dt: &DataType) -> Result<ArrayRef> {
     if a.data_type() == &DataType::Null || a.null_count() == a.len() {
         return Ok(new_null_array(dt, a.len()));
     }
-    cast(a.as_ref(), dt).map_err(|e| {
+    let fail = |e: String| {
         Error::Storage(format!(
-            "cannot store a {} value in a {dt} column: {e}",
+            "cannot store a {} value in a {dt} column{e}",
             a.data_type()
         ))
-    })
+    };
+    if fg_tables::unify(a.data_type(), dt).as_ref() == Some(dt) {
+        return fg_tables::cast_unified(a, dt).map_err(|e| fail(format!(": {e}")));
+    }
+    fg_tables::adopt(a, dt).ok_or_else(|| fail(String::new()))
 }
 
-/// Pick the column type for pieces of one column: the first non-null type.
+/// The column type for pieces of one column: their types unified (`fg_tables::unify`), or
+/// where only NULL parts conflict, the type those parts adopt (`fg_tables::widened`).
 pub fn common_type(pieces: &[&ArrayRef]) -> DataType {
-    pieces
+    let mut typed = pieces
         .iter()
-        .find(|p| p.data_type() != &DataType::Null && p.null_count() < p.len())
-        .or_else(|| pieces.iter().find(|p| p.data_type() != &DataType::Null))
-        .map(|p| p.data_type().clone())
-        .unwrap_or(DataType::Null)
+        .filter(|p| p.data_type() != &DataType::Null && p.null_count() < p.len())
+        .map(|p| p.data_type());
+    let Some(first) = typed.next() else {
+        return pieces
+            .iter()
+            .find(|p| p.data_type() != &DataType::Null)
+            .map(|p| p.data_type().clone())
+            .unwrap_or(DataType::Null);
+    };
+    typed.fold(first.clone(), |t, d| {
+        fg_tables::unify(&t, d).unwrap_or_else(|| fg_tables::widened(&t, d))
+    })
 }
 
 pub fn str_array(v: Vec<Option<String>>) -> ArrayRef {
