@@ -3297,6 +3297,7 @@ impl Server {
             fixed: Default::default(),
             recipes: Default::default(),
             refresh: Default::default(),
+            kept: Default::default(),
             limit: None,
             codes: Default::default(),
             follow: false,

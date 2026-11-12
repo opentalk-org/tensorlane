@@ -42,5 +42,10 @@ SELECT cur._id, cur.text, old.text AS before FROM clips cur JOIN (SELECT _id, te
   `p.run(clips.text)` after it takes those 20 cells from the cache.
 - Changes that cannot change results keep the cache: batch size, workers, placement,
   unrelated code and packages.
+- An edit that keeps results but changes the op's code (a faster `transcribe`) recomputes
+  every row unless the run says so: `p.run(clips.text, keep=[transcribe])`, with
+  `transcribe = fg.op(...)` the op of the edited function. Its rows stay cached, in this
+  run and later ones, until the next edit; `fg.ops.keeps` records it. It is a claim, not a
+  check: compare a `limit=20` run on new rows with the stored output first. Per-row ops only.
 - Remove what is abandoned: `del clips["text"]` removes a column's recipe and
   `p.drop("name")` a table or view. Old versions stay readable until retention.

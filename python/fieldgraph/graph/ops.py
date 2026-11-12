@@ -362,26 +362,22 @@ class Op:
                 hashes[k] = value_hash(v)
             except TypeError as e:
                 raise TypeError(f"op {self.name!r}: argument {k!r}: {e}") from None
-        key_base = blake3_hex(
-            (
-                "call|"
-                + self._op_key
-                + "|"
-                + "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
-                + "|"
-                + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
-                + "|"
-                # A call reading whole tables is a call site of those tables (by name, not
-                # version: it continues over a grown input). Per-row ops stay table-free, so a
-                # cell computed through a view of a slice is a hit for the full table.
-                + (
-                    "|".join(f"{name}@{_site(v)}" for name, v in arg_specs if isinstance(v, Column | Table))
-                    if shape in ("stream", "reduce")
-                    else ""
-                )
-            ).encode()
+        key_rest = (
+            "|".join(f"{k}={h}" for k, h in sorted(hashes.items()))
+            + "|"
+            + "|".join(f"{name}:{_arg_kind(v)}" for name, v in arg_specs)
+            + "|"
+            # A call reading whole tables is a call site of those tables (by name, not
+            # version: it continues over a grown input). Per-row ops stay table-free, so a
+            # cell computed through a view of a slice is a hit for the full table.
+            + (
+                "|".join(f"{name}@{_site(v)}" for name, v in arg_specs if isinstance(v, Column | Table))
+                if shape in ("stream", "reduce")
+                else ""
+            )
         )
-        node = CallNode(self, shape, arg_specs, consts, row_table, key_base)
+        key_base = blake3_hex(f"call|{self._op_key}|{key_rest}".encode())
+        node = CallNode(self, shape, arg_specs, consts, row_table, key_base, key_rest)
         if shape in ("row", "row_stream"):
             col = Column(row_table, f"~{node.id}", node)
             row_table._hidden[node.id] = node

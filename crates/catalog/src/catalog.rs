@@ -980,7 +980,7 @@ impl Catalog {
     }
 
     pub async fn ops(&self) -> Result<Vec<OpRow>> {
-        let rows = sqlx::query("SELECT name, op_key, code_hash, packages, reaches, init, args, defined_in_job, doc FROM ops WHERE project = $1 ORDER BY defined")
+        let rows = sqlx::query("SELECT o.name, o.op_key, o.code_hash, o.packages, o.reaches, o.init, o.args, o.defined_in_job, o.doc, k.keeps FROM ops o LEFT JOIN kept k ON k.project = o.project AND k.name = o.name AND k.op_key = o.op_key WHERE o.project = $1 ORDER BY o.defined")
             .bind(&self.project)
             .fetch_all(&self.pool)
             .await
@@ -997,7 +997,38 @@ impl Catalog {
                     args: r.try_get(6).map_err(err)?,
                     defined_in_job: r.try_get(7).map_err(err)?,
                     doc: r.try_get(8).map_err(err)?,
+                    keeps: r.try_get(9).map_err(err)?,
                 })
+            })
+            .collect()
+    }
+
+    /// Op `name` with code `op_key` uses the cells of op key `keeps` (`p.run(keep=[op])`).
+    pub async fn keep_cells(&self, name: &str, op_key: &str, keeps: &str) -> Result<()> {
+        sqlx::query("INSERT INTO kept (project, name, op_key, keeps) VALUES ($1, $2, $3, $4) ON CONFLICT (project, name, op_key) DO UPDATE SET keeps = excluded.keeps")
+            .bind(&self.project)
+            .bind(name)
+            .bind(op_key)
+            .bind(keeps)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// `(op name, op key)` → the op key whose cells it uses.
+    pub async fn kept(&self) -> Result<BTreeMap<(String, String), String>> {
+        let rows = sqlx::query("SELECT name, op_key, keeps FROM kept WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    (r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?),
+                    r.try_get(2).map_err(err)?,
+                ))
             })
             .collect()
     }
@@ -1201,6 +1232,7 @@ impl Catalog {
             "DELETE FROM drops WHERE project = $1",
             "DELETE FROM disk_cached WHERE project = $1",
             "DELETE FROM sources WHERE project = $1",
+            "DELETE FROM kept WHERE project = $1",
             "DELETE FROM projects WHERE name = $1",
         ] {
             sqlx::query(sql)
@@ -1239,13 +1271,18 @@ impl Catalog {
     /// Remove recorded op versions (`name`, `op_key`).
     pub async fn forget_ops(&self, ops: &[(String, String)]) -> Result<()> {
         for (name, key) in ops {
-            sqlx::query("DELETE FROM ops WHERE project = $1 AND name = $2 AND op_key = $3")
-                .bind(&self.project)
-                .bind(name)
-                .bind(key)
-                .execute(&self.pool)
-                .await
-                .map_err(err)?;
+            for sql in [
+                "DELETE FROM ops WHERE project = $1 AND name = $2 AND op_key = $3",
+                "DELETE FROM kept WHERE project = $1 AND name = $2 AND op_key = $3",
+            ] {
+                sqlx::query(sql)
+                    .bind(&self.project)
+                    .bind(name)
+                    .bind(key)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(err)?;
+            }
         }
         Ok(())
     }

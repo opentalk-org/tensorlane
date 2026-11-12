@@ -189,6 +189,23 @@ fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Pr
         .collect()
 }
 
+/// Ops that run under the op key of earlier code (`keep=`).
+#[derive(Default)]
+struct Kept {
+    /// Op name → the op key of the code that runs.
+    real: BTreeMap<String, Key>,
+    /// Call node → its `key_base` under the earlier code.
+    bases: BTreeMap<String, Key>,
+}
+
+/// Whether a job over `listed` runs op `op`. Unstored ops run inside whoever reads them.
+fn runs_op(index: &GraphIndex, listed: &BTreeSet<String>, op: &str) -> bool {
+    index.op(op).is_ok_and(|o| !o.options.store)
+        || listed.iter().any(|id| {
+            matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { op: o, .. }) if o == op)
+        })
+}
+
 /// The op key of a column's recipe, as `fg.ops` records it.
 fn recipe_op_key(
     index: &GraphIndex,
@@ -253,8 +270,93 @@ impl Coordinator {
         &self.catalog
     }
 
+    /// Give each op whose code keeps the cells of earlier code (`keep=`, now or in an
+    /// earlier run) the op key of that code. Returns the keys of the ops it changed, and the
+    /// `key_base` of each of their calls under the earlier code.
+    async fn kept_keys(&self, req: &mut RunRequest) -> Result<Kept> {
+        let kept = self.catalog.kept().await?;
+        let mut keeps: BTreeMap<&str, String> = BTreeMap::new();
+        if !req.keep.is_empty() {
+            let index = GraphIndex::new(&req.graph)?;
+            let (listed, _) = index.listed(&req.targets)?;
+            let ops = self.catalog.ops().await?;
+            for name in &req.keep {
+                if req.refresh.contains(name) {
+                    return Err(Error::Planning(format!(
+                        "keep= and refresh= both name op {name:?}"
+                    )));
+                }
+                if !runs_op(&index, &listed, name) {
+                    return Err(Error::Planning(format!(
+                        "keep= names op {name:?}, which this job does not run"
+                    )));
+                }
+                let key = index.op(name)?.op_key;
+                let per_row = req.graph.nodes.iter().all(|n| match &n.kind {
+                    NodeKind::Call { op, shape, .. } if op == name => *shape == Shape::Row,
+                    _ => true,
+                });
+                if !per_row {
+                    return Err(Error::Planning(format!(
+                        "keep= names op {name:?}, which is not a per-row (1→1) op: only \
+                         those keep their cells"
+                    )));
+                }
+                let hex = key.to_hex();
+                let earlier = ops
+                    .iter()
+                    .rev()
+                    .find(|o| o.name == *name && o.op_key != hex)
+                    .ok_or_else(|| {
+                        Error::Planning(format!(
+                            "keep= names op {name:?}, which never ran with other code"
+                        ))
+                    })?;
+                let earlier = kept
+                    .get(&(name.clone(), earlier.op_key.clone()))
+                    .unwrap_or(&earlier.op_key);
+                keeps.insert(name, earlier.clone());
+            }
+        }
+        let mut kept_ops = Kept::default();
+        for op in &mut req.graph.ops {
+            let hex = op.op_key.to_hex();
+            let to = match keeps.get(op.name.as_str()) {
+                Some(k) => Some(k),
+                None => kept.get(&(op.name.clone(), hex.clone())),
+            };
+            if let Some(to) = to.filter(|k| **k != hex) {
+                kept_ops.real.insert(op.name.clone(), op.op_key);
+                op.op_key = Key::from_hex(to)
+                    .ok_or_else(|| Error::Protocol(format!("bad kept op key {to:?}")))?;
+                for n in &req.graph.nodes {
+                    if let NodeKind::Call {
+                        op: o, key_rest, ..
+                    } = &n.kind
+                        && *o == op.name
+                    {
+                        let rest = key_rest.as_deref().ok_or_else(|| {
+                            Error::Planning(format!(
+                                "op {:?} keeps earlier cells, but this client sends no key_rest",
+                                op.name
+                            ))
+                        })?;
+                        kept_ops.bases.insert(
+                            n.id.clone(),
+                            Key::of(format!("call|{to}|{rest}").as_bytes()),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(kept_ops)
+    }
+
     /// Plan a run (design §3.4) and record the job. Nothing has run when this returns.
-    pub async fn submit(&self, req: RunRequest) -> Result<JobPlan> {
+    pub async fn submit(&self, mut req: RunRequest) -> Result<JobPlan> {
+        // Ops whose code keeps earlier cells run under the earlier key; `fg.ops` records
+        // their own.
+        let Kept { real, bases } = self.kept_keys(&mut req).await?;
         let index = GraphIndex::new(&req.graph)?;
         let (listed, mut live_tables) = index.listed(&req.targets)?;
         check_editable_targets(&index, &req.targets, &listed)?;
@@ -268,12 +370,7 @@ impl Coordinator {
         self.check_upstream(&index, &req, &listed, &live_tables)
             .await?;
         for op in &req.refresh {
-            // store=False ops run inside whoever reads them and have no cache to ignore.
-            let runs = index.op(op).is_ok_and(|o| !o.options.store)
-                || listed.iter().any(|id| {
-                    matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { op: o, .. }) if o == op)
-                });
-            if !runs {
+            if !runs_op(&index, &listed, op) {
                 return Err(Error::Planning(format!(
                     "refresh= names op {op:?}, which this job does not run"
                 )));
@@ -483,6 +580,7 @@ impl Coordinator {
                     args: "[]".into(),
                     defined_in_job: Some(job_id.clone()),
                     doc: doc.clone(),
+                    keeps: None,
                 })
                 .await?;
         }
@@ -529,6 +627,7 @@ impl Coordinator {
                     args: serde_json::to_string(&args).unwrap_or_default(),
                     defined_in_job: Some(job_id.clone()),
                     doc: (!doc.is_empty()).then(|| doc.join("\n")),
+                    keeps: None,
                 })
                 .await?;
         }
@@ -546,7 +645,13 @@ impl Coordinator {
                     _ => None,
                 })
                 .collect();
-            let op_key = crate::streaming::recorded_op_key(&index, &op.name, op.op_key).to_hex();
+            let code = real.get(&op.name).copied().unwrap_or(op.op_key);
+            if req.keep.contains(&op.name) && code != op.op_key {
+                self.catalog
+                    .keep_cells(&op.name, &code.to_hex(), &op.op_key.to_hex())
+                    .await?;
+            }
+            let op_key = crate::streaming::recorded_op_key(&index, &op.name, code).to_hex();
             let args: Vec<String> = calls
                 .iter()
                 .flat_map(|args| {
@@ -576,6 +681,7 @@ impl Coordinator {
                     args: args.clone(),
                     defined_in_job: Some(job_id.clone()),
                     doc: op.doc.clone(),
+                    keeps: None,
                 })
                 .await?;
             if !calls.is_empty() {
@@ -770,6 +876,7 @@ impl Coordinator {
             fixed,
             recipes: pinned,
             refresh: req.refresh.into_iter().collect(),
+            kept: bases,
             limit: req.limit,
             codes,
             follow: req.follow,

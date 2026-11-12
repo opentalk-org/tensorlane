@@ -167,8 +167,8 @@ class Project:
         (`fg node --runtime`), with the same keys."""
 
     def run(self, *targets: "Column | Table | Value", follow: bool = False,
-            refresh: Sequence["Op"] = (), limit: int | None = None,
-            name: str | None = None) -> "Job":
+            refresh: Sequence["Op"] = (), keep: Sequence["Op"] = (),
+            limit: int | None = None, name: str | None = None) -> "Job":
         """Run the nodes that produced the targets. Nothing else runs. A Table is the whole
         dataset: the node producing its rows and every current column. A Column is its op.
 
@@ -185,7 +185,9 @@ class Project:
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these
-        ops. limit: at most N rows from each root the run reads (listed sources, editable
+        ops. keep: these ops' code changed without changing results (e.g. made faster): their
+        rows computed by the code they last ran with stay cached, in this and later runs,
+        until their code changes again (fg.ops.keeps); a DDP group op cannot be kept. limit: at most N rows from each root the run reads (listed sources, editable
         tables; dev runs); a run without limit never reads its sample (docs/design.md 3.9).
         Feedback loops: listing any node runs the whole loop; it ends when its returning
         calls have returned (docs/design.md 3.10).
@@ -360,7 +362,8 @@ class PermissionDenied(Exception):
 #              args (map<utf8, utf8> of the call site's arguments: args['lr'])
 # fg.ops       name, op_key, code_hash, packages, reaches ("name=hash" per qualified name
 #              followed), init, args, defined_in_job, doc (from the docstring), current
-#              (the latest version of its name, and it still writes what it wrote)
+#              (the latest version of its name, and it still writes what it wrote),
+#              keeps (the op_key whose cached rows this version uses: p.run(keep=))
 # fg.errors    job, op, call, _id, attempts, error_type, message, traceback, time (one row
 #              per failed row or call, after its last attempt)
 # fg.logs      job, op, worker, process, time, stream ("stdout" | "stderr"), line

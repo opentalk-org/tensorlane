@@ -469,6 +469,7 @@ class Project:
         *targets: Column | Table | Value,
         follow: bool = False,
         refresh: Sequence[Op] = (),
+        keep: Sequence[Op] = (),
         limit: int | None = None,
         name: str | None = None,
     ) -> Job:
@@ -478,10 +479,13 @@ class Project:
             raise ValueError("p.run needs at least one target")
         if limit is not None and (not isinstance(limit, int) or limit < 1):
             raise ValueError("limit= is a positive int")
-        for r in refresh:
-            if not isinstance(r, Op):
-                raise TypeError("refresh= takes Ops")
-        request = self._run_request(targets, follow=follow, refresh=refresh, limit=limit, name=name)
+        for name_, ops in (("refresh", refresh), ("keep", keep)):
+            for r in ops:
+                if not isinstance(r, Op):
+                    raise TypeError(f"{name_}= takes Ops")
+        request = self._run_request(
+            targets, follow=follow, refresh=refresh, keep=keep, limit=limit, name=name
+        )
         job = Job(self, self._runtime.submit(request))
         self._bundles.recorded()
         return job
@@ -505,6 +509,7 @@ class Project:
         *,
         follow: bool = False,
         refresh: Sequence[Op] = (),
+        keep: Sequence[Op] = (),
         limit: int | None = None,
         name: str | None = None,
         idle_ms: int | None = None,
@@ -542,6 +547,7 @@ class Project:
             "targets": target_specs,
             "follow": follow,
             "refresh": [r.name for r in refresh],
+            "keep": [k.name for k in keep],
             "limit": limit,
             "name": name,
             "git_commit": commit,

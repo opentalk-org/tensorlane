@@ -43,7 +43,7 @@ Orient with one query, act with one script, verify, stop.
    | Task | Reference |
    |---|---|
    | Run an existing column or pipeline on new rows or files | [new-data.md](references/new-data.md) |
-   | Change what an op computes | [edit-op.md](references/edit-op.md) |
+   | Change what an op computes, or make it faster without recomputing | [edit-op.md](references/edit-op.md) |
    | Build a new pipeline: ops, tables, views, workers | [pipeline.md](references/pipeline.md) |
    | Train a model: metrics, checkpoints, resume | [training.md](references/training.md) |
    | Let people correct outputs (human in the loop) | [review.md](references/review.md) |

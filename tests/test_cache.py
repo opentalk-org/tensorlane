@@ -417,6 +417,44 @@ def test_refresh_ignores_the_cache(p, module):
     assert progress(j)["score"]["done"] == 1
 
 
+def test_keep_carries_the_cache_over_a_code_change_into_later_runs(p, module):
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": str(i), "text": "y" * i} for i in range(5)])
+    docs["score"] = fg.op(m.score)(docs.text)
+    docs["twice"] = fg.op(double)(docs.score)
+    assert p.run(docs.score, docs.twice).wait().status == "succeeded"
+    m = module(CODE.format(scale=1).replace("return helper(len(text))", "return len(text) * SCALE"))
+    score = fg.op(m.score)
+    docs["score"] = score(docs.text)
+    docs["twice"] = fg.op(double)(docs.score)
+    j = p.run(docs.score, docs.twice, keep=[score]).wait()
+    assert j.status == "succeeded", j._error
+    assert (progress(j)["score"]["done"], progress(j)["score"]["cached"]) == (0, 5)
+    assert progress(j)["double"]["cached"] == 5
+    docs.append([{"id": "5", "text": "yyyyy"}])
+    j = p.run(docs.score, docs.twice).wait()
+    assert (progress(j)["score"]["done"], progress(j)["score"]["cached"]) == (1, 5), "kept without keep="
+    ops = rows(p, "SELECT op_key, keeps, current FROM fg.ops WHERE name = 'score' ORDER BY current")
+    assert ops[1]["keeps"] == ops[0]["op_key"] and ops[0]["keeps"] is None
+    m = module(CODE.format(scale=2))
+    docs["score"] = fg.op(m.score)(docs.text)
+    docs["twice"] = fg.op(double)(docs.score)
+    j = p.run(docs.score).wait()
+    assert progress(j)["score"]["done"] == 6, "a later edit without keep= recomputes"
+    assert rows(p, "SELECT max(score) AS s FROM docs")[0]["s"] == 10
+
+
+def test_keep_names_an_op_with_earlier_code(p, module):
+    m = module(CODE.format(scale=1))
+    docs = p.table("docs", [{"id": "a", "text": "aa"}])
+    score = fg.op(m.score)
+    docs["score"] = score(docs.text)
+    with pytest.raises(ValueError, match="never ran with other code"):
+        p.run(docs.score, keep=[score])
+    with pytest.raises(ValueError, match="keep= and refresh= both"):
+        p.run(docs.score, keep=[score], refresh=[score])
+
+
 def test_editing_a_row_recomputes_only_it(p, module):
     m = module(CODE.format(scale=1))
     docs = p.table("docs", [{"id": "a", "text": "aa"}, {"id": "b", "text": "b"}])
