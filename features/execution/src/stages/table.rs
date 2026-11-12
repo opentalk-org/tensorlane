@@ -1406,29 +1406,32 @@ impl TableStage {
         let refresh = looped || c.refreshed;
         let recipe = ctx.recipe(&self.table, &c.name).and_then(Key::from_hex);
 
-        // Probe 1: the row already holds this cell under this key (a rerun reading its own table).
+        // Probe 1: the row already holds this cell under this key (a rerun reading its own table),
+        // computed by the current recipe, or by the earlier code `keep=` keeps (written again
+        // under this recipe, or readers would mask it as stale). A cell under any other
+        // recipe reads as NULL (`mask_stale`): it is no hit.
         let mut source: Vec<Option<(usize, usize)>> = vec![None; n];
+        let mut restamp = vec![false; n];
         if !refresh
             && c.op.options.store
             && let Some(k) = batch.column_by_name(&internal_key_column(&c.name))
         {
+            let stamps = batch.column_by_name(&internal_recipe_column(&c.name));
+            let current = recipe.map(|k| k.stored());
+            let earlier = ctx.plan.kept.get(&c.node).map(|k| k.stored());
             for (i, hit) in merge_probe(&keys, k.as_ref()).into_iter().enumerate() {
-                if hit && !failed[i] {
-                    source[i] = Some((0, i));
+                if !hit || failed[i] {
+                    continue;
                 }
+                match stamps.map(|rc| key_at(rc.as_ref(), i)) {
+                    Some(at) if at == current => {}
+                    Some(at) if earlier.is_some() && at == earlier => restamp[i] = true,
+                    Some(_) => continue,
+                    None => {}
+                }
+                source[i] = Some((0, i));
             }
         }
-        // An own hit stored under another recipe (its op's code changed under `keep=`) is
-        // written again with this one, or readers would mask it as stale.
-        let restamp: Vec<bool> = match batch.column_by_name(&internal_recipe_column(&c.name)) {
-            Some(rc) => (0..n)
-                .map(|i| {
-                    matches!(source[i], Some((0, _)))
-                        && key_at(rc.as_ref(), i) != recipe.map(|k| k.stored())
-                })
-                .collect(),
-            None => vec![false; n],
-        };
         // Probe 2: the op cache, for any table's rows.
         let want: Vec<Key> = (0..n)
             .filter(|i| !failed[*i] && source[*i].is_none())

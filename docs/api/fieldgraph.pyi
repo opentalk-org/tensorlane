@@ -65,7 +65,8 @@ def op(fn: Callable, *,
     (inside a feedback loop, streams are read live instead of in full)
     Any function that yields is a generator; if it also returns, .result is the return value.
     Each iter() over a stream parameter is a new pass from the start.
-    Classes: same rules applied to __call__. Errors: batch with yield or stream params;
+    Classes: same rules applied to __call__; an instance's close(), if any, runs before its
+    worker process exits (5 min after its project's last job on the node). Errors: batch with yield or stream params;
     by without a stream param; resume naming an unannotated param; duplicate names.
     The op's version is automatic: the code it reaches plus the versions of the packages
     that code imports (from the env's uv.lock). Formatting, comments and code no op

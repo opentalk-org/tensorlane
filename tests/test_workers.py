@@ -550,6 +550,48 @@ def test_a_worker_sizes_thread_pools_to_its_cpus(cluster, monkeypatch, module):
     assert rows(p, "SELECT n FROM nums") == [{"n": "2,2"}]
 
 
+def test_plain_workers_stop_with_their_job_and_class_workers_close_when_idle(
+    cluster, monkeypatch, module, tmp_path
+):
+    cluster.node("h1", FG_WORKER_IDLE_MS="3000")
+    m = module(
+        f"""
+        import os, pathlib
+
+        OUT = pathlib.Path({str(tmp_path)!r})
+
+        def plain(x: int) -> int:
+            (OUT / "plain.pid").write_text(str(os.getpid()))
+            return x
+
+        class Model:
+            def __init__(self):
+                (OUT / "model.pid").write_text(str(os.getpid()))
+
+            def __call__(self, x: int) -> int:
+                return x + 1
+
+            def close(self):
+                (OUT / "closed").write_text("yes")
+        """
+    )
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": "0", "x": 1}])
+    plain, model = fg.op(m.plain), fg.op(m.Model)
+    t["a"] = plain(t.x)
+    t["b"] = model(t.x)
+    p.worker("plain_w", ops=[plain])
+    p.worker("model_w", ops=[model])
+    assert p.run(t.a, t.b).wait(120).status == "succeeded"
+    plain_pid, model_pid = (int((tmp_path / f).read_text()) for f in ("plain.pid", "model.pid"))
+    wait_for(
+        lambda: not pathlib.Path(f"/proc/{plain_pid}").exists(), 20, "the plain worker to stop with its job"
+    )
+    assert pathlib.Path(f"/proc/{model_pid}").exists(), "a class worker waits for the next job"
+    wait_for(lambda: not pathlib.Path(f"/proc/{model_pid}").exists(), 40, "the idle class worker to stop")
+    assert (tmp_path / "closed").read_text() == "yes", "close() ran before it exited"
+
+
 def test_unix_socket_when_shared_memory_is_off(cluster, monkeypatch, module, counter):
     cluster.node("h1", FG_TRANSPORTS="unix,tcp")
     m = counted_ops(module, counter.path)

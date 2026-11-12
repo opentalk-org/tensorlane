@@ -41,6 +41,9 @@ mod actors;
 const UPDATE_POLL: Duration = Duration::from_secs(5);
 const UPDATE_RETRY: Duration = Duration::from_secs(600);
 
+/// How long a stopped worker process has to run its instances' `close()` and exit.
+const STOP_GRACE: Duration = Duration::from_secs(30);
+
 /// The variables that size BLAS, OpenMP (torch), Rayon (tokenizers) and polars thread pools.
 const THREAD_VARS: [&str; 7] = [
     "OMP_NUM_THREADS",
@@ -941,8 +944,7 @@ impl NodeHost {
                     let job = args["job"].as_str().unwrap_or_default().to_string();
                     let gone = node.jobs.lock().unwrap().remove(&job);
                     if let Some(j) = gone {
-                        let after = node.idle_after(&j.plan);
-                        node.clone().reap_later(j.project.clone(), after);
+                        node.clone().job_ended(j.project.clone(), &j.plan);
                     }
                 }
                 Message::Request { method, args, .. } if method == "edit" => {
@@ -1320,8 +1322,7 @@ impl NodeHost {
         flush.send().await;
         if whole {
             self.jobs.lock().unwrap().remove(&job_id);
-            self.clone()
-                .reap_later(project.clone(), self.idle_after(&job.plan));
+            self.clone().job_ended(project.clone(), &job.plan);
         }
         a.and(b)
     }
@@ -1335,9 +1336,32 @@ impl NodeHost {
         }
     }
 
-    /// Stop a project's worker processes once it has had no job here for `after`. With
-    /// no job of the project running, its blobs that no `disk_cache=True` table or call value named go now.
-    fn reap_later(self: Arc<Self>, project: String, after: Duration) {
+    /// After a job of `project` ends here: processes that hold no instance of a class op
+    /// stop at once, the others after `idle_after` without a job (a loaded model is worth
+    /// keeping for the next job; a plain function is not).
+    fn job_ended(self: Arc<Self>, project: String, plan: &JobPlan) {
+        let classes: HashSet<String> = plan
+            .graph
+            .ops
+            .iter()
+            .filter(|o| o.is_class)
+            .map(|o| o.name.clone())
+            .collect();
+        self.clone()
+            .reap_later(project.clone(), Duration::ZERO, Some(classes));
+        let after = self.idle_after(plan);
+        self.reap_later(project, after, None);
+    }
+
+    /// Stop a project's worker processes once it has had no job here for `after`; with
+    /// `plain`, only those serving none of these class ops. With no job of the project
+    /// running, its blobs that no `disk_cache=True` table or call value named go now.
+    fn reap_later(
+        self: Arc<Self>,
+        project: String,
+        after: Duration,
+        plain: Option<HashSet<String>>,
+    ) {
         tokio::spawn(async move {
             let idle = |node: &Self| {
                 !node
@@ -1368,6 +1392,14 @@ impl NodeHost {
                 let ids: Vec<String> = all
                     .values()
                     .filter(|p| p.project == project && !p.hand_started)
+                    .filter(|p| {
+                        plain.as_ref().is_none_or(|classes| {
+                            let ops = &p.spec.lock().unwrap().ops;
+                            // A worker naming no ops serves every op of the job.
+                            !(ops.is_empty() && !classes.is_empty()
+                                || ops.iter().any(|o| classes.contains(o)))
+                        })
+                    })
                     .map(|p| p.id.clone())
                     .collect();
                 ids.iter().filter_map(|id| all.remove(id)).collect()
@@ -3181,7 +3213,24 @@ fn stop_processes(procs: Vec<Arc<Proc>>) {
                 tokio::spawn(async move { peer.close().await });
             }
             (true, None) => {}
-            (false, _) => kill(p.pid.load(Ordering::SeqCst)),
+            // Closing its connection lets the process call its instances' `close()` and
+            // exit; one still alive after `STOP_GRACE` is killed.
+            (false, peer) => {
+                let pid = p.pid.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let alive = || pid > 0 && Path::new(&format!("/proc/{pid}")).exists();
+                    if let Some(peer) = peer {
+                        peer.close().await;
+                        let until = tokio::time::Instant::now() + STOP_GRACE;
+                        while alive() && tokio::time::Instant::now() < until {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                    }
+                    if alive() {
+                        kill(pid);
+                    }
+                });
+            }
         }
     }
 }

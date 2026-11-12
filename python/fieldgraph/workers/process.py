@@ -351,6 +351,7 @@ def main() -> None:
     while True:
         got = link.recv()
         if got is None:
+            worker.close()
             return
         header, body = got
         m = json.loads(header)

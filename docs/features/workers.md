@@ -91,7 +91,7 @@ The CLI is frozen (`docs/api/fieldgraph.pyi`); everything else is an environment
 | `FG_CACHE_ROOT` | `fg node` | Machine cache: `<root>/uv`, `<root>/envs` | `/var/cache/fg` |
 | `FG_DISK_CACHE` | `fg node`, test mode | Bytes each project's disk cache keeps (blobs, and blocks of Lance files of `disk_cache=True` tables; design §7); past it the least recently read go (fetched again from the store when read); a soft bound (design §7) | `64GB` |
 | `FG_COMMIT_INTERVAL_MS` | `fg node`, test mode | Commit interval (design §7) | `10000` (test mode: `200`) |
-| `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes stop after it has had no job on the node this long | `300000` |
+| `FG_WORKER_IDLE_MS` | `fg node` | A project's worker processes that hold a class op's instance stop after it has had no job on the node this long; the others stop when its job ends | `300000` |
 | `FG_TRANSPORTS` | any process | Allowed transports (`shm,unix,tcp`); tests use it to force one | all |
 | `FG_SHM_DIR` | any process | Where shared-memory segments live | `/dev/shm` |
 | `FG_NO_CGROUP` | `fg node` | Run process workers without cgroups, so without memory or CPU limits | unset |
@@ -137,7 +137,10 @@ At `p.run` the coordinator places every worker definition before it records the 
 
 - A node runtime starts the processes placed on it when it gets the job's `Lease`. A
   process outlives jobs: the next job of the project sends it `Assign` and reuses it.
-  When a project has had no job on the node for `FG_WORKER_IDLE_MS`, its processes stop.
+  When a job ends, its project's processes that hold no class op instance stop. The
+  others, which keep a loaded model for the next job, stop once the project has had no job
+  on the node for `FG_WORKER_IDLE_MS`. A stopping process calls each instance's `close()`,
+  if it has one, and exits; one still running after 30 s is killed.
 - `fg worker stop NAME` (with `FG_CLUSTER`, `FG_PROJECT`) stops the processes of worker
   `NAME` on every node now, those started by hand too: the node kills those it started and
   closes the connection of the others, which then exit. While a job holds one of them it

@@ -364,6 +364,19 @@ class InProcessWorker:
             raise KeyError(f"unknown node {node_id} in the code of job {job}")
         return node
 
+    def close(self) -> None:
+        """Before the process exits: each loaded class op instance's `close()`, if it has
+        one (free a model, flush a file); an error there is printed, not raised."""
+        with self.lock:
+            instances, self.instances = list(self.instances.values()), {}
+        for inst in instances:
+            close = getattr(inst, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001 - the process is exiting either way
+                    traceback.print_exc()
+
     def _callable(self, node: CallNode) -> Callable[..., Any]:
         op = node.op
         if not op._is_class:
