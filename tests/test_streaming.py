@@ -485,6 +485,25 @@ def test_value_argument_of_a_batched_op_is_one_value(p):
     assert rows(p, "SELECT plus FROM t ORDER BY _pos") == [{"plus": 3}, {"plus": 4}, {"plus": 5}]
 
 
+def test_call_sites_of_one_batched_op_each_get_their_own_value_field(p):
+    def bounds(xs: Iterable[dict]) -> dict:
+        xs = [r["x"] for r in xs]
+        return {"lo": min(xs), "hi": max(xs)}
+
+    def add(x: list[int], n: int) -> list[int]:
+        return [v + n for v in x]
+
+    stats = fg.op(bounds)(numbered(p, "train", 3, start=10))  # lo 10, hi 12
+    t = numbered(p, "t", 3)
+    add = fg.op(add, batch=fg.Batch(max_items=8))
+    t["plus_lo"] = add(t.x, n=stats.lo)
+    t["plus_hi"] = add(t.x, n=stats.hi)
+    job = p.run(stats, t.plus_lo, t.plus_hi).wait()
+    assert job.status == "succeeded", job._error
+    got = rows(p, "SELECT plus_lo, plus_hi FROM t ORDER BY _pos")
+    assert got == [{"plus_lo": 10 + i, "plus_hi": 12 + i} for i in range(3)]
+
+
 def test_calls_taking_different_values_are_different_call_sites(p):
     def fit(xs: Iterable[dict]) -> int:
         return sum(r["x"] for r in xs)

@@ -175,10 +175,10 @@ def test_a_step_the_script_does_not_define_is_checked_against_its_current_recipe
     assert q.run(v).wait().status == "succeeded", "a view not reading t.d does not check it"
 
 
-def test_a_step_with_no_recorded_code_is_checked_against_the_graph_its_job_ran(tmp_path):
-    """A store from before code keys were recorded: the code of a step is derived from the
-    graph its job ran; with no graph either, the step counts as behind. Each script runs in
-    a process of its own, as it would on such a store."""
+def test_a_step_whose_job_recorded_no_code_counts_as_behind(tmp_path):
+    """A catalog rebuilt from commit logs that do not carry a job's code keys: a step that
+    job computed counts as behind, whatever graph the job ran. Each script runs in a
+    process of its own, as it would on such a store."""
     import sqlite3
 
     (tmp_path / "lib.py").write_text(SLOW_ADD)
@@ -213,9 +213,6 @@ def test_a_step_with_no_recorded_code_is_checked_against_the_graph_its_job_ran(t
 
     assert run(1, "d").strip() == "succeeded"
     catalog("DELETE FROM codes")
-    assert run(1, "w").strip() == "succeeded", "the code its job ran is the code here"
-    assert re.search(r"t\.d: op 'add' changed since job \S+ computed it", run(10, "w"))
-    catalog("DELETE FROM job_graphs")
     assert re.search(r"t\.d: job \S+ recorded no code for it", run(1, "w"))
 
 
@@ -995,6 +992,18 @@ def test_refreshing_an_op_the_job_does_not_run_is_an_error(p):
     with pytest.raises(Exception, match="plus_one"):
         p.run(t.y, refresh=[other])
     assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
+
+
+def test_refreshing_an_unstored_op_the_job_does_not_reach_is_an_error(p):
+    t = p.table("t", [{"id": "a", "x": 1}])
+    t["y"] = fg.op(double)(t.x)
+    unstored = fg.op(plus_one)
+    t["w"] = fg.op(add)(unstored(t.x), k=10)  # an unnamed output is not stored
+    with pytest.raises(Exception, match="plus_one"):
+        p.run(t.y, refresh=[unstored])
+    assert rows(p, "SELECT count(*) AS n FROM fg.jobs") == [{"n": 0}]
+    assert p.run(t.w, refresh=[unstored]).wait().status == "succeeded", "t.w reads it"
+    assert rows(p, "SELECT w FROM t") == [{"w": 12}]
 
 
 def test_changing_a_recipe_hides_stale_cells(p):

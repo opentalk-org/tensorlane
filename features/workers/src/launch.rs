@@ -356,16 +356,16 @@ pub(crate) async fn kill_scope(l: &Launch) {
 }
 
 /// Forget a finished scope (a failed one stays to keep its `memory.events`), so the slot's
-/// next process can take the same name.
+/// next process can take the same name. A scope whose killed process systemd missed stays
+/// active with no tasks: it is stopped first.
 pub(crate) fn reset_unit(l: &Launch) {
-    let _ = std::process::Command::new("systemctl")
-        .args([
-            "--user",
-            "reset-failed",
-            &format!("{}.scope", cgroup_unit(l)),
-        ])
-        .stderr(std::process::Stdio::null())
-        .status();
+    let unit = format!("{}.scope", cgroup_unit(l));
+    for verb in ["stop", "reset-failed"] {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", verb, &unit])
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
 }
 
 pub(crate) fn which(program: &str) -> Option<PathBuf> {
@@ -457,5 +457,38 @@ mod tests {
             k3s_pod(&l, "n", "fg")["spec"]["containers"][0]["command"],
             json!(l.argv)
         );
+    }
+
+    /// A slot's previous scope still active (systemd missed its killed process) would refuse
+    /// the next process its name forever.
+    #[test]
+    fn reset_unit_frees_the_name_of_a_scope_still_active() {
+        if !cgroups_delegated() {
+            return;
+        }
+        let l = Launch {
+            id: format!("reset-test-{}", std::process::id()),
+            ..launch(0.0)
+        };
+        let unit = format!("{}.scope", cgroup_unit(&l));
+        let mut old = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet"])
+            .arg(format!("--unit={}", cgroup_unit(&l)))
+            .args(["sleep", "60"])
+            .spawn()
+            .unwrap();
+        let active = || {
+            std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", &unit])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !active() {
+            assert!(std::time::Instant::now() < deadline, "{unit} never started");
+        }
+        reset_unit(&l);
+        assert!(!active(), "{unit} is still active");
+        let _ = old.wait();
     }
 }

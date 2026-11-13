@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema};
 use fg_batching::{Batcher, Dispatch, Outcome, Policy};
 use fg_core::{Error, Result};
 use fg_graph::GraphIndex;
-use fg_protocol::{ArgSpec, ArgValue, BatchSpec, Cost, NodeKind, NodeSpec};
+use fg_protocol::{ArgSpec, BatchSpec, Cost, NodeKind, NodeSpec};
 
 use super::{report_logs, with_retries};
 use crate::runtime::Ctx;
@@ -367,29 +367,15 @@ async fn costs(
     })
 }
 
-/// The batching queue of an op for one set of plain arguments and one input schema (rows
-/// can share a batch only if the function gets the same constants for all of them).
+/// The batching queue of one call site for one input schema: the worker runs a batch as the
+/// call site it names (its constants, its `Value` fields).
 fn batcher(
     ctx: &Arc<Ctx>,
     c: &ColumnPlan,
     spec: &BatchSpec,
     input: &RecordBatch,
 ) -> Batcher<RowsResponse> {
-    let consts: Vec<String> = c
-        .args
-        .iter()
-        .filter_map(|a| match &a.value {
-            ArgValue::Const { hash, .. } => Some(format!("{}={}", a.param, hash.to_hex())),
-            ArgValue::Secret { name } => Some(format!("{}=secret:{name}", a.param)),
-            _ => None,
-        })
-        .collect();
-    let key = format!(
-        "{}|{}|{:?}",
-        c.op.name,
-        consts.join(","),
-        input.schema().fields()
-    );
+    let key = format!("{}|{}|{:?}", c.op.name, c.node, input.schema().fields());
     let processes = ctx
         .plan
         .graph

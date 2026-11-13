@@ -1572,3 +1572,24 @@ def test_a_stored_record_column_gains_a_field(p, module):
     assert got == [{"site": f"s{i}", "total": i + 0.5} for i in range(3)]
     assert [c.site for c in p.get(src.calib)] == ["s0", "s1", "s2"]
     assert rows(p, "SELECT gain FROM calib_gains ORDER BY gain") == [{"gain": float(i)} for i in range(3)]
+
+
+def labelled(x: int) -> dict:
+    return {"a": x, "b": f"s{x}"}
+
+
+def unlabelled(x: int) -> dict:
+    return {"a": x + 1, "b": None}
+
+
+def test_a_new_recipe_whose_records_leave_a_field_none_keeps_the_column_shape(p):
+    """A field None in every record of a new recipe's first commit fits the stored type:
+    the column keeps that field, NULL in the new cells, rather than being retyped."""
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(3)])
+    t["d"] = fg.op(labelled)(t.x)
+    assert p.run(t.d).wait().status == "succeeded"
+    t["d"] = fg.op(unlabelled)(t.x)
+    j = p.run(t.d).wait()
+    assert j.status == "succeeded", j._error
+    got = rows(p, "SELECT d.a AS a, d.b AS b FROM t ORDER BY _pos")
+    assert got == [{"a": i + 1, "b": None} for i in range(3)]

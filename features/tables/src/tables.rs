@@ -1029,14 +1029,14 @@ impl Tables {
         Ok(ds.version().version)
     }
 
-    /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced. Which
-    /// is which comes from one probe of the `_id` index per commit; Lance's merge would
-    /// build a hash table of the whole table's ids instead.
+    /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced, in one
+    /// commit. Which is which comes from one probe of the `_id` index per commit; Lance's
+    /// merge would build a hash table of the whole table's ids instead.
     /// `absent`: the table's columns none of the written batches had, null in `batch`.
     async fn merge_rows(
         &self,
         table: &str,
-        mut ds: Dataset,
+        ds: Dataset,
         batch: RecordBatch,
         absent: &[String],
     ) -> Result<Dataset> {
@@ -1044,28 +1044,27 @@ impl Tables {
         let existing = existing_rows(&ds, &batch).await?;
         check_duplicates(table, &batch, &existing)?;
         let batch = carry_cells(&ds, batch, &existing, absent).await?;
-        let ids = batch.column_by_name("_id").unwrap().as_string::<i32>();
-        let replaced: Vec<&str> = (0..batch.num_rows())
-            .map(|i| ids.value(i))
-            .filter(|id| existing.contains_key(*id))
-            .collect();
-        for chunk in replaced.chunks(DELETE_CHUNK) {
-            let list = chunk
-                .iter()
-                .map(|id| format!("'{}'", id.replace('\'', "''")))
-                .collect::<Vec<_>>()
-                .join(",");
-            ds.delete(&format!("_id IN ({list})")).await.map_err(lerr)?;
-        }
+        let replaced: Vec<&str> = existing.keys().map(String::as_str).collect();
         let batch = crate::order::sort_by_pos(batch)?;
-        let schema = batch.schema();
-        ds.append(
-            RecordBatchIterator::new([Ok(batch)], schema),
-            Some(write_params()),
-        )
-        .await
-        .map_err(lerr)?;
-        Ok(ds)
+        let append = lance::dataset::InsertBuilder::new(Arc::new(ds.clone()))
+            .with_params(&WriteParams {
+                mode: WriteMode::Append,
+                session: Some(ds.session()),
+                ..write_params()
+            })
+            .execute_uncommitted(vec![batch])
+            .await
+            .map_err(lerr)?;
+        let lance::dataset::transaction::Operation::Append { fragments } = append.operation else {
+            return Err(Error::Storage(
+                "an append prepared as another operation".into(),
+            ));
+        };
+        let tx = replacing(&ds, fragments, &replaced).await?;
+        lance::dataset::CommitBuilder::new(Arc::new(ds))
+            .execute(tx)
+            .await
+            .map_err(lerr)
     }
 
     /// Rewrite `table`'s small fragments into large ones, so its manifest, which every
@@ -2816,8 +2815,8 @@ fn without_nulls(f: &Field, a: &ArrayRef) -> Option<(Field, ArrayRef)> {
     }
 }
 
-/// Cells of a recipe the stored column holds no cell of, of another type than it stores
-/// (an op whose output type changed): the column is dropped, and `add_missing_columns`
+/// Cells of a recipe the stored column holds no cell of, of a type the stored one does not
+/// hold (an op whose output type changed): the column is dropped, and `add_missing_columns`
 /// adds it back with their type and metadata, its other cells NULL (they are stale, design
 /// §3.3). The type unification rule holds within one recipe only. Should the process stop
 /// in between, the next write adds the column back the same way.
@@ -2836,7 +2835,12 @@ async fn retype_for_recipe(ds: &mut Dataset, batch: &RecordBatch) -> Result<()> 
             continue;
         };
         let stored_arrow = Field::from(&stored);
-        if stored_arrow.data_type() == f.data_type() && kind_of(&stored_arrow) == kind_of(f) {
+        // Cells that fit the stored type (struct fields None in the whole batch, left out by
+        // `drop_null_columns`) are cast to it: not a type change.
+        if kind_of(&stored_arrow) == kind_of(f)
+            && unify(stored_arrow.data_type(), f.data_type()).as_ref()
+                == Some(stored_arrow.data_type())
+        {
             continue;
         }
         let Some(recipes) = recipes.as_any().downcast_ref::<FixedSizeBinaryArray>() else {
@@ -3511,6 +3515,36 @@ mod tests {
                 ("d".into(), None),
             ]
         );
+    }
+
+    /// An upsert replacing a row commits its delete and its append together: no version
+    /// lacks the row.
+    #[tokio::test]
+    async fn every_version_of_an_upsert_holds_the_rows_it_replaces() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        t.upsert_rows("t", vec![rows(&["a", "b"], &[1, 2], 0)])
+            .await
+            .unwrap();
+        let before = t.latest_version("t").await.unwrap().unwrap();
+        let after = t
+            .upsert_rows("t", vec![rows(&["a"], &[10], 0), rows(&["c"], &[3], 2)])
+            .await
+            .unwrap()
+            .unwrap();
+        for v in before + 1..=after {
+            let n = t
+                .at("t", v)
+                .await
+                .unwrap()
+                .count_rows(Some("_id = 'a'".into()))
+                .await
+                .unwrap();
+            assert_eq!(n, 1, "version {v}");
+        }
     }
 }
 

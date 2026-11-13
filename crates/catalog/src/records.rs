@@ -181,7 +181,7 @@ pub enum WriterCode {
     /// The job recorded code keys, none for this part: it committed rows whose cells of the
     /// part it did not compute.
     NotComputed,
-    /// The job recorded no code keys at all (a store from before 0.4.0, or a catalog rebuilt
-    /// without them).
+    /// The job recorded no code keys at all (a catalog rebuilt from commit logs without
+    /// them).
     Unrecorded,
 }

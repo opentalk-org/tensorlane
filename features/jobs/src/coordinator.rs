@@ -158,22 +158,11 @@ enum Stored {
     /// The newest job, which did not complete, computed some rows with other code than an
     /// older job left in the others.
     Mixed { newest: String, older: String },
-    /// A job wrote it whose code is not recorded and cannot be derived.
+    /// A job wrote it that recorded no code (a catalog rebuilt from commit logs without it).
     Unknown(String),
     /// Computed by a step exempt from the code check (a source, a loop, an actor), or by
     /// no job.
     Exempt,
-}
-
-/// A part's code key derived from an earlier job's graph.
-enum Derived {
-    Code(String),
-    /// The step is exempt from the code check.
-    Exempt,
-    /// The graph does not define the part: the job did not compute it.
-    NotDefined,
-    /// No graph is recorded.
-    NoGraph,
 }
 
 /// A progress row at zero for every listed op and view.
@@ -189,12 +178,12 @@ fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Pr
         .collect()
 }
 
-/// Whether a job over `listed` runs op `op`. Unstored ops run inside whoever reads them.
+/// Whether a job over `listed` runs op `op`. `listed` holds the unstored nodes the listed
+/// ones read (`GraphIndex::listed`).
 fn runs_op(index: &GraphIndex, listed: &BTreeSet<String>, op: &str) -> bool {
-    index.op(op).is_ok_and(|o| !o.options.store)
-        || listed.iter().any(|id| {
-            matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { op: o, .. }) if o == op)
-        })
+    listed.iter().any(
+        |id| matches!(index.node(id).map(|n| &n.kind), Ok(NodeKind::Call { op: o, .. }) if o == op),
+    )
 }
 
 /// The op key of a column's recipe, as `fg.ops` records it.
@@ -956,8 +945,6 @@ impl Coordinator {
                 .or_default()
                 .insert(r.column, r.version);
         }
-        // The graphs of earlier jobs whose code keys are derived from what they ran.
-        let mut graphs: HashMap<String, Option<fg_protocol::GraphSpec>> = HashMap::new();
         // A step's name → the names of the unlisted steps that read it.
         let mut readers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         // A step's name → why it is not current, and its node when the script defines it.
@@ -1091,7 +1078,7 @@ impl Coordinator {
                     if writers_rows {
                         continue;
                     }
-                    let stored = self.stored_code(list, table, part, &mut graphs).await?;
+                    let stored = Self::stored_code(list);
                     let (current, what) = match n {
                         Some(n) => {
                             let exempt = in_loops.contains(&n.id)
@@ -1124,8 +1111,8 @@ impl Coordinator {
                              than job {older}"
                         ),
                         Stored::Unknown(job) => format!(
-                            "job {job} recorded no code for it (a store from before 0.4.0, or a \
-                             catalog rebuilt from commit logs without it): run it again"
+                            "job {job} recorded no code for it (a catalog rebuilt from commit \
+                             logs without it): run it again"
                         ),
                     };
                     if n.is_none() {
@@ -1231,83 +1218,26 @@ impl Coordinator {
 
     /// The code a part's stored cells were computed with, from the jobs that committed it
     /// (`Catalog::writers`, newest first).
-    async fn stored_code(
-        &self,
-        writers: &[fg_catalog::Writer],
-        table: &str,
-        part: &str,
-        graphs: &mut HashMap<String, Option<fg_protocol::GraphSpec>>,
-    ) -> Result<Stored> {
+    fn stored_code(writers: &[fg_catalog::Writer]) -> Stored {
         let mut codes: Vec<(&str, String)> = Vec::new();
         for w in writers {
             let code = match &w.code {
                 WriterCode::Recorded(c) => c.clone(),
                 WriterCode::NotComputed => continue,
-                WriterCode::Unrecorded => {
-                    match self.derived_code(&w.job, table, part, graphs).await? {
-                        Derived::Code(c) => c,
-                        Derived::Exempt => return Ok(Stored::Exempt),
-                        Derived::NotDefined => continue,
-                        Derived::NoGraph => return Ok(Stored::Unknown(w.job.clone())),
-                    }
-                }
+                WriterCode::Unrecorded => return Stored::Unknown(w.job.clone()),
             };
             codes.push((&w.job, code));
         }
         let Some((newest, code)) = codes.first().cloned() else {
-            return Ok(Stored::Exempt);
+            return Stored::Exempt;
         };
         match codes.iter().find(|(_, c)| *c != code) {
-            Some((older, _)) => Ok(Stored::Mixed {
+            Some((older, _)) => Stored::Mixed {
                 newest: newest.to_string(),
                 older: older.to_string(),
-            }),
-            None => Ok(Stored::Current(code, newest.to_string())),
+            },
+            None => Stored::Current(code, newest.to_string()),
         }
-    }
-
-    /// The code key of `part` of `table` in the graph job `job` was submitted with, for a
-    /// job that recorded none (it ran before code keys were recorded).
-    async fn derived_code(
-        &self,
-        job: &str,
-        table: &str,
-        part: &str,
-        graphs: &mut HashMap<String, Option<fg_protocol::GraphSpec>>,
-    ) -> Result<Derived> {
-        if !graphs.contains_key(job) {
-            let graph = self
-                .catalog
-                .job_graph(job)
-                .await?
-                .and_then(|g| serde_json::from_str(&g).ok());
-            graphs.insert(job.to_string(), graph);
-        }
-        let Some(graph) = &graphs[job] else {
-            return Ok(Derived::NoGraph);
-        };
-        let index = GraphIndex::new(graph)?;
-        let node = match part {
-            "" => index.producers(table).first().copied(),
-            c => index.column_node(table, c),
-        };
-        let Some(n) = node.filter(|n| index.stores(n)) else {
-            return Ok(Derived::NotDefined);
-        };
-        let code = crate::streaming::code_key(&index, n).to_hex();
-        let exempt = index.reads(n).is_empty() && index.deps(n).is_empty()
-            || index.loops().into_iter().flatten().any(|id| id == n.id)
-            || matches!(
-                &n.kind,
-                NodeKind::Call {
-                    shape: Shape::Actor,
-                    ..
-                }
-            );
-        Ok(match exempt {
-            true => Derived::Exempt,
-            false => Derived::Code(code),
-        })
     }
 
     /// The code key of the current definition of a part the script does not define: a
