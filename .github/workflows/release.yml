@@ -61,6 +61,10 @@ jobs:
           ls -l dist
           size=$(stat -c %s dist/*.whl)
           test "$size" -lt 100000000 || { echo "wheel is $size bytes"; exit 1; }
+      - name: The extension uses no static TLS (other libraries loaded after it need glibc's reserve)
+        run: |
+          python3 -c "import zipfile,glob; z=zipfile.ZipFile(glob.glob('dist/*.whl')[0]); [z.extract(n,'whl') for n in z.namelist() if '_native' in n]"
+          ! readelf -dW whl/fieldgraph/_native*.so | grep -q STATIC_TLS
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"

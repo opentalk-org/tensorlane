@@ -4,7 +4,7 @@ members = ["crates/*", "features/*", "apps/*", "benches"]
 exclude = ["crates/deps-dylib"]
 
 [workspace.package]
-version = "0.4.21"
+version = "0.4.22"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -65,7 +65,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "s
 sha2 = "0.10"
 thiserror = "2"
 anyhow = "1"
-mimalloc = { version = "0.1", default-features = false, features = ["v3"] }
+# local_dynamic_tls: `_native` is dlopen-ed by Python; initial-exec TLS would use up glibc's
+# static TLS reserve and keep later libraries (libgomp via torch/sklearn) from loading.
+mimalloc = { version = "0.1", default-features = false, features = ["v3", "local_dynamic_tls"] }
 futures = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
