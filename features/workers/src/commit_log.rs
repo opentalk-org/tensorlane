@@ -79,7 +79,11 @@ struct Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.holder.release(self.bytes);
+        // Releasing nothing would wake the commits waiting for room, which send another
+        // empty commit (`NodeLog::now`): a busy loop.
+        if self.bytes > 0 {
+            self.holder.release(self.bytes);
+        }
     }
 }
 
@@ -131,6 +135,16 @@ impl NodeLog {
 
     /// Write the log now with every commit queued so far.
     pub async fn flush(&self) {
+        if let Some(rx) = self.now(self.outputs.holder.clone()).await {
+            let _ = rx.await;
+        }
+    }
+
+    /// Make the log due now: an empty urgent commit.
+    async fn now(
+        &self,
+        holder: Arc<fg_core::Holder>,
+    ) -> Option<oneshot::Receiver<Result<Option<u64>>>> {
         let (done, rx) = oneshot::channel();
         let p = Pending {
             job: String::new(),
@@ -143,11 +157,9 @@ impl NodeLog {
             due: Due::Now,
             result: Ok(None),
             done,
-            _held: self.hold(0, "", "").await,
+            _held: Held { holder, bytes: 0 },
         };
-        if self.tx.send(p).await.is_ok() {
-            let _ = rx.await;
-        }
+        self.tx.send(p).await.ok().map(|_| rx)
     }
 
     /// Hold `bytes` of the budget for a commit of `job` to `table`; the first queued commit
@@ -167,6 +179,9 @@ impl NodeLog {
                 holder.take_floor(bytes);
                 break;
             }
+            // Room comes back once the queued commits are logged: log them now, not at the
+            // next tick.
+            self.now(holder.clone()).await;
             waiting.round(|| {
                 format!(
                     "a commit of job {job} to {table} waits for {bytes} bytes of the commit log's {cap} ({} held by commits not yet logged)",
@@ -962,6 +977,24 @@ mod tests {
         assert!(
             futures::poll!(errors.as_mut()).is_ready(),
             "an error row goes while outputs wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_waiting_for_room_makes_the_log_due_now() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let (tx, mut rx) = mpsc::channel(1);
+        let log = NodeLog {
+            tx,
+            ..test_log(&budget, 200)
+        };
+        let _queued = log.hold(200, "job-1", "t").await;
+        let more = log.hold(10, "job-1", "t");
+        tokio::pin!(more);
+        assert!(futures::poll!(more.as_mut()).is_pending(), "over the cap");
+        assert!(
+            rx.try_recv().is_ok_and(|p| p.due.urgent()),
+            "the queued commits are logged now, not at the next tick"
         );
     }
 
