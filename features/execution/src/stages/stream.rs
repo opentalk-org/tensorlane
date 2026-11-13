@@ -1277,14 +1277,6 @@ impl StreamStage {
                             sink.flush().await?;
                         }
                     }
-                    // `FOR VERSION AS OF '<call id>'`: the rows this call read.
-                    for s in &cursor.streams {
-                        if let Some(last) = s.passes.first()
-                            && last.version > 0
-                        {
-                            ctx.tables.tag(&s.table, &call_id, last.version).await?;
-                        }
-                    }
                     let cursor_json = cursor.to_json();
                     let slot = self.slot().await?;
                     ctx.control

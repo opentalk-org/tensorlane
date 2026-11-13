@@ -763,9 +763,6 @@ impl SqlEngine {
             }
             VersionRef::Id(id) if id.starts_with("call-") => {
                 let Some(call) = self.catalog.call(id).await? else {
-                    if self.tables.tag_version(table, id).await?.is_some() {
-                        return Ok((self.tables.at_tag(table, id).await?, None));
-                    }
                     return Err(Error::NotFound(format!("call {id}")));
                 };
                 if call.status == "running" {
@@ -782,9 +779,6 @@ impl SqlEngine {
                         .await
                         .map_err(|e| gone_or(e, &call.job, table))?;
                     return Ok((ds, read.rows));
-                }
-                if self.tables.tag_version(table, id).await?.is_some() {
-                    return Ok((self.tables.at_tag(table, id).await?, None));
                 }
                 if self.catalog.is_collected(&call.job).await? {
                     return Err(Error::VersionGone(format!(

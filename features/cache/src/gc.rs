@@ -172,6 +172,21 @@ pub(crate) async fn tag_job(catalog: &Catalog, tag: &str) -> Result<Option<Strin
     Ok(None)
 }
 
+/// Every (table, version) a call's cursor names.
+fn cursor_reads(cursor: &str) -> Vec<(String, u64)> {
+    let entries: Vec<serde_json::Value> = serde_json::from_str(cursor).unwrap_or_default();
+    entries
+        .iter()
+        .filter_map(|e| {
+            Some((
+                e.get("table")?.as_str()?.to_string(),
+                e.get("version")?.as_u64()?,
+            ))
+        })
+        .filter(|(_, v)| *v > 0)
+        .collect()
+}
+
 /// The datasets of the project: its tables and views, and an op cache per op name.
 pub(crate) async fn dataset_names(catalog: &Catalog) -> Result<Vec<String>> {
     let mut names: Vec<String> = catalog
@@ -222,6 +237,21 @@ pub async fn collect(
         jobs.blob_cutoff = now.min(jobs.active_since);
     }
     let mut report = GcReport::default();
+    // The versions finished calls read (their cursors): tagged here, off the call's path, so
+    // they stay as long as their job's tags would.
+    let mut call_reads: HashMap<String, Vec<(String, u64)>> = HashMap::new();
+    for c in catalog.calls().await? {
+        if c.status == "running" || jobs.dropped.contains(&c.job) || jobs.collected.contains(&c.job)
+        {
+            continue;
+        }
+        for (table, version) in c.cursor.as_deref().map(cursor_reads).unwrap_or_default() {
+            call_reads
+                .entry(table)
+                .or_default()
+                .push((c.id.clone(), version));
+        }
+    }
 
     let deleted_recipes: Vec<(String, String)> = catalog
         .current_recipes()
@@ -279,6 +309,14 @@ pub async fn collect(
             report
                 .columns_dropped
                 .extend(drop.iter().map(|c| format!("{name}.{c}")));
+        }
+        if let Some(reads) = call_reads.get(name) {
+            let tagged = ds.tags().list().await.map_err(lerr)?;
+            for (call, version) in reads {
+                if !tagged.contains_key(call) && ds.checkout_version(*version).await.is_ok() {
+                    ds.tags().create(call, *version).await.map_err(lerr)?;
+                }
+            }
         }
         let tags = ds.tags().list().await.map_err(lerr)?;
         let latest = ds.version().version;

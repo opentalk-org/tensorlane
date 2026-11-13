@@ -1443,8 +1443,10 @@ frozen and versioned like the API:
   compaction rewrote some, a writer grew after a later one, an upsert replaced rows or a
   `by=` output committed (their fragments overlap in `_pos`). `ORDER BY _pos` gives table
   order to every reader.
-- Each commit is a Lance version; job and call ids are Lance tags, so
-  `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`.
+- Each commit is a Lance version; job ids are Lance tags, so
+  `lance.dataset(path, version="<job id>")` gives `FOR VERSION AS OF '<job id>'`. The
+  version a call read is the `version` of its `fg.calls.cursor` entry for that table;
+  `fg gc` tags it with the call id when the call's job keeps its versions.
 - System columns have fixed types: `_id` `utf8` (not null), `_pos` `list<int64>` (not
   null; one element for rows of a source op or an editable table, the parent's `_pos` plus
   the yield index for 1→N children, the writer's rank plus the writer row's `_pos` in a

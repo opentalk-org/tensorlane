@@ -1364,6 +1364,16 @@ def test_follow_job_reads_an_unlisted_editable_table_live(p):
     job.wait(30)
 
 
+def test_gc_keeps_the_versions_the_calls_of_a_pinned_job_read(p):
+    t = numbered(p, "t", 2)
+    job = p.run(fg.op(total, name="total")(t)).wait()
+    job.pin()
+    t.append([{"id": "r002", "x": 2}])
+    (call,) = rows(p, "SELECT id FROM fg.calls WHERE op = 'total'")
+    fg_cli(p, "gc", FG_RETENTION="0")
+    assert len(rows(p, f"SELECT _id FROM t FOR VERSION AS OF '{call['id']}'")) == 2
+
+
 def test_follow_job_keeps_a_join_with_live_fixes_up_to_date(p):
     def upper(x: str) -> str:
         return x.upper()
