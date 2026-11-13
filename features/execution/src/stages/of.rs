@@ -61,6 +61,9 @@ impl OfStage {
         // The call that yielded last in each partition: with no stored yields table to
         // replace them in, the rows of its earlier attempts and earlier runs go at the end.
         let mut last_call: HashMap<u64, String> = HashMap::new();
+        // Rows the yields table no longer holds: rows from before this job, or rows of
+        // calls that a later call of their partition replaced. Without them nothing is swept.
+        let mut sweep = ctx.tables.latest(&self.table).await?.is_some();
         while let Some(msg) = input.recv().await? {
             ctx.check_cancelled()?;
             if msg.kind.is_deleted() {
@@ -100,12 +103,17 @@ impl OfStage {
                     } else {
                         0
                     };
-                    if let Some(call) = call {
-                        last_call.insert(part, call);
+                    if let Some(call) = call
+                        && last_call
+                            .insert(part, call.clone())
+                            .is_some_and(|c| c != call)
+                    {
+                        sweep = true;
                     }
                 }
             }
             if msg.kind.is_fresh() || ctx.tables.latest(&self.table).await?.is_none() {
+                sweep |= !msg.kind.is_fresh();
                 ctx.sink(&self.table)
                     .write(Write::Upsert(b.clone()))
                     .await?;
@@ -115,24 +123,29 @@ impl OfStage {
             }
         }
         ctx.sink(&self.table).flush().await?;
+        let (mine, base) = futures::try_join!(
+            ctx.tables.latest(&self.table),
+            ctx.tables.latest(&self.base)
+        )?;
         if let Some(hex) = &self.schema
-            && ctx.tables.latest(&self.table).await?.is_none()
+            && mine.is_none()
         {
             let schema = fg_tables::of_schema(&self.table, hex)?;
             ctx.tables
                 .create_empty(&self.table, Arc::new(schema))
                 .await?;
         }
-        if ctx.tables.latest(&self.base).await?.is_none() && !last_call.is_empty() {
+        if base.is_none() && !last_call.is_empty() {
             self.drop_other_calls(&ctx, &last_call, out.as_ref())
                 .await?;
         }
         drop(out);
-        if ctx.plan.limit.is_none()
-            && ctx.tables.latest(&self.table).await?.is_some_and(|d| {
+        if sweep
+            && ctx.plan.limit.is_none()
+            && mine.is_some_and(|d| {
                 self.scope.is_none() || d.schema().field(fg_core::SOURCE_COLUMN).is_some()
             })
-            && ctx.tables.latest(&self.base).await?.is_some()
+            && base.is_some()
         {
             let prefix = match &self.scope {
                 Some(w) => format!("{} || ", quote(&format!("{}:", w.name))),

@@ -285,7 +285,7 @@ impl BlobStore {
 
     async fn write(&self, blobs: &[(String, PathBuf)]) -> Result<()> {
         let hashes: Vec<String> = blobs.iter().map(|(h, _)| h.clone()).collect();
-        let (stored, _) = self.lookup(&hashes, true).await?;
+        let (stored, ds) = self.lookup(&hashes, true).await?;
         let new: Vec<(String, PathBuf)> = blobs
             .iter()
             .filter(|(h, _)| !stored.contains_key(h))
@@ -297,7 +297,7 @@ impl BlobStore {
         let written = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros() as i64);
-        let mut exists = self.open(false).await?.is_some();
+        let mut opened = ds;
         let ds = loop {
             let schema = schema();
             let batches = Batches {
@@ -306,10 +306,9 @@ impl BlobStore {
                 written,
             };
             let params = WriteParams {
-                mode: if exists {
-                    WriteMode::Append
-                } else {
-                    WriteMode::Create
+                mode: match opened {
+                    Some(_) => WriteMode::Append,
+                    None => WriteMode::Create,
                 },
                 // One commit, one fragment: a pack.
                 max_rows_per_file: usize::MAX,
@@ -325,11 +324,24 @@ impl BlobStore {
                 ..Default::default()
             };
             let reader = RecordBatchIterator::new(batches, schema);
-            match Dataset::write(reader, self.uri.as_str(), Some(params)).await {
+            // Appended to the version the lookup read: no listing of the latest first.
+            let written = match &opened {
+                Some(ds) => {
+                    lance::dataset::InsertBuilder::new(ds.clone())
+                        .with_params(&params)
+                        .execute_stream(reader)
+                        .await
+                }
+                None => Dataset::write(reader, self.uri.as_str(), Some(params)).await,
+            };
+            match written {
                 Ok(ds) => break ds,
+                Err(e) if opened.is_some() => return Err(Error::storage(e)),
                 // Another process created it first: append to it.
-                Err(_) if !exists && self.open(true).await?.is_some() => exists = true,
-                Err(e) => return Err(Error::storage(e)),
+                Err(e) => match self.open(true).await? {
+                    Some(ds) => opened = Some(ds),
+                    None => return Err(Error::storage(e)),
+                },
             }
         };
         *self.dataset.lock().await = Some(Arc::new(ds.clone()));

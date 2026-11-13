@@ -419,7 +419,7 @@ class Machine:
 STORE = """
 import collections, json, sys, threading
 from moto.server import DomainDispatcherApplication, create_backend_app
-from werkzeug.serving import run_simple
+from werkzeug.serving import WSGIRequestHandler, run_simple
 
 app = DomainDispatcherApplication(create_backend_app)
 counts = collections.Counter()
@@ -435,6 +435,8 @@ def counted(environ, start_response):
         counts[environ["REQUEST_METHOD"]] += 1
     return app(environ, start_response)
 
+# Keep-alive, as S3 and R2 do: one connection per client, not one per request.
+WSGIRequestHandler.protocol_version = "HTTP/1.1"
 print("store up", flush=True)
 run_simple("0.0.0.0", int(sys.argv[1]), counted, threaded=True)
 """

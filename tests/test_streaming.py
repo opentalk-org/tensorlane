@@ -160,6 +160,26 @@ def test_a_restarted_trainer_keeps_only_its_last_attempts_yields(p, tmp_path):
     assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
 
 
+def test_a_first_run_whose_trainer_restarts_keeps_only_the_last_attempts_yields(p, tmp_path):
+    fails = tmp_path / "fails"
+    fails.write_text("1")
+
+    def flaky(rows: Iterable[dict]) -> Generator[Metric, None, int]:
+        for step in range(200):
+            if step == 60 and fails.exists():
+                fails.unlink()
+                raise RuntimeError("killed")
+            yield Metric(step, loss=1 / (1 + step))
+        return 200
+
+    run = fg.op(flaky, retries=2)(numbered(p, "t", 10))
+    metrics = p.table("metrics", run.of(Metric))
+    job = p.run(metrics).wait()
+    assert job.status == "succeeded", job._error
+    assert not fails.exists()
+    assert [r["step"] for r in rows(p, "SELECT step FROM metrics ORDER BY _pos")] == list(range(200))
+
+
 def test_a_store_false_trainer_hits_through_its_stored_yields(p, tmp_path):
     log = tmp_path / "runs"
 
