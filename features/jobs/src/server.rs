@@ -745,9 +745,10 @@ pub fn batch_bytes(body: Option<&RecordBatch>) -> Result<Vec<u8>> {
     Ok(col.value(0).to_vec())
 }
 
-/// How long a client tries a node runtime's data port before it goes through the
-/// coordinator's relay.
+/// How long a client tries a node runtime's data port when the relay fails too.
 const DIRECT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long a client's direct dial of a node runtime goes alone before the relay joins it.
+const RELAY_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// A client's data connection: the node runtime the coordinator at `coord` (dialed at
 /// `coord_addr`) picks for `project` (`data_node`).
@@ -762,9 +763,9 @@ pub async fn data_peer(
 
 /// A client's connection to the node runtime the coordinator names when asked `method`
 /// (`data_node`, `actor_open`), with the cluster CA and the one-time ticket it hands out.
-/// Queries, uploads, blob downloads and actor calls go over it. It dials the node directly;
-/// a client the node does not answer goes through the coordinator's relay, which passes the
-/// connection's bytes on without reading them.
+/// Queries, uploads, blob downloads and actor calls go over it. It dials the node directly,
+/// then also through the coordinator's relay, and keeps the first connection that answers;
+/// the relay passes the connection's bytes on without reading them.
 pub async fn node_peer(
     coord: &Peer,
     coord_addr: &Address,
@@ -797,26 +798,39 @@ pub async fn node_peer(
     };
     let grant = coord.call(method, args.clone()).await?;
     let addr = node(&grant)?;
-    let direct = fg_transport::dial(&addr, hello("client", &grant), Some(tls.clone()));
-    match tokio::time::timeout(DIRECT, direct).await {
-        Ok(Ok((conn, h))) => return Ok(Peer::start(conn, h).0),
-        Ok(Err(e @ Error::PermissionDenied(_))) => return Err(e),
-        Ok(Err(e)) => tracing::info!(%addr, "relaying through the coordinator: {e}"),
-        Err(_) => {
-            tracing::info!(%addr, "relaying through the coordinator: no answer in {DIRECT:?}")
-        }
-    }
-    // The direct attempt may have spent the ticket.
-    let grant = coord.call(method, args).await?;
-    let addr = node(&grant)?;
-    let (conn, h) = fg_transport::dial_through(
-        coord_addr,
-        hello("relay", &grant),
-        &addr,
-        hello("client", &grant),
-        tls,
-    )
-    .await?;
+    // The relay starts once the direct dial failed or had `RELAY_AFTER` to answer: a client
+    // that reaches the node never relays. Ending the direct dial drops `tried`.
+    let (tried, direct_ended) = tokio::sync::oneshot::channel::<()>();
+    let direct = async {
+        let _tried = tried;
+        tokio::time::timeout(
+            DIRECT,
+            fg_transport::dial(&addr, hello("client", &grant), Some(tls.clone())),
+        )
+        .await
+        .map_err(|_| Error::Protocol(format!("no answer from {addr} in {DIRECT:?}")))?
+    };
+    // The relay needs its own ticket: the direct dial may have spent the first one.
+    let relay = async {
+        let _ = tokio::time::timeout(RELAY_AFTER, direct_ended).await;
+        let grant = coord.call(method, args).await?;
+        let addr = node(&grant)?;
+        fg_transport::dial_through(
+            coord_addr,
+            hello("relay", &grant),
+            &addr,
+            hello("client", &grant),
+            tls.clone(),
+        )
+        .await
+    };
+    use futures::future::Either;
+    let (conn, h) = match futures::future::select(Box::pin(direct), Box::pin(relay)).await {
+        Either::Left((Ok(c), _)) | Either::Right((Ok(c), _)) => c,
+        Either::Left((Err(e @ Error::PermissionDenied(_)), _)) => return Err(e),
+        Either::Left((Err(_), relay)) => relay.await?,
+        Either::Right((Err(_), direct)) => direct.await?,
+    };
     Ok(Peer::start(conn, h).0)
 }
 

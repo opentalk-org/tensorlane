@@ -883,10 +883,15 @@ impl BlobStore {
         if self.pending.lock().await.hashes.contains(hash) {
             return Ok(true);
         }
-        // The dataset as last opened holds every blob stored before it; only a miss reloads.
+        // The dataset as last opened holds every blob stored before it; only a miss reloads,
+        // and only when a dataset was there.
         for fresh in [false, true] {
-            if !self.lookup(&[hash.to_string()], fresh).await?.0.is_empty() {
+            let (found, ds) = self.lookup(&[hash.to_string()], fresh).await?;
+            if !found.is_empty() {
                 return Ok(true);
+            }
+            if ds.is_none() {
+                break;
             }
         }
         Ok(false)

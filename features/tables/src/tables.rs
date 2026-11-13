@@ -1630,6 +1630,15 @@ impl Tables {
         let Some(mut ds) = self.latest(table).await? else {
             return Ok(None);
         };
+        // Lance commits a version even when no row matches: a remote store pays for it.
+        if ds
+            .count_rows(Some(predicate.to_string()))
+            .await
+            .map_err(lerr)?
+            == 0
+        {
+            return Ok(None);
+        }
         let before = ds.version().version;
         ds.delete(predicate).await.map_err(lerr)?;
         let after = ds.version().version;

@@ -1105,11 +1105,12 @@ least-loaded remote one. Only the op's input columns travel.
 runtime the coordinator picks for the client, which connects to it with a one-time
 ticket. A query that reads only `fg.jobs`, `fg.ops`, `fg.recipes`, `fg.tables` and
 `fg.workers` is the exception: the coordinator answers it from its catalog. A client the
-node does not answer within 3 s connects through the coordinator's relay instead: a `Hello`
-with role `relay` and the same ticket, after which the coordinator connects to the node the
+node does not answer within 1 s (or that fails to reach it sooner) also dials the
+coordinator's relay and keeps the first connection that answers. The relay gets a `Hello`
+with role `relay` and a second ticket, after which the coordinator connects to the node the
 ticket is for and passes the bytes both ways. TLS runs end to end between client and node
-inside them, so the coordinator reads none of them. A client that reaches the node never
-uses the relay.
+inside them, so the coordinator reads none of them. A client that reaches the node within
+1 s never uses the relay.
 
 **Failure.** A dropped connection is a dead peer. Unacknowledged batches are re-sent, and
 idempotent commits by row key absorb duplicates.

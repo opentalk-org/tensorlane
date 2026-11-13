@@ -87,9 +87,11 @@ impl Catalog {
                 .await
                 .map_err(err)?;
         }
-        for m in MIGRATIONS {
-            sqlx::query(*m).execute(&pool).await.map_err(err)?;
-        }
+        // One round trip: a remote database answers each statement after a full RTT.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(MIGRATIONS.join(";\n")))
+            .execute(&pool)
+            .await
+            .map_err(err)?;
         let cat = Catalog {
             pool,
             project: project.to_string(),
