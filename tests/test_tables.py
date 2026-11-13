@@ -263,6 +263,131 @@ def list_dir(d: pathlib.Path) -> str:
     return ",".join(f"{q.relative_to(d)}:{q.stat().st_size}" for q in sorted(d.rglob("*")) if q.is_file())
 
 
+_BLOB_CHILD = """
+import json, pathlib, sys, threading, time
+import fieldgraph as fg
+
+def anon():
+    for line in open("/proc/self/status"):
+        if line.startswith("RssAnon:"):
+            return int(line.split()[1]) << 10
+
+kind, where, name, op, arg = sys.argv[1:]
+p = fg.project(name, store=where) if kind == "store" else fg.project(name, cluster=where)
+base, peak, done = anon(), [0], [False]
+
+def sample():
+    while not done[0]:
+        peak[0] = max(peak[0], anon())
+        time.sleep(0.002)
+
+threading.Thread(target=sample, daemon=True).start()
+if op == "put":
+    p.table("ckpt", [{"id": "a", "f": pathlib.Path(arg)}])
+    out = p.sql("SELECT f FROM ckpt").to_pylist()[0]["f"]
+else:
+    out = str(p.get(arg))
+done[0] = True
+print(json.dumps({"out": out, "grew": max(peak[0], anon()) - base}))
+"""
+
+
+@pytest.mark.parametrize("kind", ["store", "cluster"])
+def test_a_blob_larger_than_memory_allows_goes_in_and_out_in_pieces(kind, tmp_path):
+    # Requirement 2 (checkpoints): a blob much larger than a chunk is written, read and sent
+    # piece by piece; no process holds it whole (anonymous memory grows far less than it).
+    import shutil
+    import subprocess
+    import sys
+
+    from conftest import Cluster
+
+    size = 384 << 20
+    src = tmp_path / "ckpt.bin"
+    block = os.urandom(1 << 20)
+    with open(src, "wb") as f:
+        for _ in range(size >> 20):
+            f.write(block)
+    script = tmp_path / "child.py"
+    script.write_text(_BLOB_CHILD)
+    name = f"b{uuid.uuid4().hex[:8]}"
+    cluster = Cluster(tmp_path / "c") if kind == "cluster" else None
+    try:
+        node = cluster.node("h1") if cluster else None
+        where = cluster.address if cluster else str(tmp_path / "store")
+
+        def anon(pid):
+            for line in open(f"/proc/{pid}/status"):
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) << 10
+
+        def child(op, arg, cache):
+            env = {**os.environ, "XDG_CACHE_HOME": str(tmp_path / cache)}
+            if cluster:
+                env["FG_CA"] = cluster.ca
+            proc = subprocess.Popen(
+                [sys.executable, str(script), kind, where, name, op, arg],
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            node_base, node_peak = (anon(node.p.pid), 0) if node else (0, 0)
+            while proc.poll() is None:
+                if node:
+                    node_peak = max(node_peak, anon(node.p.pid))
+                time.sleep(0.002)
+            out, err = proc.communicate()
+            assert proc.returncode == 0, err
+            got = json.loads(out.strip().splitlines()[-1])
+            return got["out"], got["grew"], max(node_peak - node_base, 0)
+
+        h, put_grew, put_node = child("put", str(src), "cache-put")
+        path, get_grew, get_node = child("get", h, "cache-get")
+
+        assert file_digest(path) == file_digest(src), "the blob round-trips byte for byte"
+        limit = 128 << 20
+        assert put_grew < limit, f"writing it grew the writer by {put_grew >> 20} MB"
+        assert get_grew < limit, f"reading it grew the reader by {get_grew >> 20} MB"
+        assert put_node < limit, f"the upload grew the node by {put_node >> 20} MB"
+        assert get_node < limit, f"the download grew the node by {get_node >> 20} MB"
+    finally:
+        if cluster:
+            cluster.close()
+        shutil.rmtree(tmp_path, ignore_errors=True)
+
+
+def file_digest(f: pathlib.Path) -> str:
+    import hashlib
+
+    d = hashlib.sha256()
+    with open(f, "rb") as fh:
+        while chunk := fh.read(1 << 20):
+            d.update(chunk)
+    return d.hexdigest()
+
+
+def test_a_blob_of_several_chunks_round_trips_through_an_object_store(tmp_path, monkeypatch, s3_store):
+    # Lance copies the cache file of a blob larger than a chunk into an S3 pack; fresh
+    # caches read it back piece by piece, by itself (`p.get`) and in a batch's fetch.
+    src = tmp_path / "ckpt.bin"
+    src.write_bytes(os.urandom((3 << 23) + 5000))
+    name = f"t{uuid.uuid4().hex[:8]}"
+    store = f"s3://fgblobs/{name}"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "put"))
+    fg.project(name, store=store).table("ckpt", [{"id": "a", "f": src}])
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "get"))
+    p = fg.project(name, store=store)
+    [h] = [r["f"] for r in rows(p, "SELECT f FROM ckpt")]
+    assert file_digest(p.get(h)) == file_digest(src)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "op"))
+    p = fg.project(name, store=store)
+    t = p.table("ckpt")
+    t["digest"] = fg.op(file_digest)(t.f)
+    assert p.run(t.digest).wait().status == "succeeded"
+    assert rows(p, "SELECT digest FROM ckpt") == [{"digest": file_digest(src)}]
+
+
 def test_a_directory_path_is_one_blob(p):
     t = p.table("t", [{"id": "a", "label": "m1"}, {"id": "b", "label": "m1"}])
     t["model"] = fg.op(make_dir)(t.label)

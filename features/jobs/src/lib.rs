@@ -17,6 +17,7 @@ pub use coordinator::{Coordinator, JobOutcome};
 pub use diagram::{diagram, draw, draw_json, graph};
 pub use host::ProjectHost;
 pub use server::{
-    DEFAULT_WORKER, Server, ServerOptions, batch_bytes, byte_range, bytes_batch, data_peer,
-    identity_from, known_stores, node_peer, parse_memory, policy_rejects, worker_specs,
+    DEFAULT_WORKER, Server, ServerOptions, batch_bytes, bytes_batch, data_peer, fetch_chunks,
+    identity_from, known_stores, node_peer, parse_memory, policy_rejects, read_range, upload,
+    worker_specs,
 };

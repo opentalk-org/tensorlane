@@ -213,14 +213,7 @@ impl Backend for Cluster {
     fn blob(&self, hash: String) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
             let peer = self.data().await?;
-            let msg = Message::Fetch {
-                seq: peer.seq(),
-                hash,
-                offset: 0,
-                len: None,
-            };
-            let frame = peer.request(Frame::new(msg)).await?;
-            fg_jobs::batch_bytes(frame.body.as_ref())
+            fg_jobs::fetch_chunks(peer, hash).try_concat().await
         })
     }
 }

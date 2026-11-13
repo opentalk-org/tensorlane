@@ -24,6 +24,9 @@ use crate::wait::LongWait;
 
 /// Commits queued for the log task; a full queue makes submitters wait.
 const QUEUE: usize = 256;
+/// Bytes of system rows (`fg.calls`, `fg.errors`, `fg.logs`, …) waiting for their log, apart
+/// from the outputs' budget: history keeps flowing while outputs wait for room.
+const SYSTEM_BYTES: usize = 8 << 20;
 
 /// How long an urgent commit waits for others to share its log.
 const URGENT_WINDOW: Duration = Duration::from_millis(20);
@@ -85,6 +88,13 @@ pub(crate) struct NodeLog {
     /// Commits waiting for their log count against the node's buffers, and at most two
     /// logs' worth wait: when the coordinator builds logs slower than jobs write them,
     /// submitters wait.
+    outputs: Room,
+    /// System rows wait in a budget of their own (`SYSTEM_BYTES`).
+    system: Room,
+}
+
+/// A budget queued commits hold until their log is registered, `cap` bytes at most.
+struct Room {
     holder: Arc<fg_core::Holder>,
     cap: usize,
 }
@@ -107,8 +117,14 @@ impl NodeLog {
         ));
         Arc::new(NodeLog {
             tx,
-            holder: Arc::new(memory.holder()),
-            cap: 2 * max_bytes,
+            outputs: Room {
+                holder: Arc::new(memory.holder()),
+                cap: 2 * max_bytes,
+            },
+            system: Room {
+                holder: Arc::new(fg_core::Budget::new(SYSTEM_BYTES).holder()),
+                cap: SYSTEM_BYTES,
+            },
         })
     }
 
@@ -136,27 +152,30 @@ impl NodeLog {
     /// Hold `bytes` of the budget for a commit of `job` to `table`; the first queued commit
     /// always gets them.
     async fn hold(&self, bytes: usize, job: &str, table: &str) -> Held {
+        let Room { holder, cap } = match table.starts_with("fg.") {
+            true => &self.system,
+            false => &self.outputs,
+        };
         let mut waiting = LongWait::start();
         loop {
-            let room = self.holder.room();
-            if self.holder.held() + bytes <= self.cap && self.holder.try_take(bytes) {
+            let room = holder.room();
+            if holder.held() + bytes <= *cap && holder.try_take(bytes) {
                 break;
             }
-            if self.holder.held() == 0 {
-                self.holder.take_floor(bytes);
+            if holder.held() == 0 {
+                holder.take_floor(bytes);
                 break;
             }
             waiting.round(|| {
                 format!(
-                    "a commit of job {job} to {table} waits for {bytes} bytes of the commit log's {} ({} held by commits not yet logged)",
-                    self.cap,
-                    self.holder.held()
+                    "a commit of job {job} to {table} waits for {bytes} bytes of the commit log's {cap} ({} held by commits not yet logged)",
+                    holder.held()
                 )
             });
             let _ = tokio::time::timeout(crate::wait::LONG, room).await;
         }
         Held {
-            holder: self.holder.clone(),
+            holder: holder.clone(),
             bytes,
         }
     }
@@ -846,11 +865,7 @@ mod tests {
     #[tokio::test]
     async fn queued_commits_wait_past_two_logs_worth() {
         let budget = fg_core::Budget::new(1 << 30);
-        let log = NodeLog {
-            tx: mpsc::channel(1).0,
-            holder: Arc::new(budget.holder()),
-            cap: 200,
-        };
+        let log = test_log(&budget, 200);
         let a = log.hold(150, "job-1", "t").await;
         let b = log.hold(50, "job-1", "t").await;
         let more = log.hold(10, "job-1", "t");
@@ -863,5 +878,38 @@ mod tests {
         drop(_c);
         let _big = log.hold(500, "job-1", "t").await;
         assert_eq!(budget.used(), 500);
+    }
+
+    #[tokio::test]
+    async fn system_rows_do_not_wait_behind_outputs() {
+        let budget = fg_core::Budget::new(1 << 30);
+        let log = test_log(&budget, 200);
+        let _outputs = log.hold(200, "job-1", "t").await;
+        let output = log.hold(10, "job-1", "t");
+        tokio::pin!(output);
+        assert!(
+            futures::poll!(output.as_mut()).is_pending(),
+            "outputs are full"
+        );
+        let errors = log.hold(10, "job-1", "fg.errors");
+        tokio::pin!(errors);
+        assert!(
+            futures::poll!(errors.as_mut()).is_ready(),
+            "an error row goes while outputs wait"
+        );
+    }
+
+    fn test_log(budget: &fg_core::Budget, cap: usize) -> NodeLog {
+        NodeLog {
+            tx: mpsc::channel(1).0,
+            outputs: Room {
+                holder: Arc::new(budget.holder()),
+                cap,
+            },
+            system: Room {
+                holder: Arc::new(fg_core::Budget::new(SYSTEM_BYTES).holder()),
+                cap: SYSTEM_BYTES,
+            },
+        }
     }
 }

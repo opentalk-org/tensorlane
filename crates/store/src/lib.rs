@@ -9,7 +9,7 @@ mod layout;
 mod refs;
 mod session;
 
-pub use blobs::{BLOB_READS, BlobStore};
+pub use blobs::{BLOB_CHUNK, BLOB_READS, BlobStore};
 pub use credentials::{CredentialSource, Credentials, StoreOptions};
 
 pub use layout::{LANCE_FORMAT, Store, Unseen, cache_uri, table_uri};

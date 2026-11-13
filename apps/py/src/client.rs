@@ -13,10 +13,10 @@ use arrow::array::{RecordBatch, RecordBatchReader};
 use arrow::datatypes::SchemaRef;
 use fg_core::Error;
 use fg_execution::{Reply, reply_from_wire};
-use fg_jobs::{batch_bytes, bytes_batch};
 use fg_protocol::{Frame, Message, Resources};
 use fg_transport::tls::client_config;
 use fg_transport::{Address, Peer, Replies, dial};
+use futures::TryStreamExt;
 use futures::future::BoxFuture;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -136,23 +136,34 @@ impl Client {
         Ok(())
     }
 
-    /// A blob's bytes, from the data node.
-    fn fetch(&self, py: Python<'_>, hash: &str) -> PyResult<Vec<u8>> {
+    /// A blob's bytes from the data node, piece by piece into `out`.
+    fn fetch(
+        &self,
+        py: Python<'_>,
+        hash: &str,
+        out: &mut (impl std::io::Write + Send),
+    ) -> PyResult<()> {
         let peer = self.data(py)?;
-        let frame = py
-            .detach(|| {
-                self.rt.block_on(peer.request(Frame::new(Message::Fetch {
-                    seq: peer.seq(),
-                    hash: hash.to_string(),
-                    offset: 0,
-                    len: None,
-                })))
+        py.detach(|| {
+            self.rt.block_on(async {
+                let chunks = fg_jobs::fetch_chunks(peer, hash.to_string());
+                futures::pin_mut!(chunks);
+                while let Some(chunk) = chunks.try_next().await? {
+                    out.write_all(&chunk)?;
+                }
+                Ok(())
             })
-            .map_err(to_py)?;
-        batch_bytes(frame.body.as_ref()).map_err(to_py)
+        })
+        .map_err(to_py)
     }
 
-    fn upload(&self, py: Python<'_>, hash: String, bytes: &[u8]) -> PyResult<String> {
+    /// Upload a blob read from `from` unless the store has `hash`; returns its hash.
+    fn upload(
+        &self,
+        py: Python<'_>,
+        hash: String,
+        from: impl tokio::io::AsyncRead + Unpin + Send,
+    ) -> PyResult<String> {
         let have: bool = de(self
             .data_call(py, "has_blob", json!({"hash": hash}), None)?
             .0)?;
@@ -160,9 +171,16 @@ impl Client {
             return Ok(hash);
         }
         self.unsettled.store(true, Ordering::SeqCst);
-        de(self
-            .data_call(py, "put_blob_bytes", json!({}), Some(bytes_batch(bytes)))?
-            .0)
+        let peer = self.data(py)?;
+        let stored = py
+            .detach(|| self.rt.block_on(fg_jobs::upload(&peer, from)))
+            .map_err(to_py)?;
+        if stored != hash {
+            return Err(to_py(Error::Storage(format!(
+                "the upload hashed to {stored}, not {hash}: the file changed while it was sent"
+            ))));
+        }
+        Ok(stored)
     }
 }
 
@@ -457,9 +475,17 @@ impl Client {
 
     /// Upload a file as a blob (skipped when the store has it); returns its hash.
     fn put_blob(&self, py: Python<'_>, path: String) -> PyResult<String> {
-        let bytes = std::fs::read(&path).map_err(|e| to_py(Error::Io(e)))?;
-        let hash = blake3::hash(&bytes).to_hex().to_string();
-        self.upload(py, hash, &bytes)
+        let io = |e: std::io::Error| to_py(Error::Io(e));
+        let hash = blake3::Hasher::new()
+            .update_mmap(&path)
+            .map_err(io)?
+            .finalize()
+            .to_hex()
+            .to_string();
+        let file = py
+            .detach(|| self.rt.block_on(tokio::fs::File::open(&path)))
+            .map_err(io)?;
+        self.upload(py, hash, file)
     }
 
     /// Upload bytes as a blob; returns its hash.
@@ -480,11 +506,13 @@ impl Client {
         }
         let dest = self.cache.join("blobs").join(&hash);
         if !dest.exists() {
-            let bytes = self.fetch(py, &hash)?;
-            std::fs::create_dir_all(dest.parent().unwrap()).map_err(|e| to_py(Error::Io(e)))?;
+            let io = |e: std::io::Error| to_py(Error::Io(e));
+            std::fs::create_dir_all(dest.parent().unwrap()).map_err(io)?;
             let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
-            std::fs::write(&tmp, &bytes).map_err(|e| to_py(Error::Io(e)))?;
-            std::fs::rename(&tmp, &dest).map_err(|e| to_py(Error::Io(e)))?;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(&tmp).map_err(io)?);
+            self.fetch(py, &hash, &mut file)?;
+            file.into_inner().map_err(|e| io(e.into_error()))?;
+            std::fs::rename(&tmp, &dest).map_err(io)?;
         }
         Ok(dest.display().to_string())
     }
@@ -497,7 +525,11 @@ impl Client {
         let hash: Option<String> =
             de(self.call(py, "call_blob", json!({"key_base": key_base}))?)?;
         match hash {
-            Some(h) => Ok(Some(PyBytes::new(py, &self.fetch(py, &h)?))),
+            Some(h) => {
+                let mut bytes = Vec::new();
+                self.fetch(py, &h, &mut bytes)?;
+                Ok(Some(PyBytes::new(py, &bytes)))
+            }
             None => Ok(None),
         }
     }

@@ -170,7 +170,9 @@ pub enum Message {
         call: u64,
         errors: Vec<WireError>,
     },
-    /// Content-addressed bytes by hash, ranged.
+    /// Content-addressed bytes by hash: `len` bytes from `offset` (to the end without
+    /// `len`). A reply carries `BLOB_CHUNK` (8 MB) at most; a reply shorter than that, or
+    /// than `len`, is the blob's end.
     Fetch {
         seq: u64,
         hash: String,

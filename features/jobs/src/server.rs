@@ -659,12 +659,80 @@ pub fn bytes_batch(bytes: &[u8]) -> RecordBatch {
     .expect("one binary column")
 }
 
-/// The bytes a `Fetch` asks for: `len` bytes from `offset` (to the end without `len`),
-/// clipped to the blob.
-pub fn byte_range(bytes: &[u8], offset: u64, len: Option<u64>) -> &[u8] {
-    let start = (offset as usize).min(bytes.len());
-    let end = len.map_or(bytes.len(), |l| (start + l as usize).min(bytes.len()));
-    &bytes[start..end]
+/// The bytes a `Fetch` asks for from the blob file at `path`: `len` bytes from `offset` (to
+/// the end without `len`), clipped to the file and to `BLOB_CHUNK`; a larger blob is fetched
+/// piece by piece (`fetch_chunks`).
+pub async fn read_range(path: &std::path::Path, offset: u64, len: Option<u64>) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut f = tokio::fs::File::open(path).await?;
+    let size = f.metadata().await?.len();
+    let start = offset.min(size);
+    let n = len
+        .unwrap_or(u64::MAX)
+        .min(fg_store::BLOB_CHUNK as u64)
+        .min(size - start);
+    f.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut out = vec![0; n as usize];
+    f.read_exact(&mut out).await?;
+    Ok(out)
+}
+
+/// Blob `hash` from `peer`, one `Fetch` of `BLOB_CHUNK` bytes after another: a shorter
+/// reply is the last.
+pub fn fetch_chunks(
+    peer: Arc<Peer>,
+    hash: String,
+) -> impl futures::Stream<Item = Result<Vec<u8>>> + Send {
+    futures::stream::try_unfold(Some(0u64), move |at| {
+        let (peer, hash) = (peer.clone(), hash.clone());
+        async move {
+            let Some(at) = at else {
+                return Ok(None);
+            };
+            let reply = peer
+                .request(Frame::new(Message::Fetch {
+                    seq: peer.seq(),
+                    hash,
+                    offset: at,
+                    len: Some(fg_store::BLOB_CHUNK as u64),
+                }))
+                .await?;
+            let bytes = batch_bytes(reply.body.as_ref())?;
+            let next = (bytes.len() == fg_store::BLOB_CHUNK).then(|| at + bytes.len() as u64);
+            Ok(Some((bytes, next)))
+        }
+    })
+}
+
+/// Send a blob to `peer` as `put_blob` requests of `BLOB_CHUNK` bytes each (`upload`,
+/// `last`); returns its hash.
+pub async fn upload(peer: &Peer, mut from: impl tokio::io::AsyncRead + Unpin) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let upload = fg_core::new_call_id();
+    let mut part = vec![0; fg_store::BLOB_CHUNK];
+    loop {
+        let mut n = 0;
+        while n < part.len() {
+            match from.read(&mut part[n..]).await? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        let last = n < part.len();
+        let args = json!({"upload": upload, "last": last});
+        let f = peer
+            .call_frame("put_blob", args, Some(bytes_batch(&part[..n])))
+            .await?;
+        if last {
+            let Message::Reply { value, .. } = f.message else {
+                return Err(Error::Protocol(format!(
+                    "put_blob: got {}",
+                    f.message.name()
+                )));
+            };
+            return serde_json::from_value(value).map_err(Error::protocol);
+        }
+    }
 }
 
 /// The bytes of a `bytes_batch`.
@@ -3512,14 +3580,21 @@ mod tests {
 
 #[cfg(test)]
 mod range_tests {
-    use super::byte_range;
+    use super::read_range;
 
-    #[test]
-    fn a_fetch_range_is_clipped_to_the_blob() {
-        let b: Vec<u8> = (0..=255).collect();
-        assert_eq!(byte_range(&b, 100, Some(100)), &b[100..200]);
-        assert_eq!(byte_range(&b, 200, Some(100)), &b[200..]);
-        assert_eq!(byte_range(&b, 300, None), &[] as &[u8]);
-        assert_eq!(byte_range(&b, 0, None), &b[..]);
+    #[tokio::test]
+    async fn a_fetch_range_is_clipped_to_the_blob_and_to_a_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("b");
+        let b: Vec<u8> = (0..fg_store::BLOB_CHUNK + 300)
+            .map(|i| (i % 256) as u8)
+            .collect();
+        std::fs::write(&path, &b).unwrap();
+        let read = |o, l| read_range(&path, o, l);
+        assert_eq!(read(100, Some(100)).await.unwrap(), &b[100..200]);
+        assert_eq!(read(0, None).await.unwrap(), &b[..fg_store::BLOB_CHUNK]);
+        let tail = fg_store::BLOB_CHUNK as u64 + 200;
+        assert_eq!(read(tail, Some(500)).await.unwrap(), &b[tail as usize..]);
+        assert!(read(b.len() as u64 + 1, None).await.unwrap().is_empty());
     }
 }

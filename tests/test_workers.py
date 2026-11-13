@@ -1703,6 +1703,116 @@ def test_a_worker_connecting_during_a_job_never_serves_it(cluster, monkeypatch, 
         worker.kill()
 
 
+class RawWorker:
+    """A worker speaking FGP itself over the node's Unix socket (frames of crates/protocol/src/
+    frame.rs), serving `double`; it sends exactly the frames a test lists."""
+
+    def __init__(self, node_socket: str, project: str, worker: str):
+        import socket
+
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(node_socket)
+        self.send({
+            "type": "Hello", "process": str(os.getpid()), "role": "worker", "project": project,
+            "worker": worker, "ops": ["double"], "language": "raw",
+            "resources": {"cpu": 0, "gpu": 0, "memory_bytes": 0}, "transports": ["unix"],
+            "host": "local", "labels": [], "listen": None, "token": None, "code": {"double": "raw-1"},
+        })  # fmt: skip
+        assert self.recv()[0]["type"] == "Hello"
+
+    def send(self, msg, body=None):
+        import struct
+
+        import pyarrow as pa
+
+        header = json.dumps(msg).encode()
+        payload = b""
+        if body is not None:
+            sink = pa.BufferOutputStream()
+            with pa.ipc.new_stream(sink, body.schema) as w:
+                w.write_batch(body)
+            payload = sink.getvalue().to_pybytes()
+        kind = 1 if body is not None else 0
+        self.sock.sendall(
+            struct.pack("<IBI", 1 + 4 + len(header) + len(payload), kind, len(header)) + header + payload
+        )
+
+    def read(self, n):
+        out = b""
+        while len(out) < n:
+            chunk = self.sock.recv(n - len(out))
+            assert chunk, "the node closed the connection"
+            out += chunk
+        return out
+
+    def recv(self):
+        import struct
+
+        import pyarrow as pa
+
+        (total,) = struct.unpack("<I", self.read(4))
+        frame = self.read(total)
+        kind, hlen = frame[0], struct.unpack("<I", frame[1:5])[0]
+        body = pa.ipc.open_stream(frame[5 + hlen :]).read_all() if kind == 1 else None
+        return json.loads(frame[5 : 5 + hlen]), body
+
+
+def test_a_slow_worker_request_does_not_hold_back_its_results(cluster, monkeypatch, tmp_path):
+    # A `put_blob` the node is still hashing (a FIFO nobody writes yet) and more log lines
+    # than the connection's queue holds: the results behind them still reach the node.
+    import threading
+
+    import pyarrow as pa
+
+    node = cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(5)])
+    op = fg.op(double)
+    t["d"] = op(t.x)
+    p.worker("raw", ops=[op])
+    fifo = tmp_path / "slow"
+    os.mkfifo(fifo)
+    w = RawWorker(node.socket, p.name, "raw")
+    stop = threading.Event()
+
+    def serve():
+        n = 0
+        while not stop.is_set():
+            msg, body = w.recv()
+            if msg["type"] != "Batch":
+                continue
+            n += 1
+            w.send(
+                {"type": "Request", "seq": 1_000_000 + n, "method": "put_blob", "args": {"path": str(fifo)}}
+            )
+            for i in range(400):
+                w.send(
+                    {"type": "Log", "job": msg["job"], "op": msg["op"], "stream": "stdout", "line": f"{i}"}
+                )
+            x = body.column("x").to_pylist()
+            values = pa.record_batch({"value": pa.array([2 * v for v in x], pa.int64())})
+            w.send({"type": "Result", "seq": msg["seq"], "errors": [], "worker": "raw@local"}, values)
+
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        wait_for(
+            lambda: (
+                str(os.getpid())
+                in {r["process"] for r in rows(p, "SELECT process FROM fg.workers WHERE alive")}
+            ),
+            what="the raw worker to connect",
+        )
+        job = p.run(t.d)
+        assert job.wait(60).status == "succeeded"
+        assert rows(p, "SELECT count(*) AS n FROM nums WHERE d = 2 * x")[0]["n"] == 5
+    finally:
+        stop.set()
+        try:
+            os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+
+
 def test_rows_fail_when_the_worker_their_key_names_goes_away(cluster, monkeypatch, rust_worker, tmp_path):
     # The job keys `double` by the Rust worker's code: once that worker is gone its rows
     # fail, naming the op, instead of waiting or running other code under that key.

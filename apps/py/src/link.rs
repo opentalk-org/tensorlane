@@ -164,8 +164,8 @@ impl WorkerLink {
     }
 
     /// A control call to the node (`put_blob`, `secret`, `value`); returns the reply value
-    /// as JSON. Over TCP, `put_blob` sends the file's bytes, and a `value` reply's bytes
-    /// land in the local cache, whose path replaces the node's.
+    /// as JSON. Over TCP, `put_blob` sends the file's bytes piece by piece, and a `value`
+    /// reply's bytes land in the local cache, whose path replaces the node's.
     fn request(&self, py: Python<'_>, method: String, args: String) -> PyResult<String> {
         let args: Value = serde_json::from_str(&args).map_err(|e| to_py(Error::protocol(e)))?;
         let peer = self.peer.clone();
@@ -176,14 +176,12 @@ impl WorkerLink {
                     if !remote {
                         return peer.call(&method, args).await;
                     }
-                    let body = match method.as_str() {
-                        "put_blob" => {
-                            let path = args["path"].as_str().unwrap_or_default();
-                            Some(fg_jobs::bytes_batch(&tokio::fs::read(path).await?))
-                        }
-                        _ => None,
-                    };
-                    let f = peer.call_frame(&method, args, body).await?;
+                    if method == "put_blob" {
+                        let path = args["path"].as_str().unwrap_or_default();
+                        let file = tokio::fs::File::open(path).await?;
+                        return Ok(Value::String(fg_jobs::upload(&peer, file).await?));
+                    }
+                    let f = peer.call_frame(&method, args, None).await?;
                     let Message::Reply { value, .. } = f.message else {
                         return Err(Error::Protocol(format!(
                             "{method}: got {}",
@@ -204,11 +202,15 @@ impl WorkerLink {
         Ok(v.to_string())
     }
 
-    /// The local path of a blob (the node's disk cache; nothing is copied).
+    /// The local path of a blob: the node's disk cache (nothing is copied), or over TCP this
+    /// machine's worker cache, filled piece by piece.
     fn fetch(&self, py: Python<'_>, hash: String) -> PyResult<String> {
         let peer = self.peer.clone();
         py.detach(|| {
             self.rt.block_on(async move {
+                if peer.kind == fg_transport::TransportKind::Tcp {
+                    return cache_chunks(&hash, fg_jobs::fetch_chunks(peer, hash.clone())).await;
+                }
                 let msg = Message::Fetch {
                     seq: peer.seq(),
                     hash: hash.clone(),
@@ -218,9 +220,6 @@ impl WorkerLink {
                 let f = peer.request(Frame::new(msg)).await?;
                 match f.message {
                     Message::Blob { path: Some(p), .. } => Ok(p),
-                    Message::Blob { path: None, .. } => {
-                        cache_file(&hash, &fg_jobs::batch_bytes(f.body.as_ref())?)
-                    }
                     other => Err(Error::Protocol(format!(
                         "Fetch of {hash}: got {}",
                         other.name()
@@ -279,6 +278,37 @@ impl WorkerLink {
 /// `bytes` as file `name` of this machine's worker cache (blobs and values a node sent over
 /// TCP); a file already there is kept.
 fn cache_file(name: &str, bytes: &[u8]) -> fg_core::Result<String> {
+    let path = worker_cache()?.join(name);
+    if !path.exists() {
+        let tmp = path.with_file_name(format!(".{name}.{}", std::process::id()));
+        std::fs::write(&tmp, bytes)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    Ok(path.display().to_string())
+}
+
+/// `cache_file` for bytes that arrive in pieces, one in memory at a time.
+async fn cache_chunks(
+    name: &str,
+    chunks: impl futures::Stream<Item = fg_core::Result<Vec<u8>>>,
+) -> fg_core::Result<String> {
+    use futures::TryStreamExt;
+    use tokio::io::AsyncWriteExt;
+    let path = worker_cache()?.join(name);
+    if !path.exists() {
+        let tmp = path.with_file_name(format!(".{name}.{}", std::process::id()));
+        let mut file = tokio::fs::File::create(&tmp).await?;
+        futures::pin_mut!(chunks);
+        while let Some(chunk) = chunks.try_next().await? {
+            file.write_all(&chunk).await?;
+        }
+        file.flush().await?;
+        tokio::fs::rename(&tmp, &path).await?;
+    }
+    Ok(path.display().to_string())
+}
+
+fn worker_cache() -> fg_core::Result<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
@@ -286,11 +316,5 @@ fn cache_file(name: &str, bytes: &[u8]) -> fg_core::Result<String> {
         });
     let dir = base.join("fieldgraph/worker-blobs");
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
-    if !path.exists() {
-        let tmp = dir.join(format!(".{name}.{}", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
-    }
-    Ok(path.display().to_string())
+    Ok(dir)
 }

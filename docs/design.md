@@ -1057,7 +1057,7 @@ are per job and per call, not per row.
 | `Batch` / `Result` | node ↔ worker | Arrow batch of input columns (blobs as hashes) plus each row's RNG seed, or a call's seed (section 4) / outputs or per-row errors |
 | `Read` / `Rows` | worker ↔ node | stream arguments: next rows from a position |
 | `Yield` / `Return` | worker → node | one yielded value / the final value |
-| `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged |
+| `Fetch` / `Blob` | any ↔ any | content-addressed bytes by hash, ranged; a reply carries 8 MB at most, and a shorter one is the end |
 | `Log` | worker → node | stdout/stderr lines: `sys.stdout`/`sys.stderr` writes and `logging` output during a call; in a process worker (not in test mode) also bytes written to fds 1 and 2 (C extensions), given to the newest running call |
 | `Request` `actor_call` / `Reply` | client ↔ node, directly or through the coordinator's relay | an actor call: actor name, handle, handle position, method, hash, arguments (Arrow, blobs as hashes) / the reply record or error, and the committed log position (section 3.11) |
 | `Request` `sql` / `SqlRows` | client ↔ node | a query / its result batches; the client acks each batch (`Ack`), and the node sends at most 8 unacked |

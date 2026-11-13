@@ -466,10 +466,15 @@ Rust serving the per-row op `double`.
 - A worker's file goes into its node's disk cache and waits for the node's next commit.
   It stays there only when a `disk_cache=True` table or a call value names it; otherwise it goes
   once no job of the project runs on the node (`Store::release_disk_cache`). A client's
-  upload (`put_blob_bytes` on its data connection) stays too, until evicted.
+  upload (`put_blob` on its data connection) stays too, until evicted.
   At most `UPLOAD_BYTES` (256 MB) wait; past it, a put writes them out first, so a slow
   store blocks the producer. Waiting blobs are pinned: eviction skips them, so they can
   take the disk cache past `FG_DISK_CACHE`; the node logs the excess (`DiskCache::report`).
+- A blob moves in pieces of `BLOB_CHUNK` (8 MB): uploads (`put_blob` parts the node appends
+  to one file), `Fetch` replies (one piece each; a shorter reply is the last), reads from
+  the store into the disk cache, and writes into `blobs.lance` (a larger blob goes in as its
+  cache file's URI, which Lance copies). No process holds a large blob whole, except where a
+  caller asks for its bytes in memory (call values, `fg ui` reading a code bundle).
 - A node writes a commit log, or replies to a peer's batch, only after it has written the
   waiting blobs as one fragment of `store/blobs.lance` (`BlobStore::settle`): a commit is
   never durable before the blobs it names (design §7). The coordinator settles before a

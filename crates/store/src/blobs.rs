@@ -37,16 +37,13 @@ const HASH: &str = "hash";
 const BYTES: &str = "bytes";
 const WRITTEN: &str = "written";
 const HASH_INDEX: &str = "hash_idx";
-/// Lance's field metadata for a blob column: values stored apart, read by byte range.
-const BLOB_ENCODING: &str = "lance-encoding:blob";
-/// Blobs at most this size are written inline in the pack's data file. 0: every blob goes
-/// to the pack's `.blob` file, so a hash lookup, which reads the data file's footer (its
-/// last 64 KB on an object store), never reads payload bytes.
-const BLOB_INLINE: (&str, &str) = ("lance-encoding:blob-inline-size-threshold", "0");
 /// Hashes per `IN (...)` lookup.
 const LOOKUP: usize = 1000;
 /// Bytes of small blobs per write batch.
 const BATCH_BYTES: usize = 8 << 20;
+/// Bytes of one piece of a blob as it is written, read or sent: a larger blob never sits
+/// whole in memory.
+pub const BLOB_CHUNK: usize = 8 << 20;
 /// Unindexed rows that make a commit merge them into the hash index.
 const UNINDEXED_ROWS: u64 = 10_000;
 /// Unindexed packs that make a commit index them as a delta.
@@ -54,7 +51,8 @@ const UNINDEXED_PACKS: u64 = 32;
 /// Blob fetches from peers in flight per batch's fetch.
 pub const BLOB_READS: usize = 64;
 /// Bytes of the ranged reads of `fetch_many` in flight per process, at most: a read counts
-/// as `READ_MIN` at least (so 256 small reads), and a larger one as its size.
+/// as `READ_MIN` at least (so 256 small reads), and a larger one as its size, up to
+/// `BLOB_CHUNK`.
 const READ_BYTES: u64 = 64 << 20;
 const READ_MIN: u64 = 256 << 10;
 
@@ -323,6 +321,7 @@ impl BlobStore {
                         .parse()
                         .expect("LANCE_FORMAT is a Lance file version"),
                 ),
+                external_blob_mode: lance::dataset::write::ExternalBlobMode::Ingest,
                 ..Default::default()
             };
             let reader = RecordBatchIterator::new(batches, schema);
@@ -518,9 +517,8 @@ impl BlobStore {
             let (Some(addr), Some(ds)) = (at.get(hash), ds) else {
                 continue;
             };
-            match read_blob(&ds, *addr).await {
-                Ok(bytes) => {
-                    let p = self.cache_bytes(hash, &bytes).await?;
+            match self.fetch_one(&ds, *addr, hash).await {
+                Ok(p) => {
                     self.disk.evict_but(Some(&p))?;
                     return Ok(p);
                 }
@@ -568,8 +566,16 @@ impl BlobStore {
                 let store = store.clone();
                 async move {
                     let len = span.range.end - span.range.start;
-                    let kb = (len.clamp(READ_MIN, READ_BYTES) >> 10) as u32;
+                    let kb = (len.clamp(READ_MIN, BLOB_CHUNK as u64) >> 10) as u32;
                     let _slot = self.reads.acquire_many(kb).await.map_err(Error::storage)?;
+                    if let [(_, hash)] = &span.blobs[..]
+                        && len > BLOB_CHUNK as u64
+                    {
+                        let p = self
+                            .cache_range(&store, &span.path, span.range.clone(), hash)
+                            .await?;
+                        return self.disk.evict_but(Some(&p));
+                    }
                     let bytes = if span.range.is_empty() {
                         bytes::Bytes::new()
                     } else {
@@ -624,6 +630,130 @@ impl BlobStore {
             self.cached_now(hash, bytes.len() as u64);
         }
         Ok(dest)
+    }
+
+    /// Keep a blob that arrives in pieces in the disk cache, checked against its hash; one
+    /// piece is in memory at a time.
+    pub async fn cache_chunks<B: AsRef<[u8]>>(
+        &self,
+        hash: &str,
+        chunks: impl futures::Stream<Item = Result<B>>,
+    ) -> Result<PathBuf> {
+        use tokio::io::AsyncWriteExt;
+        std::fs::create_dir_all(&self.cache)?;
+        let tmp = temp_name(&self.cache, hash);
+        let written = async {
+            let mut file = tokio::fs::File::create(&tmp).await?;
+            let mut hasher = blake3::Hasher::new();
+            let mut len = 0u64;
+            futures::pin_mut!(chunks);
+            while let Some(chunk) = chunks.try_next().await? {
+                let chunk = chunk.as_ref();
+                hasher.update(chunk);
+                file.write_all(chunk).await?;
+                len += chunk.len() as u64;
+            }
+            file.flush().await?;
+            if hasher.finalize().to_hex().as_str() != hash {
+                return Err(Error::Storage(format!("bytes do not hash to {hash}")));
+            }
+            Ok(len)
+        }
+        .await;
+        let len = match written {
+            Ok(len) => len,
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let dest = self.cache.join(hash);
+        let new = !dest.exists();
+        tokio::fs::rename(&tmp, &dest).await?;
+        if new {
+            self.cached_now(hash, len);
+        }
+        Ok(dest)
+    }
+
+    /// Add the next part of upload `upload` (a sender's id for one blob); the last part makes
+    /// it a blob (`put_file_later`) and returns its hash.
+    pub async fn upload_part(
+        &self,
+        upload: &str,
+        part: &[u8],
+        last: bool,
+    ) -> Result<Option<String>> {
+        use tokio::io::AsyncWriteExt;
+        if upload.is_empty()
+            || upload.len() > 64
+            || !upload
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::Protocol(format!("not an upload id: {upload:?}")));
+        }
+        std::fs::create_dir_all(&self.cache)?;
+        let path = self.cache.join(format!(".upload-{upload}"));
+        let mut file = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        file.write_all(part).await?;
+        file.flush().await?;
+        drop(file);
+        if !last {
+            return Ok(None);
+        }
+        let hash = self.put_file_later(&path).await;
+        let _ = std::fs::remove_file(&path);
+        Ok(Some(hash?))
+    }
+
+    /// Cache the blob at a row address: ranged reads of that blob alone, `BLOB_CHUNK` each.
+    async fn fetch_one(&self, ds: &Arc<Dataset>, addr: u64, hash: &str) -> Result<PathBuf> {
+        let file = ds
+            .take_blobs_by_addresses(&[addr], BYTES)
+            .await
+            .map_err(Error::storage)?
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(|| Error::NotFound(format!("blob at row {addr}")))?;
+        let store = ds.object_store(None).await.map_err(Error::storage)?;
+        let at = file.position()..file.position() + file.size();
+        self.cache_range(&store, file.data_path(), at, hash).await
+    }
+
+    /// Cache the blob `hash` that `range` of the file at `path` holds, `BLOB_CHUNK` at a time.
+    async fn cache_range(
+        &self,
+        store: &lance::io::ObjectStore,
+        path: &object_store::path::Path,
+        range: Range<u64>,
+        hash: &str,
+    ) -> Result<PathBuf> {
+        let chunks = futures::stream::iter(
+            (range.start..range.end)
+                .step_by(BLOB_CHUNK)
+                .map(move |at| at..(at + BLOB_CHUNK as u64).min(range.end)),
+        )
+        .then(|at| async move {
+            let bytes = store
+                .inner
+                .get_range(path, at.clone())
+                .await
+                .map_err(Error::storage)?;
+            if bytes.len() as u64 != at.end - at.start {
+                return Err(Error::Storage(format!(
+                    "{path}: {} bytes read of {at:?}",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes)
+        });
+        self.cache_chunks(hash, chunks).await
     }
 
     fn cached_now(&self, hash: &str, len: u64) {
@@ -789,22 +919,9 @@ impl BlobStore {
     }
 }
 
-/// The bytes of the blob at a row address: a ranged read of that blob alone.
-async fn read_blob(ds: &Arc<Dataset>, addr: u64) -> Result<Vec<u8>> {
-    let file = ds
-        .take_blobs_by_addresses(&[addr], BYTES)
-        .await
-        .map_err(Error::storage)?
-        .into_iter()
-        .next()
-        .flatten()
-        .ok_or_else(|| Error::NotFound(format!("blob at row {addr}")))?;
-    Ok(file.read().await.map_err(Error::storage)?.to_vec())
-}
-
 /// Bytes of one merged ranged read of `fetch_many` at most; the reads in flight hold
-/// `READ_BYTES` at most, or one blob larger than that.
-const SPAN_BYTES: u64 = 8 << 20;
+/// `READ_BYTES` at most. A larger blob is read alone, `BLOB_CHUNK` at a time.
+const SPAN_BYTES: u64 = BLOB_CHUNK as u64;
 
 /// One ranged read of a pack file: `range` holds the blobs `blobs` (hash and byte range in
 /// the file), `wanted` bytes in all.
@@ -924,20 +1041,25 @@ async fn pack_bytes(ds: &Dataset) -> lance::Result<HashMap<u32, u64>> {
     Ok(out)
 }
 
+/// `bytes` is a Lance blob v2 column: values stored apart, read by byte range. Inline size
+/// 0: every blob goes to the pack's `.blob` file, so a hash lookup, which reads the data
+/// file's footer (its last 64 KB on an object store), never reads payload bytes.
 fn schema() -> SchemaRef {
-    let blob = HashMap::from([
-        (BLOB_ENCODING.to_string(), "true".to_string()),
-        (BLOB_INLINE.0.to_string(), BLOB_INLINE.1.to_string()),
-    ]);
+    let blob = lance::blob::blob_field_with_options(
+        BYTES,
+        false,
+        lance::blob::BlobFieldOptions::default().with_inline_size_threshold(0),
+    );
     Arc::new(Schema::new(vec![
         Field::new(HASH, DataType::FixedSizeBinary(32), false),
-        Field::new(BYTES, DataType::LargeBinary, false).with_metadata(blob),
+        blob,
         Field::new(WRITTEN, DataType::Int64, false),
     ]))
 }
 
-/// The waiting blobs as record batches read from their cache files: a large blob alone,
-/// small ones together up to `BATCH_BYTES`, so a write holds little of a pack in memory.
+/// The waiting blobs as record batches read from their cache files: small ones together up
+/// to `BATCH_BYTES`, so a write holds little of a pack in memory. A blob larger than
+/// `BLOB_CHUNK` goes as its cache file's URI, which Lance copies into the pack piece by piece.
 struct Batches {
     schema: SchemaRef,
     blobs: std::vec::IntoIter<(String, PathBuf)>,
@@ -950,20 +1072,28 @@ impl Iterator for Batches {
     fn next(&mut self) -> Option<Self::Item> {
         let io = |e: std::io::Error| arrow::error::ArrowError::ExternalError(Box::new(e));
         let mut hashes: Vec<[u8; 32]> = Vec::new();
-        // Every blob of the batch read straight into the array's one value buffer.
+        // Every small blob of the batch read straight into the array's one value buffer.
         let mut data: Vec<u8> = Vec::new();
         let mut offsets: Vec<i64> = vec![0];
+        let mut uris: Vec<Option<String>> = Vec::new();
         while data.len() < BATCH_BYTES {
             let Some((h, path)) = self.blobs.next() else {
                 break;
             };
             let read = std::fs::File::open(&path).and_then(|mut f| {
                 let len = f.metadata()?.len() as usize;
+                if len > BLOB_CHUNK {
+                    let uri = url::Url::from_file_path(std::path::absolute(&path)?)
+                        .map_err(|_| std::io::Error::other(format!("{path:?} as a URI")))?;
+                    return Ok(Some(uri.to_string()));
+                }
                 data.reserve(len);
-                std::io::Read::read_to_end(&mut f, &mut data)
+                std::io::Read::read_to_end(&mut f, &mut data)?;
+                Ok(None)
             });
-            if let Err(e) = read {
-                return Some(Err(io(e)));
+            match read {
+                Ok(uri) => uris.push(uri),
+                Err(e) => return Some(Err(io(e))),
             }
             offsets.push(data.len() as i64);
             hashes.push(*blake3::Hash::from_hex(&h).expect("a blob hash").as_bytes());
@@ -972,18 +1102,34 @@ impl Iterator for Batches {
             return None;
         }
         let n = hashes.len();
+        let inline: arrow::buffer::NullBuffer = uris.iter().map(Option::is_none).collect();
         let values = LargeBinaryArray::try_new(
             arrow::buffer::OffsetBuffer::new(offsets.into()),
             arrow::buffer::Buffer::from_vec(data),
-            None,
+            Some(inline),
         );
         let values = match values {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
+        let DataType::Struct(fields) = self.schema.field(1).data_type() else {
+            unreachable!("the blob column is a struct");
+        };
+        let blobs = arrow::array::StructArray::try_new(
+            fields.clone(),
+            vec![
+                Arc::new(values),
+                Arc::new(arrow::array::StringArray::from(uris)),
+            ],
+            None,
+        );
+        let blobs = match blobs {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
         let cols: Vec<ArrayRef> = vec![
             Arc::new(FixedSizeBinaryArray::try_from_iter(hashes.iter()).expect("32 bytes")),
-            Arc::new(values),
+            Arc::new(blobs),
             Arc::new(Int64Array::from(vec![self.written; n])),
         ];
         Some(RecordBatch::try_new(self.schema.clone(), cols))
@@ -1063,6 +1209,24 @@ mod tests {
         );
         let other = store(dir.path(), "cache-b").await;
         assert_eq!(other.blobs().read(&h).await.unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn a_blob_larger_than_a_chunk_goes_in_and_out_in_pieces() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = store(dir.path(), "cache").await;
+        let big: Vec<u8> = (0..2 * BLOB_CHUNK + 5000)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let hb = s.blobs().put_bytes(big.clone()).await.unwrap();
+        let hs = s.blobs().put_bytes(b"small".to_vec()).await.unwrap();
+        let other = store(dir.path(), "cache-b").await;
+        assert_eq!(other.blobs().read(&hb).await.unwrap(), big);
+        assert_eq!(other.blobs().read(&hs).await.unwrap(), b"small");
+        let third = store(dir.path(), "cache-c").await;
+        third.blobs().fetch_many(&[hb.clone(), hs]).await.unwrap();
+        let cached = third.blobs().cached(&hb).expect("fetch_many caches it");
+        assert_eq!(std::fs::read(cached).unwrap(), big);
     }
 
     #[tokio::test]

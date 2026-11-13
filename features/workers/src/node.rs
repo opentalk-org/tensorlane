@@ -43,6 +43,9 @@ const UPDATE_RETRY: Duration = Duration::from_secs(600);
 
 /// How long a stopped worker process has to run its instances' `close()` and exit.
 const STOP_GRACE: Duration = Duration::from_secs(30);
+/// Requests and fetches of one worker connection answered at once; past it, the connection
+/// stops reading its frames.
+const WORKER_REQUESTS: usize = 64;
 
 /// The variables that size BLAS, OpenMP (torch), Rayon (tokenizers) and polars thread pools.
 const THREAD_VARS: [&str; 7] = [
@@ -2187,6 +2190,7 @@ impl NodeHost {
         }
         self.notify.notify_waiters();
 
+        let requests = Arc::new(tokio::sync::Semaphore::new(WORKER_REQUESTS));
         while let Some(frame) = incoming.recv().await {
             if let Message::Read {
                 seq,
@@ -2205,50 +2209,20 @@ impl NodeHost {
                         .send(rows_reply(feed, seq, call, param, pass, from).await)
                         .await;
                 });
-            } else if let Message::Request { seq, method, args } = &frame.message {
-                let r = match remote {
-                    false => self
-                        .worker_request(&proc, method, args)
-                        .await
-                        .map(|v| (v, None)),
-                    true => {
-                        self.remote_worker_request(&proc, method, args, frame.body.as_ref())
-                            .await
-                    }
+            } else if matches!(
+                frame.message,
+                Message::Request { .. } | Message::Fetch { .. }
+            ) {
+                // Each in a task of its own: a slow one (a large `put_blob`) must not stop
+                // this loop, whose queue also carries the log lines that results queue behind.
+                let Ok(slot) = requests.clone().acquire_owned().await else {
+                    break;
                 };
-                let _ = peer.reply_frame(*seq, r).await;
-            } else if let Message::Fetch { seq, hash, .. } = &frame.message {
-                let r = self.fetch_for_worker(&proc, hash).await;
-                let reply = match r {
-                    Ok(path) if remote => match tokio::fs::read(&path).await {
-                        Ok(bytes) => Frame::with_body(
-                            Message::Blob {
-                                seq: *seq,
-                                hash: hash.clone(),
-                                offset: 0,
-                                path: None,
-                            },
-                            fg_jobs::bytes_batch(&bytes),
-                        ),
-                        Err(e) => Frame::new(Message::Error {
-                            seq: *seq,
-                            kind: "Storage".into(),
-                            message: format!("blob {hash}: {e}"),
-                        }),
-                    },
-                    Ok(path) => Frame::new(Message::Blob {
-                        seq: *seq,
-                        hash: hash.clone(),
-                        offset: 0,
-                        path: Some(path),
-                    }),
-                    Err(e) => Frame::new(Message::Error {
-                        seq: *seq,
-                        kind: e.kind().into(),
-                        message: e.text(),
-                    }),
-                };
-                let _ = peer.send(reply).await;
+                let (me, proc, peer) = (self.clone(), proc.clone(), peer.clone());
+                tokio::spawn(async move {
+                    me.worker_frame(&proc, &peer, remote, frame).await;
+                    drop(slot);
+                });
             }
         }
         {
@@ -2269,6 +2243,63 @@ impl NodeHost {
             self.procs.lock().unwrap().remove(&proc.id);
         }
         self.notify.notify_waiters();
+    }
+
+    /// Answer a worker's `Request` or `Fetch`.
+    async fn worker_frame(&self, proc: &Proc, peer: &Peer, remote: bool, frame: Frame) {
+        if let Message::Request { seq, method, args } = &frame.message {
+            let r = match remote {
+                false => self
+                    .worker_request(proc, method, args)
+                    .await
+                    .map(|v| (v, None)),
+                true => {
+                    self.remote_worker_request(proc, method, args, frame.body.as_ref())
+                        .await
+                }
+            };
+            let _ = peer.reply_frame(*seq, r).await;
+        } else if let Message::Fetch {
+            seq,
+            hash,
+            offset,
+            len,
+        } = &frame.message
+        {
+            let r = self.fetch_for_worker(proc, hash).await;
+            let reply = match r {
+                Ok(path) if remote => {
+                    match fg_jobs::read_range(Path::new(&path), *offset, *len).await {
+                        Ok(bytes) => Frame::with_body(
+                            Message::Blob {
+                                seq: *seq,
+                                hash: hash.clone(),
+                                offset: *offset,
+                                path: None,
+                            },
+                            fg_jobs::bytes_batch(&bytes),
+                        ),
+                        Err(e) => Frame::new(Message::Error {
+                            seq: *seq,
+                            kind: "Storage".into(),
+                            message: format!("blob {hash}: {e}"),
+                        }),
+                    }
+                }
+                Ok(path) => Frame::new(Message::Blob {
+                    seq: *seq,
+                    hash: hash.clone(),
+                    offset: 0,
+                    path: Some(path),
+                }),
+                Err(e) => Frame::new(Message::Error {
+                    seq: *seq,
+                    kind: e.kind().into(),
+                    message: e.text(),
+                }),
+            };
+            let _ = peer.send(reply).await;
+        }
     }
 
     async fn project_of(&self, project: &str) -> Result<Arc<ProjectNode>> {
@@ -2295,16 +2326,9 @@ impl NodeHost {
         for (node, addr) in self.announcer_addrs(project) {
             let fetched = async {
                 let peer = self.peer(&node, &addr).await?;
-                let reply = peer
-                    .request(Frame::new(Message::Fetch {
-                        seq: peer.seq(),
-                        hash: hash.to_string(),
-                        offset: 0,
-                        len: None,
-                    }))
-                    .await?;
-                let bytes = fg_jobs::batch_bytes(reply.body.as_ref())?;
-                blobs.cache_bytes(hash, &bytes).await
+                blobs
+                    .cache_chunks(hash, fg_jobs::fetch_chunks(peer, hash.to_string()))
+                    .await
             };
             match fetched.await {
                 Ok(p) => {
@@ -2396,18 +2420,14 @@ impl NodeHost {
     ) -> Result<(Value, Option<arrow_array::RecordBatch>)> {
         match method {
             "put_blob" => {
-                let bytes = fg_jobs::batch_bytes(body)?;
-                let dir = self.opts.run_dir.join("uploads");
-                std::fs::create_dir_all(&dir)?;
-                let tmp = dir.join(fg_core::new_call_id());
-                tokio::fs::write(&tmp, &bytes).await?;
-                let pn = self.project_of(&proc.project).await;
-                let hashed = match pn {
-                    Ok(pn) => pn.store.blobs().put_file_later(&tmp).await,
-                    Err(e) => Err(e),
-                };
-                let _ = std::fs::remove_file(&tmp);
-                Ok((json!(hashed?), None))
+                let upload = args["upload"].as_str().unwrap_or_default();
+                let pn = self.project_of(&proc.project).await?;
+                let hash = pn
+                    .store
+                    .blobs()
+                    .upload_part(upload, &fg_jobs::batch_bytes(body)?, args["last"] == true)
+                    .await?;
+                Ok((json!(hash), None))
             }
             "value" => {
                 let v = self.worker_request(proc, method, args).await?;
@@ -2773,7 +2793,7 @@ impl NodeHost {
             .iter()
             .find_map(|p| p.store.blobs().cached(hash))
             .ok_or_else(|| Error::NotFound(format!("blob {hash} is not cached here")))?;
-        let bytes = tokio::fs::read(&path).await?;
+        let bytes = fg_jobs::read_range(&path, offset, len).await?;
         Ok(Frame::with_body(
             Message::Blob {
                 seq,
@@ -2781,7 +2801,7 @@ impl NodeHost {
                 offset,
                 path: None,
             },
-            fg_jobs::bytes_batch(fg_jobs::byte_range(&bytes, offset, len)),
+            fg_jobs::bytes_batch(&bytes),
         ))
     }
 
@@ -3020,7 +3040,8 @@ async fn client_request(
                     "blob {hash} is not in project {project:?}"
                 )));
             }
-            let bytes = tokio::fs::read(pn.tables.blob_path(hash).await?).await?;
+            let path = pn.tables.blob_path(hash).await?;
+            let bytes = fg_jobs::read_range(&path, *offset, *len).await?;
             peer.send(Frame::with_body(
                 Message::Blob {
                     seq: *seq,
@@ -3028,7 +3049,7 @@ async fn client_request(
                     offset: *offset,
                     path: None,
                 },
-                fg_jobs::bytes_batch(fg_jobs::byte_range(&bytes, *offset, *len)),
+                fg_jobs::bytes_batch(&bytes),
             ))
             .await
         }
@@ -3055,11 +3076,13 @@ async fn client_request(
                 ),
                 // Kept in this node's disk cache past the job: a later job here reads the
                 // client's uploads (its code bundles first) without fetching them back.
-                "put_blob_bytes" => {
+                "put_blob" => {
+                    let upload = args["upload"].as_str().unwrap_or_default();
+                    let part = fg_jobs::batch_bytes(frame.body.as_ref())?;
                     let hash = blobs
-                        .put_bytes_later(fg_jobs::batch_bytes(frame.body.as_ref())?)
+                        .upload_part(upload, &part, args["last"] == true)
                         .await?;
-                    blobs.keep([hash.clone()]);
+                    blobs.keep(hash.clone());
                     json!(hash)
                 }
                 // Before the client names its uploads in a job (or an actor call).
