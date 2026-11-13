@@ -117,7 +117,7 @@ impl ExpandStage {
         self.call_args = super::args_text(&ctx, &self.args).await?;
         self.partitions = match ctx.plan.partition {
             Some(r) => r.count,
-            None => ctx.sql.catalog().partitions(None).await?,
+            None => ctx.plan.partitions,
         };
         self.had_rows = !ctx.plan.new_tables.contains(&self.table)
             && ctx.tables.latest(&self.table).await?.is_some();

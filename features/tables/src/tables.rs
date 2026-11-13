@@ -196,6 +196,11 @@ impl Tables {
     /// Read from the catalog which datasets live in other store roots, and open those
     /// roots, each checked against its store_id and never created here. A root this
     /// process does not see fails each use of its datasets, with the reason.
+    /// Whether any dataset is placed in a store root other than the project's.
+    pub fn has_placement(&self) -> bool {
+        !self.placed.read().unwrap().is_empty()
+    }
+
     pub async fn load_placement(&self, catalog: &fg_catalog::Catalog) -> Result<()> {
         let ids: HashMap<String, String> = catalog.stores().await?.into_iter().collect();
         let mut placed = HashMap::new();

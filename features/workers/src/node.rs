@@ -1113,8 +1113,11 @@ impl NodeHost {
             Registered::New(j) | Registered::Leasing(j) => j,
         };
         let pn = self.project(&project, store, &catalog).await?;
-        // Where the coordinator placed the plan's datasets as it planned the job.
-        pn.tables.load_placement(&pn.catalog).await?;
+        // Where the coordinator placed the plan's datasets as it planned the job: only a job
+        // with datasets in other store roots, or a node that placed some, asks the catalog.
+        if !plan.stores.is_empty() || pn.tables.has_placement() {
+            pn.tables.load_placement(&pn.catalog).await?;
+        }
         // Edits of live tables reach this node from the coordinator from now on; the
         // journal starts at the version the table has now.
         for t in &plan.live_tables {

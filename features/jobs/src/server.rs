@@ -3435,6 +3435,7 @@ impl Server {
             code: None,
             declared: Default::default(),
             partition: None,
+            partitions: 1024,
             new_tables: Default::default(),
             split: None,
             idle_ms: None,

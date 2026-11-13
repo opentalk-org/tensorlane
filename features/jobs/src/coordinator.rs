@@ -932,6 +932,7 @@ impl Coordinator {
             code: Some(req.code),
             declared,
             partition: None,
+            partitions: self.catalog.partitions(None).await?,
             split: None,
             idle_ms: req.idle_ms,
             stores: Default::default(),

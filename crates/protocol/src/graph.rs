@@ -466,6 +466,8 @@ pub struct JobPlan {
     /// The partitions this run covers (a partition lease, design §7); `None`: every row.
     #[serde(default)]
     pub partition: Option<fg_core::PartitionRange>,
+    /// The project's partition count when the job was planned (design §7).
+    pub partitions: u32,
     /// Tables of the graph with no version when the job was planned: nothing of an earlier
     /// run can be stale in them (no orphan sweeps, no replaced children).
     #[serde(default)]

@@ -286,7 +286,7 @@ impl TableStage {
     async fn resolve_init_values(&mut self, ctx: &Ctx) -> Result<()> {
         self.partitions = match ctx.plan.partition {
             Some(r) => r.count,
-            None => ctx.sql.catalog().partitions(None).await?,
+            None => ctx.plan.partitions,
         };
         for c in &mut self.columns {
             if let Some(code) = ctx.workers.code_version(&c.op.name)? {
