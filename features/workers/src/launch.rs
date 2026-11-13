@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use fg_core::{Error, Result};
 use serde_json::{Value, json};
@@ -40,7 +41,7 @@ impl Mode {
 /// One worker process to start.
 #[derive(Clone, Debug)]
 pub struct Launch {
-    /// `<project>-<worker>-<index>`, unique on this machine.
+    /// `<project>-<worker>-<index>-<launch number>`, unique on this machine.
     pub id: String,
     /// The program and its arguments, as run inside the env.
     pub argv: Vec<String>,
@@ -305,6 +306,15 @@ fn cgroups_delegated() -> bool {
     })
 }
 
+/// The `Launch` id of a new process of slot `<project>/<worker>/<index>`: numbered, so it
+/// gets its own scope and container name while the slot's stopped process still holds its
+/// own (that one's cleanup would otherwise stop the new process).
+pub(crate) fn launch_id(slot: &str) -> String {
+    static LAUNCHES: AtomicU64 = AtomicU64::new(0);
+    let n = LAUNCHES.fetch_add(1, Ordering::SeqCst);
+    format!("{}-{n}", slot.replace('/', "-"))
+}
+
 /// The systemd scope a process worker runs in.
 pub fn cgroup_unit(l: &Launch) -> String {
     format!("fg-{}-{}", l.id, std::process::id())
@@ -355,8 +365,8 @@ pub(crate) async fn kill_scope(l: &Launch) {
         .await;
 }
 
-/// Forget a finished scope (a failed one stays to keep its `memory.events`), so the slot's
-/// next process can take the same name. A scope whose killed process systemd missed stays
+/// Forget a finished scope (a failed one stays to keep its `memory.events`), so the
+/// restarted process can take the same name. A scope whose killed process systemd missed stays
 /// active with no tasks: it is stopped first.
 pub(crate) fn reset_unit(l: &Launch) {
     let unit = format!("{}.scope", cgroup_unit(l));
@@ -459,8 +469,8 @@ mod tests {
         );
     }
 
-    /// A slot's previous scope still active (systemd missed its killed process) would refuse
-    /// the next process its name forever.
+    /// A process's previous scope still active (systemd missed its killed process) would
+    /// refuse its restart the name forever.
     #[test]
     fn reset_unit_frees_the_name_of_a_scope_still_active() {
         if !cgroups_delegated() {
@@ -490,5 +500,42 @@ mod tests {
         reset_unit(&l);
         assert!(!active(), "{unit} is still active");
         let _ = old.wait();
+    }
+
+    /// A slot's stopped process cleans up its scope after the slot's next process started:
+    /// that cleanup must not stop the next one.
+    #[test]
+    fn the_next_process_of_a_slot_has_its_own_scope() {
+        if !cgroups_delegated() {
+            return;
+        }
+        let slot = format!("next-test/w/{}", std::process::id());
+        let [stopped, next] =
+            [launch_id(&slot), launch_id(&slot)].map(|id| Launch { id, ..launch(0.0) });
+        let unit = format!("{}.scope", cgroup_unit(&next));
+        let mut running = std::process::Command::new("systemd-run")
+            .args(["--user", "--scope", "--quiet"])
+            .arg(format!("--unit={}", cgroup_unit(&next)))
+            .args(["sleep", "60"])
+            .spawn()
+            .unwrap();
+        let active = || {
+            std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", &unit])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !active() {
+            assert!(std::time::Instant::now() < deadline, "{unit} never started");
+        }
+        reset_unit(&stopped);
+        let alive = active();
+        reset_unit(&next);
+        let _ = running.wait();
+        assert!(
+            alive,
+            "stopping the previous process's scope stopped {unit}"
+        );
     }
 }

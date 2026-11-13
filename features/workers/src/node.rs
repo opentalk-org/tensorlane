@@ -1649,7 +1649,7 @@ impl NodeHost {
             }
         }
         Ok(Launch {
-            id: proc.id.replace('/', "-"),
+            id: crate::launch::launch_id(&proc.id),
             argv: vec![env.python.display().to_string(), "-c".into(), boot],
             env: vars,
             cpu: spec.cpu,
