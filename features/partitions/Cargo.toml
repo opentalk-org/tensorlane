@@ -12,6 +12,7 @@ bytes.workspace = true
 fg-core.workspace = true
 fg-store.workspace = true
 fg-tables.workspace = true
+futures.workspace = true
 arrow.workspace = true
 serde.workspace = true
 serde_json.workspace = true

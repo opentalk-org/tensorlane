@@ -10,7 +10,7 @@
 //! ```
 //!
 //! The footer indexes every entry (job, lease generations, table, partitions, byte range),
-//! so a reader fetches only the entries it wants with ranged reads.
+//! so the coordinator reads a log in one GET and decodes only the entries it applies.
 
 use arrow::array::RecordBatch;
 use arrow::buffer::Buffer;
@@ -184,21 +184,40 @@ pub async fn read_footer(store: &Store, path: &str) -> Result<(LogFooter, u64)> 
         return Err(Error::Storage(format!("{path} is not a commit log")));
     }
     let trailer = store.get_range(path, size - TRAILER..size).await?;
+    let start = footer_start(path, &trailer, size)?;
+    let meta = store.get_range(path, start..size - TRAILER).await?;
+    Ok((parse_footer(&meta)?, start))
+}
+
+/// Read a whole log in one GET: its footer, and the bytes `read_entries` decodes.
+pub async fn read_log(store: &Store, path: &str) -> Result<(LogFooter, bytes::Bytes)> {
+    let log = store.get_object(path).await?;
+    let size = log.len() as u64;
+    if size < TRAILER {
+        return Err(Error::Storage(format!("{path} is not a commit log")));
+    }
+    let start = footer_start(path, &log[(size - TRAILER) as usize..], size)?;
+    let footer = parse_footer(&log[start as usize..(size - TRAILER) as usize])?;
+    Ok((footer, log))
+}
+
+/// Where the footer of a log of `size` bytes starts, from its trailer.
+fn footer_start(path: &str, trailer: &[u8], size: u64) -> Result<u64> {
     if &trailer[8..] != MAGIC {
         return Err(Error::Storage(format!("{path} is not a commit log")));
     }
     let len = u64::from_le_bytes(trailer[..8].try_into().unwrap());
-    let start = size - TRAILER - len;
-    let meta = store.get_range(path, start..size - TRAILER).await?;
-    let footer: LogFooter = serde_json::from_slice(&meta).map_err(Error::protocol)?;
-    Ok((footer, start))
+    size.checked_sub(TRAILER + len)
+        .ok_or_else(|| Error::Storage(format!("{path} is not a commit log")))
 }
 
-/// The writes of the entries `keep(index, entry)` selects, each fetched with its own
-/// ranged read.
-pub async fn read_entries(
-    store: &Store,
-    path: &str,
+fn parse_footer(meta: &[u8]) -> Result<LogFooter> {
+    serde_json::from_slice(meta).map_err(Error::protocol)
+}
+
+/// The writes of the entries `keep(index, entry)` selects, from a log `read_log` read.
+pub fn read_entries(
+    log: &bytes::Bytes,
     footer: &LogFooter,
     keep: impl Fn(usize, &LogEntry) -> bool,
 ) -> Result<Vec<(LogEntry, Write)>> {
@@ -209,11 +228,7 @@ pub async fn read_entries(
         .enumerate()
         .filter(|(i, e)| keep(*i, e))
     {
-        let bytes = if e.len > 0 {
-            Some(store.get_range(path, e.offset..e.offset + e.len).await?)
-        } else {
-            None
-        };
+        let bytes = (e.len > 0).then(|| log.slice(e.offset as usize..(e.offset + e.len) as usize));
         let w = match (e.kind.as_str(), bytes) {
             ("prepared", Some(b)) => Write::Prepared(Box::new(fg_tables::Prepared::decode(&b)?)),
             (kind, b) => Write::from_parts(kind, b.map(decode).transpose()?, e.predicate.clone())?,
@@ -291,16 +306,12 @@ mod tests {
             .unwrap();
         let (f, _) = read_footer(&store, "logs/n1/7.fglog").await.unwrap();
         assert_eq!((f.node.as_str(), f.seq, f.entries.len()), ("n1", 7, 3));
-        let got = read_entries(&store, "logs/n1/7.fglog", &f, |_, e| {
-            e.partitions.is_some_and(|p| p.lo == 2)
-        })
-        .await
-        .unwrap();
+        let (f, log) = read_log(&store, "logs/n1/7.fglog").await.unwrap();
+        assert_eq!((f.node.as_str(), f.seq, f.entries.len()), ("n1", 7, 3));
+        let got = read_entries(&log, &f, |_, e| e.partitions.is_some_and(|p| p.lo == 2)).unwrap();
         assert_eq!(got.len(), 1);
         assert!(matches!(&got[0].1, Write::Append(b) if b.num_rows() == 1));
-        let all = read_entries(&store, "logs/n1/7.fglog", &f, |_, _| true)
-            .await
-            .unwrap();
+        let all = read_entries(&log, &f, |_, _| true).unwrap();
         assert!(matches!(&all[1].1, Write::Delete(p) if p == "_id = 'z'"));
         assert_eq!(all[0].0.rows, 2);
 

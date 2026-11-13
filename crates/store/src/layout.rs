@@ -405,6 +405,13 @@ impl Store {
         Ok(())
     }
 
+    /// The object at `rel` (one GET).
+    pub async fn get_object(&self, rel: &str) -> Result<bytes::Bytes> {
+        let path = self.object_path(rel)?;
+        let got = self.objects.get(&path).await.map_err(Error::storage)?;
+        got.bytes().await.map_err(Error::storage)
+    }
+
     /// The bytes `range` of the object at `rel` (one ranged GET).
     pub async fn get_range(&self, rel: &str, range: std::ops::Range<u64>) -> Result<bytes::Bytes> {
         let path = self.object_path(rel)?;

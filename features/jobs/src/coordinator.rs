@@ -437,6 +437,7 @@ impl Coordinator {
 
         // `index=` of the tables this client defines: a bad column fails the job here, and
         // their BTREEs are built or dropped to match before it starts.
+        let mut indexed = Vec::new();
         for t in &req.graph.tables {
             let mut coming: Vec<String> = t.columns.iter().map(|c| c.name.clone()).collect();
             // Whether every column the table can get is known: else a column it lacks may
@@ -464,9 +465,14 @@ impl Coordinator {
                     _ => false,
                 },
             };
-            let coming = known.then_some(coming.as_slice());
-            self.tables.set_index(&t.name, &t.index, coming).await?;
+            indexed.push((t, known.then_some(coming)));
         }
+        try_join_all(
+            indexed
+                .iter()
+                .map(|(t, coming)| self.tables.set_index(&t.name, &t.index, coming.as_deref())),
+        )
+        .await?;
 
         let job_id = new_job_id();
         let row = JobRow {
@@ -892,12 +898,21 @@ impl Coordinator {
                 saved: tokio::sync::Mutex::new(Some(BTreeMap::new())),
             }),
         );
-        let mut new_tables = BTreeSet::new();
-        for t in &req.graph.tables {
-            if self.tables.latest_version(&t.name).await?.is_none() {
-                new_tables.insert(t.name.clone());
-            }
-        }
+        let versions = try_join_all(
+            req.graph
+                .tables
+                .iter()
+                .map(|t| self.tables.latest_version(&t.name)),
+        )
+        .await?;
+        let new_tables: BTreeSet<String> = req
+            .graph
+            .tables
+            .iter()
+            .zip(versions)
+            .filter(|(_, v)| v.is_none())
+            .map(|(t, _)| t.name.clone())
+            .collect();
         Ok(JobPlan {
             job_id,
             new_tables,

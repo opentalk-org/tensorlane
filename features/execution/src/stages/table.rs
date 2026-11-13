@@ -1427,11 +1427,14 @@ impl TableStage {
             .collect();
         let mut cached_batch: Option<RecordBatch> = None;
         if !refresh && c.op.options.store && !want.is_empty() {
-            let found = ctx
-                .op_cache(&c.op.name)
-                .await?
-                .cells(&ctx.tables, &want)
-                .await?;
+            // The columns probe one after another: the first probe opens every op cache.
+            let opens = self.columns.iter().filter(|c| c.op.options.store);
+            let (cache, _) = futures::future::try_join(
+                ctx.op_cache(&c.op.name),
+                futures::future::try_join_all(opens.map(|c| ctx.op_cache(&c.op.name))),
+            )
+            .await?;
+            let found = cache.cells(&ctx.tables, &want).await?;
             if let Some(cb) = found {
                 let mut at: HashMap<StoredKey, usize> = HashMap::new();
                 for (j, k) in entry_keys(&cb).into_iter().enumerate() {

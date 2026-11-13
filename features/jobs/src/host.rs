@@ -356,7 +356,7 @@ impl ProjectHost {
         rows_are: impl Fn(&str, &str) -> fg_partitions::Rows,
     ) -> Result<Vec<fg_partitions::Built>> {
         let started = std::time::Instant::now();
-        let (footer, _) = fg_partitions::read_footer(&self.store, path).await?;
+        let (footer, log) = fg_partitions::read_log(&self.store, path).await?;
         if let Some(built) = footer.built {
             let rejected = not_applied(&built);
             self.catalog
@@ -389,8 +389,7 @@ impl ProjectHost {
                 }
             })
             .collect();
-        let fresh =
-            fg_partitions::read_entries(&self.store, path, &footer, |i, _| verdicts[i].is_ok());
+        let fresh = fg_partitions::read_entries(&log, &footer, |i, _| verdicts[i].is_ok());
         let fresh_index: Vec<usize> = (0..verdicts.len())
             .filter(|&i| verdicts[i].is_ok())
             .collect();
@@ -407,7 +406,7 @@ impl ProjectHost {
         let (node, seq) = (footer.node.as_str(), footer.seq);
         let lanes_built = async {
             let mut lanes: Vec<(String, Vec<LogGroup>)> = Vec::new();
-            for ((e, w), i) in fresh.await?.into_iter().zip(fresh_index) {
+            for ((e, w), i) in fresh?.into_iter().zip(fresh_index) {
                 let prepared = matches!(w, fg_partitions::Write::Prepared(_));
                 let lane = match lanes.iter().position(|l| l.0 == e.table) {
                     Some(l) => &mut lanes[l].1,

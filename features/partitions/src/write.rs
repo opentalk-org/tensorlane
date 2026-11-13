@@ -245,24 +245,36 @@ pub async fn apply(
 ) -> Result<Applied> {
     let rows: u64 = writes.iter().map(Write::rows).sum();
     let columns = cell_columns(writes.iter().map(Write::cell_columns));
-    let groups = group(writes)?;
+    let mut groups = group(writes)?.into_iter().enumerate().peekable();
     let mut version = None;
-    for (c, g) in groups.into_iter().enumerate() {
+    while let Some((c, g)) = groups.next() {
+        // Cells of other columns after each other commit together (`Tables::write_cells`).
+        let g = match g {
+            Write::Cells(b) => {
+                let mut cells = vec![b];
+                while let Some((_, Write::Cells(_))) = groups.peek() {
+                    let Some((_, Write::Cells(b))) = groups.next() else {
+                        unreachable!("peeked cells")
+                    };
+                    cells.push(b);
+                }
+                Commit::Cells(cells)
+            }
+            g => Commit::One(g),
+        };
         if let Some(v) = mark
-            .filter(|_| matches!(g, Write::Prepared(_) | Write::Append(_)))
+            .filter(|_| matches!(g, Commit::One(Write::Prepared(_) | Write::Append(_))))
             .and_then(|(m, done)| m.done(done, c))
         {
             version = Some(v);
             continue;
         }
         let v = match g {
-            Write::Prepared(mut p) => {
+            Commit::One(Write::Prepared(mut p)) => {
                 if let Some((m, _)) = mark {
                     p.set_properties(marks_property([(m, c)]));
                 }
-                let v = tables.commit_prepared(table, *p).await?;
-                Box::pin(tables.maintain_indexes(table)).await?;
-                Some(v)
+                Some(tables.commit_prepared(table, *p).await?)
             }
             // Another commit to the table since this one read it: nothing was written, so
             // it commits again on the latest version (every write here is idempotent).
@@ -294,14 +306,40 @@ pub async fn apply(
     })
 }
 
+/// What one Lance commit of `apply` writes.
+enum Commit {
+    One(Write),
+    /// Consecutive writes of cells.
+    Cells(Vec<RecordBatch>),
+}
+
+impl Commit {
+    fn kind(&self) -> &'static str {
+        match self {
+            Commit::One(w) => w.kind(),
+            Commit::Cells(_) => "cells",
+        }
+    }
+}
+
 /// Commit one write that is not prepared.
 async fn commit(
     tables: &Tables,
     table: &str,
-    w: &Write,
+    c: &Commit,
     rows_are: Rows,
     properties: Option<HashMap<String, String>>,
 ) -> Result<Option<u64>> {
+    let w = match c {
+        Commit::One(w) => w,
+        Commit::Cells(cells) => {
+            let writes = cells
+                .iter()
+                .map(|b| fg_tables::CellWrite { batch: b.clone() })
+                .collect();
+            return tables.write_cells(table, writes).await;
+        }
+    };
     match w {
         Write::Append(b) if let Some(p) = properties => {
             tables.append_rows_with(table, vec![b.clone()], p).await
@@ -312,15 +350,11 @@ async fn commit(
         Write::Upsert(b) => tables.upsert_rows(table, vec![b.clone()]).await,
         Write::Append(b) => tables.append_rows(table, vec![b.clone()]).await,
         Write::Sync(b) => tables.sync_rows(table, vec![b.clone()]).await,
-        Write::Cells(b) => {
-            tables
-                .write_cells(table, vec![fg_tables::CellWrite { batch: b.clone() }])
-                .await
-        }
         Write::Delete(p) => tables.delete(table, p).await,
         Write::Refs { runs, target } => {
             Ok(Some(tables.write_refs(table, runs.clone(), target).await?))
         }
+        Write::Cells(_) => unreachable!("cells commit as `Commit::Cells`"),
         Write::Prepared(_) => unreachable!("prepared writes commit once"),
     }
 }
@@ -539,11 +573,10 @@ pub async fn prepare(
     // this log writes too) go after the run of cells they are in: a column added before a
     // prepared write of the same version would make that write stale.
     let mut after: Vec<(Write, Option<Write>)> = Vec::new();
-    for w in group(writes)? {
-        if !matches!(w, Write::Cells(_)) {
-            out.append(&mut after);
-        }
-        let (prepared, rest) = match &w {
+    let groups = group(writes)?;
+    // Each write is prepared on the same version: all at once.
+    let prepared = futures::future::try_join_all(groups.iter().map(|w| async {
+        Ok::<_, Error>(match w {
             Write::Append(b) if system && batch_bytes(b) <= INLINE_BYTES => (None, None),
             Write::Append(b) => (
                 tables
@@ -557,7 +590,13 @@ pub async fn prepare(
                 None => (None, None),
             },
             _ => (None, None),
-        };
+        })
+    }))
+    .await?;
+    for (w, (prepared, rest)) in groups.into_iter().zip(prepared) {
+        if !matches!(w, Write::Cells(_)) {
+            out.append(&mut after);
+        }
         match (prepared, &w) {
             (Some(p), _) => out.push((Write::Prepared(Box::new(p)), Some(w))),
             (None, Write::Cells(_)) => after.push((w, None)),
@@ -762,6 +801,37 @@ mod tests {
             (Some(1), None, Some(2), Some(3))
         );
         assert_eq!(rest.num_rows(), 1);
+    }
+
+    #[tokio::test]
+    async fn cells_of_new_columns_one_after_another_are_one_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = fg_store::Store::open(
+            dir.path().join("s").to_str().unwrap(),
+            &dir.path().join("c"),
+        )
+        .await
+        .unwrap();
+        let tables = Tables::new(store);
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let rows = fg_tables::with_system_columns(
+            fg_tables::SystemColumns {
+                ids: ids.clone(),
+                positions: vec![vec![0], vec![1]],
+                job: Some("job-1".into()),
+                parents: None,
+                call: None,
+            },
+            &batch(&[], &[("x", vec![1, 2])]),
+        )
+        .unwrap();
+        let v0 = tables.append_rows("t", vec![rows]).await.unwrap().unwrap();
+        let y = Write::Cells(batch(&[("_id", vec!["a", "b"])], &[("y", vec![1, 2])]));
+        let z = Write::Cells(batch(&[("_id", vec!["b"])], &[("z", vec![3])]));
+        let applied = apply(&tables, "t", vec![y, z], Rows::MayExist, None)
+            .await
+            .unwrap();
+        assert_eq!(applied.version, Some(v0 + 1));
     }
 
     #[test]

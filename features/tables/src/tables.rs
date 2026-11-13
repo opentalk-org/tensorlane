@@ -992,18 +992,20 @@ impl Tables {
     }
 
     /// Commit a prepared write onto the latest version of `table` (the second phase: one
-    /// manifest commit, no row work), or create the table with it. Returns the new version.
-    /// Its indexes are the committing side's to maintain (`maintain_indexes`).
+    /// manifest commit, no row work), or create the table with it, and maintain its
+    /// indexes. Returns the new version.
     pub async fn commit_prepared(&self, table: &str, prepared: Prepared) -> Result<u64> {
         use lance::dataset::transaction::Operation;
         if !matches!(prepared.tx.operation, Operation::Append { .. }) {
             self.after_compaction(table).await;
         }
         let lock = self.lock(table);
-        let _guard = lock.lock().await;
+        let guard = lock.lock().await;
         let creates = matches!(prepared.tx.operation, Operation::Overwrite { .. })
             && prepared.tx.read_version == 0;
-        let ds = match self.latest(table).await? {
+        let uri = self.uri(table);
+        // The commit lists the versions since the one it was prepared on itself.
+        let ds = match self.handle(table).await? {
             // Another commit created it since: prepared again, the rows upsert.
             Some(_) if creates => {
                 return Err(Error::Storage(format!(
@@ -1013,20 +1015,17 @@ impl Tables {
             Some(ds) => lance::dataset::CommitBuilder::new(Arc::new(ds)),
             None if creates => {
                 let params = self.create_params(table).await?;
-                let uri = self.uri(table);
-                let ds = lance::dataset::CommitBuilder::new(uri.as_str())
+                lance::dataset::CommitBuilder::new(uri.as_str())
                     .with_store_params(params.store_params.unwrap_or_default())
                     .with_session(params.session.expect("create_params sets a session"))
-                    .execute(prepared.tx)
-                    .await
-                    .map_err(lerr)?;
-                return Ok(ds.version().version);
             }
             None => return Err(Error::NotFound(format!("table {table}"))),
         };
         let ds = ds.execute(prepared.tx).await.map_err(lerr)?;
-        self.committed(table, &ds);
-        Ok(ds.version().version)
+        drop(guard);
+        let version = ds.version().version;
+        Box::pin(self.maintain_indexes_at(table, ds)).await?;
+        Ok(version)
     }
 
     /// Upsert by `_id`: rows the table lacks are appended, rows it holds are replaced, in one
@@ -1240,6 +1239,12 @@ impl Tables {
             .latest(table)
             .await?
             .ok_or_else(|| Error::NotFound(format!("table {table}")))?;
+        let writes = match only_new_columns(&ds, &writes) {
+            true => vec![CellWrite {
+                batch: join_cells(&writes)?,
+            }],
+            false => writes,
+        };
         let mut version = None;
         for w in writes {
             if let Some((p, _)) = self.prepare_cells_at(table, &ds, &w.batch).await? {
@@ -2725,6 +2730,79 @@ fn last_per_id(b: &RecordBatch) -> Result<RecordBatch> {
     take_rows(b, &keep)
 }
 
+/// Whether several writes of cells each add columns `ds` lacks, none of them the same:
+/// `join_cells` makes them one commit.
+fn only_new_columns(ds: &Dataset, writes: &[CellWrite]) -> bool {
+    let mut seen: HashSet<&str> = HashSet::new();
+    writes.len() > 1
+        && writes.iter().all(|w| {
+            w.batch.column_by_name("_id").is_some()
+                && w.batch.schema_ref().fields().iter().all(|f| {
+                    let name = f.name().as_str();
+                    name == "_id"
+                        || name == ROWADDR_COLUMN
+                        || (ds.schema().field(name).is_none() && seen.insert(name))
+                })
+        })
+}
+
+/// Cells of disjoint new columns (`only_new_columns`) as one batch: a row per `_id`, NULL
+/// in a column with no cell for it, as the column added without one reads; its address
+/// from the first write that has one.
+fn join_cells(writes: &[CellWrite]) -> Result<RecordBatch> {
+    let batches: Vec<RecordBatch> = writes
+        .iter()
+        .map(|w| last_per_id(&w.batch))
+        .collect::<Result<_>>()?;
+    let id_cols: Vec<_> = batches
+        .iter()
+        .map(|b| b.column_by_name("_id").unwrap().as_string::<i32>())
+        .collect();
+    let mut ids: Vec<&str> = Vec::new();
+    let mut row: HashMap<&str, usize> = HashMap::new();
+    for c in &id_cols {
+        for id in c.iter().flatten() {
+            row.entry(id).or_insert_with(|| {
+                ids.push(id);
+                ids.len() - 1
+            });
+        }
+    }
+    let mut fields = vec![Field::new("_id", DataType::Utf8, false)];
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(arrow::array::StringArray::from(ids.clone()))];
+    let mut addrs: Option<Vec<Option<u64>>> = None;
+    for (b, c) in batches.iter().zip(&id_cols) {
+        let mut at: Vec<Option<u32>> = vec![None; ids.len()];
+        for (i, id) in c.iter().enumerate() {
+            if let Some(id) = id {
+                at[row[id]] = Some(i as u32);
+            }
+        }
+        let take = UInt32Array::from(at);
+        for (f, a) in b.schema_ref().fields().iter().zip(b.columns()) {
+            if f.name() == "_id" {
+                continue;
+            }
+            let taken = arrow::compute::take(a, &take, None).map_err(Error::storage)?;
+            if f.name() == ROWADDR_COLUMN {
+                let taken = taken.as_primitive::<arrow::datatypes::UInt64Type>();
+                let addrs = addrs.get_or_insert_with(|| vec![None; ids.len()]);
+                for (slot, a) in addrs.iter_mut().zip(taken.iter()) {
+                    *slot = slot.or(a);
+                }
+                continue;
+            }
+            fields.push(f.as_ref().clone().with_nullable(true));
+            columns.push(taken);
+        }
+    }
+    if let Some(addrs) = addrs {
+        fields.push(Field::new(ROWADDR_COLUMN, DataType::UInt64, true));
+        columns.push(Arc::new(UInt64Array::from(addrs)));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(Error::storage)
+}
+
 /// Lance cannot store the type Null. A column None in every row so far is stored as a
 /// NULL Utf8 column, so readers find it; struct fields of type Null are left out (a reader
 /// sees them as NULL); lists of Null (only empty or null lists so far) become lists of
@@ -3965,6 +4043,45 @@ mod layout_tests {
         assert_eq!(ids.value(12), "r12");
         assert_eq!(ys.value(12), "Yr12");
         assert_eq!(ys.value(29), "Yr29");
+    }
+
+    #[tokio::test]
+    async fn cells_of_several_new_columns_are_one_commit() {
+        let tmp = fg_testing::TempStore::new();
+        let store = Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let t = Tables::new(store);
+        let v0 = t.append_rows("t", vec![rows(0..4)]).await.unwrap().unwrap();
+        let column = |name: &str, ids: &[&str]| CellWrite {
+            batch: RecordBatch::try_from_iter([
+                ("_id", Arc::new(StringArray::from(ids.to_vec())) as ArrayRef),
+                (
+                    name,
+                    Arc::new(Int64Array::from_iter_values(
+                        ids.iter().map(|i| i[1..].parse::<i64>().unwrap()),
+                    )) as ArrayRef,
+                ),
+            ])
+            .unwrap(),
+        };
+        let writes = vec![column("y", &["r0", "r1", "r2"]), column("z", &["r3", "r1"])];
+        let v = t.write_cells("t", writes).await.unwrap().unwrap();
+        assert_eq!(v, v0 + 1, "one commit");
+        let ds = t.latest("t").await.unwrap().unwrap();
+        let out = t
+            .scan(&ds, Some(&["y".into(), "z".into()]), None, 100)
+            .await
+            .unwrap();
+        let b = concat_batches(&out[0].schema(), &out).unwrap();
+        let col = |i: usize| {
+            let a = b.column(i).as_primitive::<arrow::datatypes::Int64Type>();
+            (0..a.len())
+                .map(|r| a.is_valid(r).then(|| a.value(r)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(col(0), [Some(0), Some(1), Some(2), None]);
+        assert_eq!(col(1), [None, Some(1), None, Some(3)]);
     }
 
     async fn ys(t: &Tables) -> Vec<Option<String>> {

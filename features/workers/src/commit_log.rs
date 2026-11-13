@@ -352,27 +352,36 @@ async fn flush(
 ) -> Result<Vec<Unit>> {
     // A log is the commit: every blob its rows name is in the object store first (§7),
     // in the store of the table naming it.
-    let batches: Vec<Vec<_>> = batch
+    let named: Vec<(String, Vec<RecordBatch>)> = batch
         .iter()
-        .map(|p| p.writes.iter().filter_map(Write::batch).collect())
+        .map(|p| {
+            let rows = p.writes.iter().filter_map(Write::batch).cloned().collect();
+            (p.table.clone(), rows)
+        })
         .collect();
-    let writes: Vec<(&str, &[_])> = batch
+    let batches: Vec<Vec<&RecordBatch>> = named.iter().map(|(_, b)| b.iter().collect()).collect();
+    let writes: Vec<(&str, &[&RecordBatch])> = named
         .iter()
         .zip(&batches)
-        .map(|(p, b)| (p.table.as_str(), b.as_slice()))
+        .map(|((t, _), b)| (t.as_str(), b.as_slice()))
         .collect();
-    tables.settle_blobs_of(&writes).await?;
     let mut groups = units(batch, stale);
+    // Units are prepared on the latest versions at once: nothing commits in between.
+    let prepares = groups.iter_mut().map(|u| {
+        let table = batch[u.members[0]].table.as_str();
+        fg_partitions::prepare(tables, table, std::mem::take(&mut u.writes))
+    });
+    let ((), prepared) = futures::future::try_join(
+        tables.settle_blobs_of(&writes),
+        futures::future::try_join_all(prepares),
+    )
+    .await?;
     // (its unit, the write as logged, the write to prepare again if it is stale)
-    let mut logged: Vec<(usize, Write, Option<Write>)> = Vec::new();
-    for (g, u) in groups.iter_mut().enumerate() {
-        let table = batch[u.members[0]].table.clone();
-        for (w, source) in
-            fg_partitions::prepare(tables, &table, std::mem::take(&mut u.writes)).await?
-        {
-            logged.push((g, w, source));
-        }
-    }
+    let logged: Vec<(usize, Write, Option<Write>)> = prepared
+        .into_iter()
+        .enumerate()
+        .flat_map(|(g, ws)| ws.into_iter().map(move |(w, source)| (g, w, source)))
+        .collect();
     let filled = written_here(tables, &logged, &groups, batch).await;
     *seq = (*seq).max(fg_catalog::now_micros() as u64);
     let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);

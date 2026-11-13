@@ -54,7 +54,7 @@ pub struct Ctx {
     /// Per loop (index in `plan.loops`): set when its returning calls have returned.
     loops_done: Vec<watch::Sender<bool>>,
     /// Each op's cache as the job first probed it (features/cache `OpCache`).
-    op_caches: tokio::sync::Mutex<HashMap<String, Arc<fg_cache::OpCache>>>,
+    op_caches: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<fg_cache::OpCache>>>>>,
     /// Live stream inputs of 1→1 ops inside a loop, by node (their table stage reads them).
     loop_logs: Mutex<HashMap<String, LiveLogs>>,
 }
@@ -162,13 +162,19 @@ impl Ctx {
 
     /// The op's cache entries to probe, opened on first use.
     pub async fn op_cache(&self, op: &str) -> Result<Arc<fg_cache::OpCache>> {
-        let mut caches = self.op_caches.lock().await;
-        if let Some(c) = caches.get(op) {
-            return Ok(c.clone());
-        }
-        let c = Arc::new(fg_cache::OpCache::open(&self.tables, op, &self.job_id).await?);
-        caches.insert(op.to_string(), c.clone());
-        Ok(c)
+        let cell = self
+            .op_caches
+            .lock()
+            .unwrap()
+            .entry(op.to_string())
+            .or_default()
+            .clone();
+        let open = || async {
+            Ok::<_, fg_core::Error>(Arc::new(
+                fg_cache::OpCache::open(&self.tables, op, &self.job_id).await?,
+            ))
+        };
+        Ok(cell.get_or_try_init(open).await?.clone())
     }
 
     /// The commit sinks open now of the tables `which` picks.
