@@ -417,9 +417,9 @@ class Machine:
 
 
 STORE = """
-import collections, json, sys, threading
+import collections, io, json, sys, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from moto.server import DomainDispatcherApplication, create_backend_app
-from werkzeug.serving import WSGIRequestHandler, run_simple
 
 app = DomainDispatcherApplication(create_backend_app)
 counts = collections.Counter()
@@ -435,10 +435,84 @@ def counted(environ, start_response):
         counts[environ["REQUEST_METHOD"]] += 1
     return app(environ, start_response)
 
-# Keep-alive, as S3 and R2 do: one connection per client, not one per request.
-WSGIRequestHandler.protocol_version = "HTTP/1.1"
+
+class Handler(BaseHTTPRequestHandler):
+    # Keep-alive, as S3 and R2 do: one connection per client, not one per request
+    # (werkzeug's server closes every connection).
+    protocol_version = "HTTP/1.1"
+
+    def serve(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(n)
+        path, _, query = self.path.partition("?")
+        environ = {
+            "REQUEST_METHOD": self.command,
+            "SCRIPT_NAME": "",
+            "PATH_INFO": urllib.parse.unquote_to_bytes(path).decode("latin1"),
+            "QUERY_STRING": query,
+            "SERVER_NAME": "s3",
+            "SERVER_PORT": str(self.server.server_address[1]),
+            "SERVER_PROTOCOL": "HTTP/1.1",
+            "REMOTE_ADDR": self.client_address[0],
+            "REMOTE_PORT": self.client_address[1],
+            "CONTENT_LENGTH": str(n),
+            "CONTENT_TYPE": self.headers.get("Content-Type", ""),
+            "wsgi.version": (1, 0),
+            "wsgi.url_scheme": "http",
+            "wsgi.input": io.BytesIO(body),
+            "wsgi.errors": sys.stderr,
+            "wsgi.multithread": True,
+            "wsgi.multiprocess": False,
+            "wsgi.run_once": False,
+        }
+        for k, v in self.headers.items():
+            key = k.upper().replace("-", "_")
+            if key not in ("CONTENT_TYPE", "CONTENT_LENGTH"):
+                environ["HTTP_" + key] = v
+        started = []
+        chunks = []
+
+        def start_response(status, headers, exc_info=None):
+            started[:] = [status, headers]
+            return chunks.append
+
+        result = counted(environ, start_response)
+        try:
+            chunks.extend(result)
+        finally:
+            getattr(result, "close", lambda: None)()
+        data = b"".join(chunks)
+        status, headers = started
+        code, _, reason = status.partition(" ")
+        self.send_response(int(code), reason)
+        for k, v in headers:
+            if k.lower() not in ("connection", "transfer-encoding", "content-length"):
+                self.send_header(k, v)
+        if self.command == "HEAD":
+            length = next((v for k, v in headers if k.lower() == "content-length"), "0")
+            self.send_header("Content-Length", length)
+        else:
+            self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = serve
+
+    def log_message(self, *args):
+        pass
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # a client that hung up
+
+
+server = Server(("0.0.0.0", int(sys.argv[1])), Handler)
 print("store up", flush=True)
-run_simple("0.0.0.0", int(sys.argv[1]), counted, threaded=True)
+server.serve_forever()
 """
 
 
