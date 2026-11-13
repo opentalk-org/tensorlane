@@ -5,6 +5,7 @@
 //! generations its entries carry and builds their Lance versions; a commit resolves once
 //! that is done.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -372,6 +373,7 @@ async fn flush(
             logged.push((g, w, source));
         }
     }
+    let filled = written_here(tables, &logged, &groups, batch).await;
     *seq = (*seq).max(fg_catalog::now_micros() as u64);
     let path = format!("{LOG_DIR}/{node}/{:020}.fglog", *seq);
     *seq += 1;
@@ -415,6 +417,19 @@ async fn flush(
     let entries = reply["entries"]
         .as_array()
         .ok_or_else(|| Error::Protocol("the coordinator's log reply has no entries".into()))?;
+    for (table, before) in filled {
+        let built = entries
+            .iter()
+            .zip(&written.entries)
+            .filter(|(_, w)| w.table == table)
+            .filter_map(|(e, _)| e["version"].as_u64())
+            .max();
+        if let Some(v) = built
+            && let Err(e) = fill(tables, &table, v, &before).await
+        {
+            tracing::warn!(%table, "disk cache of the files built from {path}: {e}");
+        }
+    }
     let results = entries
         .iter()
         .zip(sources)
@@ -422,6 +437,48 @@ async fn flush(
         .map(|((e, (g, source)), entry)| (e, g, source, !entry.merged.is_empty()))
         .collect();
     Ok(resolve(&path, batch, &groups, results))
+}
+
+/// The tables of a log whose written files this machine caches (`disk_cache=True`) and
+/// that it writes rows of, which the coordinator writes as files (`fg_partitions::prepare`),
+/// each with the data files of its latest version.
+async fn written_here(
+    tables: &Tables,
+    logged: &[(usize, Write, Option<Write>)],
+    groups: &[Unit],
+    batch: &[Pending],
+) -> Vec<(String, HashSet<String>)> {
+    let mut out: Vec<(String, HashSet<String>)> = Vec::new();
+    for (g, w, _) in logged {
+        let table = &batch[groups[*g].members[0]].table;
+        if matches!(w, Write::Prepared(_))
+            || out.iter().any(|(t, _)| t == table)
+            || !tables.store().caches_writes(&tables.uri(table))
+        {
+            continue;
+        }
+        let before = match tables.latest(table).await {
+            Ok(Some(ds)) => tables.data_files(table, &ds, None).into_iter().collect(),
+            Ok(None) => HashSet::new(),
+            Err(e) => {
+                tracing::warn!(%table, "disk cache of the files the coordinator builds: {e}");
+                continue;
+            }
+        };
+        out.push((table.clone(), before));
+    }
+    out
+}
+
+/// Read the data files that version `v` of `table` holds beyond `before` into the disk
+/// cache: the coordinator wrote them from this machine's rows, which a later job here reads.
+async fn fill(tables: &Tables, table: &str, v: u64, before: &HashSet<String>) -> Result<()> {
+    let ds = tables.at(table, v).await?;
+    let new = tables
+        .data_files(table, &ds, None)
+        .into_iter()
+        .filter(|f| !before.contains(f));
+    tables.store().cache_written(new).await
 }
 
 /// The units of a log: `stale` first, then the batch's writes joined into units.

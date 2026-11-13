@@ -319,6 +319,34 @@ impl Store {
         }
     }
 
+    /// Whether this machine caches the Lance files it writes in this dataset (a URI from
+    /// `table_uri` or `cache_uri`).
+    pub fn caches_writes(&self, uri: &str) -> bool {
+        match (&self.blocks, self.rel(uri)) {
+            (Some(b), Some(dir)) => b.caches(dir),
+            _ => false,
+        }
+    }
+
+    /// Read these Lance data files (URIs) of datasets whose written files this machine
+    /// caches into the disk cache, as if it had written them: files the coordinator wrote
+    /// from this machine's commit log.
+    pub async fn cache_written(&self, uris: impl IntoIterator<Item = String>) -> Result<()> {
+        let Some(b) = &self.blocks else {
+            return Ok(());
+        };
+        let cached = crate::disk::Cached::new(self.objects.clone(), b.clone());
+        for uri in uris {
+            if let Some(rel) = self.rel(&uri) {
+                cached
+                    .fill(&self.object_path(rel)?)
+                    .await
+                    .map_err(Error::storage)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Keep these Lance data files (URIs) in the disk cache: cached when read or written.
     pub fn keep_data_files<I: IntoIterator<Item = String>>(&self, uris: I) {
         if let Some(b) = &self.blocks {

@@ -2014,8 +2014,10 @@ def finetune(rows: Iterable[list[float]], weights: pathlib.Path) -> int:
 """
 
 
+# One row's cells add their column in one log entry, which the coordinator writes as a file.
+@pytest.mark.parametrize("n", [1, 40])
 def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
-    tmp_path, monkeypatch, module, s3_store
+    tmp_path, monkeypatch, module, s3_store, n
 ):
     proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
     c = Cluster(tmp_path, store="s3://fgblobs/root")
@@ -2023,7 +2025,7 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
         node = c.node("a", ["a"], AWS_ENDPOINT_URL=proxy.url, FG_LOG="fg_workers=info")
         m = module(DISK_CACHE_OPS)
         p = c.project(monkeypatch)
-        t = p.table("clips", [{"id": str(i), "x": i} for i in range(40)], disk_cache=True)
+        t = p.table("clips", [{"id": str(i), "x": i} for i in range(n)], disk_cache=True)
         encode, train = fg.op(m.encode), fg.op(m.train)
         t["latents"] = encode(t.x)
         weights = train(t.latents)
@@ -2037,8 +2039,8 @@ def test_a_second_job_over_disk_cached_outputs_reads_no_data_from_the_store(
         job = p.run(tuned).wait(120)
         assert job.status == "succeeded", job._error
         after = len(proxy.reads)
-        assert p.get(tuned) == 40 * 4096 + 256 * 4096
-        assert proxy.data_bytes(before) == 0, "\n".join(f"{n} {p}" for p, n in proxy.reads[before:] if n)
+        assert p.get(tuned) == n * 4096 + 256 * 4096
+        assert proxy.data_bytes(before) == 0, "\n".join(f"{b} {p}" for p, b in proxy.reads[before:] if b)
         # The weights and the client's code bundle come from the disk cache: of blobs.lance
         # only the hash lookups' few KB are read, never the `.blob` files holding payloads.
         blobs = [(path, n) for path, n in proxy.reads[before:after] if "/blobs.lance/data/" in path]

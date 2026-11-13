@@ -1230,7 +1230,9 @@ changes only how v1 is laid out across machines, never what a user sees.
     from the store, so a read never sees a stale version.
     - Tables named with `disk_cache=True` stay, with the caches of the ops that compute
       them: the files a node commits are written through, and the files it reads from the
-      store or a peer are read through, with the blobs their rows name.
+      store or a peer are read through, with the blobs their rows name. Files the
+      coordinator writes from the rows a node's commit log carries (a column's first cells,
+      upserts, small op cache appends) are read into that node's cache once they are built.
     - Call values (an N→1 result, a generator's `.result`) stay with the blobs they name:
       one per call, such as a checkpoint a later job loads.
     - Blobs a client uploads through a node (its code bundles, files in its tables) stay

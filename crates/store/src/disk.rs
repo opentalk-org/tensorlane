@@ -263,6 +263,11 @@ impl BlockCache {
         self.sets.lock().unwrap().datasets.extend(dirs);
     }
 
+    /// Whether this machine caches the files it writes in dataset `dir` (`tables/t.lance`).
+    pub(crate) fn caches(&self, dir: &str) -> bool {
+        self.sets.lock().unwrap().datasets.contains(dir)
+    }
+
     /// Keep these data files (paths under the store root), cached or once cached.
     pub(crate) fn keep<I: IntoIterator<Item = String>>(&self, files: I) {
         let mut sets = self.sets.lock().unwrap();
@@ -400,7 +405,7 @@ impl lance::io::WrappingObjectStore for BlockWrap {
 
 /// An object store that serves the cached Lance files of a store from local blocks.
 #[derive(Debug)]
-struct Cached {
+pub(crate) struct Cached {
     inner: Arc<dyn ObjectStore>,
     cache: Arc<BlockCache>,
 }
@@ -425,6 +430,71 @@ fn os_err(e: impl std::fmt::Display) -> object_store::Error {
 }
 
 impl Cached {
+    pub(crate) fn new(inner: Arc<dyn ObjectStore>, cache: Arc<BlockCache>) -> Cached {
+        Cached { inner, cache }
+    }
+
+    /// Cache a whole file of a dataset whose written files this machine caches, as if it
+    /// had written it: one the coordinator wrote from this machine's commit log.
+    pub(crate) async fn fill(&self, location: &ObjectPath) -> object_store::Result<()> {
+        let Some(rel) = self.cache.rel(location) else {
+            return Ok(());
+        };
+        let transient = match self.cache.of(rel, true) {
+            Use::None => return Ok(()),
+            Use::Transient => true,
+            Use::Kept => false,
+        };
+        let meta = self.meta(location, rel).await?;
+        for n in 0..meta.size.div_ceil(BLOCK) {
+            if self.cache.block_path(rel, n).exists() {
+                continue;
+            }
+            let start = n * BLOCK;
+            let b = self
+                .inner
+                .get_opts(
+                    location,
+                    GetOptions {
+                        range: Some(GetRange::Bounded(start..(start + BLOCK).min(meta.size))),
+                        ..Default::default()
+                    },
+                )
+                .await?
+                .bytes()
+                .await?;
+            self.cache
+                .write_block(rel, n, &b, transient)
+                .map_err(os_err)?;
+        }
+        self.cache.disk.evict().map_err(os_err)
+    }
+
+    /// A cached object's size and tag, asked of the store once.
+    async fn meta(&self, location: &ObjectPath, rel: &str) -> object_store::Result<Meta> {
+        if let Some(m) = self.cache.meta(rel) {
+            return Ok(m);
+        }
+        let m = self
+            .inner
+            .get_opts(
+                location,
+                GetOptions {
+                    head: true,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .meta;
+        let m = Meta {
+            size: m.size,
+            e_tag: m.e_tag,
+            last_modified: m.last_modified,
+        };
+        self.cache.write_meta(rel, &m).map_err(os_err)?;
+        Ok(m)
+    }
+
     /// The bytes `range` of a cached object, each missing block fetched from the store once.
     async fn read(
         &self,
@@ -551,29 +621,7 @@ impl ObjectStore for Cached {
             Use::Transient => true,
             Use::Kept => false,
         };
-        let meta = match self.cache.meta(rel) {
-            Some(m) => m,
-            None => {
-                let m = self
-                    .inner
-                    .get_opts(
-                        location,
-                        GetOptions {
-                            head: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await?
-                    .meta;
-                let m = Meta {
-                    size: m.size,
-                    e_tag: m.e_tag,
-                    last_modified: m.last_modified,
-                };
-                self.cache.write_meta(rel, &m).map_err(os_err)?;
-                m
-            }
-        };
+        let meta = self.meta(location, rel).await?;
         let object = ObjectMeta {
             location: location.clone(),
             last_modified: meta.last_modified,
@@ -859,6 +907,36 @@ mod tests {
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
         store.get(&manifest).await.unwrap().bytes().await.unwrap();
         assert_eq!(inner.read.load(Ordering::Relaxed), fetched + 20);
+    }
+
+    #[tokio::test]
+    async fn a_file_filled_in_is_read_from_disk_and_kept_like_one_written_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let (inner, cache, store) = setup(dir.path(), u64::MAX);
+        let file = ObjectPath::from("root/tables/t.lance/data/c.lance");
+        let data = bytes(5 << 20, 3);
+        inner.put(&file, data.clone().into()).await.unwrap();
+        store.fill(&file).await.unwrap();
+        assert_eq!(
+            inner.read.load(Ordering::Relaxed),
+            0,
+            "not a cached dataset"
+        );
+
+        cache.datasets(["tables/t.lance".to_string()]);
+        store.fill(&file).await.unwrap();
+        let fetched = inner.read.load(Ordering::Relaxed);
+        assert_eq!(fetched, 5 << 20);
+        cache.keep(["tables/t.lance/data/c.lance".to_string()]);
+        cache.disk.release().unwrap();
+        assert_eq!(store.get(&file).await.unwrap().bytes().await.unwrap(), data);
+        assert_eq!(
+            inner.read.load(Ordering::Relaxed),
+            fetched,
+            "read from disk"
+        );
+        store.fill(&file).await.unwrap();
+        assert_eq!(inner.read.load(Ordering::Relaxed), fetched, "held already");
     }
 
     #[test]
