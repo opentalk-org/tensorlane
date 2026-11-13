@@ -22,9 +22,9 @@ pub const CACHE_KEY: &str = "__fg_key";
 /// Name of the scalar index over `__fg_key`.
 pub const CACHE_INDEX: &str = "__fg_key_idx";
 /// Columns of a per-row op's entry: the table, column and `_id` of the cell it refers to.
-const ENTRY_TABLE: &str = "__fg_table";
-const ENTRY_COLUMN: &str = "__fg_column";
-const ENTRY_ROW: &str = "_id";
+pub(crate) const ENTRY_TABLE: &str = "__fg_table";
+pub(crate) const ENTRY_COLUMN: &str = "__fg_column";
+pub(crate) const ENTRY_ROW: &str = "_id";
 /// The job that computed the cell; its outputs are tagged with its id at the version it
 /// finished, which holds the cell even after a later job rewrote the row.
 const ENTRY_JOB: &str = "_job";

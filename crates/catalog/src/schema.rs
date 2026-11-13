@@ -29,4 +29,5 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS kept (project TEXT NOT NULL, name TEXT NOT NULL, op_key TEXT NOT NULL, keeps TEXT NOT NULL, PRIMARY KEY (project, name, op_key))",
     "CREATE TABLE IF NOT EXISTS sources (project TEXT NOT NULL, tbl TEXT NOT NULL, name TEXT NOT NULL, rank BIGINT NOT NULL, input TEXT, job TEXT, state TEXT NOT NULL, PRIMARY KEY (project, tbl, rank))",
     "CREATE TABLE IF NOT EXISTS current_cells (project TEXT NOT NULL, tbl TEXT NOT NULL, sig TEXT NOT NULL, lance_version BIGINT NOT NULL, stamp BIGINT NOT NULL, PRIMARY KEY (project, tbl, sig))",
+    "CREATE TABLE IF NOT EXISTS declared (project TEXT NOT NULL, worker TEXT NOT NULL, op TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY (project, worker, op))",
 ];

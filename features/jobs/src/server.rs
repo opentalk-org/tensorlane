@@ -2971,6 +2971,9 @@ impl Server {
             "worker" => {
                 let host = self.project(project()?).await?;
                 let row: WorkerRow = parse(arg(args, "row")?)?;
+                if let Some(code) = args.get("code") {
+                    host.catalog.declare_code(&row.name, &parse(code)?).await?;
+                }
                 host.register_worker(&row).await?;
                 Ok(Value::Null)
             }
@@ -3430,6 +3433,7 @@ impl Server {
             loops: Default::default(),
             bundle: req.bundle.clone(),
             code: None,
+            declared: Default::default(),
             partition: None,
             new_tables: Default::default(),
             split: None,

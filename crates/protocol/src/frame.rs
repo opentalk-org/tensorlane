@@ -333,6 +333,7 @@ mod tests {
             loops: Default::default(),
             bundle: "ab".into(),
             code: None,
+            declared: [("double".to_string(), "v1".to_string())].into(),
             partition: None,
             new_tables: Default::default(),
             split: None,

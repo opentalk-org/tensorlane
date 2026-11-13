@@ -1338,6 +1338,7 @@ impl Catalog {
             "DELETE FROM disk_cached WHERE project = $1",
             "DELETE FROM sources WHERE project = $1",
             "DELETE FROM kept WHERE project = $1",
+            "DELETE FROM declared WHERE project = $1",
             "DELETE FROM projects WHERE name = $1",
         ] {
             sqlx::query(sql)
@@ -1642,6 +1643,43 @@ impl Catalog {
             .await
             .map_err(err)?;
         Ok(())
+    }
+
+    /// The code version a process of `worker` in another language declared for each op it
+    /// serves; the last declaration of an op replaces the one before.
+    pub async fn declare_code(&self, worker: &str, code: &BTreeMap<String, String>) -> Result<()> {
+        for (op, version) in code {
+            sqlx::query(
+                "INSERT INTO declared (project, worker, op, code) VALUES ($1, $2, $3, $4) \
+                         ON CONFLICT (project, worker, op) DO UPDATE SET code = excluded.code",
+            )
+            .bind(&self.project)
+            .bind(worker)
+            .bind(op)
+            .bind(version)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Every declared code version: (worker, op, version).
+    pub async fn declared_code(&self) -> Result<Vec<(String, String, String)>> {
+        let rows = sqlx::query("SELECT worker, op, code FROM declared WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| {
+                Ok((
+                    r.try_get(0).map_err(err)?,
+                    r.try_get(1).map_err(err)?,
+                    r.try_get(2).map_err(err)?,
+                ))
+            })
+            .collect()
     }
 
     /// Remove the exited workers started before `before` (µs); how many.

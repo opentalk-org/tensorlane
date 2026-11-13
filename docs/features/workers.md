@@ -336,15 +336,18 @@ Rust serving the per-row op `double`.
   each, the version of the code serving it (`code`: here a hash of its source file and the
   workspace `Cargo.lock`, its reached code and dependency versions).
 - The declared version joins the op key of every cell (`fg.calls.op_key`), so a change of
-  the source or of a dependency recomputes the op's cells. Processes declaring different
-  versions of one op are an error.
-- A job fixes the version when its stage keys the op, from the processes of its home node
-  connected then. Only processes declaring that version run the op's batches, all on the
-  home node. Once none of them is connected, the op's rows fail with a `WorkerError`
-  naming the op and the version (`fg.errors`), rather than wait.
-- With no such process connected then, the job keys the op by the stub, and the worker's
-  Python processes run it, on any node, even after a declaring process connects. That
-  process serves the op from the next job on, so it must be connected before `p.run`.
+  the source or of a dependency recomputes the op's cells.
+- The node runtime records each declaration with the coordinator when the process
+  connects; a later declaration of the same op by a process of the same worker replaces
+  it. Planning keys the op by the recorded version, so the key never depends on which
+  processes are connected when the job starts. Workers of one job recording different
+  versions of one op are a planning error.
+- Only processes declaring that version run the op's batches, all on the home node. When
+  none of them is connected there, the op's rows fail with a `WorkerError` naming the op
+  and the version (`fg.errors`), rather than wait or run the Python stub.
+- Until a process of the worker declares a version, jobs key the op by the stub, and the
+  worker's Python processes run it, on any node. A process declaring a version serves the
+  op from the next job planned after it connects, never a job planned before.
 - Only per-row (1→1) ops are served this way.
 
 ## Failures

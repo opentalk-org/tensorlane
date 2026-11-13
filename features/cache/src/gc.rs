@@ -5,18 +5,22 @@
 //! (their Lance tags), and the input versions that kept versions of reference views name.
 //! It removes every other version, compacts, drops the data of removed recipes, and erases
 //! cache entries and blobs nothing kept refers to, in every store root, and the copies a
-//! move to another root left behind. The history of a collected job goes too, unless a
+//! move to another root left behind, and the entries a newer computation of their key
+//! replaced. The history of a collected job goes too, unless a
 //! current definition, a kept version or a kept call needs it (`history`); reading a removed
 //! version is `VersionGone`.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::keyset::{KEYSET_CAP, KeySet, missing_from};
+use arrow::array::{Array, AsArray};
+use arrow::datatypes::{DataType, UInt64Type};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::col;
+use datafusion::logical_expr::{JoinType, col};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext};
 use fg_catalog::{Catalog, now_micros};
 use fg_core::{Error, Key, Result};
@@ -31,11 +35,13 @@ use lance::datafusion::LanceTableProvider;
 use lance::dataset::cleanup::CleanupPolicyBuilder;
 use lance::dataset::transaction::Operation;
 
-use crate::store::CACHE_KEY;
+use crate::store::{CACHE_KEY, ENTRY_COLUMN, ENTRY_ROW, ENTRY_TABLE};
 
 /// Memory the anti-join of cache keys may use before it spills to disk.
 const GC_MEMORY: usize = 256 << 20;
 const DELETE_CHUNK: usize = 8192;
+/// The index of a 1→N op's child in its entries (`fg_execution`'s `INDEX`).
+const CHILD_INDEX: &str = "__fg_index";
 
 /// What one GC run removed.
 #[derive(Debug, Default)]
@@ -253,7 +259,8 @@ pub async fn collect(
         // entries leave the store with it. Caches come after every table they refer to.
         let mut pruned = 0;
         if name.starts_with("cache:") {
-            pruned = prune_cache(tables, name, &ds, &kept_tables, cutoff).await?;
+            pruned = dedup_cache(tables, name, &ds).await?
+                + prune_cache(tables, name, &ds, &kept_tables, cutoff).await?;
             report.cache_entries_removed += pruned;
             ds = tables
                 .latest(name)
@@ -493,13 +500,7 @@ async fn prune_cache(
     let unreferenced = match refs {
         None => candidates,
         Some(r) => candidates
-            .join(
-                r,
-                datafusion::logical_expr::JoinType::LeftAnti,
-                &[CACHE_KEY],
-                &["k"],
-                None,
-            )
+            .join(r, JoinType::LeftAnti, &[CACHE_KEY], &["k"], None)
             .map_err(Error::sql)?,
     };
     let mut stream = unreferenced.execute_stream().await.map_err(Error::sql)?;
@@ -526,6 +527,90 @@ async fn prune_cache(
             .await?;
     }
     Ok(removed)
+}
+
+/// Remove the entries a newer computation of their key replaced: per cell an entry names
+/// (or per key, for entries holding a value) all but the newest; for a 1→N op all but the
+/// newest computation's children, which end, scanning back, at index 0 or a marker row.
+/// Scan order is append order (compaction rewrites adjacent fragments in place).
+async fn dedup_cache(tables: &Tables, name: &str, ds: &Dataset) -> Result<u64> {
+    // A key is computed twice when two entries start a computation (1→N) or share a unit.
+    let (unit, start, group) = match ds.schema().field(CHILD_INDEX) {
+        Some(_) => (
+            format!("CAST({CHILD_INDEX} AS VARCHAR)"),
+            format!("{CHILD_INDEX} IS NULL OR {CHILD_INDEX} = 0"),
+            "WHERE s GROUP BY k",
+        ),
+        None => {
+            let cols = [ENTRY_TABLE, ENTRY_COLUMN, ENTRY_ROW];
+            let cols = cols.map(|c| match ds.schema().field(c) {
+                Some(_) => format!("\"{c}\", "),
+                None => String::new(),
+            });
+            let unit = format!("concat_ws('/', {}'')", cols.concat());
+            (unit, "false".into(), "GROUP BY k, u")
+        }
+    };
+    let ctx = context()?;
+    let provider = LanceTableProvider::new(Arc::new(ds.clone()), false, true);
+    ctx.register_table("c", Arc::new(provider))
+        .map_err(Error::sql)?;
+    let rows = ctx
+        .sql(&format!(
+            "WITH e AS (SELECT {CACHE_KEY} AS k, {unit} AS u, {start} AS s, _rowaddr AS a FROM c) \
+             SELECT k, u, s, a FROM e WHERE k IN (SELECT k FROM e {group} HAVING count(*) > 1) \
+             ORDER BY k"
+        ))
+        .await
+        .map_err(Error::sql)?;
+    let order: HashMap<u64, u64> = (ds.get_fragments().iter().enumerate())
+        .map(|(at, f)| (f.id() as u64, (at as u64) << 32))
+        .collect();
+    let mut stream = rows.execute_stream().await.map_err(Error::sql)?;
+    let (mut key, mut entries, mut gone, mut removed) = (None, Vec::new(), Vec::new(), 0);
+    loop {
+        let b = stream.try_next().await.map_err(Error::sql)?;
+        if let Some(b) = &b {
+            let u = arrow::compute::cast(b.column(1), &DataType::Utf8).map_err(Error::storage)?;
+            let (u, addr) = (
+                u.as_string::<i32>(),
+                b.column(3).as_primitive::<UInt64Type>(),
+            );
+            for i in 0..b.num_rows() {
+                let k = fg_tables::key_at(b.column(0).as_ref(), i);
+                if k != key {
+                    replaced(&mut entries, &mut gone);
+                    key = k;
+                }
+                let a = addr.value(i);
+                let at = order.get(&(a >> 32)).copied().unwrap_or(0) | (a & 0xffff_ffff);
+                let unit = u.is_valid(i).then(|| u.value(i).to_string());
+                entries.push((Reverse(at), unit, b.column(2).as_boolean().value(i), a));
+            }
+        } else {
+            replaced(&mut entries, &mut gone);
+        }
+        if gone.len() >= DELETE_CHUNK || b.is_none() {
+            removed += gone.len() as u64;
+            tables.delete_rows(name, &std::mem::take(&mut gone)).await?;
+        }
+        if b.is_none() {
+            return Ok(removed);
+        }
+    }
+}
+
+/// Of one key's entries, the row addresses of those replaced: newest first, an entry is
+/// replaced once its unit came up already or its computation's first entry passed.
+fn replaced(entries: &mut Vec<(Reverse<u64>, Option<String>, bool, u64)>, gone: &mut Vec<u64>) {
+    entries.sort_unstable();
+    let (mut seen, mut done) = (HashSet::new(), false);
+    for (_, unit, start, a) in entries.drain(..) {
+        if done || !seen.insert(unit) {
+            gone.push(a);
+        }
+        done |= start;
+    }
 }
 
 /// Add to `refs` the blobs every version of `latest`'s dataset names: the latest, those
@@ -637,6 +722,47 @@ async fn prune_blobs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dedup_keeps_the_newest_value_of_a_key_after_compaction() {
+        use arrow::array::{ArrayRef, Int64Array, RecordBatch};
+        use arrow::datatypes::Int64Type;
+
+        let tmp = fg_testing::TempStore::new();
+        let store = fg_store::Store::open(tmp.store().to_str().unwrap(), &tmp.cache())
+            .await
+            .unwrap();
+        let tables = Tables::new(store);
+        let keys: Vec<Key> = (0..20u8).map(|i| Key::of(&[i])).collect();
+        let entry = |i: usize, v: i64| {
+            RecordBatch::try_from_iter([
+                (CACHE_KEY, fg_tables::key_array([Some(keys[i])])),
+                ("value", Arc::new(Int64Array::from(vec![v])) as ArrayRef),
+            ])
+            .unwrap()
+        };
+        for (i, v) in (0..20).map(|i| (i, i as i64)).chain([(3, 1003), (7, 1007)]) {
+            tables
+                .append_rows("cache:op", vec![entry(i, v)])
+                .await
+                .unwrap();
+        }
+        tables.compact("cache:op", Compaction::Merge).await.unwrap();
+        let ds = tables.latest("cache:op").await.unwrap().unwrap();
+        assert_eq!(dedup_cache(&tables, "cache:op", &ds).await.unwrap(), 2);
+        crate::store::reindex(&tables, "cache:op").await.unwrap();
+        let cache = crate::OpCache::open(&tables, "op", "job-1").await.unwrap();
+        let got = cache.cells(&tables, &keys).await.unwrap().unwrap();
+        assert_eq!(got.num_rows(), 20);
+        let v = got
+            .column_by_name("value")
+            .unwrap()
+            .as_primitive::<Int64Type>();
+        for (k, at) in crate::entry_keys(&got).into_iter().zip(0..) {
+            let i = keys.iter().position(|x| Some(x.stored()) == k).unwrap() as i64;
+            assert_eq!(v.value(at), if i == 3 || i == 7 { 1000 + i } else { i });
+        }
+    }
 
     #[test]
     fn retention_units() {

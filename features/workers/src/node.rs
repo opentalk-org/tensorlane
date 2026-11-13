@@ -194,10 +194,6 @@ pub(crate) struct JobState {
     pub cancelled: AtomicBool,
     /// On the home node of a split job: the rows its partition leases push here.
     inbox: Option<Arc<Inbox>>,
-    /// The code version each op is keyed by (`None`: none declared), fixed when the job
-    /// first asks: only processes declaring it run the op's batches, so a worker that
-    /// connects later never computes cells under another code's key.
-    code: Mutex<HashMap<String, Option<String>>>,
 }
 
 impl JobState {
@@ -205,36 +201,10 @@ impl JobState {
         self.placement.lock().unwrap().clone()
     }
 
-    /// The code version `op` is keyed by in this job, fixed at the first call from the
-    /// processes connected then.
-    pub fn code(&self, node: &NodeHost, op: &str) -> Result<Option<String>> {
-        let mut code = self.code.lock().unwrap();
-        if let Some(c) = code.get(op) {
-            return Ok(c.clone());
-        }
-        let procs: Vec<Arc<Proc>> = node.procs.lock().unwrap().values().cloned().collect();
-        let mut versions: Vec<String> = procs
-            .iter()
-            .filter(|p| p.project == self.project && p.connected().is_some())
-            .filter_map(|p| {
-                p.declared
-                    .lock()
-                    .unwrap()
-                    .runs(op)
-                    .flatten()
-                    .map(str::to_string)
-            })
-            .collect();
-        versions.sort();
-        versions.dedup();
-        if versions.len() > 1 {
-            return Err(Error::Planning(format!(
-                "op {op:?}: its workers declare different code versions {versions:?}; its key would depend on routing"
-            )));
-        }
-        let c = versions.pop();
-        code.insert(op.to_string(), c.clone());
-        Ok(c)
+    /// The code version `op` is keyed by in this job (`None`: none declared), fixed when the
+    /// job was planned: only processes declaring it run the op's batches.
+    pub fn code(&self, op: &str) -> Option<&str> {
+        self.plan.declared.get(op).map(String::as_str)
     }
 
     /// Worker definitions that serve an op.
@@ -1112,7 +1082,6 @@ impl NodeHost {
                 .as_ref()
                 .filter(|s| s.home == self.id)
                 .map(|_| Arc::new(Inbox::new(&self.memory))),
-            code: Mutex::default(),
         });
         jobs.insert(job_id.clone(), job.clone());
         drop(jobs);
@@ -2046,11 +2015,12 @@ impl NodeHost {
             status,
             reason,
         };
-        if let Err(e) = self
-            .coord
-            .call("worker", json!({"project": p.project, "row": row}))
-            .await
-        {
+        let mut args = json!({"project": p.project, "row": row});
+        let declared = p.declared.lock().unwrap().code.clone();
+        if status == WorkerStatus::Running && !declared.is_empty() {
+            args["code"] = json!(declared);
+        }
+        if let Err(e) = self.coord.call("worker", args).await {
             tracing::warn!("reporting worker {}: {e}", p.id);
         }
     }

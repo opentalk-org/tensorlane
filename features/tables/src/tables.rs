@@ -1645,6 +1645,23 @@ impl Tables {
         Ok((after != before).then_some(after))
     }
 
+    /// Delete rows by their address in the latest version (`_rowaddr`).
+    pub async fn delete_rows(&self, table: &str, rows: &[u64]) -> Result<()> {
+        self.after_compaction(table).await;
+        let lock = self.lock(table);
+        let _guard = lock.lock().await;
+        let Some(mut ds) = self.latest(table).await? else {
+            return Ok(());
+        };
+        for chunk in rows.chunks(DELETE_CHUNK) {
+            let list: Vec<String> = chunk.iter().map(u64::to_string).collect();
+            ds.delete(&format!("{ROW_ADDR} IN ({})", list.join(", ")))
+                .await
+                .map_err(lerr)?;
+        }
+        Ok(())
+    }
+
     /// The rows of `ds` whose `_id` is in `ids`, with `columns` (which hold `_id`): found
     /// through the `_id` index and taken by row address in one take (no scan of indexed
     /// fragments).

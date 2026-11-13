@@ -331,7 +331,7 @@ impl Inner {
         if self.job.workers_of(op).is_empty() {
             return Err(Error::Planning(format!("no worker serves op {op:?}")));
         }
-        let code = self.job.code(&self.node, op)?;
+        let code = self.job.code(op).map(str::to_string);
         let mut waiting = LongWait::start();
         loop {
             if self.job.cancelled.load(Ordering::SeqCst) {
@@ -343,7 +343,7 @@ impl Inner {
                     if let Some(p) = try_local(&self.node, &self.job, op, code.as_deref()) {
                         return Ok(Exec::Local(p));
                     }
-                    // A declared version was fixed from this node's processes: it runs here.
+                    // An op keyed by a declared version runs on the home node only.
                     if code.is_none()
                         && let Some(r) = self.try_remote(op)
                     {
@@ -864,7 +864,7 @@ fn reply_errors(f: &Frame) -> Result<(Vec<RowError>, String)> {
 
 impl WorkerPool for JobPool {
     fn code_version(&self, op: &str) -> Result<Option<String>> {
-        self.0.job.code(&self.0.node, op)
+        Ok(self.0.job.code(op).map(str::to_string))
     }
 
     /// Only where a worker of `op` is placed: a batch sent to another machine has its blobs

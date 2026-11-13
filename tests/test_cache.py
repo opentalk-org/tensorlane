@@ -1066,6 +1066,38 @@ def test_refresh_replaces_the_cache_entries_of_the_cells_it_computes(p, tmp_path
     assert rows(p, "SELECT count(*) AS n FROM more") == [{"n": 4}], "a hit reads the refreshed children"
 
 
+def test_gc_keeps_only_the_newest_entries_of_a_key_computed_twice(p, tmp_path):
+    import lance
+    import pyarrow.compute as pc
+
+    def some(x: int) -> Iterator[dict]:
+        for i in range(3):
+            yield {"k": x * 10 + i}
+
+    t = p.table("nums", [{"id": f"r{i}", "x": i} for i in range(4)])
+    t["y"] = fg.op(double, name="twice")(t.x)
+    some_op = fg.op(some, name="some", key=None)
+    assert p.run(t.y, p.table("kids", some_op(t.x))).wait().status == "succeeded"
+    # A store holding a second computation of every key appended after the first: one child
+    # instead of three with other values, and the same cells named again.
+    cache = pathlib.Path(p._runtime.store_uri) / "cache"
+    some_cache, twice_cache = str(cache / "some.lance"), str(cache / "twice.lance")
+    newer = lance.dataset(some_cache).to_table(filter="__fg_index = 0")
+    at = newer.schema.get_field_index("k")
+    lance.write_dataset(
+        newer.set_column(at, newer.schema.field(at), pc.add(newer["k"], 1000)), some_cache, mode="append"
+    )
+    lance.write_dataset(lance.dataset(twice_cache).to_table(), twice_cache, mode="append")
+    out = fg_cli(p, "gc", FG_RETENTION="0").stdout
+    assert "16 cache entries" in out, out
+    assert lance.dataset(some_cache).count_rows() == 4
+    assert lance.dataset(twice_cache).count_rows() == 4
+    other = p.table("other", [{"id": f"o{i}", "x": i} for i in range(4)])
+    job = p.run(p.table("more", some_op(other.x))).wait()
+    assert progress(job)["some"]["cached"] == 4
+    assert sorted(r["k"] for r in rows(p, "SELECT k FROM more")) == [1000 + 10 * i for i in range(4)]
+
+
 def test_a_rerun_through_a_store_false_column_is_all_hits_downstream(p):
     # A store=False column read by a 1→N op is computed on every run; its values are the same, so the
     # children made from it and a join view over them are hits on an unchanged rerun.

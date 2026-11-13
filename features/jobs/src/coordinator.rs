@@ -7,8 +7,8 @@ use fg_catalog::{CallRow, Catalog, Identity, JobRow, OpRow, ViewRow, WriterCode,
 use fg_core::{Error, Hasher, Key, Result, new_job_id};
 use fg_graph::GraphIndex;
 use fg_protocol::{
-    CallRecord, CallStatus, CommitRecord, ControlPlane, JobPlan, NodeKind, NodeSpec, Progress,
-    RunRequest, Shape, TableSource, Target,
+    CallRecord, CallStatus, CommitRecord, ControlPlane, GraphSpec, JobPlan, NodeKind, NodeSpec,
+    Progress, RunRequest, Shape, TableSource, Target,
 };
 use fg_tables::Tables;
 use futures::TryStreamExt;
@@ -913,6 +913,7 @@ impl Coordinator {
             .filter(|(_, v)| v.is_none())
             .map(|(t, _)| t.name.clone())
             .collect();
+        let declared = self.declared(&req.graph).await?;
         Ok(JobPlan {
             job_id,
             new_tables,
@@ -929,11 +930,36 @@ impl Coordinator {
             loops: streaming.loops,
             bundle: req.bundle,
             code: Some(req.code),
+            declared,
             partition: None,
             split: None,
             idle_ms: req.idle_ms,
             stores: Default::default(),
         })
+    }
+
+    /// The code version each op of `graph` is keyed by: the one the processes of its workers
+    /// declared last. Two versions for one op are a planning error.
+    async fn declared(&self, graph: &GraphSpec) -> Result<BTreeMap<String, String>> {
+        let mut by_op: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (worker, op, code) in self.catalog.declared_code().await? {
+            if graph
+                .workers
+                .iter()
+                .any(|w| w.name == worker && w.ops.contains(&op))
+            {
+                by_op.entry(op).or_default().insert(code);
+            }
+        }
+        by_op
+            .into_iter()
+            .map(|(op, versions)| match versions.len() {
+                1 => Ok((op, versions.into_iter().next().unwrap())),
+                _ => Err(Error::Planning(format!(
+                    "op {op:?}: its workers declare different code versions {versions:?}; its key would depend on routing"
+                ))),
+            })
+            .collect()
     }
 
     /// Rule 2 of design §3.4: listed nodes read the steps they do not list as stored, so

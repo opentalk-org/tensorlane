@@ -1403,7 +1403,8 @@ rows rewrites only their fragments. An unchanged rerun stores nothing. Recomputi
 stores its new values once, in the table, where `fg gc` drops the old column. Each cell
 also gets an entry in `store/cache/<op>.lance`: its 16-byte stored cell key and the row it
 names (the value itself only for a column with no name), with an index on the keys; `fg gc`
-drops the entries no kept version holds. That is constant per recipe, however often it
+drops the entries no kept version holds, and of a key computed more than once all but the
+newest computation's entries. That is constant per recipe, however often it
 reruns. Every dataset is Lance format 2.2, whose encodings compress each column
 (bitpacking, FSST, RLE, LZ4, a constant per page); random key bytes do not compress.
 Measured for an int64 column over 200 000 rows (1.6 MB of values, `benches/README.md`): a

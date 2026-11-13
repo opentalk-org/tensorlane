@@ -459,6 +459,10 @@ pub struct JobPlan {
     pub bundle: String,
     #[serde(default)]
     pub code: Option<CodeRef>,
+    /// The code version each op served by a worker in another language is keyed by: the last
+    /// one a process of the op's worker declared before the job was planned.
+    #[serde(default)]
+    pub declared: BTreeMap<String, String>,
     /// The partitions this run covers (a partition lease, design §7); `None`: every row.
     #[serde(default)]
     pub partition: Option<fg_core::PartitionRange>,

@@ -1666,8 +1666,8 @@ def wait_file(x: int, gate: str) -> int:
 
 
 def test_a_worker_connecting_during_a_job_never_serves_it(cluster, monkeypatch, rust_worker, tmp_path):
-    # Rule 6: the job keys `double` when its table stage starts. A worker in another
-    # language that connects later must not compute cells under the key of the Python stub.
+    # Rule 6: the job keys `double` when it is planned, before any worker of another language
+    # declared a version: one that connects later must not compute cells under the stub's key.
     node = cluster.node("h1")
     p = cluster.project(monkeypatch)
     gate = tmp_path / "gate"
@@ -1846,6 +1846,28 @@ def test_rows_fail_when_the_worker_their_key_names_goes_away(cluster, monkeypatc
     assert [(e["op"], e["error_type"]) for e in errors] == [("double", "WorkerError")]
     assert "code version" in errors[0]["message"]
     assert rows(p, "SELECT count(d) AS n FROM nums")[0]["n"] == 0
+
+
+def test_the_declared_code_keys_an_op_whether_or_not_its_process_is_connected(cluster, monkeypatch):
+    # Rule 6: the job keys `double` by the version its worker declared before planning, not
+    # by the processes connected at its first call: with none connected its rows fail.
+    node = cluster.node("h1")
+    p = cluster.project(monkeypatch)
+    t = p.table("nums", [{"id": str(i), "x": i} for i in range(5)])
+    op = fg.op(double)
+    t["d"] = op(t.x)
+    p.worker("raw", ops=[op])
+    alive = lambda: {r["process"] for r in rows(p, "SELECT process FROM fg.workers WHERE alive")}  # noqa: E731
+    w = RawWorker(node.socket, p.name, "raw")
+    wait_for(lambda: str(os.getpid()) in alive(), what="the raw worker to connect")
+    w.sock.close()
+    wait_for(lambda: str(os.getpid()) not in alive(), what="the raw worker to be gone")
+    job = p.run(t.d)
+    job.wait(60)
+    errors = rows(p, "SELECT DISTINCT op, error_type, message FROM fg.errors WHERE job = ?", [job.id])
+    assert [(e["op"], e["error_type"]) for e in errors] == [("double", "WorkerError")]
+    assert "raw-1" in errors[0]["message"]
+    assert rows(p, "SELECT count(d) AS n FROM nums")[0]["n"] == 0, "the stub never runs under the raw key"
 
 
 # Debian trixie: its glibc is new enough for the extension built here.
