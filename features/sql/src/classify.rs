@@ -284,8 +284,10 @@ fn arm_of(
                             "a subquery over the live input {t}"
                         )));
                     }
+                    // Its aggregates, unions and outer joins are not seen here.
+                    *monotone = false;
                 }
-                _ => {}
+                _ => *monotone = false,
             }
         }
     }
@@ -622,6 +624,9 @@ mod tests {
         for sql in [
             "SELECT s._id, n.x FROM t s JOIN t n ON s.nxt = n._id",
             "SELECT _id FROM t WHERE x IN (SELECT y FROM t)",
+            "SELECT s._id FROM t s JOIN (SELECT g, max(x) AS m FROM f GROUP BY g) a ON a.g = s.g",
+            "SELECT c._id FROM (SELECT _id FROM t UNION ALL SELECT _id FROM f) c",
+            "SELECT s._id FROM t s JOIN (f a LEFT JOIN u b ON a._id = b._id) ON a._id = s._id",
         ] {
             let ViewShape::RowLocal { monotone, .. } =
                 classify(sql, &live(&[]), &unrelated).unwrap()

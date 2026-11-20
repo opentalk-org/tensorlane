@@ -614,6 +614,31 @@ def test_lookup_joins_rejoin_only_changed_ids(p):
     assert rows(p, "SELECT name FROM named WHERE _id = 'e101'") == [{"name": "renamed u1"}]
 
 
+def test_a_row_changed_in_both_joined_inputs_stays_one_row(p):
+    a = p.table("a", [{"id": f"k{i}", "x": i} for i in range(10)])
+    b = p.table("b", [{"id": f"k{i}", "y": i} for i in range(10)])
+    v = p.view("ab", "SELECT a._id, a.x, b.y FROM a JOIN b ON a._id = b._id")
+    p.run(v).wait()
+    a.update("k1", x=100)
+    b.update("k1", y=200)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert rows(p, "SELECT x, y FROM ab WHERE _id = 'k1'") == [{"x": 100, "y": 200}]
+    assert len(rows(p, "SELECT _id FROM ab")) == 10
+
+
+def test_a_view_over_an_aggregate_subquery_recomputes_every_row(p):
+    t = p.table("t", [{"id": f"k{i}", "g": i % 2, "x": i} for i in range(10)])
+    sql = "SELECT s._id, s.x - m.top AS below FROM t s JOIN (SELECT g, max(x) AS top FROM t GROUP BY g) m ON m.g = s.g"
+    v = p.view("below_top", sql)
+    p.run(v).wait()
+    t.update("k9", x=100)
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    query = "SELECT _id, below FROM {} ORDER BY _id"
+    assert rows(p, query.format("below_top")) == rows(p, query.format(f"({sql})"))
+
+
 @pytest.mark.in_process("counts calls in this process")
 def test_set_based_views_recompute_with_early_cutoff(p):
     COUNT.clear()
