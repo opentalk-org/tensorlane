@@ -245,6 +245,16 @@ def test_drop_removes_a_table_from_the_definitions_and_its_name_starts_clean(p):
     assert rows(p, "SELECT current FROM fg.ops WHERE name = 'double'") == [{"current": True}]
 
 
+def test_a_dropped_view_defined_again_computes_its_rows(p):
+    p.table("t", [{"id": f"k{i}", "x": i} for i in range(5)])
+    sql = "SELECT _id, x FROM t WHERE x >= 2"
+    assert p.run(p.view("big", sql)).wait().status == "succeeded"
+    p.drop("big")
+    j = p.run(p.view("big", sql)).wait()
+    assert j.status == "succeeded", j._error
+    assert len(rows(p, "SELECT _id FROM big")) == 3
+
+
 def test_fg_tables_lists_an_uploaded_table_before_any_job(p):
     p.table("plain", [{"id": "a", "x": 1}])
     [t] = rows(p, "SELECT name, kind, defined_in_job, rows FROM fg.tables")
