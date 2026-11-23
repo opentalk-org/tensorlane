@@ -1,0 +1,29 @@
+diff --git a/src/runtime.rs b/src/runtime.rs
+index 4cd6290..8b82280 100644
+--- a/src/runtime.rs
++++ b/src/runtime.rs
+@@ -328,8 +328,23 @@ mod backend {
+                         s.spawn(move || {
+                             c.iter()
+                                 .map(|src| {
++                                    // The PTX of a kernel compiled before, by any process: `$TANG_PTX_CACHE/<hash of arch and source>.ptx`.
++                                    let cached = std::env::var_os("TANG_PTX_CACHE").filter(|d| !d.is_empty()).map(|d| {
++                                        let hash = arch.bytes().chain([0]).chain(src.bytes()).fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
++                                        std::path::PathBuf::from(d).join(format!("{hash:016x}-{}.ptx", src.len()))
++                                    });
++                                    if let Some(text) = cached.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
++                                        return cudarc::nvrtc::Ptx::from_src(text);
++                                    }
+                                     let opts = CompileOptions { arch: Some(arch), include_paths: vec![format!("{include}/include")], ..Default::default() };
+-                                    compile_ptx_with_opts(*src, opts).unwrap_or_else(|e| panic!("nvrtc: {e:?}\n{src}"))
++                                    let ptx = compile_ptx_with_opts(*src, opts).unwrap_or_else(|e| panic!("nvrtc: {e:?}\n{src}"));
++                                    if let Some(p) = &cached {
++                                        let partial = p.with_extension(format!("{}-{:x}", std::process::id(), src.as_ptr() as usize));
++                                        if std::fs::write(&partial, ptx.to_src()).is_ok() {
++                                            let _ = std::fs::rename(&partial, p);
++                                        }
++                                    }
++                                    ptx
+                                 })
+                                 .collect::<Vec<_>>()
+                         })

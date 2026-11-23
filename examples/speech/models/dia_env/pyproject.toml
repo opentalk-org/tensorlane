@@ -1,0 +1,13 @@
+[project]
+name = "dia-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
+  "nari-tts @ git+https://github.com/nari-labs/dia@876125e461a03b157ec905b0fe8b57a0f8b9e7a0",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+# Dia pins torch 2.6.0 from the CUDA 12.6 index, which has no kernels for an RTX 5090.
+override-dependencies = ["torch==2.8.0", "torchaudio==2.8.0", "triton==3.4.0 ; sys_platform == 'linux'"]

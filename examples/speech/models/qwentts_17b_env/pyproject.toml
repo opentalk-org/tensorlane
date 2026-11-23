@@ -1,0 +1,12 @@
+[project]
+name = "qwentts-17b-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "faster-qwen3-tts==0.5.4", "numpy==2.5.4", "soundfile==0.14.0", "safetensors", "huggingface-hub",
+  "pyarrow", "pandas", "cloudpickle",
+  # The transformers that qwen-tts-hf 0.1.1.post1 was released against: its Mimi encoder does not load on 5.18 or 5.22.
+  "transformers==5.15.1",
+]
+[tool.uv]
+package = false

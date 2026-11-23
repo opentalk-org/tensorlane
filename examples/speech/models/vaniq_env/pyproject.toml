@@ -1,0 +1,10 @@
+[project]
+name = "vaniq-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch>=2.6", "numpy==2.5.4", "soundfile==0.14.0", "scipy", "phonemizer", "espeakng-loader==0.2.4", "num2words", "Unidecode",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

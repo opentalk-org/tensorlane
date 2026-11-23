@@ -1,0 +1,10 @@
+[project]
+name = "f5tts-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "f5-tts @ git+https://github.com/SWivid/F5-TTS@600e5fdfbf319f84735557aca80a7aaf60d487e6",
+  "torch==2.8.0", "torchaudio==2.8.0", "numpy==2.5.4", "soundfile==0.14.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

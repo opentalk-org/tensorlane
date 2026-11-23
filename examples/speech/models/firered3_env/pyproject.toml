@@ -1,0 +1,12 @@
+[project]
+name = "firered3-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "torch==2.8.0", "torchaudio==2.8.0", "torchcodec==0.7.0", "transformers==5.6.2",
+  "flash-attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl",
+  "einops==0.8.2", "python-dotenv", "regex", "wetext", "safetensors", "numpy==2.5.4", "soundfile==0.14.0",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

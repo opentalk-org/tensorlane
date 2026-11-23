@@ -1,0 +1,11 @@
+[project]
+name = "audio8-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "mlx[cuda13]==0.32.4; sys_platform == 'linux'",
+  "mlx-audio==0.6.0", "numpy==2.5.4", "scipy==1.18.1", "soundfile==0.14.0", "librosa==1.0.0",
+  "transformers==5.18.0", "huggingface-hub", "pyarrow==26.0.1", "pandas==3.1.1", "cloudpickle==3.1.2",
+]
+[tool.uv]
+package = false

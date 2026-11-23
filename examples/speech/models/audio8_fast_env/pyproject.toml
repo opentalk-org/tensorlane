@@ -1,0 +1,10 @@
+[project]
+name = "audio8-fast-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "transformers==4.57.5", "torch==2.11.0", "torchaudio==2.11.0", "tokenizers>=0.20", "safetensors>=0.4",
+  "soundfile==0.14.0", "numpy==2.5.4", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

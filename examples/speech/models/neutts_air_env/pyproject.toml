@@ -1,0 +1,10 @@
+[project]
+name = "neutts-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "neutts[llama]==1.4.1", "neucodec==0.0.6", "safetensors",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

@@ -1,0 +1,15 @@
+[project]
+name = "luxtts-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
+  "zipvoice @ git+https://github.com/ysharma3501/LuxTTS@28ae6a61151684fffc9d1a7aa15eafa02286fe0b",
+  "linacodec @ git+https://github.com/ysharma3501/LinaCodec@c0ae7c7285e121475c27592cfbb600624b714290",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+# LinaCodec takes torch from the CUDA 12.6 index, which has no kernels for an RTX 5090.
+override-dependencies = ["torch==2.8.0", "torchaudio==2.8.0"]
+find-links = ["https://k2-fsa.github.io/icefall/piper_phonemize.html"]

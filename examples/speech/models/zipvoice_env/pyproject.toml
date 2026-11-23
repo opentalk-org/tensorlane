@@ -1,0 +1,15 @@
+[project]
+name = "zipvoice-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
+  "torch<2.9", "torchaudio<2.9", "lhotse", "safetensors", "tensorboard", "vocos", "pydub",
+  "cn2an", "inflect", "jieba", "piper_phonemize", "pypinyin", "setuptools<81",
+  # lhotse imports urllib3 without declaring it.
+  "urllib3",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+find-links = ["https://k2-fsa.github.io/icefall/piper_phonemize.html"]

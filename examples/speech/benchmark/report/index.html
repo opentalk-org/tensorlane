@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Voice review</title>
+  <style>__STYLE__</style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-control" id="model-control"><select id="model-switch" aria-label="Model" hidden></select><span id="run-name"></span></div>
+    <div class="header-control" id="voice-control" hidden><select id="voice" aria-label="Voice"></select></div>
+    <nav aria-label="Benchmark">
+      <button data-screen="ranking">Voices</button>
+      <button data-screen="review">Review</button>
+      <button data-screen="results">Summary</button>
+    </nav>
+    <button id="export" class="button-quiet">Export</button>
+  </header>
+  <main>
+    <section id="ranking">
+      <div class="section-heading">
+        <div><h1>Voices</h1></div>
+        <div class="segmented" role="group" aria-label="Language">
+          <button data-language="all" class="active">All</button><button data-language="en">English</button><button data-language="pl">Polish</button>
+        </div>
+      </div>
+      <div id="ranks" class="voice-grid"></div>
+      <div id="summary-models" class="models-overview"><div class="model-comparison"></div></div>
+      <div id="summary-voices" class="models-overview"></div>
+    </section>
+    <section id="review" hidden>
+      <div id="sample-timeline" class="sample-timeline" role="group" aria-label="Entries"></div>
+      <div class="review-layout" id="review-layout">
+        <div class="listening-column" id="sample-panel">
+          <div id="player-workspace" class="panel player-workspace" aria-label="Audio player"><div class="expected-text"><span class="transcript-label">Expected text</span><p id="text"></p></div></div>
+          <article class="panel take-panel recording-card" data-player-source="audio" role="button" tabindex="0" aria-label="Take 1">
+            <div class="panel-heading"><h2>Take 1</h2></div>
+            <div class="panel-body">
+              <audio id="audio" controls preload="metadata" aria-label="Take 1"></audio>
+              <div id="take-metrics" class="audio-metrics"></div>
+              <div id="asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
+              <div id="failure-message" class="failure-message" hidden>Generation failed</div>
+            </div>
+          </article>
+          <article class="panel take-panel recording-card" data-player-source="other-audio" role="button" tabindex="0" aria-label="Take 2">
+            <div class="panel-heading"><h2><span id="other-label">Take 2</span></h2></div>
+            <div class="panel-body">
+              <audio id="other-audio" controls preload="metadata" aria-label="Take 2"></audio>
+              <div id="other-take-metrics" class="audio-metrics"></div>
+              <div id="other-asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="other-asr-transcript" class="asr-transcript" aria-label="ASR transcript"></p></div>
+            </div>
+          </article>
+          <article class="panel expected-panel recording-card" data-player-source="reference-audio" role="button" tabindex="0" aria-label="Reference">
+            <div class="panel-heading"><h2>Reference</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
+            <div class="panel-body">
+              <aside id="original-panel" class="review-reference"><div id="references" class="reference-grid"></div></aside>
+              <div id="reference-asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="reference-asr-transcript" class="asr-transcript" aria-label="Reference ASR transcript"></p></div>
+            </div>
+          </article>
+        </div>
+        <div class="questions-column">
+          <fieldset id="review-fields" class="panel">
+            <legend class="sr-only">Quality checks</legend>
+            <div class="panel-heading"><h2>Checks</h2></div>
+            <div id="checks" class="check-grid"></div>
+            <div id="checks-pager" class="pager checks-pager" hidden><button id="checks-prev" aria-label="Previous checks">←</button><span id="checks-page"></span><button id="checks-next" aria-label="Next checks">→</button></div>
+          </fieldset>
+        </div>
+      </div>
+      <div class="review-footer">
+        <button id="previous">← Previous</button>
+        <div class="footer-workspace"><input id="notes" type="text" aria-label="Review notes" placeholder="Notes" /><span id="save-status" role="alert" hidden>Save failed · Download review</span></div>
+        <div class="review-navigation"><button id="next" class="primary">Confirm & next →</button><button id="finish" class="primary" hidden>Confirm & summary →</button></div>
+      </div>
+    </section>
+    <section id="results" hidden>
+      <div class="summary-table">
+        <div class="summary-row summary-head"><span>Criterion</span><span>Automatic</span><span>Your review</span><span id="summary-links-title"></span></div>
+        <div id="result-checks"></div>
+      </div>
+    </section>
+  </main>
+  <script id="benchmark-data" type="application/json">__DATA__</script>
+  <script>__SCRIPT__</script>
+</body>
+</html>

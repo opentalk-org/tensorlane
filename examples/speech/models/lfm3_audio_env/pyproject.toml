@@ -1,0 +1,10 @@
+[project]
+name = "lfm3-audio-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "transformers==5.20.2", "torch", "accelerate", "librosa", "safetensors",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

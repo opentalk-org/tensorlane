@@ -1,0 +1,161 @@
+{
+  "version": "guided-call-center-spoken-v3",
+  "description": "Independent call-center scenarios; paired PL/EN translations; all numeric and symbolic content written in spoken form.",
+  "cases": [
+    {
+      "category": "one_word",
+      "pl": "Dziękuję!",
+      "en": "Thanks!",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "two_words",
+      "pl": "Proszę czekać.",
+      "en": "Please wait.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "three_words",
+      "pl": "Proszę wybrać temat.",
+      "en": "Choose a topic.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "numbers",
+      "pl": "Numer zgłoszenia to siedemset dwadzieścia pięć, a numer zamówienia to osiem tysięcy czterysta sześćdziesiąt dwa.",
+      "en": "Your case number is seven hundred twenty five, and your order number is eight thousand four hundred sixty two.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "dates",
+      "pl": "Wizytę technika zaplanowano na drugiego listopada dwa tysiące dwudziestego szóstego roku o ósmej zero pięć. Czy ten termin jest odpowiedni?",
+      "en": "The technician visit is scheduled for November second, twenty twenty six, at eight oh five. Does that appointment work for you?",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "punctuation",
+      "pl": "Zgubił pan kartę? Proszę się nie martwić! Już ją blokuję... Na ekranie pojawi się komunikat: „Karta zablokowana”.",
+      "en": "Have you lost your card? Please do not worry! I am blocking it now... Your screen will display the message: “Card blocked”.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "uppercase",
+      "pl": "To PILNE. Proszę odłączyć uszkodzone urządzenie i nie podłączać go ponownie przed rozmową z serwisem.",
+      "en": "This is URGENT. Please unplug the damaged device and do not reconnect it before speaking to the repair team.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "two_sentences",
+      "pl": "Reklamacja została przyjęta do rozpatrzenia. O wyniku poinformujemy pana pocztą elektroniczną.",
+      "en": "Your complaint has been accepted for review. We will inform you of the outcome by email.",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "three_sentences",
+      "pl": "Przesyłka wróciła do nadawcy. Sprawdzę powód zwrotu. Czy nadal chce pani otrzymać zamówione produkty?",
+      "en": "The parcel has been returned to the sender. I will check the reason for its return. Would you still like to receive the products you ordered?",
+      "suites": [
+        "smoke",
+        "full"
+      ]
+    },
+    {
+      "category": "ellipsis",
+      "pl": "Sprawdzam historię zamówienia... System nadal pobiera dane... Już widzę, skąd wynika opóźnienie.",
+      "en": "I am checking the order history... The system is still loading the information... I can now see what caused the delay.",
+      "suites": [
+        "full"
+      ]
+    },
+    {
+      "category": "comma",
+      "pl": "Jeśli formularz, mimo poprawnych danych, nadal się nie otwiera, proszę zamknąć przeglądarkę i spróbować ponownie.",
+      "en": "If the form, despite the correct information, still does not open, please close your browser and try again.",
+      "suites": [
+        "full"
+      ]
+    },
+    {
+      "category": "expressive_joy",
+      "pl": "Świetna wiadomość! Udało się odzyskać wszystkie dokumenty. Bardzo się cieszę, że możemy zakończyć tę sprawę pomyślnie!",
+      "en": "Wonderful news! We have recovered all the documents. I am so glad that we can bring this matter to a successful conclusion!",
+      "suites": [
+        "full"
+      ]
+    },
+    {
+      "category": "expressive_sadness",
+      "pl": "Bardzo mi przykro, że pomoc nie dotarła na czas. Rozumiem, jak trudna była ta sytuacja. Zostanę z panią na linii, dopóki nie ustalimy dalszych działań.",
+      "en": "I am very sorry that help did not arrive in time. I understand how difficult that situation was. I will stay on the line with you until we agree on the next steps.",
+      "suites": [
+        "full"
+      ]
+    },
+    {
+      "category": "expressive_anger",
+      "pl": "To niedopuszczalne! Kolejny raz pobrano ode mnie opłatę za usługę, której nie zamawiałem. Żądam wyjaśnienia tej sprawy!",
+      "en": "This is unacceptable! I have been charged again for a service that I did not order. I demand an explanation!",
+      "suites": [
+        "full"
+      ]
+    },
+    {
+      "category": "length_050",
+      "pl": "Proszę zaczekać, sprawdzę status pańskiej reklamacji.",
+      "en": "Please hold while I check your recent refund claim.",
+      "suites": [
+        "full",
+        "length"
+      ],
+      "length_target": 50,
+      "text_family": "independent_50"
+    },
+    {
+      "category": "length_250",
+      "pl": "Dziękuję za zdjęcia uszkodzonego opakowania. Nie musi pani odsyłać produktu na własny koszt. Zamówię kuriera, który odbierze paczkę spod wskazanego adresu. Proszę zachować oryginalny karton i zabezpieczyć zawartość przed transportem. Resztą się zajmę.",
+      "en": "Thank you for sending photos of the damaged packaging. You do not need to pay for return shipping. I will arrange a courier to collect the parcel from your address. Please keep the original box and secure the contents for transport. I will handle the rest.",
+      "suites": [
+        "full",
+        "length"
+      ],
+      "length_target": 250,
+      "text_family": "independent_250"
+    },
+    {
+      "category": "length_500",
+      "pl": "Zgłoszenie błędnego odczytu licznika zostało przyjęte. Do czasu wyjaśnienia sprawy wstrzymamy naliczanie odsetek od spornej części rachunku. Proszę przesłać wyraźne zdjęcie urządzenia, na którym widać wskazanie oraz numer seryjny. Po otrzymaniu zdjęcia porównamy dane z poprzednim odczytem i przygotujemy korektę, jeśli okaże się potrzebna. O wyniku poinformujemy telefonicznie oraz pisemnie. Czy adres do korespondencji podany w umowie jest nadal aktualny, czy mam go teraz razem z panią sprawdzić?",
+      "en": "Your report about the incorrect meter reading has been received. While we investigate, we will pause interest on the disputed part of the bill. Please send a clear photo showing both the reading and the serial number. Once it arrives, we will compare it with the previous reading and prepare a correction if needed. We will explain the outcome by phone and in writing. Is the postal address listed in your contract still correct, or would you like me to check it with you before we finish this call?",
+      "suites": [
+        "full",
+        "length",
+        "smoke"
+      ],
+      "length_target": 500,
+      "text_family": "independent_500"
+    }
+  ]
+}

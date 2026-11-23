@@ -1,0 +1,13 @@
+[project]
+name = "zonos-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  # What Zonos imports: its own wheel leaves out `zonos.backbone`, so the adapter fetches the source tree.
+  "inflect>=7.5.0", "kanjize>=1.5.0", "phonemizer>=3.3.0", "sudachidict-full>=20241021", "sudachipy>=0.6.10",
+  "transformers>=4.48.1", "safetensors", "tqdm",
+  "torch<2.9", "torchaudio<2.9", "espeakng-loader", "numpy==2.5.4", "soundfile==0.14.0",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false

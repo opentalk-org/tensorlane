@@ -1,0 +1,15 @@
+[project]
+name = "coqui-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "numpy==2.5.4", "soundfile==0.14.0",
+  "coqui-tts @ git+https://github.com/idiap/coqui-ai-TTS@eacbf8b60f9bbae6c1e18f2a2c9b739c6edde1f9",
+  # Coqui imports six without declaring it, and splits a long text with spaCy, an extra.
+  "six", "spacy",
+  "torch<2.9", "torchaudio<2.9", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+# pysbd installs a top-level package named `examples`, which hides this repository's.
+exclude-dependencies = ["pysbd"]

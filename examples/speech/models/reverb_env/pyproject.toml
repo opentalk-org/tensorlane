@@ -1,0 +1,11 @@
+[project]
+name = "reverb-generation-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "reverb-tts==1.0.0", "numpy==2.5.4", "soundfile==0.14.0",
+  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+]
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]

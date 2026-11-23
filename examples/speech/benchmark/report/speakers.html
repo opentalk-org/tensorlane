@@ -1,0 +1,381 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Speaker encoders</title
+  ><style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f6fa;
+      color: #202b3d;
+      font: 14px system-ui;
+    }
+    main {
+      max-width: 1500px;
+      margin: auto;
+      padding: 28px;
+    }
+    h1 {
+      font-size: 28px;
+    }
+    h2 {
+      font-size: 19px;
+      margin-top: 30px;
+    }
+    h3 {
+      margin: 0 0 14px;
+    }
+    a {
+      color: #3457bd;
+    }
+    label {
+      display: inline-grid;
+      gap: 5px;
+      margin-right: 14px;
+    }
+    select,
+    button {
+      padding: 9px;
+      border: 1px solid #d6dce7;
+      border-radius: 7px;
+      background: white;
+      color: inherit;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 18px;
+    }
+    .card {
+      padding: 20px;
+      border: 1px solid #e0e5ed;
+      background: white;
+      border-radius: 12px;
+      min-width: 0;
+    }
+    .numbers {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+    }
+    .numbers strong {
+      display: block;
+      font-size: 25px;
+      font-weight: 650;
+    }
+    .numbers span {
+      color: #687285;
+      font-size: 12px;
+    }
+    svg {
+      width: 100%;
+      height: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th,
+    td {
+      text-align: right;
+      padding: 8px;
+      border-bottom: 1px solid #e6eaf0;
+    }
+    th:first-child,
+    td:first-child {
+      text-align: left;
+    }
+    audio {
+      width: 100%;
+      margin: 12px 0;
+    }
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .muted {
+      color: #69758a;
+    }
+    .text {
+      line-height: 1.5;
+    }
+    .legend {
+      display: flex;
+      gap: 16px;
+      font-size: 12px;
+      margin: 8px 0;
+    }
+    .scroll {
+      overflow: auto;
+    }
+    .pill {
+      font-size: 12px;
+      padding: 5px 9px;
+      background: #edf1f8;
+      border-radius: 12px;
+    }
+    button {
+      cursor: pointer;
+    }
+    @media (max-width: 600px) {
+      main {
+        padding: 15px;
+      }
+      .grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+  <main>
+    <div class="toolbar">
+      <a href="../comparison/">TTS benchmark</a
+      ><a href="results.json" download>JSON</a>
+    </div>
+    <h1>Speaker encoders</h1>
+    <div class="toolbar">
+      <label>Model<select id="model"></select></label
+      ><label
+        >Language<select id="lang">
+          <option value="all">PL + EN</option>
+          <option>pl</option>
+          <option>en</option>
+        </select></label
+      ><label>Voice<select id="voice"></select></label
+      ><label
+        >Text length<select id="length">
+          <option value="all">All</option>
+          <option value="short">≤ 100 chars</option>
+          <option value="medium">101–300 chars</option>
+          <option value="long">&gt; 300 chars</option>
+        </select></label
+      >
+    </div>
+    <h2>Generated speech</h2>
+    <div class="grid" id="summary"></div>
+    <h2>Target · strongest impostor</h2>
+    <div class="grid" id="distributions"></div>
+    <h2>Encoder agreement</h2>
+    <div class="grid" id="agreement"></div>
+    <h2>Reference splits</h2>
+    <div class="grid" id="controls"></div>
+    <h2>Disagreements</h2>
+    <div class="toolbar">
+      <button id="previous">←</button><span id="position" class="pill"></span
+      ><button id="next">→</button>
+    </div>
+    <div id="listen" class="card"></div>
+  </main>
+  <script id="data" type="application/json">
+    __DATA__
+  </script>
+  <script>
+    const d = JSON.parse(document.getElementById("data").textContent),
+      $ = (id) => document.getElementById(id),
+      h = (s) =>
+        String(s ?? "").replace(
+          /[&<>"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            })[c],
+        ),
+      names = {
+        wavlm: "WavLM",
+        ecapa: "ECAPA-TDNN",
+        wespeaker: "WeSpeaker ResNet34",
+      },
+      colors = ["#355bd7", "#d6733a", "#179185", "#914bb8"];
+    const all = d.rows.filter((r) => r.kind === "generated"),
+      enc = d.encoders,
+      key = (n) => d.columns[n] + "_score",
+      val = (r, n) => r[key(n)],
+      mean = (a) => (a.length ? a.reduce((a, b) => a + b, 0) / a.length : null),
+      fmt = (n, p = 3) => (!Number.isFinite(n) ? "—" : n.toFixed(p)),
+      pct = (n) => (n == null ? "—" : (n * 100).toFixed(1) + "%"),
+      number = (label, v) =>
+        `<div><strong>${v}</strong><span>${label}</span></div>`;
+    let selected = 0,
+      disagreements = [];
+    $("model").innerHTML =
+      '<option value="all">All models</option>' +
+      [...new Set(all.map((r) => r.model))]
+        .map((v) => `<option>${h(v)}</option>`)
+        .join("");
+    $("voice").innerHTML =
+      '<option value="all">All voices</option>' +
+      [...new Set(all.map((r) => r.speaker))]
+        .map((v) => `<option>${h(v)}</option>`)
+        .join("");
+    function extent(values) {
+      if (!values.length) return [0, 1];
+      const low = Math.min(...values),
+        high = Math.max(...values),
+        padding = Math.max(0.015, (high - low) * 0.1);
+      return [Math.max(-1, low - padding), Math.min(1, high + padding)];
+    }
+    function histogram(target, impostor) {
+      const bins = 20,
+        [lo, hi] = extent([...target, ...impostor]);
+      const counts = (values) => {
+        const out = Array(bins).fill(0);
+        for (const v of values)
+          out[
+            Math.min(
+              bins - 1,
+              Math.max(0, Math.floor(((v - lo) / (hi - lo)) * bins)),
+            )
+          ]++;
+        return out;
+      };
+      const a = counts(target),
+        b = counts(impostor),
+        max = Math.max(1, ...a, ...b);
+      return `<svg viewBox="0 0 450 210" role="img" aria-label="Cosine score distributions">${[0, 1, 2, 3, 4].map((i) => `<line x1="${40 + i * 95}" x2="${40 + i * 95}" y1="10" y2="160" stroke="#eee"/><text x="${40 + i * 95}" y="181" text-anchor="middle" font-size="12">${fmt(lo + ((hi - lo) * i) / 4, 2)}</text>`).join("")}${a.map((v, i) => `<rect x="${40 + (i * 380) / bins}" y="${160 - (v / max) * 145}" width="${380 / bins}" height="${(v / max) * 145}" fill="#355bd7" opacity=".6"/><rect x="${40 + (i * 380) / bins}" y="${160 - (b[i] / max) * 145}" width="${380 / bins}" height="${(b[i] / max) * 145}" fill="#d6733a" opacity=".45"/>`).join("")}<text x="230" y="204" text-anchor="middle" font-size="12">Cosine similarity</text></svg>`;
+    }
+    function scatter(rows, a, b) {
+      const pts = rows.filter(
+          (r) => val(r, a)?.target != null && val(r, b)?.target != null,
+        ),
+        [xlo, xhi] = extent(pts.map((r) => val(r, a).target)),
+        [ylo, yhi] = extent(pts.map((r) => val(r, b).target));
+      const x = (v) => 52 + ((v - xlo) / (xhi - xlo)) * 365,
+        y = (v) => 225 - ((v - ylo) / (yhi - ylo)) * 195,
+        av = mean(pts.map((r) => val(r, a).target)),
+        bv = mean(pts.map((r) => val(r, b).target));
+      let cov = 0,
+        va = 0,
+        vb = 0;
+      for (const r of pts) {
+        const dx = val(r, a).target - av,
+          dy = val(r, b).target - bv;
+        cov += dx * dy;
+        va += dx * dx;
+        vb += dy * dy;
+      }
+      const models = [...new Set(all.map((r) => r.model))],
+        color = (r) => colors[models.indexOf(r.model) % colors.length];
+      return `<div class="card"><h3>${names[a]} × ${names[b]}</h3><span class="pill">r ${fmt(cov / Math.sqrt(va * vb))}</span><svg viewBox="0 0 450 280" role="img" aria-label="Encoder score agreement">${[
+        0, 1, 2, 3, 4,
+      ]
+        .map((i) => {
+          const xv = xlo + ((xhi - xlo) * i) / 4,
+            yv = ylo + ((yhi - ylo) * i) / 4;
+          return `<line x1="${x(xv)}" x2="${x(xv)}" y1="30" y2="225" stroke="#eee"/><line x1="52" x2="417" y1="${y(yv)}" y2="${y(yv)}" stroke="#eee"/><text x="${x(xv)}" y="245" text-anchor="middle" font-size="11">${fmt(xv, 2)}</text><text x="45" y="${y(yv) + 4}" text-anchor="end" font-size="11">${fmt(yv, 2)}</text>`;
+        })
+        .join(
+          "",
+        )}${pts.map((r) => `<circle cx="${x(val(r, a).target)}" cy="${y(val(r, b).target)}" r="3.3" fill="${color(r)}" opacity=".7"><title>${h(r.model)} · ${h(r.speaker)} · ${fmt(val(r, a).target)} / ${fmt(val(r, b).target)}</title></circle>`).join("")}<text x="235" y="273" text-anchor="middle" font-size="12">${names[a]} · cosine</text><text x="52" y="16" font-size="12">${names[b]} · cosine</text></svg><div class="legend" style="flex-wrap:wrap">${models.map((m, i) => `<span style="color:${colors[i % colors.length]}">● ${h(m)}</span>`).join("")}</div></div>`;
+    }
+    function controls() {
+      $("controls").innerHTML = enc
+        .map((n) => {
+          const s = d.summary[n],
+            m = s.reference_matrix,
+            N = m.length;
+          return `<div class="card"><h3>${names[n]} <span class="pill">${h(d.encoder_specs?.[n]?.device || "")}</span></h3><div class="numbers">${number("Top 1 · reference halves", pct(s.reference_top1))}${number("AUC · reference halves", fmt(s.reference_auc))}${number("Same-speaker cosine", fmt(s.reference_genuine_mean))}${number("Different-speaker cosine", fmt(s.reference_impostor_mean))}</div><svg viewBox="0 0 ${N * 25 + 30} ${N * 25 + 30}" role="img" aria-label="Reference split cosine matrix">${m.flatMap((row, i) => row.map((v, j) => `<rect x="${25 + j * 25}" y="${25 + i * 25}" width="24" height="24" fill="hsl(223 65% ${95 - ((v + 1) / 2) * 65}%)"><title>Probe: ${h(d.speakers[i])} · Enroll: ${h(d.speakers[j])} · ${fmt(v)}</title></rect>`)).join("")}${d.speakers.map((s, i) => `<text x="${37 + i * 25}" y="17" text-anchor="middle" font-size="10">${i + 1}</text><text x="17" y="${41 + i * 25}" text-anchor="end" font-size="10">${i + 1}</text>`).join("")}</svg><div class="muted">${d.speakers.map((s, i) => `${i + 1} ${h(s)}`).join(" · ")}</div></div>`;
+        })
+        .join("");
+    }
+    function render() {
+      const open = disagreements[selected];
+      const rows = all.filter(
+        (r) =>
+          ($("model").value === "all" || r.model === $("model").value) &&
+          ($("lang").value === "all" || r.language === $("lang").value) &&
+          ($("voice").value === "all" || r.speaker === $("voice").value) &&
+          ($("length").value === "all" ||
+            ($("length").value === "short"
+              ? r.text_length <= 100
+              : $("length").value === "medium"
+                ? r.text_length > 100 && r.text_length <= 300
+                : r.text_length > 300)),
+      );
+      $("summary").innerHTML = enc
+        .map((n) => {
+          const scored = rows.filter((r) => val(r, n).target != null),
+            repeat = rows
+              .map((r) => r[d.columns[n] + "_repeat"])
+              .filter((v) => v != null);
+          return `<div class="card"><h3>${names[n]} <span class="pill">${h(d.encoder_specs?.[n]?.device || "")}</span></h3><div class="numbers">${number("Target top 1", pct(mean(scored.map((r) => +(val(r, n).target_rank === 1)))))}${number("Target cosine", fmt(mean(scored.map((r) => val(r, n).target))))}${number("Target − impostor", fmt(mean(scored.map((r) => val(r, n).margin))))}${number("Repeat cosine", fmt(mean(repeat)))}${number("Referenced / generated", scored.length + " / " + rows.length)}${number("Reference · median ms", fmt(d.summary[n].extraction_ms, 1))}</div></div>`;
+        })
+        .join("");
+      $("distributions").innerHTML = enc
+        .map((n) => {
+          const scored = rows
+            .map((r) => val(r, n))
+            .filter((s) => s.target != null);
+          return `<div class="card"><h3>${names[n]} <span class="pill">${h(d.encoder_specs?.[n]?.device || "")}</span></h3><div class="legend"><span style="color:#355bd7">● Target</span><span style="color:#d6733a">● Strongest impostor</span></div>${histogram(
+            scored.map((s) => s.target),
+            scored.map((s) => s.impostor_max),
+          )}</div>`;
+        })
+        .join("");
+      $("agreement").innerHTML = enc
+        .flatMap((a, i) => enc.slice(i + 1).map((b) => scatter(rows, a, b)))
+        .join("");
+      disagreements = rows
+        .filter((r) => val(r, enc[0]).target != null)
+        .map((r) => {
+          const ranks = enc.map((n) => val(r, n).target_rank);
+          return { r, disagree: Math.max(...ranks) - Math.min(...ranks) };
+        })
+        .sort((a, b) => b.disagree - a.disagree)
+        .map((x) => x.r);
+      const matching = open
+        ? disagreements.findIndex(
+            (r) =>
+              r.id === open.id ||
+              (r.case_id === open.case_id &&
+                r.speaker === open.speaker &&
+                r.seed === open.seed),
+          )
+        : -1;
+      selected =
+        matching >= 0
+          ? matching
+          : Math.min(selected, Math.max(0, disagreements.length - 1));
+      listen();
+    }
+    function listen() {
+      const r = disagreements[selected];
+      $("position").textContent = disagreements.length
+        ? `${selected + 1} / ${disagreements.length}`
+        : "0";
+      if (!r) {
+        $("listen").innerHTML = "—";
+        return;
+      }
+      $("listen").innerHTML =
+        `<div class="toolbar"><strong>${h(r.model)}</strong><span>${h(r.speaker)}</span><span>${h(r.language.toUpperCase())} · ${h(r.case_id)} · seed ${r.seed}</span><a href="../comparison/?model=${encodeURIComponent(r.model)}&voice=${encodeURIComponent(r.speaker)}&case=${encodeURIComponent(r.case_id)}&lang=${r.language}#listen">TTS report →</a></div><p class="text">${h(r.text)}</p><div class="grid"><div><span class="muted">Generated</span><audio controls preload="none" src="${h(r.audio_url)}"></audio></div><div><span class="muted">Reference</span><audio controls preload="none" src="${h(r.reference_url)}"></audio></div></div><div class="scroll"><table><thead><tr><th>Encoder</th><th>Target</th><th>Impostor max</th><th>Margin</th><th>Target rank</th><th>Nearest</th></tr></thead><tbody>${enc
+          .map((n) => {
+            const s = val(r, n);
+            return `<tr><td>${names[n]}</td><td>${fmt(s.target)}</td><td>${fmt(s.impostor_max)}</td><td>${fmt(s.margin)}</td><td>${s.target_rank}</td><td>${h(s.nearest)}</td></tr>`;
+          })
+          .join("")}</tbody></table></div>`;
+    }
+    for (const id of ["model", "lang", "voice", "length"])
+      $(id).onchange = () => {
+        render();
+      };
+    $("previous").onclick = () => {
+      selected = (selected - 1 + disagreements.length) % disagreements.length;
+      listen();
+    };
+    $("next").onclick = () => {
+      selected = (selected + 1) % disagreements.length;
+      listen();
+    };
+    controls();
+    render();
+  </script>
+</html>
