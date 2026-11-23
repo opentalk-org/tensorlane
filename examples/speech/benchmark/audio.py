@@ -64,17 +64,23 @@ def write_audio(value, output: Path) -> tuple[int, int]:
 
 
 def load_audio(path, rate=None):
-    import math
-
     import numpy as np
     import soundfile as sf
-    from scipy.signal import resample_poly
 
     audio, original_rate = sf.read(path, dtype="float32", always_2d=True)
     audio = audio.mean(axis=1)
     if not len(audio) or not np.isfinite(audio).all():
         raise ValueError("Audio is empty or contains nonfinite samples")
-    if rate is not None and rate != original_rate:
-        factor = math.gcd(rate, original_rate)
-        audio = resample_poly(audio, rate // factor, original_rate // factor).astype(np.float32)
-    return audio, rate or original_rate
+    return (resample(audio, original_rate, rate), rate) if rate else (audio, original_rate)
+
+
+def resample(audio, rate, target):
+    import math
+
+    import numpy as np
+    from scipy.signal import resample_poly
+
+    if rate == target:
+        return audio
+    factor = math.gcd(target, rate)
+    return resample_poly(audio, target // factor, rate // factor).astype(np.float32)

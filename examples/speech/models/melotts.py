@@ -2,7 +2,7 @@
 French, Chinese, Japanese and Korean are separate repositories), no Polish, MIT. It does
 not clone: the checkpoint holds fixed voices (`voice.parameters["voice"]`, `EN-US` by default).
 
-Status: written from the published API, not run against weights.
+Status: run against the weights on CUDA: 0.12 s per take, 4.0% word error rate on 102 takes.
 """
 
 from functools import cache
@@ -17,10 +17,13 @@ WEIGHTS = "checkpoint.pth"
 
 @cache
 def load_melotts(model_id, revision, checkpoint):
+    import nltk
     import torch
     from huggingface_hub import snapshot_download
     from melo.api import TTS
 
+    # g2p_en, MeloTTS's English phonemizer, fetches only the tagger that NLTK before 3.9 reads.
+    nltk.download("averaged_perceptron_tagger_eng", quiet=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     path = snapshot_download(model_id, revision=revision)
     return TTS("EN", device, config_path=f"{path}/config.json", ckpt_path=checkpoint or f"{path}/{WEIGHTS}")

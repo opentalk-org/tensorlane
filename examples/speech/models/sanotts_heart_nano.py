@@ -2,7 +2,9 @@
 decoder) distilled from Kokoro's `af_heart`, 24 kHz, English only (no Polish), GPL-3.0.
 One fixed voice, no cloning. Its frontend refuses a text of more than 207 phoneme tokens.
 
-Status: written from the published API, not run against weights.
+Status: run on a CPU (the benchmark node's): 0.2 s per take, 5.7% word error rate on 30 of its
+34 built-in takes, the numbers and dates texts; the 250- and 500-character texts are refused
+(258 and 486 tokens).
 """
 
 from functools import cache

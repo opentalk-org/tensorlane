@@ -1,10 +1,13 @@
-import sys
+import io
+import json
+import threading
 import unittest
-from types import ModuleType, SimpleNamespace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-import torch
+import soundfile
 
 from examples.speech.benchmark.types import GenerationLimitError, SynthesisRequest, Voice
 from examples.speech.models import voxtral
@@ -13,84 +16,79 @@ from examples.speech.models.voxtral import batch_voxtral, synthesize_voxtral
 SPEC = {"model_id": "exact", "revision": "pinned", "inference": {"max_tokens": 3}}
 
 
-class Tokenizer:
-    def encode_speech_request(self, request):
-        return SimpleNamespace(tokens=[request["input"], request["voice"]])
+class Speech(BaseHTTPRequestHandler):
+    """Takes by text: 2 samples, the 3-token cap of 1920-sample frames, nothing, and a refusal."""
 
+    samples = {"Text 0.": 2, "Text 1.": 3840, "Text 2.": 0}
+    calls = {}
 
-class Omni:
-    """Takes of 2 samples, the 3-token cap of 1920-sample frames, nothing, then a failure."""
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.calls[body["input"]] = (self.path, body)
+        if body["input"] not in self.samples:
+            self.send_response(400)
+            self.end_headers()
+            self.wfile.write(b"Invalid speaker")
+            return
+        audio = io.BytesIO()
+        soundfile.write(audio, np.zeros(self.samples[body["input"]], np.float32), 24000, format="WAV")
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(audio.getvalue())
 
-    def __init__(self):
-        self.calls = []
-        self.default_sampling_params_list = [
-            SimpleNamespace(max_tokens=2048, seed=42, temperature=0.0, extra_args={"cfg_alpha": 9}),
-            SimpleNamespace(max_tokens=2048, seed=42, temperature=0.9, extra_args=None),
-        ]
-
-    def generate(self, prompts, stages, use_tqdm=True):
-        self.calls.append((prompts, stages, use_tqdm))
-        if len(self.calls) == 4:
-            raise KeyError("no_such_voice")
-        return [SimpleNamespace(multimodal_output={"audio": torch.zeros([2, 3840, 0][len(self.calls) - 1])})]
+    def log_message(self, *args):
+        pass
 
 
 class VoxtralTests(unittest.TestCase):
     def setUp(self):
-        speech = ModuleType("mistral_common.protocol.speech.request")
-        speech.SpeechRequest = dict
-        modules = {name: ModuleType(name) for name in ("mistral_common", "mistral_common.protocol")}
-        modules["mistral_common.protocol.speech"] = ModuleType("mistral_common.protocol.speech")
-        modules[speech.__name__] = speech
-        patcher = patch.dict(sys.modules, modules)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        Speech.calls = {}
+        served = ThreadingHTTPServer(("127.0.0.1", 0), Speech)
+        threading.Thread(target=served.serve_forever, daemon=True).start()
+        self.addCleanup(served.server_close)
+        self.addCleanup(served.shutdown)
+        self.address = f"http://127.0.0.1:{served.server_port}"
+        self.server = SimpleNamespace(poll=lambda: None, returncode=None)
 
     def requests(self, count, **parameters):
         voice = Voice(parameters=parameters)
         return [SynthesisRequest(f"Text {i}.", "en", voice, 43 + i, "test") for i in range(count)]
 
     def test_each_take_has_its_seed_voice_and_failure(self):
-        omni = Omni()
-        with patch.object(voxtral, "load_voxtral", return_value=(omni, Tokenizer())) as load:
+        with patch.object(voxtral, "load_voxtral", return_value=(self.server, self.address)) as load:
             first, capped, empty, failed = batch_voxtral(SPEC, self.requests(4))
         self.assertEqual(load.call_args.args, ("exact", "pinned", None))
         self.assertEqual((first.sample_rate, first.samples.dtype, len(first.samples)), (24000, np.float32, 2))
         self.assertIsInstance(capped, GenerationLimitError)
         self.assertIs(type(empty), RuntimeError)
-        self.assertIsInstance(failed, KeyError)
-        prompts, stages, use_tqdm = omni.calls[1]
+        self.assertEqual(str(failed), "Voxtral answered 400: Invalid speaker")
         self.assertEqual(
-            prompts,
-            [
-                {
-                    "prompt_token_ids": ["Text 1.", "casual_male"],
-                    "additional_information": {"voice": ["casual_male"]},
-                }
-            ],
+            Speech.calls["Text 1."],
+            (
+                "/v1/audio/speech",
+                dict(input="Text 1.", voice="casual_male", response_format="wav", seed=44, max_new_tokens=3),
+            ),
         )
-        self.assertEqual(
-            [(stage.max_tokens, stage.seed, stage.temperature) for stage in stages],
-            [(3, 44, 0.0), (3, 44, 0.9)],
-        )
-        self.assertEqual(
-            (stages[0].extra_args, stages[1].extra_args, use_tqdm), ({"cfg_alpha": 1.2}, None, False)
-        )
-        self.assertEqual(omni.default_sampling_params_list[0].seed, 42)
 
     def test_a_named_voice_and_a_checkpoint(self):
         spec = {"model_id": "exact", "revision": "pinned", "checkpoint": {"project": "tts", "id": "step-1"}}
-        omni = Omni()
         with (
             patch.object(voxtral, "checkpoint_file", return_value="/blob.safetensors") as fetch,
-            patch.object(voxtral, "load_voxtral", return_value=(omni, Tokenizer())) as load,
+            patch.object(voxtral, "load_voxtral", return_value=(self.server, self.address)) as load,
         ):
             batch_voxtral(spec, self.requests(1, voice="neutral_female"))
         self.assertEqual(fetch.call_args.args, (spec,))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/blob.safetensors"))
-        prompts, stages, _ = omni.calls[0]
-        self.assertEqual(prompts[0]["additional_information"], {"voice": ["neutral_female"]})
-        self.assertEqual(stages[0].max_tokens, 2048)
+        _, body = Speech.calls["Text 0."]
+        self.assertEqual((body["voice"], body["max_new_tokens"]), ("neutral_female", 2048))
+
+    def test_a_server_that_exited_fails_the_call(self):
+        server = SimpleNamespace(poll=lambda: 1, returncode=1)
+        with (
+            patch.object(voxtral, "load_voxtral", return_value=(server, self.address)),
+            self.assertRaisesRegex(RuntimeError, "exited with status 1"),
+        ):
+            batch_voxtral(SPEC, self.requests(1))
 
     def test_one_take_is_a_batch_of_one(self):
         with (

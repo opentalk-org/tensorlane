@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Detector Thresholds</title>
+<style>
+:root {
+  --bg: #f6f3ee; --panel: #fffdf9; --border: #ebe5dc; --text: #2a2622; --muted: #8f877c; --faint: #cdc5b9;
+  --accent: #2a2622; --accent-soft: #f1ece4; --ok: #6f8f6a; --ok-soft: #e7eee3; --wave: #cfc6b9; --played: #8f877c;
+  --bad: #b4553f; --bad-soft: #f6e4dd; --span: rgba(180, 85, 63, .16); --span-edge: rgba(180, 85, 63, .7);
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #161412; --panel: #1d1a17; --border: #2c2824; --text: #eee8e0; --muted: #978e83; --faint: #4a443d;
+    --accent: #eee8e0; --accent-soft: #29251f; --ok: #8fb093; --ok-soft: #223024; --wave: #4a443d; --played: #978e83;
+    --bad: #d48a77; --bad-soft: #3a2420; --span: rgba(212, 138, 119, .18); --span-edge: rgba(212, 138, 119, .75); }
+}
+* { box-sizing: border-box; }
+body { margin: 0; font: 400 14px/1.5 "Inter", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  background: var(--bg); color: var(--text); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; background: transparent; border: 1px solid var(--border); border-radius: 999px;
+  padding: 5px 14px; cursor: pointer; }
+button:hover { border-color: var(--faint); }
+.muted { color: var(--muted); } .small { font-size: 12px; }
+.layout { display: flex; align-items: flex-start; min-height: 100vh; }
+nav { position: sticky; top: 0; flex: none; width: 280px; height: 100vh; overflow: auto; padding: 16px 8px 40px 16px; border-right: 1px solid var(--border); }
+nav h1 { font-size: 15px; font-weight: 600; margin: 0 8px 12px; }
+nav a { display: flex; justify-content: space-between; gap: 8px; padding: 5px 8px; border-radius: 10px; color: inherit; text-decoration: none; font-size: 13px; }
+nav a:hover { background: var(--accent-soft); }
+nav a.active { background: var(--accent-soft); font-weight: 600; }
+nav a .count { color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+nav a.done .count { color: var(--ok); }
+main { flex: 1; min-width: 0; max-width: 960px; margin: 0 auto; padding: 16px 16px 80px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; margin-bottom: 12px; }
+header h2 { margin: 0; font-size: 20px; font-weight: 600; }
+.threshold { font-variant-numeric: tabular-nums; }
+.threshold b { font-size: 18px; }
+.take { background: var(--panel); border: 1px solid var(--border); border-radius: 16px; padding: 10px 14px; margin-bottom: 10px; }
+.take.current { border-color: var(--muted); }
+.take.yes { box-shadow: inset 4px 0 0 var(--bad); }
+.take.no { box-shadow: inset 4px 0 0 var(--ok); }
+.take.below { opacity: .97; }
+.take.answered { display: none; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.score { font-variant-numeric: tabular-nums; font-weight: 600; min-width: 46px; }
+.bar { width: 60px; height: 6px; border-radius: 3px; background: var(--accent-soft); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--bad); }
+.who { flex: 1; min-width: 0; color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.text { margin: 6px 0; overflow-wrap: anywhere; }
+.wave { position: relative; height: 64px; margin: 4px 0; cursor: pointer; overflow: hidden; }
+.wave canvas { width: 100%; height: 100%; display: block; }
+.span { position: absolute; top: 0; bottom: 0; background: var(--span); border-left: 1.5px solid var(--span-edge); border-right: 1.5px solid var(--span-edge); pointer-events: none; }
+.span.end span { left: auto; right: 2px; }
+.span span { position: absolute; top: -1px; left: 2px; font-size: 10px; line-height: 1.2; color: var(--bad); white-space: nowrap; background: var(--panel); padding: 0 3px; border-radius: 4px; }
+.nospans { font-size: 11px; color: var(--muted); }
+.marks { display: flex; gap: 6px; }
+.marks button.on.yes { background: var(--bad-soft); border-color: var(--bad); color: var(--bad); }
+.marks button.on.no { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+textarea.note { display: block; width: 100%; margin-top: 6px; font: inherit; font-size: 13px; color: inherit; background: var(--bg);
+  border: 1px solid transparent; border-radius: 10px; padding: 5px 10px; resize: none; overflow: hidden; }
+textarea.note:focus { outline: none; border-color: var(--muted); }
+textarea.note::placeholder { color: var(--faint); }
+.question { margin: -4px 0 8px; }
+.question + textarea.note { margin: 0 0 12px; }
+.values { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.keys { font-size: 11px; color: var(--muted); margin-top: 16px; }
+kbd { padding: 0 4px; border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; font: inherit; }
+.error { color: var(--bad); }
+@media (max-width: 760px) {
+  .layout { display: block; }
+  nav { position: static; width: auto; height: auto; max-height: 40vh; border-right: 0; border-bottom: 1px solid var(--border); }
+}
+</style>
+</head>
+<body>
+<div class="layout">
+  <nav id="nav"><h1>Detector thresholds</h1></nav>
+  <main id="main"><p class="muted">Loading…</p></main>
+</div>
+<script>
+// Each failure's takes, from its highest detector score down (`thresholds.py`). A mark says whether
+// the take has the failure (`heard`); it goes to the rating server under detectors/<failure>/<take>, and the
+// failure's threshold is the one that disagrees with the fewest marks; a take with no score (too
+// few words or no speech for this detector) keeps its mark but sets no threshold.
+// crypto.randomUUID needs a secure context, which a page served over plain http on another host is not.
+const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+const client = (() => {
+  try { return localStorage.getItem("thresholds-client") || (localStorage.setItem("thresholds-client", newId()), localStorage.getItem("thresholds-client")); }
+  catch { return newId(); }
+})();
+let data, marks = {}, notes = {}, failure, current = 0, saveError = null;
+// Takes marked before their failure was opened stay hidden unless shown; one marked now stays in view.
+let answered = new Set(), answeredFor = null, showAnswered = false;
+const audio = new Audio();
+let playing = null;
+const $ = (s) => document.querySelector(s);
+// Scores near 0 or 1 differ in their last digits: two significant digits of the distance to the nearer end.
+const fmt = (x) => x == null ? "no score" : (x < 0.5 ? +x.toPrecision(2) : +(1 - +(1 - x).toPrecision(2)).toFixed(6)).toString();
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+
+async function load() {
+  data = await (await fetch("data.json", { cache: "no-cache" })).json();
+  await loadMarks();
+  failure = decodeURIComponent(location.hash.slice(1)) || data.failures[0].failure;
+  if (!data.failures.some((f) => f.failure === failure)) failure = data.failures[0].failure;
+  render();
+}
+async function loadMarks() {
+  try {
+    const state = (await (await fetch("/api/state", { cache: "no-store" })).json()).state;
+    marks = state.detectors || {}; notes = state.detector_notes || {}; saveError = null;
+  }
+  catch { saveError = "The rating server cannot be reached: marks are not saved."; }
+}
+function threshold(f) {
+  // The cut that disagrees with the fewest marks: a "heard" below it or a "not heard" at or above it.
+  const marked = f.takes.filter((t) => t.score != null && marks[f.failure]?.[t.take]).map((t) => [t.score, marks[f.failure][t.take].heard]);
+  if (!marked.length) return null;
+  const scores = [...new Set(marked.map(([s]) => s))].sort((a, b) => a - b);
+  const cuts = [0, ...scores.slice(0, -1).map((s, i) => (s + scores[i + 1]) / 2), 1.0001];
+  let best = null;
+  for (const cut of cuts) {
+    const errors = marked.filter(([s, heard]) => (s >= cut) !== heard).length;
+    if (!best || errors < best.errors) best = { cut, errors, marked: marked.length };
+  }
+  return best;
+}
+function renderNav() {
+  $("#nav").innerHTML = "<h1>Detector thresholds</h1>" + data.failures.map((f) => {
+    const n = f.takes.filter((t) => marks[f.failure]?.[t.take]).length, th = threshold(f);
+    return `<a href="#${f.failure}" class="${f.failure === failure ? "active" : ""} ${n === f.takes.length ? "done" : ""}">
+      <span>${esc(f.label)}</span><span class="count">${th ? (th.cut > 1 ? "none" : fmt(th.cut)) + " · " : ""}${n}/${f.takes.length}</span></a>`;
+  }).join("");
+}
+function render() {
+  renderNav();
+  const f = data.failures.find((x) => x.failure === failure), th = threshold(f);
+  if (answeredFor !== failure) {
+    answered = new Set(f.takes.filter((t) => marks[f.failure]?.[t.take]).map((t) => t.take));
+    answeredFor = failure; showAnswered = false;
+    if (!shown(f, current)) current = step(f, -1, 1);
+  }
+  const hidden = f.takes.filter((t) => answered.has(t.take)).length;
+  const summary = th
+    ? `<span class="threshold">Threshold <b>${th.cut > 1 ? "above all" : fmt(th.cut)}</b>
+       <span class="muted small">· ${th.errors} of ${th.marked} marks disagree</span></span>`
+    : `<span class="muted">Mark takes to set the threshold</span>`;
+  $("#main").innerHTML = `<header><h2>${esc(f.label)}</h2>${summary}</header>
+    <p class="question">For each take: does it have <b>${esc(f.label.toLowerCase())}</b>? <span class="muted">Yes = the failure is there, No = it is not.</span></p>
+    <textarea class="note" data-note="${FAILURE_NOTE}" rows="1" placeholder="Note on this detector">${esc(notes[f.failure]?.[FAILURE_NOTE]?.note)}</textarea>
+    ${saveError ? `<p class="error">${esc(saveError)}</p>` : ""}
+    ${f.takes.length ? "" : `<p class="muted">No take has a score for this failure.</p>`}
+    ${hidden ? `<p class="muted small">${hidden === f.takes.length && !showAnswered ? "Every take is answered. " : ""}<button class="small" id="answered">${showAnswered ? "Hide" : "Show"} ${hidden} answered</button></p>` : ""}
+    ${f.takes.map((t, i) => card(f, t, i, th)).join("")}
+    <div class="keys"><kbd>space</kbd> play · <kbd>y</kbd> yes, it has it · <kbd>n</kbd> no · <kbd>j</kbd>/<kbd>k</kbd> next/previous take · <kbd>[</kbd>/<kbd>]</kbd> previous/next failure</div>`;
+  f.takes.forEach((t, i) => drawWave(i, t));
+  $("#answered")?.addEventListener("click", () => { showAnswered = !showAnswered; if (!shown(f, current)) current = step(f, -1, 1); render(); });
+  document.querySelectorAll("[data-mark]").forEach((b) => b.onclick = () => mark(+b.dataset.i, b.dataset.mark === "yes"));
+  document.querySelectorAll("[data-play]").forEach((b) => b.onclick = () => play(+b.dataset.play));
+  document.querySelectorAll("[data-reference]").forEach((b) => b.onclick = () => playReference(+b.dataset.reference));
+  document.querySelectorAll("[data-note]").forEach((el) => { grow(el); el.oninput = () => { grow(el); note(el.dataset.note, el.value); }; });
+  document.querySelectorAll(".wave").forEach((w) => w.onclick = (e) => {
+    const i = +w.dataset.i, box = w.getBoundingClientRect();
+    play(i, (e.clientX - box.left) / box.width * f.takes[i].duration);
+  });
+}
+function card(f, t, i, th) {
+  const m = marks[f.failure]?.[t.take];
+  const spans = t.spans.map((s) => {
+    const left = 100 * s.start / t.duration, width = Math.max(0.6, 100 * (s.end - s.start) / t.duration);
+    return `<div class="span ${left > 60 ? "end" : ""}" style="left:${left}%;width:${width}%"><span>${esc(s.note)}</span></div>`;
+  }).join("");
+  const values = Object.entries(t.values).filter(([, v]) => v != null)
+    .map(([k, v]) => `<span>${esc(k)} ${typeof v === "number" ? +v.toPrecision(3) : esc(v)}</span>`).join("");
+  return `<div class="take ${i === current ? "current" : ""} ${m ? (m.heard ? "yes" : "no") : ""} ${shown(f, i) ? "" : "answered"}" id="take-${i}">
+    <div class="row">
+      <button data-play="${i}" aria-label="Play">${playing === i && !audio.paused ? "❚❚" : "▶"}</button>
+      <span class="score">${fmt(t.score)}</span><span class="bar"><i style="width:${100 * (t.score ?? 0)}%"></i></span>
+      ${t.reference ? `<button class="small" data-reference="${i}">${playing === `ref-${i}` && !audio.paused ? "❚❚" : "▶"} Reference</button>` : ""}
+      <span class="who">${esc(t.model)} · ${esc(t.voice)} · ${esc(t.language)}</span>
+      <span class="marks">
+        <button data-mark="yes" data-i="${i}" class="yes ${m?.heard === true ? "on" : ""}" title="It has: ${esc(f.label)}">Yes</button>
+        <button data-mark="no" data-i="${i}" class="no ${m?.heard === false ? "on" : ""}" title="It does not have: ${esc(f.label)}">No</button>
+      </span>
+    </div>
+    <div class="text">${esc(t.text)}</div>
+    <div class="wave" data-i="${i}"><canvas id="wave-${i}"></canvas>${spans}</div>
+    ${t.spans.length ? "" : `<div class="nospans">No place to mark: the detector scores the whole take.</div>`}
+    <div class="values">${values}</div>
+    <textarea class="note" data-note="${esc(t.take)}" rows="1" placeholder="Note">${esc(notes[f.failure]?.[t.take]?.note)}</textarea>
+  </div>`;
+}
+const peaks = {};
+async function drawWave(i, t) {
+  const canvas = document.getElementById(`wave-${i}`);
+  if (!canvas) return;
+  if (!peaks[t.audio]) {
+    try {
+      const buffer = await (await fetch(t.audio)).arrayBuffer();
+      const decoded = await new OfflineAudioContext(1, 1, 16000).decodeAudioData(buffer);
+      const channel = decoded.getChannelData(0), n = 600, step = Math.max(1, Math.floor(channel.length / n));
+      peaks[t.audio] = Array.from({ length: n }, (_, k) => {
+        let max = 0;
+        for (let j = k * step; j < Math.min(channel.length, (k + 1) * step); j++) max = Math.max(max, Math.abs(channel[j]));
+        return max;
+      });
+    } catch { peaks[t.audio] = []; }
+  }
+  paint(canvas, peaks[t.audio], playing === i ? audio.currentTime / t.duration : 0);
+}
+function paint(canvas, values, played) {
+  const ratio = devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * ratio; canvas.height = h * ratio;
+  const g = canvas.getContext("2d"), css = getComputedStyle(document.documentElement);
+  g.scale(ratio, ratio);
+  const top = Math.max(...values, 1e-3), bar = w / Math.max(1, values.length);
+  values.forEach((v, k) => {
+    g.fillStyle = k / values.length < played ? css.getPropertyValue("--played") : css.getPropertyValue("--wave");
+    const height = Math.max(1, (v / top) * (h - 14));
+    g.fillRect(k * bar, 14 + (h - 14 - height) / 2, Math.max(1, bar - 0.5), height);
+  });
+}
+function playReference(i) {
+  const t = data.failures.find((x) => x.failure === failure).takes[i];
+  if (playing === `ref-${i}`) { audio.paused ? audio.play() : audio.pause(); }
+  else { playing = `ref-${i}`; audio.src = t.reference; audio.currentTime = 0; audio.play(); }
+  setCurrent(i);
+}
+// A note on the detector (key FAILURE_NOTE) or on one take, saved a moment after the typing stops.
+const FAILURE_NOTE = "_failure";
+const pending = {};
+function note(key, text) {
+  notes[failure] = { ...notes[failure], [key]: { note: text, at: Date.now(), client } };
+  const path = ["detector_notes", failure, key];
+  clearTimeout(pending[path.join("/")]);
+  pending[path.join("/")] = setTimeout(async () => {
+    const op = text.trim() ? { p: path, v: notes[path[1]][key] } : { p: path };
+    try {
+      const r = await fetch("/api/ops", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client, ops: [op] }) });
+      saveError = r.ok ? null : `The note was not saved (${r.status}).`;
+    } catch { saveError = "The rating server cannot be reached: notes are not saved."; }
+    $(".error")?.remove();
+    if (saveError) $(".question").insertAdjacentHTML("afterend", `<p class="error">${esc(saveError)}</p>`);
+  }, 600);
+}
+function grow(el) { el.style.height = "auto"; el.style.height = el.scrollHeight + "px"; }
+function play(i, at) {
+  const f = data.failures.find((x) => x.failure === failure), t = f.takes[i];
+  if (playing === i && at === undefined) { audio.paused ? audio.play() : audio.pause(); }
+  else {
+    playing = i; audio.src = t.audio; audio.currentTime = at || 0; audio.play();
+  }
+  setCurrent(i);
+}
+audio.ontimeupdate = () => {
+  const f = data.failures.find((x) => x.failure === failure), t = f?.takes[playing];
+  const canvas = document.getElementById(`wave-${playing}`);
+  if (t && canvas && peaks[t.audio]) paint(canvas, peaks[t.audio], audio.currentTime / t.duration);
+};
+audio.onplay = audio.onpause = audio.onended = () => {
+  document.querySelectorAll("[data-play]").forEach((b) => b.textContent = +b.dataset.play === playing && !audio.paused ? "❚❚" : "▶");
+  document.querySelectorAll("[data-reference]").forEach((b) => b.textContent = (`ref-${b.dataset.reference}` === playing && !audio.paused ? "❚❚" : "▶") + " Reference");
+};
+function shown(f, i) {
+  return showAnswered || !answered.has(f.takes[i]?.take);
+}
+function step(f, from, by) {
+  for (let j = from + by; j >= 0 && j < f.takes.length; j += by) if (shown(f, j)) return j;
+  return Math.max(0, Math.min(from, f.takes.length - 1));
+}
+function setCurrent(i) {
+  current = i;
+  document.querySelectorAll(".take").forEach((el, k) => el.classList.toggle("current", k === i));
+}
+async function mark(i, heard) {
+  const f = data.failures.find((x) => x.failure === failure), t = f.takes[i];
+  const value = { heard, score: t.score, at: Date.now(), client };
+  marks[f.failure] = { ...marks[f.failure], [t.take]: value };
+  const th = threshold(f);
+  const ops = [{ p: ["detectors", f.failure, t.take], v: value },
+    ...(th ? [{ p: ["detector_thresholds", f.failure], v: { threshold: th.cut, errors: th.errors, marks: th.marked, at: Date.now() } }] : [])];
+  try {
+    const r = await fetch("/api/ops", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client, ops }) });
+    saveError = r.ok ? null : `The mark was not saved (${r.status}).`;
+  } catch { saveError = "The rating server cannot be reached: marks are not saved."; }
+  current = step(f, i, 1);
+  render();
+  document.getElementById(`take-${current}`)?.scrollIntoView({ block: "nearest" });
+}
+function moveFailure(by) {
+  const k = data.failures.findIndex((x) => x.failure === failure);
+  location.hash = data.failures[(k + by + data.failures.length) % data.failures.length].failure;
+}
+window.onhashchange = () => { failure = decodeURIComponent(location.hash.slice(1)); current = 0; playing = null; audio.pause(); render(); scrollTo(0, 0); };
+document.onvisibilitychange = async () => {
+  if (!document.hidden && data && !document.activeElement?.matches("textarea")) { await loadMarks(); render(); }
+};
+document.onkeydown = (e) => {
+  if (e.target.closest("input, textarea") || e.metaKey || e.ctrlKey || e.altKey) return;
+  const f = data?.failures.find((x) => x.failure === failure);
+  if (!f) return;
+  if (e.key === " ") { e.preventDefault(); play(current); }
+  else if (e.key === "y" || e.key === "n") mark(current, e.key === "y");
+  else if (e.key === "j" || e.key === "k") {
+    setCurrent(step(f, current, e.key === "j" ? 1 : -1));
+    document.getElementById(`take-${current}`)?.scrollIntoView({ block: "nearest" });
+  }
+  else if (e.key === "]" || e.key === "[") moveFailure(e.key === "]" ? 1 : -1);
+};
+load().catch((e) => { $("#main").innerHTML = `<p class="error">${esc(e)}</p>`; });
+</script>
+</body>
+</html>

@@ -3,7 +3,9 @@ only. English only (no Polish), LFM Open License v1.0. It does not clone voices:
 `voice.parameters["voice"]` names one of its four fixed voices (`US female`, `US male`,
 `UK female`, `UK male`).
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA with the voices `US female`, `US male` and `UK female`: 16 takes, none
+failed, 5.3 s per take beside other jobs, 6.8 GB of GPU memory; word error rate 11.6% (0 on
+sentences without digits).
 """
 
 from functools import cache

@@ -69,7 +69,7 @@ class LinnetTests(unittest.TestCase):
             batch_linnet(spec, requests(1))
         self.assertEqual(fetch.call_args.args, (spec,))
         self.assertEqual(load.call_args.args, ("exact", "pinned", "/step-1.safetensors"))
-        self.assertEqual((model.calls[0]["voice"], model.calls[0]["max_frames"]), ("voice linnet-en-f1", 300))
+        self.assertEqual((model.calls[0]["voice"], model.calls[0]["max_frames"]), ("voice linnet-en-f1", 600))
 
     def test_one_take_is_a_batch_of_one(self):
         with (

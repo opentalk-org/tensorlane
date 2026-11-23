@@ -10,7 +10,6 @@ GATES = {
     "punctuation_ignored": "Nie zachowuje znaków przestankowych",
     "intonation_ignored": "Nie zachowuje podstawowej intonacji",
     "hallucinated_vocalizations": "Halucynuje wokalizy",
-    "acoustic_artifact": "Ma ewidentny artefakt akustyczny",
     "inconsistent_generations": "Nie jest spójny między generacjami",
 }
 

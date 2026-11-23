@@ -1,10 +1,10 @@
 [project]
 name = "magpie-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.11,<3.12"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "nemo-toolkit[tts]==3.0.0", "kaldialign",
-  "soundfile", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  "numpy==2.5.4", "soundfile==0.14.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false

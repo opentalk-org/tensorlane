@@ -21,7 +21,6 @@ LABELS = {
     "punctuation_ignored": "Comma / period ignored",
     "intonation_ignored": "Basic intonation ignored",
     "hallucinated_vocalizations": "Hallucinated vocalization",
-    "acoustic_artifact": "Audible acoustic artifact",
     "inconsistent_generations": "Inconsistent generations (voice, speed, intonation)",
     "bad_speed": "Bad speed (too fast or too slow compared to prompt/text)",
     "mispronunciation": "Mispronunciation",
@@ -35,7 +34,6 @@ HARD_GATES = {
     "punctuation_ignored",
     "intonation_ignored",
     "hallucinated_vocalizations",
-    "acoustic_artifact",
     "inconsistent_generations",
 }
 
@@ -137,9 +135,6 @@ class Baseline:
     pitch_range: float | None
     wer_limit: float | None
     spectral_ratio: float | None
-    nisqa_noisiness: float | None = None
-    nisqa_discontinuity: float | None = None
-    nisqa_coloration: float | None = None
     boundary_s: float = 0.0
     unmarked_gap_s: float = 0.0
     comma_pause_s: float = 0.075
@@ -172,6 +167,152 @@ MOS_FLOOR, MOS_CEILING, MOS_MARGIN = 2.0, 2.7, 0.4
 # Two takes of one text and voice differ too much below this cosine or above this aligned
 # intonation RMS (semitones): each is the worst tenth of the benchmarked takes.
 REPEAT_SPEAKER_FLOOR, REPEAT_INTONATION_LIMIT = 0.67, 4.2
+# A contour is the median pitch of each half of each word. One of fewer than 12 values, six
+# words, has no melody to judge. A take's contour is flat when it spreads over less than half
+# of its reference's, and foreign to its text when its correlation with the contour the other
+# models give that text in that voice is under 0.1: the median correlation of the takes of
+# the 51 models benchmarked with the contour of another text. That contour needs 8 models.
+CONTOUR_POSITIONS, SPREAD_SHARE, AGREEMENT_FLOOR, CONSENSUS_MODELS = 12, 0.5, 0.1, 8
+# The models whose takes make every statistic over models: the consensus contour, the failure detectors'
+# scales per voice group and their calibration. A fixed pool keeps the scores of every take unchanged when
+# a model is added, so only the new model's takes compute: it is measured against the pool.
+POOL_MODELS = (
+    "audio8-01b",
+    "audio8-fast",
+    "audio8-mlx",
+    "audio8-realistic",
+    "auk",
+    "auk-flash",
+    "auroratts",
+    "beetle-224k",
+    "beetle-256k",
+    "beetle-256k-dpo",
+    "breeze-tts2",
+    "chatterbox",
+    "chatterbox-turbo",
+    "coqui",
+    "coqui-speakers",
+    "cosyvoice",
+    "dia",
+    "dots-tts",
+    "dramabox",
+    "echo",
+    "elevenlabs-v3",
+    "elevenlabs-v4-turbo",
+    "f5tts",
+    "firered3",
+    "fish-15",
+    "fish-s2",
+    "higgs-v3",
+    "hojo-40m-batch",
+    "hojo-80m",
+    "indextts2",
+    "indextts25",
+    "inflect-micro",
+    "inflect-nano",
+    "kittentts",
+    "kittentts08",
+    "kittentts2",
+    "kokoro",
+    "lfm2-audio",
+    "lfm3-audio",
+    "linnet",
+    "longcat-1b",
+    "longcat-3p5b",
+    "luxtts",
+    "magpie",
+    "maya1",
+    "melotts",
+    "metavoice",
+    "ming-base",
+    "ming-current",
+    "miotts-01b",
+    "miotts-06b",
+    "miratts",
+    "moss-tts-nano",
+    "moss-tts-nano-voices",
+    "omnivoice",
+    "openvoice",
+    "outetts",
+    "parler",
+    "phonon-31m",
+    "piper",
+    "pocket-base",
+    "pocket55k-final",
+    "qwentts-06b",
+    "qwentts-17b",
+    "ribt",
+    "sanotts-amy",
+    "sanotts-heart-nano",
+    "scyllasband",
+    "soprano",
+    "sopro",
+    "step-editx",
+    "styletts2",
+    "styletts2-pl",
+    "supertonic",
+    "supratts",
+    "vaniq",
+    "vibevoice-15b",
+    "vibevoice-realtime",
+    "voxcpm",
+    "voxtral",
+    "wavtts",
+    "woof",
+    "zipvoice",
+    "zonos",
+    "zonos3-mini",
+)
+POOL_SQL = f"model IN ({','.join(repr(m) for m in POOL_MODELS)})"
+
+
+def contour_spread(profile) -> float | None:
+    values = [v for v in profile or [] if v is not None]
+    return float(np.std(values)) if len(values) >= CONTOUR_POSITIONS else None
+
+
+def contour_agreement(profile, contour) -> float | None:
+    pairs = [(a, b) for a, b in zip(profile or [], contour or [], strict=False) if None not in (a, b)]
+    if len(pairs) < CONTOUR_POSITIONS:
+        return None
+    take, others = np.array(pairs).T
+    if take.std() < 1e-6 or others.std() < 1e-6:
+        return 0.0
+    return float(np.corrcoef(take, others)[0, 1])
+
+
+@dataclass
+class Consensus:
+    contour: list[float | None] | None
+    models: int
+
+
+def consensus_contour(models: list[str], profiles: list[list[float | None] | None]) -> Consensus:
+    """The contour the models give one text in one voice: per position the median, over the
+    models that have it, of each model's median over its takes."""
+    takes: dict[str, list] = {}
+    for model, profile in zip(models, profiles, strict=True):
+        if profile:
+            takes.setdefault(model, []).append(profile)
+    if len(takes) < CONSENSUS_MODELS:
+        return Consensus(None, len(takes))
+    contour = []
+    for position in range(max(len(profile) for group in takes.values() for profile in group)):
+        medians = [
+            statistics.median(values)
+            for group in takes.values()
+            for values in [[p[position] for p in group if position < len(p) and p[position] is not None]]
+            if values
+        ]
+        contour.append(statistics.median(medians) if len(medians) >= CONSENSUS_MODELS else None)
+    return Consensus(contour, len(takes))
+
+
+# A take is broken, whatever else is right in it, when it speaks in another voice, says other
+# words or is unintelligible: below this cosine to its reference, above this WER, below this
+# UTMOSv2. A take that failed to generate or did not stop is broken too. The three limits are
+# set by hand; of 13,121 generated takes of 57 models they break 513, 433 and 255.
+BROKEN_SIMILARITY, BROKEN_WER, BROKEN_MOS = 0.25, 0.3, 1.5
 
 
 def speaking_rate_bounds():
@@ -199,6 +340,8 @@ def calibrate(voice: str, refs: list[dict], pooled: bool = False) -> Calibration
         return max(minimum, max(v) + margin) if v else None
 
     pitch = center("pitch_range", feature=True)
+    spreads = [v for r in measured for v in [contour_spread(r["features"].get("intonation_profile"))] if v]
+    spread = statistics.median(spreads) if spreads else None
     mos = center("utmosv2")
     vectors = [r["embedding"] for r in refs if r.get("embedding")]
     pair = min((float(np.dot(a, b)) for a, b in itertools.combinations(vectors, 2)), default=None)
@@ -209,16 +352,14 @@ def calibrate(voice: str, refs: list[dict], pooled: bool = False) -> Calibration
         "hallucinated_vocalizations": [None, upper("insertion_rate", 0.08, 0.05, True)],
         "mispronunciation": [None, 0.0],
         "bad_speed": list(speaking_rate_bounds()),
-        "intonation_ignored": [0.25 * pitch if pitch else None, None],
+        "intonation_ignored": [SPREAD_SHARE * spread if spread else None, None],
         "bad_quality": [max(MOS_FLOOR, min(mos - MOS_MARGIN, MOS_CEILING)) if mos else None, None],
-        "acoustic_artifact": [None, upper("clipping_ratio", 0.002, 0.001)],
         "question_exclamation_ignored": [max(0.5, 0.25 * pitch) if pitch else None, None],
         "inconsistent_generations": [REPEAT_SPEAKER_FLOOR if pair is not None else None, None],
         "not_stopping": [None, 2.0],
         "repeat_rate": [None, 1.25],
         "repeat_local_rate": [None, 1.5],
         "repeat_intonation": [None, REPEAT_INTONATION_LIMIT],
-        "click_prominence": [None, upper("click_prominence", 12.0, 4.0)],
     }
     for kind, floor in [("dot", 0.150), ("comma", 0.075)]:
         limits[kind + "_pause"] = [floor, None]
@@ -230,9 +371,6 @@ def calibrate(voice: str, refs: list[dict], pooled: bool = False) -> Calibration
         pitch_range=pitch,
         wer_limit=0.08,
         spectral_ratio=center("spectral_ratio", feature=True),
-        nisqa_noisiness=center("nisqa_noisiness"),
-        nisqa_discontinuity=center("nisqa_discontinuity"),
-        nisqa_coloration=center("nisqa_coloration"),
         boundary_s=center("boundary_s", 0.0),
         unmarked_gap_s=center("unmarked_gap_s", 0.0),
         comma_pause_s=max(0.075, center("comma_duration_mean_s", 0.075)),
@@ -270,11 +408,20 @@ def calibrate(voice: str, refs: list[dict], pooled: bool = False) -> Calibration
 
 
 def decide(
-    text, generated, metrics, features, calibration, repeat_similarity=None, mode="clone", baseline="voice"
+    text,
+    generated,
+    metrics,
+    features,
+    calibration,
+    repeat_similarity=None,
+    mode="clone",
+    baseline="voice",
+    consensus=None,
 ) -> list[Criterion]:
     """`mode`: the take clones a reference voice ("clone") or speaks in a voice of the
     model ("built-in"), which has no reference to be compared with. `baseline`: the
-    calibration is the voice's own ("voice") or its language's ("language")."""
+    calibration is the voice's own ("voice") or its language's ("language"). `consensus`:
+    the contour the models give the take's text in its voice."""
     f, c = _dict(features), _dict(calibration)
     limits = {item["name"]: [item["lower"], item["upper"]] for item in c["limits"]}
     proxy = "Reference-derived screening threshold; listening review remains authoritative"
@@ -342,7 +489,7 @@ def decide(
         if transcript_values and (len(transcript_values) == 2 or max(transcript_values) > 1)
         else None
     )
-    from .pronunciation import pronunciation_findings
+    from .pronunciation import NOT_EVALUATED, pronunciation_findings
 
     pronunciation = metrics.get("pronunciation")
     pronunciation_calibration = metrics.get("pronunciation_calibration")
@@ -351,7 +498,10 @@ def decide(
     transcript_failed = transcript_ratio is not None and transcript_ratio > 1 and not looping
     independent = [w for w in findings if not (transcript_failed and w["transcript_error"])]
     duplicate_only = bool(findings) and not independent and transcript_failed
-    pronunciation_value = len(independent) if independent or (scored and not unresolved) else None
+    words = [_dict(w) for w in (pronunciation or {}).get("words") or []]
+    evaluated = not words or any(w["reason"] != NOT_EVALUATED for w in words)
+    # The verdict covers the scored words; it needs more of them than words left unresolved.
+    pronunciation_value = len(independent) if independent or scored > unresolved else None
 
     event_limits = {e["label"]: e["upper"] for e in c.get("event_limits") or []}
     audio_events = [_dict(e) for e in metrics.get("audio_events") or []]
@@ -366,28 +516,6 @@ def decide(
         if strongest
         else "Audio-event measurement unavailable"
     )
-
-    artifact_parts = []
-    if metrics.get("clipping_ratio") is not None:
-        artifact_parts.append(metrics["clipping_ratio"] / limits["acoustic_artifact"][1])
-    if metrics.get("click_prominence") is not None and limits["click_prominence"][1]:
-        artifact_parts.append(metrics["click_prominence"] / limits["click_prominence"][1])
-    neural = []
-    for name, margin in [("nisqa_noisiness", 0.5), ("nisqa_discontinuity", 0.5), ("nisqa_coloration", 0.75)]:
-        if metrics.get(name) is not None and c["baseline"].get(name) is not None:
-            neural.append(max(0.0, (c["baseline"][name] - metrics[name]) / margin))
-    artifact_parts.extend(neural)
-    artifact = max(artifact_parts) if artifact_parts else None
-    artifact_check = criterion(
-        "acoustic_artifact",
-        artifact,
-        "Maximum normalized clipping/click/NISQA degradation",
-        "NISQA noisiness/discontinuity margin 0.5; coloration 0.75; reference-derived impulse threshold",
-        bounds=[None, 1.0],
-    )
-    if not neural and artifact_check.failed is False:
-        artifact_check.failed = None
-        artifact_check.basis += "; neural artifact assessment unavailable"
 
     consistency = (
         _dict(repeat_similarity)
@@ -420,6 +548,22 @@ def decide(
         repeat_check.failed = None
         repeat_check.basis += "; insufficient aligned evidence"
 
+    profile = f.get("intonation_profile")
+    spread, spread_floor = contour_spread(profile), limits.get("intonation_ignored", [None])[0]
+    agreement = contour_agreement(profile, _dict(consensus)["contour"] if consensus else None)
+    margins = ([spread / spread_floor] if spread is not None and spread_floor else []) + (
+        [agreement / AGREEMENT_FLOOR] if agreement is not None else []
+    )
+    intonation = criterion(
+        "intonation_ignored",
+        min(margins) if margins else None,
+        "Word contour: spread / required spread, agreement with the models' contour / required",
+        f"Spread {spread} semitones, required {spread_floor}; correlation {agreement} with the contour "
+        f"the models give this text in this voice, required {AGREEMENT_FLOOR}",
+        applicable=2 * len(positions) >= CONTOUR_POSITIONS,
+        bounds=[1.0, None],
+    )
+
     result = [
         criterion(
             "wrong_speaker",
@@ -442,7 +586,7 @@ def decide(
             applicable=not looping,
             bounds=[None, 1.0],
         ),
-        criterion("intonation_ignored", f.get("pitch_range"), "Pitch variation (semitones)"),
+        intonation,
         criterion(
             "hallucinated_vocalizations",
             vocal,
@@ -450,7 +594,6 @@ def decide(
             vocal_basis,
             bounds=[None, 1.0],
         ),
-        artifact_check,
         repeat_check,
         criterion(
             "bad_speed", metrics.get("phonemes_per_second"), "Phonemes / Parakeet-aligned non-silent second"
@@ -460,7 +603,7 @@ def decide(
             pronunciation_value,
             "Independent acoustically flagged words",
             f"{len(findings)} acoustic candidates; {len(overlapping)} share transcript errors; {scored} words scored; {unresolved} unresolved. Overlapping findings counted under WER/CER when that check fails.",
-            applicable=not looping and not duplicate_only,
+            applicable=not looping and not duplicate_only and evaluated,
             bounds=[None, 0.0],
         ),
         criterion(
@@ -774,6 +917,7 @@ class DecisionNode:
         pronunciation_calibration: PronunciationCalibration,
         mode: str,
         language_calibration: Calibration,
+        consensus: Consensus,
     ) -> list[Criterion]:
         baseline = "voice" if calibration is not None else "language"
         calibration = calibration if calibration is not None else language_calibration
@@ -792,6 +936,7 @@ class DecisionNode:
                 artifacts,
                 pronunciation,
                 pronunciation_calibration,
+                consensus,
             ]
         ):
             return [
@@ -813,7 +958,15 @@ class DecisionNode:
         metrics["pronunciation"] = _dict(pronunciation)
         metrics["pronunciation_calibration"] = _dict(pronunciation_calibration)
         return decide(
-            text, _dict(generated), metrics, features, _dict(calibration), repeat_similarity, mode, baseline
+            text,
+            _dict(generated),
+            metrics,
+            features,
+            _dict(calibration),
+            repeat_similarity,
+            mode,
+            baseline,
+            consensus,
         )
 
 
@@ -845,6 +998,7 @@ class BatchDecisions(DecisionNode):
         pronunciation_calibration: list[PronunciationCalibration],
         mode: list[str],
         language_calibration: list[Calibration],
+        consensus: list[Consensus],
     ) -> list[list[Criterion]]:
         return [
             super(BatchDecisions, self).__call__(*row)
@@ -864,6 +1018,7 @@ class BatchDecisions(DecisionNode):
                 pronunciation_calibration,
                 mode,
                 language_calibration,
+                consensus,
                 strict=True,
             )
         ]
@@ -876,3 +1031,20 @@ def batch_repeat_similarity(
     durations: list[list[list[float | None] | None]],
 ) -> list[RepeatScore]:
     return [repeat_similarity(*values) for values in zip(embeddings, rates, profiles, durations, strict=True)]
+
+
+def batch_consensus_contour(
+    models: list[list[str]], profiles: list[list[list[float | None] | None]]
+) -> list[Consensus]:
+    return [consensus_contour(*values) for values in zip(models, profiles, strict=True)]
+
+
+def own_reference_similarity(
+    embedding: list[list[float] | None], reference: list[list[float] | None]
+) -> list[float | None]:
+    """The cosine of each take's speaker embedding to that of the take its voice has as
+    reference; none where either take has no embedding."""
+    return [
+        float(np.clip(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)), -1.0, 1.0)) if a and b else None
+        for a, b in zip(embedding, reference, strict=True)
+    ]

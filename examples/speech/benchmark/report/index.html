@@ -8,8 +8,8 @@
 </head>
 <body>
   <header class="app-header">
-    <label class="header-control" id="model-control">Model<select id="model-switch" aria-label="Model" hidden></select><span id="run-name"></span></label>
-    <label class="header-control" id="voice-control" hidden>Voice<select id="voice" aria-label="Voice"></select></label>
+    <div class="header-control" id="model-control"><select id="model-switch" aria-label="Model" hidden></select><span id="run-name"></span></div>
+    <div class="header-control" id="voice-control" hidden><select id="voice" aria-label="Voice"></select></div>
     <nav aria-label="Benchmark">
       <button data-screen="ranking">Voices</button>
       <button data-screen="review">Review</button>
@@ -33,7 +33,7 @@
       <div id="sample-timeline" class="sample-timeline" role="group" aria-label="Entries"></div>
       <div class="review-layout" id="review-layout">
         <div class="listening-column" id="sample-panel">
-          <div id="player-workspace" class="panel player-workspace" aria-label="Audio player"></div>
+          <div id="player-workspace" class="panel player-workspace" aria-label="Audio player"><div class="expected-text"><span class="transcript-label">Expected text</span><p id="text"></p></div></div>
           <article class="panel take-panel recording-card" data-player-source="audio" role="button" tabindex="0" aria-label="Take 1">
             <div class="panel-heading"><h2>Take 1</h2></div>
             <div class="panel-body">
@@ -55,7 +55,7 @@
             <div class="panel-heading"><h2>Reference</h2><div id="text-pager" class="pager" hidden><button id="text-prev" aria-label="Previous text page">←</button><span id="text-page"></span><button id="text-next" aria-label="Next text page">→</button></div></div>
             <div class="panel-body">
               <aside id="original-panel" class="review-reference"><div id="references" class="reference-grid"></div></aside>
-              <div class="transcript-block"><span class="transcript-label">Expected text</span><p id="text"></p></div>
+              <div id="reference-asr-transcript-block" class="transcript-block"><span class="transcript-label asr-label">ASR</span><p id="reference-asr-transcript" class="asr-transcript" aria-label="Reference ASR transcript"></p></div>
             </div>
           </article>
         </div>

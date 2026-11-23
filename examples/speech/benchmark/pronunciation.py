@@ -8,6 +8,10 @@ import numpy as np
 from .alignment import tokens
 from .types import GeneratedAudio, PhonemePosteriors, Phonemes, ScoreRow
 
+# A word of fewer than three phonemes is not evaluated: its sounds fit too many places in
+# its window. It is no evidence for or against a take.
+NOT_EVALUATED = "Shorter than three phonemes; not evaluated"
+
 
 @dataclass
 class PronunciationWord:
@@ -116,6 +120,8 @@ def pronunciation_findings(score, calibration):
     findings, scored, unresolved = [], 0, 0
     for word in score["words"]:
         word = dict(word) if isinstance(word, dict) else asdict(word)
+        if word["reason"] == NOT_EVALUATED:
+            continue
         if word["score"] is None or calibration["lower"] is None:
             unresolved += 1
             continue
@@ -183,7 +189,8 @@ def score_pronunciation(
         for word in _row(phones)["words"]:
             ids = []
             for accent in word["variants"]:
-                phones_ = accent.split()
+                # eSpeak marks a palatalized sound the recognizer writes plain: Polish ɲʲ is its ɲ.
+                phones_ = [p if p in index else p.removesuffix("ʲ") for p in accent.split()]
                 if (
                     phones_
                     and all(p in index for p in phones_)
@@ -213,6 +220,8 @@ def score_pronunciation(
                     result.reason = "Shared normalized-number timestamp"
                 elif not variants[word]:
                     result.reason = "Expected phoneme outside model vocabulary"
+                elif all(len(variant) < 3 for variant in variants[word]):
+                    result.reason = NOT_EVALUATED
                 elif end <= start:
                     result.reason = "Missing acoustic segment"
                 else:

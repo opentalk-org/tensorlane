@@ -42,8 +42,8 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
         refs = voice.get("references") or [
             dict(id="reference", audio=voice.get("reference_audio"), text=voice.get("reference_text"))
         ]
-        if voice.get("adapter"):
-            refs = []  # a built-in voice
+        if voice.get("adapter") and not voice.get("reference_audio"):
+            refs = []  # a built-in voice without a recording
         rendered = []
         for ref in refs:
             path = ref.get("audio")
@@ -59,11 +59,16 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
                 "audio": url,
                 "sha256": digest,
                 "metrics": reference_metrics.get(digest, {}).get("metrics", {}),
+                **{
+                    key: reference_metrics.get(digest, {}).get(key)
+                    for key in ("asr_transcript", "asr_words", "asr_marks")
+                },
             }
             rendered.append(record)
             source_references[voice["id"], ref["id"]] = (url, reference_metrics.get(digest))
         speakers.append({**voice, "references": rendered})
     samples = []
+    takes = {sample["id"]: sample for sample in result["samples"]}
     for sample in result["samples"]:
         pronunciation = sample.get("measurements", {}).get("pronunciation", {}).get("details")
         pronunciation_calibration = (
@@ -73,6 +78,9 @@ def render_benchmark(result: BenchmarkResult, output_dir: str | Path | None = No
         reference = source_references.get(
             (sample.get("speaker"), sample.get("reference_id", "reference")), (None, None)
         )
+        if "own_reference" in sample:
+            # A built-in voice without a recording: its reference is its own take.
+            reference = (audio_url(takes.get(sample["own_reference"], {}).get("audio")), None)
         samples.append(
             {
                 **{k: v for k, v in sample.items() if k != "measurements"},

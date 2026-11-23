@@ -1,10 +1,10 @@
 [project]
 name = "scyllasband-generation-worker"
 version = "0.1.0"
-requires-python = ">=3.11,<3.13"
+requires-python = ">=3.12,<3.13"
 dependencies = [
   "scyllasband @ git+https://github.com/lowkeytea/scyllasband@1b8482fee277c1e864d46f3a9983a59b3bf29203",
-  "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
+  "numpy==2.5.4", "soundfile==0.14.0", "huggingface-hub", "pyarrow", "pandas", "cloudpickle",
 ]
 [tool.uv]
 package = false

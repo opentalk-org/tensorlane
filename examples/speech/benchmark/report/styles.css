@@ -94,28 +94,106 @@ button.primary:hover {
   background: white;
 }
 .header-control {
+  position: relative;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  font-size: 10px;
-  color: var(--muted);
+  align-items: center;
   min-width: 0;
 }
-.header-control select {
-  font-size: 12px;
-  color: #18181b;
-  min-height: 28px;
-  padding: 3px 24px 3px 7px;
-  max-width: 220px;
+.picker-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
 }
-#voice-control {
-  flex: 1;
+.picker {
+  position: relative;
+  display: flex;
+  min-width: 0;
+}
+.picker-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
   max-width: 300px;
+  min-height: 36px;
+  padding: 4px 10px 4px 12px;
+  border-radius: 8px;
 }
-#voice {
-  width: 100%;
-  max-width: none;
+.picker-button[aria-expanded="true"] {
+  border-color: var(--primary);
 }
+.picker-kind {
+  font-size: 11px;
+  color: var(--muted);
+}
+.picker-value {
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.picker-button svg {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  color: var(--muted);
+}
+.picker-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  width: 320px;
+  max-width: calc(100vw - 32px);
+  max-height: min(60vh, 440px);
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: white;
+  box-shadow: 0 12px 32px rgb(0 0 0 / 0.14);
+}
+.picker-menu input {
+  flex: none;
+  margin-bottom: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 13px;
+}
+.picker-list {
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.picker-option {
+  padding: 6px 9px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: #18181b;
+  cursor: pointer;
+}
+.picker-option.active,
+.picker-option:hover {
+  background: #f4f4f5;
+}
+.picker-option[aria-selected="true"] {
+  color: var(--primary);
+  font-weight: 600;
+  background: #eff6ff;
+}
+.picker-option[aria-disabled="true"] {
+  opacity: 0.4;
+  cursor: default;
+}
+
 #run-name {
   font-size: 12px;
   color: #18181b;
@@ -225,6 +303,11 @@ h3 {
   justify-content: space-between;
   min-width: 0;
 }
+.voice-badges {
+  display: flex;
+  flex-shrink: 0;
+  gap: 4px;
+}
 .voice-name {
   min-width: 0;
   line-height: 1.2;
@@ -244,8 +327,19 @@ h3 {
 }
 .voice-pass-count {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   gap: 8px;
+}
+.benchmark-verdict {
+  min-width: 40px;
+  text-align: center;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.audio-metrics-benchmark {
+  flex-basis: 100%;
+  font-size: 12px;
 }
 .voice-pass-count b {
   font-size: 24px;
@@ -282,6 +376,11 @@ h3 {
   border-radius: 4px;
   color: #52525b;
   font-size: 10px;
+}
+.badge.built-in {
+  border-color: #ddd6fe;
+  background: #f5f3ff;
+  color: #6d28d9;
 }
 .badge.danger,
 .problem-text,
@@ -462,8 +561,17 @@ h3 {
 }
 .expected-panel .panel-body {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
-  gap: 6px;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  gap: 5px;
+}
+.expected-text {
+  flex: none;
+  padding: 5px 6px 12px;
+}
+.expected-text .transcript-label {
+  display: block;
+  margin-bottom: 4px;
 }
 #other-asr-transcript-block {
   min-height: 0;
@@ -505,13 +613,11 @@ h3 {
   overflow-wrap: anywhere;
 }
 
-.expected-panel #text {
+#text {
   line-height: 17px;
   font-size: 12px;
+  color: #18181b;
   margin: 0;
-  min-height: 0;
-  height: 100%;
-  overflow: clip;
   overflow-wrap: anywhere;
 }
 .review-reference {
@@ -847,12 +953,8 @@ tr:last-child th {
     padding: 5px 10px;
     min-height: 54px;
   }
-  .header-control select {
-    max-width: 180px;
-    font-size: 11px;
-  }
-  #voice-control {
-    max-width: 240px;
+  .picker-button {
+    max-width: 220px;
   }
   nav button {
     font-size: 12px;
@@ -927,7 +1029,7 @@ tr:last-child th {
     line-height: 14px;
     font-size: 10px;
   }
-  .expected-panel #text {
+  #text {
     line-height: 15px;
     font-size: 11px;
   }
@@ -1058,10 +1160,6 @@ tr:last-child th {
     width: 100%;
     max-width: none;
   }
-  #model-control select {
-    width: 100%;
-    max-width: none;
-  }
   #export {
     grid-column: 3;
     grid-row: 1;
@@ -1081,10 +1179,16 @@ tr:last-child th {
   .header-control {
     font-size: 9px;
   }
-  .header-control select {
-    min-height: 26px;
-    font-size: 10px;
-    padding-left: 5px;
+  .picker-button {
+    min-height: 28px;
+    padding: 2px 6px;
+    gap: 5px;
+  }
+  .picker-kind {
+    display: none;
+  }
+  .picker-value {
+    font-size: 11px;
   }
   main {
     padding: 6px 8px;
@@ -1241,7 +1345,7 @@ tr:last-child th {
 }
 #review .listening-column {
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: minmax(0, 1.55fr) minmax(0, 1fr);
+  grid-template-rows: minmax(min-content, 1.55fr) minmax(0, 1fr);
   gap: 8px;
 }
 #player-workspace {
@@ -1249,8 +1353,11 @@ tr:last-child th {
   padding: 7px 10px;
   min-height: 0;
   display: flex;
+  flex-direction: column;
 }
+/* A long expected text takes its height from the recordings below, not from the plots. */
 #player-workspace .benchmark-player {
+  flex: 1 0 150px;
   display: grid;
   grid-template-rows: minmax(0, 1fr) 40px;
   min-height: 0;
@@ -1327,9 +1434,9 @@ tr:last-child th {
   border: 0;
   padding: 0;
 }
-#review .expected-panel #text {
-  font-size: 12px;
-  line-height: 16px;
+#review #text {
+  font-size: 14px;
+  line-height: 20px;
 }
 #review .check-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1353,7 +1460,7 @@ tr:last-child th {
   }
   #review .listening-column {
     gap: 4px;
-    grid-template-rows: minmax(0, 1fr) minmax(0, 1.1fr);
+    grid-template-rows: minmax(min-content, 1fr) minmax(0, 1.1fr);
   }
   #review .audio-metrics,
   #review .reference-metrics {
@@ -1370,9 +1477,9 @@ tr:last-child th {
   #review .check-question {
     font-size: 11px;
   }
-  #review .expected-panel #text {
-    font-size: 10px;
-    line-height: 14px;
+  #review #text {
+    font-size: 12px;
+    line-height: 16px;
   }
 }
 
@@ -1552,4 +1659,20 @@ tr:last-child th {
 .entry-answer-control.not-applicable {
   color: var(--muted);
   font-size: 12px;
+}
+
+@media (max-height: 800px) {
+  #review #text {
+    font-size: 13px;
+    line-height: 18px;
+  }
+  #player-workspace .benchmark-player {
+    flex-basis: 125px;
+  }
+  .expected-text {
+    padding: 2px 4px 7px;
+  }
+  .expected-text .transcript-label {
+    margin-bottom: 2px;
+  }
 }

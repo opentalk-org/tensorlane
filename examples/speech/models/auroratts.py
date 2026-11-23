@@ -2,7 +2,9 @@
 noise DSP synthesizer at 22.05 kHz. English only (no Polish), Apache 2.0. It has one fixed
 voice (LJSpeech) and does not clone: a request's reference is not used.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090): under 0.1 s per take after a first call of 8 s to 19 s, 2.4 GB of
+GPU memory, 1.2% word error rate on its 34 built-in takes. Its frontend downloads NLTK data to
+`~/nltk_data` at first use.
 """
 
 from functools import cache

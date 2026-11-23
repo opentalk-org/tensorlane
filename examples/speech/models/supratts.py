@@ -2,7 +2,8 @@
 HiFi-GAN vocoder (43.5M together), built on Coqui TTS, 22.05 kHz, English only (no Polish),
 MIT. It has one fixed LJSpeech voice and does not clone: a request's voice is ignored.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090): 0.2 s per take after a 15 s first call, 2.2 GB of GPU memory,
+1.0% word error rate on its 34 built-in takes. The phonemizer runs the `espeak-ng` program.
 """
 
 from functools import cache

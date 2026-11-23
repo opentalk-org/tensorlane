@@ -150,6 +150,31 @@ class FixtureEmbed:
         ]
 
 
+class FixtureLengthEmbed:
+    """An embedding that turns with the take's length: half a radian per 1600 samples over 3200."""
+
+    def __init__(self, config):
+        pass
+
+    def __call__(self, generated, reference_audio):
+        return [
+            SpeakerEmbeddings(
+                "ok",
+                [np.cos((audio.num_samples - 3200) / 3200), np.sin((audio.num_samples - 3200) / 3200)],
+                [],
+                [0.9, 0.19**0.5] if reference else None,
+                "fixture",
+            )
+            for audio, reference in zip(generated, reference_audio, strict=True)
+        ]
+
+
+def fixture_seed_length_synth(model, request):
+    """A take 1600 samples longer per repeat."""
+    fixture_synth(model, request)
+    return Audio(0.1 * np.sin(np.arange(3200 + 1600 * (request.seed - 42)) / 12), 16000)
+
+
 class FixtureMos:
     def __init__(self, config):
         pass
@@ -380,6 +405,7 @@ class GuidedTests(unittest.TestCase):
                 for table, count in [
                     ("voice_calibration", 2),
                     ("repeats", 2),
+                    ("contours", 2),
                     ("decisions", 4),
                     ("voice_results", 2),
                 ]:
@@ -462,11 +488,13 @@ class GuidedTests(unittest.TestCase):
                     "adapters",
                     "cases",
                     "clips",
+                    "contours",
                     "decisions",
                     "language_calibration",
                     "model_comparison",
                     "models",
                     "mv_checkpoints",
+                    "own_references",
                     "pronunciation_calibration",
                     "repeats",
                     "voice_calibration",
@@ -561,6 +589,7 @@ class GuidedTests(unittest.TestCase):
 
     def test_built_in_voices_are_takes_beside_cloned_ones(self):
         import fieldgraph as fg
+        from examples.speech.benchmark.criteria import BROKEN_MOS, BROKEN_SIMILARITY, BROKEN_WER
         from examples.speech.benchmark.run import SCORED
         from examples.speech.models.adapters import Adapter as VoicedAdapter
 
@@ -584,8 +613,9 @@ class GuidedTests(unittest.TestCase):
                     clones=False,
                     voices={"en": ("anna", "ben")},
                 ),
+                # It speaks Polish too, but clones only the English reference voice.
                 "either": VoicedAdapter(
-                    fixture_synth, models["cloner"], languages=("en",), voices={"en": ("cara",)}
+                    fixture_synth, models["cloner"], clones=frozenset({"en"}), voices={"en": ("cara",)}
                 ),
             }
             with fixture_models():
@@ -628,7 +658,9 @@ class GuidedTests(unittest.TestCase):
                     ("not_applicable", None),
                 )
                 self.assertIn("built-in voice", checks["wrong_speaker"]["basis"])
-                self.assertIsNone(take["metrics"]["voice_similarity"])
+                # The voice's reference is its first take: the second one is compared with it.
+                self.assertEqual(take["own_reference"], take["id"][:-1] + "0")
+                self.assertEqual(take["metrics"]["voice_similarity"], [None, 1.0][take["repeat"]])
                 self.assertEqual(checks["inconsistent_generations"]["applicability"], "applicable")
                 self.assertIsNotNone(checks["inconsistent_generations"]["failed"])
                 self.assertIn("language baseline", checks["bad_quality"]["basis"])
@@ -646,13 +678,33 @@ class GuidedTests(unittest.TestCase):
                     ("either", "en", "built-in"),
                 },
             )
-            for row in compared.values():
-                shares = [
-                    1 - row[f"{name}_failed"] / row[f"{name}_judged"]
+
+            def take_score(take):
+                measured, checks = take["metrics"], take["criteria"]
+                if (
+                    take["status"] != "ok"
+                    or checks["not_stopping"]["failed"]
+                    or (measured.get("voice_similarity") or 1.0) < BROKEN_SIMILARITY
+                    or (measured.get("wer") or 0.0) > BROKEN_WER
+                    or (measured.get("utmosv2") or 5.0) < BROKEN_MOS
+                ):
+                    return 0.0
+                judged = [
+                    checks[name]["failed"]
                     for name in SCORED
-                    if row[f"{name}_judged"]
+                    if checks[name]["applicability"] != "not_applicable"
+                    and checks[name]["failed"] is not None
                 ]
-                self.assertAlmostEqual(row["score"], sum(shares) / len(shares))
+                return 1 - sum(judged) / len(judged)
+
+            for (model, language, mode), row in compared.items():
+                scores = [
+                    take_score(s)
+                    for s in result["samples"]
+                    if (s["model"], s["language"], s["mode"]) == (model, language, mode)
+                ]
+                self.assertAlmostEqual(row["score"], sum(scores) / len(scores))
+                self.assertEqual(row["broken"], scores.count(0.0))
                 self.assertEqual(row["wrong_speaker_judged"], row["takes"] * (row["mode"] == "clone"))
                 self.assertEqual(row["takes"], 4 if row["model"] == "fixed" else 2)
             by_voice = {(r["model"], r["speaker"], r["mode"]) for r in result["run"]["voice_comparison"]}
@@ -669,6 +721,248 @@ class GuidedTests(unittest.TestCase):
             self.assertEqual(
                 [v["references"] for v in shown["run"]["speakers"] if v["id"] == "fixed:anna"], [[]]
             )
+
+    def test_built_in_voices_with_recordings_and_descriptions_keep_stored_takes(self):
+        import hashlib
+
+        import fieldgraph as fg
+        from examples.speech.models.adapters import Adapter as VoicedAdapter
+        from examples.speech.models.adapters import BuiltIn
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            voices = fixture_voices(root)
+            clips = root / "upstream"
+            clips.mkdir()
+            for i, name in enumerate(("clip.wav", "hum.wav")):
+                sf.write(clips / name, 0.1 * np.sin(np.arange(3200) / (9 + i)), 16000)
+            p = fg.project("tts-benchmark", store=str(root / "run/store"))
+            p.table("mv_checkpoints").append(
+                [
+                    dict(id=name, run_id="run", name=name, step=0, created_ms=0, blob=None)
+                    for name in ("cloner", "fixed")
+                ]
+            )
+            models = {name: FixtureModel(str(root / f"calls-{name}.jsonl")) for name in ("cloner", "fixed")}
+            # The store's voices have the parameter `voice`: a description is given as one.
+            described = BuiltIn("narrator", parameters={"voice": "A calm, low voice."})
+
+            def run(*added):
+                adapters = {
+                    "cloner": Adapter(fixture_seed_length_synth, models["cloner"]),
+                    "fixed": VoicedAdapter(
+                        fixture_seed_length_synth,
+                        models["fixed"],
+                        languages=("en",),
+                        clones=False,
+                        voices={"en": ("anna", "ben", *added)},
+                    ),
+                }
+                with fixture_models(), patch.dict(MODELS, speaker_embeddings=FixtureLengthEmbed):
+                    return run_benchmark(
+                        ["cloner", "fixed"],
+                        adapters=adapters,
+                        voices=voices,
+                        categories=["two_sentences", "three_words"],
+                        output_dir=root / "run",
+                        built_in_recordings=clips,
+                    )
+
+            def stored():
+                tables = ("voices", "cases", "models", "adapters", "requests", "clips", "decisions")
+                return {
+                    name: {r["_id"]: r for r in p.sql(f"SELECT * FROM {name}").to_pylist()} for name in tables
+                }
+
+            def spoken():
+                return [
+                    json.loads(line)
+                    for name in models
+                    for line in (root / f"calls-{name}.jsonl").read_text().splitlines()
+                ]
+
+            run()
+            before, calls = stored(), spoken()
+            self.assertEqual(
+                {k: v for k, v in before["voices"]["fixed:anna"].items() if not k.startswith("_")},
+                dict(
+                    id="fixed:anna",
+                    speaker="fixed:anna",
+                    speaker_name="anna",
+                    speaker_kind="ordinary",
+                    languages=["en"],
+                    reference_id=None,
+                    place=0,
+                    calibration=False,
+                    audio=None,
+                    text=None,
+                    sha256=None,
+                    parameters={"voice": "anna"},
+                    paired_audio=None,
+                    adapter="fixed",
+                ),
+            )
+            with self.assertRaisesRegex(ValueError, "fixed:clip: no recording .*missing.wav"):
+                run(BuiltIn("clip", recording="missing.wav"))
+            result = run(
+                described,
+                BuiltIn("clip", recording="clip.wav", text="Hello there."),
+                BuiltIn("hum", recording="hum.wav"),
+            )
+            # A parameter the stored voices lack would change the inputs of their takes.
+            with self.assertRaisesRegex(ValueError, r"\['description', 'voice'\] are not the stored ones"):
+                run(BuiltIn("deep", parameters={"description": "A deep voice."}))
+            after = stored()
+            # Every row stored before is the same row: no take, score or decision was made again.
+            for name, rows in before.items():
+                for key, row in rows.items():
+                    self.assertEqual(after[name][key], row, (name, key))
+            self.assertEqual(len(after["requests"]), len(before["requests"]) + 3 * 2 * 2)
+            added = spoken()[len(calls) :]
+            self.assertEqual(
+                {r["voice"] for r in added}, {"fixed:narrator", "fixed:clip", "fixed:hum"}, added
+            )
+            self.assertEqual(len(added), 12)
+            self.assertEqual(
+                {r["voice"] for r in added if r["reference"] == "None"}, {"fixed:narrator"}, added
+            )
+
+            rows = after["voices"]
+            self.assertEqual(rows["fixed:narrator"]["parameters"], {"voice": "A calm, low voice."})
+            self.assertIsNone(rows["fixed:narrator"]["audio"])
+            for name, text in (("clip", "Hello there."), ("hum", None)):
+                row = rows[f"fixed:{name}"]
+                self.assertEqual(
+                    (row["adapter"], row["speaker_name"], row["parameters"], row["text"], row["calibration"]),
+                    ("fixed", name, {"voice": name}, text, False),
+                )
+                self.assertEqual(
+                    row["sha256"], hashlib.sha256((clips / f"{name}.wav").read_bytes()).hexdigest()
+                )
+                self.assertEqual(Path(p.get(row["audio"])).read_bytes(), (clips / f"{name}.wav").read_bytes())
+            takes = {s["id"]: s for s in result["samples"] if s["model"] == "fixed"}
+            self.assertEqual({s["mode"] for s in takes.values()}, {"built-in"})
+            self.assertEqual(
+                {s["criteria"]["wrong_speaker"]["applicability"] for s in takes.values()}, {"not_applicable"}
+            )
+
+            def take(voice, category, repeat):
+                return takes[f"fixed+en:{category}:neutral+fixed:{voice}+{repeat}"]
+
+            turned = float(np.cos(0.5))
+            for voice in ("anna", "narrator"):
+                reference = take(voice, "two_sentences", 0)
+                self.assertEqual(reference["own_reference"], reference["id"])
+                self.assertIsNone(reference["metrics"]["voice_similarity"])
+                for category, repeat, similarity in (
+                    ("two_sentences", 1, turned),
+                    ("three_words", 0, 1.0),
+                    ("three_words", 1, turned),
+                ):
+                    compared = take(voice, category, repeat)
+                    self.assertEqual(compared["own_reference"], reference["id"])
+                    self.assertAlmostEqual(compared["metrics"]["voice_similarity"], similarity)
+            # A voice with a recording is compared with it, as a cloned voice is.
+            recorded = [0.9, 0.9 * turned + 0.19**0.5 * float(np.sin(0.5))]
+            for voice in ("clip", "hum"):
+                for category in ("two_sentences", "three_words"):
+                    for repeat in (0, 1):
+                        compared = take(voice, category, repeat)
+                        self.assertNotIn("own_reference", compared)
+                        self.assertAlmostEqual(compared["metrics"]["voice_similarity"], recorded[repeat])
+            own = p.sql("SELECT 1 FROM own_references WHERE reference_take IS NOT NULL").to_pylist()
+            self.assertEqual(len(own), 3 * 3)
+            by_voice = {
+                r["speaker"]: r["voice_similarity"]
+                for r in result["run"]["voice_comparison"]
+                if r["model"] == "fixed"
+            }
+            for voice in ("anna", "ben", "narrator"):
+                self.assertAlmostEqual(by_voice[f"fixed:{voice}"], (1 + 2 * turned) / 3)
+            for voice in ("clip", "hum"):
+                self.assertAlmostEqual(by_voice[f"fixed:{voice}"], sum(recorded) / 2)
+            (fixed,) = [r for r in result["run"]["model_comparison"] if r["model"] == "fixed"]
+            self.assertAlmostEqual(
+                fixed["voice_similarity"], (3 * (1 + 2 * turned) + 2 * 2 * sum(recorded)) / (3 * 3 + 2 * 4)
+            )
+            for row in result["run"]["model_comparison"]:
+                if row["model"] == "cloner":
+                    self.assertAlmostEqual(row["voice_similarity"], sum(recorded) / 2)
+
+            page = render_benchmark(result, root / "page")
+            shown = json.loads(
+                page.read_text()
+                .split('<script id="benchmark-data" type="application/json">')[1]
+                .split("</script>")[0]
+            )
+            speakers = {v["id"]: v for v in shown["run"]["speakers"]}
+            self.assertEqual(speakers["fixed:anna"]["references"], [])
+            (recording,) = speakers["fixed:clip"]["references"]
+            self.assertEqual(recording["text"], "Hello there.")
+            self.assertEqual(
+                (root / "page" / recording["audio"]).read_bytes(), (clips / "clip.wav").read_bytes()
+            )
+            pages = {s["id"]: s for s in shown["samples"]}
+            reference = pages[take("anna", "two_sentences", 0)["id"]]
+            self.assertTrue(reference["audio"])
+            for repeat in (0, 1):
+                self.assertEqual(
+                    pages[take("anna", "three_words", repeat)["id"]]["reference"], reference["audio"]
+                )
+                self.assertEqual(
+                    pages[take("clip", "three_words", repeat)["id"]]["reference"], recording["audio"]
+                )
+
+    def test_a_built_in_voice_declares_its_parameters_and_recording(self):
+        import hashlib
+
+        from examples.speech.benchmark.run import _built_in_voices
+        from examples.speech.models.adapters import Adapter as VoicedAdapter
+        from examples.speech.models.adapters import BuiltIn
+
+        def rows(*voices, recordings=None, **languages):
+            adapter = VoicedAdapter(fixture_synth, voices=languages or {"en": voices})
+            return _built_in_voices("fixed", adapter, recordings)
+
+        named = dict(
+            id="fixed:anna",
+            name="anna",
+            languages=["en", "pl"],
+            kind="ordinary",
+            adapter="fixed",
+            parameters={"voice": "anna"},
+            references=[],
+        )
+        self.assertEqual(rows(en=("anna",), pl=("anna",)), [named])
+        self.assertEqual(rows(en=(BuiltIn("anna"),), pl=("anna",)), [named])
+        (described,) = rows(BuiltIn("deep", parameters={"description": "A deep voice."}))
+        self.assertEqual(described["parameters"], {"description": "A deep voice."})
+        self.assertNotIn("reference_audio", described)
+        with self.assertRaisesRegex(ValueError, "declared differently"):
+            rows(en=("anna",), pl=(BuiltIn("anna", parameters={"voice": "ania"}),))
+        with self.assertRaisesRegex(ValueError, "transcript needs its recording"):
+            BuiltIn("anna", text="Hello.")
+        with self.assertRaisesRegex(ValueError, "pass built_in_recordings"):
+            rows(BuiltIn("clip", recording="clip.wav"))
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp) / "clip.wav").write_bytes(b"clip")
+            (clip,) = rows(BuiltIn("clip", recording="clip.wav", text="Hello."), recordings=temp)
+            self.assertEqual(
+                (clip["id"], clip["parameters"], clip["reference_text"]),
+                ("fixed:clip", {"voice": "clip"}, "Hello."),
+            )
+            self.assertEqual(Path(clip["reference_audio"]), Path(temp).resolve() / "clip.wav")
+            self.assertEqual(clip["reference_sha256"], hashlib.sha256(b"clip").hexdigest())
+
+    def test_own_reference_similarity_is_the_cosine_of_two_takes(self):
+        from examples.speech.benchmark.criteria import own_reference_similarity
+
+        values = own_reference_similarity(
+            [[1.0, 0.0], [0.0, 2.0], None, [1.0, 0.0]], [[3.0, 4.0], [0.0, 1.0], [1.0, 0.0], None]
+        )
+        self.assertAlmostEqual(values[0], 0.6)
+        self.assertAlmostEqual(values[1], 1.0)
+        self.assertEqual(values[2:], [None, None])
 
     def test_missing_scores_and_failures_never_pass(self):
         refs = [
@@ -699,7 +993,7 @@ class GuidedTests(unittest.TestCase):
         self.assertTrue(next(c for c in capped if c.name == "not_stopping").failed)
         rows = [dict(speaker="a", language="en", metrics={})]
         self.assertEqual(rank_voices(rows)[0]["status"], "pending")
-        self.assertEqual(len(HARD_GATES), 7)
+        self.assertEqual(len(HARD_GATES), 6)
 
     def test_loop_requires_evidence_and_hard_gates_disqualify(self):
         ref = dict(

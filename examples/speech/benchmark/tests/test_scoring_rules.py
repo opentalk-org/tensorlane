@@ -1,11 +1,14 @@
 import copy
+import statistics
 import unittest
 
 from examples.speech.benchmark.alignment import normalize_words, tokens
 from examples.speech.benchmark.criteria import (
+    Consensus,
     Features,
     RepeatScore,
     calibrate,
+    consensus_contour,
     decide,
     repeat_similarity,
 )
@@ -21,10 +24,6 @@ def reference(embedding):
             phonemes_per_second=10.0,
             utmosv2=4.0,
             clipping_ratio=0.0,
-            click_prominence=0.0,
-            nisqa_noisiness=4.0,
-            nisqa_discontinuity=4.0,
-            nisqa_coloration=4.0,
         ),
         features=dict(pitch_range=4.0, spectral_ratio=-10.0, tempo_ratio=1.0),
         events=[dict(label="Laughter", score=0.01)],
@@ -56,10 +55,6 @@ class RuleTests(unittest.TestCase):
             voice_similarity=0.9,
             utmosv2=4.0,
             clipping_ratio=0.0,
-            click_prominence=0.0,
-            nisqa_noisiness=4.0,
-            nisqa_discontinuity=4.0,
-            nisqa_coloration=4.0,
             audio_events=[dict(label="Laughter", score=0.01)],
             punctuation_events=[
                 dict(kind="comma", duration_s=0.075, after="hello"),
@@ -82,6 +77,45 @@ class RuleTests(unittest.TestCase):
                 self.repeat,
             )
         }
+
+    def test_intonation_fails_a_flat_contour_and_one_foreign_to_the_text(self):
+        melody = [3.0, 1.0, -1.0, 2.0, 0.0, -2.0, 1.0, -1.0, -3.0, 2.0, -2.0, -4.0]
+        recording = reference([1.0, 0.0])
+        recording["features"]["intonation_profile"] = melody
+        calibration = calibrate("voice", [recording, reference([0.8, 0.6])])
+        limit = next(v for v in calibration.limits if v.name == "intonation_ignored")
+        self.assertAlmostEqual(limit.lower, 0.5 * statistics.pstdev(melody))
+        # Eight models speak the melody, each a little off; fewer give no contour.
+        models = [f"m{i}" for i in range(8)]
+        takes = [[v + 0.1 * i for v in melody] for i in range(8)]
+        self.assertIsNone(consensus_contour(models[:7], takes[:7]).contour)
+        consensus = consensus_contour(models, takes)
+        self.assertEqual(consensus.models, 8)
+        text = "One two three, four five six. Are you ready?"
+
+        def judged(profile, consensus=consensus, text=text):
+            features = copy.copy(self.features)
+            features.intonation_profile = profile
+            checks = decide(
+                text, self.generated, self.metrics, features, calibration, self.repeat, consensus=consensus
+            )
+            return next(c for c in checks if c.name == "intonation_ignored")
+
+        self.assertIs(judged(melody).failed, False)
+        self.assertGreater(judged(melody).value, 1.0)
+        # A third of the melody's movement is flat.
+        self.assertTrue(judged([v / 3 for v in melody]).failed)
+        # The same movement in another order is another text's melody.
+        self.assertTrue(judged(melody[::-1]).failed)
+        # Without a contour of the models, the spread alone is judged.
+        self.assertIs(judged(melody[::-1], Consensus(None, 1)).failed, False)
+        # A position the take could not align is left out; too few leave nothing to measure.
+        sparse = judged([None] * 2 + melody[2:])
+        self.assertEqual((sparse.value, sparse.failed), (None, False))
+        self.assertIn("no measured evidence", sparse.basis)
+        # Under six words there is no melody to judge.
+        short = judged(melody, text="Are you ready?")
+        self.assertEqual((short.applicability, short.failed), ("not_applicable", None))
 
     def test_identity_fails_below_a_fixed_cosine_to_the_reference(self):
         limit = next(v for v in self.calibration.limits if v.name == "wrong_speaker")
@@ -154,16 +188,6 @@ class RuleTests(unittest.TestCase):
                 "hallucinated_vocalizations"
             ].failed
         )
-
-    def test_artifacts_include_clicks_discontinuity_and_noise(self):
-        self.assertFalse(self.decisions()["acoustic_artifact"].failed)
-        for changes in [
-            dict(click_prominence=20.0),
-            dict(nisqa_discontinuity=3.4),
-            dict(nisqa_noisiness=3.4),
-            dict(nisqa_coloration=3.0),
-        ]:
-            self.assertTrue(self.decisions(**changes)["acoustic_artifact"].failed)
 
     def test_consistency_checks_identity_rate_local_timing_and_intonation(self):
         self.assertFalse(self.decisions()["inconsistent_generations"].failed)
@@ -242,6 +266,7 @@ class RuleTests(unittest.TestCase):
                     scores["pronunciation_calibration"],
                     mode,
                     asdict(language),
+                    Consensus(None, 1),
                 )
             }
 

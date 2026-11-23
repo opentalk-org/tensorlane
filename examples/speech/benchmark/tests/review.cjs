@@ -43,7 +43,7 @@ async function noScroll(page, label) {
         });
     }
     for (const element of document.querySelectorAll(
-      "#text,#asr-transcript,#other-asr-transcript",
+      "#text,#asr-transcript,#other-asr-transcript,#reference-asr-transcript",
     )) {
       const box = element.getBoundingClientRect(),
         style = getComputedStyle(element);
@@ -128,9 +128,18 @@ async function screenshot(page, filename, suffix) {
   });
 }
 async function textPages(page) {
-  const ids = ["text", "asr-transcript", "other-asr-transcript"];
+  assert.equal(
+    await page.locator("#text").textContent(),
+    await page.evaluate(() => sample().text),
+    "the expected text is shown whole",
+  );
+  const ids = [
+    "asr-transcript",
+    "other-asr-transcript",
+    "reference-asr-transcript",
+  ];
   const expected = await page.evaluate(() => ({
-    text: sample().text,
+    "reference-asr-transcript": referenceTake()?.asr_transcript ?? "Unavailable",
     "asr-transcript": sample().asr_transcript ?? "Unavailable",
     "other-asr-transcript":
       entryTakes(sample())[1]?.asr_transcript ?? "Unavailable",
@@ -189,6 +198,14 @@ async function recordingColumns(page, label) {
   assert.ok(
     reference.x >= boxes[1].x + boxes[1].width - 1,
     `${label}: reference must be third column`,
+  );
+  const expected = await page
+      .locator("#player-workspace > .expected-text")
+      .boundingBox(),
+    mel = await page.locator("#player-workspace .player-mel:visible").boundingBox();
+  assert.ok(
+    expected.y + expected.height <= mel.y + 1,
+    `${label}: expected text must be above the spectrogram, in its box`,
   );
   const questions = await page.locator(".questions-column").boundingBox();
   assert.ok(
@@ -716,8 +733,8 @@ async function playerChecks(page) {
     await page.locator('[data-screen="ranking"]').click();
     await page.locator('[data-language="all"]').click();
     if (data.comparisons) {
-      // Merged languages: one row per model and mode, counts summed, means weighted by
-      // their takes, the score computed from the summed counts.
+      // Merged languages: one row per model and mode, counts summed, means and the score
+      // weighted by their takes.
       const expected = await page.evaluate(() => {
         const first = data.model_comparison[0],
           rows = data.model_comparison.filter(
@@ -725,15 +742,14 @@ async function playerChecks(page) {
           ),
           sum = (k) => rows.reduce((n, r) => n + r[k], 0),
           wer = rows.reduce((n, r) => n + r.wer * r.takes, 0) / sum("takes"),
-          shares = Object.keys(data.labels)
-            .filter((k) => k !== "wrong_speaker" && sum(k + "_judged"))
-            .map((k) => 1 - sum(k + "_failed") / sum(k + "_judged"));
+          score = rows.reduce((n, r) => n + r.score * r.takes, 0) / sum("takes");
         return {
           models: new Set(data.model_comparison.map((r) => r.model + " " + r.mode)).size,
           cloning: data.model_comparison.filter((r) => r.mode === "clone").length,
           model: rows[0].model,
           mode: { clone: "Cloning", "built-in": "Built-in voices" }[first.mode],
-          score: `${((shares.reduce((n, v) => n + v, 0) / shares.length) * 100).toFixed(1)}%`,
+          score: `${(score * 100).toFixed(1)}%`,
+          broken: `(${sum("broken")}/${sum("takes")})`,
           language: [...new Set(rows.map((r) => r.language.toUpperCase()))]
             .sort()
             .join("+"),
@@ -751,8 +767,8 @@ async function playerChecks(page) {
       assert.equal(merged.length, expected.models, "Merged rows");
       const row = merged.find((r) => r[0] === expected.model && r[2] === expected.mode);
       assert.deepEqual(
-        [row[1], row[3], row[8], row[9].split(" ")[1]],
-        [expected.language, expected.wer, expected.score, expected.passed],
+        [row[1], row[3], row[8], row[9].split(" ")[1], row[10].split(" ")[1]],
+        [expected.language, expected.wer, expected.score, expected.broken, expected.passed],
         "Merged cells",
       );
       await page.locator('[data-language="en"]').click();

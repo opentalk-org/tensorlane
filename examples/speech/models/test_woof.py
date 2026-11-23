@@ -1,3 +1,6 @@
+import contextlib
+import sys
+import types
 import unittest
 from unittest.mock import patch
 
@@ -26,6 +29,14 @@ class Model:
 
 
 class WoofTests(unittest.TestCase):
+    def setUp(self):
+        self.limits = []
+        pools = types.ModuleType("threadpoolctl")
+        pools.threadpool_limits = lambda limit: self.limits.append(limit) or contextlib.nullcontext()
+        patcher = patch.dict(sys.modules, {"threadpoolctl": pools})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def requests(self, count, **parameters):
         voice = Voice(parameters=parameters)
         return [SynthesisRequest(f"Text {i}.", "en", voice, 43 + i, "test") for i in range(count)]
@@ -45,6 +56,7 @@ class WoofTests(unittest.TestCase):
             [("Text 0.", 43, 0.3, 0.9, 3), ("Text 1.", 44, 0.3, 0.9, 3), ("Text 2.", 45, 0.3, 0.9, 3)],
         )
         self.assertEqual(voices["mira"].calls, [("Text 0.", 43, 0.3, 0.9, 3)])
+        self.assertEqual(self.limits, [woof.THREADS, woof.THREADS])
 
     def test_a_checkpoint_reaches_the_loader(self):
         spec = {**SPEC, "checkpoint": {"project": "tts", "id": "step-1"}}

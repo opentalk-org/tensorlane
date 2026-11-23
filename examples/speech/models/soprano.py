@@ -2,7 +2,9 @@
 English only (no Polish), Apache 2.0. It has one fixed voice and does not clone: a request's
 voice is ignored.
 
-Status: written from the published API, not run against weights.
+Status: run on CUDA (RTX 5090): 1.4 s per take after a 12 s first call, 1.2 GB of GPU memory,
+0% word error rate on its 34 built-in takes. `infer` samples at its default temperature of 0.0
+(0.001 in the backend), so the two seeds of a text differ little or not at all.
 """
 
 from functools import cache
