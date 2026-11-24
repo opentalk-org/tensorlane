@@ -446,7 +446,7 @@ def counted(environ, start_response):
         if LOG:
             with open(LOG, "a") as f:
                 f.write(f"{time.time():.3f} {environ['REMOTE_ADDR']} {environ['REQUEST_METHOD']} "
-                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']}\\n")
+                        f"{environ['PATH_INFO']}?{environ['QUERY_STRING']} {environ.get('HTTP_RANGE', '')}\\n")
     return app(environ, start_response)
 
 

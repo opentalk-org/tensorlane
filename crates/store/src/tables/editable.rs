@@ -114,7 +114,9 @@ pub enum Committed {
 /// The coordinator's side of an edit: in-process, or a node runtime's calls to it.
 pub trait EditCommitter: Send + Sync {
     /// Declare `table` editable and reserve `n` positions for it; the first one.
-    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<u64>>;
+    /// Positions for `n` rows, and the head version the edit is written on when the
+    /// committer made its manifest known here (`Tables::know_manifest_bytes`).
+    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<(u64, Option<u64>)>>;
     fn commit(&self, edit: Edit) -> BoxFuture<'_, Result<Committed>>;
 }
 
@@ -127,17 +129,21 @@ impl Tables {
         table: &str,
         req: EditRequest,
     ) -> Result<Option<u64>> {
-        let start = match &req {
+        let (start, mut head) = match &req {
             EditRequest::Append(rows) => {
                 let ids = ids_of(rows)?;
                 check_unique(&ids)?;
-                Some(coord.reserve(table, ids.len() as u64).await?)
+                let (s, h) = coord.reserve(table, ids.len() as u64).await?;
+                (Some(s), h)
             }
-            EditRequest::Literal { .. } => Some(coord.reserve(table, 0).await?),
-            _ => None,
+            EditRequest::Literal { .. } => (Some(coord.reserve(table, 0).await?.0), None),
+            _ => (None, None),
         };
         loop {
-            let Some(edit) = self.write_edit(table, &req, start.unwrap_or(0)).await? else {
+            // The first write goes on the head the reservation named; a stale one again on
+            // the latest version.
+            let on = head.take();
+            let Some(edit) = self.write_edit(table, &req, start.unwrap_or(0), on).await? else {
                 return Ok(None);
             };
             if let Committed::Version(v) = coord.commit(edit).await? {
@@ -148,7 +154,13 @@ impl Tables {
 
     /// The first phase of an edit: its rows as files. `None`: literal rows the table holds
     /// already.
-    async fn write_edit(&self, table: &str, req: &EditRequest, start: u64) -> Result<Option<Edit>> {
+    async fn write_edit(
+        &self,
+        table: &str,
+        req: &EditRequest,
+        start: u64,
+        on: Option<u64>,
+    ) -> Result<Option<Edit>> {
         let mut edit = Edit {
             table: table.to_string(),
             unprepared: None,
@@ -164,7 +176,7 @@ impl Tables {
                 let ids = ids_of(rows)?;
                 let positions = (0..ids.len() as u64).map(|i| vec![start + i]).collect();
                 let batch = system_rows(ids.clone(), positions, rows)?;
-                self.upsert_edit(&mut edit, table, batch).await?;
+                self.upsert_edit(&mut edit, table, batch, on).await?;
                 edit.written = ids;
             }
             EditRequest::Literal { rows, hash } => {
@@ -179,7 +191,7 @@ impl Tables {
                 }
                 let n = ids.len() as u64;
                 let batch = system_rows(ids.clone(), (0..n).map(|i| vec![i]).collect(), rows)?;
-                self.upsert_edit(&mut edit, table, batch).await?;
+                self.upsert_edit(&mut edit, table, batch, None).await?;
                 if existing.is_some() {
                     let keep: std::collections::HashSet<&str> =
                         ids.iter().map(String::as_str).collect();
@@ -227,9 +239,15 @@ impl Tables {
         Ok(Some(edit))
     }
 
-    async fn upsert_edit(&self, edit: &mut Edit, table: &str, batch: RecordBatch) -> Result<()> {
+    async fn upsert_edit(
+        &self,
+        edit: &mut Edit,
+        table: &str,
+        batch: RecordBatch,
+        on: Option<u64>,
+    ) -> Result<()> {
         edit.rows = batch.num_rows() as u64;
-        match self.prepare_upsert(table, &batch).await? {
+        match self.prepare_upsert_on(table, &batch, on).await? {
             Some(p) => edit.prepared.push(p),
             None => edit.unprepared = Some(Unprepared::Upsert(batch)),
         }
@@ -395,8 +413,8 @@ mod tests {
     }
 
     impl EditCommitter for Here<'_> {
-        fn reserve<'a>(&'a self, _: &'a str, n: u64) -> BoxFuture<'a, Result<u64>> {
-            Box::pin(async move { Ok(self.next.fetch_add(n, Ordering::SeqCst)) })
+        fn reserve<'a>(&'a self, _: &'a str, n: u64) -> BoxFuture<'a, Result<(u64, Option<u64>)>> {
+            Box::pin(async move { Ok((self.next.fetch_add(n, Ordering::SeqCst), None)) })
         }
 
         fn commit(&self, edit: Edit) -> BoxFuture<'_, Result<Committed>> {

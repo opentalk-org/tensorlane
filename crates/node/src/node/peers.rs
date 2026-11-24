@@ -588,10 +588,32 @@ pub(super) async fn client_request(
                             args["row_id"].as_str().unwrap_or_default().to_string(),
                         ),
                     };
-                    pn.tables.load_placement(&pn.catalog).await?;
-                    let batch: Vec<_> = req.batch().into_iter().collect();
-                    pn.tables.settle_blobs(table, &batch).await?;
-                    let edits = RemoteEdits { coord, project };
+                    // Arrow batches share their buffers: the copy is of pointers.
+                    let batch = req.batch().cloned();
+                    let ready: BoxFuture<'_, Result<()>> = Box::pin(async move {
+                        pn.tables.load_placement(&pn.catalog).await?;
+                        let batch: Vec<_> = batch.iter().collect();
+                        pn.tables.settle_blobs(table, &batch).await
+                    });
+                    // An edit that reserves positions gets ready beside the reservation.
+                    let reserves = matches!(
+                        req,
+                        fg_store::tables::EditRequest::Append(_)
+                            | fg_store::tables::EditRequest::Literal { .. }
+                    );
+                    let ready = match reserves {
+                        true => Some(ready),
+                        false => {
+                            ready.await?;
+                            None
+                        }
+                    };
+                    let edits = RemoteEdits {
+                        coord,
+                        project,
+                        tables: &pn.tables,
+                        ready: Mutex::new(ready),
+                    };
                     json!(pn.tables.edit(&edits, table, req).await?)
                 }
                 other => {

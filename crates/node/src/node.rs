@@ -762,15 +762,37 @@ impl NodeHost {
 struct RemoteEdits<'a> {
     coord: &'a CoordLink,
     project: &'a str,
+    tables: &'a fg_store::tables::Tables,
+    /// The node's work before the edit (its table's placement, the rows' blobs), done
+    /// beside the reservation.
+    ready: Mutex<Option<BoxFuture<'a, Result<()>>>>,
 }
 
 impl fg_store::tables::EditCommitter for RemoteEdits<'_> {
-    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<u64>> {
+    fn reserve<'a>(&'a self, table: &'a str, n: u64) -> BoxFuture<'a, Result<(u64, Option<u64>)>> {
         Box::pin(async move {
             let args = json!({"project": self.project, "table": table, "n": n});
-            let v = self.coord.call("edit_reserve", args).await?;
-            v.as_u64()
-                .ok_or_else(|| Error::Protocol("edit_reserve: no position".into()))
+            let ready = self.ready.lock().unwrap().take();
+            let ready = async move {
+                match ready {
+                    Some(r) => r.await,
+                    None => Ok(()),
+                }
+            };
+            let (v, ()) = futures::try_join!(self.coord.call("edit_reserve", args), ready)?;
+            let start = v["start"]
+                .as_u64()
+                .ok_or_else(|| Error::Protocol("edit_reserve: no position".into()))?;
+            let head: Option<(u64, Vec<u8>, u64)> =
+                serde_json::from_value(v["head"].clone()).unwrap_or(None);
+            Ok((
+                start,
+                head.map(|(version, bytes, size)| {
+                    self.tables.know_manifest(table, version, size);
+                    self.tables.know_manifest_bytes(table, version, bytes);
+                    version
+                }),
+            ))
         })
     }
 
