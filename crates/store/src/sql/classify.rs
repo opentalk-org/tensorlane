@@ -28,6 +28,11 @@ pub struct Arm {
     pub lookups: Vec<String>,
     /// Every table the arm reads, subqueries included.
     pub inputs: Vec<String>,
+    /// The driving relation and the tables joined to it by `r._id = d._id` (any join kind)
+    /// or read as `d._id [NOT] IN (SELECT _id FROM r …)`, when the driving relation is read
+    /// once (else empty): for changed `_id`s of one of these, the arm with the driving
+    /// relation restricted to those `_id`s gives exactly the rows they make.
+    pub keyed: Vec<String>,
     /// The arm's `_id` is its driving relation's `_id`: unique in it, so the arm alone never
     /// gives two rows the same `_id` unless a join fans a row out (seen within one query).
     pub keeps_id: bool,
@@ -106,6 +111,8 @@ struct ExprScan {
     window: bool,
     subquery_relations: Vec<String>,
     negated_subquery: bool,
+    /// `(alias or None, r)` of each `[alias.]_id [NOT] IN (SELECT _id FROM r …)`.
+    id_subqueries: Vec<(Option<String>, String)>,
 }
 
 impl Visitor for ExprScan {
@@ -123,10 +130,22 @@ impl Visitor for ExprScan {
                 }
             }
             Expr::InSubquery {
-                subquery, negated, ..
+                expr,
+                subquery,
+                negated,
             } => {
                 self.negated_subquery |= *negated;
                 self.subquery_relations.extend(relations_of_query(subquery));
+                let alias = match expr.as_ref() {
+                    Expr::Identifier(i) if i.value == "_id" => Some(None),
+                    Expr::CompoundIdentifier(p) if p.len() == 2 && p[1].value == "_id" => {
+                        Some(Some(p[0].value.clone()))
+                    }
+                    _ => None,
+                };
+                if let (Some(alias), Some(r)) = (alias, id_subquery(subquery)) {
+                    self.id_subqueries.push((alias, r));
+                }
             }
             Expr::Exists { subquery, negated } => {
                 self.negated_subquery |= *negated;
@@ -137,6 +156,23 @@ impl Visitor for ExprScan {
         }
         std::ops::ControlFlow::Continue(())
     }
+}
+
+/// `SELECT _id FROM r [WHERE …]`: returns `r`.
+fn id_subquery(q: &Query) -> Option<String> {
+    use datafusion::sql::sqlparser::ast::SelectItem;
+    let SetExpr::Select(sel) = q.body.as_ref() else {
+        return None;
+    };
+    let [twj] = sel.from.as_slice() else {
+        return None;
+    };
+    let TableFactor::Table { name, .. } = &twj.relation else {
+        return None;
+    };
+    let is_id = matches!(sel.projection.as_slice(),
+        [SelectItem::UnnamedExpr(Expr::Identifier(i))] if i.value == "_id");
+    (is_id && twj.joins.is_empty() && q.with.is_none()).then(|| object_name(&name.0))
 }
 
 struct Relations(Vec<String>);
@@ -252,6 +288,8 @@ fn arm_of(
     // (name, alias, inner) of every relation in FROM / JOIN, `inner` when it is on the side
     // an outer, anti or semi join does not keep whole; and the join constraints.
     let mut factors: Vec<(String, String, bool)> = Vec::new();
+    // Tables read inside derived tables; `opaque`: a relation whose reads are unknown.
+    let (mut nested, mut opaque): (Vec<String>, bool) = (Vec::new(), false);
     // Each join constraint, and whether its join is outer.
     let mut ons: Vec<(&Expr, bool)> = Vec::new();
     for twj in &select.from {
@@ -313,6 +351,7 @@ fn arm_of(
                     factors.push((n, a, inner));
                 }
                 TableFactor::Derived { subquery, .. } => {
+                    nested.extend(relations_of_query(subquery));
                     for t in relations_of_query(subquery)
                         .into_iter()
                         .filter(|t| live.contains(t))
@@ -327,7 +366,10 @@ fn arm_of(
                     // Its aggregates, unions and outer joins are not seen here.
                     *monotone = false;
                 }
-                _ => *monotone = false,
+                _ => {
+                    *monotone = false;
+                    opaque = true;
+                }
             }
         }
     }
@@ -360,9 +402,14 @@ fn arm_of(
         .iter()
         .map(|(n, _, _)| n.clone())
         .chain(scan.subquery_relations.iter().cloned())
+        .chain(nested.iter().cloned())
         .collect();
     inputs.sort();
     inputs.dedup();
+    let keyed = match opaque {
+        true => vec![],
+        false => keyed_relations(&factors, &ons, &scan, &nested),
+    };
     let keeps_id = keeps_driving_id(
         select,
         factors.first().map(|(_, a, _)| a.as_str()),
@@ -413,8 +460,60 @@ fn arm_of(
         driving,
         lookups,
         inputs,
+        keyed,
         keeps_id,
     }))
+}
+
+/// [`Arm::keyed`] of an arm with relations `factors` (name, alias, inner) and join
+/// constraints `ons`.
+fn keyed_relations(
+    factors: &[(String, String, bool)],
+    ons: &[(&Expr, bool)],
+    scan: &ExprScan,
+    nested: &[String],
+) -> Vec<String> {
+    let Some((d, d_alias, _)) = factors.first() else {
+        return vec![];
+    };
+    let reads = |t: &str| {
+        factors.iter().filter(|(n, _, _)| n == t).count()
+            + scan.subquery_relations.iter().filter(|n| *n == t).count()
+            + nested.iter().filter(|n| *n == t).count()
+    };
+    if reads(d) != 1 {
+        return vec![];
+    }
+    let table = |alias: &str| {
+        factors
+            .iter()
+            .find(|(_, a, _)| a == alias)
+            .map(|(n, _, _)| n)
+    };
+    let mut keyed: Vec<String> = ons
+        .iter()
+        .filter_map(|(e, _)| {
+            let (x, y) = id_join(e)?;
+            let other = match (x == *d_alias, y == *d_alias) {
+                (true, false) => y,
+                (false, true) => x,
+                _ => return None,
+            };
+            table(&other).cloned()
+        })
+        .chain(scan.id_subqueries.iter().filter_map(|(alias, r)| {
+            let on_d = match alias {
+                Some(a) => a == d_alias,
+                None => factors.len() == 1,
+            };
+            on_d.then(|| r.clone())
+        }))
+        .filter(|t| t != d && reads(t) == 1)
+        .chain([d.clone()])
+        .collect();
+    keyed.sort();
+    keyed.dedup();
+    keyed
 }
 
 /// The `_id` the select list gives is the driving relation's (alias `d`, of `n` relations).
@@ -536,6 +635,7 @@ pub fn classify(
             driving,
             lookups: vec![],
             inputs: relations_of_query(q),
+            keyed: vec![],
             keeps_id: false,
         }];
         monotone = false;
@@ -710,6 +810,34 @@ mod tests {
             panic!()
         };
         assert_eq!(arms[0].stream.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn keyed_relations_of_an_arm() {
+        for (sql, keyed) in [
+            (
+                "SELECT s._id, coalesce(f.text, s.t) AS t FROM s LEFT JOIN f ON s._id = f._id \
+                 WHERE s._id NOT IN (SELECT _id FROM r)",
+                vec!["f", "r", "s"],
+            ),
+            (
+                "SELECT _id FROM s WHERE _id IN (SELECT _id FROM r WHERE ok)",
+                vec!["r", "s"],
+            ),
+            ("SELECT s._id FROM s JOIN k ON s.spk = k.name", vec!["s"]),
+            ("SELECT a._id FROM s a JOIN s b ON a._id = b._id", vec![]),
+            (
+                "SELECT s._id FROM s JOIN (SELECT g, max(x) AS m FROM s GROUP BY g) m ON m.g = s.g",
+                vec![],
+            ),
+        ] {
+            let ViewShape::RowLocal { arms, .. } =
+                classify(sql, &live(&[]), &unrelated, &no_lookup).unwrap()
+            else {
+                panic!("{sql}")
+            };
+            assert_eq!(arms[0].keyed, keyed, "{sql}");
+        }
     }
 
     #[test]

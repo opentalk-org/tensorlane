@@ -658,9 +658,10 @@ One rule decides what a listed streaming call does:
   only inner joins stream: on `_parent = _id`, or on `_id` with one input upstream of the
   other (a view of `t` joined back to `t`). Only the side an outer, anti or semi join keeps
   whole streams: a live input on its inner side (`samples s LEFT JOIN fixes f`, `NOT IN
-  (SELECT _id FROM reviews)`) is, in a finite job, a listed editable table read as a lookup
-  once complete; anything else makes the view wait (a follow job recomputes it at each
-  settle).
+  (SELECT _id FROM reviews)`) is a listed editable table read as a lookup once complete; in a
+  follow job, when every live input is an editable table, the view runs at each settled set
+  and re-runs only over the `_id`s the edits changed (joined on `_id`, or the driving table's
+  own). Anything else makes the view wait.
 - **Waits for complete inputs:** `GROUP BY`, `DISTINCT`, aggregates, window functions,
   `ORDER BY`, `LIMIT`, subqueries over a live input, a live input on the inner side of an
   outer, anti or semi join (other than a finite job's listed editable table), other joins of

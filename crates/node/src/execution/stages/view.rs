@@ -138,10 +138,27 @@ fn live_inputs(index: &GraphIndex<'_>, plan: &JobPlan, inputs: &[String]) -> BTr
         .collect()
 }
 
-/// A live input a view may read as a lookup once complete: a listed editable table of a
-/// finite job (`Arm::lookups`).
-fn lookup_ok(plan: &JobPlan) -> impl Fn(&str) -> bool + '_ {
-    |t| !plan.follow && plan.live_tables.contains(t)
+/// A live input a view may read as a lookup once complete (`Arm::lookups`): a listed
+/// editable table, in a follow job only when every live input of the view is one (they all
+/// settle, and the view follows them, `follows`).
+fn lookup_ok<'a>(plan: &'a JobPlan, live: &'a BTreeSet<String>) -> impl Fn(&str) -> bool + 'a {
+    move |t| {
+        plan.live_tables.contains(t)
+            && (!plan.follow || live.iter().all(|l| plan.live_tables.contains(l)))
+    }
+}
+
+/// Whether a stored view in a continuous job runs at each settled set of its live inputs
+/// (`ViewStage::run_followed`) instead of streaming: set-based, or row-local with a live
+/// input read as a lookup (then each settle catches up on the changed `_id`s only).
+fn follows(plan: &JobPlan, store: bool, shape: &ViewShape, live: &BTreeSet<String>) -> bool {
+    plan.follow
+        && store
+        && !live.is_empty()
+        && match shape {
+            ViewShape::SetBased { .. } => true,
+            ViewShape::RowLocal { arms, .. } => arms.iter().any(|a| !a.lookups.is_empty()),
+        }
 }
 
 fn bound_sql(node: &NodeSpec) -> Result<(String, bool, Vec<String>)> {
@@ -176,9 +193,9 @@ pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resu
         &rewritten,
         &live,
         &|a, b| index.derives_from(a, b),
-        &lookup_ok(plan),
+        &lookup_ok(plan, &live),
     )?;
-    Ok(match shape.is_set_based() {
+    Ok(match follows(plan, store, &shape, &live) {
         true => live.into_iter().collect(),
         false => Vec::new(),
     })
@@ -186,13 +203,14 @@ pub fn followed(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resu
 
 /// The live inputs a view reads row by row in this job: each gets an edge.
 pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Result<Vec<String>> {
-    let (sql, _, inputs) = bound_sql(node)?;
+    let (sql, store, inputs) = bound_sql(node)?;
     let (rewritten, _) = rewrite_versions(&sql)?;
+    let live = live_inputs(index, plan, &inputs);
     let shape = classify(
         &rewritten,
-        &live_inputs(index, plan, &inputs),
+        &live,
         &|a, b| index.derives_from(a, b),
-        &lookup_ok(plan),
+        &lookup_ok(plan, &live),
     )?;
     let mut out: Vec<String> = Vec::new();
     // A writer that is a column reads the cells its table stage computes in this job.
@@ -203,7 +221,9 @@ pub fn streams(index: &GraphIndex<'_>, plan: &JobPlan, node: &NodeSpec) -> Resul
             }
         }
     }
-    if let ViewShape::RowLocal { arms, .. } = &shape {
+    if let ViewShape::RowLocal { arms, .. } = &shape
+        && !follows(plan, store, &shape, &live)
+    {
         for s in arms.iter().filter_map(|a| a.stream.clone()) {
             if !out.contains(&s) {
                 out.push(s);
@@ -248,11 +268,12 @@ impl ViewStage {
             .table_of(&node.id)
             .ok_or_else(|| Error::Planning(format!("view {} has no name", node.id)))?;
         let (rewritten, _) = rewrite_versions(&sql)?;
+        let live = live_inputs(index, &ctx.plan, &inputs);
         let shape = classify(
             &rewritten,
-            &live_inputs(index, &ctx.plan, &inputs),
+            &live,
             &|a, b| index.derives_from(a, b),
-            &lookup_ok(&ctx.plan),
+            &lookup_ok(&ctx.plan, &live),
         )?;
         let sources = match &node.kind {
             NodeKind::View { sources, .. } => sources.clone(),
@@ -309,7 +330,7 @@ impl ViewStage {
             .table(name)
             .map(|t| t.columns.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default();
-        let followed = match ctx.plan.follow && store && shape.is_set_based() {
+        let followed = match follows(&ctx.plan, store, &shape, &live) {
             true => live.into_iter().collect(),
             false => Vec::new(),
         };
@@ -760,10 +781,18 @@ impl ViewStage {
         } else {
             self.previous(ctx).await?
         };
+        // Later computations of a followed view send only what changed, as `catch_up` writes it.
+        let sends = (emit == Emit::Changes).then_some(()).and(out.as_ref());
         if let Some(prev) = previous
-            && let Some(changed) = self.catch_up(ctx, &prev, &versions, None).await?
+            && let Some(changed) = self.catch_up(ctx, &prev, &versions, sends).await?
         {
-            let n = self.emit_committed(ctx, out, Some(&changed)).await?;
+            let n = match sends {
+                Some(_) => match ctx.tables.latest(&self.name).await? {
+                    Some(ds) => ds.count_rows(None).await.map_err(Error::storage)? as u64,
+                    None => 0,
+                },
+                None => self.emit_committed(ctx, out, Some(&changed)).await?,
+            };
             self.progress(
                 ctx,
                 changed.len() as u64,
@@ -1332,12 +1361,7 @@ impl ViewStage {
         versions: &BTreeMap<String, u64>,
         out: Option<&Sender>,
     ) -> Result<Option<HashSet<String>>> {
-        let ViewShape::RowLocal {
-            arms,
-            monotone: true,
-            ..
-        } = &self.shape
-        else {
+        let ViewShape::RowLocal { arms, monotone, .. } = &self.shape else {
             return Ok(None);
         };
         // A diff's rows are not the first rows a cap keeps.
@@ -1374,11 +1398,20 @@ impl ViewStage {
                 };
             // The snapshots pin the inputs, so rows written here change neither query.
             for arm in arms.iter().filter(|a| a.inputs.contains(t)) {
+                // Changed rows of the driving relation or of one keyed on its `_id`: the arm
+                // over those driving rows, whatever its joins. Otherwise only a monotone
+                // query restricts `t` alone.
+                let mut only = vec![(t.clone(), ids.clone())];
+                match (&arm.driving, arm.keyed.contains(t)) {
+                    (Some(d), true) => only.push((d.clone(), ids.clone())),
+                    _ if *monotone => {}
+                    _ => return Ok(None),
+                }
                 let mut snap = Snapshot {
                     driving: arm.driving.clone(),
                     ..new_snap.clone()
                 };
-                snap.only.insert(t.clone(), ids.clone());
+                snap.only.extend(only.iter().cloned());
                 let rows = self.query(ctx, &arm.sql, &snap).await?;
                 for r in self.finish_rows(ctx, rows, &mut next).await? {
                     produced.extend(strings(&r, "_id").into_iter().flatten());
@@ -1388,7 +1421,7 @@ impl ViewStage {
                     }
                 }
                 let mut snap = old_snap.clone();
-                snap.only.insert(t.clone(), ids.clone());
+                snap.only.extend(only);
                 for b in self.query(ctx, &arm.sql, &snap).await? {
                     before.extend(strings(&b, "_id").into_iter().flatten());
                 }

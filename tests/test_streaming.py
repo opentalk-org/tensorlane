@@ -1421,6 +1421,52 @@ def test_a_finite_run_reads_listed_fixes_as_a_lookup(p):
     assert _train(p) == AFTER_DELETE
 
 
+def test_a_follow_review_queue_changes_only_the_rows_edits_touch(p, tmp_path):
+    # Story 8: fixes and reviews are edited while the queue follows them. A review removes
+    # exactly its row and its delete brings it back; a fix changes one text; the op on the
+    # queue computes once per changed row.
+    calls = tmp_path / "calls.txt"
+
+    def shout(text: str) -> str:
+        with open(calls, "a") as f:
+            f.write(text + "\n")
+        return text.upper()
+
+    samples = p.table("samples", [{"id": f"r{i}", "transcript": f"t{i}"} for i in range(4)])
+    fixes = p.table("fixes", None)
+    reviews = p.table("reviews", None)
+    fixes.append([{"id": "r0", "text": "f0"}])
+    reviews.append([{"id": "r3"}])
+    queue = p.view(
+        "queue",
+        "SELECT s._id, coalesce(f.text, s.transcript) AS text FROM samples s "
+        "LEFT JOIN fixes f ON s._id = f._id WHERE s._id NOT IN (SELECT _id FROM reviews)",
+    )
+    queue["loud"] = fg.op(shout)(queue.text)
+
+    def loud():
+        try:
+            return {r["_id"]: r["loud"] for r in rows(p, "SELECT _id, loud FROM queue")}
+        except Exception:
+            return {}
+
+    job = p.run(samples, fixes, reviews, queue, follow=True)
+    try:
+        wait_for(lambda: loud() == {"r0": "F0", "r1": "T1", "r2": "T2"})
+        assert sorted(calls.read_text().split()) == ["f0", "t1", "t2"]
+        reviews.append([{"id": "r1"}])
+        wait_for(lambda: loud() == {"r0": "F0", "r2": "T2"})
+        fixes.append([{"id": "r2", "text": "f2"}])
+        wait_for(lambda: loud() == {"r0": "F0", "r2": "F2"})
+        reviews.delete("r1")
+        wait_for(lambda: loud() == {"r0": "F0", "r1": "T1", "r2": "F2"})
+        # One call per changed row: the fixed r2, and r1 back in the queue (its cell left
+        # with it); r0 never again.
+        assert sorted(calls.read_text().split()) == ["f0", "f2", "t1", "t1", "t2"]
+    finally:
+        job.cancel()
+
+
 def test_follow_job_keeps_a_join_with_live_fixes_up_to_date(p):
     def upper(x: str) -> str:
         return x.upper()
