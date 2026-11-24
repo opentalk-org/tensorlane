@@ -1003,8 +1003,9 @@ mod tests {
         );
     }
 
-    /// The graph of `examples/speech/benchmark` (`_reference_graph` and `_sample_graph`):
-    /// the same five scorer ops run on `references` and on `samples`.
+    /// The graph of the TTS benchmark (its own repository; `tts_benchmark/run.py`,
+    /// `_reference_graph` and `_sample_graph`): the same five scorer ops run on `references`
+    /// and on `samples`.
     fn benchmark() -> GraphSpec {
         use serde_json::{Value, json};
         const SCORERS: [&str; 5] = ["acoustic", "asr", "voice", "utmos", "pesq"];
