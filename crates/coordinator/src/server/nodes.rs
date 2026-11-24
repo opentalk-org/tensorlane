@@ -241,6 +241,7 @@ impl Server {
                     for l in lost.into_iter().rev() {
                         c.queue.push_front(l.range);
                     }
+                    self.leases_changed.notify_waiters();
                 }
             }
             // A split job's home node holds the merge of every lease's rows: the job fails.

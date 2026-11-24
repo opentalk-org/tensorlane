@@ -334,7 +334,10 @@ fn trace(
     tracing::trace!(
         target: "fgp",
         "conn={conn} {dir} {} transport={} seq={} frame={frame} body={} body_bytes={}{}",
-        m.name(),
+        match m {
+            Message::Request { method, .. } => format!("{}({method})", m.name()),
+            _ => m.name().to_string(),
+        },
         kind.as_str(),
         m.request_seq()
             .or(m.reply_seq())

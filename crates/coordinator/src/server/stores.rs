@@ -232,6 +232,7 @@ impl Server {
                     for l in gone.into_iter().rev() {
                         c.queue.push_front(l.range);
                     }
+                    self.leases_changed.notify_waiters();
                     leases_lost.push(id.clone());
                 }
                 let runs_home = j.home.as_deref() == Some(node)

@@ -1,6 +1,9 @@
 use super::placement::record_failure;
 use super::*;
 
+/// How long a node's ask for a lease waits while every range runs elsewhere.
+const LEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
 impl Server {
     pub(super) async fn node_call(
         &self,
@@ -103,9 +106,18 @@ impl Server {
                 Ok(Value::Null)
             }
             "next_chunk" => {
-                let next = self
-                    .next_chunk(arg_str(args, "job")?, arg_str(args, "node")?)
-                    .await?;
+                // While every range runs elsewhere the answer waits for a lease to end or
+                // come back, up to `LEASE_WAIT` (a stalled lease may then move here).
+                let (job, node) = (arg_str(args, "job")?, arg_str(args, "node")?);
+                let until = tokio::time::Instant::now() + LEASE_WAIT;
+                let next = loop {
+                    let changed = self.leases_changed.notified();
+                    let next = self.next_chunk(job, node).await?;
+                    if !matches!(next, Some(None)) || tokio::time::Instant::now() >= until {
+                        break next;
+                    }
+                    let _ = tokio::time::timeout_at(until, changed).await;
+                };
                 Ok(match next {
                     Some(Some((r, g))) => json!({"range": r, "generation": g}),
                     Some(None) => json!({"wait": true}),
@@ -175,8 +187,15 @@ impl Server {
                 Ok(Value::Null)
             }
             "index_cache" => {
+                // Folding a cache's key index is upkeep: its job ends without waiting for
+                // it (lookups read the unindexed tail).
                 let host = self.project(project()?).await?;
-                host.coordinator.index_cache(arg_str(args, "op")?).await?;
+                let op = arg_str(args, "op")?.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = host.coordinator.index_cache(&op).await {
+                        tracing::warn!(%op, "indexing an op cache: {e}");
+                    }
+                });
                 Ok(Value::Null)
             }
             "record_call" => {

@@ -278,6 +278,9 @@ pub struct Server {
     projects: tokio::sync::Mutex<HashMap<String, Arc<ProjectHost>>>,
     nodes: Mutex<BTreeMap<String, Arc<NodeEntry>>>,
     jobs: Mutex<HashMap<String, JobEntry>>,
+    /// Woken when a lease ends or returns to its job's queue, or a job ends: a node asking
+    /// for a lease while every range runs elsewhere waits on it for its answer.
+    leases_changed: tokio::sync::Notify,
     /// Per project, the node that last finished each partition range: its disk cache likely
     /// holds that range's data, so its next lease prefers it.
     held: Mutex<HashMap<String, Vec<(PartitionRange, String)>>>,
@@ -416,6 +419,7 @@ impl Server {
             nodes: Mutex::default(),
             reloaded: durable.jobs.keys().cloned().collect(),
             jobs: Mutex::new(durable.jobs),
+            leases_changed: tokio::sync::Notify::new(),
             held: Mutex::default(),
             generation: AtomicU64::new(durable.generation.max(1)),
             next_node: AtomicU64::new(1),

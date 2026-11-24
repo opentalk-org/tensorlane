@@ -187,7 +187,7 @@ impl NodeHost {
                     if over {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    // The coordinator held the answer until a lease changed: ask again.
                     continue;
                 }
                 more.store(true, Ordering::SeqCst);

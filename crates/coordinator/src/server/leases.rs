@@ -656,6 +656,7 @@ impl Server {
             }
             (project, lease, outcome, home.filter(|_| stop_home))
         };
+        self.leases_changed.notify_waiters();
         if let Some(home) = stop_home {
             self.cancel_on(&[home], job).await;
         }
@@ -701,6 +702,7 @@ impl Server {
 
     /// Tell every node runtime a job ended.
     pub(super) async fn job_done(&self, job: &str) {
+        self.leases_changed.notify_waiters();
         let done = Message::Request {
             seq: 0,
             method: "job_done".into(),

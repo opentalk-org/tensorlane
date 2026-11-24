@@ -1054,15 +1054,14 @@ impl ProgressReports {
     async fn send(&self) {
         let _sending = self.sending.lock().await;
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
-        for (op, delta) in pending {
-            let _ = self
-                .coord
-                .call(
-                    "progress",
-                    json!({"project": self.project, "job": self.job, "op": op, "delta": delta}),
-                )
-                .await;
-        }
+        // Deltas add up: every op's goes at once, one round trip for all of them.
+        futures::future::join_all(pending.into_iter().map(|(op, delta)| {
+            self.coord.call(
+                "progress",
+                json!({"project": self.project, "job": self.job, "op": op, "delta": delta}),
+            )
+        }))
+        .await;
     }
 }
 

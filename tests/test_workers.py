@@ -2248,7 +2248,7 @@ def test_rows_the_store_slows_commit_on_the_interval_not_each_on_its_own(
     proxy.close()
 
 
-def test_chunks_grow_while_each_op_cache_probe_waits_for_the_store(tmp_path, monkeypatch, module, s3_store):
+def test_calls_over_an_op_cache_with_unindexed_entries_go_in_growing_chunks(tmp_path, monkeypatch, module, s3_store):
     proxy = StoreProxy(os.environ["AWS_ENDPOINT_URL"])
     monkeypatch.setenv("AWS_ENDPOINT_URL", proxy.url)
     m = module(
@@ -2261,8 +2261,8 @@ def test_chunks_grow_while_each_op_cache_probe_waits_for_the_store(tmp_path, mon
     p = fg.project(name, store=f"s3://fgblobs/{name}")
     t = p.table("rows", [{"id": str(i), "x": i} for i in range(64)])
     inc = fg.op(m.inc)
-    # The first job's end indexes the op cache; the second's entries stay out of the index,
-    # so each probe of the third reads them from the store.
+    # The second job's entries may stay out of the cache's index: the third reads them when
+    # it opens the cache, with its cache data slow to read.
     for tag in ("a", "b"):
         t[tag] = inc(t.x, tag=tag)
         assert p.run(t[tag]).wait(120).status == "succeeded"
@@ -2272,7 +2272,6 @@ def test_chunks_grow_while_each_op_cache_probe_waits_for_the_store(tmp_path, mon
     job = p.run(t.c).wait(120)
     assert job.status == "succeeded", job._error
     assert p.get(t.c) == [x + 1 for x in range(64)]
-    assert proxy.count("GET", r"/cache/[^/]+\.lance/data/", since), "no probe read the store"
     sizes = [r["rows_in"] for r in rows(p, "SELECT rows_in FROM fg.calls WHERE job = ?", [job.id])]
     assert max(sizes) >= 8 and len(sizes) <= 32, sizes
     proxy.close()

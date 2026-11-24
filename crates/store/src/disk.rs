@@ -742,7 +742,12 @@ impl ObjectStore for Cached {
             && options.if_modified_since.is_none()
             && options.if_unmodified_since.is_none()
             && options.version.is_none();
-        if plain && written_once(location) {
+        // Files the disk cache keeps go through it; the others small enough through memory.
+        let on_disk = self
+            .cache
+            .rel(location)
+            .is_some_and(|rel| !matches!(self.cache.of(rel, false), Use::None));
+        if plain && !on_disk && written_once(location) {
             let held = self
                 .cache
                 .small
