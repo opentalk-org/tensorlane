@@ -52,5 +52,4 @@ cache-keys = [
     { file = "../Cargo.lock" },
     { file = "../apps/**/*.rs" },
     { file = "../crates/**/*.rs" },
-    { file = "../features/**/*.rs" },
 ]

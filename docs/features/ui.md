@@ -31,7 +31,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
   and their columns: their readers compute them in each job). A 1→N op is solid
   whether or not it is named: the node runtime commits and caches its rows either way.
 - **Layout.** ELK's layered algorithm (elkjs 0.9.3, vendored in
-  `features/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
+  `crates/ui/vendor/elkjs` under EPL-2.0 and served at `/elk.js`) lays them out left to
   right:
   - Coffman–Graham layering keeps ops that read the same input in one column;
   - Brandes–Köpf placement centres each card among its neighbours;
@@ -128,7 +128,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 
 ```text
 ┌──────────────┐  GET /           ┌──────────────────────────┐   --store: the catalog and
-│ browser      │  GET /graph?job  │ fg ui (features/ui)      │   the tables, read in this
+│ browser      │  GET /graph?job  │ fg ui (crates/ui)      │   the tables, read in this
 │ boxes, SVG,  │  GET /progress   │ 127.0.0.1:<port>         │   process
 │ estimates    │  GET /sizes      │ token + Host check       │   --cluster: the coordinator's
 │              │  GET /storage    │                          │   graph, status and progress

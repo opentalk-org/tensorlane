@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "features/*", "apps/*", "benches"]
+members = ["crates/*", "apps/*", "benches"]
 exclude = ["crates/deps-dylib"]
 
 [workspace.package]
@@ -15,7 +15,7 @@ fg-protocol = { path = "crates/protocol" }
 fg-store = { path = "crates/store" }
 fg-testing = { path = "crates/testing" }
 fg-graph = { path = "crates/graph" }
-fg-ui = { path = "features/ui" }
+fg-ui = { path = "crates/ui" }
 fg-coordinator = { path = "crates/coordinator" }
 fg-node = { path = "crates/node" }
 fg = { path = "apps/fg" }
