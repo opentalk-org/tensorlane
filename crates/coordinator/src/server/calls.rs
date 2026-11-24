@@ -422,7 +422,13 @@ impl Server {
                     return Ok(json!({"missing": missing}));
                 }
                 let req: RunRequest = parse(arg(&args, "request")?)?;
-                json!(self.submit(project, &host, req).await?)
+                let id = self.submit(project, &host, req).await?;
+                // A job that ended at submit (every listed cell a hit) says so: its client
+                // does not ask again to learn it.
+                match self.jobs.lock().unwrap().contains_key(&id) {
+                    true => json!(id),
+                    false => json!({"id": id, "ended": "succeeded"}),
+                }
             }
             "actor_open" => self.actor_open(project, &host, &args).await?,
             "status" => json!(host.status(arg_str(&args, "job")?).await?),

@@ -45,6 +45,9 @@ pub struct Client {
     /// Blobs a run names but that were not uploaded (`defer_blob`): `submit` sends their
     /// hashes and uploads only those the coordinator reports missing.
     deferred: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    /// Jobs that ended when they were submitted (every cell a hit), with their status:
+    /// waiting for one asks nothing.
+    ended: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// Coordinator calls that do the same when sent twice: a call whose connection dropped
@@ -288,6 +291,7 @@ impl Client {
             data: Mutex::default(),
             unsettled: AtomicBool::new(false),
             deferred: Mutex::default(),
+            ended: Mutex::default(),
         })
     }
 
@@ -416,6 +420,14 @@ impl Client {
             reply = self.call(py, "submit", args)?;
         }
         self.deferred.lock().unwrap().clear();
+        if let (Some(id), Some(status)) = (reply["id"].as_str(), reply["ended"].as_str()) {
+            let id = id.to_string();
+            self.ended
+                .lock()
+                .unwrap()
+                .insert(id.clone(), status.to_string());
+            return Ok(id);
+        }
         de(reply)
     }
 
@@ -436,6 +448,9 @@ impl Client {
 
     #[pyo3(signature = (job_id, timeout=None))]
     fn wait(&self, py: Python<'_>, job_id: String, timeout: Option<f64>) -> PyResult<String> {
+        if let Some(status) = self.ended.lock().unwrap().get(&job_id) {
+            return Ok(status.clone());
+        }
         de(self.call(py, "wait", json!({"job": job_id, "timeout": timeout}))?)
     }
 
