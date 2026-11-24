@@ -1,12 +1,11 @@
 //! Commit logs' rows for op caches and append-only system tables, joined into one Lance
-//! commit per table over `WINDOW`. A commit's CPU goes mostly to the commit itself (its
-//! manifest, data file and transaction), not to its rows, so the logs of several nodes cost
-//! about one commit. A log is durable before its build, so the window delays only its reply
-//! and when its rows become visible.
+//! commit per table: a log's rows commit at once, and the rows of logs that arrive while a
+//! commit of the table runs go together in the next. A commit's CPU goes mostly to the
+//! commit itself (its manifest, data file and transaction), not to its rows, so the logs of
+//! several nodes cost about one commit, with no wait when one log comes alone.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use fg_core::{Error, Result};
@@ -14,15 +13,13 @@ use fg_store::partitions::{Mark, marks_property};
 use fg_store::tables::Tables;
 use tokio::sync::oneshot;
 
-/// How long the first log's rows for a table wait for other logs' rows.
-pub(crate) const WINDOW: Duration = Duration::from_millis(100);
-
 /// Whether a table takes only appends of new rows from commit logs.
 pub(crate) fn append_only(table: &str) -> bool {
     table.starts_with("cache:") || fg_store::system::APPENDED_TABLES.contains(&table)
 }
 
-/// The logs' rows waiting for their table's next commit.
+/// The logs' rows waiting for their table's next commit. A table is in the map while a
+/// commit of it runs.
 #[derive(Default)]
 pub(crate) struct Appends {
     waiting: Mutex<HashMap<String, Vec<Waiting>>>,
@@ -44,8 +41,8 @@ pub(crate) struct Appended {
 }
 
 impl Appends {
-    /// Append one log's rows to `table` (`mark` names them in the commit) with the rows of
-    /// other logs that arrive within `WINDOW` of the first.
+    /// Append one log's rows to `table` (`mark` names them in the commit), with the rows of
+    /// the other logs that arrive before the commit starts.
     pub(crate) async fn append(
         self: &Arc<Self>,
         tables: &Arc<Tables>,
@@ -54,18 +51,32 @@ impl Appends {
         mark: Mark,
     ) -> Result<Appended> {
         let (done, appended) = oneshot::channel();
-        let first = {
+        let idle = {
             let mut waiting = self.waiting.lock().unwrap();
+            let idle = !waiting.contains_key(table);
             let queue = waiting.entry(table.to_string()).or_default();
             queue.push(Waiting { rows, mark, done });
-            queue.len() == 1
+            idle
         };
-        if first {
+        // No commit of the table runs: one starts now and takes every queued log's rows,
+        // again until none are queued.
+        if idle {
             let (me, tables, table) = (self.clone(), tables.clone(), table.to_string());
             tokio::spawn(async move {
-                tokio::time::sleep(WINDOW).await;
-                let joined = me.waiting.lock().unwrap().remove(&table);
-                flush(&tables, &table, joined.unwrap_or_default()).await;
+                loop {
+                    let joined = {
+                        let mut waiting = me.waiting.lock().unwrap();
+                        let queue = waiting.get_mut(&table).map(std::mem::take);
+                        match queue {
+                            Some(q) if !q.is_empty() => q,
+                            _ => {
+                                waiting.remove(&table);
+                                break;
+                            }
+                        }
+                    };
+                    flush(&tables, &table, joined).await;
+                }
             });
         }
         appended
