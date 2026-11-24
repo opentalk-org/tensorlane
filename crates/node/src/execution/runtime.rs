@@ -45,7 +45,8 @@ pub struct Ctx {
     done: Mutex<HashMap<String, watch::Receiver<bool>>>,
     /// Tables whose stage ran in this job: the version it left (its rows with this job's
     /// cells), set before `done`.
-    finished_at: Mutex<HashMap<String, u64>>,
+    /// Tables whose stage in this job ended (`finished_version`).
+    finished_at: Mutex<std::collections::HashSet<String>>,
     /// A row failed somewhere in the job (`report_errors`, a failed cell).
     pub(crate) failed_rows: std::sync::atomic::AtomicBool,
     /// Coverage of per-row readers (1→N ops), recorded when the job ends with no failed row:
@@ -230,8 +231,11 @@ impl Ctx {
     }
 
     /// After `wait_done`: the version a table's stage in this job left, if one ran.
-    pub fn finished_version(&self, table: &str) -> Option<u64> {
-        self.finished_at.lock().unwrap().get(table).copied()
+    pub async fn finished_version(&self, table: &str) -> Result<Option<u64>> {
+        if !self.finished_at.lock().unwrap().contains(table) {
+            return Ok(None);
+        }
+        self.tables.latest_version(table).await
     }
 
     pub fn check_cancelled(&self) -> Result<()> {
@@ -777,10 +781,8 @@ impl NodeRuntime {
                         r = merged => r,
                         _ = ctx2.cancelled() => Err(Error::Cancelled),
                     };
-                    if r.is_ok()
-                        && let Some(v) = ctx2.tables.latest_version(&table).await?
-                    {
-                        ctx2.finished_at.lock().unwrap().insert(table, v);
+                    if r.is_ok() {
+                        ctx2.finished_at.lock().unwrap().insert(table);
                     }
                     let _ = done.send(r.is_ok());
                     r
@@ -798,10 +800,8 @@ impl NodeRuntime {
             let (ctx2, table) = (ctx.clone(), t.clone());
             set.spawn(blamed(blame_table(&index, t), async move {
                 let r = stage.run(ctx2.clone(), input, outs).await;
-                if r.is_ok()
-                    && let Some(v) = ctx2.tables.latest_version(&table).await?
-                {
-                    ctx2.finished_at.lock().unwrap().insert(table, v);
+                if r.is_ok() {
+                    ctx2.finished_at.lock().unwrap().insert(table);
                 }
                 let _ = done.send(r.is_ok());
                 r

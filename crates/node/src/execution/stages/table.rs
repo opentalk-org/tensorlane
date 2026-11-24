@@ -741,7 +741,9 @@ impl TableStage {
                     this.follow_edits(&ctx, &outs, read_version).await?;
                 }
                 if read_version > 0 && consumers.is_some() {
-                    this.finish_sinks(&ctx).await?;
+                    // The calls' records commit in the same log as the cells.
+                    this.record_hits(&ctx);
+                    futures::try_join!(this.finish_sinks(&ctx), ctx.system.flush())?;
                     if let Some(cs) = consumers.filter(|cs| !cs.is_empty() && !read.is_empty()) {
                         this.record_coverage(&ctx, cs, read_version, read).await?;
                     }
@@ -758,11 +760,16 @@ impl TableStage {
             }
         }
         this.finish_sinks(&ctx).await?;
-        for c in &this.columns {
-            c.hits_only
-                .record(&ctx, &c.op.name, c.op_key, Some(c.call_args.clone()));
-        }
+        this.record_hits(&ctx);
         Ok(())
+    }
+
+    /// The `fg.calls` record of each column whose every cell was a hit (once).
+    fn record_hits(&self, ctx: &Ctx) {
+        for c in &self.columns {
+            c.hits_only
+                .record(ctx, &c.op.name, c.op_key, Some(c.call_args.clone()));
+        }
     }
 
     async fn finish_sinks(&self, ctx: &Arc<Ctx>) -> Result<()> {

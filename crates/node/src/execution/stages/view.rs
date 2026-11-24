@@ -466,7 +466,7 @@ impl ViewStage {
         for t in &self.inputs {
             // A fixed input whose columns this job computed: its rows with those cells.
             let version = match ctx.plan.fixed.get(t) {
-                Some(f) => ctx.finished_version(t).unwrap_or(*f),
+                Some(f) => ctx.finished_version(t).await?.unwrap_or(*f),
                 None => ctx.tables.latest_version(t).await?.unwrap_or(0),
             };
             v.insert(t.clone(), version);
@@ -1694,7 +1694,7 @@ impl ViewStage {
         {
             if let Some(v) = fixed.get_mut(t) {
                 ctx.wait_done(t).await?;
-                *v = ctx.finished_version(t).unwrap_or(*v);
+                *v = ctx.finished_version(t).await?.unwrap_or(*v);
             }
         }
         // Live inputs read as lookups: once complete, at their latest version.
