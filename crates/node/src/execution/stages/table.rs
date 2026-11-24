@@ -802,8 +802,9 @@ impl TableStage {
                 }
             }
         }
-        this.finish_sinks(&ctx).await?;
+        // The hit records go in the log of the stage's last writes.
         this.record_hits(&ctx);
+        this.finish_sinks(&ctx).await?;
         Ok(())
     }
 
