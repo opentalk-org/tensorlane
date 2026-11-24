@@ -260,7 +260,7 @@ impl Ctx {
     }
 
     pub fn refresh(&self, op: &str) -> bool {
-        self.plan.refresh.contains(op)
+        self.plan.refreshes(op)
     }
 
     /// Record the end of a call node (sources, streaming and value calls).
@@ -551,11 +551,7 @@ impl NodeRuntime {
         let mut keep = Vec::new();
         let mut hits = Vec::new();
         for l in std::mem::take(&mut plan.loops) {
-            let refreshed = plan
-                .graph
-                .ops
-                .iter()
-                .any(|o| plan.refresh.contains(&o.name));
+            let refreshed = plan.graph.ops.iter().any(|o| plan.refreshes(&o.name));
             let hit = !refreshed
                 && !plan.follow
                 && control
@@ -1367,7 +1363,7 @@ async fn skip_unread(mut plan: JobPlan, control: &Arc<dyn ControlPlane>) -> Resu
         };
         producer
             .and_then(|n| index.op_of(n))
-            .is_some_and(|o| plan.refresh.contains(&o.name))
+            .is_some_and(|o| plan.refreshes(&o.name))
     };
     let mut hits = BTreeSet::new();
     for (id, call) in &plan.calls {

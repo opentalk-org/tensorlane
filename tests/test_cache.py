@@ -946,6 +946,29 @@ def test_keep_names_an_op_with_earlier_code(p, module):
         p.run(docs.score, keep=[score], refresh=[score])
 
 
+def test_refresh_a_slice_recomputes_only_its_rows_and_what_reads_them(p, module):
+    m = module(CODE.format(scale=1))
+    rows_in = [{"id": "a", "text": "aa", "lang": "pl"}, {"id": "b", "text": "bbb", "lang": "en"},
+               {"id": "c", "text": "c", "lang": "pl"}, {"id": "d", "text": "dddd", "lang": "en"}]
+    docs = p.table("docs", rows_in)
+    docs["score"] = fg.op(m.score)(docs.text)
+    docs["twice"] = fg.op(double)(docs.score)
+    p.run(docs).wait()
+    m = module(CODE.format(scale=10))  # a fix that changes only Polish rows, in effect
+    score = fg.op(m.score)
+    docs["score"] = score(docs.text)
+    docs["twice"] = fg.op(double)(docs.score)
+    pl = p.view("pl", "SELECT _id FROM docs WHERE lang = 'pl'", store=False)
+    j = p.run(docs, keep=[score], refresh={score: pl}).wait()
+    assert j.status == "succeeded"
+    assert progress(j)["score"]["done"] == 2, "only the slice's rows compute"
+    assert progress(j)["double"]["done"] == 2, "and the cells that read them"
+    got = {r["_id"]: (r["score"], r["twice"]) for r in rows(p, "SELECT _id, score, twice FROM docs")}
+    assert got == {"a": (20, 40), "b": (3, 6), "c": (10, 20), "d": (4, 8)}, "other rows keep theirs"
+    with pytest.raises(TypeError, match="refresh=.op: slice."):
+        p.run(docs, refresh={score: "pl"})
+
+
 def test_editing_a_row_recomputes_only_it(p, module):
     m = module(CODE.format(scale=1))
     docs = p.table("docs", [{"id": "a", "text": "aa"}, {"id": "b", "text": "b"}])

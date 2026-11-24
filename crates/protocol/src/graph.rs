@@ -397,6 +397,14 @@ pub enum Target {
     Node { node: String },
 }
 
+/// A slice: a view of row `_id`s, evaluated when the job is planned.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SliceSpec {
+    pub sql: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+}
+
 /// `p.run(...)` as sent to the coordinator.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRequest {
@@ -404,6 +412,10 @@ pub struct RunRequest {
     pub targets: Vec<Target>,
     pub follow: bool,
     pub refresh: Vec<String>,
+    /// `p.run(refresh={op: slice})`: op name → the slice view's SQL and parameters, whose
+    /// rows' cells of the op are computed again (rule 8).
+    #[serde(default)]
+    pub slices: BTreeMap<String, SliceSpec>,
     /// Ops whose code keeps the cells of their previous code (`p.run(keep=)`).
     #[serde(default)]
     pub keep: Vec<String>,
@@ -456,6 +468,10 @@ pub struct JobPlan {
     /// Recipe version per `table.column`, pinned at submit.
     pub recipes: BTreeMap<String, String>,
     pub refresh: BTreeSet<String>,
+    /// Op → the `_id`s of the rows whose cells of it are computed again (`refresh={op:
+    /// slice}`, evaluated at planning). A per-row op refreshes only them; any other whole.
+    #[serde(default)]
+    pub slices: BTreeMap<String, Vec<String>>,
     pub limit: Option<u64>,
     /// The code key (hex) of each part its listed nodes write, by table then part ("" its
     /// rows, else a column): commit logs carry them for a catalog rebuilt from the logs.
@@ -551,6 +567,13 @@ pub struct SplitPlan {
     pub tailed: BTreeSet<String>,
     /// The partition leases, each one ordered stream of rows into the home node.
     pub ranges: Vec<fg_core::PartitionRange>,
+}
+
+impl JobPlan {
+    /// Whether `op`'s cells are computed again on some or all rows (`refresh=`).
+    pub fn refreshes(&self, op: &str) -> bool {
+        self.refresh.contains(op) || self.slices.contains_key(op)
+    }
 }
 
 impl JobPlan {

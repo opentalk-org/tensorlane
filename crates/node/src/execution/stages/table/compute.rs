@@ -29,6 +29,14 @@ impl TableStage {
         let keys = cell_keys(&c.key_base, &arrays, &stream_ids, n);
         let ids = strings(&batch, "_id");
         let refresh = looped || c.refreshed;
+        // `refresh={op: slice}`: the slice's rows take no hit.
+        let sliced: Vec<bool> = match &c.slice {
+            Some(s) => ids
+                .iter()
+                .map(|id| id.as_deref().is_some_and(|id| s.contains(id)))
+                .collect(),
+            None => vec![false; n],
+        };
         let recipe = ctx.recipe(&self.table, &c.name).and_then(Key::from_hex);
 
         // Probe 1: the row already holds this cell under this key (a rerun reading its own table),
@@ -42,7 +50,7 @@ impl TableStage {
             let stamps = batch.column_by_name(&internal_recipe_column(&c.name));
             let current = recipe.map(|k| k.stored());
             for (i, hit) in merge_probe(&keys, k.as_ref()).into_iter().enumerate() {
-                if !hit || failed[i] {
+                if !hit || failed[i] || sliced[i] {
                     continue;
                 }
                 match stamps.map(|rc| key_at(rc.as_ref(), i)) {
@@ -55,7 +63,7 @@ impl TableStage {
         }
         // Probe 2: the op cache, for any table's rows.
         let want: Vec<Key> = (0..n)
-            .filter(|i| !failed[*i] && source[*i].is_none())
+            .filter(|i| !failed[*i] && !sliced[*i] && source[*i].is_none())
             .map(|i| keys[i])
             .collect();
         let mut cached_batch: Option<RecordBatch> = None;
@@ -77,6 +85,7 @@ impl TableStage {
                 }
                 for i in 0..n {
                     if !failed[i]
+                        && !sliced[i]
                         && source[i].is_none()
                         && let Some(j) = at.get(&keys[i].stored())
                     {
@@ -286,7 +295,8 @@ impl TableStage {
                     set_column(&entry, "value", v.column(vi).clone(), meta.clone())?
                 };
                 let sink = ctx.sink(&format!("cache:{}", c.op.name));
-                if c.refreshed {
+                // The replaced keys are tombstoned: a table holding their old cells misses.
+                if c.refreshed || c.slice.is_some() {
                     let ok_keys = ok.iter().map(|j| keys[misses[*j as usize] as usize]);
                     sink.write(Write::Delete(entries_of(ok_keys))).await?;
                 }

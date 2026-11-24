@@ -170,7 +170,7 @@ class Project:
         (`fg node --runtime`), with the same keys."""
 
     def run(self, *targets: "Column | Table | Value", follow: bool = False,
-            refresh: Sequence["Op"] = (), keep: Sequence["Op"] = (),
+            refresh: Sequence["Op"] | Mapping["Op", "Table"] = (), keep: Sequence["Op"] = (),
             limit: int | None = None, name: str | None = None) -> "Job":
         """Run the nodes that produced the targets. Nothing else runs. A Table is the whole
         dataset: the node producing its rows and every current column. A Column is its op.
@@ -188,7 +188,10 @@ class Project:
         follow: a continuous job: listed nodes keep consuming new rows, on the cluster,
         across client exit and restarts, until job.cancel(); never-ending sources make
         schedules and sensors. refresh: ignore cache for these
-        ops. keep: these ops' code changed without changing results (e.g. made faster): their
+        ops; {op: slice}: only on the slice's rows (a p.view of _ids, evaluated when the job
+        starts), with the cells that read them, other rows hit (a streaming, N→1 or 1→N op
+        refreshes whole); the replaced cache entries go, so another table holding them
+        misses when it runs; with keep=[op], its other rows keep their cells. keep: these ops' code changed without changing results (e.g. made faster): their
         rows computed by the code they last ran with stay cached, in this and later runs,
         until their code changes again (fg.ops.keeps); a DDP group op cannot be kept. limit: at most N rows from each root the run reads (listed sources, editable
         tables; dev runs); a run without limit never reads its sample (docs/design.md 3.9).

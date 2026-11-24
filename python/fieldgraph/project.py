@@ -489,7 +489,7 @@ class Project:
         self,
         *targets: Column | Table | Value,
         follow: bool = False,
-        refresh: Sequence[Op] = (),
+        refresh: Sequence[Op] | Mapping[Op, Table] = (),
         keep: Sequence[Op] = (),
         limit: int | None = None,
         name: str | None = None,
@@ -500,12 +500,21 @@ class Project:
             raise ValueError("p.run needs at least one target")
         if limit is not None and (not isinstance(limit, int) or limit < 1):
             raise ValueError("limit= is a positive int")
+        slices: dict[str, dict] = {}
+        if isinstance(refresh, Mapping):
+            for op, view in refresh.items():
+                node = getattr(view, "_node", None)
+                if not isinstance(op, Op) or not isinstance(node, ViewNode):
+                    raise TypeError("refresh={op: slice} maps Ops to views of row _ids (p.view)")
+                slices[op.name] = {"sql": node.sql, "params": _sql_params(node.params)}
+            refresh = ()
         for name_, ops in (("refresh", refresh), ("keep", keep)):
             for r in ops:
                 if not isinstance(r, Op):
                     raise TypeError(f"{name_}= takes Ops")
         request = self._run_request(
-            targets, follow=follow, refresh=refresh, keep=keep, limit=limit, name=name
+            targets, follow=follow, refresh=refresh, keep=keep, limit=limit, name=name,
+            slices=slices,
         )
         return Job(self, self._runtime.submit(request))
 
@@ -532,6 +541,7 @@ class Project:
         limit: int | None = None,
         name: str | None = None,
         idle_ms: int | None = None,
+        slices: Mapping[str, dict] | None = None,
     ) -> str:
         """The JSON run request of a job over `targets`."""
         envs = self._op_envs()
@@ -576,6 +586,7 @@ class Project:
             "targets": target_specs,
             "follow": follow,
             "refresh": [r.name for r in refresh],
+            "slices": dict(slices or {}),
             "keep": [k.name for k in keep],
             "limit": limit,
             "name": name,

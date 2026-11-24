@@ -732,6 +732,7 @@ impl Server {
             fixed: Default::default(),
             recipes: Default::default(),
             refresh: Default::default(),
+            slices: Default::default(),
             limit: None,
             codes: Default::default(),
             follow: false,

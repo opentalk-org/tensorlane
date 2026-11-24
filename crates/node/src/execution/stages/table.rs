@@ -69,6 +69,8 @@ pub(crate) struct ColumnPlan {
     hits_only: super::Hits,
     /// In `refresh=`, or reads a refreshed column by identity: computes every cell.
     refreshed: bool,
+    /// `refresh={op: slice}`: the `_id`s of the rows whose cells it computes again.
+    slice: Option<Arc<std::collections::HashSet<String>>>,
     /// Read only by later columns of this stage: computed for the rows where one misses.
     lazy: bool,
 }
@@ -303,6 +305,7 @@ impl TableStage {
                 call_args: Arc::default(),
                 hits_only: Default::default(),
                 refreshed: false,
+                slice: None,
                 lazy: false,
             });
         }
@@ -382,13 +385,19 @@ impl TableStage {
     fn plan_lazy(&mut self, ctx: &Ctx, outs: &[Reader]) {
         for i in 0..self.columns.len() {
             let c = &self.columns[i];
-            let refreshed = ctx.refresh(&c.op.name)
+            let refreshed = ctx.plan.refresh.contains(&c.op.name)
                 || c.args.iter().any(|a| {
                     matches!(&a.value, ArgValue::Column { column, .. }
                         if self.columns[..i].iter().any(|o| &o.name == column && o.keep == Keep::Identity && o.refreshed))
                 });
+            let slice = ctx
+                .plan
+                .slices
+                .get(&c.op.name)
+                .map(|ids| Arc::new(ids.iter().cloned().collect()));
             let c = &mut self.columns[i];
             c.refreshed = refreshed;
+            c.slice = slice;
             if matches!(c.keep, Keep::Value)
                 && ctx.plan.loop_of(&c.node).is_none()
                 && !c

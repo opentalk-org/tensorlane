@@ -1149,9 +1149,22 @@ impl Coordinator {
                     (t.clone(), rows)
                 })
                 .collect();
+        // Slices are evaluated now, at job start (rule 8); refreshing an op whole wins.
+        let mut slices = BTreeMap::new();
+        for (op, s) in &req.slices {
+            if !req.graph.ops.iter().any(|o| &o.name == op) {
+                return Err(Error::Planning(format!(
+                    "refresh={{{op}: ...}}: no op named {op} runs in this job"
+                )));
+            }
+            if !req.refresh.contains(op) {
+                slices.insert(op.clone(), self.slice_ids(s).await?);
+            }
+        }
         let plan = JobPlan {
             job_id,
             new_tables,
+            slices,
             sizes,
             manifests,
             coverage,
@@ -1182,6 +1195,31 @@ impl Coordinator {
         Ok(plan)
     }
 
+    /// The `_id`s of the rows of a slice view.
+    async fn slice_ids(&self, s: &fg_protocol::SliceSpec) -> Result<Vec<String>> {
+        let params = fg_store::sql::Params::from_json(Some(&s.params.to_string()))?;
+        let sql = format!("SELECT _id FROM ({}) AS __slice", s.sql);
+        let df = self
+            .sql
+            .dataframe(&sql, &params, &fg_store::sql::Snapshot::default())
+            .await?;
+        let batches = df.collect().await.map_err(Error::storage)?;
+        let mut ids = Vec::new();
+        for b in &batches {
+            let col = datafusion::arrow::compute::cast(
+                b.column(0),
+                &datafusion::arrow::datatypes::DataType::Utf8,
+            )
+            .map_err(Error::storage)?;
+            let col = col
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::StringArray>()
+                .ok_or_else(|| Error::Sql("a slice's _id is not text".into()))?;
+            ids.extend(col.iter().flatten().map(str::to_string));
+        }
+        Ok(ids)
+    }
+
     /// The fingerprint of a plan whose nodes do nothing but cells of stored columns (no
     /// loops, follow, limit, refresh, Value or stream arguments, new tables): what its table
     /// stages build from it is a function of it alone.
@@ -1190,6 +1228,7 @@ impl Coordinator {
             || plan.follow
             || plan.limit.is_some()
             || !plan.refresh.is_empty()
+            || !plan.slices.is_empty()
             || plan.split.is_some()
             || plan.partition.is_some()
             || !plan.new_tables.is_empty()

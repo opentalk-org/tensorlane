@@ -19,9 +19,9 @@ pub use frame::{
 };
 pub use graph::{
     ArgSpec, ArgValue, BY_BUCKETS, BatchSpec, CallPlan, CodeRef, Cost, DEFAULT_WORKER, GraphSpec,
-    JobPlan, LoopPlan, NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SourceArm, SplitPlan,
-    StoreUse, TableSource, TableSpec, Target, WorkerSpec, Writer, WriterRows, group_op_key,
-    worker_specs,
+    JobPlan, LoopPlan, NodeKind, NodeSpec, OpSpec, RunRequest, Shape, SliceSpec, SourceArm,
+    SplitPlan, StoreUse, TableSource, TableSpec, Target, WorkerSpec, Writer, WriterRows,
+    group_op_key, worker_specs,
 };
 
 pub use message::{BatchMode, Message, RankPlace, Resources, SQL_WINDOW, StreamStart, WireError};
