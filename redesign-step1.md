@@ -395,3 +395,13 @@ test files, never the full suite. Cluster cases run on `benches/cluster_sim.py` 
 - **1d, compaction case.** 1,000 rows plus 64 one-row append-and-run steps (two compactions);
   no step reads more than 64 rows. Without the carry the step after a compaction reads 1,064.
   The Purge case reads 0 and fails without the carry too.
+- **1f, small tables.** A split job leases fragments only when its tables hold at least two
+  fragments per node; smaller tables keep the row split (`JobPlan.split_rows`), since a
+  whole run on the home node did not use other nodes' workers (test_partitions). Labels in
+  `fg.calls.partition` stay the root `_id` partition.
+- **Measured at the end (100k rows, `benches/redesign_baseline.py rerun`, debug build).**
+  Rerun with nothing new: 0.52 s at 0.2 ms, 5.6 s at 150 ms (baseline 6.4 s). 1,000 appended:
+  first row 6.0 s, done 15.8 s at 150 ms (baseline 6.1 / 16.0 s). The ≈ 3.5 s rerun of §5
+  needs the job to end at planning, which needs coverage read by the coordinator; not
+  built. The time left is sequential round trips (submit 2.4 s at 150 ms), which step 4
+  removes.
