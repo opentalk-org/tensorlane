@@ -2638,7 +2638,9 @@ def test_a_node_runs_workers_within_its_memory_limit_and_says_why_one_waits(
     tb.append([{"id": "1", "x": 2, "text": "w"}])
     failed = b.run(tb.d).wait(120)
     assert failed.status == "failed", failed.status
-    assert re.search(r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB", failed._error)
+    assert re.search(
+        r"big.*memory=4TB is more than the memory limit of every node.*small 1.0 GB", failed._error
+    )
 
 
 def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypatch):
@@ -2706,9 +2708,11 @@ def test_fg_node_check_lists_what_the_machine_lacks():
         timeout=60,
     )
     lines = ok.stdout.splitlines()
-    assert all(line.startswith("missing: ") for line in lines) if ok.returncode else lines == [
-        "fg node --check: nothing missing"
-    ], ok
+    assert (
+        all(line.startswith("missing: ") for line in lines)
+        if ok.returncode
+        else lines == ["fg node --check: nothing missing"]
+    ), ok
 
 
 def test_a_node_runs_with_a_large_static_tls_reserve(cluster, monkeypatch, module, counter):

@@ -186,7 +186,7 @@ mod tests {
             },
         ];
         // 5 files of 64 KB (the hard link counted once) and the env's directory.
-        let gone = sweep(units, 4 * 64 << 10, SystemTime::now());
+        let gone = sweep(units, 4 * (64 << 10), SystemTime::now());
         assert_eq!(gone[..2], [env.clone(), a.clone()], "{gone:?}");
         assert!(!a.exists() && b.exists() && kept.exists() && pinned.exists() && fresh.exists());
         let units = vec![unit(&b, 2, Hold::Cache), unit(&kept, 0, Hold::Kept)];

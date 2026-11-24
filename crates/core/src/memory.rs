@@ -276,6 +276,26 @@ pub fn parse_memory(s: &str) -> crate::Result<u64> {
     parse_size(s).map_err(|_| crate::Error::Definition(format!("memory={s:?} is not like \"4GB\"")))
 }
 
+/// The thread stack this process needs when `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=N`
+/// reserves N bytes of static TLS inside every thread's stack: Rust's 2 MiB plus N (with N
+/// above 2 MiB, every thread overflowed its stack at start). `None` without the tunable.
+pub fn thread_stack() -> Option<usize> {
+    let tls = std::env::var("GLIBC_TUNABLES").ok().and_then(|t| {
+        t.split(':')
+            .find_map(|kv| kv.strip_prefix("glibc.rtld.optional_static_tls="))
+            .and_then(|n| parse_tunable(n.trim()))
+    })?;
+    Some((2 << 20) + tls)
+}
+
+/// A glibc tunable's number: decimal or `0x` hexadecimal.
+fn parse_tunable(n: &str) -> Option<usize> {
+    match n.strip_prefix("0x") {
+        Some(hex) => usize::from_str_radix(hex, 16).ok(),
+        None => n.parse().ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,25 +345,5 @@ mod tests {
             assert!(h.try_take(40));
         }
         assert_eq!(b.used(), 0);
-    }
-}
-
-/// The thread stack this process needs when `GLIBC_TUNABLES=glibc.rtld.optional_static_tls=N`
-/// reserves N bytes of static TLS inside every thread's stack: Rust's 2 MiB plus N (with N
-/// above 2 MiB, every thread overflowed its stack at start). `None` without the tunable.
-pub fn thread_stack() -> Option<usize> {
-    let tls = std::env::var("GLIBC_TUNABLES").ok().and_then(|t| {
-        t.split(':')
-            .find_map(|kv| kv.strip_prefix("glibc.rtld.optional_static_tls="))
-            .and_then(|n| parse_tunable(n.trim()))
-    })?;
-    Some((2 << 20) + tls)
-}
-
-/// A glibc tunable's number: decimal or `0x` hexadecimal.
-fn parse_tunable(n: &str) -> Option<usize> {
-    match n.strip_prefix("0x") {
-        Some(hex) => usize::from_str_radix(hex, 16).ok(),
-        None => n.parse().ok(),
     }
 }
