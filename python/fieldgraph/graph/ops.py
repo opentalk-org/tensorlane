@@ -293,6 +293,12 @@ class Op:
         bits = self._shape_bits(self._init_hash(True))
         return blake3_hex(f"{r.legacy_code_hash}|{sorted(r.packages.items())}|{bits}".encode())
 
+    @property
+    def _legacy_env(self) -> bool:
+        """Whether its worker's env has the versions the client's lock names, as earlier
+        releases required: only then does a legacy key name the same code and packages."""
+        return self._packages == self._reached.packages
+
     def _key_rest(self, node: CallNode, legacy: bool) -> str:
         """What a call's key base hashes after the op key: its plain arguments, the kinds of
         its other arguments, and the tables a call reading whole tables reads."""
@@ -343,7 +349,7 @@ class Op:
         return {
             "name": self.name,
             "op_key": self._op_key,
-            "legacy_op_key": None if _keys.LEGACY_ONLY else self._legacy_op_key,
+            "legacy_op_key": self._legacy_op_key if self._legacy_env and not _keys.LEGACY_ONLY else None,
             "code_hash": self._code_hash,
             "packages": self._packages,
             "reaches": self._reaches,

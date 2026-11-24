@@ -32,6 +32,10 @@ pub struct OpSpec {
     /// Op version: the code it reaches, the packages it imports, `init`, result-changing
     /// options (design §4). Computed by the client; opaque here.
     pub op_key: Key,
+    /// The op key of earlier releases' walker (module paths in labels, the client's
+    /// packages), for the migration of stored keys; removed the release after.
+    #[serde(default)]
+    pub legacy_op_key: Option<Key>,
     pub code_hash: String,
     pub packages: BTreeMap<String, String>,
     pub reaches: Vec<String>,
@@ -172,6 +176,12 @@ pub enum NodeKind {
         /// What `key_base` hashes after the op key: `call|<op key>|<key_rest>`.
         #[serde(default)]
         key_rest: Option<String>,
+        /// `key_base` and `key_rest` under earlier releases' walker, when they differ: a call
+        /// whose data exists only under it runs under it (`kept_calls`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_key_base: Option<Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_key_rest: Option<String>,
         args: Vec<ArgSpec>,
         /// The table whose rows a per-row call iterates.
         row_table: Option<String>,
@@ -410,6 +420,10 @@ pub struct RunRequest {
     /// never stops on idle. Placement only.
     #[serde(default)]
     pub idle_ms: Option<u64>,
+    /// Keyed by this release's walker: the first such run marks the store
+    /// (`keys_v2_since`); calls whose data predates it keep their earlier keys.
+    #[serde(default)]
+    pub keys_v2: bool,
 }
 
 /// What process workers need besides the job's bundle (design §6, "code moves as a blob").

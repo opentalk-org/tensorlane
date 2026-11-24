@@ -436,7 +436,7 @@ def _legacy_keys(node: CallNode) -> dict[str, str]:
     """The key base and rest of earlier releases, when they differ (redesign-step1.md 1.4)."""
     from fieldgraph.cache import keys
 
-    if keys.LEGACY_ONLY or node.fixed_base is not None:
+    if keys.LEGACY_ONLY or node.fixed_base is not None or not node.op._legacy_env:
         return {}
     base = node.legacy_key_base
     if base == node.key_base:

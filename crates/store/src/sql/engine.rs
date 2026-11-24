@@ -258,6 +258,7 @@ impl SqlEngine {
         let defined: HashMap<String, serde_json::Value> = serde_json::from_str(defined)
             .map_err(|e| Error::Protocol(format!("recipes of a query: {e}")))?;
         let kept = self.catalog.kept().await?;
+        let kept_calls = self.catalog.kept_calls().await?;
         // `table` (no `.`): a declared row type, of an op's yields or of `t.of(T)`.
         let (declared, defined): (Vec<_>, Vec<_>) =
             defined.into_iter().partition(|(k, _)| !k.contains('.'));
@@ -281,6 +282,7 @@ impl SqlEngine {
                 (Some(to), Some(rest)) => fg_core::Key::call_base(&to, rest).to_hex(),
                 _ => field("base"),
             };
+            let base = kept_calls.get(&base).cloned().unwrap_or(base);
             (col, base)
         });
         let mut recipes: HashMap<String, String> = self

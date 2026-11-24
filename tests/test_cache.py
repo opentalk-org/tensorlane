@@ -435,6 +435,101 @@ def test_the_same_package_under_a_new_name_computes_nothing(tmp_path, monkeypatc
     assert out[1]["done"] == 0 and out[1]["cached"] == 4
 
 
+OLD_CLIENT = """
+import dataclasses
+from collections.abc import Iterator
+
+
+@dataclasses.dataclass
+class Config:
+    gain: int = 2
+
+
+def score(x: int, cfg: Config, rate=16000) -> int:
+    return x * cfg.gain + rate // 16000
+
+
+def split(x: int, n=2) -> Iterator[dict]:
+    for i in range(n):
+        yield {{"id": f"{{x}}-{{i}}", "v": x + i}}
+
+
+def total(rows: Iterator[dict]) -> int:
+    return sum(r["v"] for r in rows)
+
+
+def plus(x: int, t: int, bias={bias}) -> int:
+    return x + t + bias
+"""
+
+
+def _old_client_project(p, m):
+    t = p.table("t", [{"id": str(i), "x": i} for i in range(4)])
+    t["s"] = fg.op(m.score)(t.x, m.Config())
+    u = p.table("u", [{"id": str(i), "x": i} for i in range(4)])
+    kids = fg.op(m.split)(u.x)
+    tot = fg.op(m.total)(kids)
+    t["p"] = fg.op(m.plus)(t.x, tot)
+    return t, tot, kids
+
+
+def test_a_store_keyed_by_an_earlier_release_computes_nothing(tmp_path, monkeypatch, module):
+    """Defaults, a dataclass constant, a 1→N op with its unnamed table, an N→1 Value read by
+    `p.get` and by a worker: the walker of earlier releases keyed them differently."""
+    from fieldgraph.cache import keys
+
+    p = fg.project("migrated", store=str(tmp_path / "store"))
+    m = module(OLD_CLIENT.format(bias=0))
+    monkeypatch.setattr(keys, "LEGACY_ONLY", True)
+    t, tot, kids = _old_client_project(p, m)
+    job = p.run(t, tot, kids).wait()
+    assert job.status == "succeeded", job._error
+    before = rows(p, "SELECT _id, s, p FROM t ORDER BY _pos")
+    value = p.get(tot)
+    monkeypatch.setattr(keys, "LEGACY_ONLY", False)
+
+    t, tot, kids = _old_client_project(p, m)
+    job = p.run(t, tot, kids).wait()
+    assert job.status == "succeeded", job._error
+    assert {op: c["done"] for op, c in progress(job).items()} == {
+        "score": 0,
+        "split": 0,
+        "total": 0,
+        "plus": 0,
+    }
+    assert rows(p, "SELECT _id, s, p FROM t ORDER BY _pos") == before
+    assert p.get(tot) == value == 16
+    # The unnamed table keeps its name, and its rows.
+    from fieldgraph.graph.spec import anonymous_name
+
+    old = anonymous_name(kids._node, legacy=True)
+    assert old != kids.name and len(rows(p, f'SELECT v FROM "{old}"')) == 8
+
+    m = module(OLD_CLIENT.format(bias=1))
+    t, tot, kids = _old_client_project(p, m)
+    pr = progress(p.run(t, tot, kids).wait())
+    assert pr["plus"]["done"] == 4 and pr["score"]["done"] == pr["split"]["done"] == 0
+    assert [r["p"] for r in rows(p, "SELECT p FROM t ORDER BY _pos")] == [17, 18, 19, 20]
+
+
+def test_cells_kept_with_keep_by_an_earlier_release_stay_kept(tmp_path, monkeypatch, module):
+    from fieldgraph.cache import keys
+
+    p = fg.project("migrated", store=str(tmp_path / "store"))
+    monkeypatch.setattr(keys, "LEGACY_ONLY", True)
+    m = module(OLD_CLIENT.format(bias=0))
+    t, _, _ = _old_client_project(p, m)
+    assert p.run(t.s).wait().status == "succeeded"
+    m = module(OLD_CLIENT.format(bias=0).replace("rate // 16000", "rate // 8000"))
+    t, _, _ = _old_client_project(p, m)
+    score = t._columns["s"].op
+    assert progress(p.run(t.s, keep=[score]).wait())["score"]["done"] == 0
+    monkeypatch.setattr(keys, "LEGACY_ONLY", False)
+    t, _, _ = _old_client_project(p, m)
+    assert progress(p.run(t.s).wait())["score"]["done"] == 0
+    assert [r["s"] for r in rows(p, "SELECT s FROM t ORDER BY _pos")] == [1, 3, 5, 7]
+
+
 def test_packages_enter_the_key(module):
     m = module("""
 import pyarrow

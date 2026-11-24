@@ -1080,6 +1080,70 @@ impl Catalog {
             .collect()
     }
 
+    /// Call base → the base of earlier releases' keys it runs under (redesign-step1.md 1.4).
+    pub async fn kept_calls(&self) -> Result<HashMap<String, String>> {
+        let rows = sqlx::query("SELECT base, legacy_base FROM kept_calls WHERE project = $1")
+            .bind(&self.project)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(err)?;
+        rows.iter()
+            .map(|r| Ok((r.try_get(0).map_err(err)?, r.try_get(1).map_err(err)?)))
+            .collect()
+    }
+
+    pub async fn keep_call(&self, base: &str, legacy_base: &str) -> Result<()> {
+        sqlx::query("INSERT INTO kept_calls (project, base, legacy_base) VALUES ($1, $2, $3) ON CONFLICT (project, base) DO NOTHING")
+            .bind(&self.project)
+            .bind(base)
+            .bind(legacy_base)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        Ok(())
+    }
+
+    /// When the first run keyed by this release's walker was planned (set by the first call).
+    pub async fn keys_v2_since(&self, now: i64) -> Result<i64> {
+        sqlx::query("INSERT INTO counters (project, name, value) VALUES ($1, 'keys_v2_since', $2) ON CONFLICT (project, name) DO NOTHING")
+            .bind(&self.project)
+            .bind(now)
+            .execute(&self.pool)
+            .await
+            .map_err(err)?;
+        let row =
+            sqlx::query("SELECT value FROM counters WHERE project = $1 AND name = 'keys_v2_since'")
+                .bind(&self.project)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(err)?;
+        row.try_get::<i64, _>(0).map_err(err)
+    }
+
+    /// When data was first recorded under call base `base`: a column recipe or a call.
+    pub async fn base_first_used(&self, base: &str) -> Result<Option<i64>> {
+        let row = sqlx::query("SELECT MIN(t) FROM (SELECT defined AS t FROM recipes WHERE project = $1 AND version = $2 UNION ALL SELECT started AS t FROM calls WHERE project = $1 AND base = $2) AS used")
+            .bind(&self.project)
+            .bind(base)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(err)?;
+        row.try_get::<Option<i64>, _>(0).map_err(err)
+    }
+
+    /// When op `name` with key `op_key` last ran.
+    pub async fn op_defined(&self, name: &str, op_key: &str) -> Result<Option<i64>> {
+        let row =
+            sqlx::query("SELECT defined FROM ops WHERE project = $1 AND name = $2 AND op_key = $3")
+                .bind(&self.project)
+                .bind(name)
+                .bind(op_key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(err)?;
+        row.map(|r| r.try_get::<i64, _>(0).map_err(err)).transpose()
+    }
+
     // ── jobs ───────────────────────────────────────────────────────────────────
 
     pub async fn insert_job(&self, job: &JobRow) -> Result<()> {
@@ -1338,6 +1402,7 @@ impl Catalog {
             "DELETE FROM disk_cached WHERE project = $1",
             "DELETE FROM sources WHERE project = $1",
             "DELETE FROM kept WHERE project = $1",
+            "DELETE FROM kept_calls WHERE project = $1",
             "DELETE FROM declared WHERE project = $1",
             "DELETE FROM projects WHERE name = $1",
         ] {
@@ -1574,7 +1639,7 @@ impl Catalog {
     /// The newest succeeded call of a call site.
     pub async fn latest_call(&self, base: &str) -> Result<Option<CallRow>> {
         let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-            "{CALL_SELECT} WHERE project = $1 AND base = $2 AND status = 'succeeded' ORDER BY finished DESC LIMIT 1"
+            "{CALL_SELECT} WHERE project = $1 AND base = COALESCE((SELECT legacy_base FROM kept_calls WHERE project = $1 AND base = $2), $2) AND status = 'succeeded' ORDER BY finished DESC LIMIT 1"
         )))
         .bind(&self.project)
         .bind(base)

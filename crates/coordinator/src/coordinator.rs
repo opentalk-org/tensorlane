@@ -168,6 +168,14 @@ enum Stored {
     Exempt,
 }
 
+/// The name a client gives the unnamed output table of a call (`anonymous_name`,
+/// python/fieldgraph/graph/spec.py).
+fn anonymous_name(op: &str, base: &str) -> String {
+    format!("_t_{op}_{}", &base[..12])
+        .replace('.', "_")
+        .replace(['<', '>'], "")
+}
+
 /// A progress row at zero for every listed op and view.
 fn counted(index: &GraphIndex, listed: &BTreeSet<String>) -> BTreeMap<String, Progress> {
     listed
@@ -313,17 +321,24 @@ impl Coordinator {
             real.insert(op.name.clone(), op.op_key);
             op.op_key = to;
             // The calls run under the earlier code's `key_base` too: their keys, their
-            // cells' recipe and the column's stay that code's across later edits.
+            // cells' recipe and the column's stay that code's across later edits. Code keyed
+            // by earlier releases' walker is named by its rest under that walker.
+            let legacy = op.legacy_op_key == Some(to);
             for n in &mut req.graph.nodes {
                 if let NodeKind::Call {
                     op: o,
                     key_rest,
                     key_base,
+                    legacy_key_rest,
                     ..
                 } = &mut n.kind
                     && *o == op.name
                 {
-                    let rest = key_rest.as_deref().ok_or_else(|| {
+                    let rest = match legacy_key_rest {
+                        Some(rest) if legacy => Some(rest.as_str()),
+                        _ => key_rest.as_deref(),
+                    };
+                    let rest = rest.ok_or_else(|| {
                         Error::Planning(format!(
                             "op {:?} keeps earlier cells, but this client sends no key_rest",
                             op.name
@@ -333,7 +348,89 @@ impl Coordinator {
                 }
             }
         }
+        self.kept_calls(req, &kept, &real).await?;
         Ok(real)
+    }
+
+    /// Calls keyed by earlier releases' walker keep their data (redesign-step1.md 1.4): a
+    /// call with no data under its base, whose legacy op key ran before the store's first run
+    /// of this release, runs under its legacy base from now on (`kept_calls`), and its unnamed
+    /// output table keeps its name. The client sends a legacy key only when the worker's env
+    /// has the client's versions, so both keys name the same code and packages. `kept`:
+    /// `keep=` of the legacy op keys.
+    async fn kept_calls(
+        &self,
+        req: &mut RunRequest,
+        kept: &BTreeMap<(String, String), String>,
+        rewritten: &BTreeMap<String, Key>,
+    ) -> Result<()> {
+        let calls = self.catalog.kept_calls().await?;
+        let since = match req.keys_v2 {
+            true => Some(self.catalog.keys_v2_since(now_micros()).await?),
+            false => None,
+        };
+        let legacy_ops: HashMap<String, Key> = req
+            .graph
+            .ops
+            .iter()
+            .filter_map(|o| Some((o.name.clone(), o.legacy_op_key?)))
+            .collect();
+        let mut renames = Vec::new();
+        for n in &mut req.graph.nodes {
+            let NodeKind::Call {
+                op,
+                key_base,
+                legacy_key_base,
+                legacy_key_rest,
+                ..
+            } = &mut n.kind
+            else {
+                continue;
+            };
+            if rewritten.contains_key(op.as_str()) {
+                continue;
+            }
+            let new = key_base.to_hex();
+            let old = match calls.get(&new) {
+                Some(old) => old.clone(),
+                None => {
+                    let (Some(since), Some(legacy), Some(legacy_op)) =
+                        (since, *legacy_key_base, legacy_ops.get(op.as_str()))
+                    else {
+                        continue;
+                    };
+                    let to = kept
+                        .get(&(op.clone(), legacy_op.to_hex()))
+                        .and_then(|k| Key::from_hex(k));
+                    let old = match (to, legacy_key_rest.as_deref()) {
+                        (Some(to), Some(rest)) => Key::call_base(&to, rest),
+                        _ => legacy,
+                    }
+                    .to_hex();
+                    if self.catalog.base_first_used(&new).await?.is_some()
+                        || !matches!(self.catalog.op_defined(op, &legacy_op.to_hex()).await?, Some(t) if t < since)
+                    {
+                        continue;
+                    }
+                    self.catalog.keep_call(&new, &old).await?;
+                    old
+                }
+            };
+            *key_base = Key::from_hex(&old)
+                .ok_or_else(|| Error::Protocol(format!("bad kept call base {old:?}")))?;
+            renames.push((anonymous_name(op, &new), anonymous_name(op, &old)));
+        }
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let mut text = serde_json::to_string(&(&req.graph, &req.targets))
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        for (new, old) in renames {
+            text = text.replace(&new, &old);
+        }
+        (req.graph, req.targets) =
+            serde_json::from_str(&text).map_err(|e| Error::Protocol(e.to_string()))?;
+        Ok(())
     }
 
     /// The op key of the code that computed the stored cells of the columns op `name` writes:
