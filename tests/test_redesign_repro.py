@@ -201,7 +201,6 @@ def test_in_subquery_inside_case(p):
     assert [r["f"] for r in got] == [0, 1, 0]
 
 
-@xfail("K: a list column whose literal rows are all None is stored as Utf8; array_has fails on it")
 def test_array_has_over_a_list_column_that_is_all_null(p):
     p.table("adapters", [{"id": "a", "cloned": None}, {"id": "b", "cloned": None}])
     p.table("voices", [{"id": "v", "speaker": "s"}])

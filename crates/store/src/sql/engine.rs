@@ -998,6 +998,11 @@ fn register_dataset(
                     None => continue,
                 }
             }
+            // A column no row has a value in yet is stored as Utf8; it reads as type Null,
+            // which every function takes.
+            _ if f.metadata().contains_key(crate::tables::NO_VALUES) => {
+                exprs.push(lit(datafusion::common::ScalarValue::Null).alias(n))
+            }
             _ => exprs.push(quoted),
         }
     }
