@@ -215,6 +215,8 @@ fn arm_of(
     }
     let mut scan = ExprScan::default();
     let _ = select.projection.visit(&mut scan);
+    // A subquery in the SELECT list gives each row a value from all of its rows.
+    *monotone &= scan.subquery_relations.is_empty();
     let _ = select.selection.visit(&mut scan);
     for twj in &select.from {
         for j in &twj.joins {
@@ -624,6 +626,7 @@ mod tests {
         for sql in [
             "SELECT s._id, n.x FROM t s JOIN t n ON s.nxt = n._id",
             "SELECT _id FROM t WHERE x IN (SELECT y FROM t)",
+            "SELECT _id, CASE WHEN x IN (SELECT y FROM f) THEN 1 ELSE 0 END AS c FROM t",
             "SELECT s._id FROM t s JOIN (SELECT g, max(x) AS m FROM f GROUP BY g) a ON a.g = s.g",
             "SELECT c._id FROM (SELECT _id FROM t UNION ALL SELECT _id FROM f) c",
             "SELECT s._id FROM t s JOIN (f a LEFT JOIN u b ON a._id = b._id) ON a._id = s._id",

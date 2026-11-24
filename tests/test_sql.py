@@ -649,6 +649,17 @@ def test_a_view_over_an_aggregate_subquery_recomputes_every_row(p):
     assert rows(p, query.format("below_top")) == rows(p, query.format(f"({sql})"))
 
 
+def test_a_view_with_an_in_subquery_in_its_select_list_sees_the_whole_subquery(p):
+    p.table("t", [{"id": f"k{i}", "x": i} for i in range(3)])
+    u = p.table("u", [{"id": "k1", "x": 1}])
+    v = p.view("v", "SELECT _id, CASE WHEN x IN (SELECT x FROM u) THEN 1 ELSE 0 END AS f FROM t")
+    assert p.run(v).wait().status == "succeeded"
+    u.append([{"id": "k2", "x": 2}])
+    j = p.run(v).wait()
+    assert j.status == "succeeded", j._error
+    assert [r["f"] for r in rows(p, "SELECT f FROM v ORDER BY _id")] == [0, 1, 1]
+
+
 @pytest.mark.in_process("counts calls in this process")
 def test_set_based_views_recompute_with_early_cutoff(p):
     COUNT.clear()
