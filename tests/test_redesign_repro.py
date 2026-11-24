@@ -136,7 +136,6 @@ def test_fg_edges_names_a_column_writer_by_its_table(p):
     assert got and all(r["downstream"] == "takes" for r in got), got
 
 
-@xfail("I: fg sql JSON output drops null keys (apps/fg/src/lib.rs:726)")
 def test_fg_sql_json_keeps_null_keys(p):
     p.table("t", [{"id": "a", "x": None}, {"id": "b", "x": 2}])
     out = fg_cli(p, "sql", "SELECT _id, x FROM t ORDER BY _id", FG_SQL_FORMAT="json").stdout

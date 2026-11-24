@@ -724,7 +724,9 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                     }
                 }
                 "json" => {
-                    let mut w = arrow::json::LineDelimitedWriter::new(out);
+                    let mut w = arrow::json::WriterBuilder::new()
+                        .with_explicit_nulls(true)
+                        .build::<_, arrow::json::writer::LineDelimited>(out);
                     for b in &batches {
                         w.write(b)?;
                     }
