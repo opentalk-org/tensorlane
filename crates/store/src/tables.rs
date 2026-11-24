@@ -27,7 +27,7 @@ pub use refs::{RefTarget, RunBuilder, parse_ref_tag, read_refs, ref_tag};
 
 pub use handle::{
     COMPACT_AFTER, CellWrite, Compaction, FRAGMENT_ROWS, Prepared, Tables, index_search,
-    is_commit_conflict, is_stale,
+    is_commit_conflict, is_stale, warm_index,
 };
 pub use schema::{NO_VALUES, adopt, cast_unified, type_conflict, unify, widened};
 pub use sizes::{BLOB_SAMPLE, BlobBytes, DiskBytes, ROW_SAMPLE};

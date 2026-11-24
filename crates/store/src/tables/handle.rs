@@ -37,7 +37,7 @@ mod retype;
 mod stores;
 mod versions;
 mod write;
-pub use read::index_search;
+pub use read::{index_search, warm_index};
 
 /// Versions `Tables::latest` steps through before it lists them instead.
 const STEPS: usize = 8;

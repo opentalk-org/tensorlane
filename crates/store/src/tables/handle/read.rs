@@ -423,6 +423,23 @@ pub(super) async fn id_candidates(
 /// fragments it does not cover, which callers scan. One search per index segment: an `IN`
 /// filter of thousands of values costs more in expression planning and refining than the
 /// search.
+/// Open the segments of `index` now, so a later [`index_search`] finds them loaded (the
+/// session caches them): opened beside other work, their reads cost no round trip there.
+pub async fn warm_index(ds: &Dataset, index: &str, column: &str) -> Result<()> {
+    use lance::index::scalar::open_scalar_index;
+    use lance_index::metrics::NoOpMetricsCollector;
+    let indices = ds.load_indices().await.map_err(lerr)?;
+    futures::future::try_join_all(
+        indices
+            .iter()
+            .filter(|i| i.name == index)
+            .map(|meta| open_scalar_index(ds, column, meta, &NoOpMetricsCollector)),
+    )
+    .await
+    .map_err(lerr)?;
+    Ok(())
+}
+
 pub async fn index_search(
     ds: &Dataset,
     index: &str,

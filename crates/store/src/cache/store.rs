@@ -73,6 +73,11 @@ impl OpCache {
             Some(v) => Some(tables.at(&table, v).await?),
             None => tables.latest(&table).await?,
         };
+        // Its key index loads with it: every column's cache opens at a stage's first probe,
+        // all at once, so later columns' first lookups find their index loaded.
+        if let Some(ds) = &snapshot {
+            index_search_warm(ds).await?;
+        }
         Ok(OpCache {
             op: op.to_string(),
             snapshot,
@@ -457,6 +462,10 @@ async fn index_now(tables: &Tables, table: &str) -> Result<()> {
         create(&mut ds).await?;
     }
     Ok(())
+}
+
+async fn index_search_warm(ds: &Dataset) -> Result<()> {
+    crate::tables::warm_index(ds, CACHE_INDEX, CACHE_KEY).await
 }
 
 /// The keys of an entries batch.
