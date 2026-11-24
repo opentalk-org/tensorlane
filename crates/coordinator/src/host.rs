@@ -135,6 +135,8 @@ pub struct ProjectHost {
     /// Results of the logs built and replied to whose seal is not written yet: a node
     /// retrying one gets them back.
     sealing: Arc<Mutex<HashMap<String, Vec<fg_store::partitions::Built>>>>,
+    /// The writes of those seals (`sealed` waits for them).
+    seals: Mutex<tokio::task::JoinSet<()>>,
 }
 
 /// Test mode's fleet: its project, and this process as the one node runtime, holding every
@@ -265,6 +267,7 @@ impl ProjectHost {
             appends: Arc::default(),
             edit_order: Mutex::default(),
             sealing: Arc::default(),
+            seals: Mutex::default(),
             gc: tokio::sync::Mutex::default(),
         };
         host.recover_logs().await?;
@@ -353,6 +356,12 @@ impl ProjectHost {
     ) -> Result<Vec<fg_store::partitions::Built>> {
         self.build_log(path, inline, Build::First, fresh, rows_are)
             .await
+    }
+
+    /// Wait for the seals of the logs built so far to be written.
+    pub async fn sealed(&self) {
+        let seals = std::mem::take(&mut *self.seals.lock().unwrap());
+        seals.join_all().await;
     }
 
     async fn build_log(
@@ -560,7 +569,7 @@ impl ProjectHost {
             out.clone(),
             path.to_string(),
         );
-        tokio::spawn(async move {
+        self.seals.lock().unwrap().spawn(async move {
             if let Err(e) = fg_store::partitions::seal_log(&store, &path_s, footer, sealed).await {
                 tracing::warn!(path = %path_s, "sealing a built commit log: {e}");
             }

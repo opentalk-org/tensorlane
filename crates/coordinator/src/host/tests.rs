@@ -687,8 +687,10 @@ async fn a_stale_lease_writes_no_references() {
             .await
             .is_err()
     );
+    rebuilt.sealed().await;
     drop(rebuilt);
     let restarted = open().await.unwrap();
+    restarted.sealed().await;
     assert!(restarted.tables.latest("moved").await.unwrap().is_none());
     assert!(restarted.tables.latest("broken").await.unwrap().is_none());
     let (sealed, _) = fg_store::partitions::read_footer(&restarted.store, "logs/n/6.fglog")
@@ -800,6 +802,8 @@ async fn build_again_after_a_partial_build(catalog_kept: bool) {
     )
     .await
     .unwrap();
+    // The coordinator dies before its seal: the seal written after the reply is undone.
+    host.sealed().await;
     drop(host);
     std::fs::write(store.join(path), unbuilt).unwrap();
     std::fs::remove_dir_all(store.join("system/calls.lance")).unwrap();
@@ -826,6 +830,7 @@ async fn build_again_after_a_partial_build(catalog_kept: bool) {
     assert_eq!(count("t").await, 20);
     let t = host.tables.latest_version("t").await.unwrap().unwrap();
     assert_eq!(host.catalog.commits_of("t", t).await.unwrap(), 1);
+    host.sealed().await;
     let (sealed, _) = fg_store::partitions::read_footer(&host.store, path)
         .await
         .unwrap();
@@ -905,6 +910,7 @@ async fn logs_built_at_once_append_once_and_once_when_built_again() {
         host.compact_log(&paths[1].0, None, fresh, rows_are),
     )
     .await;
+    host.sealed().await;
     // The first log commits at once; the other's rows go in the next commit (or the same,
     // when they came before it started).
     let (a, b) = (a.unwrap(), b.unwrap());
