@@ -32,7 +32,10 @@ impl NodeHost {
             return Ok(own);
         };
         let dir = self.code_dir(code, &plan.bundle);
-        if !dir.is_dir() || dir.starts_with(self.opts.run_dir.join("bundles")) {
+        // A bundle is named by its content: one unpacked before (`bundle::unpack` marks it
+        // done) needs no fetch from the store.
+        let unpacked = dir.join(bundle::UNPACKED).exists();
+        if !unpacked && (!dir.is_dir() || dir.starts_with(self.opts.run_dir.join("bundles"))) {
             let archive = pn.store.blobs().path(&plan.bundle).await?;
             let d = dir.clone();
             tokio::task::spawn_blocking(move || bundle::unpack(&archive, &d))

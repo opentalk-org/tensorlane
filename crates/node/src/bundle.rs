@@ -9,8 +9,11 @@ use fg_core::{Error, Result};
 
 /// Unpack a tar archive of regular files and directories into `dest` (once: a finished
 /// unpack leaves `.fg-unpacked`). Entries that escape `dest` are refused.
+/// The file marking a bundle directory unpacked whole.
+pub const UNPACKED: &str = ".fg-unpacked";
+
 pub fn unpack(archive: &Path, dest: &Path) -> Result<()> {
-    let done = dest.join(".fg-unpacked");
+    let done = dest.join(UNPACKED);
     if done.exists() {
         return Ok(());
     }

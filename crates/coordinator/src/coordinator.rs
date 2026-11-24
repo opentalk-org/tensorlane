@@ -1259,6 +1259,8 @@ impl Coordinator {
             serde_json::to_string(&plan.listed),
             serde_json::to_string(&plan.recipes),
             serde_json::to_string(&plan.codes),
+            // The code versions workers in other languages declare join the op keys.
+            serde_json::to_string(&plan.declared),
         ] {
             h.field(part.map_err(Error::protocol)?.as_bytes());
         }

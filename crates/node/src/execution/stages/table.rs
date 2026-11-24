@@ -589,6 +589,14 @@ impl TableStage {
     pub async fn run(mut self, ctx: Arc<Ctx>, input: Input, outs: Vec<Reader>) -> Result<()> {
         self.resolve_init_values(&ctx).await?;
         self.plan_lazy(&ctx, &outs);
+        // The op caches open (with their key indexes) while the input is read: the first
+        // probe finds them open. A failed open fails that probe instead.
+        for c in self.columns.iter().filter(|c| c.op.options.store) {
+            let (ctx, op) = (ctx.clone(), c.op.name.clone());
+            tokio::spawn(async move {
+                let _ = ctx.op_cache(&op).await;
+            });
+        }
         let this = Arc::new(self);
         let batch_rows = ctx.config.batch_rows;
         let received = move |rx: Receiver| {
