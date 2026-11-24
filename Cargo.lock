@@ -2807,6 +2807,7 @@ dependencies = [
  "datafusion",
  "fg-catalog",
  "fg-core",
+ "fg-protocol",
  "fg-store",
  "fg-system",
  "fg-tables",

@@ -1031,7 +1031,7 @@ impl ProjectHost {
     /// Plan a job. The caller runs the plan (in-process or by leasing it to a node) and
     /// reports its end with `finish`.
     pub async fn plan(&self, mut req: RunRequest) -> Result<JobPlan> {
-        crate::writers::resolve(&self.catalog, &mut req.graph).await?;
+        fg_sql::resolve_writers(&self.catalog, &mut req.graph).await?;
         // The job's code bundle and every literal's files are in the store before any node
         // reads them: they are written while the job is planned.
         let (settled, planned) = futures::join!(self.store.blobs().settle(), async {
@@ -1261,7 +1261,7 @@ impl ProjectHost {
     pub async fn draw(&self, graph: &str, rows: usize) -> Result<String> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        crate::writers::resolve(&self.catalog, &mut spec).await?;
+        fg_sql::resolve_writers(&self.catalog, &mut spec).await?;
         crate::draw(&self.sql, &spec, rows).await
     }
 
@@ -1269,7 +1269,7 @@ impl ProjectHost {
     pub async fn draw_json(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
-        crate::writers::resolve(&self.catalog, &mut spec).await?;
+        fg_sql::resolve_writers(&self.catalog, &mut spec).await?;
         crate::draw_json(&self.sql, &spec, rows).await
     }
 

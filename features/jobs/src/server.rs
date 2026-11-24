@@ -3174,7 +3174,7 @@ impl Server {
         host: &Arc<ProjectHost>,
         mut req: RunRequest,
     ) -> Result<String> {
-        crate::writers::resolve(&host.catalog, &mut req.graph).await?;
+        fg_sql::resolve_writers(&host.catalog, &mut req.graph).await?;
         // Workers must fit the cluster before anything is recorded.
         let probe = JobPlan {
             job_id: String::new(),

@@ -11,7 +11,7 @@ use fg_protocol::{GraphSpec, NodeKind, NodeSpec, SourceArm, TableSource, WriterR
 
 /// Give every writer of `graph` its rank, and turn the writers that copy a table into arms
 /// of one view node per table.
-pub(crate) async fn resolve(catalog: &Catalog, graph: &mut GraphSpec) -> Result<()> {
+pub async fn resolve_writers(catalog: &Catalog, graph: &mut GraphSpec) -> Result<()> {
     for i in 0..graph.tables.len() {
         let table = graph.tables[i].name.clone();
         let TableSource::Writers { writers } = &mut graph.tables[i].source else {
@@ -45,7 +45,7 @@ pub(crate) async fn resolve(catalog: &Catalog, graph: &mut GraphSpec) -> Result<
         graph.nodes.push(NodeSpec {
             id,
             kind: NodeKind::View {
-                sql: fg_sql::sources_sql(arms.iter().map(|a| {
+                sql: crate::sources_sql(arms.iter().map(|a| {
                     (
                         a.name.as_str(),
                         a.table.as_str(),
@@ -64,7 +64,7 @@ pub(crate) async fn resolve(catalog: &Catalog, graph: &mut GraphSpec) -> Result<
 }
 
 /// Record the writers `graph`'s client defines as the current ones of their tables.
-pub(crate) async fn record(catalog: &Catalog, graph: &GraphSpec, job: &str) -> Result<()> {
+pub async fn record_writers(catalog: &Catalog, graph: &GraphSpec, job: &str) -> Result<()> {
     for t in &graph.tables {
         let TableSource::Writers { writers } = &t.source else {
             continue;

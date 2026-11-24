@@ -527,7 +527,7 @@ impl Coordinator {
                     .await?;
             }
         }
-        crate::writers::record(&self.catalog, &req.graph, &job_id).await?;
+        fg_sql::record_writers(&self.catalog, &req.graph, &job_id).await?;
         // The plan pins every current recipe, so readers can tell stale cells from current ones.
         let pinned: BTreeMap<String, String> = self
             .catalog

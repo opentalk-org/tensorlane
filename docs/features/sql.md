@@ -117,7 +117,7 @@ listed producer or a listed editable table):
   same `_id`.
 - **Writers that copy tables.** A table with writers ([design.md](../design.md) §3.3)
   keeps the writers that are tables, views or columns as arms of one stored view the
-  coordinator builds when it plans a job (`fg_jobs::writers::resolve`): node
+  coordinator builds when it plans a job (`fg_sql::resolve_writers`): node
   `<table>:sources`, one `UNION ALL BY NAME` arm per writer (`fg_sql::sources_sql`), each
   selecting `'<name>:' || _id`, `_source`, `[rank] ++ _pos` as `__fg_pos` and, for a column
   writer, the column as `value`. The catalog's `sources` table keeps each writer's rank; the

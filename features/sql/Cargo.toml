@@ -10,6 +10,7 @@ doctest = false
 [dependencies]
 fg-core.workspace = true
 fg-catalog.workspace = true
+fg-protocol.workspace = true
 fg-tables.workspace = true
 fg-system.workspace = true
 arrow.workspace = true

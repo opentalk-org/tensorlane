@@ -8,6 +8,7 @@ mod external;
 mod provider;
 mod refs;
 mod rewrite;
+mod writers;
 
 pub use classify::{Arm, ViewShape, classify, reads_unversioned, selects_id};
 pub use engine::{
@@ -16,6 +17,7 @@ pub use engine::{
 pub use external::{current_snapshot, parse_external};
 pub use fg_catalog::DELETED;
 pub use refs::{RefShape, ref_shape};
+pub use writers::{record_writers, resolve_writers};
 
 pub use rewrite::{
     VersionRef, identifiers, normalized_sql, referenced_tables, rewrite_versions, sources_sql,
