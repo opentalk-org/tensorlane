@@ -78,27 +78,19 @@ def sources(root: pathlib.Path) -> list[pathlib.Path]:
 
 
 class Bundles:
-    """A project's bundle hash, packed and uploaded again only when a file's path, size or
-    mtime changes. `hash` reuses an upload only after `recorded`: gc keeps the bundles that
-    jobs name, so the upload of a refused run may be gone. An actor's job starts at its first
-    call, so its upload is never reused."""
+    """A project's bundle, packed again only when a file's path, size or mtime changes. Each
+    run defers it (`defer_blob`): it is uploaded when the store lacks it at submit, so a
+    bundle gc collected is sent again."""
 
     def __init__(self) -> None:
-        self._kept: tuple[tuple[Any, ...], str] | None = None
-        self._sent: tuple[tuple[Any, ...], str] | None = None
+        self._packed: tuple[tuple[Any, ...], bytes] | None = None
 
     def hash(self, client: Any, root: pathlib.Path) -> str:
         files = sources(root)
         stamp = (root, *((p, s.st_size, s.st_mtime_ns) for p in files for s in [p.stat()]))
-        if self._kept is None or self._kept[0] != stamp:
-            self._sent = stamp, client.put_blob_bytes(pack(root, files))
-            return self._sent[1]
-        return self._kept[1]
-
-    def recorded(self) -> None:
-        """A job names the bundle the last `hash` uploaded."""
-        if self._sent is not None:
-            self._kept, self._sent = self._sent, None
+        if self._packed is None or self._packed[0] != stamp:
+            self._packed = stamp, pack(root, files)
+        return client.defer_blob(self._packed[1])
 
 
 def pack(root: pathlib.Path, files: list[pathlib.Path]) -> bytes:
@@ -137,7 +129,7 @@ def code_ref(client: Any, nodes: dict[str, Any], root: pathlib.Path) -> dict[str
 
     sites = {nid: n for nid, n in nodes.items() if isinstance(n, CallNode)}
     return {
-        "entry": client.put_blob_bytes(_pickle_sites(sites, root)),
+        "entry": client.defer_blob(_pickle_sites(sites, root)),
         "root": str(root),
         "paths": _import_paths(root),
         "host": os.environ.get("FG_HOST_ID") or socket.gethostname(),

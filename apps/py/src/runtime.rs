@@ -489,6 +489,11 @@ impl Runtime {
         block(py, &self.rt, async move { h.put_blob_bytes(data).await })
     }
 
+    /// `put_blob_bytes`: a local store has no upload to defer.
+    fn defer_blob(&self, py: Python<'_>, data: &[u8]) -> PyResult<String> {
+        self.put_blob_bytes(py, data)
+    }
+
     /// A local path holding a blob.
     fn blob_path(&self, py: Python<'_>, hash: String) -> PyResult<String> {
         let h = self.host.clone();

@@ -389,6 +389,25 @@ impl Server {
                 Value::Null
             }
             "submit" => {
+                // The blobs the run names that the store lacks: the client uploads them and
+                // submits again.
+                let blobs: Vec<String> = match args.get("blobs") {
+                    Some(b) => parse(b)?,
+                    None => Vec::new(),
+                };
+                let have = futures::future::try_join_all(
+                    blobs.iter().map(|h| host.store.blobs().exists(h)),
+                )
+                .await?;
+                let missing: Vec<&String> = blobs
+                    .iter()
+                    .zip(have)
+                    .filter(|(_, h)| !h)
+                    .map(|(b, _)| b)
+                    .collect();
+                if !missing.is_empty() {
+                    return Ok(json!({"missing": missing}));
+                }
                 let req: RunRequest = parse(arg(&args, "request")?)?;
                 json!(self.submit(project, &host, req).await?)
             }

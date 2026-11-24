@@ -507,9 +507,7 @@ class Project:
         request = self._run_request(
             targets, follow=follow, refresh=refresh, keep=keep, limit=limit, name=name
         )
-        job = Job(self, self._runtime.submit(request))
-        self._bundles.recorded()
-        return job
+        return Job(self, self._runtime.submit(request))
 
     def diagram(self, *targets: Column | Table | Value, json: bool = False) -> str | dict:
         """The nodes that produce the targets as `fg diagram` draws them, without running

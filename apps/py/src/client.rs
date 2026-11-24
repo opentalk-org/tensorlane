@@ -42,6 +42,9 @@ pub struct Client {
     data: Mutex<Option<Arc<Peer>>>,
     /// Blobs were uploaded since the data node last made them durable (`settle`).
     unsettled: AtomicBool,
+    /// Blobs a run names but that were not uploaded (`defer_blob`): `submit` sends their
+    /// hashes and uploads only those the coordinator reports missing.
+    deferred: Mutex<std::collections::HashMap<String, Vec<u8>>>,
 }
 
 /// Coordinator calls that do the same when sent twice: a call whose connection dropped
@@ -284,6 +287,7 @@ impl Client {
             ca_pem,
             data: Mutex::default(),
             unsettled: AtomicBool::new(false),
+            deferred: Mutex::default(),
         })
     }
 
@@ -396,7 +400,34 @@ impl Client {
         let req: Value = serde_json::from_str(&request)
             .map_err(|e| to_py(Error::Definition(format!("bad run request: {e}"))))?;
         self.settle(py)?;
-        de(self.call(py, "submit", json!({"request": req}))?)
+        let blobs: Vec<String> = self.deferred.lock().unwrap().keys().cloned().collect();
+        let args = json!({"request": req, "blobs": blobs});
+        let mut reply = self.call(py, "submit", args.clone())?;
+        if let Some(missing) = reply.get("missing").cloned() {
+            let missing: Vec<String> = de(missing)?;
+            for hash in missing {
+                let data = self.deferred.lock().unwrap().get(&hash).cloned();
+                let data = data.ok_or_else(|| {
+                    to_py(Error::NotFound(format!("blob {hash} is not in the store")))
+                })?;
+                self.upload(py, hash, &data[..])?;
+            }
+            self.settle(py)?;
+            reply = self.call(py, "submit", args)?;
+        }
+        self.deferred.lock().unwrap().clear();
+        de(reply)
+    }
+
+    /// The hash of bytes a run names; they are uploaded only if the store lacks them when
+    /// the run is submitted.
+    fn defer_blob(&self, data: &[u8]) -> String {
+        let hash = blake3::hash(data).to_hex().to_string();
+        self.deferred
+            .lock()
+            .unwrap()
+            .insert(hash.clone(), data.to_vec());
+        hash
     }
 
     fn status(&self, py: Python<'_>, job_id: String) -> PyResult<(String, Option<String>)> {
@@ -568,6 +599,10 @@ impl Client {
 
     /// Make this client's uploads durable: an actor call that names them is sent next.
     fn settle_uploads(&self, py: Python<'_>) -> PyResult<()> {
+        let deferred = std::mem::take(&mut *self.deferred.lock().unwrap());
+        for (hash, data) in deferred {
+            self.upload(py, hash, &data[..])?;
+        }
         self.settle(py)
     }
 
