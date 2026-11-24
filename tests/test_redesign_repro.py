@@ -105,7 +105,6 @@ def test_a_failed_row_shows_its_message_without_a_second_query(p, capfd):
     assert "cannot score row with x=2" in out.err + out.out + (j._error or "")
 
 
-@xfail("I: no fg --version", raises=subprocess.CalledProcessError)
 def test_fg_version(p):
     import importlib.metadata
 

@@ -26,6 +26,7 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[derive(Parser)]
 #[command(
     name = "fg",
+    version,
     about = "Fieldgraph: streaming dataflow over ordered, versioned tables"
 )]
 struct Cli {
