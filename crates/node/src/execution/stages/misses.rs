@@ -11,7 +11,7 @@ use arrow::compute::interleave;
 use arrow::datatypes::{DataType, Field, Schema};
 use fg_core::{Error, Result};
 use fg_graph::GraphIndex;
-use fg_protocol::{ArgSpec, BatchSpec, Cost, NodeKind, NodeSpec};
+use fg_protocol::{ArgSpec, ArgValue, BatchSpec, Cost, NodeKind, NodeSpec};
 
 use super::{report_logs, with_retries};
 use crate::execution::runtime::Ctx;
@@ -367,15 +367,29 @@ async fn costs(
     })
 }
 
-/// The batching queue of one call site for one input schema: the worker runs a batch as the
-/// call site it names (its constants, its `Value` fields).
+/// The batching queue of an op for one set of arguments and one input schema: the call sites
+/// of one `key_base` (op key, constants, `init` Values) and the same `Value` arguments share
+/// it, since the worker runs a batch as the call site it names and gets the same arguments.
 fn batcher(
     ctx: &Arc<Ctx>,
     c: &ColumnPlan,
     spec: &BatchSpec,
     input: &RecordBatch,
 ) -> Batcher<RowsResponse> {
-    let key = format!("{}|{}|{:?}", c.op.name, c.node, input.schema().fields());
+    let values: Vec<&str> = c
+        .args
+        .iter()
+        .filter_map(|a| match &a.value {
+            ArgValue::Value { node } => Some(node.as_str()),
+            _ => None,
+        })
+        .collect();
+    let key = format!(
+        "{}|{}|{values:?}|{:?}",
+        c.op.name,
+        c.key_base.to_hex(),
+        input.schema().fields()
+    );
     let processes = ctx
         .plan
         .graph
