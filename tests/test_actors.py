@@ -634,7 +634,7 @@ def test_one_handle_drives_an_actor(cluster, tmp_path, monkeypatch, ec):
 
 def test_a_client_that_reaches_the_node_never_relays(cluster, monkeypatch, ec):
     """The code bundle upload, the actor's calls and a query all go straight to the node."""
-    c = cluster(FG_LOG="warn,fg_jobs=info")
+    c = cluster(FG_LOG="warn,fg_coordinator=info")
     p = c.project(monkeypatch)
     t = p.actor("near", counter(ec))
     assert t.add(1).result() == 1

@@ -24,7 +24,7 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `crates/testing/` (`fg-testing`) - Test harness: in-process cluster, temp stores, fixtures
 - `features/tables/` - Ordered versioned tables: positions, commits, versions, `FOR VERSION AS OF`, editable tables, the reading contract (design §3.3, §8)
 - `features/cache/` - Cell keys, the cache probe merge, `store=`, `refresh=`, `job.pin`, `fg gc` (§4)
-- `features/jobs/` - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases
+- `crates/coordinator/` (`fg-coordinator`) - The run rule (live vs job-start versions), job planning, status, progress, logs, cancel, continuous `follow=True` jobs (§3.4); the coordinator process `fg server`: placement and leases; `secrets`: `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `features/execution/` - The node runtime's pipeline: read → probe → queue → `Batch` → `Result` → commit; bounded queues, the reorder buffer, per-row commits (§7); its stages (`src/stages/`) include the ones that run streaming calls and DDP groups (`stream.rs`), feedback loops (`loop_rows.rs`) and actors (`actor.rs`, §3.11)
 - `features/batching/` - `fg.Batch` dynamic batching: cost-sorted windows, OOM split and retry (§7)
 - `features/sql/` - DataFusion over tables and system tables, `p.view`, `p.sql`, `fg sql`, external Iceberg/Delta/Parquet snapshots (§3.7)
@@ -32,7 +32,6 @@ The Rust side is one Cargo workspace rooted at `Cargo.toml`. Members are `crates
 - `features/workers/` - Worker definitions, uv and `docker://` environments, deployment modes `process`/`docker`/`k3s`, restarts, the node runtime process `fg node` (§3.8, §7)
 - `features/partitions/` - Scale-out: partition leases, per-machine commit logs, `by=` routing, fencing (§7)
 - `features/auth/` - Tokens, the organization boundary (`PermissionDenied`), organization and project names, host policies, `fg store set` (§6)
-- `features/secrets/` - `fg.secret`, resolved on the worker, never hashed; `fg secret set` values stored sealed
 - `features/ui/` - `fg ui`: the pipeline graph as a page on 127.0.0.1, with live counters and throughput estimates
 - `apps/fg/` - The `fg` CLI dispatch, a library the `fg` binary and the Python package's `fg` script (`fieldgraph._native.cli`) both run: `server` (coordinator), `node` (node runtime), `worker`, `sql`, `gc`, `diagram`, `ui`, `token`, `store`, `share`, `secret`, `project`, `update`. It composes features; it holds no feature logic
 - `apps/py/` - PyO3 extension `fieldgraph._native`: the FGP client, Arrow and shared memory for the Python package, and the `fg` CLI

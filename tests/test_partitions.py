@@ -1151,7 +1151,7 @@ def footer(f: pathlib.Path) -> dict:
 def test_a_log_no_coordinator_built_is_built_by_the_rebuild(tmp_path, monkeypatch, module, counter):
     import lance
 
-    c = Cluster(tmp_path, FG_LOG="warn,fg_jobs=debug")
+    c = Cluster(tmp_path, FG_LOG="warn,fg_coordinator=debug")
     try:
         node = c.node("a")
         m = ops(module, counter.path, slow_host="a", delay=0.01)

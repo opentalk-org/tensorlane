@@ -8,6 +8,7 @@ mod appends;
 mod coordinator;
 mod diagram;
 mod host;
+pub mod secrets;
 mod server;
 mod streaming;
 

@@ -106,7 +106,7 @@ listed producer or a listed editable table):
   ones send the diff of the view's two versions (`emit_changes`): the rows gone or
   changed, read from the old version, as deletes, then the changed rows. A diff too large
   to hold sends every old row as a delete and every row again. The planner
-  (`fg_jobs::streaming::not_followed`) accepts exactly the views this stage follows.
+  (`fg_coordinator::streaming::not_followed`) accepts exactly the views this stage follows.
 - **Deletes.** After a streaming run, a view whose row count exceeds its query's distinct
   `_id` count drops the rows whose source is gone. A query with duplicate `_id`s fails the
   job, with the error recorded in `fg.errors`.

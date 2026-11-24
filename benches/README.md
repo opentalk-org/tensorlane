@@ -315,7 +315,7 @@ input), three runs:
 | logs left in the store | 384 MB | 0 MB (footers only) |
 | `cache:hop` | 0 MB | 0 MB |
 
-Where the 2.6 s of an "after" hop goes (`FG_BENCH_PHASES=1 FG_LOG=warn,fg_jobs=debug`, ms
+Where the 2.6 s of an "after" hop goes (`FG_BENCH_PHASES=1 FG_LOG=warn,fg_coordinator=debug`, ms
 from submission, the median run):
 - 0–650: from submission to the first worker call (planning, lease, reading the 192 MB
   input, handing it to the worker).

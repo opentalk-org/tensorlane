@@ -2616,7 +2616,7 @@ def test_the_plan_is_the_same_whatever_mode_the_node_runs_in(tmp_path, monkeypat
     before any worker starts, so no container runtime is needed."""
     planned = {}
     for mode in ("process", "docker", "k3s"):
-        c = Cluster(tmp_path / mode, FG_LOG="warn,fg_jobs=info")
+        c = Cluster(tmp_path / mode, FG_LOG="warn,fg_coordinator=info")
         try:
             c.node("h1", args=("--runtime", mode))
             p = c.project(monkeypatch)

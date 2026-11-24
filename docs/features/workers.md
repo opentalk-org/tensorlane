@@ -4,7 +4,7 @@ This page covers how `fg server`, `fg node` and worker processes run on a cluste
 settings each process reads, how workers are placed, started and restarted, how a batch
 reaches a worker, and what the deployment modes do. The semantics are in
 [design.md](../design.md) §3.8, §6 and §7; this page describes the implementation in
-`features/jobs` (the coordinator server), `features/workers` (the node runtime) and
+`crates/coordinator` (the coordinator server), `features/workers` (the node runtime) and
 `crates/protocol` (FGP transports).
 
 ## Processes
@@ -114,7 +114,7 @@ At `p.run` the coordinator places every worker definition before it records the 
 - A defined worker goes to the nodes whose labels match `hosts=` (`"*"` matches any), that
   have at least `gpu` GPUs and a memory limit of at least `memory`. Workers are placed in
   graph order, so a step's producers are placed before it. Its `count` processes are dealt
-  one by one (`deal` in `features/jobs/src/server.rs`), each to:
+  one by one (`deal` in `crates/coordinator/src/server.rs`), each to:
   1. a node that runs a worker of one of its producers (graph edges), if it has room;
   2. else the node with the most free GPUs (free memory for a CPU worker), counting the
      processes this job placed already;
@@ -132,7 +132,7 @@ At `p.run` the coordinator places every worker definition before it records the 
   gpu …", "memory=… is more than the memory limit of every node it may run on (…)".
 - The home node is the connected node with the fewest jobs, preferring one that holds a
   process of every worker serving a generator op.
-- With `FG_LOG=fg_jobs=info` the coordinator logs the decision before any worker starts:
+- With `FG_LOG=fg_coordinator=info` the coordinator logs the decision before any worker starts:
   `planned job=… home=<host> ops=<name>=<op key>,… placement=<worker>@<host>x<count>,…`.
   A node's deployment mode is not an input, so the line is the same for `process`,
   `docker` and `k3s` nodes (`test_the_plan_is_the_same_whatever_mode_the_node_runs_in`).
@@ -426,7 +426,7 @@ Rust serving the per-row op `double`.
 ## Updates
 
 `fg update VERSION|latest` sets the fieldgraph version the cluster runs
-(`crates/core/src/update.rs`, `features/jobs/src/server/version.rs`).
+(`crates/core/src/update.rs`, `crates/coordinator/src/server/version.rs`).
 
 ```
   fg update 0.2.0 ──> coordinator: uv pip install fieldgraph==0.2.0 into its Python,

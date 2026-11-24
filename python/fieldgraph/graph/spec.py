@@ -267,7 +267,7 @@ class Builder:
             for t in node.tables:
                 if t._writers is not None and any(w.node is None for w in t._writers.values()):
                     # The node the coordinator makes of its writers that copy tables
-                    # (features/jobs/src/writers.rs).
+                    # (crates/store/src/sql/writers.rs).
                     inner.append(f"{self.add_table(t)}:sources")
             self.nodes[node.id] = {
                 "id": node.id,

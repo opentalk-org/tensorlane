@@ -136,7 +136,7 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 └──────────────┘  <── JSON        └──────────────────────────┘   the node runtime it names
 ```
 
-- `/graph` is `fg_jobs::graph`: the boxes, edges and sample rows `fg diagram` draws, with
+- `/graph` is `fg_coordinator::graph`: the boxes, edges and sample rows `fg diagram` draws, with
   no counters; without a job, every job's definitions with an op box per output and op.
   The page fetches it once per job it shows.
 - `/progress` is the job's status and per-op counters (`rows_in`, `done`, `cached`,
@@ -200,4 +200,4 @@ fg ui [--store DIR | --cluster URL] [--project P] [--port N] [--listen ADDR]
 - The page loads nothing from outside; its Content-Security-Policy allows only its own
   inline script and style and requests to its own origin.
 - The endpoints are internal to the page, not an API (design §10). `/graph` answers the
-  JSON of `fg diagram --json` (`docs/crates/graph.md`).
+  JSON of `fg diagram --json` (`docs/features/graph.md`).

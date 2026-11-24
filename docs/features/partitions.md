@@ -4,8 +4,8 @@ This page covers scale-out on a cluster (design §7): how rows map to partitions
 runs as partition leases across node runtimes, the per-machine commit logs node runtimes
 write instead of committing to Lance, and how the coordinator fences stale lease holders.
 The code is in `features/partitions` (writes and the log format), `crates/core`
-(`partition_hash`, `PartitionRange`), `features/jobs/src/server.rs` (leases, fencing) and
-`features/jobs/src/host.rs` (building logs into Lance), and `features/workers` (the node
+(`partition_hash`, `PartitionRange`), `crates/coordinator/src/server.rs` (leases, fencing) and
+`crates/coordinator/src/host.rs` (building logs into Lance), and `features/workers` (the node
 side).
 
 ## Partitions

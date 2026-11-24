@@ -1265,7 +1265,7 @@ impl ProjectHost {
         crate::draw(&self.sql, &spec, rows).await
     }
 
-    /// `p.diagram(json=True)`: the same, as `fg_jobs::graph`'s JSON.
+    /// `p.diagram(json=True)`: the same, as `crate::graph`'s JSON.
     pub async fn draw_json(&self, graph: &str, rows: usize) -> Result<serde_json::Value> {
         let mut spec: fg_protocol::GraphSpec =
             serde_json::from_str(graph).map_err(|e| Error::Protocol(e.to_string()))?;
@@ -1273,7 +1273,7 @@ impl ProjectHost {
         crate::draw_json(&self.sql, &spec, rows).await
     }
 
-    /// `fg ui`: the project's definitions, or what `job` ran, as JSON (`fg_jobs::graph`).
+    /// `fg ui`: the project's definitions, or what `job` ran, as JSON (`crate::graph`).
     pub async fn graph(&self, job: Option<&str>, rows: usize) -> Result<serde_json::Value> {
         crate::graph(&self.catalog, &self.sql, job, rows).await
     }
@@ -1360,13 +1360,13 @@ impl ProjectHost {
     }
 
     pub async fn secret(&self, name: &str) -> Result<Option<String>> {
-        fg_secrets::SecretStore::open(self.catalog.clone())?
+        crate::secrets::SecretStore::open(self.catalog.clone())?
             .get(name)
             .await
     }
 
     pub async fn set_secret(&self, name: &str, value: &str) -> Result<()> {
-        fg_secrets::SecretStore::open(self.catalog.clone())?
+        crate::secrets::SecretStore::open(self.catalog.clone())?
             .set(name, value)
             .await
     }
@@ -1379,7 +1379,7 @@ impl ProjectHost {
     }
 
     pub async fn remove_secret(&self, name: &str) -> Result<()> {
-        fg_secrets::SecretStore::open(self.catalog.clone())?
+        crate::secrets::SecretStore::open(self.catalog.clone())?
             .remove(name)
             .await
     }

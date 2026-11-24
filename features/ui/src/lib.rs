@@ -26,7 +26,7 @@ const SAMPLE_ROWS: usize = 3;
 
 /// Where the page's data comes from: a local store, or a cluster's coordinator.
 pub trait Backend: Send + Sync {
-    /// `fg_jobs::graph` of the definitions (`job` None) or of what `job` ran.
+    /// `fg_coordinator::graph` of the definitions (`job` None) or of what `job` ran.
     fn graph(&self, job: Option<String>) -> BoxFuture<'_, Result<Value>>;
     /// `{"status", "error", "ops": {op: Progress}}` of a job.
     fn progress(&self, job: String) -> BoxFuture<'_, Result<Value>>;
@@ -67,7 +67,7 @@ impl Local {
 impl Backend for Local {
     fn graph(&self, job: Option<String>) -> BoxFuture<'_, Result<Value>> {
         Box::pin(async move {
-            fg_jobs::graph(&self.catalog, &self.sql, job.as_deref(), SAMPLE_ROWS).await
+            fg_coordinator::graph(&self.catalog, &self.sql, job.as_deref(), SAMPLE_ROWS).await
         })
     }
 

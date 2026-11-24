@@ -397,7 +397,7 @@ async fn diagram(
             fg_core::Budget::of_machine(),
         );
         if json {
-            let mut g = fg_jobs::graph(&catalog, &engine, job.as_deref(), rows).await?;
+            let mut g = fg_coordinator::graph(&catalog, &engine, job.as_deref(), rows).await?;
             if let Some(j) = &job {
                 let row = catalog
                     .job(j)
@@ -413,7 +413,7 @@ async fn diagram(
             }
             return Ok(serde_json::to_string_pretty(&g)? + "\n");
         }
-        return Ok(fg_jobs::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
+        return Ok(fg_coordinator::diagram(&catalog, &engine, job.as_deref(), rows, None).await?);
     };
     let coord = cluster_client(&address, project).await?;
     let args = serde_json::json!({"job": job, "rows": rows});
@@ -538,7 +538,7 @@ fn env_or(name: &str, default: impl Into<String>) -> String {
 async fn server(store: Option<String>) -> Result<()> {
     let store = store.unwrap_or_else(|| home().join(".fieldgraph/cluster").display().to_string());
     let state = state_dir();
-    let server = fg_jobs::Server::new(fg_jobs::ServerOptions {
+    let server = fg_coordinator::Server::new(fg_coordinator::ServerOptions {
         store_root: store.clone(),
         catalog: std::env::var("FG_CATALOG").ok(),
         listen: env_or("FG_LISTEN", "0.0.0.0:7333"),
@@ -821,7 +821,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
                 }
                 Err(_) => {
                     let (_, catalog) = local_project(None, None).await?;
-                    fg_secrets::SecretStore::open(catalog)?
+                    fg_coordinator::secrets::SecretStore::open(catalog)?
                         .set(&name, value)
                         .await?;
                 }
@@ -838,7 +838,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
             Err(_) => {
                 let (_, catalog) = local_project(None, None).await?;
-                fg_secrets::SecretStore::open(catalog)?
+                fg_coordinator::secrets::SecretStore::open(catalog)?
                     .remove(&name)
                     .await?;
             }
@@ -870,7 +870,7 @@ async fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
         Command::Store {
             action: StoreAction::Unset { org },
         } => fg_auth::Registry::at(&state_dir())
-            .unset_store(&org, &fg_jobs::known_stores(&state_dir())?)?,
+            .unset_store(&org, &fg_coordinator::known_stores(&state_dir())?)?,
         Command::Share { table, to, revoke } => {
             let (project, table) = table
                 .rsplit_once('.')

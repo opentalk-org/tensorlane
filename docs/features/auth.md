@@ -2,7 +2,7 @@
 
 How a shared cluster keeps organizations apart, and how one shares a table with another
 (design §6). The code is `features/auth`, the
-coordinator's checks in `features/jobs/src/server.rs`, the node runtime's in
+coordinator's checks in `crates/coordinator/src/server.rs`, the node runtime's in
 `features/workers/src/node.rs`, and the CLI in `apps/fg`.
 
 ## Who may connect

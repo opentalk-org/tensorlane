@@ -2498,10 +2498,9 @@ dependencies = [
  "fg-auth",
  "fg-cache",
  "fg-catalog",
+ "fg-coordinator",
  "fg-core",
- "fg-jobs",
  "fg-protocol",
- "fg-secrets",
  "fg-sql",
  "fg-store",
  "fg-tables",
@@ -2594,6 +2593,32 @@ dependencies = [
  "sqlx",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "fg-coordinator"
+version = "0.4.22"
+dependencies = [
+ "arrow-array",
+ "blake3",
+ "datafusion",
+ "fg-auth",
+ "fg-cache",
+ "fg-catalog",
+ "fg-core",
+ "fg-graph",
+ "fg-partitions",
+ "fg-protocol",
+ "fg-sql",
+ "fg-store",
+ "fg-system",
+ "fg-tables",
+ "futures",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2708,32 +2733,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fg-jobs"
-version = "0.4.22"
-dependencies = [
- "arrow-array",
- "datafusion",
- "fg-auth",
- "fg-cache",
- "fg-catalog",
- "fg-core",
- "fg-graph",
- "fg-partitions",
- "fg-protocol",
- "fg-secrets",
- "fg-sql",
- "fg-store",
- "fg-system",
- "fg-tables",
- "futures",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "fg-partitions"
 version = "0.4.22"
 dependencies = [
@@ -2782,9 +2781,9 @@ dependencies = [
  "datafusion",
  "fg",
  "fg-catalog",
+ "fg-coordinator",
  "fg-core",
  "fg-execution",
- "fg-jobs",
  "fg-protocol",
  "fg-sql",
  "fg-tables",
@@ -2794,16 +2793,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "fg-secrets"
-version = "0.4.22"
-dependencies = [
- "blake3",
- "fg-catalog",
- "fg-core",
- "tempfile",
 ]
 
 [[package]]
@@ -2910,8 +2899,8 @@ version = "0.4.22"
 dependencies = [
  "arrow",
  "fg-catalog",
+ "fg-coordinator",
  "fg-core",
- "fg-jobs",
  "fg-protocol",
  "fg-sql",
  "fg-tables",

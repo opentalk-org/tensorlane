@@ -319,7 +319,7 @@ impl Rx {
     }
 }
 
-/// One line per FGP message at `FG_LOG=fgp=trace` (docs/crates/protocol.md).
+/// One line per FGP message at `FG_LOG=fgp=trace` (docs/features/transport.md).
 fn trace(
     conn: u64,
     dir: &str,

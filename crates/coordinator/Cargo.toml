@@ -1,5 +1,5 @@
 [package]
-name = "fg-jobs"
+name = "fg-coordinator"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ license.workspace = true
 doctest = false
 
 [dependencies]
+blake3.workspace = true
 fg-core.workspace = true
 fg-protocol.workspace = true
 fg-catalog.workspace = true
@@ -16,7 +17,6 @@ fg-partitions.workspace = true
 fg-graph.workspace = true
 fg-sql.workspace = true
 fg-store.workspace = true
-fg-secrets.workspace = true
 fg-auth.workspace = true
 fg-system.workspace = true
 fg-cache.workspace = true
